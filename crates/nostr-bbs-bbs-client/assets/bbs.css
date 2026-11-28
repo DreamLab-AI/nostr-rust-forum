@@ -2150,18 +2150,30 @@ html.bbs-reduced-motion .tui-subs-drawer {
     top: calc(1px + 0.4rem + 1.5em);
     left: 0.3rem;
   }
-  /* ~20 columns: the reply count and time take one line and the people the
-   * next, both from the card's left edge (below the toggle). 3.75ch is the
-   * 3ch gutter measured in this line's 0.8rem type. Both lines keep a fixed
-   * height. */
+  /* ~20 columns: the reply count takes one line, the latest poster and the
+   * time the next, both from the card's left edge (below the toggle).
+   * 3.75ch is the 3ch gutter measured in this line's 0.8rem type. The empty
+   * ::after is the line break; the name shortens, so neither line wraps and
+   * every row keeps the same height. */
   .bbs-topic-meta {
     flex-wrap: wrap;
-    row-gap: 0.2rem;
+    row-gap: 0;
     margin-left: calc(-3.75ch - 0.3rem);
+  }
+  .bbs-topic-meta::after {
+    content: "";
+    order: 2;
+    flex: 0 0 100%;
+    height: 0;
   }
   .bbs-topic-people {
     order: 3;
-    flex: 0 0 100%;
+    flex: 1 1 0;
+    margin-top: 0.2rem;
+  }
+  .bbs-topic-time {
+    order: 4;
+    margin-top: 0.2rem;
   }
   /* Room for one name: the latest poster. The starter is on the thread. */
   .bbs-topic-people > .bbs-author-chip ~ * {
