@@ -60,7 +60,7 @@ acceptance_boundary: Established on branch retro-bbs/integration, not on 4e14871
 
 - merged `fix/forum-navigation`; the post deep-link helpers (`jump_link`, `post_link`, `channel_of`) moved to `nostr_bbs_client_core::utils::post_link`, since client-core's notification store needs them;
 - the forum crate declares `/js/librepoker/poker.js` so it ships beside `table3d.js`; the table3d test reads client-core's test data;
-- "Stay signed in" defaults to off; `AuthStore` gains `KeyPersistence { RememberFlag, MemoryOnly }` with a tested storage plan, and the BBS signs in memory-only unless the box is ticked, including PWA adoption and re-link;
+- "Stay signed in" defaults to off (**forum default reversed 2026-11-28, see the amendment at the end**); `AuthStore` gains `KeyPersistence { RememberFlag, MemoryOnly }` with a tested storage plan, and the BBS signs in memory-only unless the box is ticked, including PWA adoption and re-link;
 - `set_remember_me` re-saves only a local-key session's key, never a passkey-derived one;
 - the three fields are `pub(crate)` again, with `AuthStore::state()` as a read-only accessor;
 - both clients await `relay_scope::enforce_within(3_000)` before mounting.
@@ -79,3 +79,12 @@ Gates run locally on the integration branch. CI runs the same, except the wasm32
 - `node scripts/adr-index-gen.js docs/adr --check`, `bash scripts/tests/adr-ratchet-evidence.test.sh`, `bash scripts/tests/adr-evidence-class.test.sh`, `bash scripts/adr-ratchet.sh docs/adr <merge-base> HEAD`
 - `cargo deny check` (cargo-deny 0.22.1, CI's version)
 - release trunk builds of both clients from a clean `target/`, each checked for a static JS module graph with no missing file
+
+## Amendment 2026-11-28: the forum stays signed in by default
+
+Operator decision, after members reported scanning their sign-in sheet on every visit: in the forum, "Stay signed in on this device" is on unless the member unticks it.
+
+- `KeyPersistence::RememberFlag` now stores the key in localStorage unless `nostr_bbs_remember` is the explicit opt-out `"off"`. Absent, `"true"` and the legacy `"false"` all mean stay signed in; `"false"` was written by every default-off sign-in, so it records no choice.
+- The sign-in and sign-up tick boxes start ticked and say to untick on a shared computer. The sign-in sheet QR route (`/connect`) has no tick box and follows the device's flag, so a first scan now persists.
+- The BBS is unchanged: memory-only unless its own box is ticked.
+- Accepted cost: the account's master key sits in localStorage on every device a member signs in on, readable by any same-origin script, until they sign out. A QR scan on a shared computer has no opt-out at scan time; signing out removes the key.

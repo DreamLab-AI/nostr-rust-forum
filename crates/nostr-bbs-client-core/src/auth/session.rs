@@ -20,22 +20,25 @@ use nostr_bbs_core::signer::Signer;
 
 /// Storage key for the local-key privkey.
 ///
-/// Written to **sessionStorage** by default (cleared on tab close). Opting into
-/// "stay signed in on this device" sets the remember-me flag
-/// (`nostr_bbs_remember` == "true") and upgrades persistence to durable
-/// localStorage so the login survives a browser restart. See [`remember_me`].
+/// Written to durable **localStorage** by default, so a sign-in survives a
+/// browser restart ("stay signed in on this device", on unless the member
+/// unticks it; operator decision 2026-11-28). Opting out writes the
+/// remember-me flag `nostr_bbs_remember` = "off" and keeps the key in
+/// sessionStorage, cleared on tab close. See [`remember_me`].
 ///
 /// **TRANSITIONAL PATH** (audit C2/B8): persisting a Schnorr private key in
-/// web storage is acceptable only as a bridge for the "local-key" import
-/// flow (NIP-19 `nsec` paste), and durable localStorage scope only on the
-/// user's explicit opt-in. Passkey users never hit this code path — their key
-/// is re-derived from the authenticator on every authenticate.
+/// web storage is a bridge for the "local-key" import flow (NIP-19 `nsec`
+/// paste, sign-in sheet QR). Passkey users never hit this code path — their
+/// key is re-derived from the authenticator on every authenticate.
 const SESSION_PRIVKEY_KEY: &str = "nostr_bbs_sk";
 
 /// localStorage flag controlling privkey persistence scope. Only the literal
-/// string "true" means "remember me"; anything else, including absent, keeps
-/// the key session-scoped (the default, see [`remember_me`]).
+/// string "off" (an explicit opt-out) keeps the key session-scoped; anything
+/// else, including absent, means "remember me" (see [`remember_from_flag`]).
 const REMEMBER_ME_KEY: &str = "nostr_bbs_remember";
+
+/// The explicit opt-out value of [`REMEMBER_ME_KEY`].
+const REMEMBER_OFF: &str = "off";
 
 // -- Persisted session data ---------------------------------------------------
 
@@ -116,31 +119,41 @@ fn session_storage() -> Option<web_sys::Storage> {
 
 /// Whether to persist the raw private key to durable localStorage.
 ///
-/// Defaults to **off** (sessionStorage scope only): a local-key / imported-nsec
-/// session holds the 32-byte Schnorr master secret, so durably persisting it to
-/// localStorage makes it readable by any same-origin script (a future XSS, a
-/// hostile dependency, or a browser extension) and survives tab close — turning
-/// a session-scoped compromise into full account takeover. Only an explicit
-/// `"true"` flag in localStorage (set when the user opts into "keep me signed
-/// in on this device") upgrades persistence to localStorage scope.
+/// Defaults to **on** (operator decision 2026-11-28: members were scanning
+/// their sign-in sheet on every visit). The cost is known and accepted: a
+/// local-key session holds the 32-byte Schnorr master secret, and in
+/// localStorage it is readable by any same-origin script (an XSS, a hostile
+/// dependency, a browser extension) and survives tab close. A member opts out
+/// per device by unticking "Stay signed in on this device", which stores
+/// [`REMEMBER_OFF`]; signing out always removes the key.
 fn remember_me() -> bool {
-    local_storage()
-        .and_then(|s| s.get_item(REMEMBER_ME_KEY).ok())
-        .flatten()
-        .map(|v| v == "true")
-        .unwrap_or(false)
+    remember_from_flag(
+        local_storage()
+            .and_then(|s| s.get_item(REMEMBER_ME_KEY).ok())
+            .flatten()
+            .as_deref(),
+    )
+}
+
+/// The remember-me choice a stored flag value stands for.
+///
+/// Only [`REMEMBER_OFF`] opts out. A legacy `"false"` counts as unset: while
+/// the default was off, every sign-in with the box left alone wrote it, so it
+/// records no choice by the member.
+pub(super) fn remember_from_flag(flag: Option<&str>) -> bool {
+    flag != Some(REMEMBER_OFF)
 }
 
 /// Set the "stay signed in on this device" preference (audit C2/B8).
 ///
-/// `true` upgrades local-key / nsec persistence to durable localStorage
-/// (survives browser close); `false` keeps it in sessionStorage (cleared on tab
-/// close). Call BEFORE [`save_privkey_session`] so the key lands in the chosen
+/// `true` keeps local-key / nsec persistence in durable localStorage
+/// (survives browser close, the default); `false` is the explicit opt-out and
+/// keeps it in sessionStorage (cleared on tab close). Call BEFORE [`save_privkey_session`] so the key lands in the chosen
 /// scope. Only meaningful for nsec/local-key logins — passkey / NIP-07 never
 /// persist a raw key, so this flag does not affect them.
 pub(super) fn set_remember_me(enabled: bool) {
     if let Some(storage) = local_storage() {
-        let _ = storage.set_item(REMEMBER_ME_KEY, if enabled { "true" } else { "false" });
+        let _ = storage.set_item(REMEMBER_ME_KEY, if enabled { "true" } else { REMEMBER_OFF });
     }
 }
 
@@ -673,6 +686,17 @@ fn schedule_nip07_provider_repoll(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stay_signed_in_is_the_default_and_only_an_explicit_opt_out_turns_it_off() {
+        use super::remember_from_flag;
+        assert!(remember_from_flag(None));
+        assert!(remember_from_flag(Some("true")));
+        // Written by the old default-off sign-in, not chosen by the member.
+        assert!(remember_from_flag(Some("false")));
+        assert!(remember_from_flag(Some("")));
+        assert!(!remember_from_flag(Some("off")));
+    }
+
     use super::*;
     use crate::auth::KeyPersistence;
 
