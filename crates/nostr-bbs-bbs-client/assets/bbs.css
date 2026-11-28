@@ -587,12 +587,9 @@ html.bbs-crt-off .bbs-crt::after {
  * row's height and push the rows below it. Neither line wraps: the title
  * ellipsises on one line (two on phones, below), the people truncate, and
  * the reply count and time keep their width. */
-.bbs-topic-head,
 .bbs-topic-meta {
   flex-wrap: nowrap;
-}
-.bbs-topic-head {
-  align-items: flex-start;
+  gap: 0.55rem;
 }
 .bbs-topic-title-row {
   flex: 1 1 auto;
@@ -1864,13 +1861,30 @@ html.bbs-reduced-motion .sentry-radar::before {
   z-index: 1;
   min-width: 0;
 }
-.bbs-topic-item.bbs-subs-on .bbs-topic-row {
+/* Left gutter: the lock on the title's line, the subscribe toggle on the
+ * line below it. The title keeps the rest of the row's width. */
+.bbs-topic-row {
+  position: relative;
+}
+.bbs-topic-item.bbs-subs-on .bbs-topic-row,
+.bbs-topic-row.bbs-topic-locked {
   padding-left: calc(0.55rem + 3ch + 0.45rem);
+}
+.bbs-topic-lock {
+  position: absolute;
+  top: 0.85rem;
+  left: 0.55rem;
+  width: 3ch;
+  height: 1.5em;
+  line-height: 1.5;
+  text-align: center;
+  white-space: nowrap;
 }
 .bbs-sub-toggle {
   position: absolute;
   z-index: 2;
-  top: calc(1px + 0.85rem);
+  /* Border, card padding, one title line, most of the stack gap. */
+  top: calc(1px + 0.85rem + 1.5em + 0.45rem);
   left: 0.55rem;
   width: 3ch;
   height: 1.5em;
@@ -2123,11 +2137,17 @@ html.bbs-reduced-motion .tui-subs-drawer {
 /* Phone gutters (the card's padding is 0.4rem here, see above). */
 @media (max-width: 640px),
   (pointer: coarse) and (orientation: portrait) and (max-width: 899px) {
-  .bbs-topic-item.bbs-subs-on .bbs-topic-row {
+  .bbs-topic-item.bbs-subs-on .bbs-topic-row,
+  .bbs-topic-row.bbs-topic-locked {
     padding-left: calc(0.3rem + 3ch + 0.3rem);
   }
+  .bbs-topic-lock {
+    top: 0.4rem;
+    left: 0.3rem;
+  }
+  /* The title takes two lines here: the toggle sits beside the second. */
   .bbs-sub-toggle {
-    top: calc(1px + 0.4rem);
+    top: calc(1px + 0.4rem + 1.5em);
     left: 0.3rem;
   }
 }

@@ -657,9 +657,10 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
     }
 }
 
-/// One topic row: title, NEW and lock badges, reply count, the most recent
-/// poster and the time of the latest activity, and the starter when someone
-/// else spoke last.
+/// One topic row: the title (with NEW) on a line of its own, then the reply
+/// count, the most recent poster, the starter when someone else spoke last,
+/// and the time of the latest activity. The lock and the subscribe toggle
+/// stack in a narrow left gutter.
 ///
 /// The row reads its topic from `topics` by id and each field through its
 /// own memo, so late fields update in place. Every line has a fixed height
@@ -731,6 +732,7 @@ fn TopicRow(
         <SubsRowFrame subs=subs root=frame_root channel=frame_channel>
         <div
             class="tui-card tui-card-interactive tui-stack bbs-topic-row"
+            class:bbs-topic-locked=encrypted
             role="button"
             tabindex="0"
             data-anchor-id=anchor_id
@@ -758,22 +760,22 @@ fn TopicRow(
                 }
             }
         >
-            <div class="tui-row-between bbs-topic-head">
-                <div class="tui-row bbs-topic-title-row">
-                    {move || is_unread.try_get().unwrap_or(false).then(|| view! { <span class="bbs-badge bbs-badge-accent">"NEW"</span> })}
-                    {encrypted.then(|| view! { <span class="bbs-badge bbs-badge-ok">"🔒"</span> })}
-                    // The whole title on hover: one line on a desktop
-                    // ellipsises it.
-                    <strong
-                        class="bbs-topic-title"
-                        title=move || title.try_get().unwrap_or_default()
-                    >
-                        {move || title.try_get().unwrap_or_default()}
-                    </strong>
-                </div>
-                <span class="bbs-badge bbs-topic-replies">{move || replies.try_get().unwrap_or_default()}</span>
+            // The lock sits in the left gutter, above the subscribe toggle
+            // (`SubsRowFrame`), so the title has the whole first line.
+            {encrypted.then(|| view! { <span class="bbs-topic-lock" aria-label="Encrypted">"🔒"</span> })}
+            <div class="tui-row bbs-topic-title-row">
+                {move || is_unread.try_get().unwrap_or(false).then(|| view! { <span class="bbs-badge bbs-badge-accent">"NEW"</span> })}
+                // The whole title on hover: one line on a desktop
+                // ellipsises it.
+                <strong
+                    class="bbs-topic-title"
+                    title=move || title.try_get().unwrap_or_default()
+                >
+                    {move || title.try_get().unwrap_or_default()}
+                </strong>
             </div>
             <div class="tui-row-between bbs-topic-meta" style="font-size:0.8rem">
+                <span class="bbs-badge bbs-topic-replies">{move || replies.try_get().unwrap_or_default()}</span>
                 <div class="tui-row bbs-topic-people">
                     <span class="tui-muted">"last by"</span>
                     {move || view! { <AuthorChip pubkey=last_pk.try_get().unwrap_or_default() /> }}
@@ -2085,6 +2087,25 @@ mod tests {
         assert!(title.contains("white-space: nowrap") && title.contains("text-overflow: ellipsis"));
         // The reply count and time keep their width.
         assert!(rule(&css, ".bbs-topic-time", 0).contains("flex: 0 0 auto"));
+    }
+
+    #[test]
+    fn the_title_has_the_first_line_to_itself() {
+        // The lock and the subscribe toggle stack in the left gutter and the
+        // reply count sits with the metadata, so nothing but NEW shares the
+        // title's line (a phone holds ~20 columns).
+        let src = include_str!("thread.rs");
+        let row = &src[src.find("fn TopicRow(").expect("TopicRow")..];
+        let title_row = row.find("bbs-topic-title-row").expect("title row");
+        let meta = row.find("bbs-topic-meta\"").expect("meta row");
+        let replies = row.find("bbs-topic-replies").expect("reply count");
+        let lock = row.find("bbs-topic-lock\"").expect("lock");
+        assert!(lock < title_row && title_row < meta && meta < replies);
+        let css = css();
+        let lock_rule = rule(&css, ".bbs-topic-lock", 0);
+        assert!(lock_rule.contains("position: absolute"));
+        // The toggle starts one title line below the lock.
+        assert!(rule(&css, ".bbs-sub-toggle", 0).contains("+ 1.5em"));
     }
 
     #[test]
