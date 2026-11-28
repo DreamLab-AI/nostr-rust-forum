@@ -223,9 +223,10 @@ pub fn SignupPage() -> impl IntoView {
     // unless the user takes the explicit advanced override.
     let sheet_ready = RwSignal::new(false);
     let advanced_override = RwSignal::new(false);
-    // Opt-in at the finish step: store the generated key in this browser and stay
-    // signed in. Default OFF — for personal use only, never org/agent collaboration.
-    let remember = RwSignal::new(false);
+    // At the finish step: store the generated key in this browser and stay
+    // signed in. On by default (operator decision 2026-11-28); untick on a
+    // shared device.
+    let remember = RwSignal::new(true);
     // Phase 2: the raw technical identifiers (public key / WebID / git clone)
     // are collapsed by default — they are informational, not the safety net.
     let show_advanced = RwSignal::new(false);
@@ -649,8 +650,8 @@ pub fn SignupPage() -> impl IntoView {
 
                             // Gated finish control + advanced override.
                             <div class="rs-screen-controls space-y-3">
-                                // Optional: store the key locally and stay signed
-                                // in. Default OFF, with an explicit caveat that this
+                                // Store the key locally and stay signed in.
+                                // Default ON, with an explicit caveat that this
                                 // is a personal-use convenience, not an org / agent
                                 // collaboration flow (those want managed keys).
                                 <label class="flex items-start gap-2 cursor-pointer select-none rounded-xl border border-gray-700/60 bg-gray-800/40 p-3">
@@ -666,7 +667,7 @@ pub fn SignupPage() -> impl IntoView {
                                         " — stores your key in this browser so you won\u{2019}t need your recovery sheet next time. "
                                         "Convenient for personal use on your own device. "
                                         <span class="text-amber-400/90">"Not suitable for organisation or agent collaboration"</span>
-                                        " — those should use a passkey or managed keys, not a browser-stored key — and never use it on a shared or public computer."
+                                        " — those should use a passkey or managed keys, not a browser-stored key. Untick this on a shared or public computer."
                                     </span>
                                 </label>
                                 <button

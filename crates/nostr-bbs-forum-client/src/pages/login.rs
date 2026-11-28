@@ -29,10 +29,10 @@ pub fn LoginPage() -> impl IntoView {
     let nip07_pending = RwSignal::new(false);
     let has_nip07 = RwSignal::new(nip07::has_nip07_extension());
     let show_more = RwSignal::new(false);
-    // "Stay signed in on this device" opt-in for nsec/local-key logins. Off by
-    // default — a pasted key is the account's master secret, so durable
-    // persistence is a real risk on shared devices.
-    let remember = RwSignal::new(false);
+    // "Stay signed in on this device" for nsec/local-key logins. On by default
+    // (operator decision 2026-11-28); a member unticks it on a shared device,
+    // since a pasted key is the account's master secret.
+    let remember = RwSignal::new(true);
     let show_tech = Memo::new(move |_| use_preferences().get().show_technical_details);
 
     // NIP-07 providers (Podkey, nos2x, Alby) inject `window.nostr` at
@@ -86,8 +86,8 @@ pub fn LoginPage() -> impl IntoView {
             return;
         }
         auth.clear_error();
-        // Persist the key across browser restarts only when the user opted in;
-        // otherwise it stays session-scoped (cleared on tab close). Must run
+        // Persist the key across browser restarts unless the member unticked
+        // the box; then it stays session-scoped (cleared on tab close). Must run
         // before the login so `save_privkey_session` picks the right scope.
         auth.set_remember_me(remember.get_untracked());
         match auth.login_with_local_key(&trimmed) {
@@ -114,8 +114,8 @@ pub fn LoginPage() -> impl IntoView {
                 <span class="text-xs text-gray-400 leading-snug">
                     <span class="text-gray-300 font-medium">"Stay signed in on this device"</span>
                     " — saves your key in this browser so you don't have to paste it again. "
-                    "Only do this on a device that's yours: anyone who can use it (or a malicious "
-                    "script) could read your key. Leave off on shared or public computers."
+                    "Untick this on a shared or public computer: anyone who can use this browser "
+                    "(or a malicious script) could read your key."
                 </span>
             </label>
         }
