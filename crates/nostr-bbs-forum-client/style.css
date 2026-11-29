@@ -1622,3 +1622,10 @@ button.post-media-state {
     min-height: calc(100vh - 64px);
     min-height: calc(100dvh - 64px);
 }
+
+/* Swipe actions (components/swipe_actions.rs): while the reader is zoomed in,
+   swipeable post cards and topic rows give every touch back to the browser,
+   so a sideways drag pans the page instead of being held for a swipe. */
+.swipe-zoomed [data-swipe] {
+  touch-action: auto !important;
+}

@@ -164,6 +164,13 @@ web-sys = { workspace = true, features = [
     "HtmlMediaElement",
     "HtmlVideoElement",
     "ImageData",
+    # Swipe actions (components/swipe_actions.rs): no swipe starts while the
+    # reader has text selected.
+    "Selection",
+    # Swipe actions: no swipe while zoomed in (visualViewport.scale).
+    "VisualViewport",
+    # Thread pages: focus the page heading after a page turn without scrolling.
+    "FocusOptions",
 ] }
 gloo = { workspace = true }
 comrak = { workspace = true }

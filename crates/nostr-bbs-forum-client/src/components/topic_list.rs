@@ -22,6 +22,7 @@ use crate::components::agent_badge::AgentBadge;
 use crate::components::avatar::{Avatar, AvatarSize};
 use crate::components::copy_key::KeyName;
 use crate::components::subscriptions_panel::{use_row_subscribe_swipe, SubscribeBell, SwipeStrip};
+use crate::components::swipe_actions::{frame_style, moving};
 use crate::utils::format_relative_time;
 use crate::utils::section_url::topic_path;
 
@@ -233,9 +234,10 @@ fn TopicRow(
 ) -> impl IntoView {
     let anchor_id = id.clone();
     // Subscribe controls: the bell (any pointer) and the row swipe (touch and
-    // pen). Both act on the same store; neither follows the row's link.
+    // pen; left subscribes, right copies the topic's link). Both act on the
+    // same store; neither follows the row's link.
     let frame = NodeRef::<leptos::html::Div>::new();
-    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel.clone());
+    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel.clone(), href.clone());
     let bell_root = id.clone();
     let strip_root = id.clone();
     // A topic briefly missing from the map (the row is about to go) keeps
@@ -285,7 +287,7 @@ fn TopicRow(
         }
     };
     view! {
-        <div node_ref=frame data-anchor-id=anchor_id class=FRAME_CLASS>
+        <div node_ref=frame data-anchor-id=anchor_id class=FRAME_CLASS style=move || frame_style(moving(swipe))>
         <SwipeStrip state=swipe root=strip_root />
         <div class=ROW_CLASS style=card_style>
             <SubscribeBell root=bell_root channel=channel />

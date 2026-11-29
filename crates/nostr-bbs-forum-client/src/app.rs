@@ -506,6 +506,9 @@ pub fn App() -> impl IntoView {
     // the relay, channel and zone-key stores it reads; before the bell's
     // `init_sync`, which raises notices for subscribed topics.
     crate::stores::thread_subs::provide_thread_subs();
+    // Per-topic read marks: where a topic opens when its URL names no page
+    // (the first unread post's page). Follows the signed-in account.
+    crate::stores::topic_read::provide_topic_read();
     // The subscriptions panel's open/closed state on this device.
     crate::stores::subs_panel::provide_subs_panel();
     // Encrypted-zone search loads at sign-in, not at the first search, and
