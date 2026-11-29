@@ -37,3 +37,17 @@ database_id = "00000000-0000-0000-0000-000000000000"
 EXPECTED_ORIGIN = "https://example.com"
 PAY_ENABLED = "false"
 PAY_COST_SATS = "1"
+# Video and EPUB attachments in zone containers: "off" refuses new video and
+# EPUB uploads (415 media_type_disabled) without a rebuild; existing files
+# still play and download. Any other value, or unset, is on.
+ZONE_MEDIA_VIDEO_EPUB = "on"
+
+# Secret (not a var; set with `wrangler secret put MEDIA_TICKET_KEY`): 64 hex
+# characters (`openssl rand -hex 32`). Keys the 15-minute video links; while
+# unset, ticket requests answer 503 ticket_key_missing and nothing else is
+# affected.
+
+# Hourly sweep of expired zone videos (14 days after upload): deletes the R2
+# object and returns its bytes to the owner's quota.
+[triggers]
+crons = ["17 * * * *"]

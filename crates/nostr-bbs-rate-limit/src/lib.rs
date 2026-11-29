@@ -15,10 +15,18 @@
 //! [`verify_nip98`] is the one-stop verification function that all workers
 //! should call — it handles timestamp extraction, D1 binding lookup, and
 //! delegates to `nostr_bbs_core::verify_nip98_token_at_with_replay`.
+//!
+//! [`verify_nip98_at`] is the variant for workers that read a large body
+//! before verifying: the token's clock is checked against the request-arrival
+//! time, the transfer is capped at [`MAX_TRANSFER_SECS`], and replay rows live
+//! for [`ARRIVAL_REPLAY_TTL_SECS`] so a slow replay cannot outlast them.
 
 mod replay;
 
-pub use replay::{ensure_replay_schema, sha256_hex, verify_nip98, D1ReplayStore};
+pub use replay::{
+    ensure_replay_schema, sha256_hex, verify_nip98, verify_nip98_at, verify_nip98_at_with_store,
+    D1ReplayStore, ARRIVAL_REPLAY_TTL_SECS, MAX_TRANSFER_SECS,
+};
 
 use worker::*;
 

@@ -13,11 +13,14 @@
 //! a refused requester learns nothing about which objects exist.
 //!
 //! Rules (mirroring the relay where the relay has a rule):
-//! - Writes (`PUT`/`DELETE`; `POST`/`PATCH` are refused by the caller): the pod
+//! - Writes (`PUT`; `POST`/`PATCH` are refused by the caller): the pod
 //!   owner's raw key only, and only while the owner may post in the zone: an
 //!   active whitelist row and either admin or the zone's effective write
 //!   cohorts (`write_cohorts ?? required_cohorts`, the relay's
 //!   `cohorts_can_write`; empty denies non-admins).
+//! - `DELETE` of an object: the owner's raw key whatever their membership;
+//!   for moderation also a static `ADMIN_PUBKEYS` key or a raw key whose own
+//!   active whitelist row has `is_admin = 1`.
 //! - Container reads (listing): the pod owner only.
 //! - Object reads: the owner; a static `ADMIN_PUBKEYS` key; a raw key whose
 //!   own active whitelist row has `is_admin = 1`; or an active whitelisted
@@ -188,7 +191,7 @@ pub enum Access {
     /// `GET` / `HEAD`.
     Read,
     /// `DELETE`: the owner's raw key, whatever their membership, so a former
-    /// member can always withdraw their own images.
+    /// member can always withdraw their own files; or an admin (moderation).
     Delete,
     /// `PUT` / `POST` / `PATCH` and anything unexpected.
     Write,
@@ -348,7 +351,8 @@ pub fn needs_whitelist(path: &ZoneMediaPath<'_>, req: &AccessRequest<'_>) -> boo
     match req.access {
         Access::Read => req.requester.is_some_and(|r| r != req.owner),
         Access::Write => req.requester == Some(req.owner),
-        Access::Delete => false,
+        // Moderation: a non-owner's delete turns on their own admin row.
+        Access::Delete => req.requester.is_some_and(|r| r != req.owner),
     }
 }
 
@@ -396,7 +400,13 @@ pub fn decide(path: &ZoneMediaPath<'_>, req: &AccessRequest<'_>) -> Decision {
         };
     };
     if req.access == Access::Delete {
-        return if is_owner {
+        // The owner always (a former member can withdraw their own files);
+        // otherwise moderation: a static admin, or the raw key's own active
+        // whitelist row with `is_admin` (never a device owner's flag).
+        let row_admin = req
+            .requester_row
+            .is_some_and(|r| r.is_admin && r.is_active(req.now));
+        return if is_owner || req.static_admin || row_admin {
             Decision::Allow
         } else {
             Decision::Forbidden
@@ -496,13 +506,22 @@ fn raster_type_for_name(name: &str) -> Option<&'static str> {
 }
 
 /// The `Content-Type` to serve for a stored zone object, and whether it must be
-/// served as a download (`Content-Disposition: attachment`). Only allow-listed
-/// raster types are served as themselves; everything else, SVG included, is
-/// `application/octet-stream` as an attachment.
+/// served as a download (`Content-Disposition: attachment`). Allow-listed
+/// raster types are served as themselves; videos and EPUBs as themselves when
+/// the stored type matches the extension (EPUB as a download); everything
+/// else, SVG included, is `application/octet-stream` as an attachment.
 pub fn served_content_type(stored: &str, name: &str) -> (String, bool) {
     if name.ends_with(".age") || name == "m.json" {
         // Sealed search objects: always bytes, always a download.
         return ("application/octet-stream".to_string(), true);
+    }
+    if crate::media_types::kind_for_name(name).is_some() {
+        // Video and EPUB: as themselves only when the stored type and the
+        // extension agree (video inline, EPUB as a download).
+        return match crate::media_types::served_type(stored, name) {
+            Some((t, attachment)) => (t.to_string(), attachment),
+            None => ("application/octet-stream".to_string(), true),
+        };
     }
     let media = media_type(stored);
     if ALLOWED_IMAGE_TYPES.contains(&media.as_str()) {
@@ -897,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lapsed_owner_can_still_delete_and_nobody_else_can() {
+    fn a_lapsed_owner_can_still_delete() {
         let z = zones();
         let mut lapsed = row(&["members"]);
         lapsed.suspended_until = Some(NOW + 100);
@@ -905,11 +924,87 @@ mod tests {
         del.access = Access::Delete;
         assert!(!needs_whitelist(&Z2, &del));
         assert_eq!(decide(&Z2, &del), Decision::Allow);
-        del.requester = Some(OTHER);
-        del.static_admin = true;
-        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
         del.requester = None;
         assert_eq!(decide(&Z2, &del), Decision::Unauthenticated);
+    }
+
+    #[test]
+    fn moderation_deletes_by_static_or_whitelist_admin_only() {
+        let z = zones();
+        // Static admin: allowed without a whitelist read.
+        let mut del = read(Some(OTHER), None, &z);
+        del.access = Access::Delete;
+        del.static_admin = true;
+        assert!(!needs_whitelist(&Z2, &del));
+        assert_eq!(decide(&Z2, &del), Decision::Allow);
+        // Anyone else needs their row read.
+        del.static_admin = false;
+        assert!(needs_whitelist(&Z2, &del));
+        // Whitelist admin with an active row: allowed.
+        let adm = admin_row(&[]);
+        del.requester_row = Some(&adm);
+        assert_eq!(decide(&Z2, &del), Decision::Allow);
+        // Suspended or expired admin: refused.
+        let mut suspended = admin_row(&[]);
+        suspended.suspended_until = Some(NOW + 1);
+        del.requester_row = Some(&suspended);
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        let mut expired = admin_row(&[]);
+        expired.expires_at = Some(NOW);
+        del.requester_row = Some(&expired);
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        // A member who may read and write the zone: refused.
+        let member = row(&["zone2"]);
+        del.requester_row = Some(&member);
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        // No row: refused.
+        del.requester_row = None;
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        // A device key never inherits its owner's admin flag.
+        del.device_owner_row = Some(Some(&adm));
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+    }
+
+    #[test]
+    fn search_object_deletes_stay_owner_only() {
+        let z = zones();
+        let path = ZoneMediaPath::Search {
+            zone: "zone2",
+            name: "m.json",
+        };
+        let adm = admin_row(&[]);
+        let mut del = read(Some(OTHER), Some(&adm), &z);
+        del.access = Access::Delete;
+        assert_eq!(decide(&path, &del), Decision::Forbidden);
+    }
+
+    #[test]
+    fn video_and_epub_serving_types() {
+        assert_eq!(
+            served_content_type("video/mp4", "1800000000000-0a1b-c.mp4"),
+            ("video/mp4".to_string(), false)
+        );
+        assert_eq!(
+            served_content_type("video/quicktime", "1800000000000-0a1b-c.mov"),
+            ("video/quicktime".to_string(), false)
+        );
+        assert_eq!(
+            served_content_type("application/epub+zip", "1700000000000-0a1b-b.epub"),
+            ("application/epub+zip".to_string(), true)
+        );
+        // Stored type and extension disagree: bytes, as a download.
+        assert_eq!(
+            served_content_type("video/webm", "1800000000000-0a1b-c.mp4"),
+            ("application/octet-stream".to_string(), true)
+        );
+        assert_eq!(
+            served_content_type("text/html", "1700000000000-0a1b-b.epub"),
+            ("application/octet-stream".to_string(), true)
+        );
+        assert_eq!(
+            served_content_type("video/mp4", "x.png"),
+            ("application/octet-stream".to_string(), true)
+        );
     }
 
     #[test]
