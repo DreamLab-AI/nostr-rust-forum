@@ -1,4 +1,13 @@
 //! Open Graph link preview card -- lazy-loaded via IntersectionObserver.
+//!
+//! The card has one fixed height (`.link-preview-card` in `style.css`) while
+//! it loads and once it has loaded, so a preview arriving never moves the
+//! posts below it. Outcomes are remembered for the session: a preview already
+//! fetched paints at once on the next visit, and a site the preview service
+//! refused shows its plain link straight away, with no placeholder first.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -53,6 +62,80 @@ struct OgData {
     url: Option<String>,
 }
 
+thread_local! {
+    /// Previews fetched this session, by URL.
+    static LOADED: RefCell<HashMap<String, OgData>> = RefCell::new(HashMap::new());
+    /// Sites the preview service refused this session (not on its allow-list).
+    static REFUSED_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// The site of a plain http(s) URL, lowercased.
+///
+/// `None` for anything but a bare host name: credentials, an explicit port, a
+/// backslash or an IP literal. The preview service refuses or reads those
+/// differently, so a refusal of such a URL says nothing about its site.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let plain = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    plain.then(|| host.to_ascii_lowercase())
+}
+
+/// Whether a 400 answer's `error` text is the allow-list refusal, the only
+/// refusal that holds for every link to the same site.
+fn is_allow_list_refusal(error: &str) -> bool {
+    error.contains("preview allow-list")
+}
+
+/// What this session already knows about `url`, if anything.
+fn known_outcome(url: &str) -> Option<PreviewState> {
+    if let Some(data) = LOADED.with(|m| m.borrow().get(url).cloned()) {
+        return Some(PreviewState::Loaded(data));
+    }
+    let host = host_of(url)?;
+    REFUSED_HOSTS
+        .with(|h| h.borrow().contains(&host))
+        .then_some(PreviewState::Failed)
+}
+
+/// Remember a fetched preview for the rest of the session.
+fn remember_loaded(url: &str, data: &OgData) {
+    LOADED.with(|m| m.borrow_mut().insert(url.to_string(), data.clone()));
+}
+
+/// Remember that the preview service refuses this URL's site.
+fn remember_refused(url: &str) {
+    if let Some(host) = host_of(url) {
+        REFUSED_HOSTS.with(|h| h.borrow_mut().insert(host));
+    }
+}
+
+/// Why a preview fetch failed.
+#[derive(Clone, Debug, PartialEq)]
+enum FetchError {
+    /// The preview service refused the URL (HTTP 400): its site is not on the
+    /// allow-list, so every link to that site will be refused too.
+    Refused,
+    /// Anything else: may work on a later try, so it is not remembered.
+    Other,
+}
+
+impl OgData {
+    /// Nothing to show: no title, description, image or site name.
+    fn is_blank(&self) -> bool {
+        let blank = |f: &Option<String>| f.as_deref().is_none_or(|v| v.trim().is_empty());
+        blank(&self.title)
+            && blank(&self.description)
+            && blank(&self.image)
+            && blank(&self.site_name)
+    }
+}
+
 /// Internal loading state for the preview fetch.
 #[derive(Clone, Debug, PartialEq)]
 enum PreviewState {
@@ -78,7 +161,7 @@ pub(crate) fn LinkPreview(
     // observer never attaches, so the preview is never *fetched* either.
     let prefs = use_preferences();
 
-    let state = RwSignal::new(PreviewState::Idle);
+    let state = RwSignal::new(known_outcome(&url).unwrap_or(PreviewState::Idle));
     let container_ref = NodeRef::<leptos::html::Div>::new();
     let url_for_display = url.clone();
     let url_for_fetch = url.clone();
@@ -112,8 +195,21 @@ pub(crate) fn LinkPreview(
                         let url_clone = fetch_url.clone();
                         wasm_bindgen_futures::spawn_local(async move {
                             match fetch_og_data(&url_clone).await {
-                                Ok(data) => state_sig.set(PreviewState::Loaded(data)),
-                                Err(_) => state_sig.set(PreviewState::Failed),
+                                // Nothing to show: the plain link, not an
+                                // empty frame.
+                                Ok(data) if data.is_blank() => {
+                                    state_sig.set(PreviewState::Failed);
+                                }
+                                Ok(data) => {
+                                    remember_loaded(&url_clone, &data);
+                                    state_sig.set(PreviewState::Loaded(data));
+                                }
+                                Err(e) => {
+                                    if e == FetchError::Refused {
+                                        remember_refused(&url_clone);
+                                    }
+                                    state_sig.set(PreviewState::Failed);
+                                }
                             }
                         });
                         break;
@@ -163,14 +259,14 @@ pub(crate) fn LinkPreview(
                 }
                 match state.get() {
                     PreviewState::Idle | PreviewState::Loading => {
-                        // Skeleton
+                        // Skeleton: the same fixed-height frame as the loaded card.
                         view! {
                             <div class="link-preview-card animate-pulse">
-                                <div class="skeleton h-32 w-full"></div>
-                                <div class="p-3 space-y-2">
+                                <div class="link-preview-thumb skeleton"></div>
+                                <div class="link-preview-body space-y-2">
+                                    <div class="skeleton h-3 w-1/3"></div>
                                     <div class="skeleton h-4 w-3/4"></div>
                                     <div class="skeleton h-3 w-full"></div>
-                                    <div class="skeleton h-3 w-1/2"></div>
                                 </div>
                             </div>
                         }.into_any()
@@ -199,10 +295,10 @@ pub(crate) fn LinkPreview(
                                 href=href
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                class="block link-preview-card no-underline text-inherit"
+                                class="link-preview-card no-underline text-inherit"
                             >
                                 {image.map(|src| view! {
-                                    <div class="w-full h-40 overflow-hidden bg-gray-800">
+                                    <div class="link-preview-thumb bg-gray-800">
                                         <img
                                             src=src
                                             alt=""
@@ -211,19 +307,19 @@ pub(crate) fn LinkPreview(
                                         />
                                     </div>
                                 })}
-                                <div class="p-3">
+                                <div class="link-preview-body">
                                     {(!site.is_empty()).then(|| view! {
-                                        <p class="text-xs text-gray-500 mb-1 uppercase tracking-wide">
+                                        <p class="text-xs text-gray-500 mb-1 uppercase tracking-wide truncate">
                                             {site}
                                         </p>
                                     })}
                                     {(!title.is_empty()).then(|| view! {
-                                        <h4 class="text-sm font-semibold text-white line-clamp-2 mb-1">
+                                        <h4 class="text-sm font-semibold text-white truncate mb-1">
                                             {title}
                                         </h4>
                                     })}
                                     {(!desc.is_empty()).then(|| view! {
-                                        <p class="text-xs text-gray-400 line-clamp-3">
+                                        <p class="text-xs text-gray-400 line-clamp-2">
                                             {desc}
                                         </p>
                                     })}
@@ -252,39 +348,52 @@ pub(crate) fn LinkPreview(
 }
 
 /// Fetch OG metadata from the link-preview worker's `GET /preview` endpoint.
-async fn fetch_og_data(url: &str) -> Result<OgData, String> {
+async fn fetch_og_data(url: &str) -> Result<OgData, FetchError> {
     // No endpoint configured ⇒ feature inert: report a soft failure so the card
     // falls back to the bare link rather than panicking on a missing base URL.
-    let api = preview_api().ok_or("link-preview API not configured")?;
+    let api = preview_api().ok_or(FetchError::Other)?;
     let fetch_url = format!("{}/preview?url={}", api, js_sys::encode_uri_component(url));
 
     let opts = web_sys::RequestInit::new();
     opts.set_method("GET");
 
     let request = web_sys::Request::new_with_str_and_init(&fetch_url, &opts)
-        .map_err(|e| format!("Request build error: {:?}", e))?;
+        .map_err(|_| FetchError::Other)?;
 
-    let window = web_sys::window().ok_or("No window")?;
+    let window = web_sys::window().ok_or(FetchError::Other)?;
     let resp_val = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("Fetch error: {:?}", e))?;
+        .map_err(|_| FetchError::Other)?;
 
     let resp: web_sys::Response = resp_val.unchecked_into();
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        if resp.status() != 400 {
+            return Err(FetchError::Other);
+        }
+        // A 400 is also the answer to a malformed URL or a private address;
+        // only the allow-list refusal is about the site as a whole.
+        let error = match resp.json() {
+            Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise)
+                .await
+                .ok()
+                .and_then(|body| js_sys::Reflect::get(&body, &"error".into()).ok())
+                .and_then(|v| v.as_string())
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        return Err(if is_allow_list_refusal(&error) {
+            FetchError::Refused
+        } else {
+            FetchError::Other
+        });
     }
 
-    let json_val = wasm_bindgen_futures::JsFuture::from(
-        resp.json()
-            .map_err(|e| format!("JSON parse error: {:?}", e))?,
-    )
-    .await
-    .map_err(|e| format!("JSON error: {:?}", e))?;
+    let json_val =
+        wasm_bindgen_futures::JsFuture::from(resp.json().map_err(|_| FetchError::Other)?)
+            .await
+            .map_err(|_| FetchError::Other)?;
 
-    let data: OgData = serde_wasm_bindgen::from_value(json_val)
-        .map_err(|e| format!("Deserialize error: {:?}", e))?;
-
-    Ok(data)
+    serde_wasm_bindgen::from_value(json_val).map_err(|_| FetchError::Other)
 }
 
 /// Strip HTML tags from a string (naive approach, no regex crate needed).
@@ -307,4 +416,93 @@ fn strip_tags(input: &str) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_of_reads_the_site() {
+        assert_eq!(
+            host_of("https://Example.org/a?b#c").as_deref(),
+            Some("example.org")
+        );
+        // Not a bare host name: no site is named, so no site can be blamed.
+        for odd in [
+            "http://u:p@example.org/x",
+            "https://example.org:8443/x",
+            "https://a.example\\@example.org/",
+            "https://[::1]/",
+        ] {
+            assert_eq!(host_of(odd), None, "{odd}");
+        }
+        assert_eq!(
+            host_of("https://example.org").as_deref(),
+            Some("example.org")
+        );
+        assert_eq!(host_of("ftp://example.org/"), None);
+        assert_eq!(host_of("https:///path"), None);
+    }
+
+    #[test]
+    fn only_the_allow_list_refusal_is_about_the_site() {
+        assert!(is_allow_list_refusal(
+            "URL not allowed (this site is not on the forum's preview allow-list)"
+        ));
+        assert!(!is_allow_list_refusal(
+            "URL not allowed (private or internal address)"
+        ));
+        assert!(!is_allow_list_refusal("Invalid URL"));
+        assert!(!is_allow_list_refusal(""));
+    }
+
+    #[test]
+    fn a_refusal_of_an_odd_url_does_not_blame_its_site() {
+        remember_refused("https://me@odd.test/x");
+        remember_refused("https://odd.test:8443/x");
+        assert_eq!(known_outcome("https://odd.test/a"), None);
+    }
+
+    #[test]
+    fn a_preview_with_nothing_to_show_is_blank() {
+        assert!(OgData::default().is_blank());
+        assert!(OgData {
+            url: Some("https://x.test/".into()),
+            title: Some("  ".into()),
+            ..OgData::default()
+        }
+        .is_blank());
+        assert!(!OgData {
+            site_name: Some("X".into()),
+            ..OgData::default()
+        }
+        .is_blank());
+    }
+
+    #[test]
+    fn a_loaded_preview_is_known_for_that_url_only() {
+        let data = OgData {
+            title: Some("T".into()),
+            ..OgData::default()
+        };
+        assert_eq!(known_outcome("https://loaded.test/a"), None);
+        remember_loaded("https://loaded.test/a", &data);
+        assert_eq!(
+            known_outcome("https://loaded.test/a"),
+            Some(PreviewState::Loaded(data))
+        );
+        assert_eq!(known_outcome("https://loaded.test/b"), None);
+    }
+
+    #[test]
+    fn a_refused_site_fails_every_link_to_it_at_once() {
+        assert_eq!(known_outcome("https://refused.test/a"), None);
+        remember_refused("https://refused.test/a");
+        assert_eq!(
+            known_outcome("https://REFUSED.test/other"),
+            Some(PreviewState::Failed)
+        );
+        assert_eq!(known_outcome("https://allowed.test/a"), None);
+    }
 }
