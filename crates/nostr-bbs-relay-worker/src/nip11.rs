@@ -213,8 +213,8 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
         "software": "https://github.com/DreamLab-AI/nostr-rust-forum",
         "version": env!("CARGO_PKG_VERSION"),
         "limitation": {
-            "max_message_length": 65536,
-            "max_content_length": 65536,
+            "max_message_length": MAX_MESSAGE_LENGTH,
+            "max_content_length": MAX_CONTENT_LENGTH,
             "max_event_tags": 2000,
             "max_subscriptions": 20,
             "max_filters": 10,
@@ -307,9 +307,39 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
     info
 }
 
+/// Largest WebSocket frame the relay reads, in bytes (NIP-11
+/// `max_message_length`). A longer frame is refused before it is parsed.
+///
+/// It is above [`MAX_CONTENT_LENGTH`] plus [`MAX_TAGS_SIZE`] so that a
+/// full-size event fits, and so that a large `REQ` (many authors or ids) is
+/// not refused. The content limit counts decoded bytes and the frame carries
+/// escaped ones, so content near the limit that is mostly quotes, backslashes
+/// or newlines can still be refused here; base64 payloads never escape.
+pub(crate) const MAX_MESSAGE_LENGTH: usize = 128 * 1024;
+
+/// Largest event content the relay stores, in bytes (NIP-11
+/// `max_content_length`).
+pub(crate) const MAX_CONTENT_LENGTH: usize = 64 * 1024;
+
+/// Largest tag set the relay stores, in bytes, serialised as the `tags`
+/// column holds it. With [`MAX_CONTENT_LENGTH`] this bounds a stored row,
+/// which is what every later read pays for. The largest tag set on the live
+/// relay when this was set was 484 bytes.
+pub(crate) const MAX_TAGS_SIZE: usize = 16 * 1024;
+
+// The largest acceptable event fits in one frame, with room for its envelope.
+const _: () = assert!(MAX_MESSAGE_LENGTH > MAX_CONTENT_LENGTH + MAX_TAGS_SIZE + 1024);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The advert names the limits the relay enforces, not separate numbers.
+    #[test]
+    fn the_size_limits_are_the_enforced_ones() {
+        assert_eq!(MAX_MESSAGE_LENGTH, 131_072);
+        assert_eq!(MAX_CONTENT_LENGTH, 65_536);
+    }
 
     #[test]
     fn nip_29_is_not_advertised() {

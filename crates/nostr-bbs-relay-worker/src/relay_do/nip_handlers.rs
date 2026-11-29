@@ -38,12 +38,38 @@ use nostr_bbs_core::KIND_CALENDAR_RSVP;
 // Security limits
 // ---------------------------------------------------------------------------
 
-const MAX_CONTENT_SIZE: usize = 64 * 1024;
+const MAX_CONTENT_SIZE: usize = crate::nip11::MAX_CONTENT_LENGTH;
 const MAX_REGISTRATION_CONTENT_SIZE: usize = 8 * 1024;
 const MAX_TAG_COUNT: usize = 2000;
 const MAX_TAG_VALUE_SIZE: usize = 1024;
 const MAX_TIMESTAMP_DRIFT: u64 = nostr_bbs_core::event::MAX_CREATED_AT_DRIFT_SECS;
 const MAX_SUBSCRIPTIONS: usize = 20;
+
+/// NOTICE text for a frame longer than `max_message_length`.
+pub(crate) const FRAME_TOO_LONG: &str = "invalid: message too long";
+
+/// OK-false text for an event whose tags exceed [`crate::nip11::MAX_TAGS_SIZE`].
+pub(crate) const TAGS_TOO_LARGE: &str = "invalid: tags too large";
+
+/// Whether a frame of `len` bytes is refused unread.
+pub(crate) fn frame_too_long(len: usize) -> bool {
+    len > crate::nip11::MAX_MESSAGE_LENGTH
+}
+
+/// The bytes an event's tags cost to store and to read back: serialised
+/// exactly as `save_event` writes the `tags` column.
+///
+/// The per-value and per-count tag limits do not bound this on their own: a
+/// tag may carry any number of values, so 2000 tags of 1 KiB values was never
+/// a ceiling. The frame is already bounded, so this allocation is too.
+pub(crate) fn tags_size(event: &NostrEvent) -> usize {
+    serde_json::to_string(&event.tags).map_or(usize::MAX, |s| s.len())
+}
+
+/// Whether an event is refused for the stored size of its tags.
+pub(crate) fn tags_too_large(event: &NostrEvent) -> bool {
+    tags_size(event) > crate::nip11::MAX_TAGS_SIZE
+}
 
 /// Whether a REQ must be refused for the per-session subscription cap. A REQ
 /// reusing an id the session already holds REPLACES that subscription
@@ -1101,6 +1127,12 @@ impl NostrRelayDO {
         // Rate limit
         if !self.check_rate_limit(ip) {
             Self::send_notice(ws, "rate limit exceeded");
+            return;
+        }
+
+        // Bound the stored row before anything reads the tags.
+        if tags_too_large(&event) {
+            Self::send_ok(ws, &event.id, false, TAGS_TOO_LARGE);
             return;
         }
 
@@ -10079,5 +10111,100 @@ mod channel_pin_gate_tests {
             channel_known_rejection(&Err(TargetLookupError::Unavailable)),
             Some("error: channel lookup failed, try again")
         );
+    }
+}
+
+#[cfg(test)]
+mod size_limit_tests {
+    use super::*;
+    use crate::nip11::{MAX_CONTENT_LENGTH, MAX_MESSAGE_LENGTH, MAX_TAGS_SIZE};
+
+    fn ev(content: String, tags: Vec<Vec<String>>) -> NostrEvent {
+        NostrEvent {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1_700_000_000,
+            kind: 42,
+            tags,
+            content,
+            sig: "c".repeat(128),
+        }
+    }
+
+    #[test]
+    fn a_frame_is_refused_only_past_the_advertised_length() {
+        assert!(!frame_too_long(0));
+        assert!(!frame_too_long(MAX_MESSAGE_LENGTH));
+        assert!(frame_too_long(MAX_MESSAGE_LENGTH + 1));
+    }
+
+    #[test]
+    fn tags_size_is_the_stored_column() {
+        let e = ev("hello".into(), vec![vec!["e".into(), "x".repeat(64)]]);
+        assert_eq!(tags_size(&e), serde_json::to_string(&e.tags).unwrap().len());
+        assert_eq!(tags_size(&ev(String::new(), vec![])), 2);
+    }
+
+    /// Content is not part of this limit: a post at the full content length
+    /// with ordinary tags is as acceptable as it was before.
+    #[test]
+    fn a_full_length_post_with_ordinary_tags_is_accepted() {
+        let e = ev(
+            "x".repeat(MAX_CONTENT_LENGTH),
+            vec![
+                vec!["e".into(), "1".repeat(64), String::new(), "root".into()],
+                vec!["e".into(), "3".repeat(64), String::new(), "reply".into()],
+                vec!["p".into(), "2".repeat(64)],
+            ],
+        );
+        assert!(!tags_too_large(&e));
+    }
+
+    /// The gap this closes: every value is within the 1 KiB per-value limit
+    /// and there is one tag, yet many values in it made a row of any size.
+    #[test]
+    fn many_values_in_one_tag_are_refused() {
+        let mut tag = vec!["e".to_string(), "1".repeat(64)];
+        tag.extend(std::iter::repeat_n("y".repeat(1024), 20));
+        let e = ev("hi".into(), vec![tag]);
+        assert!(e.tags.len() < MAX_TAG_COUNT);
+        assert!(e.tags[0].iter().all(|v| v.len() <= MAX_TAG_VALUE_SIZE));
+        assert!(tags_too_large(&e));
+    }
+
+    /// 200 mentions is far more than any stored event carries and still fits;
+    /// the full legal count of tags does not.
+    #[test]
+    fn a_long_mention_list_fits_and_the_maximum_tag_count_does_not() {
+        let p_tags = |n: usize| -> Vec<Vec<String>> {
+            (0..n)
+                .map(|_| vec!["p".to_string(), "1".repeat(64)])
+                .collect()
+        };
+        assert!(!tags_too_large(&ev(String::new(), p_tags(200))));
+        assert!(tags_too_large(&ev(String::new(), p_tags(MAX_TAG_COUNT))));
+    }
+
+    #[test]
+    fn the_limit_is_exact() {
+        // `[["<n bytes>"]]` is n + 6 bytes.
+        let at = ev(String::new(), vec![vec!["x".repeat(MAX_TAGS_SIZE - 6)]]);
+        assert_eq!(tags_size(&at), MAX_TAGS_SIZE);
+        assert!(!tags_too_large(&at));
+        let over = ev(String::new(), vec![vec!["x".repeat(MAX_TAGS_SIZE - 5)]]);
+        assert!(tags_too_large(&over));
+    }
+
+    /// The largest acceptable event must fit in one frame once wrapped as
+    /// `["EVENT", {...}]`, or the limits would contradict each other.
+    #[test]
+    fn the_largest_event_fits_in_a_frame() {
+        let e = ev(
+            "x".repeat(MAX_CONTENT_LENGTH),
+            vec![vec!["x".repeat(MAX_TAGS_SIZE - 6)]],
+        );
+        assert!(!tags_too_large(&e));
+        let frame = serde_json::to_string(&serde_json::json!(["EVENT", e])).unwrap();
+        assert!(!frame_too_long(frame.len()));
     }
 }

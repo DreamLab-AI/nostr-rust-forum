@@ -18,6 +18,20 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Relay: message and tag size limits are enforced (2026-11-29)
+
+Found by the security review of the thread-pages relay work. Not yet deployed at the time of writing.
+
+- **Frame length.** A WebSocket frame over 131,072 bytes is refused with `NOTICE invalid: message too long` before it
+  is parsed. NIP-11 `max_message_length` advertised 65,536 and nothing enforced it; it now advertises the enforced
+  figure.
+- **Tag size.** An event whose tags serialise to more than 16 KiB is refused with `OK false invalid: tags too large`.
+  The existing limits (2000 tags, 1 KiB per value) did not bound a tag set, because a tag may carry any number of
+  values; one accepted event could reach the platform frame limit, and every later read of it paid for that. The
+  largest tag set stored on the DreamLab relay was 484 bytes.
+- **Unchanged.** The content limit stays 64 KiB (8 KiB for kinds 0 and 9024). Stored events are not re-checked.
+- **Not covered.** A `REQ` answer has no byte budget: up to 1000 rows of about 80 KiB each can still be asked for.
+
 ### Forum client: subscribe to topics, subscribed-topics panel (2026-11-28)
 
 Built on the client-core subscriptions store below. Not seen in a browser.
