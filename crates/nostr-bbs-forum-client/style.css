@@ -507,6 +507,26 @@ select:focus {
     background: rgba(31, 41, 55, 0.4);
     transition: border-color 0.2s ease, box-shadow 0.2s ease;
     max-width: 480px;
+    /* One fixed height while loading and once loaded, so a preview arriving
+       never moves the posts below it. */
+    display: flex;
+    height: 112px;
+}
+
+.link-preview-thumb {
+    flex: 0 0 112px;
+    width: 112px;
+    height: 112px;
+    overflow: hidden;
+}
+
+.link-preview-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
 }
 
 .link-preview-card:hover {
