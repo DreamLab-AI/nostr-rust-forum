@@ -309,8 +309,22 @@ pub fn AsciiImg(
 }
 
 /// The art face of an image: the injected fragment, a loading line, or a
-/// placeholder (with the forum link when `forum_href` is given).
+/// placeholder (with the forum link when `forum_href` is given), always in
+/// the same `.ascii-img-box`. In a post the box has one fixed height
+/// (`assets/bbs.css`), so the picture takes the same room while it loads,
+/// once it has loaded and when it fails, and the thread never moves.
 fn art_body(
+    state: AsciiState,
+    name: &str,
+    protected_why: &'static str,
+    forum_href: Option<String>,
+) -> AnyView {
+    let face = art_face(state, name, protected_why, forum_href);
+    view! { <div class="ascii-img-box">{face}</div> }.into_any()
+}
+
+/// What [`art_body`] puts in its box.
+fn art_face(
     state: AsciiState,
     name: &str,
     protected_why: &'static str,
@@ -552,14 +566,23 @@ fn ImageToggle(
                         art_for_links.get(),
                         AsciiState::Protected | AsciiState::Error
                     );
-                    let forum = forum_href.clone().filter(|_| placeholder && face.get() == Face::Art);
+                    // Laid out on the art face whenever there is a forum
+                    // link, shown only when the art failed: its appearing
+                    // after a failed load moves nothing below.
+                    let forum = forum_href.clone().filter(|_| face.get() == Face::Art);
                     let full = match (face.get(), orig.get()) {
                         (Face::Original, OriginalState::Ready(u)) => Some(u),
                         _ => None,
                     };
                     (forum.is_some() || full.is_some()).then(|| view! {
                         <div class="bbs-img-links">
-                            {forum.map(|href| view! { <a href=href rel="noopener">"Open in forum ↗"</a> })}
+                            {forum.map(|href| view! {
+                                <a
+                                    href=href
+                                    rel="noopener"
+                                    class:bbs-hidden-keep-space=!placeholder
+                                >"Open in forum ↗"</a>
+                            })}
                             {full.map(|href| view! {
                                 <a href=href target="_blank" rel="noopener noreferrer">
                                     "Open full size ↗"

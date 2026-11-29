@@ -5,9 +5,11 @@
 //! - a board lists its TOPICS (kind-42 roots, from the channel window plus
 //!   the section's root list), newest activity first, with the relay's
 //!   exact reply count and last poster; a reply is never listed as a topic
-//! - a thread shows the topic's root and replies oldest first from the
-//!   topic's own paged list, lands at the newest post (or a linked one) and
-//!   pages older replies on request
+//! - a thread shows one numbered page of 25 posts (the root is post #1),
+//!   asked of the relay once per navigation and painted once, with a pager
+//!   (`[<<] [<] Page 3 of 9 [>] [>>]`, keys `n p N P`); it opens at a linked
+//!   post, a named page, the first unread post, else the last page
+//!   ([`thread_pages`](crate::views::thread_pages))
 //! - NIP-28 kind-42 topics/replies + NIP-22 kind-1111 comments
 //! - End-to-end encrypted zones (ADR-2016/2017) via shared `ZoneKeyStore` / `ZoneWriter`
 //! - Markdown rendering + on-theme phosphor `AsciiImg`, tap for the original picture
@@ -22,6 +24,7 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::RelayConnection;
+use nostr_bbs_client_core::stores::channels::OwnReply;
 use nostr_bbs_client_core::stores::channels::{
     roots_key, topic_key, use_channel_store, ChannelStore,
 };
@@ -30,17 +33,19 @@ use nostr_bbs_client_core::stores::mute::use_mute_store;
 use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
 use nostr_bbs_client_core::stores::reactions::use_reaction_store;
 use nostr_bbs_client_core::stores::read_position::use_read_positions;
+use nostr_bbs_client_core::stores::thread_subs::use_thread_subs;
+use nostr_bbs_client_core::stores::topic_read::{read_mark_for, use_topic_read};
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
+use nostr_bbs_client_core::topics::pages::{scroll_target, PageCard, PageSelector, TopicPageState};
 use nostr_bbs_client_core::topics::section_stats::{fold_section_stats, freeze_ready};
 use nostr_bbs_client_core::topics::{
-    board_events, classify_topics, edit_tags, find_topic_root, first_paint_ready, history_settled,
-    landing_target, latest_post, latest_version, post_anchor_id, sealed_aliases, thread_events,
-    thread_replies, topic_reply_tags, topic_root_tags, topic_title, updated_accessible_name,
-    updated_label, with_topic_stats, BoardInputs, FrozenBoard, Landing, ReplyView, TopicSummary,
-    FIRST_PAINT_TIMEOUT_MS, FREEZE_CAP_MS,
+    board_events, classify_topics, edit_tags, find_held, find_topic_root, first_paint_ready,
+    latest_post, latest_version, post_anchor_id, sealed_aliases, topic_reply_tags, topic_root_tags,
+    topic_title, updated_accessible_name, updated_label, with_topic_stats, BoardInputs,
+    FrozenBoard, ReplyView, TopicSummary, FIRST_PAINT_TIMEOUT_MS, FREEZE_CAP_MS,
 };
-use nostr_bbs_client_core::utils::lookup::zone_is_gated;
+use nostr_bbs_client_core::utils::lookup::{deadline_for, key_state_memo, zone_is_gated};
 use nostr_bbs_client_core::utils::scroll_anchor;
 use nostr_bbs_client_core::utils::{format_relative_time, set_timeout_once, shorten_pubkey};
 use nostr_bbs_client_core::zone_crypto::store::{
@@ -53,10 +58,13 @@ use crate::ascii_img::{extract_image_urls, is_protected_media, AsciiImg};
 use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
 use crate::config::BbsConfig;
 use crate::router::{use_router, Route};
-use crate::subs::{
-    newest_shown, read_marker_ids, row_key, RowKey, RowSubs, SubsAnnouncer, SubsRowFrame,
-};
+use crate::subs::{read_marker_ids, row_key, RowKey, RowSubs, SubsAnnouncer, SubsRowFrame};
 use crate::views::bookmarks::{is_bookmarked, toggle_bookmark, BookmarkItem};
+use crate::views::thread_pages::{
+    address_after_answer, failure_text, focus_retry, last_page_target, needs_request,
+    new_replies_label, open_selector, page_route, pager_key, reply_count, route_with_nav,
+    AddressWrite, FocusRetry, Opened, Pager, PagerStep, PaintState, ThreadNav,
+};
 
 const BUILTIN_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉", "👀", "💯", "🙌"];
 
@@ -123,7 +131,7 @@ fn replies_label(n: u32) -> String {
     format!("{n} repl{}", if n == 1 { "y" } else { "ies" })
 }
 
-/// The content pane, for scroll anchoring and landing.
+/// The content pane, for scroll anchoring and the scroll after paint.
 fn main_pane() -> Option<web_sys::HtmlElement> {
     use wasm_bindgen::JsCast;
     web_sys::window()?
@@ -727,6 +735,7 @@ fn TopicRow(
         channel_id,
         root_id,
         focus: None,
+        page: None,
     });
     view! {
         <SubsRowFrame subs=subs root=frame_root channel=frame_channel>
@@ -791,53 +800,109 @@ fn TopicRow(
     }
 }
 
-/// Scroll the landing into place inside the content pane: a focus target is
-/// centred (and outlined once when `flash`); otherwise the pane goes to the
-/// very bottom, where the newest post sits above the reply composer.
-fn pin_landing(target: &str, is_focus: bool, flash: bool) {
+/// DOM id of the thread container (the `data-topic-page` hook).
+const THREAD_ID: &str = "bbs-thread";
+
+/// Scroll a freshly painted page once: to post `target` (centred, and
+/// outlined once when `flash`, a linked post), else the content pane to its
+/// top, where the page's top pager sits.
+fn scroll_after_paint(target: Option<&str>, flash: bool) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
-    if is_focus {
-        let Some(el) = doc.get_element_by_id(&post_anchor_id(target)) else {
-            return;
-        };
-        let opts = web_sys::ScrollIntoViewOptions::new();
-        opts.set_block(web_sys::ScrollLogicalPosition::Center);
-        el.scroll_into_view_with_scroll_into_view_options(&opts);
-        if flash {
-            let cl = el.class_list();
-            let _ = cl.add_1("bbs-post-focus");
-            set_timeout_once(
-                move || {
-                    let _ = cl.remove_1("bbs-post-focus");
-                },
-                2_500,
-            );
+    let el = target.and_then(|t| doc.get_element_by_id(&post_anchor_id(t)));
+    let Some(el) = el else {
+        if let Some(pane) = main_pane() {
+            pane.set_scroll_top(0);
         }
         return;
+    };
+    let opts = web_sys::ScrollIntoViewOptions::new();
+    opts.set_block(web_sys::ScrollLogicalPosition::Center);
+    el.scroll_into_view_with_scroll_into_view_options(&opts);
+    if flash {
+        let cl = el.class_list();
+        let _ = cl.add_1("bbs-post-focus");
+        set_timeout_once(
+            move || {
+                let _ = cl.remove_1("bbs-post-focus");
+            },
+            2_500,
+        );
     }
-    if let Some(pane) = doc.get_element_by_id(MAIN_PANE_ID) {
-        pane.set_scroll_top(pane.scroll_height());
+}
+
+/// What else on the screen may own a key press, captured while the thread
+/// view is set up: a key handler has no reactive owner to look contexts up
+/// from.
+#[derive(Clone, Copy)]
+struct KeyOwners {
+    prefs: Option<crate::prefs::BbsPrefs>,
+    search: Option<crate::shell::SearchPaletteState>,
+    subs_panel: Option<nostr_bbs_client_core::stores::subs_panel::SubsPanel>,
+}
+
+impl KeyOwners {
+    /// The contexts, from the current owner.
+    fn capture() -> Self {
+        Self {
+            prefs: use_context(),
+            search: use_context(),
+            subs_panel: use_context(),
+        }
+    }
+
+    /// Whether a key press belongs to something else: a focused text
+    /// control, the command bar or search, or the phone's subscriptions
+    /// drawer. The shell's global keys yield to the same things.
+    fn elsewhere(self) -> bool {
+        let cmd_open = self
+            .prefs
+            .is_some_and(|p| p.cmd_open.try_get_untracked().unwrap_or(false));
+        let search_open = self
+            .search
+            .is_some_and(|s| s.open.try_get_untracked().unwrap_or(false));
+        let drawer = self
+            .subs_panel
+            .is_some_and(|p| p.is_mobile() && p.is_open());
+        if cmd_open || search_open || drawer {
+            return true;
+        }
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .is_some_and(|el| {
+                let tag = el.tag_name();
+                ["input", "textarea", "select"]
+                    .iter()
+                    .any(|t| tag.eq_ignore_ascii_case(t))
+            })
     }
 }
 
 /// Threaded conversation view (`#/z/<zone>/b/<channel_id>/t/<root_id>`,
-/// `…/p/<focus>` for a linked post), as the forum's thread page shows it:
-/// the topic's root and replies oldest first, from the topic's own paged
-/// list, landing at the newest post (or `focus`).
+/// `?page=N` for a page, `…/p/<focus>` for a linked post): one numbered
+/// page of the topic, 25 posts, the root being post #1 on page 1.
+///
+/// The page is asked for once per navigation (client-core
+/// `ChannelStore::open_topic_page`) and paints once: the root, the page's
+/// body, its reactions and its decryptions are all in. With no page named
+/// it opens at the reader's first unread post, else on the last page, and
+/// the address then names the page shown, so Back and reload return to it.
+/// It scrolls once after paint, to a linked post or the first unread one.
+/// Live replies join only the last page; elsewhere a marker offers them.
 #[component]
-pub fn ThreadView(
-    zone: String,
-    channel_id: String,
-    root_id: String,
-    focus: Option<String>,
-) -> impl IntoView {
+pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl IntoView {
     let router = use_router();
     let relay = expect_context::<RelayConnection>();
     let channels = use_channel_store();
     let mute = use_mute_store();
     let read_pos = use_read_positions();
+    let auth = use_auth();
+    let toasts = use_toasts();
+    let topic_read = use_topic_read();
+    let thread_subs = use_thread_subs();
+    let zk_store = try_use_zone_key_store();
 
     let zones = load_zones();
     let resolved_zone = resolve_zone_param(&zone, &zones).cloned();
@@ -848,54 +913,66 @@ pub fn ThreadView(
     let is_enc = encryption_enabled() && resolved_zone.as_ref().is_some_and(|z| z.encrypted);
     let gated = zone_is_gated(&zone, &zones);
     let cid = StoredValue::new(channel_id.clone());
-    let wanted_root = StoredValue::new(root_id.to_lowercase());
+    // The id the page is opened, read and closed under: the route's.
+    let root_key = StoredValue::new(root_id.to_lowercase());
 
     {
         let relay = relay.clone();
         Effect::new(move |_| channels.ensure_subscribed(&relay, &cid.get_value()));
     }
 
-    // The topic's own paged list (`topic:<root>`, paged by `#e:[root]`),
-    // once the root is known; live posts still arrive in the channel list.
-    let topic_list = RwSignal::new(None::<String>);
-    // `Signal::derive` (not `Memo`): `NostrEvent` is not `PartialEq`.
-    let events = Signal::derive(move || {
-        let cid = cid.get_value();
-        let channel = channels.list_events(&cid);
-        let roots = channels.list_events(&roots_key(&cid));
-        let topic = topic_list.get().map(|key| {
-            (
-                channels.list_events(&key),
-                channels.history_cursor(&key).newer_from,
-            )
-        });
-        thread_events(&channel, &roots, topic)
+    // Where the route points inside this topic. A route of another screen
+    // (the view is about to go) keeps the last value, so it never opens a
+    // page.
+    let nav = Memo::new(move |prev: Option<&ThreadNav>| {
+        let root = root_key.try_get_value().unwrap_or_default();
+        router
+            .route
+            .with(|r| ThreadNav::of(r, &root))
+            .or_else(|| prev.cloned())
+            .unwrap_or_default()
     });
 
-    // The root, once seen, is kept: paging towards newer replies evicts the
-    // oldest messages, and a root is usually its topic's oldest.
+    // The root, from the channel's window, the section's root list or the
+    // page itself (page 1 lists it). Once seen it is kept: a later page's
+    // body does not carry it, and replies and edits are tagged with it.
     let pinned_root = StoredValue::new(None::<NostrEvent>);
     let topic_root = Signal::derive(move || {
-        let want = wanted_root.get_value();
-        let found = events.with(|evs| {
-            find_topic_root(evs, &cid.get_value(), |id| id.eq_ignore_ascii_case(&want))
+        let want = root_key.try_get_value().unwrap_or_default();
+        let cid = cid.try_get_value().unwrap_or_default();
+        let found = channels.channel_messages.with(|m| {
+            [cid.clone(), roots_key(&cid), topic_key(&want)]
+                .iter()
+                .find_map(|key| {
+                    m.get(key).and_then(|evs| {
+                        find_topic_root(evs, &cid, |id| id.eq_ignore_ascii_case(&want))
+                    })
+                })
         });
         match found {
             Some(root) => {
-                pinned_root.set_value(Some(root.clone()));
+                let _ = pinned_root.try_set_value(Some(root.clone()));
                 Some(root)
             }
-            None => pinned_root.get_value(),
+            None => pinned_root.try_get_value().flatten(),
         }
     });
+
+    // The reader's retries (of a failed page, or of the newest posts).
+    let attempt = RwSignal::new(0u32);
+    // The reader's own reply whose acceptance asked for another page, until
+    // that page's answer arrives: its address is then a new history entry.
+    let own_reply_moved = StoredValue::new(None::<String>);
 
     // A root not loaded yet: ask the section's root list once the history
     // answer counts, then the root itself by id (a sealed root by the inner
     // id its envelope names).
     {
         let relay = relay.clone();
-        let fetched = StoredValue::new(false);
+        // The retry it was last fetched for: a retry fetches it again.
+        let fetched = StoredValue::new(None::<u32>);
         Effect::new(move |_| {
+            let attempt = attempt.get();
             if topic_root.with(Option::is_some) {
                 return;
             }
@@ -904,45 +981,276 @@ pub fn ThreadView(
                 return;
             }
             channels.request_topic_roots(&relay, &cid, gated);
-            if !fetched.get_value() {
-                fetched.set_value(true);
-                channels.fetch_by_id(&relay, &wanted_root.get_value());
+            if fetched.get_value() != Some(attempt) {
+                fetched.set_value(Some(attempt));
+                channels.fetch_by_id(&relay, &root_key.get_value());
             }
         });
     }
 
-    // Start the topic's own list once its root is known: register it, load
-    // its newest page and ask the relay for its true reply count.
+    // The lookup deadline (client-core `LOOKUP_DEADLINE_MS`), re-armed by a
+    // retry. Zone keys still arriving hold the paint until it, so an
+    // encrypted page does not swap placeholders for posts under the reader;
+    // a root still missing at it fails the page, on any page number.
+    let deadline = deadline_for(move || {
+        (
+            root_key.try_get_value().unwrap_or_default(),
+            attempt.try_get().unwrap_or_default(),
+        )
+    });
+    let root_missing = Memo::new(move |_| deadline.get() && topic_root.with(Option::is_none));
+    let auth_pubkey = auth.pubkey();
+    let keys = key_state_memo(
+        move || is_enc && zk_store.is_some(),
+        move |now| zk_store.and_then(|z| z.key_phase_for(auth_pubkey.get().as_deref(), now)),
+        deadline,
+    );
+
+    // The ids the topic's read marks live under: the route's and the root's
+    // own (a sealed root opens under its original).
+    let read_ids = move || {
+        let own = topic_root
+            .try_with_untracked(|r| r.as_ref().map(|r| r.id.to_ascii_lowercase()))
+            .flatten();
+        read_marker_ids(root_key.try_get_value(), own)
+    };
+
+    // -- One page request per navigation ------------------------------------
+    //
+    // Tracks only the navigation, the reader's retry, a focus retry and
+    // sign-in: never the traffic. The read mark the landing used is kept
+    // for the scroll, as the page marks itself read once painted.
+    // A linked post the relay did not find, and the post asked for in its
+    // place: keyed by the linked id, so writing the page into the address
+    // keeps it (and it is tried once per link, not once per address).
+    let focus_override = RwSignal::new(None::<(String, String)>);
+    let opened = StoredValue::new(None::<Opened>);
+    let open_mark = StoredValue::new(None::<u64>);
     {
         let relay = relay.clone();
+        let signed_in = auth.is_authenticated();
+        let auth_ready = auth.is_ready();
         Effect::new(move |_| {
-            let Some(root) = topic_root.get() else {
+            // A gated topic waits for the session to be restored (a NIP-07
+            // extension can inject after load), so a reload does not ask
+            // signed out, fail, and ask again.
+            if gated && !auth_ready.get() {
                 return;
+            }
+            let nav = nav.get();
+            let linked = nav.focus.as_deref().map(str::to_lowercase);
+            let focus_over = focus_override.with(|o| {
+                o.as_ref()
+                    .filter(|(at, _)| Some(at) == linked.as_ref())
+                    .map(|(_, post)| post.clone())
+            });
+            let next = Opened {
+                nav: nav.clone(),
+                attempt: attempt.get(),
+                focus_override: focus_over.clone(),
+                wait_auth: gated && signed_in.get(),
             };
-            let cid = cid.get_value();
-            let key = channels.register_topic(&cid, &root.id);
-            if topic_list.get_untracked().as_deref() != Some(key.as_str()) {
-                topic_list.set(Some(key.clone()));
+            let root = root_key.get_value();
+            let shown =
+                untrack(|| channels.topic_page_state(&root)).and_then(|s| s.page().map(|p| p.page));
+            let prev = opened.get_value();
+            opened.set_value(Some(next.clone()));
+            if !needs_request(prev.as_ref(), &next, shown) {
+                return;
             }
-            let cursor = channels.history_cursor(&key);
-            if !cursor.started && !cursor.loading {
-                channels.reload_newest(&relay, &key, vec![root.id.to_lowercase()], gated);
+            // A new request: an own reply still waiting for its page is
+            // superseded and must not make the next settle a push.
+            own_reply_moved.set_value(None);
+            let marks: Vec<Option<u64>> = untrack(|| {
+                read_ids()
+                    .iter()
+                    .map(|id| read_mark_for(Some(&thread_subs), &topic_read, id))
+                    .collect()
+            });
+            open_mark.set_value(marks.iter().flatten().copied().max());
+            let sel = match focus_over {
+                Some(post) => PageSelector::Focus(post),
+                None => open_selector(&nav, &marks),
+            };
+            channels.open_topic_page(&relay, &cid.get_value(), &root, sel, next.wait_auth);
+        });
+    }
+    {
+        let root = root_key.get_value();
+        // Not while the address still shows this topic: the page was not
+        // left (a view of the same topic may already have opened it again).
+        on_cleanup(move || {
+            let still_here = router
+                .route
+                .try_with_untracked(|r| ThreadNav::of(r, &root).is_some())
+                .unwrap_or(false);
+            if !still_here {
+                channels.close_topic_page(&root);
             }
-            channels.request_total_of(&relay, &key, &root.id.to_lowercase());
         });
     }
 
-    // Replies oldest first, each at its author's latest edit, quotes
-    // resolved (client-core, as the forum's thread page).
-    let replies = Memo::new(move |_| {
-        let Some(root) = topic_root.get() else {
-            return Vec::<ReplyView>::new();
-        };
-        events.with(|evs| thread_replies(&root, evs))
+    let page_state = Memo::new(move |_| channels.topic_page_state(&root_key.get_value()));
+    let fallback = Memo::new(move |_| {
+        channels
+            .topic_page_fallback(&root_key.get_value())
+            .is_some()
     });
-    let root_view = Memo::new(move |_| {
+    let answered =
+        Memo::new(move |_| page_state.with(|s| s.as_ref().and_then(|s| s.page().cloned())));
+    // The paint gate: the store's (body, reactions, decryptions) and the
+    // root, which heads page 1 and tags every reply.
+    let ready = Memo::new(move |_| {
+        channels.topic_page_ready_for(&root_key.get_value(), keys.get())
+            && topic_root.with(Option::is_some)
+    });
+    let paint = Memo::new(move |_| {
+        PaintState::of(page_state.get().as_ref(), ready.get(), root_missing.get())
+    });
+    let pager = Memo::new(move |_| {
+        if !ready.get() {
+            return None;
+        }
+        answered.with(|p| {
+            p.as_ref()
+                .and_then(|p| Pager::for_page(p.page, p.pages, fallback.get()))
+        })
+    });
+    let new_elsewhere = Memo::new(move |_| channels.topic_new_elsewhere(&root_key.get_value()));
+    let appended = Memo::new(move |_| channels.topic_live_tail(&root_key.get_value()).len());
+
+    // A failed request ends any own reply waiting for its page.
+    Effect::new(move |_| {
+        if page_state.with(|s| matches!(s, Some(TopicPageState::Failed(_)))) {
+            own_reply_moved.set_value(None);
+        }
+    });
+
+    // The address names the page shown (in place of the current entry), so
+    // Back and reload return to it rather than re-running the landing. The
+    // page the reader's own reply moved to is a new entry instead.
+    Effect::new(move |_| {
+        let Some(page) = answered.get() else {
+            return;
+        };
+        if fallback.get() {
+            own_reply_moved.set_value(None);
+            return;
+        }
+        // Only the answer to the current navigation's own request: between
+        // a page change and its request, the old answer is still held.
+        let current_nav = nav.get_untracked();
+        if opened.with_value(|o| o.as_ref().map(|o| &o.nav) != Some(&current_nav)) {
+            return;
+        }
+        let current = router.route.get_untracked();
+        if ThreadNav::of(&current, &root_key.get_value()).is_none() {
+            return;
+        }
+        let own = own_reply_moved.get_value();
+        let write = address_after_answer(
+            &current_nav,
+            page.page,
+            page.focus.as_deref(),
+            own.as_deref(),
+        );
+        match write {
+            AddressWrite::Keep => {}
+            AddressWrite::Replace(next) => {
+                if let Some(route) = route_with_nav(&current, next) {
+                    router.replace(route);
+                }
+            }
+            AddressWrite::Push(next) => {
+                own_reply_moved.set_value(None);
+                // The page is already shown: the pushed address is what was
+                // opened, so it sends nothing.
+                opened.update_value(|o| {
+                    if let Some(o) = o {
+                        o.nav = next.clone();
+                        o.focus_override = None;
+                    }
+                });
+                if let Some(route) = route_with_nav(&current, next) {
+                    router.go(route);
+                }
+            }
+        }
+    });
+
+    // A linked post the relay did not find (a comment or a depth-1 answer,
+    // which it does not count): ask once more for its parent's page.
+    {
+        let relay = relay.clone();
+        let fetched = StoredValue::new(None::<String>);
+        let gave_up = StoredValue::new(None::<String>);
+        Effect::new(move |_| {
+            let nav = nav.get();
+            let Some(focus) = nav.focus.as_deref().map(str::to_lowercase) else {
+                return;
+            };
+            if focus_override.with(|o| o.as_ref().is_some_and(|(at, _)| *at == focus)) {
+                return;
+            }
+            // Only the answer to this navigation's own request decides.
+            if opened.with_value(|o| o.as_ref().map(|o| &o.nav) != Some(&nav)) {
+                return;
+            }
+            let Some(page) = answered.get() else {
+                return;
+            };
+            if fallback.get() || page.focus.is_some() {
+                return;
+            }
+            let cid = cid.get_value();
+            let held = channels
+                .channel_messages
+                .with(|m| find_held(&focus, m).cloned());
+            match focus_retry(&focus, held.as_ref(), &cid, &page.keys) {
+                FocusRetry::Wait => {
+                    if fetched.get_value().as_deref() != Some(focus.as_str()) {
+                        fetched.set_value(Some(focus.clone()));
+                        channels.fetch_by_id(&relay, &focus);
+                    }
+                }
+                FocusRetry::Retry(post) => focus_override.set(Some((focus, post))),
+                FocusRetry::GiveUp => {
+                    if gave_up.get_value().as_deref() != Some(focus.as_str()) {
+                        gave_up.set_value(Some(focus));
+                        toasts.show(
+                            "The linked post was not found in this topic: showing its latest page",
+                            ToastVariant::Info,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // The page's cards, once it may paint. The root is not a card.
+    let cards = Memo::new(move |_| {
+        if !ready.get() {
+            return Vec::new();
+        }
+        let Some(root) = topic_root.get() else {
+            return Vec::new();
+        };
+        channels
+            .topic_page_view(&root_key.get_value())
+            .map(|view| view.cards(&root))
+            .unwrap_or_default()
+    });
+    // The root at its author's latest edit (the page body carries the root's
+    // edits on every page). While a page loads it keeps what it showed.
+    let root_view = Memo::new(move |prev: Option<&Option<ReplyView>>| {
         let root = topic_root.get()?;
-        let (content, created_at, edited) = events.with(|evs| latest_version(&root, evs));
+        let page_events = channels.list_events(&topic_key(&root_key.get_value()));
+        if page_events.is_empty() {
+            if let Some(Some(shown)) = prev {
+                return Some(shown.clone());
+            }
+        }
+        let (content, created_at, edited) = latest_version(&root, &page_events);
         Some(ReplyView {
             id: root.id.clone(),
             pubkey: root.pubkey.clone(),
@@ -954,181 +1262,135 @@ pub fn ThreadView(
         })
     });
 
-    // The topic's true reply count: the relay's count plus replies seen since.
+    // -- After paint -----------------------------------------------------------
+    //
+    // Once per painted page (a page asked for again, by the reader's own
+    // reply for one, paints again): scroll to the linked post or the first
+    // unread one, by the mark the landing used.
+    {
+        let scrolled = StoredValue::new(false);
+        Effect::new(move |_| {
+            if !ready.get() {
+                scrolled.set_value(false);
+                return;
+            }
+            if scrolled.get_value() {
+                return;
+            }
+            scrolled.set_value(true);
+            let Some(view) = untrack(|| channels.topic_page_view(&root_key.get_value())) else {
+                return;
+            };
+            let target =
+                cards.with_untracked(|cs| scroll_target(&view.page, cs, open_mark.get_value()));
+            let linked = nav.get_untracked().focus.map(|f| f.to_lowercase());
+            let flash = view.page.focus.is_some();
+            set_timeout_once(
+                move || {
+                    // A linked comment rides inside its parent's card: land
+                    // on it once the page is in the DOM.
+                    let linked = linked.filter(|f| {
+                        web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.get_element_by_id(&post_anchor_id(f)))
+                            .is_some()
+                    });
+                    scroll_after_paint(linked.or(target).as_deref(), flash);
+                },
+                0,
+            );
+        });
+    }
+
+    // Reading a page marks the topic read up to the newest post on it, never
+    // further: the per-topic mark (where the topic next opens) and, for a
+    // followed topic, the subscriptions panel's count.
+    let read_upto = move || {
+        if !ready.try_get().unwrap_or(false) {
+            return None;
+        }
+        root_key
+            .try_get_value()
+            .and_then(|root| channels.topic_page_view(&root))
+            .and_then(|view| view.read_upto())
+    };
+    thread_subs.mark_read_while_viewing_ids(read_ids, read_upto);
     Effect::new(move |_| {
-        let Some(key) = topic_list.get() else {
+        let Some(upto) = read_upto() else {
             return;
         };
-        replies.with(|rs| {
-            for r in rs {
-                channels.note_inserted(&key, &r.id, r.created_at);
-            }
-        });
+        for id in read_ids() {
+            topic_read.mark(&id, upto);
+        }
     });
-    let reply_total = Memo::new(move |_| {
-        let shown = replies.with(Vec::len) as u32;
-        topic_list
-            .get()
-            .map_or(shown, |key| channels.total_for(&key).max(shown))
-    });
-
-    // Reading a followed topic clears its count in the subscriptions panel:
-    // its read marker follows the newest post shown. Asked under the linked
-    // id and under the root's own id, in case they differ (a sealed root
-    // opens under its original); the store ignores a topic not followed.
-    {
-        let thread_subs = nostr_bbs_client_core::stores::thread_subs::use_thread_subs();
-        let newest = move || {
-            let root = root_view
-                .try_with(|r| r.as_ref().map(|r| r.created_at))
-                .flatten();
-            replies
-                .try_with(|rs| newest_shown(root, rs.iter().map(|r| r.created_at)))
-                .flatten()
-        };
-        thread_subs.mark_read_while_viewing_ids(
-            move || {
-                let linked = wanted_root.try_get_value();
-                let own = topic_root
-                    .try_with(|r| r.as_ref().map(|r| r.id.to_ascii_lowercase()))
-                    .flatten();
-                read_marker_ids(linked, own)
-            },
-            newest,
-        );
-    }
 
     // Reading the topic marks its channel read at the newest post held.
     Effect::new(move |_| {
         let cid = cid.get_value();
-        if let Some((id, ts)) = events.with(|evs| latest_post(evs)) {
+        let latest = channels
+            .channel_messages
+            .with(|m| m.get(&cid).and_then(|evs| latest_post(evs)));
+        if let Some((id, ts)) = latest {
             read_pos.mark_read(&cid, &id, ts);
         }
     });
 
-    // Paging the topic's own list.
-    let cursor = Memo::new(move |_| topic_list.get().map(|key| channels.history_cursor(&key)));
-    let can_load_older =
-        Memo::new(move |_| cursor.with(|c| c.as_ref().is_some_and(|c| c.next_request().is_some())));
-    let detached =
-        Memo::new(move |_| cursor.with(|c| c.as_ref().is_some_and(|c| c.newer_from.is_some())));
-    let paging = Memo::new(move |_| cursor.with(|c| c.as_ref().is_some_and(|c| c.loading)));
-    let page = {
-        let relay = relay.clone();
-        move |older: bool| {
-            let (Some(key), Some(root)) = (topic_list.get_untracked(), topic_root.get_untracked())
-            else {
-                return;
-            };
-            page_keeping_place(
-                channels,
-                &relay,
-                &key,
-                vec![root.id.to_lowercase()],
-                gated,
-                older,
-            );
+    // -- Turning pages ------------------------------------------------------------
+    let go_page = Callback::new(move |page: u32| {
+        if let Some(route) = page_route(&router.route.get_untracked(), page) {
+            router.go(route);
         }
-    };
-    let page_older = page.clone();
-    let page_newer = page;
+    });
+    // "N new replies": the new last page; in newest-posts mode the newest
+    // posts again.
+    let go_newest = Callback::new(move |()| {
+        if fallback.get_untracked() {
+            attempt.update(|n| *n += 1);
+            return;
+        }
+        let total = answered.with_untracked(|p| p.as_ref().map_or(0, |p| p.total));
+        go_page.run(last_page_target(
+            total,
+            appended.get_untracked(),
+            new_elsewhere.get_untracked(),
+        ));
+    });
+    let key_owners = KeyOwners::capture();
+    let key_listener = window_event_listener(leptos::ev::keydown, move |ev| {
+        let modified = ev.ctrl_key() || ev.meta_key() || ev.alt_key();
+        let Some(step) = pager_key(&ev.key(), modified, ev.repeat()) else {
+            return;
+        };
+        let Some(target) = pager
+            .try_get_untracked()
+            .flatten()
+            .and_then(|p| p.target(step))
+        else {
+            return;
+        };
+        if key_owners.elsewhere() {
+            return;
+        }
+        ev.prevent_default();
+        go_page.run(target);
+    });
+    on_cleanup(move || key_listener.remove());
 
-    // -- Landing ----------------------------------------------------------
-    //
-    // Opening a topic lands at the very bottom: the newest post with the
-    // reply composer under it. A linked post (`focus`) is centred instead and
-    // outlined once. Replies stream in and media grows posts after first
-    // paint, so the pin re-applies on every reply and every resize of the
-    // thread until the ceiling or until the reader scrolls, taps or types
-    // (client-core `Landing`, as the forum's thread page).
-    let focus = StoredValue::new(focus);
-    let landing = StoredValue::new(Landing::default());
-    let schedule_pin = move |final_pin: bool| {
-        set_timeout_once(
-            move || {
-                let Some(state) = landing.try_get_value() else {
-                    return;
-                };
-                if !state.may_pin(final_pin) {
-                    return;
-                }
-                let Some((target, is_focus)) = state.target else {
-                    return;
-                };
-                let flash = is_focus && !state.flashed;
-                if flash {
-                    landing.try_update_value(|l| l.flashed = true);
-                }
-                pin_landing(&target, is_focus, flash);
-            },
-            60,
-        );
-    };
-    let landing_history_settled = Memo::new(move |_| {
-        let cid = cid.get_value();
-        let topic = topic_list.get().map(|key| channels.history_cursor(&key));
-        history_settled(
-            channels.history_receipt(&cid).settles(gated),
-            topic.as_ref(),
-        )
-    });
+    // The reader's own reply, once the relay has accepted it: on this page
+    // it is scrolled to; otherwise its page is asked for with it as focus.
+    let accepted = RwSignal::new(None::<NostrEvent>);
     Effect::new(move |_| {
-        let Some(root) = topic_root.get() else {
+        let Some(own) = accepted.get() else {
             return;
         };
-        let reply_ids: Vec<String> = replies.with(|rs| rs.iter().map(|r| r.id.clone()).collect());
-        let settled = landing_history_settled.get();
-        let target = focus.with_value(|f| landing_target(f.as_deref(), &root.id, &reply_ids));
-        let now = js_sys::Date::now();
-        let (repin, final_pin) = landing
-            .try_update_value(|l| {
-                if l.touched {
-                    return (false, false);
-                }
-                l.target = target;
-                let final_pin = l.note_history(settled);
-                (l.grow(now), final_pin)
-            })
-            .unwrap_or((false, false));
-        if repin || final_pin {
-            schedule_pin(final_pin);
+        accepted.set(None);
+        let id = own.id.clone();
+        match channels.topic_own_reply(&root_key.get_value(), own) {
+            OwnReply::OnPage => set_timeout_once(move || scroll_after_paint(Some(&id), false), 0),
+            OwnReply::Requested => own_reply_moved.set_value(Some(id.to_lowercase())),
+            _ => {}
         }
     });
-    // Growth of the thread (images, embeds) re-pins too.
-    let thread_ref = NodeRef::<leptos::html::Div>::new();
-    Effect::new(move |_| {
-        use wasm_bindgen::JsCast;
-        let Some(el) = thread_ref.get() else {
-            return;
-        };
-        let on_resize = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
-            let now = js_sys::Date::now();
-            if landing.try_update_value(|l| l.grow(now)).unwrap_or(false) {
-                schedule_pin(false);
-            }
-        });
-        if let Ok(observer) = web_sys::ResizeObserver::new(on_resize.as_ref().unchecked_ref()) {
-            observer.observe(&el);
-            let guard = send_wrapper::SendWrapper::new((observer, on_resize));
-            on_cleanup(move || {
-                let (observer, on_resize) = guard.take();
-                observer.disconnect();
-                drop(on_resize);
-            });
-        }
-    });
-    // Any deliberate input by the reader ends the landing phase.
-    let end_landing = move || {
-        let now = js_sys::Date::now();
-        landing.try_update_value(|l| l.reader_input(now));
-    };
-    let input_listeners = [
-        window_event_listener(leptos::ev::wheel, move |_| end_landing()),
-        window_event_listener(leptos::ev::touchmove, move |_| end_landing()),
-        window_event_listener(leptos::ev::keydown, move |_| end_landing()),
-        window_event_listener(leptos::ev::pointerdown, move |_| end_landing()),
-    ];
-    on_cleanup(move || input_listeners.into_iter().for_each(|h| h.remove()));
 
     // The post the next reply quotes (None = a plain reply to the topic).
     let reply_to = RwSignal::new(None::<(String, String)>);
@@ -1145,6 +1407,93 @@ pub fn ThreadView(
             .flatten()
             .unwrap_or_else(|| "Thread".to_string())
     };
+    let reply_badge = move || {
+        if fallback.try_get().unwrap_or(true) {
+            return None;
+        }
+        let total = answered
+            .try_with(|p| p.as_ref().map(|p| p.total))
+            .flatten()?;
+        Some(replies_label(reply_count(
+            total,
+            appended.try_get().unwrap_or_default(),
+        )))
+    };
+    let post_card = move |post: ReplyView, is_root: bool| {
+        view! {
+            <ThreadPost
+                post=post
+                is_root=is_root
+                is_encrypted_zone=is_enc
+                zone=zone_cards.try_get_value().unwrap_or_default()
+                channel_id=cid.try_get_value().unwrap_or_default()
+                topic=topic_sig
+                reply_to=reply_to
+                muted_check=mute
+            />
+        }
+    };
+    // Only the bottom copy is announced: both would be read out twice.
+    let new_marker = move |live: bool| {
+        view! {
+            <NewRepliesMarker count=new_elsewhere on_go=go_newest live=live />
+        }
+    };
+    // The cards by id. A slot keeps its element for the visit and reads its
+    // own card, so a post deleted live is measured while it is still on
+    // screen and its "Post deleted" line keeps that height: nothing below
+    // moves. (A page loaded later lists no deleted post at all.)
+    let card_ids = Memo::new(move |_| {
+        cards.with(|cs| cs.iter().map(|c| c.id().to_string()).collect::<Vec<_>>())
+    });
+    let card_slot = move |id: String| {
+        let slot_ref = NodeRef::<leptos::html::Div>::new();
+        let card = Memo::new({
+            let id = id.clone();
+            move |prev: Option<&Option<PageCard>>| {
+                cards
+                    .try_with(|cs| cs.iter().find(|c| c.id() == id).cloned())
+                    .flatten()
+                    .or_else(|| prev.cloned().flatten())
+            }
+        });
+        view! {
+            <div class="bbs-card-slot" node_ref=slot_ref>
+                {move || match card.try_get().flatten() {
+                    Some(PageCard::Post { reply, children }) => view! {
+                        {post_card(reply, false)}
+                        {(!children.is_empty()).then(|| view! {
+                            <div class="bbs-post-children">
+                                {children.into_iter().map(|c| post_card(c, false)).collect_view()}
+                            </div>
+                        })}
+                    }.into_any(),
+                    Some(PageCard::Deleted { id }) => {
+                        // Runs before the post leaves the DOM: its height.
+                        let kept = slot_ref
+                            .get_untracked()
+                            .map(|el| el.offset_height())
+                            .filter(|h| *h > 0);
+                        view! {
+                            <div
+                                class="tui-card bbs-post-gone bbs-post-reply-indent"
+                                id=post_anchor_id(&id)
+                                style=kept.map(|h| format!("height:{h}px"))
+                            >
+                                <span class="tui-muted">"Post deleted"</span>
+                            </div>
+                        }.into_any()
+                    }
+                    Some(PageCard::Locked { id }) => view! {
+                        <div class="tui-card bbs-post-gone bbs-post-reply-indent" id=post_anchor_id(&id)>
+                            <span class="tui-muted">"🔒 Encrypted post: no key on this device opens it"</span>
+                        </div>
+                    }.into_any(),
+                    None => ().into_any(),
+                }}
+            </div>
+        }
+    };
 
     view! {
         <div class="tui-container">
@@ -1160,76 +1509,71 @@ pub fn ThreadView(
                 <span>"/"</span>
                 <strong>{topic_heading}</strong>
                 {is_enc.then(|| view! { <span class="bbs-badge bbs-badge-ok">"🔒 E2E"</span> })}
-                {move || topic_root.try_with(Option::is_some).unwrap_or(false).then(|| view! {
-                    <span class="bbs-badge">{move || replies_label(reply_total.try_get().unwrap_or_default())}</span>
-                })}
+                {move || reply_badge().map(|label| view! { <span class="bbs-badge">{label}</span> })}
             </div>
 
-            <div class="tui-stack" node_ref=thread_ref>
-                {move || topic_root.try_with(Option::is_none).unwrap_or(false).then(|| view! {
-                    <EmptyCard
-                        title="Loading thread…"
-                        body="Fetching messages (and zone keys if encrypted) from the relay."
-                    />
-                })}
-
-                {move || {
-                    let older = page_older.clone();
-                    can_load_older.try_get().unwrap_or(false).then(move || view! {
-                        <button
-                            type="button"
-                            class="bbs-btn bbs-btn-sm"
-                            disabled=move || paging.try_get().unwrap_or(true)
-                            on:click=move |_| older(true)
-                        >
-                            {move || if paging.try_get().unwrap_or(false) { "… Loading" } else { "▲ Load older posts" }}
-                        </button>
-                    })
-                }}
-
-                {move || root_view.try_get().flatten().map(|r| view! {
-                    <ThreadPost
-                        post=r
-                        is_root=true
-                        is_encrypted_zone=is_enc
-                        zone=zone_cards.try_get_value().unwrap_or_default()
-                        channel_id=cid.try_get_value().unwrap_or_default()
-                        topic=topic_sig
-                        reply_to=reply_to
-                        muted_check=mute
-                    />
-                })}
-
-                <For
-                    each=move || replies.try_get().unwrap_or_default()
-                    key=|r| (r.id.clone(), nostr_bbs_client_core::topics::view_key(r))
-                    children=move |r: ReplyView| view! {
-                        <ThreadPost
-                            post=r
-                            is_root=false
-                            is_encrypted_zone=is_enc
-                            zone=zone_cards.try_get_value().unwrap_or_default()
-                            channel_id=cid.try_get_value().unwrap_or_default()
-                            topic=topic_sig
-                            reply_to=reply_to
-                            muted_check=mute
-                        />
+            <div
+                id=THREAD_ID
+                class="tui-stack bbs-thread"
+                data-topic-page=move || paint.try_get().unwrap_or(PaintState::Pending).attr()
+                data-page=move || answered.try_with(|p| p.as_ref().map(|p| p.page.to_string())).flatten()
+                data-pages=move || answered.try_with(|p| p.as_ref().map(|p| p.pages.to_string())).flatten()
+            >
+                {move || match paint.try_get().unwrap_or(PaintState::Pending) {
+                    PaintState::Pending => view! {
+                        <div class="bbs-page-pending" role="status">
+                            <EmptyCard
+                                title="Loading page…"
+                                body="Fetching this page of the topic (and zone keys if encrypted) from the relay."
+                            />
+                        </div>
+                    }.into_any(),
+                    PaintState::Failed => {
+                        let reason = page_state
+                            .try_with(|s| {
+                                PaintState::reason(s.as_ref(), root_missing.try_get().unwrap_or(false))
+                            })
+                            .flatten()
+                            .unwrap_or_default();
+                        view! {
+                            <div class="tui-card bbs-page-failed" role="alert" title=reason.clone()>
+                                <strong>"This page could not be shown"</strong>
+                                <p class="tui-muted">{failure_text(&reason)}</p>
+                                <button
+                                    type="button"
+                                    class="bbs-btn bbs-btn-sm"
+                                    on:click=move |_| attempt.update(|n| *n += 1)
+                                >"[ Retry ]"</button>
+                            </div>
+                        }.into_any()
                     }
-                />
-
-                {move || {
-                    let newer = page_newer.clone();
-                    detached.try_get().unwrap_or(false).then(move || view! {
-                        <button
-                            type="button"
-                            class="bbs-btn bbs-btn-sm"
-                            disabled=move || paging.try_get().unwrap_or(true)
-                            on:click=move |_| newer(false)
-                        >
-                            {move || if paging.try_get().unwrap_or(false) { "… Loading" } else { "▼ Load newer posts" }}
-                        </button>
-                    })
+                    PaintState::Ready => ().into_any(),
                 }}
+
+                <Show when=move || ready.try_get().unwrap_or(false) fallback=|| ()>
+                    {move || fallback.try_get().unwrap_or(false).then(|| view! {
+                        <p class="bbs-page-note tui-muted">
+                            "Showing the newest posts. Older posts need a newer relay."
+                        </p>
+                    })}
+                    {move || pager.try_get().flatten().map(|p| view! {
+                        <PagerRow pager=p place="top" on_go=go_page />
+                        {new_marker(false)}
+                    })}
+                    {move || {
+                        let first = answered.try_with(|p| p.as_ref().is_some_and(|p| p.page == 1)).unwrap_or(false);
+                        first.then(|| root_view.try_get().flatten().map(|r| post_card(r, true)))
+                    }}
+                    <For
+                        each=move || card_ids.try_get().unwrap_or_default()
+                        key=|id| id.clone()
+                        children=card_slot
+                    />
+                    {move || pager.try_get().flatten().map(|p| view! {
+                        <PagerRow pager=p place="bottom" on_go=go_page />
+                    })}
+                    {new_marker(true)}
+                </Show>
             </div>
 
             <PostComposer
@@ -1239,7 +1583,65 @@ pub fn ThreadView(
                 reply_to=reply_to
                 placeholder="Write a reply (Markdown · @mention · paste/attach image)…"
                 on_sent=Callback::new(|_| {})
+                accepted=accepted
             />
+        </div>
+    }
+}
+
+/// The pager line, `[<<] [<] Page 3 of 9 [>] [>>]`, at the top or the
+/// bottom (`place`) of a page. A step that would stay on the page is shown
+/// but disabled, so the line never changes width.
+#[component]
+fn PagerRow(pager: Pager, place: &'static str, on_go: Callback<u32>) -> impl IntoView {
+    view! {
+        <nav class="bbs-pager" aria-label="Pages" data-pager=place>
+            {PagerStep::ALL.into_iter().map(|step| {
+                let target = pager.target(step);
+                let button = view! {
+                    <button
+                        type="button"
+                        class="bbs-btn bbs-btn-sm bbs-pager-btn"
+                        disabled=target.is_none()
+                        aria-label=step.name()
+                        title=format!("{} ({})", step.name(), step.key())
+                        on:click=move |_| {
+                            if let Some(page) = target {
+                                on_go.run(page);
+                            }
+                        }
+                    >{step.text()}</button>
+                };
+                let label = (step == PagerStep::Previous).then(|| view! {
+                    <span class="bbs-pager-label" aria-current="page">
+                        <span class="bbs-pager-word">"Page "</span>
+                        {format!("{} of {}", pager.page(), pager.pages())}
+                    </span>
+                });
+                view! { {button} {label} }
+            }).collect_view()}
+        </nav>
+    }
+}
+
+/// "N new replies" on a later page, going there. Always laid out and hidden
+/// at zero, so its appearing moves nothing. Announced to screen readers
+/// when `live` (one copy per page).
+#[component]
+fn NewRepliesMarker(count: Memo<u32>, on_go: Callback<()>, live: bool) -> impl IntoView {
+    let n = move || count.try_get().unwrap_or(0);
+    view! {
+        <div class="bbs-new-replies-row">
+            <button
+                type="button"
+                class="bbs-btn bbs-btn-sm bbs-badge bbs-new-replies"
+                class:bbs-hidden-keep-space=move || n() == 0
+                disabled=move || n() == 0
+                aria-live=live.then_some("polite")
+                on:click=move |_| on_go.run(())
+            >
+                {move || new_replies_label(n())}
+            </button>
         </div>
     }
 }
@@ -1338,6 +1740,7 @@ fn PostCard(
                 channel_id: channel_id.clone(),
                 root_id,
                 focus: Some(post.id.clone()),
+                page: None,
             },
             None => Route::Go {
                 event_id: post.id.clone(),
@@ -1540,9 +1943,6 @@ fn PostCard(
             class:bbs-post-root=is_root
             class:bbs-post-reply-indent=!is_root
             id=post_anchor_id(&post.id)
-            // Scroll anchor for paging (replies only: the root always
-            // leads, so it never moves when older replies land under it).
-            data-anchor-id=(!is_root).then(|| post.id.clone())
         >
             <header class="bbs-post-header">
                 <div class="tui-row">
@@ -1758,6 +2158,8 @@ fn PostImage(src: String, forum_href: String) -> impl IntoView {
 /// `topic` is `None` for a new topic (a root with the topic marker) and the
 /// topic's root for a reply, which threads under the root as the forum's
 /// replies do; `reply_to` is the post a reply quotes (`None` = the topic).
+/// `accepted`, when given, receives the signed post once the relay has
+/// accepted it (the thread view places the reader's own reply).
 #[component]
 fn PostComposer(
     channel_id: String,
@@ -1766,6 +2168,7 @@ fn PostComposer(
     reply_to: RwSignal<Option<(String, String)>>,
     placeholder: &'static str,
     on_sent: Callback<()>,
+    #[prop(optional)] accepted: Option<RwSignal<Option<NostrEvent>>>,
 ) -> impl IntoView {
     let router = use_router();
     let auth = use_auth();
@@ -1884,8 +2287,14 @@ fn PostComposer(
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
                         let toasts_ack = toasts;
+                        let own = signed.clone();
                         let cb = Rc::new(move |ok: bool, msg: String| {
-                            if !ok {
+                            if ok {
+                                // The view may have gone since: `try_set`.
+                                if let Some(accepted) = accepted {
+                                    let _ = accepted.try_set(Some(own.clone()));
+                                }
+                            } else {
                                 toasts_ack.show(
                                     if msg.is_empty() {
                                         "Relay rejected post".to_string()
@@ -2118,6 +2527,25 @@ mod tests {
         assert!(title.contains("-webkit-line-clamp: 2"));
         assert!(title.contains("min-height: 3em"));
         assert!(title.contains("white-space: normal"));
+    }
+
+    #[test]
+    fn a_post_picture_keeps_one_height_whatever_its_state() {
+        let css = css();
+        let rule = rule(&css, ".bbs-ascii-card .ascii-img-box", 0);
+        assert!(rule.contains("height: calc(var(--cols, 80) * 0.5em)"));
+        assert!(rule.contains("overflow: hidden"));
+        assert!(rule.contains("line-height: 1"));
+        // Every art state (loading, loaded, placeholder) is drawn in the box.
+        let src = include_str!("../ascii_img.rs");
+        let body = &src[src.find("fn art_body(").expect("art_body")..];
+        let body = &body[..body.find("\n}\n").expect("end of art_body")];
+        assert!(body.contains("class=\"ascii-img-box\""));
+        assert!(body.contains("art_face("));
+        // Post images are drawn by the card the rule is scoped to.
+        let thread = include_str!("thread.rs");
+        let image = &thread[thread.find("fn PostImage(").expect("PostImage")..];
+        assert!(image.contains("class=\"bbs-ascii-card\""));
     }
 
     #[test]
