@@ -534,6 +534,121 @@ select:focus {
     box-shadow: 0 0 16px rgba(245, 158, 11, 0.06);
 }
 
+/* The link in a failed preview: at most two lines, broken anywhere, so a long
+   URL stays inside the fixed frame. */
+.link-preview-link {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+}
+
+/* ---------------------------------------------------------------------------
+   20b. Post picture box
+   One fixed height for an image or video file in a post, in every state
+   (waiting, loading, tap to load, locked, failed, loaded), so nothing below it
+   moves after first paint. The picture is fitted inside, never cropped.
+   Markup: components/media_embed.rs. Sized here, not with Tailwind
+   arbitrary-value utilities, so the box does not depend on what the Tailwind
+   build happens to emit.
+   Colours are neutral translucent greys: a faint panel on the dark theme and
+   on the light one, with no `[data-theme="light"]` override needed.
+   --------------------------------------------------------------------------- */
+
+.post-media-box {
+    --post-media-h: 300px;
+    box-sizing: border-box;
+    position: relative;
+    height: var(--post-media-h);
+    width: 100%;
+    max-width: 32rem;
+    margin-top: 0.5rem;
+    overflow: hidden;
+    border-radius: 0.5rem;
+    border: 1px solid rgba(127, 127, 127, 0.28);
+    background: rgba(127, 127, 127, 0.12);
+    transition: border-color 0.2s ease;
+}
+
+.post-media-box:has(> a:hover),
+.post-media-box:has(> button:hover) {
+    border-color: rgba(245, 158, 11, 0.3);
+}
+
+/* Every layer fills the box, so swapping one for another cannot resize it. */
+.post-media-box > * {
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
+    /* A button sizes to its content even when pinned on all four sides, so
+       the size is stated for every child. */
+    width: 100%;
+    height: 100%;
+}
+
+/* A message centred in the box: locked, failed, tap to load, loading. */
+.post-media-state {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0.75rem;
+    text-align: center;
+}
+
+button.post-media-state {
+    cursor: pointer;
+}
+
+.post-media-skeleton {
+    background-image: linear-gradient(90deg, rgba(127, 127, 127, 0) 25%, rgba(127, 127, 127, 0.2) 50%, rgba(127, 127, 127, 0) 75%);
+    background-size: 200% 100%;
+    animation: dl-shimmer 1.5s ease-in-out infinite;
+}
+
+.post-media-link {
+    display: block;
+    cursor: pointer;
+}
+
+/* Laid out but invisible while the image loads: `display: none` here would
+   stop the browser fetching it (see ImageLoad::link_class). */
+.post-media-pending > .post-media-img {
+    opacity: 0;
+}
+
+.post-media-gone {
+    display: none;
+}
+
+/* Natural size, capped by the box on both axes, centred. */
+.post-media-img {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+}
+
+.post-media-video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .post-media-skeleton {
+        animation: none;
+    }
+}
+
 /* ---------------------------------------------------------------------------
    21. Virtual Scroll Container
    --------------------------------------------------------------------------- */
