@@ -1061,7 +1061,7 @@ fn typed_nsec_problem(key: &str) -> String {
     const ALPHABET: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     if let Some(at) = key.chars().skip(5).position(|c| !ALPHABET.contains(c)) {
         return format!(
-            "Character {} of that key can't be right. After nsec1 a recovery key never \
+            "Character {} of that key (not counting spaces or dashes) can't be right. After nsec1 a recovery key never \
              contains 1, b, i or o: the look-alikes are l (lower-case L) and 0 (zero). \
              Scanning the sheet's QR code avoids typing it.",
             at + 6
