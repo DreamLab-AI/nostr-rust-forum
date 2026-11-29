@@ -1894,7 +1894,8 @@ impl NostrRelayDO {
         }
 
         // Save to D1
-        let saved = self.save_event(&event, treatment).await;
+        let stored = self.save_event(&event, treatment).await;
+        let saved = stored.is_saved();
         if !saved {
             if let Some(entry) = approved_entry.as_ref() {
                 // Two copies of one event can race: the duplicate's save may
@@ -1912,8 +1913,12 @@ impl NostrRelayDO {
             // so a writer who then asks for the page holding their post
             // finds it. A kind-5's targets leave the memo here too: its
             // deletes run after the OK, and a page answered in between must
-            // not come from a memo that predates the deletion.
-            self.topic_pages.note_saved(&event, auth::js_now_secs());
+            // not come from a memo that predates the deletion. The memo
+            // takes a save only for a row it inserted: a repeat of a stored
+            // event changed nothing and must not cost a topic its memo. (A
+            // repeated kind-5 names rows already gone, which no memo holds.)
+            self.topic_pages
+                .note_saved(&event, stored, auth::js_now_secs());
             if event.kind == 5 {
                 self.topic_pages
                     .note_deleted(super::topic_page::deletion_targets(&event));

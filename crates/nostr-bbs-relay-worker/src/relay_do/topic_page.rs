@@ -51,20 +51,27 @@
 //! edits are kept, and of those the chain the clients follow: the newest
 //! edit of the post, then the newest edit of that edit, for at most
 //! [`MAX_EDITS_PER_POST`] hops. Where it cannot (a sealed post, whose
-//! stored author is the sealer), the newest [`MAX_EDITS_PER_POST`] edits
-//! are kept whoever signed them, and the client, which can open the post,
-//! discards the ones that are not the author's. Either way one post's
+//! stored author is the sealer), each signer's newest edit of the post is
+//! kept, for the [`MAX_EDITS_PER_POST`] signers who edited it most
+//! recently, and the client, which can open the post, uses the author's.
+//! One signer therefore cannot displace another's edit, and one post's
 //! edits never displace another's.
 //!
 //! # Admission
 //!
 //! Exactly [`super::section_stats`]'s: the REQ/COUNT rule for the channel's
 //! kind-42 messages, decided before the memo is read. Only rows filed in
-//! the requested channel are counted, so a reader of one channel learns
-//! nothing about posts filed elsewhere that name its root. Not admitted, no
-//! such channel and a root that is not a root of that channel get the same
-//! refusal. The `too-large` refusal is given only to an admitted reader of
-//! an existing topic and says only that a cap was exceeded.
+//! the requested channel become posts or edits of a page, so a reader of
+//! one channel learns nothing about posts filed elsewhere that name its
+//! root. The caps are wider than that: [`WALK_CAP`] and
+//! [`WALK_TAGS_CHARS`] count every kind-42 row that names the root key
+//! and the channel in `e` tags, which a post filed elsewhere can do, and
+//! [`WALK_VISIT_CAP`] counts every row naming the root key at all. Such
+//! rows can therefore make a topic `too-large` without ever being listed.
+//! Not admitted, no such channel and a root that is not a root of that
+//! channel get the same refusal. The `too-large` refusal is given only to
+//! an admitted reader of an existing topic and says only that a cap was
+//! exceeded.
 //!
 //! # Cost
 //!
@@ -87,6 +94,7 @@ use serde::Deserialize;
 use super::nip_handlers::{channel_read_decision_for, ReadDecision, ViewerContext};
 use super::section_stats::Admission;
 use super::single_flight::{Role, SingleFlight};
+use super::storage::Stored;
 use crate::trust::ZoneLookupError;
 use crate::zone_config::ZoneConfig;
 
@@ -151,9 +159,11 @@ pub(crate) const MEMO_MAX_ROWS: usize = 100_000;
 /// per topic by single flight).
 pub(crate) const MAX_CONCURRENT: u32 = 2;
 
-/// Most edits listed for one post (see the module docs). A page lists at
-/// most `(PER_PAGE + 1) * MAX_EDITS_PER_POST` edits: its posts' and the
-/// root's.
+/// Most edits listed for one post: hops of its author's chain, or, for a
+/// sealed post, signers with one edit each (see the module docs). A page
+/// lists the edits of its [`PER_PAGE`] posts and of the root, so at most
+/// `26 * 3 = 78`, within the wire contract's 100; four per post would be
+/// 104.
 pub(crate) const MAX_EDITS_PER_POST: usize = 3;
 
 // The wire contract promises at most 100 edits in one answer.
@@ -621,18 +631,14 @@ struct Edit {
     /// The post or the earlier edit it replaces.
     target: Id,
     created_at: u64,
+    /// Who signed it.
+    signer: Id,
 }
 
 impl Edit {
     fn key(&self) -> (u64, Id) {
         (self.created_at, self.id)
     }
-}
-
-/// An edit as walked, before it is placed.
-struct WalkedEdit {
-    edit: Edit,
-    author: Option<Id>,
 }
 
 /// What a saved event did to a memoised index.
@@ -675,7 +681,7 @@ impl TopicIndex {
         channel: &str,
         keys: Vec<String>,
         posts: Vec<(Entry, Option<Id>)>,
-        edits: Vec<WalkedEdit>,
+        edits: Vec<Edit>,
         as_of: u64,
     ) -> Self {
         let mut author_ids: HashMap<Id, u32> = HashMap::new();
@@ -706,7 +712,7 @@ impl TopicIndex {
     }
 
     /// File the walked `edits` under their posts (see the module docs).
-    fn place_edits(&mut self, edits: Vec<WalkedEdit>) {
+    fn place_edits(&mut self, edits: Vec<Edit>) {
         if edits.is_empty() {
             return;
         }
@@ -722,10 +728,10 @@ impl TopicIndex {
             post_of.entry(key).or_insert(0);
         }
         // Each edit's post: where its chain of targets ends.
-        let target_of: HashMap<Id, Id> = edits.iter().map(|e| (e.edit.id, e.edit.target)).collect();
-        let mut by_post: HashMap<usize, Vec<&WalkedEdit>> = HashMap::new();
+        let target_of: HashMap<Id, Id> = edits.iter().map(|e| (e.id, e.target)).collect();
+        let mut by_post: HashMap<usize, Vec<Edit>> = HashMap::new();
         for e in &edits {
-            let mut target = e.edit.target;
+            let mut target = e.target;
             let mut found = post_of.get(&target).copied();
             for _ in 0..EDIT_CHAIN_HOPS {
                 if found.is_some() {
@@ -738,20 +744,21 @@ impl TopicIndex {
                 found = post_of.get(&target).copied();
             }
             if let Some(at) = found {
-                by_post.entry(at).or_default().push(e);
+                by_post.entry(at).or_default().push(*e);
             }
         }
         for (at, mut group) in by_post {
             let post = &self.posts[at];
             let author = post.author.map(|a| self.authors[a as usize]);
             if let Some(author) = author {
-                group.retain(|e| e.author == Some(author));
+                group.retain(|e| e.signer == author);
             }
             if group.is_empty() {
                 continue;
             }
             self.edit_posts
-                .extend(group.iter().map(|e| (e.edit.id, post.id)));
+                .extend(group.iter().map(|e| (e.id, post.id)));
+            let names_post = |e: &Edit| post_of.get(&e.target) == Some(&at);
             let listed: Vec<Edit> = match author {
                 // The chain the clients follow: the newest edit of the
                 // post, then the newest edit of that edit.
@@ -761,11 +768,11 @@ impl TopicIndex {
                         let next = group
                             .iter()
                             .filter(|e| match chain.last() {
-                                Some(prev) => e.edit.target == prev.id,
-                                None => post_of.get(&e.edit.target) == Some(&at),
+                                Some(prev) => e.target == prev.id,
+                                None => names_post(e),
                             })
-                            .filter(|e| chain.iter().all(|c| c.id != e.edit.id))
-                            .map(|e| e.edit)
+                            .filter(|e| chain.iter().all(|c| c.id != e.id))
+                            .copied()
                             .max_by_key(Edit::key);
                         match next {
                             Some(edit) => chain.push(edit),
@@ -774,9 +781,17 @@ impl TopicIndex {
                     }
                     chain
                 }
-                // Author unknown: the newest few, whoever signed them.
+                // Author unknown: each signer's newest edit of the post
+                // itself, for the signers who edited it most recently.
                 None => {
-                    let mut newest: Vec<Edit> = group.iter().map(|e| e.edit).collect();
+                    let mut newest: HashMap<Id, Edit> = HashMap::new();
+                    for e in group.iter().filter(|e| names_post(e)) {
+                        let held = newest.entry(e.signer).or_insert(*e);
+                        if held.key() < e.key() {
+                            *held = *e;
+                        }
+                    }
+                    let mut newest: Vec<Edit> = newest.into_values().collect();
                     newest.sort_by_key(Edit::key);
                     let surplus = newest.len().saturating_sub(MAX_EDITS_PER_POST);
                     newest.split_off(surplus)
@@ -1041,6 +1056,10 @@ impl TopicIndex {
         if self.posts.iter().any(|p| p.is(row.id)) {
             return Absorbed::Stale;
         }
+        // An edit is a plaintext row, so its signer is known.
+        let Some(signer) = row.author else {
+            return Absorbed::Unchanged;
+        };
         // The post it belongs to: the one it names, or the one the edit it
         // names belongs to. An edit of nothing held is not of this topic.
         let named = self.post_named(target);
@@ -1050,13 +1069,14 @@ impl TopicIndex {
         let post = &self.posts[at];
         let post_id = post.id;
         let author = post.author.map(|a| self.authors[a as usize]);
-        if author.is_some() && row.author != author {
+        if author.is_some_and(|author| author != signer) {
             return Absorbed::Unchanged;
         }
         let edit = Edit {
             id: row.id,
             target,
             created_at: row.created_at,
+            signer,
         };
         let slot = self
             .edit_posts
@@ -1079,13 +1099,20 @@ impl TopicIndex {
                     }
                 }
             }
-            None => {
-                listed.push(edit);
+            // Author unknown: this signer's newest edit of the post itself,
+            // among the signers who edited it most recently.
+            None if named.is_some() => {
+                match listed.iter_mut().find(|e| e.signer == signer) {
+                    Some(held) if held.key() < edit.key() => *held = edit,
+                    Some(_) => {}
+                    None => listed.push(edit),
+                }
                 listed.sort_by_key(Edit::key);
                 if listed.len() > MAX_EDITS_PER_POST {
                     listed.remove(0);
                 }
             }
+            None => {}
         }
         if listed.is_empty() {
             self.listed.remove(&post_id);
@@ -1186,7 +1213,14 @@ async fn resolve<D: TopicDb>(
     let read = |rows: Vec<StoredRow>| {
         rows.into_iter()
             .filter_map(|mut r| {
-                let tags = r.tags.take()?;
+                let Some(tags) = r.tags.take() else {
+                    db.warn(&format!(
+                        "TOPIC-PAGE: root lookup of {requested}: row {} has tags over \
+                         {MAX_TAGS_CHARS} characters, not fetched; it cannot be a topic root",
+                        r.id
+                    ));
+                    return None;
+                };
                 Tagged::from_stored(r, &tags, channel, now)
             })
             .filter(Tagged::is_root_shaped)
@@ -1331,7 +1365,7 @@ pub(crate) async fn compute_noting<D: TopicDb>(
     let key_ids: Vec<Id> = keys.iter().filter_map(|k| Id::parse(k)).collect();
 
     let mut posts = vec![entry_of(&root)];
-    let mut edits: Vec<WalkedEdit> = Vec::new();
+    let mut edits: Vec<Edit> = Vec::new();
     for row in &rows {
         // The root never replies to itself; an envelope whose original is
         // itself listed is that original, not a second row.
@@ -1340,14 +1374,13 @@ pub(crate) async fn compute_noting<D: TopicDb>(
         }
         match classify_row(row, &keys) {
             RowClass::Post => posts.push(entry_of(row)),
-            RowClass::Edit { target } => edits.push(WalkedEdit {
-                edit: Edit {
-                    id: row.id,
-                    target,
-                    created_at: row.created_at,
-                },
-                author: row.author,
-            }),
+            // An edit is a plaintext row, so its signer is known.
+            RowClass::Edit { target } => edits.extend(row.author.map(|signer| Edit {
+                id: row.id,
+                target,
+                created_at: row.created_at,
+                signer,
+            })),
             RowClass::Other => {}
         }
     }
@@ -1734,11 +1767,19 @@ impl TopicPages {
         ))
     }
 
-    /// Tell the memo `ev` was stored. Called after the save and **before**
-    /// the writer's `OK`, so a writer who then asks for the page holding
-    /// their own post always finds it.
-    pub(crate) fn note_saved(&self, ev: &NostrEvent, now: u64) {
-        self.memo.note_saved(ev, now);
+    /// Tell the memo what the save of `ev` did. Called after the save and
+    /// **before** the writer's `OK`, so a writer who then asks for the page
+    /// holding their own post always finds it.
+    ///
+    /// Only a row the save inserted reaches the memo. A repeat of an event
+    /// already stored ([`Stored::Known`]) changed nothing, so it neither
+    /// touches a memoised topic nor overtakes a walk in flight: otherwise
+    /// resubmitting one stored reply would keep its topic from ever being
+    /// memoised.
+    pub(crate) fn note_saved(&self, ev: &NostrEvent, stored: Stored, now: u64) {
+        if stored == Stored::New {
+            self.memo.note_saved(ev, now);
+        }
     }
 
     /// Tell the memo these ids are the targets of a deletion. Called for a

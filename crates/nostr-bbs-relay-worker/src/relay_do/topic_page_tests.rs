@@ -4,6 +4,7 @@
 //! crafted cross-channel events), plus selectors, the cap, refusals, the
 //! memo and its invalidation, and the cost measurement.
 
+use super::super::storage::Stored;
 use super::*;
 use crate::trust::{resolve_channel_zone, ZoneLookupError};
 use crate::zone_config::ZoneConfig;
@@ -731,8 +732,7 @@ fn a_post_lists_the_chain_its_author_made_and_no_one_elses_edit() {
 #[test]
 fn a_flood_of_edits_on_one_post_does_not_displace_another_posts_edit() {
     // A sealed post's author is not readable here, so its edits cannot be
-    // checked by author: only its newest few are listed, and those never
-    // cost another post its edit.
+    // checked by author. A flood of them never costs another post its edit.
     let c = db();
     let r = hex(1);
     let mut events = vec![
@@ -743,12 +743,14 @@ fn a_flood_of_edits_on_one_post_does_not_displace_another_posts_edit() {
         edit_by(&hex(51), C, &r, &r, &hex(7), 2_001),
     ];
     for k in 0..500u64 {
+        // Five hundred edits of the sealed post, by fifty signers.
+        let signer = hex(6_000 + k % 50);
         events.push(edit_by(
             &hex(1_000 + k),
             C,
             &r,
             &hex(4),
-            &hex(66),
+            &signer,
             9_000_000 + k,
         ));
     }
@@ -765,6 +767,47 @@ fn a_flood_of_edits_on_one_post_does_not_displace_another_posts_edit() {
             [hex(1_499), hex(4)]
         ])
     );
+}
+
+#[test]
+fn one_signer_cannot_push_anothers_edit_off_a_sealed_post() {
+    // The real author's edit of a sealed post, then someone else's edits of
+    // it dated a week ahead: each signer has one place, so the author's
+    // edit stays listed however many the other posts.
+    let c = db();
+    let r = hex(1);
+    let (author, other) = (hex(8), hex(66));
+    let mut events = vec![
+        root(&r, C, 1_000),
+        sealed(&hex(3), C, &hex(4), Some(&r), 1_020),
+        edit_by(&hex(40), C, &r, &hex(4), &author, 2_000),
+        edit_by(&hex(41), C, &r, &hex(4), &author, 2_500),
+    ];
+    for k in 0..10u64 {
+        events.push(edit_by(
+            &hex(900 + k),
+            C,
+            &r,
+            &hex(4),
+            &other,
+            NOW + 600_000 + k,
+        ));
+    }
+    // And a chain of the other signer's own edits.
+    events.push(edit_by(&hex(950), C, &r, &hex(909), &other, NOW + 600_100));
+    store(&c, &events);
+    let want = serde_json::json!([[hex(41), hex(4)], [hex(909), hex(4)]]);
+    assert_eq!(index(&c, C, &r).answer(&r, &Selector::Last)["edits"], want);
+
+    // The same when the edits arrive one by one against a memoised topic.
+    let c = db();
+    store(&c, &events[..2]);
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let n = told(&c, &pages, &s, &r, &events[2..]);
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &r);
+    assert_eq!(s.total_statements(), n, "no walk");
+    assert_eq!(ask(&pages, &s, &r, Selector::Last, NOW + 1)["edits"], want);
 }
 
 #[test]
@@ -1272,7 +1315,7 @@ fn a_row_with_oversized_tags_is_not_fetched_not_counted_and_is_logged() {
     ask(&pages, &s, &r, Selector::Last, NOW);
     let big = padded_reply(&hex(6), C, &r, 1_050, limit + 1);
     store(&c, std::slice::from_ref(&big));
-    pages.note_saved(&big, NOW);
+    pages.note_saved(&big, Stored::New, NOW);
     let n = s.total_statements();
     assert_eq!(ask(&pages, &s, &r, Selector::Last, NOW)["total"], 3);
     assert_eq!(s.total_statements(), n);
@@ -1284,7 +1327,11 @@ fn a_row_with_oversized_tags_is_not_fetched_not_counted_and_is_logged() {
         e
     };
     store(&c, &[huge]);
+    let logged = s.warnings.borrow().len();
     assert!(block_on(compute(&s, C, &hex(7), NOW)).unwrap().is_none());
+    let warnings = s.warnings.borrow().clone();
+    assert_eq!(warnings.len(), logged + 1, "{warnings:?}");
+    assert!(warnings[logged].contains(&hex(7)), "{warnings:?}");
 }
 
 /// A topic whose tags add up to more than [`WALK_TAGS_CHARS`], every row
@@ -1742,7 +1789,7 @@ fn a_waiter_whose_leader_was_overtaken_by_a_write_walks_again() {
         // After the leader has begun: the save, the memo told, then the ask.
         suspend_once().await;
         store(&c, std::slice::from_ref(&mine));
-        pages.note_saved(&mine, NOW);
+        pages.note_saved(&mine, Stored::New, NOW);
         pages.serve(&s, &follow, NOW).await
     };
     let (_, rb) = join(pages.serve(&s, &lead, NOW), writer);
@@ -1860,7 +1907,7 @@ fn a_new_reply_is_appended_to_the_memo_in_place() {
     // What `handle_event` does after a successful save, before its OK.
     let mine = reply(&hex(5_000), C, &hex(1), 3_000);
     store(&c, std::slice::from_ref(&mine));
-    pages.note_saved(&mine, NOW + 1);
+    pages.note_saved(&mine, Stored::New, NOW + 1);
 
     let a = ask(
         &pages,
@@ -1878,7 +1925,7 @@ fn a_new_reply_is_appended_to_the_memo_in_place() {
     assert_eq!(a["last"], serde_json::json!([3_000, mine.id]));
     assert_eq!(a["as_of"], NOW + 1);
     // Saved twice (a repeat submission): still one post.
-    pages.note_saved(&mine, NOW + 2);
+    pages.note_saved(&mine, Stored::New, NOW + 2);
     assert_eq!(
         ask(&pages, &s, &hex(1), Selector::Last, NOW + 2)["total"],
         26
@@ -1888,6 +1935,79 @@ fn a_new_reply_is_appended_to_the_memo_in_place() {
         ask(&pages, &s, &hex(1), Selector::Last, NOW + 2)["posts"],
         index(&c, C, &hex(1)).answer(&hex(1), &Selector::Last)["posts"]
     );
+}
+
+#[test]
+fn a_repeat_of_a_stored_event_does_not_touch_the_memo() {
+    // `save_event` acknowledges an id it already holds without storing
+    // anything. Such a repeat must not reach the memo at all.
+    let c = db();
+    let ids = plain_topic(&c, 30);
+    let stored_reply = reply(&ids[12], C, &hex(1), 1_012);
+
+    // Against a settled memo: nothing changes, nothing is walked again.
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let before = ask(&pages, &s, &hex(1), Selector::Page(1), NOW);
+    let n = s.total_statements();
+    for _ in 0..3 {
+        pages.note_saved(&stored_reply, Stored::Known, NOW + 5);
+    }
+    assert_eq!(ask(&pages, &s, &hex(1), Selector::Page(1), NOW + 5), before);
+    assert_eq!(before["as_of"], NOW, "the index is as it was walked");
+    assert_eq!(s.total_statements(), n);
+
+    // During a walk: the walk is still remembered, so the next request
+    // reads the memo. Resubmitted on every turn, as an attacker would.
+    let pages = TopicPages::default();
+    let s = Slow(Sqlite::new(&c));
+    let lead = Request {
+        channel: C.into(),
+        root: hex(1),
+        selector: Selector::Last,
+    };
+    let replaying = async {
+        for _ in 0..8 {
+            pages.note_saved(&stored_reply, Stored::Known, NOW);
+            suspend_once().await;
+        }
+    };
+    let (answered, ()) = join(pages.serve(&s, &lead, NOW), replaying);
+    assert_eq!(answered.unwrap()["total"], 30);
+    let n = s.0.total_statements();
+    assert_eq!(n, 3, "resolve, probe, walk");
+    assert_eq!(
+        ask(&pages, &s.0, &hex(1), Selector::Page(1), NOW)["page"],
+        1
+    );
+    assert_eq!(s.0.total_statements(), n, "the walk was remembered");
+
+    // The same event newly stored does overtake a walk of its topic.
+    let pages = TopicPages::default();
+    let s = Slow(Sqlite::new(&c));
+    let saving = async {
+        suspend_once().await;
+        pages.note_saved(&reply(&hex(5_000), C, &hex(1), 3_000), Stored::New, NOW);
+    };
+    let _ = join(pages.serve(&s, &lead, NOW), saving);
+    let n = s.0.total_statements();
+    ask(&pages, &s.0, &hex(1), Selector::Page(1), NOW);
+    assert!(
+        s.0.total_statements() > n,
+        "an overtaken walk is not remembered"
+    );
+}
+
+#[test]
+fn a_conflicting_insert_is_a_known_event_and_anything_else_is_new() {
+    assert_eq!(Stored::of_insert(Some(0)), Stored::Known);
+    assert_eq!(Stored::of_insert(Some(1)), Stored::New);
+    // The tag-index trigger's rows may be counted with the event's own.
+    assert_eq!(Stored::of_insert(Some(7)), Stored::New);
+    // No count reported: treated as new, so no new row is ever missed.
+    assert_eq!(Stored::of_insert(None), Stored::New);
+    assert!(Stored::Known.is_saved() && Stored::New.is_saved());
+    assert!(!Stored::Failed.is_saved());
 }
 
 #[test]
@@ -1911,7 +2031,7 @@ fn a_new_edit_joins_the_memo_and_other_events_leave_it_alone() {
         },
     ];
     for e in &events {
-        pages.note_saved(e, NOW + 1);
+        pages.note_saved(e, Stored::New, NOW + 1);
     }
     let a = ask(&pages, &s, &hex(1), Selector::Last, NOW + 1);
     assert_eq!(s.total_statements(), n);
@@ -1932,7 +2052,7 @@ fn told(
     let before = s.total_statements();
     for e in events {
         store(c, std::slice::from_ref(e));
-        pages.note_saved(e, NOW + 1);
+        pages.note_saved(e, Stored::New, NOW + 1);
     }
     before
 }
@@ -2058,7 +2178,7 @@ fn the_plaintext_original_of_a_sealed_root_arriving_drops_the_memo() {
     assert_eq!(a["keys"], serde_json::json!([inner, env]));
     // The envelope saved again changes nothing.
     let n = s.total_statements();
-    pages.note_saved(&sealed(&env, C, &inner, None, 1_000), NOW + 1);
+    pages.note_saved(&sealed(&env, C, &inner, None, 1_000), Stored::New, NOW + 1);
     ask(&pages, &s, &env, Selector::Last, NOW + 1);
     assert_eq!(s.total_statements(), n);
 }
@@ -2167,7 +2287,7 @@ fn edits_saved_while_memoised_are_placed_as_a_walk_would_place_them() {
         edit(&hex(911), C, &r, &hex(910), 6_001),
         edit(&hex(912), C, &r, &hex(911), 6_002),
         edit(&hex(913), C, &r, &hex(912), 6_003),
-        // A sealed post: five edits by whoever, the newest three listed.
+        // A sealed post: each signer's newest edit of the post itself.
         edit_by(&hex(920), C, &r, &hex(701), &forger, 7_000),
         edit(&hex(921), C, &r, &hex(701), 7_001),
         edit_by(&hex(922), C, &r, &hex(920), &forger, 7_002),
@@ -2189,7 +2309,7 @@ fn edits_saved_while_memoised_are_placed_as_a_walk_would_place_them() {
                 serde_json::to_string(&e.tags).unwrap()
             ],
         );
-        pages.note_saved(e, NOW + 1);
+        pages.note_saved(e, Stored::New, NOW + 1);
     }
     assert_memo_is_a_fresh_walk(&c, &pages, &s, &r);
     assert_eq!(
@@ -2212,12 +2332,7 @@ fn edits_saved_while_memoised_are_placed_as_a_walk_would_place_them() {
     let second = ask(&pages, &s, &r, Selector::Page(2), NOW + 1);
     assert_eq!(
         second["edits"],
-        serde_json::json!([
-            [hex(906), r],
-            [hex(921), hex(701)],
-            [hex(922), hex(920)],
-            [hex(923), hex(701)]
-        ])
+        serde_json::json!([[hex(906), r], [hex(920), hex(701)], [hex(923), hex(701)]])
     );
 }
 
@@ -2363,8 +2478,16 @@ fn writes_elsewhere_during_a_walk_do_not_send_its_waiters_away() {
             // A burst of unrelated writes on every turn of the loop.
             for _ in 0..5 {
                 n += 1;
-                pages.note_saved(&reply(&hex(50_000 + n), C, &hex(2), 3_000 + n), NOW);
-                pages.note_saved(&reply(&hex(60_000 + n), D, &hex(1), 3_000 + n), NOW);
+                pages.note_saved(
+                    &reply(&hex(50_000 + n), C, &hex(2), 3_000 + n),
+                    Stored::New,
+                    NOW,
+                );
+                pages.note_saved(
+                    &reply(&hex(60_000 + n), D, &hex(1), 3_000 + n),
+                    Stored::New,
+                    NOW,
+                );
                 pages.note_deleted([hex(70_000 + n).as_str()]);
             }
             waiting.as_mut().poll(cx)
@@ -2439,7 +2562,7 @@ fn the_memo_keeps_to_its_row_budget_by_dropping_the_least_recently_read() {
 fn after_the_save() -> String {
     let src = include_str!("nip_handlers.rs");
     let start = src
-        .find("let saved = self.save_event(&event, treatment).await;")
+        .find("let stored = self.save_event(&event, treatment).await;")
         .expect("handle_event saves the event");
     let end = src[start..]
         .find("fn validate_event")
@@ -2454,7 +2577,7 @@ fn after_the_save() -> String {
 fn the_memo_hears_of_a_save_before_the_writer_gets_ok() {
     let body = after_the_save();
     let noted = body
-        .find("self.topic_pages.note_saved(&event")
+        .find("self.topic_pages.note_saved(&event,stored,")
         .expect("handle_event tells the memo");
     let ok = body
         .find("Self::send_ok(ws,&event.id,true,\"\")")

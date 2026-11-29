@@ -107,17 +107,50 @@ impl EventRow {
 // D1 event storage
 // ---------------------------------------------------------------------------
 
+/// What a save did to the `events` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stored {
+    /// The row was inserted by this save.
+    New,
+    /// A regular event whose id was already stored: `ON CONFLICT DO
+    /// NOTHING` kept the existing row and changed nothing. The submission
+    /// is still acknowledged, as a repeat always was.
+    Known,
+    /// Nothing was stored: the write failed, or a newer version of a
+    /// replaceable event refused it.
+    Failed,
+}
+
+impl Stored {
+    /// The outcome of a regular event's `INSERT … ON CONFLICT (id) DO
+    /// NOTHING` that ran without error, from D1's change count for it:
+    /// zero rows changed is exactly "the id was already stored". A count
+    /// D1 did not report is read as a new row, so that nothing which
+    /// follows a new row is ever skipped.
+    pub(crate) fn of_insert(changes: Option<usize>) -> Self {
+        match changes {
+            Some(0) => Stored::Known,
+            _ => Stored::New,
+        }
+    }
+
+    /// Whether the event is in the store after the save (new or not).
+    pub(crate) fn is_saved(self) -> bool {
+        self != Stored::Failed
+    }
+}
+
 impl NostrRelayDO {
-    pub(crate) async fn save_event(&self, event: &NostrEvent, treatment: EventTreatment) -> bool {
+    pub(crate) async fn save_event(&self, event: &NostrEvent, treatment: EventTreatment) -> Stored {
         let db = match self.env.d1("DB") {
             Ok(db) => db,
-            Err(_) => return false,
+            Err(_) => return Stored::Failed,
         };
 
         let d_tag = filter::d_tag_value(event);
         let tags_json = match serde_json::to_string(&event.tags) {
             Ok(j) => j,
-            Err(_) => return false,
+            Err(_) => return Stored::Failed,
         };
         let now = auth::js_now_secs();
 
@@ -139,7 +172,7 @@ impl NostrRelayDO {
             JsValue::from_f64(now as f64),
         ];
 
-        let stored = match treatment {
+        let outcome = match treatment {
             EventTreatment::Replaceable => {
                 // Same NIP-01 total order as the addressable arm below, keyed
                 // on (kind, pubkey) alone. Before this, a late older kind 0 or
@@ -155,20 +188,27 @@ impl NostrRelayDO {
 
                 let insert_bound = match insert_stmt.bind(&insert_binds) {
                     Ok(s) => s,
-                    Err(_) => return false,
+                    Err(_) => return Stored::Failed,
                 };
                 let prune_bound = match prune_stmt.bind(&prune_binds) {
                     Ok(s) => s,
-                    Err(_) => return false,
+                    Err(_) => return Stored::Failed,
                 };
 
                 match db.batch(vec![insert_bound, prune_bound]).await {
-                    Ok(results) => results
-                        .first()
-                        .and_then(|r| r.meta().ok().flatten())
-                        .and_then(|m| m.changes)
-                        .is_some_and(|n| n > 0),
-                    Err(_) => false,
+                    Ok(results) => {
+                        let landed = results
+                            .first()
+                            .and_then(|r| r.meta().ok().flatten())
+                            .and_then(|m| m.changes)
+                            .is_some_and(|n| n > 0);
+                        if landed {
+                            Stored::New
+                        } else {
+                            Stored::Failed
+                        }
+                    }
+                    Err(_) => Stored::Failed,
                 }
             }
             EventTreatment::ParameterizedReplaceable => {
@@ -191,11 +231,11 @@ impl NostrRelayDO {
 
                 let insert_bound = match insert_stmt.bind(&insert_binds) {
                     Ok(s) => s,
-                    Err(_) => return false,
+                    Err(_) => return Stored::Failed,
                 };
                 let prune_bound = match prune_stmt.bind(&prune_binds) {
                     Ok(s) => s,
-                    Err(_) => return false,
+                    Err(_) => return Stored::Failed,
                 };
 
                 // Report whether the INSERT landed. A stale event is refused by
@@ -203,20 +243,35 @@ impl NostrRelayDO {
                 // not broadcast or project an event the store did not keep
                 // (moderation and broker projections are 3xxxx kinds too).
                 match db.batch(vec![insert_bound, prune_bound]).await {
-                    Ok(results) => results
-                        .first()
-                        .and_then(|r| r.meta().ok().flatten())
-                        .and_then(|m| m.changes)
-                        .is_some_and(|n| n > 0),
-                    Err(_) => false,
+                    Ok(results) => {
+                        let landed = results
+                            .first()
+                            .and_then(|r| r.meta().ok().flatten())
+                            .and_then(|m| m.changes)
+                            .is_some_and(|n| n > 0);
+                        if landed {
+                            Stored::New
+                        } else {
+                            Stored::Failed
+                        }
+                    }
+                    Err(_) => Stored::Failed,
                 }
             }
             EventTreatment::Regular => match insert_stmt.bind(&insert_binds) {
-                Ok(s) => s.run().await.is_ok(),
-                Err(_) => false,
+                // A repeat of a stored id conflicts, changes nothing and is
+                // still a success; the change count tells the two apart.
+                Ok(s) => match s.run().await {
+                    Ok(result) => {
+                        Stored::of_insert(result.meta().ok().flatten().and_then(|m| m.changes))
+                    }
+                    Err(_) => Stored::Failed,
+                },
+                Err(_) => Stored::Failed,
             },
-            EventTreatment::Ephemeral => true,
+            EventTreatment::Ephemeral => Stored::New,
         };
+        let stored = outcome.is_saved();
 
         // Sprint v10: kind-0 ingest hook. Project the most-recent kind-0
         // metadata into the `profiles` table so name resolution and @mention
@@ -245,7 +300,7 @@ impl NostrRelayDO {
             }
         }
 
-        stored
+        outcome
     }
 
     /// Parse `event.content` as a NIP-01 metadata JSON object and UPSERT
