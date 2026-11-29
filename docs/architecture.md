@@ -17,8 +17,8 @@ sequenceDiagram
 
     B->>A: WebAuthn register/login
     A-->>B: Session token + NIP-98 bearer
-    B->>R: WebSocket (NIP-01 REQ/EVENT, NIP-45 COUNT, SECTION-STATS)
-    R-->>B: Subscribed events, counts, section stats
+    B->>R: WebSocket (NIP-01 REQ/EVENT, NIP-45 COUNT, SECTION-STATS, TOPIC-PAGE)
+    R-->>B: Subscribed events, counts, section stats, topic pages
     B->>P: PUT/GET pod resources
     P-->>B: LDP containers / ACL
     B->>S: Search query
@@ -305,6 +305,55 @@ sequenceDiagram
 
 Against a relay without the NIP-11 block, or on any refusal, `NOTICE` or 8 s timeout, the section stats count as failed
 and the page freezes on the window and the root list, with the per-topic pump filling every figure (the PR #130 behaviour).
+
+`TOPIC-PAGE` in the request lifecycle above is decided in ADR-2039 and not yet built; see the next section.
+
+## Thread pages
+
+**Decided, not yet built** ([ADR-2039](adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md);
+requirements in [`prd/prd-thread-pages.md`](prd/prd-thread-pages.md)). Nothing below is on main at `fda6c42`; the modules
+named are the planned ones. A thread page (forum `pages/thread.rs`, BBS `views/thread.rs`, shared logic planned in
+client-core `topics::pages`, `stores::channels::topic_pages` and `stores::topic_read`) shows one numbered page of 25 posts.
+The relay says which posts are on the page; the client fetches them with one REQ and paints once.
+
+```mermaid
+sequenceDiagram
+    participant C as Client (forum or BBS)
+    participant N as relay-worker NIP-11 (HTTP)
+    participant R as relay-worker DO
+    participant D as D1 (events, event_tags)
+
+    C->>N: GET / (Accept: application/nostr+json), once per session
+    N-->>C: nostr_bbs.topic_page {verb, version 1, per_page 25}
+    Note over C: selector = focus link, else page number, else read mark, else last page
+    Note over C,R: in a gated zone the request goes out after AUTH OK
+    C->>R: TOPIC-PAGE {channel, root, one selector}
+    R->>R: admission = channel_read_decision_for(42) on cached_channel_zone (pin first)
+    alt refused, no such channel, or root not in this channel
+        R-->>C: CLOSED auth-required / restricted (one text, never an empty page)
+    else admitted, topic index memoised (30 s, kept current by writes)
+        R-->>C: TOPIC-PAGE {posts, edits, total, pages, page, focus, first_unread, last}
+    else admitted, no memo
+        R->>D: resolve root and its keys (stored id, sealed original, envelope)
+        R->>D: per key, probe the e-tag index up to the cap, then walk it oldest first
+        D-->>R: posts and edits of this channel
+        R-->>C: TOPIC-PAGE {posts, edits, total, pages, page, focus, first_unread, last}
+    else admitted, more than 30,000 index rows name a key
+        R-->>C: CLOSED too-large
+    end
+    C->>R: REQ page body (ids of posts, edits, quotes, and kinds 5, 7, 42, 1111 by e-tag of page ids)
+    R-->>C: EVENT for each (gated per event as any REQ), then EOSE
+    Note over C: decrypt, fold edits, reactions and deletions
+    Note over C: paint once when all of it is in, then scroll once to focus or first unread
+    Note over C: mark read up to the newest post on this page
+```
+
+A page holds posts by one rule on both sides: the topic root is post #1, then the kind-42 events filed in the topic's
+channel whose first `reply`-marked `e` tag names the root (or a sealed root's other id), excluding edits and expired
+events, ordered by `(created_at, id)`. A deletion moves later posts up by one; links by post id are resolved on every
+request. Pictures, link previews, quotes and deleted posts have fixed heights, so the page does not change height after
+paint; that property is to be measured in a browser and is not yet. Against a relay without the NIP-11 block, on `too-large`
+or after 8 s, the client shows the newest 25 posts as a single page with the line "Older posts need a newer relay".
 
 ## Agent Control Surface Protocol
 

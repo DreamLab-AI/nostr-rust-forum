@@ -18,6 +18,37 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Thread pages: a topic opens on numbered pages of 25 posts (upcoming in this release, 2026-11-29)
+
+Decided in [ADR-2039](docs/adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md); requirements in
+[`docs/prd/prd-thread-pages.md`](docs/prd/prd-thread-pages.md). The entries below describe what this release will carry.
+The code is being built in separate changes and is not in the commit that adds this entry; nothing here has been run on
+D1, in a browser or against a live relay, and the cost figures are local SQLite measurements.
+
+- **Relay: `TOPIC-PAGE` verb (upcoming).** One request, `["TOPIC-PAGE", <id>, {"channel", "root", and one of "page",
+  "at":"last", "focus", "after"}]`, will be answered once with one page of a topic: up to 25 post ids in order, the
+  topic's total and page count, the edits that apply to the page, and where a linked or first unread post lands. The
+  topic root is post #1; edits never count; a deletion moves later posts up by one. Admission is the channel read rule
+  REQ uses, and a refused reader, a missing channel and a root from another channel get the same `CLOSED` text. It walks
+  the existing tag index (no migration, no new index), at most 30,000 index rows per topic key (`too-large` beyond), and
+  keeps each topic's index in memory for 30 s. Advertised in NIP-11 as `nostr_bbs.topic_page`. Deploy the relay before
+  the clients.
+- **Forum and BBS clients: thread pages (upcoming).** A thread will show one page of 25 posts with a pager at top and
+  bottom (BBS: also keys `n`, `p`, `g`, `G`), addressed `?page=N`. A link to a post opens the page that holds it; with
+  no link a thread opens at the first unread post, and one never read opens on its last page. A page is painted once,
+  when its posts, edits, reactions and decryption are in. New posts append to the last page while it has room and are
+  otherwise announced as "N new replies"; a live edit folds in place; a deleted post leaves a fixed-height line.
+  Reactions will show on old pages too. A per-topic read mark is kept on the device. Against a relay without the verb a
+  thread shows its newest 25 posts with the line "Older posts need a newer relay".
+- **Forum client: fixed picture box (upcoming).** Images and videos will sit in one box 300 px tall whatever their
+  state (loading, shown, failed, locked, tap to load), and a failed link preview will keep its 112 px frame, so a
+  picture or preview settling no longer changes the page's height. The BBS's ASCII pictures get a fixed-height box for
+  the same reason.
+- **Removed (upcoming): thread landing and re-pin.** `topics::landing` (`Landing`, `landing_target`,
+  `history_settled`), `thread_events`, `THREAD_WINDOW` and the `window.__ENV__.THREAD_WINDOW` setting, and both
+  clients' landing blocks and "Load older posts" / "Load newer posts" paging go, replaced by the pages above and not
+  kept as a fallback. `post_anchor_id` moves to `topics::pages`.
+
 ### Forum client: subscribe to topics, subscribed-topics panel (2026-11-28)
 
 Built on the client-core subscriptions store below. Not seen in a browser.
