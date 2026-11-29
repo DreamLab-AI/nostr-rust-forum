@@ -871,7 +871,31 @@ impl NostrRelayDO {
     /// Whether `pubkey` is on the whitelist, or `Err` when D1 could not
     /// answer, so a write refused for that reason can say so rather than
     /// telling a member they are not allowed to post.
+    ///
+    /// The lookup is a read, so a failed attempt is retried after each pause
+    /// in [`WHITELIST_RETRY_PAUSES_MS`] before the error is returned: one D1
+    /// hiccup (a dropped connection, a query queued behind a slow one) no
+    /// longer refuses a member's post. Still fails closed when every attempt
+    /// fails.
     pub(crate) async fn whitelist_lookup(&self, pubkey: &str) -> std::result::Result<bool, String> {
+        let mut attempt = 0usize;
+        loop {
+            match self.whitelist_lookup_once(pubkey).await {
+                Ok(found) => return Ok(found),
+                Err(e) => {
+                    let Some(pause) = WHITELIST_RETRY_PAUSES_MS.get(attempt) else {
+                        return Err(e);
+                    };
+                    attempt += 1;
+                    console_error!("whitelist lookup attempt {attempt} failed, retrying: {e}");
+                    worker::Delay::from(std::time::Duration::from_millis(*pause)).await;
+                }
+            }
+        }
+    }
+
+    /// One attempt of [`Self::whitelist_lookup`].
+    async fn whitelist_lookup_once(&self, pubkey: &str) -> std::result::Result<bool, String> {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
         let now = auth::js_now_secs();
         let stmt = db
@@ -884,6 +908,11 @@ impl NostrRelayDO {
             .map_err(|e| e.to_string())
     }
 }
+
+/// Pauses before the second and third attempts of a whitelist lookup. Short
+/// enough that a member does not notice, long enough to outlast one slow query
+/// ahead of it in D1's queue.
+const WHITELIST_RETRY_PAUSES_MS: [u64; 2] = [80, 250];
 
 #[cfg(test)]
 mod addressable_tests {
