@@ -232,10 +232,6 @@ pub struct ChannelStore {
     zone_keys: StoredValue<Option<crate::zone_crypto::store::ZoneKeyStore>>,
     /// True message totals per channel (see [`ChannelTotal`]).
     totals: RwSignal<HashMap<String, ChannelTotal>>,
-    /// Topic lists: list key (`topic_key`) -> (channel id, topic root id,
-    /// lower-case). A topic is paged on its own (`#e:[root]`, sealed replies
-    /// carry the root as an outer `reply` tag) into its own list and window.
-    topic_targets: StoredValue<HashMap<String, (String, String)>>,
     /// Topic-root lists: list key (`roots_key`) -> channel id. Filled by
     /// one `{"#t":["topic"],"#e":[channel]}` REQ per channel; not windowed.
     roots_targets: StoredValue<HashMap<String, String>>,
@@ -333,7 +329,6 @@ impl ChannelStore {
             thread_window_max: configured_thread_window(),
             zone_keys: StoredValue::new(None),
             totals: RwSignal::new(HashMap::new()),
-            topic_targets: StoredValue::new(HashMap::new()),
             roots_targets: StoredValue::new(HashMap::new()),
             roots_answered: RwSignal::new(HashSet::new()),
             roots_failed: RwSignal::new(HashSet::new()),
@@ -1325,29 +1320,12 @@ impl ChannelStore {
 
     // -- Topic lists ---------------------------------------------------------
 
-    /// Register topic `root` of `channel` for its own paged list and return
-    /// the list key (also the key of its history cursor). Idempotent.
-    pub fn register_topic(&self, channel: &str, root: &str) -> String {
-        let key = topic_key(root);
-        self.topic_targets.update_value(|m| {
-            m.entry(key.clone())
-                .or_insert_with(|| (channel.to_string(), root.to_lowercase()));
-        });
-        key
-    }
-
     /// Where an ingested page event belongs. For a channel list, its own
-    /// channel. For a topic list, the topic list, but only if the event is
-    /// in the topic's channel (resolved from its root-marked channel tag,
-    /// like the relay's gate) and replies to that topic: anything else a
-    /// `#e:[root]` answer returns (a crafted event naming the root without
-    /// being in the channel) is dropped, decrypt state and all.
-    ///
-    /// A topic open as a numbered page ([`Self::open_topic_page`]) takes the
-    /// page rule instead: in the channel, and a post of the shown page, an
+    /// channel. A topic open as a numbered page ([`Self::open_topic_page`])
+    /// takes the page rule: in the channel, and a post of the shown page, an
     /// edit of one or of the root, or an answer to one (see
-    /// `topic_pages::belongs`). A topic opened the old way keeps the rule
-    /// above.
+    /// `topic_pages::belongs`); anything else a `#e:[root]` answer returns is
+    /// dropped, decrypt state and all.
     fn route_to_list(
         &self,
         key: &str,
@@ -1384,19 +1362,7 @@ impl ChannelStore {
             self.forget_unheld(vec![ev.id]);
             return None;
         }
-        let Some((channel, topic)) = self.topic_targets.with_value(|m| m.get(key).cloned()) else {
-            return Some((cid, ev));
-        };
-        let replies_to_topic = nostr_bbs_core::sealed::reply_root_of(&ev)
-            .is_some_and(|r| r.eq_ignore_ascii_case(&topic));
-        if cid == channel && replies_to_topic {
-            Some((key.to_string(), ev))
-        } else {
-            if let Some(z) = self.zone_store() {
-                z.forget(std::slice::from_ref(&ev.id));
-            }
-            None
-        }
+        Some((cid, ev))
     }
 
     /// Fetch channel `cid`'s topic roots once per session: one REQ

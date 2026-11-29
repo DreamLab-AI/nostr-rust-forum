@@ -952,7 +952,7 @@ pub fn pager_items(page: u32, pages: u32) -> Vec<PagerItem> {
 
 /// DOM id of a rendered post, for deep-link scrolling: `post-<lower-case id>`.
 pub fn post_anchor_id(event_id: &str) -> String {
-    super::landing::post_anchor_id(event_id)
+    format!("post-{}", event_id.to_lowercase())
 }
 
 #[cfg(test)]
@@ -2265,11 +2265,7 @@ mod tests {
     }
 
     #[test]
-    fn the_anchor_is_the_one_the_pages_already_use() {
+    fn the_anchor_is_the_lower_cased_id_with_a_prefix() {
         assert_eq!(post_anchor_id("ABC"), "post-abc");
-        assert_eq!(
-            post_anchor_id("ABC"),
-            crate::topics::landing::post_anchor_id("ABC")
-        );
     }
 }
