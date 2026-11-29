@@ -60,10 +60,21 @@ pub const TOPIC_PAGE_UNKNOWN_NOTICE: &str = "Unknown message type: TOPIC-PAGE";
 /// posts and comments that answer a post on the page.
 const BODY_TAG_KINDS: [u64; 4] = [5, 7, 42, 1111];
 
-/// The most events the page body asks for per post named in `#e`. The relay
-/// applies a filter's limit to each tag value on its own, so a page costs
-/// at most this many rows per id.
-const BODY_TAG_LIMIT: u64 = 100;
+/// The most events the page body asks for across all the posts it names in
+/// `#e`: the relay's own ceiling for one filter (`MAX_QUERY_LIMIT` in its
+/// `relay_do/storage.rs`). The relay applies a filter's limit to the whole
+/// filter, newest first, not to each tag value, so asking for less would
+/// let one busy post crowd out the rest of the page.
+const BODY_TAG_LIMIT: u64 = 1_000;
+
+/// The kinds the page body asks for by the root's ids: deletions and
+/// reactions only. Every reply and every edit in the topic names the root
+/// in an `e` tag, so a filter that also matched kind 42 would return the
+/// topic's newest posts and none of what page 1 needs.
+const ROOT_TAG_KINDS: [u64; 2] = [5, 7];
+
+/// The most deletions and reactions of the root the page body asks for.
+const ROOT_TAG_LIMIT: u64 = 200;
 
 /// Pages shown either side of the current one in the pager.
 const PAGER_NEIGHBOURS: u32 = 2;
@@ -140,8 +151,14 @@ pub fn page_of_ordinal(ordinal: u32) -> u32 {
     ordinal / POSTS_PER_PAGE + 1
 }
 
-/// The ordinals `page` holds. Page 0 reads as page 1; a page past what
-/// `u32` can count gives an empty range at the end.
+/// The ordinals `page` holds. Page 0 reads as page 1.
+///
+/// The arithmetic saturates at `u32::MAX` and never overflows. A topic
+/// holds at most `u32::MAX` posts, so its ordinals end at `u32::MAX - 1`
+/// and every one of them is inside the range of the page
+/// [`page_of_ordinal`] gives. The last page `u32` can count is therefore
+/// cut short at `u32::MAX` (20 ordinals, not 25), and any page past it
+/// gives the empty range `u32::MAX..u32::MAX`.
 pub fn ordinal_range(page: u32) -> Range<u32> {
     let start = (page.max(1) - 1).saturating_mul(POSTS_PER_PAGE);
     start..start.saturating_add(POSTS_PER_PAGE)
@@ -173,6 +190,9 @@ pub struct PagePost {
     /// A sealed post's original id, which it is held under once opened.
     pub original: Option<String>,
     /// The post it quotes, when that is readable from its plaintext tags.
+    /// Always `None` for a sealed post, whose quote tag is inside the
+    /// ciphertext: the relay cannot see it, so the page body does not fetch
+    /// the quoted post (see [`page_cards`] for what the card then shows).
     pub quote: Option<String>,
 }
 
@@ -310,10 +330,39 @@ impl TopicPage {
         self.row_of(id).is_some()
     }
 
-    /// The filters of the one REQ that fetches this page's body: first the
-    /// page's posts, their edits and the posts they quote, by id; then the
-    /// deletions, reactions and answering posts that name a post on the
-    /// page, at most 100 per post. Empty when the page lists no post.
+    /// Whether `id` is one of the ids the topic root is known by.
+    fn is_root_key(&self, id: &str) -> bool {
+        self.keys.iter().any(|k| k.eq_ignore_ascii_case(id))
+    }
+
+    /// The filters of the one REQ that fetches this page's body, up to
+    /// three:
+    ///
+    /// 1. by id: the page's posts, the edits the answer lists and the posts
+    ///    the page's posts quote;
+    /// 2. the deletions, reactions and answering posts and comments that
+    ///    name a post on the page other than the root, at most 1,000 in
+    ///    all;
+    /// 3. on a page that shows the root (page 1): the root's own deletions
+    ///    and reactions, at most 200.
+    ///
+    /// Empty when the page lists no post. There is then no REQ to wait for,
+    /// and the caller treats the body as settled at once (see
+    /// [`page_ready`]). The second filter is left out when the root is the
+    /// page's only post.
+    ///
+    /// The root is never named beside kinds 42 and 1111. Every reply and
+    /// every edit in the topic carries an `e` tag naming the root, so that
+    /// one value would match the whole topic and fill the filter's limit
+    /// with its newest events. The root's edits come by id (the answer
+    /// lists them) and its replies are the pages themselves.
+    ///
+    /// The relay applies a filter's limit to the whole filter, newest
+    /// first, not to each `#e` value. The second filter asks for the
+    /// relay's maximum of 1,000. What remains: a page whose posts together
+    /// have more than 1,000 reactions, deletions and children loses the
+    /// oldest of them, and a root with more than 200 reactions and
+    /// deletions loses the oldest of those.
     ///
     /// The second filter names each sealed post by its original id as well
     /// as its envelope id: once opened, a sealed post is held (and reacted
@@ -326,6 +375,9 @@ impl TopicPage {
             let mut seen = HashSet::new();
             ids.filter(|id| seen.insert(id.as_str())).cloned().collect()
         }
+        fn names(p: &PagePost) -> impl Iterator<Item = &String> {
+            std::iter::once(&p.id).chain(p.original.as_ref())
+        }
         let by_id = unique(
             self.posts
                 .iter()
@@ -336,20 +388,36 @@ impl TopicPage {
         let named = unique(
             self.posts
                 .iter()
-                .flat_map(|p| std::iter::once(&p.id).chain(p.original.as_ref())),
+                .flat_map(names)
+                .filter(|id| !self.is_root_key(id)),
         );
-        vec![
-            Filter {
-                ids: Some(by_id),
-                ..Filter::default()
-            },
-            Filter {
+        let shows_root = self
+            .posts
+            .iter()
+            .flat_map(names)
+            .any(|id| self.is_root_key(id));
+
+        let mut filters = vec![Filter {
+            ids: Some(by_id),
+            ..Filter::default()
+        }];
+        if !named.is_empty() {
+            filters.push(Filter {
                 kinds: Some(BODY_TAG_KINDS.to_vec()),
                 e_tags: Some(named),
                 limit: Some(BODY_TAG_LIMIT),
                 ..Filter::default()
-            },
-        ]
+            });
+        }
+        if shows_root {
+            filters.push(Filter {
+                kinds: Some(ROOT_TAG_KINDS.to_vec()),
+                e_tags: Some(unique(self.keys.iter())),
+                limit: Some(ROOT_TAG_LIMIT),
+                ..Filter::default()
+            });
+        }
+        filters
     }
 
     /// Whether this is the topic's last page, the one live replies join.
@@ -431,14 +499,19 @@ fn expired(ev: &NostrEvent, now: u64) -> bool {
 /// replies to nothing). A sealed envelope counts by its outer tags, which
 /// copy the reply tag. Edits, quotes without a reply tag, replies to
 /// another post, comments (kind 1111) and reactions never count.
+///
+/// Ids are compared exactly, as the relay's SQL `=` does, so both sides
+/// count the same events: pass `channel` and `keys` as the relay holds
+/// them (lower-case hex, as [`TopicPage`] carries them). A tag naming the
+/// root or the channel in another case does not match.
 pub fn counts_as_post(ev: &NostrEvent, channel: &str, keys: &[String], now: u64) -> bool {
     if ev.kind != 42 || edit_target_of(ev).is_some() || expired(ev, now) {
         return false;
     }
-    if !sealed::channel_of(ev).is_some_and(|c| c.eq_ignore_ascii_case(channel)) {
+    if sealed::channel_of(ev) != Some(channel) {
         return false;
     }
-    let is_key = |id: &str| keys.iter().any(|k| k.eq_ignore_ascii_case(id));
+    let is_key = |id: &str| keys.iter().any(|k| k == id);
     match sealed::reply_root_of(ev) {
         Some(parent) => is_key(parent),
         None => is_key(&ev.id),
@@ -448,7 +521,7 @@ pub fn counts_as_post(ev: &NostrEvent, channel: &str, keys: &[String], now: u64)
 /// What a page does with a post that arrives while it is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LivePlacement {
-    /// Show it at the end of this page.
+    /// Show it on this page, after the posts the relay listed.
     Append,
     /// It belongs on a later page: count it in the "new replies" marker.
     NewRepliesElsewhere,
@@ -468,13 +541,32 @@ pub enum LivePlacement {
 /// [`POSTS_PER_PAGE`]; past that, or on any earlier page, it is a new reply
 /// elsewhere. Order is the relay's: a post that sorts before
 /// [`TopicPage::last`] is never appended.
+///
+/// # The caller's part
+///
+/// This sees the page as the relay answered it and a count, not the tail
+/// itself, so two things are the caller's to uphold:
+///
+/// - **Never pass an event twice.** An event the page lists is recognised
+///   and ignored, but one already in the live tail, or already counted as
+///   a new reply elsewhere, cannot be told from a new one by `appended`
+///   alone. The caller checks its own tail and its seen ids first;
+///   otherwise a repeat is appended, or counted, again.
+/// - **Keep the tail in the relay's order**, `(created_at, id)` ascending,
+///   not in arrival order. [`page_cards`] renders the tail in that order
+///   whatever order the ids are given in, so a tail kept otherwise would
+///   disagree with what is on screen.
+///
+/// An [`LivePlacement::Append`] may sort before a post already in the
+/// tail (it arrived late but still after [`TopicPage::last`]); it is
+/// inserted at its place in that order, not at the end.
 pub fn place_live(ev: &NostrEvent, page: &TopicPage, appended: usize, now: u64) -> LivePlacement {
     if !counts_as_post(ev, &page.channel, &page.keys, now) {
         return LivePlacement::Ignore;
     }
     let id = ev.id.to_lowercase();
     let original = sealed::parse_sealed(&ev.tags).map(|s| s.inner_id);
-    let is_root = page.keys.contains(&id);
+    let is_root = page.is_root_key(&id);
     if is_root || page.holds(&id) || original.is_some_and(|o| page.holds(&o)) {
         return LivePlacement::Ignore;
     }
@@ -531,7 +623,12 @@ impl PageCard {
 }
 
 /// The cards of `page`, in the relay's page order, followed by the live
-/// posts appended since (`live_tail`, ids in arrival order).
+/// posts appended since (`live_tail`).
+///
+/// The tail is rendered in the relay's order, creation time then id,
+/// whatever order its ids are given in: two live posts that arrive newest
+/// first still read oldest first. A tail id whose event is not held, or
+/// that the page already lists, adds nothing.
 ///
 /// `events` is whatever the client holds for the topic; only the page's
 /// own posts, the live tail and the posts that answer one of them become
@@ -549,8 +646,25 @@ impl PageCard {
 /// or a sealed envelope that has not been opened, is a
 /// [`PageCard::Locked`]. A row that turns out to be an edit (a sealed edit
 /// the relay cannot tell from a post) is folded into its target and has no
-/// card, and neither has a row whose event is not held. Deleted and locked
-/// children are left out.
+/// card, and neither has a row whose event is not held.
+///
+/// A child is a kind-42 filed in the page's channel, or a comment (kind
+/// 1111), that answers a post on the page. A kind-42 filed in another
+/// channel is never attached, the rule an edit must also meet: that channel
+/// may sit in another zone with other writers. A comment carries no channel
+/// tag of its own and belongs with its parent. Deleted and locked children
+/// are left out.
+///
+/// # Quotes of sealed posts
+///
+/// A sealed post's quote tag is inside its ciphertext, so the relay cannot
+/// list the quoted post and the page body does not fetch it. Such a card
+/// has a quote block only when the quoted post happens to be held already
+/// (it is on this page, for one); otherwise [`ReplyView::quote`] is `None`
+/// and the card shows no quote block. Nothing fetches the quoted post
+/// later. A renderer must not add the block to a painted card if the post
+/// turns up afterwards, as that would move everything below it: the cards
+/// a page paints with are the cards it keeps.
 ///
 /// `deleted` and `locked` hold lower-case ids; a sealed post may be named
 /// by its envelope or its original id.
@@ -580,12 +694,21 @@ pub fn page_cards(
             slots.push((p.id.to_lowercase(), original));
         }
     }
+    // The tail in the relay's order, not the order it was given in.
+    let mut tail: Vec<PostKey> = Vec::new();
     for id in live_tail {
         let id = id.to_lowercase();
-        if listed.insert(id.clone()) {
-            slots.push((id, None));
+        if let Some(ev) = by_id.get(&id) {
+            if listed.insert(id.clone()) {
+                tail.push(PostKey {
+                    created_at: ev.created_at,
+                    id,
+                });
+            }
         }
     }
+    tail.sort();
+    slots.extend(tail.into_iter().map(|key| (key.id, None)));
 
     let unreadable = |ev: &NostrEvent| {
         let id = ev.id.to_lowercase();
@@ -614,10 +737,16 @@ pub fn page_cards(
     };
 
     // Depth-1 children: readable posts and comments, not listed themselves,
-    // whose parent is a listed post.
+    // whose parent is a listed post. A kind-42 names its own channel and
+    // must be filed in this one; a kind-1111 names only its parent.
+    let in_channel = |ev: &NostrEvent| {
+        ev.kind == 1111
+            || sealed::channel_of(ev).is_some_and(|c| c.eq_ignore_ascii_case(&page.channel))
+    };
     let mut children_of: HashMap<String, Vec<&NostrEvent>> = HashMap::new();
     for (id, ev) in &by_id {
         let answers = (ev.kind == 42 || ev.kind == 1111)
+            && in_channel(ev)
             && edit_target_of(ev).is_none()
             && !listed.contains(id)
             && !is_root(id)
@@ -678,10 +807,21 @@ pub fn page_cards(
 }
 
 /// Whether `page` may paint: its body REQ has reached its end
-/// (`body_settled`), and none of its posts, their edits, the posts they
-/// quote, or the held `events` (which adds the children) is still waiting
+/// (`body_settled`), and nothing that belongs to the page is still waiting
 /// on a decryption (`undecided`, lower-case ids; a sealed post may be
 /// named by its envelope or its original id).
+///
+/// What belongs to the page: its posts, the edits the answer lists and the
+/// posts its posts quote, each by id, whether or not held yet; and any
+/// held event in `events` that names one of the page's posts other than
+/// the root in an `e` tag (a child, a live edit). Nothing else in `events`
+/// counts, so an undecided envelope of another topic, or a reply to this
+/// topic that sits on another page, never keeps the page from painting.
+/// The root is left out of that second rule because every reply in the
+/// topic names it; the root itself still counts as one of page 1's posts.
+///
+/// When [`TopicPage::body_filters`] is empty there is no body REQ, and the
+/// caller passes `body_settled` as `true` at once.
 ///
 /// A post the relay listed but did not deliver by the end of the body (it
 /// was deleted in between) does not hold the page back.
@@ -704,8 +844,25 @@ pub fn page_ready(
             || p.quote.as_ref().is_some_and(waiting)
     });
     let edits = page.edits.iter().any(|(edit, _)| waiting(edit));
-    let held = events.iter().any(|ev| waiting(&ev.id.to_lowercase()));
-    !(listed || edits || held)
+    if listed || edits {
+        return false;
+    }
+    let on_page: HashSet<&str> = page
+        .posts
+        .iter()
+        .flat_map(|p| std::iter::once(p.id.as_str()).chain(p.original.as_deref()))
+        .filter(|id| !page.is_root_key(id))
+        .collect();
+    let names_the_page = |ev: &NostrEvent| {
+        ev.tags.iter().any(|t| {
+            t.len() >= 2
+                && t[0].eq_ignore_ascii_case("e")
+                && on_page.contains(t[1].to_lowercase().as_str())
+        })
+    };
+    !events
+        .iter()
+        .any(|ev| waiting(&ev.id.to_lowercase()) && names_the_page(ev))
 }
 
 /// The post a freshly painted page scrolls to, once: the post the relay
@@ -915,18 +1072,36 @@ mod tests {
         assert_eq!(ordinal_range(1), 0..25);
         assert_eq!(ordinal_range(2), 25..50);
         assert_eq!(ordinal_range(0), 0..25, "page 0 reads as page 1");
-        for ordinal in 0..200 {
+        // Every ordinal a topic can have (a topic of u32::MAX posts ends at
+        // ordinal u32::MAX - 1) is inside the range of the page it is on.
+        let near_the_end = (u32::MAX - 60)..u32::MAX;
+        for ordinal in (0..200).chain(near_the_end) {
             let page = page_of_ordinal(ordinal);
             let range = ordinal_range(page);
             assert!(range.contains(&ordinal), "ordinal {ordinal} page {page}");
-            assert_eq!(range.len(), 25);
+        }
+        for page in [1, 2, 8, 171_798_691] {
+            assert_eq!(ordinal_range(page).len(), 25, "page {page}");
         }
         assert_eq!(page_of_ordinal(0), 1, "the root is on page 1");
         assert_eq!(page_of_ordinal(24), 1);
         assert_eq!(page_of_ordinal(25), 2);
-        // The far end neither overflows nor panics.
-        let far = ordinal_range(u32::MAX);
-        assert!(far.start <= far.end);
+        // The last post of a topic is on its last page, at any size.
+        for total in [1, 25, 26, 5_001, u32::MAX - 20, u32::MAX] {
+            assert_eq!(
+                page_of_ordinal(total - 1),
+                page_count(total),
+                "total {total}"
+            );
+        }
+        // The last page u32 can count is cut short at u32::MAX, and a page
+        // past it holds nothing.
+        let last = page_count(u32::MAX);
+        assert_eq!(last, 171_798_692);
+        assert_eq!(ordinal_range(last), 4_294_967_275..u32::MAX);
+        assert_eq!(ordinal_range(last + 1), u32::MAX..u32::MAX);
+        assert_eq!(ordinal_range(u32::MAX), u32::MAX..u32::MAX);
+        assert!(ordinal_range(u32::MAX).is_empty());
     }
 
     #[test]
@@ -1109,8 +1284,9 @@ mod tests {
             filters,
             json!([
                 { "ids": ["p75", "env", "ed1", "q1"] },
-                { "kinds": [5, 7, 42, 1111], "#e": ["p75", "env", "inner"], "limit": 100 }
-            ])
+                { "kinds": [5, 7, 42, 1111], "#e": ["p75", "env", "inner"], "limit": 1000 }
+            ]),
+            "a page without the root: no root filter"
         );
         let mut twice = p.clone();
         twice.edits.push(("ed1".into(), "p75".into()));
@@ -1123,6 +1299,59 @@ mod tests {
         let mut empty = p;
         empty.posts.clear();
         assert!(empty.body_filters().is_empty());
+    }
+
+    /// Every reply and edit names the root in an `e` tag, so a filter that
+    /// named the root beside the page's posts would be filled by the topic's
+    /// newest events and starve page 1.
+    #[test]
+    fn the_body_request_never_asks_for_everything_naming_the_root() {
+        let inner = "ab".repeat(32);
+        let mut page = topic_page(
+            vec![
+                sealed_row("rootenv", 100, ROOT),
+                row("a", 200),
+                sealed_row("env", 250, &inner),
+            ],
+            1,
+            3,
+        );
+        page.keys = vec![ROOT.to_string(), "rootenv".to_string()];
+        page.edits = vec![("rooted".into(), ROOT.into()), ("ed".into(), "a".into())];
+        assert_eq!(
+            serde_json::to_value(page.body_filters()).unwrap(),
+            json!([
+                { "ids": ["rootenv", "a", "env", "rooted", "ed"] },
+                { "kinds": [5, 7, 42, 1111], "#e": ["a", "env", inner], "limit": 1000 },
+                { "kinds": [5, 7], "#e": ["root", "rootenv"], "limit": 200 }
+            ]),
+            "the root is named only by a filter that cannot match a reply or an edit"
+        );
+        // A topic with no reply yet: the root alone.
+        let alone = topic_page(vec![row(ROOT, 100)], 1, 1);
+        assert_eq!(
+            serde_json::to_value(alone.body_filters()).unwrap(),
+            json!([
+                { "ids": ["root"] },
+                { "kinds": [5, 7], "#e": ["root"], "limit": 200 }
+            ])
+        );
+        // No filter of any page names a root key beside kinds 42 or 1111.
+        for filters in [page.body_filters(), alone.body_filters()] {
+            for filter in filters {
+                let names_root = filter
+                    .e_tags
+                    .iter()
+                    .flatten()
+                    .any(|id| page.keys.contains(id));
+                let matches_posts = filter
+                    .kinds
+                    .iter()
+                    .flatten()
+                    .any(|kind| *kind == 42 || *kind == 1111);
+                assert!(!(names_root && matches_posts), "{filter:?}");
+            }
+        }
     }
 
     #[test]
@@ -1169,8 +1398,24 @@ mod tests {
             ("a reply to the root", k(&[root_tag, to_root]), true),
             (
                 "a reply to the root's other key",
-                k(&[root_tag, &["e", "ROOTENV", "", "reply"]]),
+                k(&[root_tag, &["e", "rootenv", "", "reply"]]),
                 true,
+            ),
+            // The relay compares ids exactly (SQL `=`), so the client does.
+            (
+                "a reply naming the root in upper case",
+                k(&[root_tag, &["e", "ROOT", "", "reply"]]),
+                false,
+            ),
+            (
+                "the channel in upper case",
+                k(&[&["e", "CHAN", "", "root"], to_root]),
+                false,
+            ),
+            (
+                "the root under an upper-case id",
+                ev("ROOT", "pk", 100, 42, "Title", &[root_tag]),
+                false,
             ),
             (
                 "the reply tag before the channel tag",
@@ -1479,7 +1724,22 @@ mod tests {
                 205,
                 1111,
                 "comment",
-                &[&["E", ROOT], &["e", "a"]],
+                // As the forum publishes it: no channel tag of its own.
+                &[
+                    &["E", ROOT, "", "root"],
+                    &["e", "a", "", "reply"],
+                    &["K", "42"],
+                    &["k", "42"],
+                ],
+            ),
+            // A post filed in another channel that answers a: never a child.
+            ev(
+                "kx",
+                "mallory",
+                208,
+                42,
+                "from elsewhere",
+                &[&["e", "elsewhere", "", "root"], &["e", "a", "", "reply"]],
             ),
             ev(
                 "kd",
@@ -1662,6 +1922,60 @@ mod tests {
     }
 
     #[test]
+    fn a_child_filed_in_another_channel_is_not_attached() {
+        let f = fixture();
+        let cards = page_cards(
+            &f.root,
+            &f.page,
+            &f.events,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let (_, children) = post(&cards, "a");
+        let shown: Vec<&str> = children.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            shown,
+            ["k1111", "kd", "k"],
+            "a comment has no channel tag and rides with its parent"
+        );
+        assert!(
+            f.events.iter().any(|e| e.id == "kx"),
+            "the fixture holds it"
+        );
+    }
+
+    #[test]
+    fn the_live_tail_reads_in_relay_order_whatever_order_it_arrived_in() {
+        let f = fixture();
+        let mut events = f.events.clone();
+        events.push(reply("l0", "lee", 590, "older, arrived last"));
+        events.push(reply("lb", "lee", 600, "same second as l, later id"));
+        let tail: Vec<String> = ["lb", "l", "never-held", "l0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cards = page_cards(
+            &f.root,
+            &f.page,
+            &events,
+            &tail,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let shown = card_ids(&cards);
+        assert_eq!(
+            shown[shown.len() - 3..],
+            ["l0", "l", "lb"],
+            "oldest first, the id breaking a same-second tie"
+        );
+        assert_eq!(
+            shown[0], "a",
+            "the page's own posts keep the answer's order"
+        );
+    }
+
+    #[test]
     fn a_later_page_has_no_root_row_and_reads_the_same() {
         let f = fixture();
         let page = topic_page(vec![row("w", 500), row("gone", 505)], 2, 2);
@@ -1719,14 +2033,62 @@ mod tests {
         ] {
             assert!(!page_ready(&page, &events, &ids(&[id]), true), "{why}");
         }
+        // What the list also holds but this page does not show: another
+        // topic's envelope, a reply to this topic on another page, a child
+        // of a post on another page. Undecided, none of them holds the page.
+        let mut wider = events.clone();
+        wider.extend([
+            ev(
+                "stranger",
+                "zed",
+                300,
+                42,
+                "[locked]",
+                &[chan, &["e", "other-topic", "", "reply"]],
+            ),
+            reply("page3", "zed", 900, "[locked]"),
+            ev(
+                "far-child",
+                "zed",
+                910,
+                42,
+                "[locked]",
+                &[chan, &["e", "page3", "", "reply"]],
+            ),
+        ]);
+        let elsewhere = ids(&["stranger", "page3", "far-child"]);
         assert!(
-            page_ready(&page, &events, &ids(&["another-topic"]), true),
+            page_ready(&page, &wider, &elsewhere, true),
             "only this page's events hold it back"
         );
+        let mut with_kid = elsewhere.clone();
+        with_kid.insert("kid".into());
         assert!(
-            page_ready(&page, &events[1..], &none, true),
+            !page_ready(&page, &wider, &with_kid, true),
+            "the same list is still read for the page's own children"
+        );
+        // Post a was deleted between the answer and the body: it never
+        // arrives, and the page is not held for it.
+        assert!(wider.remove(0).id == "a");
+        assert!(
+            page_ready(&page, &wider, &elsewhere, true),
             "a post deleted since the answer does not hold the page"
         );
+    }
+
+    #[test]
+    fn page_one_is_not_held_by_the_rest_of_the_topic() {
+        // On page 1 the root is a row, and every reply in the topic names it.
+        let page = topic_page(vec![row(ROOT, 100), row("a", 200)], 1, 3);
+        let chan: &[&str] = &["e", CHAN, "", "root"];
+        let events = vec![
+            ev(ROOT, "alice", 100, 42, "Title", &[chan]),
+            reply("a", "ann", 200, "a"),
+            reply("page3", "zed", 900, "[locked]"),
+        ];
+        assert!(page_ready(&page, &events, &ids(&["page3"]), true));
+        assert!(!page_ready(&page, &events, &ids(&["a"]), true));
+        assert!(!page_ready(&page, &events, &ids(&[ROOT]), true));
     }
 
     fn post_card(id: &str, created_at: u64) -> PageCard {
