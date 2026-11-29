@@ -990,7 +990,7 @@ pub fn ThreadPage() -> impl IntoView {
                         retried_child.set_value(Some(focus.to_string()));
                         navigate.with_value(|nav| {
                             nav(
-                                &base_href(&focus_href(&path, &parent)),
+                                &focus_href(&path, &parent),
                                 NavigateOptions {
                                     replace: true,
                                     scroll: false,
@@ -1023,7 +1023,7 @@ pub fn ThreadPage() -> impl IntoView {
         settled_for.set_value(Some(next));
         navigate.with_value(|nav| {
             nav(
-                &base_href(&format!("{path}{}", settled.query())),
+                &format!("{path}{}", settled.query()),
                 NavigateOptions {
                     replace: true,
                     scroll: false,
@@ -1184,7 +1184,7 @@ pub fn ThreadPage() -> impl IntoView {
                 let _ = last_opened.try_set_value(Some(OpenKey { address, ..key }));
                 navigate.try_with_value(|nav| {
                     nav(
-                        &base_href(&focus_href(&path, &own)),
+                        &focus_href(&path, &own),
                         NavigateOptions {
                             scroll: false,
                             ..Default::default()
@@ -2697,6 +2697,32 @@ mod tests {
         };
         assert!(reopen_needed(Some(&painted), &paged, true));
         assert!(reopen_needed(None, &painted, true), "nothing open yet");
+    }
+
+    /// The router is mounted at `FORUM_BASE`, so a path handed to
+    /// `use_navigate` must be app-relative. Wrapping it in `base_href` doubles
+    /// the base (`/community/community/…`) and lands on the 404 page; the unit
+    /// tests build with an empty base, so only this source check can see it.
+    #[test]
+    fn no_router_navigation_in_this_file_carries_the_base() {
+        let src = include_str!("thread.rs");
+        let needle = ["nav", "("].concat();
+        let wrapped = ["base", "_href("].concat();
+        let mut offenders = Vec::new();
+        let mut at = 0;
+        while let Some(found) = src[at..].find(&needle) {
+            let start = at + found;
+            let window: String = src[start..].chars().take(160).collect();
+            let first_arg = window.split(',').next().unwrap_or_default();
+            if first_arg.contains(&wrapped) {
+                offenders.push(src[..start].lines().count());
+            }
+            at = start + needle.len();
+        }
+        assert!(
+            offenders.is_empty(),
+            "navigate given a based path at lines {offenders:?}"
+        );
     }
 
     #[test]
