@@ -52,6 +52,7 @@ pub fn thread_route(zone: &str, cid: &str, root: &str, focus: &str) -> Route {
         channel_id: cid.to_string(),
         root_id: root.to_string(),
         focus: (!focus.eq_ignore_ascii_case(root)).then(|| focus.to_string()),
+        page: None,
     }
 }
 
@@ -311,6 +312,7 @@ mod tests {
                 channel_id: "chan".into(),
                 root_id: "root".into(),
                 focus: Some("r1".into()),
+                page: None,
             })
         );
         // The root itself opens unfocused.
@@ -321,6 +323,7 @@ mod tests {
                 channel_id: "chan".into(),
                 root_id: "root".into(),
                 focus: None,
+                page: None,
             })
         );
     }

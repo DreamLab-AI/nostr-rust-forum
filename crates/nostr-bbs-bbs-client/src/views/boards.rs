@@ -395,6 +395,7 @@ pub fn LiveFeedView() -> impl IntoView {
                                         channel_id: cid_go.clone(),
                                         root_id: root_id.clone(),
                                         focus: None,
+                                        page: None,
                                     })
                                 >
                                     <div class="tui-row-between">

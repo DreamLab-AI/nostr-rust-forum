@@ -78,6 +78,7 @@ pub fn panel_route(t: &SubscribedTopic) -> Route {
             channel_id: t.channel.clone(),
             root_id: t.root.clone(),
             focus: None,
+            page: None,
         },
         None => Route::Go {
             event_id: t.root.clone(),
@@ -112,13 +113,6 @@ pub fn row_accessible_name(title: &str, count: usize, capped: bool) -> String {
 /// The mobile tab's accessible name for a total of unread posts.
 pub fn tab_accessible_name(count: usize, capped: bool) -> String {
     row_accessible_name("Subscribed topics", count, capped)
-}
-
-/// The `created_at` of the newest post a thread view shows: the newest of the
-/// root and the replies, or `None` while the root is not shown.
-pub fn newest_shown(root: Option<u64>, replies: impl IntoIterator<Item = u64>) -> Option<u64> {
-    let root = root?;
-    Some(replies.into_iter().fold(root, u64::max))
 }
 
 /// The ids a thread view marks read: the id it was opened under (`linked`)
@@ -1019,6 +1013,7 @@ mod tests {
                 channel_id: "cd".repeat(32),
                 root_id: "ab".repeat(32),
                 focus: None,
+                page: None,
             }
         );
         let t = topic("zone-id", None, None);
@@ -1064,14 +1059,6 @@ mod tests {
             "Weekly call, 99+ new posts"
         );
         assert_eq!(tab_accessible_name(0, false), "Subscribed topics");
-    }
-
-    #[test]
-    fn the_newest_shown_post_is_the_latest_of_root_and_replies() {
-        assert_eq!(newest_shown(None, [5, 9]), None, "no root shown yet");
-        assert_eq!(newest_shown(Some(10), []), Some(10));
-        assert_eq!(newest_shown(Some(10), [12, 11, 4]), Some(12));
-        assert_eq!(newest_shown(Some(20), [12]), Some(20), "an edited root");
     }
 
     #[test]
