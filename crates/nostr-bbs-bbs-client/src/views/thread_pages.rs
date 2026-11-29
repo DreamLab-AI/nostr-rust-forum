@@ -119,6 +119,51 @@ pub fn canonical_nav(nav: &ThreadNav, answered: u32) -> Option<ThreadNav> {
     })
 }
 
+/// How the address follows a page the relay answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddressWrite {
+    /// It already names the page.
+    Keep,
+    /// Name the page in place of the current history entry: a landing, a
+    /// clamped page, a linked post settling on its page.
+    Replace(ThreadNav),
+    /// A new history entry: the reader's own reply moved the page.
+    Push(ThreadNav),
+}
+
+/// The address after page `answered` arrived for navigation `nav`.
+/// `answered_focus` is the post the relay matched, and `own_moved` the
+/// reader's own reply whose acceptance asked for another page, if one did.
+///
+/// The move is pushed only for the answer that names that reply, so a
+/// reply whose page never arrived (the reader moved on, the request
+/// failed) cannot turn a later, unrelated settle into a push. The pushed
+/// address names the page and no linked post: Back then returns to the
+/// page replied from (a linked post keeps deciding its own page) and a
+/// reload opens the page the reply is on.
+pub fn address_after_answer(
+    nav: &ThreadNav,
+    answered: u32,
+    answered_focus: Option<&str>,
+    own_moved: Option<&str>,
+) -> AddressWrite {
+    let moved = own_moved
+        .zip(answered_focus)
+        .is_some_and(|(own, focus)| own.eq_ignore_ascii_case(focus));
+    if moved {
+        let target = ThreadNav {
+            focus: None,
+            page: Some(answered),
+        };
+        return if *nav == target {
+            AddressWrite::Keep
+        } else {
+            AddressWrite::Push(target)
+        };
+    }
+    canonical_nav(nav, answered).map_or(AddressWrite::Keep, AddressWrite::Replace)
+}
+
 /// `route` with its thread navigation replaced by `nav`; `None` when it is
 /// not a thread route.
 pub fn route_with_nav(route: &Route, nav: ThreadNav) -> Option<Route> {
@@ -304,6 +349,10 @@ pub fn reply_count(total: u32, appended: usize) -> u32 {
         .saturating_add(u32::try_from(appended).unwrap_or(u32::MAX))
 }
 
+/// The reason a page fails with when the topic's root event was not found
+/// within the lookup deadline.
+pub const ROOT_MISSING_REASON: &str = "not-found: topic root";
+
 /// A failed page's reason (the relay's `CLOSED` text, or the client's own)
 /// in plain words for the reader.
 pub fn failure_text(reason: &str) -> &'static str {
@@ -316,6 +365,7 @@ pub fn failure_text(reason: &str) -> &'static str {
         "offline" => "There is no connection to the relay.",
         "disconnected" => "The connection to the relay closed before the page arrived.",
         "invalid" | "malformed answer" => "The relay's answer could not be read.",
+        "not-found" => "The opening post of this topic could not be found.",
         "error" => "The relay could not provide this page just now.",
         _ => "This page could not be loaded.",
     }
@@ -335,13 +385,25 @@ pub enum PaintState {
 }
 
 impl PaintState {
-    /// The state from the store's request `state` and its paint gate
-    /// (`ready`, which already waits for the root, the body and the keys).
-    pub fn of(state: Option<&TopicPageState>, ready: bool) -> Self {
+    /// The state from the store's request `state`, its paint gate (`ready`,
+    /// which already waits for the root, the body and the keys) and whether
+    /// the root is still missing past its deadline (`root_missing`), which
+    /// fails the page on any page number.
+    pub fn of(state: Option<&TopicPageState>, ready: bool, root_missing: bool) -> Self {
         match state {
             Some(TopicPageState::Failed(_)) => Self::Failed,
+            _ if root_missing => Self::Failed,
             Some(TopicPageState::Answered(_)) if ready => Self::Ready,
             _ => Self::Pending,
+        }
+    }
+
+    /// The reason shown for a failed page: the store's, else the missing
+    /// root's.
+    pub fn reason(state: Option<&TopicPageState>, root_missing: bool) -> Option<String> {
+        match state {
+            Some(TopicPageState::Failed(reason)) => Some(reason.clone()),
+            _ => root_missing.then(|| ROOT_MISSING_REASON.to_string()),
         }
     }
 
@@ -482,12 +544,52 @@ mod tests {
             &opened(Some("f"), Some(3)),
             Some(3)
         ));
-        // The reader's own reply moved the page from 3 to 9 inside the store.
-        assert!(!needs_request(
-            Some(&opened(None, Some(3))),
-            &opened(None, Some(9)),
+    }
+
+    #[test]
+    fn an_own_reply_that_moved_the_page_pushes_the_page_without_the_link() {
+        // Sent from a linked-post address on page 3; the reply is on page 9.
+        let from = nav(Some("f"), Some(3));
+        let pushed = match address_after_answer(&from, 9, Some("own"), Some("own")) {
+            AddressWrite::Push(to) => to,
+            other => panic!("expected a push, got {other:?}"),
+        };
+        assert_eq!(pushed, nav(None, Some(9)));
+        // Pushing it is not a second request for page 9...
+        let after_push = Opened {
+            nav: pushed.clone(),
+            ..Opened::default()
+        };
+        assert!(!needs_request(Some(&after_push), &after_push, Some(9)));
+        // ...and Back to the linked-post address asks for page 3 again.
+        assert!(needs_request(
+            Some(&after_push),
+            &opened(Some("f"), Some(3)),
             Some(9)
         ));
+        // From a plain page address too.
+        assert_eq!(
+            address_after_answer(&nav(None, Some(3)), 9, Some("own"), Some("own")),
+            AddressWrite::Push(nav(None, Some(9)))
+        );
+    }
+
+    #[test]
+    fn a_stale_own_reply_never_turns_a_later_settle_into_a_push() {
+        // The reply's page never arrived; the reader followed a link instead.
+        assert_eq!(
+            address_after_answer(&nav(Some("g"), None), 2, Some("g"), Some("own")),
+            AddressWrite::Replace(nav(Some("g"), Some(2)))
+        );
+        // A landing settles in place whatever is pending.
+        assert_eq!(
+            address_after_answer(&nav(None, None), 7, None, Some("own")),
+            AddressWrite::Replace(nav(None, Some(7)))
+        );
+        assert_eq!(
+            address_after_answer(&nav(None, Some(7)), 7, None, None),
+            AddressWrite::Keep
+        );
     }
 
     #[test]
@@ -730,23 +832,50 @@ mod tests {
 
     #[test]
     fn paint_state_follows_the_store() {
-        assert_eq!(PaintState::of(None, false), PaintState::Pending);
+        assert_eq!(PaintState::of(None, false, false), PaintState::Pending);
         assert_eq!(
-            PaintState::of(Some(&TopicPageState::Pending), false),
+            PaintState::of(Some(&TopicPageState::Pending), false, false),
             PaintState::Pending
         );
         assert_eq!(
-            PaintState::of(Some(&answered()), false),
+            PaintState::of(Some(&answered()), false, false),
             PaintState::Pending
         );
-        assert_eq!(PaintState::of(Some(&answered()), true), PaintState::Ready);
         assert_eq!(
-            PaintState::of(Some(&TopicPageState::Failed("timeout".into())), true),
+            PaintState::of(Some(&answered()), true, false),
+            PaintState::Ready
+        );
+        assert_eq!(
+            PaintState::of(Some(&TopicPageState::Failed("timeout".into())), true, false),
             PaintState::Failed
         );
         assert_eq!(PaintState::Ready.attr(), "ready");
         assert_eq!(PaintState::Pending.attr(), "pending");
         assert_eq!(PaintState::Failed.attr(), "failed");
+    }
+
+    #[test]
+    fn a_root_not_found_in_time_fails_the_page_on_any_page() {
+        assert_eq!(PaintState::of(None, false, true), PaintState::Failed);
+        assert_eq!(
+            PaintState::of(Some(&answered()), false, true),
+            PaintState::Failed
+        );
+        assert_eq!(
+            PaintState::reason(Some(&answered()), true).as_deref(),
+            Some(ROOT_MISSING_REASON)
+        );
+        assert_eq!(
+            failure_text(ROOT_MISSING_REASON),
+            "The opening post of this topic could not be found."
+        );
+        // The store's own refusal is the reason shown when there is one.
+        let refused = TopicPageState::Failed("restricted: topic not readable".into());
+        assert_eq!(
+            PaintState::reason(Some(&refused), true).as_deref(),
+            Some("restricted: topic not readable")
+        );
+        assert_eq!(PaintState::reason(Some(&answered()), false), None);
     }
 
     // -- A linked post the relay did not find -------------------------------------

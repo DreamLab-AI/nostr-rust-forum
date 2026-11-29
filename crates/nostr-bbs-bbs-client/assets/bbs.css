@@ -1053,6 +1053,26 @@ html.bbs-crt-off .bbs-crt::after {
   text-shadow: none;
 }
 
+/* A post's text-art picture keeps one height before, while and after it
+ * loads, and when it fails, so nothing in the thread moves. The box takes
+ * the art's own font size (line-height 1: one em is one row of art), and
+ * holds `--cols` x 0.5 rows: the art of a square picture exactly (the ASCII
+ * service gives rows = cols x height/width x 0.5), so 34 rows at 68 columns
+ * on a desktop, 20 at 40 on a phone. Wider art sits centred with room to
+ * spare; taller art is cropped about its middle, and tapping it shows the
+ * original picture in full. */
+.bbs-ascii-card .ascii-img-box {
+  font-family: var(--font);
+  font-size: 0.58rem;
+  font-size: min(0.58rem, calc(100cqi / (var(--cols, 80) * 0.62)));
+  line-height: 1;
+  height: calc(var(--cols, 80) * 0.5em);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
 /* ── Tap-to-see-original image toggle ───────────────────────────────────── */
 .bbs-img {
   container-type: inline-size;
@@ -2238,6 +2258,13 @@ html.bbs-reduced-motion .tui-subs-drawer {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+/* One card of a page and its answers, laid out as the thread's stack. */
+.bbs-card-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-width: 0;
 }
 /* Answers to a post (comments, agent replies): one level below it. */
 .bbs-post-children {

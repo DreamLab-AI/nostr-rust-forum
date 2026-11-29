@@ -42,7 +42,7 @@ use nostr_bbs_client_core::topics::section_stats::{fold_section_stats, freeze_re
 use nostr_bbs_client_core::topics::{
     board_events, classify_topics, edit_tags, find_held, find_topic_root, first_paint_ready,
     latest_post, latest_version, post_anchor_id, sealed_aliases, topic_reply_tags, topic_root_tags,
-    topic_title, updated_accessible_name, updated_label, view_key, with_topic_stats, BoardInputs,
+    topic_title, updated_accessible_name, updated_label, with_topic_stats, BoardInputs,
     FrozenBoard, ReplyView, TopicSummary, FIRST_PAINT_TIMEOUT_MS, FREEZE_CAP_MS,
 };
 use nostr_bbs_client_core::utils::lookup::{deadline_for, key_state_memo, zone_is_gated};
@@ -61,9 +61,9 @@ use crate::router::{use_router, Route};
 use crate::subs::{read_marker_ids, row_key, RowKey, RowSubs, SubsAnnouncer, SubsRowFrame};
 use crate::views::bookmarks::{is_bookmarked, toggle_bookmark, BookmarkItem};
 use crate::views::thread_pages::{
-    canonical_nav, failure_text, focus_retry, last_page_target, needs_request, new_replies_label,
-    open_selector, page_route, pager_key, reply_count, route_with_nav, FocusRetry, Opened, Pager,
-    PagerStep, PaintState, ThreadNav,
+    address_after_answer, failure_text, focus_retry, last_page_target, needs_request,
+    new_replies_label, open_selector, page_route, pager_key, reply_count, route_with_nav,
+    AddressWrite, FocusRetry, Opened, Pager, PagerStep, PaintState, ThreadNav,
 };
 
 const BUILTIN_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉", "👀", "💯", "🙌"];
@@ -958,13 +958,21 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         }
     });
 
+    // The reader's retries (of a failed page, or of the newest posts).
+    let attempt = RwSignal::new(0u32);
+    // The reader's own reply whose acceptance asked for another page, until
+    // that page's answer arrives: its address is then a new history entry.
+    let own_reply_moved = StoredValue::new(None::<String>);
+
     // A root not loaded yet: ask the section's root list once the history
     // answer counts, then the root itself by id (a sealed root by the inner
     // id its envelope names).
     {
         let relay = relay.clone();
-        let fetched = StoredValue::new(false);
+        // The retry it was last fetched for: a retry fetches it again.
+        let fetched = StoredValue::new(None::<u32>);
         Effect::new(move |_| {
+            let attempt = attempt.get();
             if topic_root.with(Option::is_some) {
                 return;
             }
@@ -973,16 +981,24 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                 return;
             }
             channels.request_topic_roots(&relay, &cid, gated);
-            if !fetched.get_value() {
-                fetched.set_value(true);
+            if fetched.get_value() != Some(attempt) {
+                fetched.set_value(Some(attempt));
                 channels.fetch_by_id(&relay, &root_key.get_value());
             }
         });
     }
 
-    // Zone keys still arriving hold the paint, so an encrypted page does not
-    // swap placeholders for posts under the reader.
-    let deadline = deadline_for(move || root_key.try_get_value().unwrap_or_default());
+    // The lookup deadline (client-core `LOOKUP_DEADLINE_MS`), re-armed by a
+    // retry. Zone keys still arriving hold the paint until it, so an
+    // encrypted page does not swap placeholders for posts under the reader;
+    // a root still missing at it fails the page, on any page number.
+    let deadline = deadline_for(move || {
+        (
+            root_key.try_get_value().unwrap_or_default(),
+            attempt.try_get().unwrap_or_default(),
+        )
+    });
+    let root_missing = Memo::new(move |_| deadline.get() && topic_root.with(Option::is_none));
     let auth_pubkey = auth.pubkey();
     let keys = key_state_memo(
         move || is_enc && zk_store.is_some(),
@@ -1004,7 +1020,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
     // Tracks only the navigation, the reader's retry, a focus retry and
     // sign-in: never the traffic. The read mark the landing used is kept
     // for the scroll, as the page marks itself read once painted.
-    let attempt = RwSignal::new(0u32);
     // A linked post the relay did not find, and the post asked for in its
     // place: keyed by the linked id, so writing the page into the address
     // keeps it (and it is tried once per link, not once per address).
@@ -1014,7 +1029,14 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
     {
         let relay = relay.clone();
         let signed_in = auth.is_authenticated();
+        let auth_ready = auth.is_ready();
         Effect::new(move |_| {
+            // A gated topic waits for the session to be restored (a NIP-07
+            // extension can inject after load), so a reload does not ask
+            // signed out, fail, and ask again.
+            if gated && !auth_ready.get() {
+                return;
+            }
             let nav = nav.get();
             let linked = nav.focus.as_deref().map(str::to_lowercase);
             let focus_over = focus_override.with(|o| {
@@ -1036,6 +1058,9 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
             if !needs_request(prev.as_ref(), &next, shown) {
                 return;
             }
+            // A new request: an own reply still waiting for its page is
+            // superseded and must not make the next settle a push.
+            own_reply_moved.set_value(None);
             let marks: Vec<Option<u64>> = untrack(|| {
                 read_ids()
                     .iter()
@@ -1079,7 +1104,9 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         channels.topic_page_ready_for(&root_key.get_value(), keys.get())
             && topic_root.with(Option::is_some)
     });
-    let paint = Memo::new(move |_| PaintState::of(page_state.get().as_ref(), ready.get()));
+    let paint = Memo::new(move |_| {
+        PaintState::of(page_state.get().as_ref(), ready.get(), root_missing.get())
+    });
     let pager = Memo::new(move |_| {
         if !ready.get() {
             return None;
@@ -1092,14 +1119,22 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
     let new_elsewhere = Memo::new(move |_| channels.topic_new_elsewhere(&root_key.get_value()));
     let appended = Memo::new(move |_| channels.topic_live_tail(&root_key.get_value()).len());
 
+    // A failed request ends any own reply waiting for its page.
+    Effect::new(move |_| {
+        if page_state.with(|s| matches!(s, Some(TopicPageState::Failed(_)))) {
+            own_reply_moved.set_value(None);
+        }
+    });
+
     // The address names the page shown (in place of the current entry), so
-    // Back and reload return to it rather than re-running the landing.
-    let own_reply_moved = StoredValue::new(false);
+    // Back and reload return to it rather than re-running the landing. The
+    // page the reader's own reply moved to is a new entry instead.
     Effect::new(move |_| {
         let Some(page) = answered.get() else {
             return;
         };
         if fallback.get() {
+            own_reply_moved.set_value(None);
             return;
         }
         // Only the answer to the current navigation's own request: between
@@ -1108,21 +1143,37 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         if opened.with_value(|o| o.as_ref().map(|o| &o.nav) != Some(&current_nav)) {
             return;
         }
-        let Some(next) = canonical_nav(&current_nav, page.page) else {
-            return;
-        };
         let current = router.route.get_untracked();
         if ThreadNav::of(&current, &root_key.get_value()).is_none() {
             return;
         }
-        if let Some(route) = route_with_nav(&current, next) {
-            // The reader's own reply moved the page: a navigation of its
-            // own, so Back returns to the page replied from. A landing or a
-            // clamped page only settles the address.
-            if own_reply_moved.try_update_value(std::mem::take) == Some(true) {
-                router.go(route);
-            } else {
-                router.replace(route);
+        let own = own_reply_moved.get_value();
+        let write = address_after_answer(
+            &current_nav,
+            page.page,
+            page.focus.as_deref(),
+            own.as_deref(),
+        );
+        match write {
+            AddressWrite::Keep => {}
+            AddressWrite::Replace(next) => {
+                if let Some(route) = route_with_nav(&current, next) {
+                    router.replace(route);
+                }
+            }
+            AddressWrite::Push(next) => {
+                own_reply_moved.set_value(None);
+                // The page is already shown: the pushed address is what was
+                // opened, so it sends nothing.
+                opened.update_value(|o| {
+                    if let Some(o) = o {
+                        o.nav = next.clone();
+                        o.focus_override = None;
+                    }
+                });
+                if let Some(route) = route_with_nav(&current, next) {
+                    router.go(route);
+                }
             }
         }
     });
@@ -1336,7 +1387,7 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         let id = own.id.clone();
         match channels.topic_own_reply(&root_key.get_value(), own) {
             OwnReply::OnPage => set_timeout_once(move || scroll_after_paint(Some(&id), false), 0),
-            OwnReply::Requested => own_reply_moved.set_value(true),
+            OwnReply::Requested => own_reply_moved.set_value(Some(id.to_lowercase())),
             _ => {}
         }
     });
@@ -1382,9 +1433,65 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
             />
         }
     };
-    let new_marker = move || {
+    // Only the bottom copy is announced: both would be read out twice.
+    let new_marker = move |live: bool| {
         view! {
-            <NewRepliesMarker count=new_elsewhere on_go=go_newest />
+            <NewRepliesMarker count=new_elsewhere on_go=go_newest live=live />
+        }
+    };
+    // The cards by id. A slot keeps its element for the visit and reads its
+    // own card, so a post deleted live is measured while it is still on
+    // screen and its "Post deleted" line keeps that height: nothing below
+    // moves. (A page loaded later lists no deleted post at all.)
+    let card_ids = Memo::new(move |_| {
+        cards.with(|cs| cs.iter().map(|c| c.id().to_string()).collect::<Vec<_>>())
+    });
+    let card_slot = move |id: String| {
+        let slot_ref = NodeRef::<leptos::html::Div>::new();
+        let card = Memo::new({
+            let id = id.clone();
+            move |prev: Option<&Option<PageCard>>| {
+                cards
+                    .try_with(|cs| cs.iter().find(|c| c.id() == id).cloned())
+                    .flatten()
+                    .or_else(|| prev.cloned().flatten())
+            }
+        });
+        view! {
+            <div class="bbs-card-slot" node_ref=slot_ref>
+                {move || match card.try_get().flatten() {
+                    Some(PageCard::Post { reply, children }) => view! {
+                        {post_card(reply, false)}
+                        {(!children.is_empty()).then(|| view! {
+                            <div class="bbs-post-children">
+                                {children.into_iter().map(|c| post_card(c, false)).collect_view()}
+                            </div>
+                        })}
+                    }.into_any(),
+                    Some(PageCard::Deleted { id }) => {
+                        // Runs before the post leaves the DOM: its height.
+                        let kept = slot_ref
+                            .get_untracked()
+                            .map(|el| el.offset_height())
+                            .filter(|h| *h > 0);
+                        view! {
+                            <div
+                                class="tui-card bbs-post-gone bbs-post-reply-indent"
+                                id=post_anchor_id(&id)
+                                style=kept.map(|h| format!("height:{h}px"))
+                            >
+                                <span class="tui-muted">"Post deleted"</span>
+                            </div>
+                        }.into_any()
+                    }
+                    Some(PageCard::Locked { id }) => view! {
+                        <div class="tui-card bbs-post-gone bbs-post-reply-indent" id=post_anchor_id(&id)>
+                            <span class="tui-muted">"🔒 Encrypted post: no key on this device opens it"</span>
+                        </div>
+                    }.into_any(),
+                    None => ().into_any(),
+                }}
+            </div>
         }
     };
 
@@ -1423,10 +1530,10 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                     }.into_any(),
                     PaintState::Failed => {
                         let reason = page_state
-                            .try_with(|s| match s {
-                                Some(TopicPageState::Failed(reason)) => reason.clone(),
-                                _ => String::new(),
+                            .try_with(|s| {
+                                PaintState::reason(s.as_ref(), root_missing.try_get().unwrap_or(false))
                             })
+                            .flatten()
                             .unwrap_or_default();
                         view! {
                             <div class="tui-card bbs-page-failed" role="alert" title=reason.clone()>
@@ -1451,40 +1558,21 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                     })}
                     {move || pager.try_get().flatten().map(|p| view! {
                         <PagerRow pager=p place="top" on_go=go_page />
-                        {new_marker()}
+                        {new_marker(false)}
                     })}
                     {move || {
                         let first = answered.try_with(|p| p.as_ref().is_some_and(|p| p.page == 1)).unwrap_or(false);
                         first.then(|| root_view.try_get().flatten().map(|r| post_card(r, true)))
                     }}
                     <For
-                        each=move || cards.try_get().unwrap_or_default()
-                        key=card_key
-                        children=move |card: PageCard| match card {
-                            PageCard::Post { reply, children } => view! {
-                                {post_card(reply, false)}
-                                {(!children.is_empty()).then(|| view! {
-                                    <div class="bbs-post-children">
-                                        {children.into_iter().map(|c| post_card(c, false)).collect_view()}
-                                    </div>
-                                })}
-                            }.into_any(),
-                            PageCard::Deleted { id } => view! {
-                                <div class="tui-card bbs-post-gone bbs-post-reply-indent" id=post_anchor_id(&id)>
-                                    <span class="tui-muted">"Post deleted"</span>
-                                </div>
-                            }.into_any(),
-                            PageCard::Locked { id } => view! {
-                                <div class="tui-card bbs-post-gone bbs-post-reply-indent" id=post_anchor_id(&id)>
-                                    <span class="tui-muted">"🔒 Encrypted post: no key on this device opens it"</span>
-                                </div>
-                            }.into_any(),
-                        }
+                        each=move || card_ids.try_get().unwrap_or_default()
+                        key=|id| id.clone()
+                        children=card_slot
                     />
                     {move || pager.try_get().flatten().map(|p| view! {
                         <PagerRow pager=p place="bottom" on_go=go_page />
                     })}
-                    {new_marker()}
+                    {new_marker(true)}
                 </Show>
             </div>
 
@@ -1498,25 +1586,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                 accepted=accepted
             />
         </div>
-    }
-}
-
-/// The `For` key of a card: its id and kind, the version of its post and
-/// of each answer, so an edit or a new answer rebuilds that card alone.
-fn card_key(card: &PageCard) -> (String, &'static str, String) {
-    match card {
-        PageCard::Post { reply, children } => {
-            let mut version = view_key(reply).to_string();
-            for c in children {
-                version.push('|');
-                version.push_str(&c.id);
-                version.push(':');
-                version.push_str(&view_key(c).to_string());
-            }
-            (reply.id.clone(), "post", version)
-        }
-        PageCard::Deleted { id } => (id.clone(), "deleted", String::new()),
-        PageCard::Locked { id } => (id.clone(), "locked", String::new()),
     }
 }
 
@@ -1556,9 +1625,10 @@ fn PagerRow(pager: Pager, place: &'static str, on_go: Callback<u32>) -> impl Int
 }
 
 /// "N new replies" on a later page, going there. Always laid out and hidden
-/// at zero, so its appearing moves nothing.
+/// at zero, so its appearing moves nothing. Announced to screen readers
+/// when `live` (one copy per page).
 #[component]
-fn NewRepliesMarker(count: Memo<u32>, on_go: Callback<()>) -> impl IntoView {
+fn NewRepliesMarker(count: Memo<u32>, on_go: Callback<()>, live: bool) -> impl IntoView {
     let n = move || count.try_get().unwrap_or(0);
     view! {
         <div class="bbs-new-replies-row">
@@ -1567,7 +1637,7 @@ fn NewRepliesMarker(count: Memo<u32>, on_go: Callback<()>) -> impl IntoView {
                 class="bbs-btn bbs-btn-sm bbs-badge bbs-new-replies"
                 class:bbs-hidden-keep-space=move || n() == 0
                 disabled=move || n() == 0
-                aria-live="polite"
+                aria-live=live.then_some("polite")
                 on:click=move |_| on_go.run(())
             >
                 {move || new_replies_label(n())}
@@ -2457,6 +2527,25 @@ mod tests {
         assert!(title.contains("-webkit-line-clamp: 2"));
         assert!(title.contains("min-height: 3em"));
         assert!(title.contains("white-space: normal"));
+    }
+
+    #[test]
+    fn a_post_picture_keeps_one_height_whatever_its_state() {
+        let css = css();
+        let rule = rule(&css, ".bbs-ascii-card .ascii-img-box", 0);
+        assert!(rule.contains("height: calc(var(--cols, 80) * 0.5em)"));
+        assert!(rule.contains("overflow: hidden"));
+        assert!(rule.contains("line-height: 1"));
+        // Every art state (loading, loaded, placeholder) is drawn in the box.
+        let src = include_str!("../ascii_img.rs");
+        let body = &src[src.find("fn art_body(").expect("art_body")..];
+        let body = &body[..body.find("\n}\n").expect("end of art_body")];
+        assert!(body.contains("class=\"ascii-img-box\""));
+        assert!(body.contains("art_face("));
+        // Post images are drawn by the card the rule is scoped to.
+        let thread = include_str!("thread.rs");
+        let image = &thread[thread.find("fn PostImage(").expect("PostImage")..];
+        assert!(image.contains("class=\"bbs-ascii-card\""));
     }
 
     #[test]
