@@ -112,7 +112,7 @@ pub fn NotificationCenter(
             // height is immune to which ancestor is the containing block.
             <div
                 data-notification-panel=""
-                class="fixed right-0 top-16 w-96 max-w-[90vw] h-[calc(100dvh-4rem)] z-50 glass-card border-l border-gray-700/50 shadow-2xl flex flex-col animate-slide-in-down"
+                class="fixed right-0 top-16 w-96 max-w-[90vw] h-[calc(100dvh-4rem)] z-50 bg-gray-900 border-l border-gray-700 shadow-2xl flex flex-col animate-slide-in-down"
             >
                 // Header
                 <div class="flex items-center justify-between px-4 py-3 border-b border-gray-700/50 flex-shrink-0">
