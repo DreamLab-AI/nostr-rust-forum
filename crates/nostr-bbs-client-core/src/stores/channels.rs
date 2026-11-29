@@ -23,6 +23,10 @@ use crate::topics::section_stats::{SectionStats, SectionStatsState, SECTION_STAT
 use crate::utils::lookup::SyncReceipt;
 use crate::zone_crypto::store::{is_restored_original, ZoneKeyStore};
 
+mod topic_pages;
+
+pub use topic_pages::{FallbackReason, OwnReply, TopicPageView};
+
 // -- Constants ----------------------------------------------------------------
 
 const CACHE_KEY: &str = "nostrbbs_channel_cache";
@@ -274,6 +278,9 @@ pub struct ChannelStore {
     /// Request generation per channel id, so an answer or timeout of an
     /// earlier request never settles a later one.
     section_stats_gen: StoredValue<HashMap<String, u64>>,
+    /// The topics open as numbered pages ([`Self::open_topic_page`]): each
+    /// one's request, shown page and live posts.
+    topic_pages: topic_pages::TopicPages,
 }
 
 /// Deliveries of a channel's `ensure_subscribed` REQ, snapshotted at its
@@ -289,12 +296,21 @@ struct FirstPageSnapshot {
 impl ChannelStore {
     fn new() -> Self {
         // Hydrate from localStorage cache for instant render
-        let cached = Self::load_cache();
+        let store = Self::with_state(
+            Self::load_cache(),
+            deletion_sync::load(DeletionScope::Channels),
+        );
+        store.prune_on_admin_answers();
+        store
+    }
+
+    /// A store over a channel cache and deletion state already loaded (from
+    /// localStorage, or a test's), with no effect running yet.
+    fn with_state(cached: CachedData, deletions: deletion_sync::DeletionSyncState) -> Self {
         let has_cache = !cached.channels.is_empty();
-        let deletions = deletion_sync::load(DeletionScope::Channels);
         let tombstones = Tombstones::from_persisted(&[&deletions.sealed, &deletions.held]);
 
-        let store = Self {
+        Self {
             channels: RwSignal::new(cached.channels),
             last_active: RwSignal::new(cached.last_active),
             channel_messages: RwSignal::new(HashMap::new()),
@@ -331,9 +347,8 @@ impl ChannelStore {
             inserted_hooks: StoredValue::new_local(Vec::new()),
             section_stats: RwSignal::new(HashMap::new()),
             section_stats_gen: StoredValue::new(HashMap::new()),
-        };
-        store.prune_on_admin_answers();
-        store
+            topic_pages: topic_pages::TopicPages::new(),
+        }
     }
 
     /// Register `f` to be told about messages newly inserted into any list,
@@ -350,6 +365,8 @@ impl ChannelStore {
         if batch.is_empty() {
             return;
         }
+        // An open topic page places a live post, edit or answer first.
+        self.topic_pages_inserted(batch);
         let hooks = self
             .inserted_hooks
             .try_with_value(|h| h.clone())
@@ -399,6 +416,7 @@ impl ChannelStore {
         let is_sealed = |id: &str| is_restored_original(zone_keys, id);
         let mut ask = false;
         let mut sealed_targets = Vec::new();
+        let on_open_pages = self.topic_pages_holding(targets);
         self.channel_messages.update(|m| {
             ask = tombstones::needs_admin_answer(m, deleter, targets, is_sealed);
             sealed_targets = tombstones::sealed_named(m, targets, is_sealed);
@@ -408,6 +426,7 @@ impl ChannelStore {
                 });
             });
         });
+        self.topic_pages_deleted(on_open_pages);
         if ask {
             admin.request([deleter]);
         }
@@ -445,12 +464,14 @@ impl ChannelStore {
     pub fn remove_message(&self, event_id: &str) {
         let deleted = [event_id.to_lowercase()];
         let tombstones_sig = self.tombstones;
+        let on_open_pages = self.topic_pages_holding(&deleted);
         self.channel_messages.update(|m| {
             tombstones_sig.update(|t| {
                 // The reader's own action: honoured whatever the message is.
                 tombstones::fold_deletion(m, t, LOCAL_DELETER, &deleted, |_| false, |_| false);
             });
         });
+        self.topic_pages_deleted(on_open_pages);
     }
 
     /// Whether `event` may be shown: the single admission predicate for every
@@ -1321,6 +1342,12 @@ impl ChannelStore {
     /// like the relay's gate) and replies to that topic: anything else a
     /// `#e:[root]` answer returns (a crafted event naming the root without
     /// being in the channel) is dropped, decrypt state and all.
+    ///
+    /// A topic open as a numbered page ([`Self::open_topic_page`]) takes the
+    /// page rule instead: in the channel, and a post of the shown page, an
+    /// edit of one or of the root, or an answer to one (see
+    /// `topic_pages::belongs`). A topic opened the old way keeps the rule
+    /// above.
     fn route_to_list(
         &self,
         key: &str,
@@ -1341,6 +1368,15 @@ impl ChannelStore {
                 });
             let rooty = nostr_bbs_core::sealed::is_topic_root(&ev) || marked;
             if cid == channel && rooty {
+                return Some((key.to_string(), ev));
+            }
+            if let Some(z) = self.zone_store() {
+                z.forget(std::slice::from_ref(&ev.id));
+            }
+            return None;
+        }
+        if let Some(on_page) = self.topic_page_admits(key, &cid, &ev) {
+            if on_page {
                 return Some((key.to_string(), ev));
             }
             if let Some(z) = self.zone_store() {
@@ -1862,6 +1898,11 @@ impl ChannelStore {
     /// and their decrypt-cache entries and plaintext go with them
     /// ([`ZoneKeyStore::forget`](crate::zone_crypto::store::ZoneKeyStore::forget)).
     fn enforce_window(&self, cid: &str, side: EvictSide) {
+        // A topic open as a numbered page holds exactly that page: it is
+        // never windowed.
+        if self.topic_page_is_open(cid) {
+            return;
+        }
         let max = if cid.starts_with("topic:") {
             self.thread_window_max
         } else {

@@ -78,15 +78,55 @@ pub struct ReactionStore {
 
 impl ReactionStore {
     fn new() -> Self {
+        Self::with_progress(deletion_sync::load(DeletionScope::Reactions))
+    }
+
+    /// A store whose kind-5 filter starts from `deletions` (the persisted
+    /// marker, or a test's).
+    pub(crate) fn with_progress(deletions: deletion_sync::DeletionSyncState) -> Self {
         Self {
             aggregate: RwSignal::new(HashMap::new()),
             index: RwSignal::new(HashMap::new()),
             tombstones: RwSignal::new(HashSet::new()),
-            progress: StoredValue::new(DeletionProgress::new(deletion_sync::load(
-                DeletionScope::Reactions,
-            ))),
+            progress: StoredValue::new(DeletionProgress::new(deletions)),
             sub_id: RwSignal::new(None),
         }
+    }
+
+    /// Fold a batch of events fetched outside this store's own subscription
+    /// (a topic page's body) into the aggregate, in one update: every kind-7
+    /// as a reaction and every kind-5 as a deletion, whatever their order in
+    /// `events`; other kinds are ignored.
+    ///
+    /// The broad subscription only reaches the newest reactions relay-wide,
+    /// so an older page's reactions arrive this way. Idempotent with that
+    /// subscription and with itself. The kind-5 marker is not advanced: it
+    /// tracks what the store's own filter delivered.
+    pub fn ingest(&self, events: &[NostrEvent]) {
+        let added: Vec<(String, ReactionRef)> = events
+            .iter()
+            .filter_map(|ev| Some((ev.id.to_lowercase(), parse_reaction(ev)?)))
+            .collect();
+        let deleted: Vec<String> = events
+            .iter()
+            .filter(|ev| ev.kind == 5)
+            .flat_map(deletion_targets)
+            .collect();
+        if added.is_empty() && deleted.is_empty() {
+            return;
+        }
+        self.aggregate.update(|agg| {
+            self.index.update(|idx| {
+                self.tombstones.update(|tomb| {
+                    // Deletions first: a tombstone then suppresses its
+                    // reaction wherever it sits in the batch.
+                    fold_remove(agg, idx, tomb, &deleted);
+                    for (id, r) in added {
+                        fold_add(agg, idx, tomb, id, r);
+                    }
+                });
+            });
+        });
     }
 
     /// Start the relay subscription. Called once from App root after connect.
@@ -423,6 +463,53 @@ mod tests {
             content: content.to_string(),
             sig: String::new(),
         }
+    }
+
+    #[test]
+    fn ingest_folds_a_batch_of_reactions_and_deletions_whatever_their_order() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let store = ReactionStore::with_progress(deletion_sync::DeletionSyncState::default());
+            store.ingest(&[
+                // The un-react arrives before the reaction it removes.
+                ev("d1", "bob", 5, "", &[&["e", "r2"]]),
+                ev("r1", "alice", 7, "+", &[&["e", "POST1"]]),
+                ev("r2", "bob", 7, "+", &[&["e", "post1"]]),
+                ev("r3", "bob", 7, "\u{1F389}", &[&["e", "post2"]]),
+                // Not reactions: ignored.
+                ev("p", "carol", 42, "hello", &[&["e", "post1"]]),
+            ]);
+            assert!(store.has_my_reaction("post1", "+", "alice"));
+            assert!(!store.has_my_reaction("post1", "+", "bob"), "removed");
+            assert!(store.has_my_reaction("post2", "\u{1F389}", "bob"));
+            assert_eq!(
+                store.my_reaction_id("post1", "+", "alice").as_deref(),
+                Some("r1")
+            );
+            // The same batch again, and the live subscription's copy: no
+            // double count, and the removed reaction stays removed.
+            store.ingest(&[
+                ev("r1", "alice", 7, "+", &[&["e", "post1"]]),
+                ev("r2", "bob", 7, "+", &[&["e", "post1"]]),
+            ]);
+            let pills = store
+                .aggregate
+                .with_untracked(|agg| build_reactions(agg.get("post1"), "alice"));
+            assert_eq!(pills.len(), 1);
+            assert_eq!((pills[0].count, pills[0].reacted_by_me), (1, true));
+            // Nothing to fold: no reader is woken.
+            let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = runs.clone();
+            let aggregate = store.aggregate;
+            let memo = Memo::new(move |_| {
+                aggregate.track();
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            memo.get_untracked();
+            store.ingest(&[ev("p", "carol", 42, "hello", &[&["e", "post1"]])]);
+            memo.get_untracked();
+            assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        });
     }
 
     #[test]
