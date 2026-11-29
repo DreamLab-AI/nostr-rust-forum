@@ -140,9 +140,49 @@ pub type CountCallback = Rc<dyn Fn(u64)>;
 /// Callback type for publish acknowledgement (accepted: bool, message: String).
 pub type PublishCallback = Rc<dyn Fn(bool, String)>;
 
+/// Called once with the answer to a one-shot request verb (`SECTION-STATS`,
+/// `TOPIC-PAGE`): the answer's payload, or the reason it was refused
+/// (`CLOSED`) or is unsupported (the relay does not know the verb).
+pub type VerbCallback = Rc<dyn Fn(Result<Value, String>)>;
+
 /// Called once with a `SECTION-STATS` answer's payload, or the reason it was
 /// refused (`CLOSED`) or is unsupported (ADR-2038).
-pub type SectionStatsCallback = Rc<dyn Fn(Result<Value, String>)>;
+pub type SectionStatsCallback = VerbCallback;
+
+/// What a one-shot request waits for before its frame goes out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    /// Nothing: the frame is sent (or queued for the next socket) at once
+    /// and never again. `SECTION-STATS`.
+    None,
+    /// An open socket. Should the socket drop before the answer, the frame
+    /// goes out again on the next one.
+    Socket,
+    /// An open socket on which NIP-42 AUTH is resolved (accepted, or given
+    /// up on): a request for a gated zone, which the relay refuses an
+    /// anonymous session. Re-sent after a reconnect, once that socket's
+    /// AUTH is resolved.
+    Auth,
+}
+
+/// A one-shot request verb awaiting its answer: one frame out, one answer
+/// back under the same id, no subscription held.
+struct OneShotRequest {
+    /// The frame verb, which the answer repeats.
+    verb: &'static str,
+    on_answer: VerbCallback,
+    gate: Gate,
+    /// The request frame, kept so a gated request can be sent later, or
+    /// again after a reconnect.
+    frame: String,
+    /// Whether the frame is waiting for its [`Gate`]: not on the wire of
+    /// the current socket. Never set for [`Gate::None`].
+    held: bool,
+}
+
+/// The reason a one-shot request fails with when the connection is closed
+/// for good ([`RelayConnection::disconnect`]) before its answer.
+pub const DISCONNECTED_REASON: &str = "disconnected: the relay connection was closed";
 
 /// Tracks a pending publish awaiting relay OK response.
 struct PendingPublish {
@@ -203,9 +243,10 @@ struct RelayInner {
     ws: Option<WebSocket>,
     subscriptions: HashMap<String, Subscription>,
     counts: HashMap<String, PendingCount>,
-    /// `SECTION-STATS` requests awaiting their answer (ADR-2038), by id.
-    /// Removed on the answer, a `CLOSED`, or the caller's timeout.
-    section_stats: HashMap<String, SectionStatsCallback>,
+    /// One-shot request verbs awaiting their answer, by id: `SECTION-STATS`
+    /// (ADR-2038) and `TOPIC-PAGE`. Removed on the answer, a `CLOSED`, the
+    /// relay's unknown-verb `NOTICE`, or the caller's timeout.
+    one_shot: HashMap<String, OneShotRequest>,
     pending_publishes: HashMap<String, PendingPublish>,
     sub_counter: u32,
     reconnect_attempts: u32,
@@ -223,6 +264,10 @@ struct RelayInner {
     left_total: u64,
     /// Whether a delayed drain is already scheduled (avoids timer pile-up).
     drain_scheduled: bool,
+    /// Test builds have no socket: this stands in for "the socket is open"
+    /// where one-shot requests ask ([`socket_open`]).
+    #[cfg(test)]
+    test_open: Option<bool>,
     relay_url: String,
     /// A one-shot connection to a foreign relay (see [`RelayConnection::to_url`]):
     /// writes go out as soon as the socket is open instead of waiting for a
@@ -429,7 +474,7 @@ impl RelayConnection {
             ws: None,
             subscriptions: HashMap::new(),
             counts: HashMap::new(),
-            section_stats: HashMap::new(),
+            one_shot: HashMap::new(),
             pending_publishes: HashMap::new(),
             sub_counter: 0,
             reconnect_attempts: 0,
@@ -439,6 +484,8 @@ impl RelayConnection {
             queued_total: 0,
             left_total: 0,
             drain_scheduled: false,
+            #[cfg(test)]
+            test_open: None,
             relay_url,
             immediate_writes,
             seen_events: HashSet::new(),
@@ -578,6 +625,11 @@ impl RelayConnection {
                 // sends a challenge cannot hold writes forever either; the
                 // challenge, when it arrives, restarts the clock.
                 inner.auth_challenge_at = Some(js_sys::Date::now());
+                // One-shot requests still unanswered: taken out of the queues
+                // before they are flushed (a gated one must not go out ahead
+                // of this socket's AUTH); those that only need a socket are
+                // sent below.
+                let one_shots = one_shots_on_open(&mut inner);
                 // Flush pending frames queued while the socket was down —
                 // EXCEPT REQs: every live subscription is replayed below, so
                 // flushing a queued REQ too double-sends it (observed at boot,
@@ -605,6 +657,8 @@ impl RelayConnection {
                     }
                     watches.push((sub_id.clone(), seq, 0));
                 }
+                // One-shot requests the old socket never answered go again.
+                frames.extend(one_shots);
                 (frames, watches, inner.authed_sink)
             };
             // Borrow released — the paced queue re-borrows per frame.
@@ -655,7 +709,12 @@ impl RelayConnection {
             // check, REQ timeouts) now, not at the next open: a stall check
             // firing during the reconnect backoff would otherwise release held
             // writes into a queue that the next socket flushes before its AUTH.
-            self_clone.with_inner(|rc| rc.borrow_mut().conn_gen += 1);
+            self_clone.with_inner(|rc| {
+                let mut inner = rc.borrow_mut();
+                inner.conn_gen += 1;
+                // A request in flight will not be answered on this socket.
+                hold_one_shots(&mut inner);
+            });
             let current = self_clone.state.get_untracked();
             if current != ConnectionState::Disconnected {
                 self_clone.state.set(ConnectionState::Reconnecting);
@@ -679,7 +738,7 @@ impl RelayConnection {
     pub fn disconnect(&self) {
         self.state.set(ConnectionState::Disconnected);
         self.authenticated.set(false);
-        self.with_inner(|rc| {
+        let failed = self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
             if let Some(ws) = inner.ws.take() {
                 // Detach handlers before dropping the closures so the closing
@@ -713,7 +772,14 @@ impl RelayConnection {
             inner.left_total += inner.send_queue.len() as u64;
             inner.send_queue.clear();
             inner.send_times.clear();
+            // Likewise a one-shot request that waits for a socket or for
+            // AUTH: it must not go out under the next session's sign-in.
+            fail_one_shots_on_disconnect(&mut inner)
         });
+        // Borrow released: a callback may use the connection.
+        for on_answer in failed {
+            on_answer(Err(DISCONNECTED_REASON.to_string()));
+        }
     }
 
     /// Subscribe to events matching the given filters.
@@ -834,23 +900,112 @@ impl RelayConnection {
     /// ([`crate::topics::section_stats::advertised`]). Holds no subscription,
     /// so it does not count against the relay's subscription cap.
     pub fn section_stats(&self, channel: &str, on_answer: SectionStatsCallback) -> String {
-        let id = self.with_inner(|rc| {
-            let mut inner = rc.borrow_mut();
-            inner.sub_counter += 1;
-            let id = format!("stats_{}", inner.sub_counter);
-            inner.section_stats.insert(id.clone(), on_answer);
-            id
-        });
-        self.send_raw(&crate::topics::section_stats::section_stats_frame(
-            &id, channel,
-        ));
-        id
+        self.one_shot(
+            crate::topics::section_stats::SECTION_STATS_VERB,
+            "stats",
+            Gate::None,
+            on_answer,
+            |id| crate::topics::section_stats::section_stats_frame(id, channel),
+        )
     }
 
     /// Forget a `SECTION-STATS` request (timed out): a late answer is dropped.
     pub fn cancel_section_stats(&self, id: &str) {
+        self.cancel_one_shot(id);
+    }
+
+    /// Ask for one page of topic `root` in `channel`: `["TOPIC-PAGE", id,
+    /// {"channel", "root", <selector>}]` (see [`crate::topics::pages`]).
+    /// `on_answer` runs once, with the payload or the refusal; the caller
+    /// owns the timeout ([`Self::cancel_topic_page`]). Send only to a relay
+    /// whose NIP-11 document advertises it
+    /// ([`crate::topics::pages::advertised`]). Holds no subscription.
+    ///
+    /// The frame goes out on an open socket; until one is open it is held.
+    /// With `wait_auth` (a topic in a gated zone) it is also held until the
+    /// relay has accepted NIP-42 AUTH on that socket: a one-shot request is
+    /// not replayed after AUTH as a REQ is, so one sent early would be
+    /// refused. Should the sign-in be given up on, it goes out anyway and
+    /// the relay's refusal is the answer.
+    ///
+    /// If the socket drops before the answer, the request is held again
+    /// and re-sent once on the next socket (after its AUTH, with
+    /// `wait_auth`), so a reconnect never loses it.
+    /// [`Self::topic_page_held`] tells whether it is waiting. When the
+    /// connection is closed for good ([`Self::disconnect`]), `on_answer`
+    /// gets [`DISCONNECTED_REASON`].
+    pub fn topic_page(
+        &self,
+        channel: &str,
+        root: &str,
+        sel: &crate::topics::pages::PageSelector,
+        wait_auth: bool,
+        on_answer: VerbCallback,
+    ) -> String {
+        self.one_shot(
+            crate::topics::pages::TOPIC_PAGE_VERB,
+            "tp",
+            if wait_auth { Gate::Auth } else { Gate::Socket },
+            on_answer,
+            |id| crate::topics::pages::topic_page_frame(id, channel, root, sel),
+        )
+    }
+
+    /// Forget a `TOPIC-PAGE` request (timed out, or the reader moved on): a
+    /// late answer is dropped, and a frame still held for AUTH is never
+    /// sent.
+    pub fn cancel_topic_page(&self, id: &str) {
+        self.cancel_one_shot(id);
+    }
+
+    /// Whether `TOPIC-PAGE` request `id` is waiting to be sent: for a
+    /// socket to open (at first, or after a reconnect), or for AUTH to be
+    /// resolved on it. A caller timing the relay's answer runs its clock
+    /// only while this is `false`.
+    pub fn topic_page_held(&self, id: &str) -> bool {
+        self.with_inner(|rc| rc.borrow().one_shot.get(id).is_some_and(|r| r.held))
+    }
+
+    /// Register a one-shot request for `verb` under a fresh id
+    /// (`<prefix>_<n>`) and send the frame `frame(id)` builds, or hold it
+    /// until its `gate` is met (see `release_one_shots`).
+    fn one_shot(
+        &self,
+        verb: &'static str,
+        prefix: &str,
+        gate: Gate,
+        on_answer: VerbCallback,
+        frame: impl FnOnce(&str) -> String,
+    ) -> String {
+        let (id, send) = self.with_inner(|rc| {
+            let mut inner = rc.borrow_mut();
+            inner.sub_counter += 1;
+            let id = format!("{prefix}_{}", inner.sub_counter);
+            let frame = frame(&id);
+            let held = !gate_met(&inner, gate);
+            let send = (!held).then(|| frame.clone());
+            inner.one_shot.insert(
+                id.clone(),
+                OneShotRequest {
+                    verb,
+                    on_answer,
+                    gate,
+                    frame,
+                    held,
+                },
+            );
+            (id, send)
+        });
+        if let Some(frame) = send {
+            self.send_raw(&frame);
+        }
+        id
+    }
+
+    /// Forget one-shot request `id`, whatever its verb.
+    fn cancel_one_shot(&self, id: &str) {
         self.with_inner(|rc| {
-            rc.borrow_mut().section_stats.remove(id);
+            rc.borrow_mut().one_shot.remove(id);
         });
     }
 
@@ -881,7 +1036,7 @@ impl RelayConnection {
             ("relay.verified_queue", inner.verified.queue_len()),
             ("relay.req_sent_at", inner.req_sent_at.len()),
             ("relay.counts", inner.counts.len()),
-            ("relay.section_stats", inner.section_stats.len()),
+            ("relay.one_shot", inner.one_shot.len()),
             ("relay.pending_publishes", inner.pending_publishes.len()),
         ]
     }
@@ -1227,7 +1382,11 @@ fn refuse_auth(inner_rc: &Rc<RefCell<RelayInner>>, reason: &str) {
         // and take the Accepted path. A new socket resets it.
         inner.auth_challenge_at = None;
         inner.auth_refused = true;
-        std::mem::take(&mut inner.deferred_writes)
+        // One-shot requests held for AUTH go out too: the relay's refusal
+        // is their answer.
+        let mut deferred = std::mem::take(&mut inner.deferred_writes);
+        deferred.extend(release_one_shots(&mut inner, |_| true));
+        deferred
     };
     for msg in deferred {
         queue_paced(inner_rc, msg);
@@ -1395,6 +1554,99 @@ fn arm_req_watch_in(
     );
 }
 
+/// Whether the socket is open, as far as one-shot requests are concerned.
+fn socket_open(inner: &RelayInner) -> bool {
+    #[cfg(test)]
+    if let Some(open) = inner.test_open {
+        return open;
+    }
+    matches!(&inner.ws, Some(ws) if ws.ready_state() == WebSocket::OPEN)
+}
+
+/// Whether a one-shot request with `gate` may go out now.
+fn gate_met(inner: &RelayInner, gate: Gate) -> bool {
+    match gate {
+        Gate::None => true,
+        Gate::Socket => socket_open(inner),
+        Gate::Auth => socket_open(inner) && (inner.auth_accepted || inner.auth_refused),
+    }
+}
+
+/// The frames of the held one-shot requests whose gate `ready` says is now
+/// met, in the order they were asked, each marked as sent.
+fn release_one_shots(inner: &mut RelayInner, ready: impl Fn(Gate) -> bool) -> Vec<String> {
+    let mut frames: Vec<(u32, String)> = inner
+        .one_shot
+        .iter_mut()
+        .filter(|(_, r)| r.held && ready(r.gate))
+        .map(|(id, r)| {
+            r.held = false;
+            let n = id.rsplit('_').next().and_then(|n| n.parse().ok());
+            (n.unwrap_or(u32::MAX), r.frame.clone())
+        })
+        .collect();
+    frames.sort();
+    frames.into_iter().map(|(_, frame)| frame).collect()
+}
+
+/// The socket is gone (closed, or about to be replaced): every gated
+/// one-shot request not yet answered is held again, and any copy of its
+/// frame still queued is withdrawn, so it cannot be flushed onto the next
+/// socket before that socket's AUTH. `SECTION-STATS` is left as it is.
+fn hold_one_shots(inner: &mut RelayInner) {
+    let mut frames: HashSet<String> = HashSet::new();
+    for request in inner.one_shot.values_mut() {
+        if request.gate != Gate::None {
+            request.held = true;
+            frames.insert(request.frame.clone());
+        }
+    }
+    if frames.is_empty() {
+        return;
+    }
+    inner.pending_messages.retain(|m| !frames.contains(m));
+    let before = inner.send_queue.len();
+    inner.send_queue.retain(|m| !frames.contains(m));
+    inner.left_total += (before - inner.send_queue.len()) as u64;
+}
+
+/// A new socket is open and still anonymous: the frames of the one-shot
+/// requests to send on it now. Every unanswered gated request is held
+/// first (whether or not the old socket's close was seen), then those that
+/// only needed a socket go out again; those that need AUTH wait for it.
+fn one_shots_on_open(inner: &mut RelayInner) -> Vec<String> {
+    hold_one_shots(inner);
+    release_one_shots(inner, |gate| gate == Gate::Socket)
+}
+
+/// The connection is being closed for good: every gated one-shot request
+/// is dropped, and its callback returned to be told so.
+fn fail_one_shots_on_disconnect(inner: &mut RelayInner) -> Vec<VerbCallback> {
+    let ids: Vec<String> = inner
+        .one_shot
+        .iter()
+        .filter(|(_, r)| r.gate != Gate::None)
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.iter()
+        .filter_map(|id| inner.one_shot.remove(id))
+        .map(|r| r.on_answer)
+        .collect()
+}
+
+/// The one-shot request verb an unknown-verb `NOTICE` from an old relay is
+/// about, if it is one.
+fn unknown_verb_notice(notice: &str) -> Option<&'static str> {
+    use crate::topics::{pages, section_stats};
+    if notice == section_stats::SECTION_STATS_UNKNOWN_NOTICE {
+        Some(section_stats::SECTION_STATS_VERB)
+    } else if notice == pages::TOPIC_PAGE_UNKNOWN_NOTICE {
+        Some(pages::TOPIC_PAGE_VERB)
+    } else {
+        None
+    }
+}
+
 /// Re-send every subscription (and pending COUNT) now that the relay has
 /// accepted AUTH, so it re-evaluates them for the authenticated session.
 fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
@@ -1406,6 +1658,10 @@ fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
         let mut inner = inner_rc.borrow_mut();
         let ws_live = inner.ws.is_some();
         inner.auth_accepted = true;
+        // One-shot requests that waited for this (`RelayConnection::topic_page`
+        // with `wait_auth`). They are sent once, here, not replayed: without
+        // a socket they wait in the pending queue like any other frame.
+        let held = release_one_shots(&mut inner, |_| true);
         let mut frames = Vec::new();
         let mut watches = Vec::new();
         if ws_live {
@@ -1433,6 +1689,9 @@ fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
             for (id, pending) in inner.counts.iter() {
                 frames.push(count_frame(id, &pending.filters));
             }
+            frames.extend(held);
+        } else {
+            inner.pending_messages.extend(held);
         }
         // PRD-010 G4: drain writes deferred while this socket was
         // unauthenticated. Only when the socket is live.
@@ -1585,12 +1844,13 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
             }
         }
         "CLOSED" => {
-            // A refused SECTION-STATS request (ADR-2038) is answered by id.
+            // A refused one-shot request (SECTION-STATS, ADR-2038, or
+            // TOPIC-PAGE) is answered by id.
             if let Some(id) = arr.get(1).and_then(Value::as_str) {
-                let pending = inner_rc.borrow_mut().section_stats.remove(id);
-                if let Some(cb) = pending {
+                let pending = inner_rc.borrow_mut().one_shot.remove(id);
+                if let Some(request) = pending {
                     let reason = arr.get(2).and_then(Value::as_str).unwrap_or("").to_string();
-                    cb(Err(reason));
+                    (request.on_answer)(Err(reason));
                     return;
                 }
             }
@@ -1631,14 +1891,23 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
                 cb(n);
             }
         }
-        crate::topics::section_stats::SECTION_STATS_VERB => {
-            // ["SECTION-STATS", <id>, {payload}] (ADR-2038).
+        crate::topics::section_stats::SECTION_STATS_VERB
+        | crate::topics::pages::TOPIC_PAGE_VERB => {
+            // ["SECTION-STATS", <id>, {payload}] (ADR-2038) or
+            // ["TOPIC-PAGE", <id>, {payload}]: the answer to the request
+            // made under that id for that verb.
             let Some(id) = arr.get(1).and_then(Value::as_str) else {
                 return;
             };
-            let pending = inner_rc.borrow_mut().section_stats.remove(id);
-            if let (Some(cb), Some(payload)) = (pending, arr.get(2)) {
-                cb(Ok(payload.clone()));
+            let pending = {
+                let mut inner = inner_rc.borrow_mut();
+                match inner.one_shot.get(id) {
+                    Some(request) if request.verb == msg_type => inner.one_shot.remove(id),
+                    _ => None,
+                }
+            };
+            if let (Some(request), Some(payload)) = (pending, arr.get(2)) {
+                (request.on_answer)(Ok(payload.clone()));
             }
         }
         "NOTICE" => {
@@ -1646,15 +1915,22 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
                 if let Some(notice) = arr[1].as_str() {
                     // An old relay sent the verb anyway (a stale NIP-11
                     // answer): fail every pending request, quietly.
-                    if notice == crate::topics::section_stats::SECTION_STATS_UNKNOWN_NOTICE {
-                        let pending: Vec<SectionStatsCallback> = inner_rc
-                            .borrow_mut()
-                            .section_stats
-                            .drain()
-                            .map(|(_, cb)| cb)
-                            .collect();
+                    if let Some(verb) = unknown_verb_notice(notice) {
+                        let pending: Vec<VerbCallback> = {
+                            let mut inner = inner_rc.borrow_mut();
+                            let ids: Vec<String> = inner
+                                .one_shot
+                                .iter()
+                                .filter(|(_, r)| r.verb == verb)
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            ids.iter()
+                                .filter_map(|id| inner.one_shot.remove(id))
+                                .map(|r| r.on_answer)
+                                .collect()
+                        };
                         for cb in pending {
-                            cb(Err("unsupported: relay does not know SECTION-STATS".into()));
+                            cb(Err(format!("unsupported: relay does not know {verb}")));
                         }
                         return;
                     }
@@ -1928,7 +2204,7 @@ mod section_stats_tests {
         );
         assert_eq!(seen.borrow().len(), 1, "answered once");
         assert_eq!(seen.borrow()[0], Ok(serde_json::json!({"topics": []})));
-        assert!(c.inner.borrow().section_stats.is_empty());
+        assert!(c.inner.borrow().one_shot.is_empty());
         assert!(
             c.inner.borrow().subscriptions.is_empty(),
             "no subscription held"
@@ -1971,5 +2247,413 @@ mod section_stats_tests {
         feed(&c, serde_json::json!(["SECTION-STATS", id, {"topics": []}]));
         feed(&c, serde_json::json!(["CLOSED", id, "error: late"]));
         assert!(seen.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod topic_page_tests {
+    //! The `TOPIC-PAGE` request on the client socket, on the one-shot map it
+    //! shares with `SECTION-STATS`: its frame, its answer, a refusal, an old
+    //! relay's NOTICE, a cancelled request, and waiting for AUTH.
+    use super::*;
+    use crate::topics::pages::PageSelector;
+    use std::cell::RefCell;
+
+    type Seen = Rc<RefCell<Vec<Result<Value, String>>>>;
+
+    fn ask(c: &RelayConnection, sel: PageSelector, wait_auth: bool) -> (String, Seen) {
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let id = c.topic_page(
+            "chan",
+            "root",
+            &sel,
+            wait_auth,
+            Rc::new(move |r| sink.borrow_mut().push(r)),
+        );
+        (id, seen)
+    }
+
+    fn stats(c: &RelayConnection) -> (String, Seen) {
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let id = c.section_stats("chan", Rc::new(move |r| sink.borrow_mut().push(r)));
+        (id, seen)
+    }
+
+    #[test]
+    fn the_request_goes_out_as_one_frame_and_its_answer_comes_back_once() {
+        let c = RelayConnection::for_tests();
+        let (id, seen) = ask(&c, PageSelector::Number(3), false);
+        let sent = c.test_sent();
+        assert_eq!(sent.len(), 1, "one frame");
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent[0]).unwrap(),
+            serde_json::json!(["TOPIC-PAGE", id, {"channel": "chan", "root": "root", "page": 3}])
+        );
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 3}]));
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 4}]));
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[Ok(serde_json::json!({"page": 3}))]
+        );
+        assert!(c.inner.borrow().one_shot.is_empty());
+        assert!(
+            c.inner.borrow().subscriptions.is_empty(),
+            "no subscription held"
+        );
+    }
+
+    #[test]
+    fn a_closed_refusal_is_the_answer() {
+        let c = RelayConnection::for_tests();
+        let (id, seen) = ask(&c, PageSelector::Last, false);
+        c.test_feed(&serde_json::json!([
+            "CLOSED",
+            id,
+            "restricted: topic not readable"
+        ]));
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[Err("restricted: topic not readable".to_string())]
+        );
+    }
+
+    #[test]
+    fn an_old_relay_s_unknown_verb_notice_fails_only_that_verb_quietly() {
+        let c = RelayConnection::for_tests();
+        let (_, page) = ask(&c, PageSelector::Last, false);
+        let (stats_id, section) = stats(&c);
+        let notices = c.inner.borrow().notice_sink.unwrap();
+        c.test_feed(&serde_json::json!([
+            "NOTICE",
+            "Unknown message type: TOPIC-PAGE"
+        ]));
+        assert_eq!(
+            page.borrow().as_slice(),
+            &[Err(
+                "unsupported: relay does not know TOPIC-PAGE".to_string()
+            )]
+        );
+        assert!(section.borrow().is_empty(), "section stats still pending");
+        assert_eq!(notices.get_untracked(), None, "no toast for it");
+        // And the other way round.
+        let (_, page) = ask(&c, PageSelector::Last, false);
+        c.test_feed(&serde_json::json!([
+            "NOTICE",
+            "Unknown message type: SECTION-STATS"
+        ]));
+        assert_eq!(
+            section.borrow().as_slice(),
+            &[Err(
+                "unsupported: relay does not know SECTION-STATS".to_string()
+            )]
+        );
+        assert!(page.borrow().is_empty(), "the page request still pending");
+        assert!(!c.inner.borrow().one_shot.contains_key(&stats_id));
+    }
+
+    #[test]
+    fn a_cancelled_request_ignores_a_late_answer() {
+        let c = RelayConnection::for_tests();
+        let (id, seen) = ask(&c, PageSelector::Last, false);
+        c.cancel_topic_page(&id);
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 1}]));
+        c.test_feed(&serde_json::json!(["CLOSED", id, "error: late"]));
+        assert!(seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_answer_under_another_verb_is_not_this_request_s() {
+        let c = RelayConnection::for_tests();
+        let (id, seen) = ask(&c, PageSelector::Last, false);
+        c.test_feed(&serde_json::json!(["SECTION-STATS", id, {"topics": []}]));
+        assert!(seen.borrow().is_empty());
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 1}]));
+        assert_eq!(seen.borrow().len(), 1, "still answered by its own verb");
+    }
+
+    #[test]
+    fn a_gated_request_waits_for_auth_and_goes_out_once() {
+        let c = RelayConnection::for_tests();
+        let (id, seen) = ask(&c, PageSelector::Last, true);
+        assert!(c.test_sent().is_empty(), "nothing before AUTH");
+        assert!(c.topic_page_held(&id));
+        c.test_accept_auth();
+        assert!(!c.topic_page_held(&id));
+        assert_eq!(c.test_sent().len(), 1);
+        assert!(c.test_sent()[0].starts_with(r#"["TOPIC-PAGE","#));
+        // A second acceptance (a late OK) sends nothing more.
+        c.test_accept_auth();
+        assert_eq!(c.test_sent().len(), 1, "sent once");
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 1}]));
+        assert_eq!(seen.borrow().len(), 1);
+        // On an open socket whose AUTH is accepted a gated request goes
+        // straight out.
+        let (later, _) = ask(&c, PageSelector::Last, true);
+        assert!(!c.topic_page_held(&later));
+        assert_eq!(c.test_sent().len(), 2);
+    }
+
+    #[test]
+    fn a_gated_request_made_while_reconnecting_waits_for_the_next_auth() {
+        let c = RelayConnection::for_tests();
+        c.test_accept_auth();
+        // The socket drops. Until the next one opens, the old socket's
+        // accepted AUTH says nothing about the session to come.
+        c.test_socket_closed();
+        let (id, seen) = ask(&c, PageSelector::Last, true);
+        assert!(c.topic_page_held(&id), "held in the reconnect gap");
+        assert!(c.test_sent().is_empty(), "not queued for the next socket");
+        c.test_socket_opened();
+        assert!(c.topic_page_held(&id), "the new socket is still anonymous");
+        assert!(c.test_sent().is_empty(), "nothing before its AUTH");
+        c.test_accept_auth();
+        assert_eq!(c.test_sent().len(), 1, "sent once, after AUTH");
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 1}]));
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_gated_frame_still_queued_when_the_socket_drops_is_held_again() {
+        let c = RelayConnection::for_tests();
+        c.test_accept_auth();
+        let (id, _) = ask(&c, PageSelector::Last, true);
+        assert_eq!(c.test_sent().len(), 1, "queued for the open socket");
+        // The socket drops with the frame still queued.
+        c.test_socket_closed();
+        assert!(c.topic_page_held(&id));
+        assert!(
+            c.test_sent().is_empty(),
+            "withdrawn: the next socket would flush it before AUTH"
+        );
+        c.test_socket_opened();
+        assert!(c.test_sent().is_empty());
+        c.test_accept_auth();
+        assert_eq!(c.test_sent().len(), 1);
+    }
+
+    #[test]
+    fn a_request_in_flight_is_sent_again_once_after_a_reconnect() {
+        let c = RelayConnection::for_tests();
+        let (id, seen) = ask(&c, PageSelector::Number(2), false);
+        let first = c.test_sent();
+        assert_eq!(first.len(), 1);
+        assert!(!c.topic_page_held(&id));
+        c.test_socket_closed();
+        assert!(c.topic_page_held(&id), "no socket to answer it");
+        // A new socket: the same frame, under the same id, once. An open
+        // seen without the close (the socket was replaced) does the same.
+        c.test_clear_sent();
+        c.test_socket_opened();
+        assert_eq!(c.test_sent(), first, "re-sent as it was");
+        assert!(!c.topic_page_held(&id));
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 2}]));
+        assert_eq!(seen.borrow().len(), 1);
+        // Answered: the next reconnect sends nothing.
+        c.test_clear_sent();
+        c.test_socket_closed();
+        c.test_socket_opened();
+        assert!(c.test_sent().is_empty());
+    }
+
+    #[test]
+    fn a_request_made_with_no_socket_goes_out_when_one_opens() {
+        let c = RelayConnection::for_tests();
+        c.test_socket_closed();
+        let (id, _) = ask(&c, PageSelector::Last, false);
+        assert!(c.topic_page_held(&id));
+        assert!(c.test_sent().is_empty());
+        c.test_socket_opened();
+        assert_eq!(c.test_sent().len(), 1);
+        assert!(!c.topic_page_held(&id));
+    }
+
+    #[test]
+    fn section_stats_is_never_held_and_never_sent_again() {
+        let c = RelayConnection::for_tests();
+        c.test_socket_closed();
+        let (id, seen) = stats(&c);
+        assert_eq!(c.test_sent().len(), 1, "queued at once, socket or not");
+        c.test_socket_opened();
+        c.test_accept_auth();
+        c.test_socket_closed();
+        c.test_socket_opened();
+        assert_eq!(
+            c.test_sent().len(),
+            1,
+            "one frame, whatever the socket does"
+        );
+        // It survives a disconnect as before: its caller owns the timeout.
+        c.disconnect();
+        assert!(seen.borrow().is_empty());
+        assert!(c.inner.borrow().one_shot.contains_key(&id));
+    }
+
+    #[test]
+    fn a_sign_in_given_up_on_releases_a_held_request() {
+        let c = RelayConnection::for_tests();
+        let (id, _) = ask(&c, PageSelector::Last, true);
+        assert!(c.topic_page_held(&id));
+        c.test_give_up_auth();
+        assert!(!c.topic_page_held(&id));
+        assert_eq!(
+            c.test_sent().len(),
+            1,
+            "sent: the relay's refusal answers it"
+        );
+        // With AUTH given up on, the next gated request goes straight out.
+        let (later, _) = ask(&c, PageSelector::Last, true);
+        assert!(!c.topic_page_held(&later));
+    }
+
+    #[test]
+    fn disconnecting_fails_a_waiting_request_and_never_sends_it() {
+        let c = RelayConnection::for_tests();
+        // One sent and unanswered, one held for AUTH, one held for a socket.
+        let (flying, flying_seen) = ask(&c, PageSelector::Number(2), false);
+        let (gated, gated_seen) = ask(&c, PageSelector::Last, true);
+        c.test_socket_closed();
+        let (waiting, waiting_seen) = ask(&c, PageSelector::Number(3), false);
+        c.test_clear_sent();
+        c.disconnect();
+        for (id, seen) in [
+            (&flying, &flying_seen),
+            (&gated, &gated_seen),
+            (&waiting, &waiting_seen),
+        ] {
+            assert_eq!(
+                seen.borrow().as_slice(),
+                &[Err(DISCONNECTED_REASON.to_string())],
+                "{id}"
+            );
+            assert!(!c.inner.borrow().one_shot.contains_key(id.as_str()));
+        }
+        // The next session's socket and sign-in send none of them.
+        c.test_socket_opened();
+        c.test_accept_auth();
+        assert!(c.test_sent().is_empty());
+    }
+
+    #[test]
+    fn a_held_request_that_is_cancelled_is_never_sent() {
+        let c = RelayConnection::for_tests();
+        let (id, _) = ask(&c, PageSelector::Last, true);
+        c.cancel_topic_page(&id);
+        c.test_accept_auth();
+        assert!(c.test_sent().is_empty());
+    }
+}
+
+/// Test access to a connection with no socket: what it would send, and the
+/// relay's side of the conversation.
+#[cfg(test)]
+impl RelayConnection {
+    /// A connection that never opens a socket; frames wait in the pending
+    /// queue, where [`Self::test_sent`] reads them.
+    pub(crate) fn for_tests() -> Self {
+        let conn = Self::build("ws://relay.test".into(), false);
+        conn.inner.borrow_mut().test_open = Some(true);
+        conn
+    }
+
+    /// Forget the frames handed over so far.
+    pub(crate) fn test_clear_sent(&self) {
+        self.inner.borrow_mut().pending_messages.clear();
+    }
+
+    /// The socket closed: what `on_close` does for one-shot requests.
+    pub(crate) fn test_socket_closed(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.test_open = Some(false);
+        hold_one_shots(&mut inner);
+    }
+
+    /// A new socket opened, still anonymous: what `on_open` does for
+    /// one-shot requests (its other work needs a real socket).
+    pub(crate) fn test_socket_opened(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.test_open = Some(true);
+        inner.auth_accepted = false;
+        inner.auth_refused = false;
+        let frames = one_shots_on_open(&mut inner);
+        inner.pending_messages.extend(frames);
+    }
+
+    /// The sign-in on this socket was given up on: what `refuse_auth` does
+    /// for one-shot requests.
+    pub(crate) fn test_give_up_auth(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.auth_refused = true;
+        let frames = release_one_shots(&mut inner, |_| true);
+        inner.pending_messages.extend(frames);
+    }
+
+    /// Every frame handed to the connection so far, in order.
+    pub(crate) fn test_sent(&self) -> Vec<String> {
+        self.inner.borrow().pending_messages.clone()
+    }
+
+    /// Deliver one relay frame.
+    pub(crate) fn test_feed(&self, frame: &Value) {
+        handle_relay_message(&self.inner, &frame.to_string());
+    }
+
+    /// The relay accepted NIP-42 AUTH.
+    pub(crate) fn test_accept_auth(&self) {
+        replay_after_auth(&self.inner);
+    }
+
+    /// The live subscriptions, as `(id, filters as JSON)`, oldest first.
+    pub(crate) fn test_subscriptions(&self) -> Vec<(String, Value)> {
+        let inner = self.inner.borrow();
+        let mut subs: Vec<(u32, String, Value)> = inner
+            .subscriptions
+            .iter()
+            .map(|(id, s)| {
+                let n = id.rsplit('_').next().and_then(|n| n.parse().ok());
+                (
+                    n.unwrap_or(u32::MAX),
+                    id.clone(),
+                    serde_json::to_value(&s.filters).unwrap_or_default(),
+                )
+            })
+            .collect();
+        subs.sort_by_key(|(n, _, _)| *n);
+        subs.into_iter().map(|(_, id, f)| (id, f)).collect()
+    }
+
+    /// Deliver `event` to subscription `sub_id`'s event callback, as the
+    /// socket does once an event has passed verification (which unsigned
+    /// test events cannot).
+    pub(crate) fn test_deliver(&self, sub_id: &str, event: NostrEvent) {
+        let callback = self
+            .inner
+            .borrow()
+            .subscriptions
+            .get(sub_id)
+            .map(|s| Rc::clone(&s.on_event));
+        if let Some(cb) = callback {
+            cb(event);
+        }
+    }
+
+    /// End subscription `sub_id`'s stored events (EOSE), judged
+    /// authenticated or not as the REQ ledger would.
+    pub(crate) fn test_receipt(&self, sub_id: &str, authed: bool) {
+        let callbacks = self
+            .inner
+            .borrow()
+            .subscriptions
+            .get(sub_id)
+            .map(|s| (s.on_eose.clone(), s.on_receipt.clone()));
+        if let Some((on_eose, on_receipt)) = callbacks {
+            if let Some(cb) = on_eose {
+                cb();
+            }
+            if let Some(cb) = on_receipt {
+                cb(authed);
+            }
+        }
     }
 }
