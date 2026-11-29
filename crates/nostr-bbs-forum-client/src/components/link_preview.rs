@@ -4,7 +4,9 @@
 //! it loads and once it has loaded, so a preview arriving never moves the
 //! posts below it. Outcomes are remembered for the session: a preview already
 //! fetched paints at once on the next visit, and a site the preview service
-//! refused shows its plain link straight away, with no placeholder first.
+//! refused shows its link straight away, with no placeholder first. A preview
+//! that failed, or has nothing to show, keeps the same frame around the site's
+//! host name and the link, so failing never changes the height either.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -86,6 +88,25 @@ fn host_of(url: &str) -> Option<String> {
     plain.then(|| host.to_ascii_lowercase())
 }
 
+/// The host a browser opens for an http(s) `url`, lowercased, for display.
+///
+/// Unlike [`host_of`] this reads every URL, since the failed card must name
+/// the site for odd links too: credentials and the port are dropped, a
+/// backslash ends the host as it does in a browser, and an IPv6 literal keeps
+/// its brackets. `None` when the URL is not http(s) or names no host.
+fn shown_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = match host_port.find(']') {
+        Some(end) if host_port.starts_with('[') => &host_port[..=end],
+        _ => host_port.split(':').next()?,
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 /// Whether a 400 answer's `error` text is the allow-list refusal, the only
 /// refusal that holds for every link to the same site.
 fn is_allow_list_refusal(error: &str) -> bool {
@@ -148,8 +169,8 @@ enum PreviewState {
 /// Display an Open Graph preview card for a URL.
 ///
 /// Lazy-loads: only fetches OG metadata when the card scrolls into view
-/// via IntersectionObserver. Shows a skeleton while loading, and falls
-/// back to a plain link on failure.
+/// via IntersectionObserver. Shows a skeleton while loading, and on failure
+/// the same frame holding the host name and the link.
 #[component]
 pub(crate) fn LinkPreview(
     /// The URL to fetch a preview for.
@@ -195,8 +216,8 @@ pub(crate) fn LinkPreview(
                         let url_clone = fetch_url.clone();
                         wasm_bindgen_futures::spawn_local(async move {
                             match fetch_og_data(&url_clone).await {
-                                // Nothing to show: the plain link, not an
-                                // empty frame.
+                                // Nothing to show: the frame with the
+                                // host and the link, not an empty one.
                                 Ok(data) if data.is_blank() => {
                                     state_sig.set(PreviewState::Failed);
                                 }
@@ -328,16 +349,29 @@ pub(crate) fn LinkPreview(
                         }.into_any()
                     }
                     PreviewState::Failed => {
+                        // The same frame as the loaded card, so a failure
+                        // known at first render and one that arrives later
+                        // both leave the height alone.
                         let link_href = url_for_fallback.clone();
                         let link_text = url_for_fallback.clone();
+                        let host = shown_host(&url_for_fallback);
                         view! {
                             <a
                                 href=link_href
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                class="text-amber-400 hover:text-amber-300 text-sm underline break-all"
+                                class="link-preview-card no-underline text-inherit"
                             >
-                                {link_text}
+                                <div class="link-preview-body">
+                                    {host.map(|host| view! {
+                                        <p class="text-xs text-gray-500 mb-1 truncate">
+                                            {host}
+                                        </p>
+                                    })}
+                                    <p class="link-preview-link text-sm text-amber-400">
+                                        {link_text}
+                                    </p>
+                                </div>
                             </a>
                         }.into_any()
                     }
@@ -443,6 +477,59 @@ mod tests {
         );
         assert_eq!(host_of("ftp://example.org/"), None);
         assert_eq!(host_of("https:///path"), None);
+    }
+
+    #[test]
+    fn shown_host_names_where_the_link_goes() {
+        for (url, host) in [
+            ("https://Example.org/a?b#c", "example.org"),
+            ("https://example.org", "example.org"),
+            ("http://u:p@example.org/x", "example.org"),
+            ("https://example.org:8443/x", "example.org"),
+            // A browser reads the backslash as a slash: this opens a.example.
+            ("https://a.example\\@example.org/", "a.example"),
+            ("https://[::1]:8080/x", "[::1]"),
+            ("https://[::1]/", "[::1]"),
+            ("https://example.org?q=a@b", "example.org"),
+        ] {
+            assert_eq!(shown_host(url).as_deref(), Some(host), "{url}");
+        }
+        for none in ["ftp://example.org/", "https:///path", "example.org", ""] {
+            assert_eq!(shown_host(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn shown_host_agrees_with_the_remembered_site() {
+        for url in [
+            "https://Example.org/a?b#c",
+            "http://sub.example.org",
+            "https://a-b.example.org/x#y",
+        ] {
+            assert!(host_of(url).is_some(), "{url}");
+            assert_eq!(shown_host(url), host_of(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_failed_frame_is_the_fixed_height_card() {
+        let style = include_str!("../../style.css");
+        let rule = |selector: &str| {
+            let open = format!("\n{selector} {{");
+            let start = style
+                .find(&open)
+                .unwrap_or_else(|| panic!("style.css has no `{selector}` rule"))
+                + open.len();
+            let len = style[start..]
+                .find('}')
+                .unwrap_or_else(|| panic!("`{selector}` rule is not closed"));
+            &style[start..start + len]
+        };
+        assert!(rule(".link-preview-card").contains("height: 112px;"));
+        // The link is clamped, so a long URL cannot push past the frame.
+        let link = rule(".link-preview-link");
+        assert!(link.contains("-webkit-line-clamp: 2;"), "{link}");
+        assert!(link.contains("overflow: hidden;"), "{link}");
     }
 
     #[test]

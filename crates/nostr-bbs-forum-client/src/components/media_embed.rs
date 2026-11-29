@@ -82,12 +82,44 @@ fn detect_media(url: &str) -> MediaType {
     MediaType::Unknown
 }
 
-/// Embed images and YouTube videos inline in messages.
+/// Load progress of a plain `<img>` embed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageLoad {
+    /// Requested, nothing to show yet.
+    Pending,
+    /// Decoded and on screen.
+    Shown,
+    /// The browser could not load it.
+    Failed,
+}
+
+impl ImageLoad {
+    /// Classes of the link that wraps the `<img>`.
+    ///
+    /// The link is laid out (never `display: none`) until the image has either
+    /// loaded or failed. A browser does not fetch an image it has decided is
+    /// off screen, and everything inside a `display: none` box is off screen,
+    /// so hiding the link while it waits would leave `load` unfired and the
+    /// skeleton up for ever. A pending image is made invisible with opacity,
+    /// which does not affect loading.
+    fn link_class(self) -> &'static str {
+        match self {
+            // No `group` while pending: the open-full icon belongs to a shown
+            // picture, not to the placeholder.
+            Self::Pending => "post-media-link post-media-pending",
+            Self::Shown => "post-media-link group",
+            Self::Failed => "post-media-link post-media-gone",
+        }
+    }
+}
+
+/// Embed images, video files and YouTube videos inline in messages.
 ///
-/// - Images: lazy-loaded `<img>` with max-height, rounded corners, click to open full
-/// - YouTube: responsive 16:9 iframe embed
-/// - Skeleton loading state before media loads
-/// - Graceful fallback on error
+/// Images and video files sit in one fixed-height box (`.post-media-box` in
+/// `style.css`) in every state, so nothing below the embed moves when the
+/// media arrives or fails. The picture is fitted inside the box, never
+/// cropped, and a click opens the original in a new tab. YouTube keeps a 16:9
+/// frame, whose height follows a width that is known at first paint.
 #[component]
 pub(crate) fn MediaEmbed(
     /// The media URL to embed.
@@ -120,20 +152,17 @@ pub(crate) fn MediaEmbed(
             MediaType::Image => {
                 let img_url = url.clone();
                 let full_url = url.clone();
-                let loaded = RwSignal::new(false);
-                let errored = RwSignal::new(false);
+                let load = RwSignal::new(ImageLoad::Pending);
 
                 view! {
-                <div class="mt-2 max-w-lg">
-                    // Skeleton shown while loading
-                    <Show when=move || !loaded.get() && !errored.get()>
-                        <div class="skeleton h-48 w-full rounded-lg"></div>
+                <div class="post-media-box">
+                    <Show when=move || load.get() == ImageLoad::Pending>
+                        <div class="post-media-skeleton" aria-hidden="true"></div>
                     </Show>
 
-                    // Error state
-                    <Show when=move || errored.get()>
-                        <div class="flex items-center gap-2 text-gray-500 text-xs p-2 bg-gray-800/50 rounded-lg border border-gray-700/50">
-                            <svg class="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <Show when=move || load.get() == ImageLoad::Failed>
+                        <div class="post-media-state text-gray-500 text-xs">
+                            <svg class="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                                 <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
                                 <circle cx="8.5" cy="8.5" r="1.5"/>
                                 <polyline points="21 15 16 10 5 21"/>
@@ -142,34 +171,23 @@ pub(crate) fn MediaEmbed(
                         </div>
                     </Show>
 
-                    // Image (hidden until loaded)
+                    // See `ImageLoad::link_class`: this link stays laid out
+                    // while the image is pending, so the browser always
+                    // fetches it.
                     <a
                         href=full_url
                         target="_blank"
                         rel="noopener noreferrer"
                         title="Open full image"
-                        class=move || {
-                            if loaded.get() && !errored.get() {
-                                "relative inline-block group"
-                            } else {
-                                "hidden"
-                            }
-                        }
+                        class=move || load.get().link_class()
                     >
-                        // MUST load eagerly: this <img> sits inside the
-                        // hidden-until-loaded <a> above, and a `loading="lazy"`
-                        // image inside a display:none box never intersects the
-                        // viewport, so the browser never fetches it — on:load
-                        // never fires and the skeleton deadlocks forever (an
-                        // already-cached image masks the bug, which is how it
-                        // survived verification).
                         <img
                             src=img_url
                             alt="Embedded image"
-                            class="max-h-[400px] w-auto rounded-lg border border-gray-700/50 hover:border-amber-500/30 transition-colors cursor-pointer"
+                            class="post-media-img"
                             decoding="async"
-                            on:load=move |_| loaded.set(true)
-                            on:error=move |_| errored.set(true)
+                            on:load=move |_| load.set(ImageLoad::Shown)
+                            on:error=move |_| load.set(ImageLoad::Failed)
                         />
                         // Hover-revealed "open full" affordance — hidden by default,
                         // so the raw URL never has to be shown as text.
@@ -194,19 +212,19 @@ pub(crate) fn MediaEmbed(
                 // .mp4 on the user's pod). Lazy metadata preload keeps the feed light.
                 let video_url = url.clone();
                 view! {
-                <div class="mt-2 max-w-lg">
-                    <video
-                        src=video_url
-                        class="max-h-[400px] w-auto rounded-lg border border-gray-700/50 bg-black"
-                        controls=true
-                        preload="metadata"
-                        playsinline=true
-                    >
-                        "Your browser does not support embedded video."
-                    </video>
-                </div>
-            }
-            .into_any()
+                    <div class="post-media-box">
+                        <video
+                            src=video_url
+                            class="post-media-video"
+                            controls=true
+                            preload="metadata"
+                            playsinline=true
+                        >
+                            "Your browser does not support embedded video."
+                        </video>
+                    </div>
+                }
+                .into_any()
             }
             MediaType::YouTube(video_id) => {
                 let embed_url = format!("https://www.youtube-nocookie.com/embed/{}", video_id);
@@ -415,8 +433,11 @@ fn RestrictedImage(
 
     let tap = send_wrapper::SendWrapper::new(start);
 
+    // One box for every state, so a state change never changes the height.
+    // The observer watches the box itself: it is always laid out, and an
+    // element inside a hidden box would never intersect.
     view! {
-        <div class="mt-2 max-w-lg">
+        <div node_ref=placeholder class="post-media-box">
             {move || match state.get() {
                 RestrictedState::Loaded(src) => {
                     let href = src.clone();
@@ -426,12 +447,12 @@ fn RestrictedImage(
                             target="_blank"
                             rel="noopener noreferrer"
                             title="Open full image"
-                            class="relative inline-block"
+                            class="post-media-link"
                         >
                             <img
                                 src=src
                                 alt="Embedded image"
-                                class="max-h-[400px] w-auto rounded-lg border border-gray-700/50 hover:border-amber-500/30 transition-colors cursor-pointer"
+                                class="post-media-img"
                                 decoding="async"
                             />
                         </a>
@@ -440,7 +461,7 @@ fn RestrictedImage(
                 }
                 RestrictedState::Locked => view! {
                     <div
-                        class="flex items-center gap-2 text-gray-400 text-xs p-3 bg-gray-800/60 rounded-lg border border-gray-700/50"
+                        class="post-media-state text-gray-400 text-xs"
                         role="img"
                         aria-label="Image restricted to zone members"
                     >
@@ -453,7 +474,7 @@ fn RestrictedImage(
                 }
                 .into_any(),
                 RestrictedState::Failed => view! {
-                    <div class="flex items-center gap-2 text-gray-500 text-xs p-2 bg-gray-800/50 rounded-lg border border-gray-700/50">
+                    <div class="post-media-state text-gray-500 text-xs">
                         <svg class="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                             <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
                             <circle cx="8.5" cy="8.5" r="1.5"/>
@@ -468,10 +489,10 @@ fn RestrictedImage(
                     view! {
                         <button
                             type="button"
-                            class="flex items-center justify-center gap-2 h-32 w-full rounded-lg border border-gray-700/50 bg-gray-800/60 text-gray-300 text-xs hover:border-amber-500/30"
+                            class="post-media-state text-gray-300 text-xs"
                             on:click=move |_| (*tap)()
                         >
-                            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                            <svg class="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                                 <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
                                 <circle cx="8.5" cy="8.5" r="1.5"/>
                                 <polyline points="21 15 16 10 5 21"/>
@@ -481,12 +502,9 @@ fn RestrictedImage(
                     }
                     .into_any()
                 }
-                // Idle / Loading: a VISIBLE box (an element inside a hidden
-                // box never intersects, so the observer would never fire).
                 RestrictedState::Idle | RestrictedState::Loading => view! {
                     <div
-                        node_ref=placeholder
-                        class="skeleton h-48 w-full rounded-lg flex items-center justify-center text-gray-500 text-xs"
+                        class="post-media-state post-media-skeleton text-gray-500 text-xs"
                         aria-busy="true"
                     >
                         "Loading image…"
@@ -495,5 +513,99 @@ fn RestrictedImage(
                 .into_any(),
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STYLE: &str = include_str!("../../style.css");
+
+    /// The declarations of the first rule whose selector is exactly `selector`.
+    fn rule(selector: &str) -> &'static str {
+        let open = format!("\n{selector} {{");
+        let start = STYLE
+            .find(&open)
+            .unwrap_or_else(|| panic!("style.css has no `{selector}` rule"))
+            + open.len();
+        let len = STYLE[start..]
+            .find('}')
+            .unwrap_or_else(|| panic!("`{selector}` rule is not closed"));
+        &STYLE[start..start + len]
+    }
+
+    #[test]
+    fn a_pending_image_keeps_its_link_laid_out() {
+        // `post-media-gone` is the only class here that removes the link from
+        // layout; a pending image under it would never be fetched.
+        assert!(rule(".post-media-gone").contains("display: none"));
+        for load in [ImageLoad::Pending, ImageLoad::Shown] {
+            let class = load.link_class();
+            assert!(
+                !class
+                    .split(' ')
+                    .any(|c| c == "post-media-gone" || c == "hidden"),
+                "{load:?}: {class}"
+            );
+        }
+        assert!(ImageLoad::Failed
+            .link_class()
+            .split(' ')
+            .any(|c| c == "post-media-gone"));
+    }
+
+    #[test]
+    fn only_a_pending_image_is_transparent() {
+        let pending = |load: ImageLoad| {
+            load.link_class()
+                .split(' ')
+                .any(|c| c == "post-media-pending")
+        };
+        assert!(pending(ImageLoad::Pending));
+        assert!(!pending(ImageLoad::Shown));
+    }
+
+    #[test]
+    fn the_box_has_one_fixed_height() {
+        let boxed = rule(".post-media-box");
+        assert!(boxed.contains("--post-media-h: 300px;"), "{boxed}");
+        assert!(boxed.contains("height: var(--post-media-h);"), "{boxed}");
+        assert!(boxed.contains("overflow: hidden;"), "{boxed}");
+        // Fitted, never cropped.
+        assert!(rule(".post-media-img").contains("object-fit: contain;"));
+        assert!(rule(".post-media-video").contains("object-fit: contain;"));
+    }
+
+    #[test]
+    fn every_box_class_in_the_markup_is_in_the_stylesheet() {
+        // The Tailwind build only emits utilities, so a `post-media-*` class
+        // with no rule in style.css would silently size nothing.
+        let source = include_str!("media_embed.rs");
+        let mut seen = 0;
+        for class in source
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|w| w.starts_with("post-media-") && !w.ends_with('-'))
+        {
+            seen += 1;
+            assert!(
+                STYLE.contains(&format!(".{class} "))
+                    || STYLE.contains(&format!(".{class},"))
+                    || STYLE.contains(&format!(".{class}:")),
+                "style.css has no rule for `.{class}`"
+            );
+        }
+        assert!(seen > 0, "no post-media classes found in the markup");
+    }
+
+    #[test]
+    fn media_kinds_are_told_apart_by_url() {
+        assert_eq!(detect_media("https://x.test/a.PNG?w=1"), MediaType::Image);
+        assert_eq!(detect_media("https://x.test/a.mp4"), MediaType::Video);
+        assert_eq!(
+            detect_media("https://youtu.be/abc_-123?t=4"),
+            MediaType::YouTube("abc_-123".into())
+        );
+        assert_eq!(detect_media("https://x.test/page"), MediaType::Unknown);
     }
 }
