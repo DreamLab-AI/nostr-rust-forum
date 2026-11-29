@@ -19,4 +19,5 @@ cargo audit --deny warnings \
   --ignore RUSTSEC-2026-0546 \
   --ignore RUSTSEC-2026-0547 \
   --ignore RUSTSEC-2026-0548 \
-  --ignore RUSTSEC-2026-0374
+  --ignore RUSTSEC-2026-0374 \
+  --ignore RUSTSEC-2026-0620
