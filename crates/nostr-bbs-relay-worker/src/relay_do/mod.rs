@@ -281,6 +281,20 @@ impl DurableObject for NostrRelayDO {
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
+        // Refuse an over-long frame before it is parsed or cloned: the
+        // advertised `max_message_length` is a real bound, not a hint. The
+        // runtime has already buffered the frame once by this point, so the
+        // socket is closed (1009, message too big) rather than left open for
+        // the sender to repeat it for free.
+        let frame_len = match &message {
+            WebSocketIncomingMessage::String(s) => s.len(),
+            WebSocketIncomingMessage::Binary(b) => b.len(),
+        };
+        if nip_handlers::frame_too_long(frame_len) {
+            Self::send_notice(&ws, nip_handlers::FRAME_TOO_LONG);
+            let _ = ws.close(Some(1009), Some(nip_handlers::FRAME_TOO_LONG));
+            return Ok(());
+        }
         let msg = match message {
             WebSocketIncomingMessage::String(s) => s,
             WebSocketIncomingMessage::Binary(b) => String::from_utf8(b).unwrap_or_default(),
