@@ -2180,3 +2180,83 @@ html.bbs-reduced-motion .tui-subs-drawer {
     display: none;
   }
 }
+
+/* ── Thread pages ───────────────────────────────────────────────────────────
+ * A thread shows one numbered page and paints once. Nothing on it changes
+ * height afterwards: the pager line never wraps (a step it cannot take is
+ * disabled, not removed), the "N new replies" control is always laid out
+ * (hidden at zero), and a deleted or locked post keeps a one-line card. */
+.bbs-pager {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+  min-width: 0;
+}
+.bbs-pager-btn {
+  flex: 0 0 auto;
+  font-family: var(--font);
+}
+.bbs-pager-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 0.35rem;
+  color: var(--fg-bright);
+}
+.bbs-new-replies-row {
+  display: flex;
+  justify-content: center;
+  height: 2rem;
+  align-items: center;
+}
+.bbs-new-replies {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+/* While a page loads: one fixed height, whatever the message. */
+.bbs-page-pending {
+  height: 12em;
+  overflow: hidden;
+}
+.bbs-page-note {
+  margin: 0;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bbs-post-gone {
+  height: 2.6rem;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* Answers to a post (comments, agent replies): one level below it. */
+.bbs-post-children {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-left: 1.15rem;
+}
+
+/* Phones: "3 of 9" without the word, so the line fits ~20 columns. */
+@media (max-width: 640px),
+  (pointer: coarse) and (orientation: portrait) and (max-width: 899px) {
+  .bbs-pager {
+    gap: 0.2rem;
+  }
+  .bbs-pager-word {
+    display: none;
+  }
+  .bbs-post-children {
+    margin-left: 0.6rem;
+  }
+}

@@ -130,6 +130,7 @@ pub fn BookmarksView() -> impl IntoView {
                                                 // Open at the saved post itself.
                                                 focus: (b_go.event_id != b_go.root_id)
                                                     .then(|| b_go.event_id.clone()),
+                                                page: None,
                                             })
                                         >"Open Thread →"</button>
                                         <button
