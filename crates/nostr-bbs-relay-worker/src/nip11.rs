@@ -279,6 +279,10 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
             // relay that advertises it here, so an old relay never sees an
             // unknown verb.
             "section_stats": crate::relay_do::section_stats_advert(),
+            // ADR-2039: the `TOPIC-PAGE` request (one numbered page of one
+            // topic's posts). Advertised for the same reason: clients send
+            // it only to a relay that lists it here.
+            "topic_page": crate::relay_do::topic_page_advert(),
             // REC-6 share (WP-9): forum-side reflection of the agentbox
             // authority-boundary default. Scaffolded and schema-owned by
             // agentbox — see `escalation_defaults_block`.
