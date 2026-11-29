@@ -132,7 +132,7 @@ fn download_recovery_html(sheet: RecoveryDownload<'_>) {
   <p style="font-size:11px;color:#b91c1c;font-weight:bold;margin-bottom:10px">⚠ Treat this code like a key to your account.</p>
   <div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap">
     <div style="flex-shrink:0">{connect_qr}</div>
-    <div style="min-width:0;flex:1"><p style="font-size:10px;color:#dc2626;text-transform:uppercase;margin-bottom:4px">your sign-in link</p><code style="font-size:10px;word-break:break-all">{url}</code></div>
+    <div style="min-width:0;flex:1"><p style="font-size:10px;color:#dc2626;text-transform:uppercase;margin-bottom:4px">your sign-in link</p><a href="{url}" style="color:#111;text-decoration:underline"><code style="font-size:10px;word-break:break-all">{url}</code></a><p style="font-size:10px;color:#4b5563;margin-top:4px">Click the link to sign in on this device.</p></div>
   </div>
 </div>"#
             )
@@ -492,9 +492,21 @@ pub(crate) fn RecoverySheet(
                                 <p class="text-[10px] uppercase tracking-wide text-red-600 mb-1">
                                     "your sign-in link"
                                 </p>
-                                <code class="block text-[10px] text-gray-900 font-mono">
-                                    {connect_url.clone().unwrap_or_default()}
-                                </code>
+                                // A real link, so the saved PDF carries it as a
+                                // clickable hyperlink (and "copy link" works)
+                                // as well as the QR code.
+                                <a
+                                    href=connect_url.clone().unwrap_or_default()
+                                    class="block underline text-gray-900"
+                                    data-testid="recovery-signin-link"
+                                >
+                                    <code class="block text-[10px] text-gray-900 font-mono">
+                                        {connect_url.clone().unwrap_or_default()}
+                                    </code>
+                                </a>
+                                <p class="text-[10px] text-gray-600 mt-1">
+                                    "In the saved PDF, click the link to sign in on that device."
+                                </p>
                             </div>
                         </div>
                     </div>
