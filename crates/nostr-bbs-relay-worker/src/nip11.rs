@@ -307,8 +307,10 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
 /// `max_message_length`). A longer frame is refused before it is parsed.
 ///
 /// It is above [`MAX_CONTENT_LENGTH`] plus [`MAX_TAGS_SIZE`] so that a
-/// full-size event still fits with its JSON escaping, and so that a large
-/// `REQ` (many authors or ids) is not refused.
+/// full-size event fits, and so that a large `REQ` (many authors or ids) is
+/// not refused. The content limit counts decoded bytes and the frame carries
+/// escaped ones, so content near the limit that is mostly quotes, backslashes
+/// or newlines can still be refused here; base64 payloads never escape.
 pub(crate) const MAX_MESSAGE_LENGTH: usize = 128 * 1024;
 
 /// Largest event content the relay stores, in bytes (NIP-11
