@@ -70,10 +70,12 @@ fn delete(c: &Connection, id: &str) {
     c.execute("DELETE FROM events WHERE id = ?1", [id]).unwrap();
 }
 
-/// The SQLite side of [`TopicDb`], with the VM steps each statement took.
+/// The SQLite side of [`TopicDb`], with the VM steps each statement took,
+/// the rows it returned and what was logged.
 struct Sqlite<'a> {
     c: &'a Connection,
-    steps: std::cell::RefCell<Vec<(&'static str, i32)>>,
+    steps: std::cell::RefCell<Vec<(&'static str, i32, usize)>>,
+    warnings: std::cell::RefCell<Vec<String>>,
     fail: std::cell::Cell<bool>,
 }
 
@@ -82,6 +84,7 @@ impl<'a> Sqlite<'a> {
         Self {
             c,
             steps: Default::default(),
+            warnings: Default::default(),
             fail: Default::default(),
         }
     }
@@ -116,7 +119,7 @@ impl<'a> Sqlite<'a> {
             .map(|v| serde_json::from_value(v.unwrap()).unwrap())
             .collect();
         let steps = s.get_status(rusqlite::StatementStatus::VmStep);
-        self.steps.borrow_mut().push((label, steps));
+        self.steps.borrow_mut().push((label, steps, out.len()));
         Ok(out)
     }
 
@@ -124,8 +127,8 @@ impl<'a> Sqlite<'a> {
         self.steps
             .borrow()
             .iter()
-            .filter(|(l, _)| *l == label)
-            .map(|(_, s)| *s as i64)
+            .filter(|(l, _, _)| *l == label)
+            .map(|(_, s, _)| *s as i64)
             .sum()
     }
 
@@ -133,8 +136,18 @@ impl<'a> Sqlite<'a> {
         self.steps
             .borrow()
             .iter()
-            .filter(|(l, _)| *l == label)
+            .filter(|(l, _, _)| *l == label)
             .count()
+    }
+
+    /// Rows the statements labelled `label` handed back to the relay.
+    fn returned(&self, label: &str) -> usize {
+        self.steps
+            .borrow()
+            .iter()
+            .filter(|(l, _, _)| *l == label)
+            .map(|(_, _, n)| *n)
+            .sum()
     }
 
     fn total_statements(&self) -> usize {
@@ -147,29 +160,54 @@ impl TopicDb for Sqlite<'_> {
         self.rows(
             "resolve",
             RESOLVE_ROOT_SQL,
-            vec![Value::Text(id.into()), Value::Integer(RESOLVE_LIMIT)],
+            vec![
+                Value::Text(id.into()),
+                Value::Integer(RESOLVE_LIMIT),
+                Value::Integer(MAX_TAGS_CHARS as i64),
+            ],
         )
     }
 
-    async fn walk_probe(&self, key: &str) -> Result<u64, String> {
+    async fn walk_probe(&self, channel: &str, key: &str) -> Result<Probe, String> {
         #[derive(serde::Deserialize)]
-        struct N {
+        struct Row {
+            visited: f64,
             n: f64,
+            bytes: f64,
         }
-        let rows: Vec<N> = self.rows(
+        let rows: Vec<Row> = self.rows(
             "probe",
             WALK_PROBE_SQL,
-            vec![Value::Text(key.into()), Value::Integer(WALK_CAP as i64 + 1)],
+            vec![
+                Value::Text(key.into()),
+                Value::Text(channel.into()),
+                Value::Integer(WALK_VISIT_CAP as i64 + 1),
+                Value::Integer(MAX_TAGS_CHARS as i64),
+            ],
         )?;
-        Ok(rows.first().map_or(0, |r| r.n as u64))
+        Ok(Probe {
+            visited: rows[0].visited as u64,
+            rows: rows[0].n as u64,
+            bytes: rows[0].bytes as u64,
+        })
     }
 
-    async fn walk(&self, key: &str) -> Result<Vec<StoredRow>, String> {
+    async fn walk(&self, channel: &str, key: &str) -> Result<Vec<StoredRow>, String> {
         self.rows(
             "walk",
             WALK_SQL,
-            vec![Value::Text(key.into()), Value::Integer(WALK_CAP as i64)],
+            vec![
+                Value::Text(key.into()),
+                Value::Text(channel.into()),
+                Value::Integer(WALK_VISIT_CAP as i64),
+                Value::Integer(MAX_TAGS_CHARS as i64),
+                Value::Integer(WALK_CAP as i64),
+            ],
         )
+    }
+
+    fn warn(&self, message: &str) {
+        self.warnings.borrow_mut().push(message.to_string());
     }
 }
 
@@ -227,14 +265,30 @@ fn quoting(id: &str, ch: &str, root_id: &str, quoted: &str, ts: u64) -> NostrEve
     )
 }
 
+/// An edit by the author [`reply`] posts as.
 fn edit(id: &str, ch: &str, root_id: &str, target: &str, ts: u64) -> NostrEvent {
+    edit_by(id, ch, root_id, target, &hex(8), ts)
+}
+
+/// An edit signed by `pk`. The root's author is `hex(7)`, a reply's `hex(8)`.
+fn edit_by(id: &str, ch: &str, root_id: &str, target: &str, pk: &str, ts: u64) -> NostrEvent {
     ev(
         id,
-        &hex(8),
+        pk,
         ts,
         42,
         nostr_bbs_client_core::topics::edit_tags(ch, Some((root_id, "")), target),
     )
+}
+
+/// A reply whose stored tags are `chars` characters long.
+fn padded_reply(id: &str, ch: &str, root_id: &str, ts: u64, chars: usize) -> NostrEvent {
+    let mut e = reply(id, ch, root_id, ts);
+    let bare = serde_json::to_string(&e.tags).unwrap().len();
+    // One more tag `,["x","…"]` costs 9 characters around its value.
+    e.tags.push(tag(&["x", &"p".repeat(chars - bare - 9)]));
+    assert_eq!(serde_json::to_string(&e.tags).unwrap().len(), chars);
+    e
 }
 
 /// A sealed envelope (outer shape only; the content is never opened here).
@@ -296,31 +350,29 @@ fn plain_topic(c: &Connection, n: u64) -> Vec<String> {
 // The counting rule, against the clients' own tag readers
 // ---------------------------------------------------------------------------
 
-/// The client rule: the stored kind-42 events filed in `channel` whose
-/// `reply` marker names a root key, that are not edits and have not
-/// expired, minus an envelope whose original is itself stored, in
-/// `(created_at, id)` order.
+/// The client rule: the stored events `topics::pages::counts_as_post`
+/// counts (the root among them), minus an envelope whose original is
+/// itself counted, the root first and the rest in `(created_at, id)` order.
 fn oracle(channel: &str, keys: &[String], all: &[NostrEvent]) -> Vec<String> {
-    let stored: HashSet<&str> = all.iter().map(|e| e.id.as_str()).collect();
+    let counts = |e: &&NostrEvent| {
+        nostr_bbs_client_core::topics::pages::counts_as_post(e, channel, keys, NOW)
+    };
+    let counted: HashSet<&str> = all.iter().filter(counts).map(|e| e.id.as_str()).collect();
     let mut posts: Vec<&NostrEvent> = all
         .iter()
-        .filter(|e| e.kind == 42)
-        .filter(|e| nostr_bbs_core::sealed::channel_of(e) == Some(channel))
-        .filter(|e| {
-            nostr_bbs_core::sealed::reply_root_of(e).is_some_and(|r| keys.iter().any(|k| k == r))
-        })
-        .filter(|e| nostr_bbs_client_core::topics::edit_target_of(e).is_none())
-        .filter(|e| {
-            !super::super::filter::tag_value(e, "expiration")
-                .and_then(|x| x.parse::<u64>().ok())
-                .is_some_and(|x| x < NOW)
-        })
+        .filter(counts)
         .filter(|e| {
             nostr_bbs_core::sealed::parse_sealed(&e.tags)
-                .is_none_or(|s| !stored.contains(s.inner_id.as_str()))
+                .is_none_or(|s| !counted.contains(s.inner_id.as_str()))
         })
         .collect();
-    posts.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let is_root = |e: &NostrEvent| keys.contains(&e.id);
+    posts.sort_by(|a, b| {
+        is_root(b)
+            .cmp(&is_root(a))
+            .then(a.created_at.cmp(&b.created_at))
+            .then(a.id.cmp(&b.id))
+    });
     posts.into_iter().map(|e| e.id.clone()).collect()
 }
 
@@ -375,6 +427,15 @@ fn seeded(c: &Connection, seed: u64) -> Vec<NostrEvent> {
                 all.push(x);
             }
             3 => all.push(sealed(&rid, C, &id(), Some(&r), ts)),
+            5 => {
+                // The plaintext reply has expired, its envelope has not:
+                // the envelope is the post.
+                let inner = id();
+                let mut x = reply(&inner, C, &r, ts);
+                x.tags.push(tag(&["expiration", &(NOW - 1).to_string()]));
+                all.push(x);
+                all.push(sealed(&rid, C, &inner, Some(&r), ts));
+            }
             4 => {
                 // Dual-present: the plaintext reply beside its envelope.
                 let inner = id();
@@ -440,8 +501,8 @@ fn ordinals_equal_the_client_rule_on_seeded_topics() {
         let c = db();
         let all = seeded(&c, seed);
         let ix = index(&c, C, &hex(1));
-        let mut want = vec![hex(1)];
-        want.extend(oracle(C, &[hex(1)], &all));
+        let want = oracle(C, &[hex(1)], &all);
+        assert_eq!(want[0], hex(1), "the root is post #1");
         assert_eq!(post_ids(&ix), want, "seed {seed}");
         assert!(want.len() > 40, "seed {seed}: a topic of several pages");
 
@@ -462,6 +523,26 @@ fn ordinals_equal_the_client_rule_on_seeded_topics() {
         }
         assert_eq!(paged, want, "seed {seed}");
     }
+}
+
+#[test]
+fn an_unexpired_envelope_of_an_expired_original_is_the_post() {
+    // The seed on which a rule that looks at every stored row and one that
+    // looks at what counts disagree: the original is stored but expired.
+    let c = db();
+    let r = hex(1);
+    let mut gone = reply(&hex(2), C, &r, 1_010);
+    gone.tags.push(tag(&["expiration", &(NOW - 1).to_string()]));
+    let all = [
+        root(&r, C, 1_000),
+        gone,
+        sealed(&hex(3), C, &hex(2), Some(&r), 1_010),
+        reply(&hex(4), C, &r, 1_020),
+    ];
+    store(&c, &all);
+    let ix = index(&c, C, &r);
+    assert_eq!(post_ids(&ix), vec![r.clone(), hex(3), hex(4)]);
+    assert_eq!(post_ids(&ix), oracle(C, std::slice::from_ref(&r), &all));
 }
 
 #[test]
@@ -569,7 +650,7 @@ fn edits_never_count_and_ride_with_their_targets_page() {
             // An edit of an edit follows its chain to the post.
             edit(&hex(902), C, &r, &hex(900), 5_002),
             // An edit of the root: wanted on every page (the title).
-            edit(&hex(903), C, &r, &r, 5_003),
+            edit_by(&hex(903), C, &r, &r, &hex(7), 5_003),
             // An edit of a post that is not in this topic.
             edit(&hex(904), C, &r, &hex(77_777), 5_004),
         ],
@@ -590,19 +671,100 @@ fn edits_never_count_and_ride_with_their_targets_page() {
 }
 
 #[test]
-fn a_page_lists_its_newest_hundred_edits() {
+fn a_post_lists_the_chain_its_author_made_and_no_one_elses_edit() {
     let c = db();
     let r = hex(1);
-    let mut events = vec![root(&r, C, 1_000), reply(&hex(2), C, &r, 1_010)];
-    for k in 0..(MAX_EDITS as u64 + 20) {
-        events.push(edit(&hex(1_000 + k), C, &r, &hex(2), 5_000 + k));
+    let (author, forger) = (hex(8), hex(66));
+    let mut events = vec![
+        root(&r, C, 1_000),
+        reply(&hex(2), C, &r, 1_010),
+        reply(&hex(3), C, &r, 1_020),
+    ];
+    // Ten edits of post 2 by its author, each replacing the post itself:
+    // the clients show the newest, so that is the one listed.
+    for k in 0..10u64 {
+        events.push(edit(&hex(100 + k), C, &r, &hex(2), 5_000 + k));
+    }
+    // Post 3: a chain of five, each editing the one before.
+    events.push(edit(&hex(200), C, &r, &hex(3), 6_000));
+    for k in 1..5u64 {
+        events.push(edit(&hex(200 + k), C, &r, &hex(199 + k), 6_000 + k));
+    }
+    // Forged: someone else's edits of both posts and of the root, dated a
+    // week ahead so they would be the newest of all.
+    for (k, target) in [&hex(2), &hex(3), &r, &hex(109), &hex(200)]
+        .into_iter()
+        .enumerate()
+    {
+        events.push(edit_by(
+            &hex(900 + k as u64),
+            C,
+            &r,
+            target,
+            &forger,
+            9_000_000,
+        ));
+    }
+    assert_ne!(author, forger);
+    store(&c, &events);
+    let ix = index(&c, C, &r);
+    let a = ix.answer(&r, &Selector::Last);
+    assert_eq!(a["total"], 3, "no edit is a post");
+    assert_eq!(
+        a["edits"],
+        serde_json::json!([
+            [hex(109), hex(2)],
+            [hex(200), hex(3)],
+            [hex(201), hex(200)],
+            [hex(202), hex(201)]
+        ]),
+        "the author's newest edit of post 2; the first hops of post 3's chain"
+    );
+    // A link to a superseded edit still lands on its post; one to a forged
+    // edit finds nothing.
+    let focus = |id: u64| ix.answer(&r, &Selector::Focus(Some(id_of(&hex(id)))))["focus"].clone();
+    assert_eq!(focus(100), hex(2));
+    assert_eq!(focus(204), hex(3));
+    assert_eq!(focus(900), serde_json::Value::Null);
+}
+
+#[test]
+fn a_flood_of_edits_on_one_post_does_not_displace_another_posts_edit() {
+    // A sealed post's author is not readable here, so its edits cannot be
+    // checked by author: only its newest few are listed, and those never
+    // cost another post its edit.
+    let c = db();
+    let r = hex(1);
+    let mut events = vec![
+        root(&r, C, 1_000),
+        reply(&hex(2), C, &r, 1_010),
+        sealed(&hex(3), C, &hex(4), Some(&r), 1_020),
+        edit(&hex(50), C, &r, &hex(2), 2_000),
+        edit_by(&hex(51), C, &r, &r, &hex(7), 2_001),
+    ];
+    for k in 0..500u64 {
+        events.push(edit_by(
+            &hex(1_000 + k),
+            C,
+            &r,
+            &hex(4),
+            &hex(66),
+            9_000_000 + k,
+        ));
     }
     store(&c, &events);
-    let a = index(&c, C, &r).answer(&r, &Selector::Last);
-    let edits = a["edits"].as_array().unwrap();
-    assert_eq!(edits.len(), MAX_EDITS);
-    assert_eq!(edits[0][0], hex(1_020), "the oldest twenty are dropped");
-    assert_eq!(edits[MAX_EDITS - 1][0], hex(1_000 + MAX_EDITS as u64 + 19));
+    let ix = index(&c, C, &r);
+    let a = ix.answer(&r, &Selector::Last);
+    assert_eq!(
+        a["edits"],
+        serde_json::json!([
+            [hex(50), hex(2)],
+            [hex(51), r],
+            [hex(1_497), hex(4)],
+            [hex(1_498), hex(4)],
+            [hex(1_499), hex(4)]
+        ])
+    );
 }
 
 #[test]
@@ -618,12 +780,12 @@ fn deleting_a_post_shifts_the_later_ones_up() {
     assert_eq!(a["total"], 29);
     assert_eq!(page_ids(&a), ids[26..], "one post moved to the first page");
     // A link by id still lands on the post.
-    let f = after.answer(&r, &Selector::Focus(id_of(&ids[26])));
+    let f = after.answer(&r, &Selector::Focus(Some(id_of(&ids[26]))));
     assert_eq!(
         (f["page"].clone(), f["focus"].clone()),
         (2.into(), ids[26].clone().into())
     );
-    let f = after.answer(&r, &Selector::Focus(id_of(&ids[25])));
+    let f = after.answer(&r, &Selector::Focus(Some(id_of(&ids[25]))));
     assert_eq!(f["page"], 1);
 }
 
@@ -728,7 +890,7 @@ fn a_dual_present_root_is_the_original_and_counts_replies_to_either_id() {
         ])
     );
     // The shadowed envelope's id still finds the root.
-    let f = by_orig.answer(&orig, &Selector::Focus(id_of(&env)));
+    let f = by_orig.answer(&orig, &Selector::Focus(Some(id_of(&env))));
     assert_eq!(f["focus"], orig);
 }
 
@@ -785,7 +947,7 @@ fn focus_finds_a_post_by_stored_id_inner_id_or_edit_id() {
     );
     let ix = index(&c, C, &r);
     let focus = |f: &str| {
-        let a = ix.answer(&r, &Selector::Focus(id_of(f)));
+        let a = ix.answer(&r, &Selector::Focus(Some(id_of(f))));
         (a["page"].as_u64().unwrap(), a["focus"].clone())
     };
     assert_eq!(focus(&ids[30]), (2, ids[30].clone().into()), "stored id");
@@ -808,7 +970,7 @@ fn focus_finds_a_post_by_stored_id_inner_id_or_edit_id() {
         (3, serde_json::Value::Null),
         "unknown: no focus, the last page"
     );
-    let a = ix.answer(&r, &Selector::Focus(id_of(&ids[30])));
+    let a = ix.answer(&r, &Selector::Focus(Some(id_of(&ids[30]))));
     assert!(page_ids(&a).contains(&ids[30]));
     assert_eq!(a["first_unread"], serde_json::Value::Null);
 }
@@ -863,7 +1025,7 @@ fn after_falls_between_posts_and_skips_same_second_ties() {
 
 #[test]
 fn requests_name_a_channel_a_root_and_exactly_one_selector() {
-    let (c, r) = (C, hex(1));
+    let (c, r) = (C, hex(0xab));
     let ok = |body: serde_json::Value| requested(&body).map(|q| q.selector);
     assert_eq!(
         ok(serde_json::json!({"channel": c, "root": r, "page": 3})),
@@ -875,7 +1037,7 @@ fn requests_name_a_channel_a_root_and_exactly_one_selector() {
     );
     assert_eq!(
         ok(serde_json::json!({"channel": c, "root": r, "focus": hex(9)})),
-        Some(Selector::Focus(id_of(&hex(9))))
+        Some(Selector::Focus(Some(id_of(&hex(9)))))
     );
     assert_eq!(
         ok(serde_json::json!({"channel": c, "root": r, "after": 1_764_400_000u64})),
@@ -886,15 +1048,36 @@ fn requests_name_a_channel_a_root_and_exactly_one_selector() {
         ok(serde_json::json!({"channel": c, "root": r, "page": 1, "hint": true})),
         Some(Selector::Page(1))
     );
-    let q = requested(&serde_json::json!({"channel": c, "root": r, "page": 1})).unwrap();
+    // Ids are accepted in either case and held lowercase.
+    let q = requested(&serde_json::json!({
+        "channel": c.to_uppercase(), "root": r.to_uppercase(), "focus": "AB".repeat(32)
+    }))
+    .unwrap();
     assert_eq!((q.channel.as_str(), q.root.as_str()), (c, r.as_str()));
+    assert_eq!(q.selector, Selector::Focus(Some(id_of(&"ab".repeat(32)))));
+    // A focus that is not an event id is a post that is not there, not a
+    // malformed request: the page still opens.
+    for miss in [
+        serde_json::json!("note1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sprm4zk"),
+        serde_json::json!("xyz"),
+        serde_json::json!(&hex(9)[..63]),
+        serde_json::json!(""),
+        serde_json::json!(17),
+        serde_json::Value::Null,
+    ] {
+        assert_eq!(
+            ok(serde_json::json!({"channel": c, "root": r, "focus": miss})),
+            Some(Selector::Focus(None)),
+            "{miss}"
+        );
+    }
     for bad in [
         serde_json::Value::Null,
         serde_json::json!({}),
         serde_json::json!({"channel": c, "root": r}),
         serde_json::json!({"channel": c, "page": 1}),
         serde_json::json!({"root": r, "page": 1}),
-        serde_json::json!({"channel": c.to_uppercase(), "root": r, "page": 1}),
+        serde_json::json!({"channel": "nothex", "root": r, "page": 1}),
         serde_json::json!({"channel": c, "root": &r[..63], "page": 1}),
         serde_json::json!({"channel": c, "root": r, "page": 1, "at": "last"}),
         serde_json::json!({"channel": c, "root": r, "focus": hex(9), "after": 5}),
@@ -902,12 +1085,25 @@ fn requests_name_a_channel_a_root_and_exactly_one_selector() {
         serde_json::json!({"channel": c, "root": r, "page": 1.5}),
         serde_json::json!({"channel": c, "root": r, "page": "1"}),
         serde_json::json!({"channel": c, "root": r, "at": "first"}),
-        serde_json::json!({"channel": c, "root": r, "focus": "xyz"}),
-        serde_json::json!({"channel": c, "root": r, "focus": "AB".repeat(32)}),
         serde_json::json!({"channel": c, "root": r, "after": "now"}),
     ] {
         assert_eq!(requested(&bad), None, "{bad}");
     }
+}
+
+#[test]
+fn a_focus_that_is_no_event_id_opens_the_last_page() {
+    let c = db();
+    plain_topic(&c, 60);
+    let q =
+        requested(&serde_json::json!({"channel": C, "root": hex(1), "focus": "note1abc"})).unwrap();
+    let pages = TopicPages::default();
+    let a = block_on(pages.serve(&Sqlite::new(&c), &q, NOW)).unwrap();
+    assert_eq!(
+        (a["page"].clone(), a["focus"].clone()),
+        (3.into(), serde_json::Value::Null)
+    );
+    assert_eq!(a["posts"].as_array().unwrap().len(), 10);
 }
 
 // ---------------------------------------------------------------------------
@@ -915,12 +1111,211 @@ fn requests_name_a_channel_a_root_and_exactly_one_selector() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_topic_past_the_cap_is_too_large_from_the_probe_alone() {
+fn references_from_elsewhere_neither_reach_the_walk_nor_trip_the_cap() {
+    // More than WALK_CAP posts filed in D name C's root, with as many
+    // reactions: none is a row of C's topic, none is fetched, and the topic
+    // is not too large for them.
+    let c = db();
+    let r = hex(1);
+    let mut events = vec![root(&r, C, 1_000), reply(&hex(2), C, &r, 1_010)];
+    for k in 0..=WALK_CAP {
+        events.push(reply(&hex(100_000 + k), D, &r, 2_000 + k));
+    }
+    for k in 0..1_000u64 {
+        events.push(ev(
+            &hex(200_000 + k),
+            &hex(6),
+            3_000 + k,
+            7,
+            vec![tag(&["e", &r])],
+        ));
+    }
+    store(&c, &events);
+    let s = Sqlite::new(&c);
+    let Some(Walked::Index(ix)) = block_on(compute(&s, C, &r, NOW)).unwrap() else {
+        panic!("the topic is not too large")
+    };
+    assert_eq!(post_ids(&ix), vec![r.clone(), hex(2)]);
+    assert_eq!(
+        s.returned("walk"),
+        1,
+        "only the channel's own row was fetched"
+    );
+    assert_eq!(
+        block_on(s.walk_probe(C, &r)).unwrap(),
+        Probe {
+            visited: WALK_CAP + 1_002,
+            rows: 1,
+            bytes: serde_json::to_string(&reply(&hex(2), C, &r, 1_010).tags)
+                .unwrap()
+                .len() as u64,
+        }
+    );
+
+    // The channel's own rows do count: one past the cap is too large, from
+    // the probe alone.
+    let mut more = Vec::new();
+    for k in 0..WALK_CAP {
+        more.push(reply(&hex(300_000 + k), C, &r, 5_000 + k));
+    }
+    store(&c, &more);
+    let s = Sqlite::new(&c);
+    let got = block_on(compute(&s, C, &r, NOW)).unwrap();
+    assert_eq!(
+        got,
+        Some(Walked::TooLarge {
+            keys: vec![r.clone()]
+        })
+    );
+    assert_eq!((s.statements("probe"), s.statements("walk")), (1, 0));
+    // One row fewer is within the cap.
+    delete(&c, &hex(300_000));
+    let s = Sqlite::new(&c);
+    assert!(matches!(
+        block_on(compute(&s, C, &r, NOW)).unwrap(),
+        Some(Walked::Index(_))
+    ));
+}
+
+#[test]
+fn a_crafted_row_naming_the_channel_too_is_fetched_but_never_listed() {
+    // Filed in D, naming C's root and C itself in unmarked `e` tags: the
+    // SQL cannot tell it from a row of C, so it is fetched (within the size
+    // bound) and the channel rule drops it.
+    let c = db();
+    let r = hex(1);
+    let crafted = ev(
+        &hex(9),
+        &hex(6),
+        1_500,
+        42,
+        vec![
+            tag(&["e", D, "", "root"]),
+            tag(&["e", &r, "", "reply"]),
+            tag(&["e", C]),
+        ],
+    );
+    store(
+        &c,
+        &[root(&r, C, 1_000), reply(&hex(2), C, &r, 1_010), crafted],
+    );
+    let s = Sqlite::new(&c);
+    let Some(Walked::Index(ix)) = block_on(compute(&s, C, &r, NOW)).unwrap() else {
+        panic!("a topic")
+    };
+    assert_eq!(s.returned("walk"), 2);
+    assert_eq!(post_ids(&ix), vec![r, hex(2)]);
+}
+
+#[test]
+fn a_row_with_oversized_tags_is_not_fetched_not_counted_and_is_logged() {
+    let c = db();
+    let r = hex(1);
+    let limit = MAX_TAGS_CHARS as usize;
+    store(
+        &c,
+        &[
+            root(&r, C, 1_000),
+            reply(&hex(2), C, &r, 1_010),
+            padded_reply(&hex(3), C, &r, 1_020, limit),
+            padded_reply(&hex(4), C, &r, 1_030, limit + 1),
+            padded_reply(&hex(5), C, &r, 1_040, 200_000),
+        ],
+    );
+    let s = Sqlite::new(&c);
+    let Some(Walked::Index(ix)) = block_on(compute(&s, C, &r, NOW)).unwrap() else {
+        panic!("a topic")
+    };
+    assert_eq!(
+        post_ids(&ix),
+        vec![r.clone(), hex(2), hex(3)],
+        "a row at the limit is a post; rows past it are not"
+    );
+    assert_eq!(ix.answer(&r, &Selector::Last)["total"], 3);
+    // What came back for the oversized rows is their id, never their tags.
+    let rows = block_on(s.walk(C, &r)).unwrap();
+    let fetched: usize = rows
+        .iter()
+        .filter_map(|row| row.tags.as_ref())
+        .map(String::len)
+        .sum();
+    assert!(fetched < 2 * limit, "{fetched} characters fetched");
+    assert_eq!(rows.iter().filter(|row| row.tags.is_none()).count(), 2);
+    let warnings = s.warnings.borrow().clone();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("2 row(s)") && warnings[0].contains(&hex(4)),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        block_on(s.walk_probe(C, &r)).unwrap().rows,
+        4,
+        "the probe counts them as rows, and none of their length"
+    );
+
+    // Saved while the topic is memoised: the same rule, no walk.
+    let pages = TopicPages::default();
+    ask(&pages, &s, &r, Selector::Last, NOW);
+    let big = padded_reply(&hex(6), C, &r, 1_050, limit + 1);
+    store(&c, std::slice::from_ref(&big));
+    pages.note_saved(&big, NOW);
+    let n = s.total_statements();
+    assert_eq!(ask(&pages, &s, &r, Selector::Last, NOW)["total"], 3);
+    assert_eq!(s.total_statements(), n);
+
+    // An oversized root is not a topic.
+    let huge = {
+        let mut e = root(&hex(7), C, 900);
+        e.tags.push(tag(&["x", &"p".repeat(limit)]));
+        e
+    };
+    store(&c, &[huge]);
+    assert!(block_on(compute(&s, C, &hex(7), NOW)).unwrap().is_none());
+}
+
+/// A topic whose tags add up to more than [`WALK_TAGS_CHARS`], every row
+/// within [`MAX_TAGS_CHARS`].
+fn heavy_topic(c: &Connection) -> String {
+    let r = hex(1);
+    let each = MAX_TAGS_CHARS as usize - 100;
+    let rows = WALK_TAGS_CHARS / each as u64 + 1;
+    let mut events = vec![root(&r, C, 1_000)];
+    for k in 0..rows {
+        events.push(padded_reply(&hex(10 + k), C, &r, 2_000 + k, each));
+    }
+    store(c, &events);
+    r
+}
+
+#[test]
+fn a_topic_past_the_byte_budget_is_too_large_before_any_tags_are_fetched() {
+    let c = db();
+    let r = heavy_topic(&c);
+    let s = Sqlite::new(&c);
+    let got = block_on(compute(&s, C, &r, NOW)).unwrap();
+    assert_eq!(
+        got,
+        Some(Walked::TooLarge {
+            keys: vec![r.clone()]
+        })
+    );
+    assert_eq!((s.statements("probe"), s.statements("walk")), (1, 0));
+    // One row fewer fits.
+    delete(&c, &hex(10));
+    assert!(matches!(
+        block_on(compute(&Sqlite::new(&c), C, &r, NOW)).unwrap(),
+        Some(Walked::Index(_))
+    ));
+}
+
+#[test]
+fn a_root_named_by_more_index_rows_than_a_walk_visits_is_too_large() {
+    // The backstop on rows visited: reactions cost no post row, but a walk
+    // does not read an unbounded index either.
     let c = db();
     let r = hex(1);
     let mut events = vec![root(&r, C, 1_000)];
-    // Reactions count: the cap is on index rows naming the root.
-    for k in 0..=WALK_CAP {
+    for k in 0..=WALK_VISIT_CAP {
         events.push(ev(
             &hex(10 + k),
             &hex(6),
@@ -938,21 +1333,17 @@ fn a_topic_past_the_cap_is_too_large_from_the_probe_alone() {
             keys: vec![r.clone()]
         })
     );
-    assert_eq!(s.statements("probe"), 1);
-    assert_eq!(s.statements("walk"), 0, "no post row is read");
-    // One row fewer is within the cap.
+    assert_eq!(s.statements("walk"), 0);
     delete(&c, &hex(10));
-    let s = Sqlite::new(&c);
     assert!(matches!(
-        block_on(compute(&s, C, &r, NOW)).unwrap(),
+        block_on(compute(&Sqlite::new(&c), C, &r, NOW)).unwrap(),
         Some(Walked::Index(_))
     ));
-    assert_eq!(s.statements("walk"), 1);
 }
 
 /// Aliases of the base tables in the statements: a `SCAN` of any of them is
-/// a full table scan. (`SCAN w` reads the bounded walk subquery.)
-const TABLE_ALIASES: [&str; 5] = ["events", "event_tags", "r", "t", "s"];
+/// a full table scan. (`SCAN w`, `x` and `k` read the bounded walk subquery.)
+const TABLE_ALIASES: [&str; 6] = ["events", "event_tags", "r", "t", "s", "c"];
 
 /// The plan's nodes: `(id, parent, detail)`.
 fn plan(c: &Connection, sql: &str, params: Vec<Value>) -> Vec<(i64, i64, String)> {
@@ -970,9 +1361,18 @@ fn plan(c: &Connection, sql: &str, params: Vec<Value>) -> Vec<(i64, i64, String)
 fn every_statement_uses_the_existing_indexes_and_scans_nothing() {
     let c = db();
     let text = |s: &str| Value::Text(s.into());
-    let resolve = plan(&c, RESOLVE_ROOT_SQL, vec![text(C), Value::Integer(4)]);
-    let probe = plan(&c, WALK_PROBE_SQL, vec![text(C), Value::Integer(10)]);
-    let walk = plan(&c, WALK_SQL, vec![text(C), Value::Integer(10)]);
+    let int = Value::Integer;
+    let resolve = plan(&c, RESOLVE_ROOT_SQL, vec![text(C), int(4), int(8_192)]);
+    let probe = plan(
+        &c,
+        WALK_PROBE_SQL,
+        vec![text(D), text(C), int(10), int(8_192)],
+    );
+    let walk = plan(
+        &c,
+        WALK_SQL,
+        vec![text(D), text(C), int(10), int(8_192), int(10)],
+    );
     for p in [&resolve, &probe, &walk] {
         for (_, _, line) in p {
             let mut words = line.split_whitespace();
@@ -985,23 +1385,31 @@ fn every_statement_uses_the_existing_indexes_and_scans_nothing() {
             assert!(!line.contains("VIRTUAL TABLE"), "json_each in plan: {p:#?}");
         }
     }
-    let uses = |p: &[(i64, i64, String)], what: &str| p.iter().any(|(_, _, l)| l.contains(what));
-    assert!(
-        uses(&walk, "USING COVERING INDEX idx_event_tags_time"),
+    let uses = |p: &[(i64, i64, String)], what: &str| {
+        p.iter().filter(|(_, _, l)| l.contains(what)).count()
+    };
+    // The key's rows in time order, and the channel lookup, both on
+    // covering tag indexes; the post row by primary key.
+    assert_eq!(
+        uses(&walk, "COVERING INDEX idx_event_tags_time"),
+        1,
         "{walk:#?}"
     );
-    assert!(uses(&walk, "sqlite_autoindex_events_1"), "{walk:#?}");
-    assert!(uses(&resolve, "sqlite_autoindex_events_1"), "{resolve:#?}");
-    // Either tag index serves the `sealed` lookup: both lead with
-    // `(name, value)` and cover the event id.
-    assert!(
-        uses(&resolve, "COVERING INDEX idx_event_tags_"),
+    for p in [&walk, &probe] {
+        assert_eq!(uses(p, "COVERING INDEX idx_event_tags_"), 2, "{p:#?}");
+        assert_eq!(uses(p, "sqlite_autoindex_events_1"), 1, "{p:#?}");
+    }
+    assert_eq!(
+        uses(&resolve, "sqlite_autoindex_events_1"),
+        2,
         "{resolve:#?}"
     );
-    assert!(uses(&probe, "COVERING INDEX"), "{probe:#?}");
-    assert!(
-        !uses(&probe, "events_1") && !uses(&probe, " r "),
-        "the probe reads no post row: {probe:#?}"
+    // Either tag index serves the `sealed` lookup: both lead with
+    // `(name, value)` and cover the event id.
+    assert_eq!(
+        uses(&resolve, "COVERING INDEX idx_event_tags_"),
+        1,
+        "{resolve:#?}"
     );
 }
 
@@ -1222,13 +1630,16 @@ impl TopicDb for Slow<'_> {
         suspend_once().await;
         self.0.resolve_root(id).await
     }
-    async fn walk_probe(&self, key: &str) -> Result<u64, String> {
+    async fn walk_probe(&self, channel: &str, key: &str) -> Result<Probe, String> {
         suspend_once().await;
-        self.0.walk_probe(key).await
+        self.0.walk_probe(channel, key).await
     }
-    async fn walk(&self, key: &str) -> Result<Vec<StoredRow>, String> {
+    async fn walk(&self, channel: &str, key: &str) -> Result<Vec<StoredRow>, String> {
         suspend_once().await;
-        self.0.walk(key).await
+        self.0.walk(channel, key).await
+    }
+    fn warn(&self, message: &str) {
+        self.0.warn(message);
     }
 }
 
@@ -1301,7 +1712,7 @@ fn a_waiter_whose_leader_was_overtaken_by_a_write_walks_again() {
     let follow = Request {
         channel: C.into(),
         root: hex(1),
-        selector: Selector::Focus(id_of(&mine.id)),
+        selector: Selector::Focus(Some(id_of(&mine.id))),
     };
     let writer = async {
         // After the leader has begun: the save, the memo told, then the ask.
@@ -1357,7 +1768,7 @@ fn a_page_flip_reads_nothing_until_the_memo_expires() {
         &pages,
         &s,
         &hex(1),
-        Selector::Focus(id_of(&hex(130))),
+        Selector::Focus(Some(id_of(&hex(130)))),
         NOW + MEMO_TTL_SECS - 1,
     );
     assert_eq!(s.total_statements(), first, "served from the memo");
@@ -1392,18 +1803,7 @@ fn either_root_id_reads_the_same_memo() {
 #[test]
 fn a_too_large_topic_is_remembered_too() {
     let c = db();
-    let r = hex(1);
-    let mut events = vec![root(&r, C, 1_000)];
-    for k in 0..=WALK_CAP {
-        events.push(ev(
-            &hex(10 + k),
-            &hex(6),
-            2_000 + k,
-            7,
-            vec![tag(&["e", &r])],
-        ));
-    }
-    store(&c, &events);
+    let r = heavy_topic(&c);
     let pages = TopicPages::default();
     let s = Sqlite::new(&c);
     let q = Request {
@@ -1442,7 +1842,7 @@ fn a_new_reply_is_appended_to_the_memo_in_place() {
         &pages,
         &s,
         &hex(1),
-        Selector::Focus(id_of(&mine.id)),
+        Selector::Focus(Some(id_of(&mine.id))),
         NOW + 1,
     );
     assert_eq!(s.total_statements(), n, "no walk: the memo grew in place");
@@ -1495,11 +1895,46 @@ fn a_new_edit_joins_the_memo_and_other_events_leave_it_alone() {
     assert_eq!(a["edits"], serde_json::json!([[hex(900), hex(102)]]));
 }
 
+/// A memoised topic of `n` posts, told of `events` as they are saved; the
+/// statements run so far.
+fn told(
+    c: &Connection,
+    pages: &TopicPages,
+    s: &Sqlite<'_>,
+    root_id: &str,
+    events: &[NostrEvent],
+) -> usize {
+    ask(pages, s, root_id, Selector::Last, NOW);
+    let before = s.total_statements();
+    for e in events {
+        store(c, std::slice::from_ref(e));
+        pages.note_saved(e, NOW + 1);
+    }
+    before
+}
+
+/// Every page of the memo's answer equals a fresh walk's, edits and all.
+fn assert_memo_is_a_fresh_walk(c: &Connection, pages: &TopicPages, s: &Sqlite<'_>, root_id: &str) {
+    let fresh = match block_on(compute(&Sqlite::new(c), C, root_id, NOW + 1)).unwrap() {
+        Some(Walked::Index(ix)) => ix,
+        other => panic!("no index: {other:?}"),
+    };
+    let last = fresh.answer(root_id, &Selector::Last)["pages"]
+        .as_u64()
+        .unwrap();
+    for k in 1..=last {
+        let sel = Selector::Page(k);
+        assert_eq!(
+            ask(pages, s, root_id, sel, NOW + 1),
+            fresh.answer(root_id, &sel),
+            "page {k}"
+        );
+    }
+}
+
 #[test]
-fn a_late_dated_or_sealed_insert_drops_the_memo() {
+fn a_sealed_insert_drops_the_memo() {
     for late in [
-        // Dated before the newest post.
-        reply(&hex(5_000), C, &hex(1), 1_002),
         // A migrated envelope: the walk decides whether it shadows.
         sealed(&hex(5_001), C, &hex(5_002), Some(&hex(1)), 9_000),
         // A second envelope of the root changes the topic's keys.
@@ -1509,19 +1944,257 @@ fn a_late_dated_or_sealed_insert_drops_the_memo() {
         plain_topic(&c, 30);
         let pages = TopicPages::default();
         let s = Sqlite::new(&c);
-        ask(&pages, &s, &hex(1), Selector::Last, NOW);
-        let n = s.total_statements();
-        store(&c, std::slice::from_ref(&late));
-        pages.note_saved(&late, NOW + 1);
-        let a = ask(&pages, &s, &hex(1), Selector::Page(1), NOW + 1);
+        let n = told(&c, &pages, &s, &hex(1), std::slice::from_ref(&late));
+        assert_memo_is_a_fresh_walk(&c, &pages, &s, &hex(1));
         assert!(s.total_statements() > n, "{}: walked again", late.id);
-        assert_eq!(
-            a["posts"],
-            index(&c, C, &hex(1)).answer(&hex(1), &Selector::Page(1))["posts"],
-            "{}",
-            late.id
-        );
     }
+}
+
+#[test]
+fn a_late_dated_reply_takes_its_place_in_the_memo() {
+    let c = db();
+    plain_topic(&c, 30);
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let events = [
+        // Between two posts, in the same second as one, and at the end.
+        reply(&hex(5_000), C, &hex(1), 1_002),
+        reply(&hex(3), C, &hex(1), 1_010),
+        quoting(&hex(5_001), C, &hex(1), &hex(105), 1_010),
+        reply(&hex(5_002), C, &hex(1), 4_000),
+    ];
+    let n = told(&c, &pages, &s, &hex(1), &events);
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &hex(1));
+    assert_eq!(
+        s.total_statements(),
+        n,
+        "no walk: each was placed in the memo"
+    );
+    let a = ask(&pages, &s, &hex(1), Selector::Page(1), NOW + 1);
+    assert_eq!(a["total"], 34);
+    assert_eq!(page_ids(&a)[2..4], [hex(102), hex(5_000)]);
+}
+
+#[test]
+fn a_forward_dated_reply_does_not_cost_later_replies_the_memo() {
+    // One reply dated a week ahead sits last; the replies that follow it
+    // are still placed without a walk.
+    let c = db();
+    plain_topic(&c, 5);
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let mut events = vec![reply(&hex(9_000), C, &hex(1), NOW + 600_000)];
+    for k in 0..20u64 {
+        events.push(reply(&hex(5_000 + k), C, &hex(1), 3_000 + k));
+    }
+    let n = told(&c, &pages, &s, &hex(1), &events);
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &hex(1));
+    assert_eq!(s.total_statements(), n);
+    let a = ask(&pages, &s, &hex(1), Selector::Last, NOW + 1);
+    assert_eq!(a["last"], serde_json::json!([NOW + 600_000, hex(9_000)]));
+}
+
+#[test]
+fn a_reply_dated_before_its_root_drops_the_memo() {
+    // A forward-dated root alone in its topic, then a reply dated before
+    // it: the clients fetch afresh, so the memo walks afresh too.
+    let c = db();
+    let r = hex(1);
+    store(&c, &[root(&r, C, NOW + 500)]);
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let n = told(&c, &pages, &s, &r, &[reply(&hex(2), C, &r, NOW)]);
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &r);
+    assert!(s.total_statements() > n, "walked again");
+    assert_eq!(
+        page_ids(&ask(&pages, &s, &r, Selector::Last, NOW + 1)),
+        vec![r, hex(2)],
+        "the root stays post #1"
+    );
+}
+
+#[test]
+fn the_plaintext_original_of_a_sealed_root_arriving_drops_the_memo() {
+    let c = db();
+    let (env, inner) = (hex(1), hex(2));
+    store(
+        &c,
+        &[
+            sealed(&env, C, &inner, None, 1_000),
+            reply(&hex(3), C, &inner, 1_010),
+        ],
+    );
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let n = told(&c, &pages, &s, &env, &[root(&inner, C, 1_000)]);
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &env);
+    assert!(s.total_statements() > n, "walked again");
+    let a = ask(&pages, &s, &env, Selector::Last, NOW + 1);
+    assert_eq!(a["posts"][0], serde_json::json!([inner, 1_000, null, null]));
+    assert_eq!(a["keys"], serde_json::json!([inner, env]));
+    // The envelope saved again changes nothing.
+    let n = s.total_statements();
+    pages.note_saved(&sealed(&env, C, &inner, None, 1_000), NOW + 1);
+    ask(&pages, &s, &env, Selector::Last, NOW + 1);
+    assert_eq!(s.total_statements(), n);
+}
+
+#[test]
+fn a_plaintext_reply_arriving_after_its_envelope_drops_the_memo() {
+    // The envelope is the newest post; its original, in the same second,
+    // sorts after it and would otherwise be appended as a second post.
+    let c = db();
+    let r = hex(1);
+    store(
+        &c,
+        &[
+            root(&r, C, 1_000),
+            reply(&hex(2), C, &r, 1_010),
+            sealed(&hex(3), C, &hex(4), Some(&r), 1_020),
+        ],
+    );
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let n = told(&c, &pages, &s, &r, &[reply(&hex(4), C, &r, 1_020)]);
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &r);
+    assert!(s.total_statements() > n, "walked again");
+    assert_eq!(
+        page_ids(&ask(&pages, &s, &r, Selector::Last, NOW + 1)),
+        vec![r, hex(2), hex(4)]
+    );
+}
+
+#[test]
+fn the_plaintext_of_an_edit_whose_envelope_is_a_post_drops_the_memo() {
+    // The module's known exception: a sealed edit is counted as a post,
+    // until its plaintext (with the `edit` marker) is stored beside it.
+    let c = db();
+    let r = hex(1);
+    store(
+        &c,
+        &[
+            root(&r, C, 1_000),
+            reply(&hex(2), C, &r, 1_010),
+            sealed(&hex(3), C, &hex(4), Some(&r), 1_020),
+        ],
+    );
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    assert_eq!(ask(&pages, &s, &r, Selector::Last, NOW)["total"], 3);
+    let n = told(&c, &pages, &s, &r, &[edit(&hex(4), C, &r, &hex(2), 1_020)]);
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &r);
+    assert!(s.total_statements() > n, "walked again");
+    let a = ask(&pages, &s, &r, Selector::Last, NOW + 1);
+    assert_eq!(a["total"], 2);
+    assert_eq!(a["edits"], serde_json::json!([[hex(4), hex(2)]]));
+}
+
+#[test]
+fn a_root_with_many_envelopes_is_walked_under_at_most_three_keys() {
+    let c = db();
+    let inner = hex(1);
+    let mut events = Vec::new();
+    for k in 0..5u64 {
+        events.push(sealed(&hex(10 + k), C, &inner, None, 1_000));
+    }
+    // Replies naming the original, the first envelope and the last one.
+    events.push(reply(&hex(20), C, &inner, 1_010));
+    events.push(reply(&hex(21), C, &hex(10), 1_020));
+    events.push(reply(&hex(22), C, &hex(14), 1_030));
+    store(&c, &events);
+    let by_inner = index(&c, C, &inner);
+    let a = by_inner.answer(&inner, &Selector::Last);
+    assert_eq!(a["keys"].as_array().unwrap().len(), MAX_KEYS);
+    assert_eq!(a["keys"], serde_json::json!([hex(10), inner, hex(11)]));
+    assert_eq!(
+        page_ids(&a),
+        vec![hex(10), hex(20), hex(21)],
+        "a reply naming an envelope past the third key is not counted"
+    );
+    // Asked for by a later envelope: that id is a key, in the third place.
+    let by_env = index(&c, C, &hex(13));
+    let b = by_env.answer(&hex(13), &Selector::Last);
+    assert_eq!(b["keys"], serde_json::json!([hex(10), inner, hex(13)]));
+    assert_eq!(page_ids(&b), vec![hex(10), hex(20), hex(21)]);
+}
+
+#[test]
+fn edits_saved_while_memoised_are_placed_as_a_walk_would_place_them() {
+    let c = db();
+    plain_topic(&c, 30);
+    store(&c, &[sealed(&hex(700), C, &hex(701), Some(&hex(1)), 1_500)]);
+    let pages = TopicPages::default();
+    let s = Sqlite::new(&c);
+    let (r, forger) = (hex(1), hex(66));
+    let events = [
+        // The author edits post 102 twice, then edits the second edit.
+        edit(&hex(900), C, &r, &hex(102), 5_000),
+        edit(&hex(901), C, &r, &hex(102), 5_001),
+        edit(&hex(902), C, &r, &hex(901), 5_002),
+        // An edit of the superseded edit is off the chain.
+        edit(&hex(903), C, &r, &hex(900), 5_003),
+        // Forged edits of a post and of the root.
+        edit_by(&hex(904), C, &r, &hex(102), &forger, 9_000_000),
+        edit_by(&hex(905), C, &r, &r, &forger, 9_000_001),
+        // The root's author edits the root.
+        edit_by(&hex(906), C, &r, &r, &hex(7), 5_004),
+        // A chain longer than is listed.
+        edit(&hex(910), C, &r, &hex(103), 6_000),
+        edit(&hex(911), C, &r, &hex(910), 6_001),
+        edit(&hex(912), C, &r, &hex(911), 6_002),
+        edit(&hex(913), C, &r, &hex(912), 6_003),
+        // A sealed post: five edits by whoever, the newest three listed.
+        edit_by(&hex(920), C, &r, &hex(701), &forger, 7_000),
+        edit(&hex(921), C, &r, &hex(701), 7_001),
+        edit_by(&hex(922), C, &r, &hex(920), &forger, 7_002),
+        edit(&hex(923), C, &r, &hex(701), 7_003),
+        edit(&hex(924), C, &r, &hex(701), 6_999),
+        // An edit saved twice.
+        edit(&hex(923), C, &r, &hex(701), 7_003),
+    ];
+    ask(&pages, &s, &r, Selector::Last, NOW);
+    let n = s.total_statements();
+    for e in &events {
+        let _ = c.execute(
+            "INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags, content, sig) \
+             VALUES (?1, ?2, ?3, 42, ?4, '', '')",
+            rusqlite::params![
+                e.id,
+                e.pubkey,
+                e.created_at as i64,
+                serde_json::to_string(&e.tags).unwrap()
+            ],
+        );
+        pages.note_saved(e, NOW + 1);
+    }
+    assert_memo_is_a_fresh_walk(&c, &pages, &s, &r);
+    assert_eq!(
+        s.total_statements(),
+        n,
+        "no walk: every edit was placed in the memo"
+    );
+    let first = ask(&pages, &s, &r, Selector::Page(1), NOW + 1);
+    assert_eq!(
+        first["edits"],
+        serde_json::json!([
+            [hex(901), hex(102)],
+            [hex(902), hex(901)],
+            [hex(906), r],
+            [hex(910), hex(103)],
+            [hex(911), hex(910)],
+            [hex(912), hex(911)]
+        ])
+    );
+    let second = ask(&pages, &s, &r, Selector::Page(2), NOW + 1);
+    assert_eq!(
+        second["edits"],
+        serde_json::json!([
+            [hex(906), r],
+            [hex(921), hex(701)],
+            [hex(922), hex(920)],
+            [hex(923), hex(701)]
+        ])
+    );
 }
 
 #[test]
@@ -1579,38 +2252,132 @@ fn a_deletion_drops_the_memo_of_the_topic_holding_it() {
 }
 
 #[test]
-fn a_walk_overtaken_by_a_write_is_not_remembered() {
-    // A deletion (or a save) that lands while a walk is in flight: the walk
-    // may have read the old rows, so its result must not outlive the request.
+fn only_a_write_to_its_own_topic_keeps_a_walk_from_being_remembered() {
+    // A save or a deletion that lands while a walk is in flight: the walk
+    // may have read the old rows, so its result must not outlive the
+    // request. A write to anything else leaves it alone.
     let c = db();
     let ids = plain_topic(&c, 10);
+    store(
+        &c,
+        &[root(&hex(2), C, 900), reply(&hex(3), C, &hex(2), 950)],
+    );
     let memo = TopicIndexMemo::default();
-    let generation = memo.generation();
-    let walked = block_on(compute(&Sqlite::new(&c), C, &hex(1), NOW))
-        .unwrap()
-        .unwrap();
-    memo.note_deleted([ids[3].as_str()]);
-    assert!(!memo.insert(C, walked, NOW, generation));
-    assert_eq!(memo.get(C, &hex(1), NOW, |_| ()), None);
+    let walk = || {
+        block_on(compute(&Sqlite::new(&c), C, &hex(1), NOW))
+            .unwrap()
+            .unwrap()
+    };
+    let held = |memo: &TopicIndexMemo| memo.get(C, &hex(1), NOW, |_| ()).is_some();
 
-    let generation = memo.generation();
-    let walked = block_on(compute(&Sqlite::new(&c), C, &hex(1), NOW))
-        .unwrap()
-        .unwrap();
-    memo.note_saved(&reply(&hex(5_000), C, &hex(1), 3_000), NOW);
-    assert!(!memo.insert(C, walked, NOW, generation));
-
-    let generation = memo.generation();
-    let walked = block_on(compute(&Sqlite::new(&c), C, &hex(1), NOW))
-        .unwrap()
-        .unwrap();
-    // A reaction changes no page.
+    // Unrelated: another topic's reply and edit, another channel's reply
+    // naming this root, a reaction to this root, deletions elsewhere.
+    let ticket = memo.begin_walk(C, &hex(1));
+    memo.note_saved(&reply(&hex(5_000), C, &hex(2), 3_000), NOW);
+    memo.note_saved(&edit(&hex(5_001), C, &hex(2), &hex(3), 3_001), NOW);
+    memo.note_saved(&reply(&hex(5_002), D, &hex(1), 3_002), NOW);
     memo.note_saved(
-        &ev(&hex(5_001), &hex(6), 3_001, 7, vec![tag(&["e", &hex(1)])]),
+        &ev(&hex(5_003), &hex(6), 3_003, 7, vec![tag(&["e", &hex(1)])]),
         NOW,
     );
-    assert!(memo.insert(C, walked, NOW, generation));
-    assert_eq!(memo.get(C, &hex(1), NOW, |_| ()), Some(()));
+    memo.note_deleted([hex(3).as_str(), hex(2).as_str(), hex(77).as_str()]);
+    assert!(memo.insert(&ticket, walk(), NOW));
+    assert!(held(&memo));
+    drop(ticket);
+
+    // A reply to this topic.
+    let ticket = memo.begin_walk(C, &hex(1));
+    let walked = walk();
+    memo.note_saved(&reply(&hex(5_004), C, &hex(1), 3_004), NOW);
+    assert!(!memo.insert(&ticket, walked, NOW));
+    drop(ticket);
+
+    // A deletion of a post the walk lists.
+    memo.note_deleted([hex(1).as_str()]);
+    assert!(!held(&memo));
+    let ticket = memo.begin_walk(C, &hex(1));
+    let walked = walk();
+    memo.note_deleted([ids[3].as_str()]);
+    assert!(!memo.insert(&ticket, walked, NOW));
+    assert!(!held(&memo));
+    drop(ticket);
+
+    // A reply naming a key the walk learnt only on resolving the root.
+    let c2 = db();
+    store(&c2, &[sealed(&hex(1), C, &hex(8), None, 1_000)]);
+    let s2 = Sqlite::new(&c2);
+    let ticket = memo.begin_walk(C, &hex(1));
+    let walked = block_on(compute_noting(&s2, C, &hex(1), NOW, |keys| {
+        ticket.keys_known(keys)
+    }))
+    .unwrap()
+    .unwrap();
+    memo.note_saved(&reply(&hex(5_005), C, &hex(8), 3_005), NOW);
+    assert!(!memo.insert(&ticket, walked, NOW));
+}
+
+#[test]
+fn writes_elsewhere_during_a_walk_do_not_send_its_waiters_away() {
+    // The leader walks while posts land in other topics and channels, and
+    // posts elsewhere are deleted. The request waiting on it must be
+    // answered from that one walk, not told to try again.
+    let c = db();
+    plain_topic(&c, 40);
+    let pages = TopicPages::default();
+    let s = Slow(Sqlite::new(&c));
+    let q = |selector| Request {
+        channel: C.into(),
+        root: hex(1),
+        selector,
+    };
+    let (lead, wait) = (q(Selector::Page(1)), q(Selector::Last));
+    let waiter = async {
+        use std::future::Future;
+        let mut n = 0u64;
+        let mut waiting = std::pin::pin!(pages.serve(&s, &wait, NOW));
+        std::future::poll_fn(|cx| {
+            // A burst of unrelated writes on every turn of the loop.
+            for _ in 0..5 {
+                n += 1;
+                pages.note_saved(&reply(&hex(50_000 + n), C, &hex(2), 3_000 + n), NOW);
+                pages.note_saved(&reply(&hex(60_000 + n), D, &hex(1), 3_000 + n), NOW);
+                pages.note_deleted([hex(70_000 + n).as_str()]);
+            }
+            waiting.as_mut().poll(cx)
+        })
+        .await
+    };
+    let (ra, rb) = join(pages.serve(&s, &lead, NOW), waiter);
+    assert_eq!(ra.unwrap()["page"], 1);
+    assert_eq!(rb.expect("the waiter is answered")["page"], 2);
+    assert_eq!(s.0.statements("walk"), 1, "one walk for both");
+}
+
+#[test]
+fn a_key_takes_a_bounded_number_of_waiters() {
+    use super::super::single_flight::{Role, SingleFlight, MAX_WAITERS};
+    let sf: SingleFlight<u8, 2> = SingleFlight::default();
+    let Role::Lead(lead) = sf.begin("a") else {
+        panic!("first is the leader")
+    };
+    let waiters: Vec<_> = (0..MAX_WAITERS)
+        .map(|n| match sf.begin("a") {
+            Role::Wait(slot) => slot,
+            _ => panic!("waiter {n} is admitted"),
+        })
+        .collect();
+    assert!(
+        matches!(sf.begin("a"), Role::Busy),
+        "one past the cap is refused busy"
+    );
+    lead.finish(Ok(7));
+    for w in &waiters {
+        assert_eq!(block_on(w.wait()), Ok(7));
+    }
+    assert!(
+        matches!(sf.begin("a"), Role::Lead(_)),
+        "and the key is free again"
+    );
 }
 
 #[test]
@@ -1620,7 +2387,8 @@ fn the_memo_keeps_to_its_row_budget_by_dropping_the_least_recently_read() {
     let topics = (MEMO_MAX_ROWS as u64 / per_topic) + 1;
     for t in 0..topics {
         let ix = TopicIndex::synthetic(C, &hex(1 + t), per_topic as usize, NOW);
-        assert!(memo.insert(C, Walked::Index(ix), NOW, memo.generation()));
+        let ticket = memo.begin_walk(C, &hex(1 + t));
+        assert!(memo.insert(&ticket, Walked::Index(ix), NOW));
         // Topic 0 is read after each insert: it is never the least recent.
         assert_eq!(memo.get(C, &hex(1), NOW, |_| ()), Some(()));
     }
@@ -1864,18 +2632,33 @@ fn emit_local_d1_check() {
             format!("{out};\n")
         };
         let key = quote(&hex(1));
+        let (visit, chars) = (WALK_VISIT_CAP.to_string(), MAX_TAGS_CHARS.to_string());
         let stmts = [
             (
                 "resolve",
-                inline(RESOLVE_ROOT_SQL, &[key.clone(), RESOLVE_LIMIT.to_string()]),
+                inline(
+                    RESOLVE_ROOT_SQL,
+                    &[key.clone(), RESOLVE_LIMIT.to_string(), chars.clone()],
+                ),
             ),
             (
                 "probe",
-                inline(WALK_PROBE_SQL, &[key.clone(), (WALK_CAP + 1).to_string()]),
+                inline(
+                    WALK_PROBE_SQL,
+                    &[
+                        key.clone(),
+                        quote(C),
+                        (WALK_VISIT_CAP + 1).to_string(),
+                        chars.clone(),
+                    ],
+                ),
             ),
             (
                 "walk",
-                inline(WALK_SQL, &[key.clone(), WALK_CAP.to_string()]),
+                inline(
+                    WALK_SQL,
+                    &[key.clone(), quote(C), visit, chars, WALK_CAP.to_string()],
+                ),
             ),
         ];
         let mut expected = serde_json::Map::new();

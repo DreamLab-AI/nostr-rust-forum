@@ -10,6 +10,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Most requests that may wait on one key's computation. Each holds a slot
+/// and a waker until the leader answers; past this a request is refused
+/// busy like one that found every computation slot taken.
+pub(crate) const MAX_WAITERS: usize = 64;
+
 /// What the leader hands its waiters: its value, or the error text.
 pub(crate) type Flown<V> = Result<V, String>;
 
@@ -52,8 +57,9 @@ impl<V> Slot<V> {
 /// Single flight per key, and at most `MAX` computations in the isolate
 /// across keys (the COUNT builder's `InflightGuard` /
 /// `COUNT_FULL_MAX_CONCURRENT` pattern). Readers of a key already being
-/// computed wait for that one answer (each was admitted on its own first);
-/// past the cap a new key is refused busy.
+/// computed wait for that one answer (each was admitted on its own first),
+/// at most [`MAX_WAITERS`] of them; past either cap a request is refused
+/// busy.
 pub(crate) struct SingleFlight<V, const MAX: u32> {
     inflight: RefCell<HashMap<String, Vec<Rc<Slot<V>>>>>,
     running: Cell<u32>,
@@ -75,7 +81,8 @@ pub(crate) enum Role<'a, V: Clone, const MAX: u32> {
     Lead(LeadGuard<'a, V, MAX>),
     /// Wait for the leader's answer.
     Wait(Rc<Slot<V>>),
-    /// Too many computations running.
+    /// Too many computations running, or too many requests already
+    /// waiting on this one.
     Busy,
 }
 
@@ -83,6 +90,9 @@ impl<V: Clone, const MAX: u32> SingleFlight<V, MAX> {
     /// The role of a request for `key`.
     pub(crate) fn begin(&self, key: &str) -> Role<'_, V, MAX> {
         if let Some(waiters) = self.inflight.borrow_mut().get_mut(key) {
+            if waiters.len() >= MAX_WAITERS {
+                return Role::Busy;
+            }
             let slot = Slot::new();
             waiters.push(slot.clone());
             return Role::Wait(slot);

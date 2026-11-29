@@ -31,9 +31,10 @@
 //! expired under NIP-40, in `(created_at, id)` order. The rule is in Rust,
 //! in one place for a stored row and for an event just saved
 //! ([`Tagged::from_event`], [`classify_row`]); the SQL only finds the
-//! kind-42 rows naming a root key. Edits never count. An honoured deletion
-//! removes the row (its `deleted_events` tombstone keeps the id, the signer
-//! and the time, not the topic), so the posts after it move up by one.
+//! channel's kind-42 rows naming a root key. Edits never count. An honoured
+//! deletion removes the row (its `deleted_events` tombstone keeps the id,
+//! the signer and the time, not the topic), so the posts after it move up
+//! by one.
 //!
 //! A root key is any id replies may name for the topic: the stored root id,
 //! a sealed root's original id (ADR-2017), and the envelope of an original
@@ -43,6 +44,18 @@
 //! One exception is known: a migrated *edit* hides its `edit` marker inside
 //! the ciphertext, so the relay counts its envelope as a post.
 //!
+//! # Edits
+//!
+//! An edit is listed with the post its chain of targets ends on. Where the
+//! relay can read that post's author (a plaintext post), only that author's
+//! edits are kept, and of those the chain the clients follow: the newest
+//! edit of the post, then the newest edit of that edit, for at most
+//! [`MAX_EDITS_PER_POST`] hops. Where it cannot (a sealed post, whose
+//! stored author is the sealer), the newest [`MAX_EDITS_PER_POST`] edits
+//! are kept whoever signed them, and the client, which can open the post,
+//! discards the ones that are not the author's. Either way one post's
+//! edits never displace another's.
+//!
 //! # Admission
 //!
 //! Exactly [`super::section_stats`]'s: the REQ/COUNT rule for the channel's
@@ -51,17 +64,19 @@
 //! nothing about posts filed elsewhere that name its root. Not admitted, no
 //! such channel and a root that is not a root of that channel get the same
 //! refusal. The `too-large` refusal is given only to an admitted reader of
-//! an existing topic and says only that the cap was exceeded.
+//! an existing topic and says only that a cap was exceeded.
 //!
 //! # Cost
 //!
-//! See [`compute`]: one or two root lookups, then per root key one probe of
-//! the covering tag index and one walk of at most [`WALK_CAP`] index rows
-//! with a primary-key read each: about three rows read per index row
-//! naming the root. No migration and no new index. The index
-//! of a topic is memoised for [`MEMO_TTL_SECS`] ([`TopicIndexMemo`]); a new
-//! reply is appended to it in place, and a deletion or an out-of-order
-//! insert drops it.
+//! See [`compute`]: one or two root lookups, then per root key one probe
+//! and one walk. Both read the index rows naming the key, look each up
+//! against the channel on a covering index, and read the post row only of
+//! those that name the channel too: other channels' references and
+//! reactions never reach a post row, and no row's tags leave D1 when they
+//! are longer than [`MAX_TAGS_CHARS`]. No migration and no new index. The
+//! index of a topic is memoised for [`MEMO_TTL_SECS`] ([`TopicIndexMemo`]);
+//! a new reply or edit is put in its place in the memo, and a deletion or
+//! an insert only a walk can place drops it.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -85,10 +100,29 @@ pub(crate) const VERSION: u32 = 1;
 /// read it from NIP-11 and from each answer's `per_page`.
 pub(crate) const PER_PAGE: usize = 25;
 
-/// Most `e`-tag index rows that may name one root key (replies, but also
-/// edits, reactions and quotes). A topic past it is refused `too-large`
-/// from the index alone, before any post row is read.
+/// Most kind-42 rows of the channel that may name one root key (replies and
+/// edits, and whatever else in the channel names it). A topic past it is
+/// refused `too-large` from the probe, before any row's tags are fetched.
 pub(crate) const WALK_CAP: u64 = 30_000;
+
+/// Most `e`-tag index rows naming one root key that a probe or a walk
+/// visits, whatever their kind or channel (reactions, other channels'
+/// references). Those rows cost two index reads each and never a post row;
+/// this only stops the visit itself from being unbounded. Past it the
+/// topic is `too-large`.
+pub(crate) const WALK_VISIT_CAP: u64 = 4 * WALK_CAP;
+
+/// Longest `tags` column, in characters, the relay will fetch for one row.
+/// A forum reply's tags are 250 to 500 characters and each mention adds
+/// about 75, so this leaves room for a hundred mentions. Ingest accepts far
+/// more (2,000 tags of 1,024-byte values); a row past this is not fetched,
+/// not counted and not listed, and the walk logs that it skipped it.
+pub(crate) const MAX_TAGS_CHARS: u64 = 8 * 1024;
+
+/// Most characters of tags one topic's walk may fetch across its root
+/// keys, known from the probes before the walk runs. Past it the topic is
+/// `too-large`. [`WALK_CAP`] rows of ordinary replies are about 9 MB.
+pub(crate) const WALK_TAGS_CHARS: u64 = 12 * 1024 * 1024;
 
 /// Most root keys one topic is walked under: the root, a sealed root's
 /// original, and one more envelope.
@@ -102,20 +136,28 @@ pub(crate) const MAX_KEYS: usize = 3;
 pub(crate) const RESOLVE_LIMIT: i64 = 1 + MAX_KEYS as i64;
 
 /// How long a topic's index is reused, in seconds. It bounds how long a
-/// deletion made outside the relay's kind-5 path (an admin route, the
-/// retention sweep, an expiry) can go unnoticed.
+/// deletion made outside the relay's kind-5 path can go unnoticed (see
+/// [`TopicIndexMemo`]).
 pub(crate) const MEMO_TTL_SECS: u64 = 30;
 
 /// Most rows (posts and edits) the memo holds across topics; past it the
-/// least recently read topics are dropped. A row is about 60 bytes.
+/// least recently read topics are dropped. A row is about 64 bytes.
 pub(crate) const MEMO_MAX_ROWS: usize = 100_000;
 
 /// Most topic walks running at once in this isolate, across topics (one
 /// per topic by single flight).
 pub(crate) const MAX_CONCURRENT: u32 = 2;
 
-/// Most edits one answer lists (the newest are kept).
-pub(crate) const MAX_EDITS: usize = 100;
+/// Most edits listed for one post (see the module docs). A page lists at
+/// most `(PER_PAGE + 1) * MAX_EDITS_PER_POST` edits: its posts' and the
+/// root's.
+pub(crate) const MAX_EDITS_PER_POST: usize = 3;
+
+// The wire contract promises at most 100 edits in one answer.
+const _: () = assert!(
+    MAX_EDITS_PER_POST * (PER_PAGE + 1) <= 100,
+    "a page's posts and the root, at MAX_EDITS_PER_POST each, must fit the contract's 100"
+);
 
 /// How far an edit-of-an-edit chain is followed to the post it replaces
 /// (the clients' own bound, `topics::latest_version`).
@@ -138,7 +180,7 @@ pub(crate) const REFUSE_RESTRICTED: &str = "restricted: topic not readable";
 /// The request itself is malformed.
 pub(crate) const REFUSE_INVALID: &str =
     "invalid: expected {channel, root, and one of page, at, focus, after}";
-/// More than [`WALK_CAP`] index rows name a root key.
+/// The topic is past [`WALK_CAP`], [`WALK_VISIT_CAP`] or [`WALK_TAGS_CHARS`].
 pub(crate) const REFUSE_TOO_LARGE: &str = "too-large: topic exceeds the paging cap";
 /// D1 could not answer, or the relay is busy: try again later; not an absence.
 pub(crate) const REFUSE_BUSY: &str = "error: topic pages unavailable, try again";
@@ -149,13 +191,14 @@ pub(crate) const REFUSE_RATE: &str = "rate-limited: slow down";
 // Request
 // ---------------------------------------------------------------------------
 
-/// An event id as its 32 bytes. Ordered as its lowercase hex is, so sorting
-/// by `(created_at, Id)` is the relay's `(created_at ASC, id ASC)`.
+/// The 32 bytes a 64-character hex string spells: an event id, or an
+/// author's public key. Ordered as its lowercase hex is, so sorting by
+/// `(created_at, Id)` is the relay's `(created_at ASC, id ASC)`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Id([u8; 32]);
 
 impl Id {
-    /// The id `s` spells: 64 hex characters, either case.
+    /// The value `s` spells: 64 hex characters, either case.
     pub(crate) fn parse(s: &str) -> Option<Self> {
         let mut bytes = [0u8; 32];
         hex::decode_to_slice(s, &mut bytes).ok()?;
@@ -183,8 +226,10 @@ pub(crate) enum Selector {
     /// The last page.
     Last,
     /// The page holding this post: a stored id, a sealed inner id, or the
-    /// id of an edit of the post. Not found: the last page, `focus` null.
-    Focus(Id),
+    /// id of an edit of the post. `None` when the request's `focus` is not
+    /// an event id at all (a `note1…` string, a truncated id): like an id
+    /// that is not found, it answers the last page with `focus` null.
+    Focus(Option<Id>),
     /// The page holding the first post with `created_at` above this.
     /// Nothing newer: the last page, `first_unread` null.
     After(u64),
@@ -193,26 +238,30 @@ pub(crate) enum Selector {
 /// A well-formed request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
-    /// The channel the topic is filed in.
+    /// The channel the topic is filed in, lowercase.
     pub(crate) channel: String,
-    /// The topic root as the client knows it: its stored id or, for a
-    /// sealed root, its original's id.
+    /// The topic root as the client knows it, lowercase: its stored id or,
+    /// for a sealed root, its original's id.
     pub(crate) root: String,
     /// The page wanted.
     pub(crate) selector: Selector,
 }
 
-/// `s` when it is a canonical event id (64 lowercase hex characters).
-fn canonical_id(s: &str) -> Option<&str> {
-    (s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(s)
+/// The event id `value` spells, lowercased: a string of 64 hex characters
+/// in either case.
+fn event_id(value: &serde_json::Value) -> Option<String> {
+    let id = value.as_str()?;
+    Id::parse(id).map(|_| id.to_ascii_lowercase())
 }
 
-/// The request a frame body spells: a canonical channel and root and
-/// exactly one selector. Fields this version does not know are ignored.
+/// The request a frame body spells: a channel and a root (event ids, either
+/// case) and exactly one selector. Fields this version does not know are
+/// ignored. A `focus` that is not an event id is a request for a post that
+/// is not there, not a malformed request.
 pub(crate) fn requested(body: &serde_json::Value) -> Option<Request> {
     let body = body.as_object()?;
-    let channel = canonical_id(body.get("channel")?.as_str()?)?;
-    let root = canonical_id(body.get("root")?.as_str()?)?;
+    let channel = event_id(body.get("channel")?)?;
+    let root = event_id(body.get("root")?)?;
     let mut given = ["page", "at", "focus", "after"]
         .into_iter()
         .filter_map(|name| Some((name, body.get(name)?)));
@@ -223,12 +272,12 @@ pub(crate) fn requested(body: &serde_json::Value) -> Option<Request> {
     let selector = match name {
         "page" => Selector::Page(value.as_u64()?),
         "at" => (value.as_str()? == "last").then_some(Selector::Last)?,
-        "focus" => Selector::Focus(Id::parse(canonical_id(value.as_str()?)?)?),
+        "focus" => Selector::Focus(value.as_str().and_then(Id::parse)),
         _ => Selector::After(value.as_u64()?),
     };
     Some(Request {
-        channel: channel.to_string(),
-        root: root.to_string(),
+        channel,
+        root,
         selector,
     })
 }
@@ -262,7 +311,7 @@ pub(crate) fn refusal_for(ctx: &ViewerContext) -> &'static str {
 pub(crate) enum Refusal {
     /// No such channel, or the id is not a topic root of that channel.
     Missing,
-    /// The topic is past [`WALK_CAP`].
+    /// The topic is past one of the walk's caps.
     TooLarge,
     /// D1 failed or every computation slot is taken; the text is for the
     /// relay's log, never the client.
@@ -288,61 +337,105 @@ pub(crate) type Reply = Result<serde_json::Value, Refusal>;
 // SQL
 // ---------------------------------------------------------------------------
 
-// The statements return each row's `tags` whole and read none of it: what a
+// The statements return a row's `tags` whole and read none of it: what a
 // row is to the topic is decided in Rust ([`Tagged::from_event`]). Reading
 // the tags in SQL (`json_each`, as SECTION-STATS does for its bounded walks)
-// costs D1 several rows read per tag per event; measured on a local D1, a
-// 5,000-post topic walked that way read 108,000 rows, and 11,500 this way.
+// costs D1 several rows read per tag per event: measured on a local D1, a
+// 5,000-post topic walked that way read 108,000 rows.
+//
+// What SQL does decide is which rows are fetched at all. A row is fetched
+// only when it also names the requested channel in an `e` tag (a lookup of
+// the covering `idx_event_tags_lookup`, before the post row is touched) and
+// is a kind 42, and its tags only when they are at most `MAX_TAGS_CHARS`
+// long. Naming the channel is not being filed in it (a post filed elsewhere
+// can name both in unmarked `e` tags), so Rust still checks the channel;
+// the lookup keeps every row that names only the root, which is what
+// another channel's posts and every reaction do, out of the walk.
 
 /// The stored kind-42 with id `?1`, and the kind-42 rows carrying a `sealed`
 /// tag whose value is `?1` (the envelopes of that original): `?2` row limit
-/// ([`RESOLVE_LIMIT`]). A primary-key read and a lookup of a covering tag
-/// index.
+/// ([`RESOLVE_LIMIT`]), `?3` longest tags fetched ([`MAX_TAGS_CHARS`];
+/// longer tags come back NULL). A primary-key read and a lookup of a
+/// covering tag index.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
 pub(crate) const RESOLVE_ROOT_SQL: &str =
-    "SELECT r.id AS id, r.created_at AS created_at, r.tags AS tags \
+    "SELECT r.id AS id, r.created_at AS created_at, r.pubkey AS pubkey, \
+            CASE WHEN length(r.tags) <= ?3 THEN r.tags END AS tags \
      FROM events r WHERE r.id = ?1 AND r.kind = 42 \
      UNION ALL \
-     SELECT r.id AS id, r.created_at AS created_at, r.tags AS tags \
+     SELECT r.id AS id, r.created_at AS created_at, r.pubkey AS pubkey, \
+            CASE WHEN length(r.tags) <= ?3 THEN r.tags END AS tags \
      FROM event_tags s CROSS JOIN events r ON r.id = s.event_id \
      WHERE s.name = 'sealed' AND s.value = ?1 AND r.kind = 42 \
      LIMIT ?2";
 
-/// How many `e`-tag index rows name `?1`, counted to at most `?2`
-/// ([`WALK_CAP`] + 1). A covering index only: no post row is read.
+/// What a walk of key `?1` in channel `?2` would visit and fetch, without
+/// fetching it: `visited`, the `e`-tag index rows naming the key, counted
+/// to at most `?3` ([`WALK_VISIT_CAP`] + 1); `n`, how many of those are
+/// kind-42 rows that also name the channel; `bytes`, the characters of
+/// their tags, leaving out any longer than `?4` ([`MAX_TAGS_CHARS`]).
+///
+/// The `CASE` decides the order of work: the channel lookup (covering
+/// index) first, and the post row only for an index row that passes it.
+/// It sits in the subquery that carries the `LIMIT`, which SQLite does not
+/// flatten into the aggregate, so each index row is looked up once.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-pub(crate) const WALK_PROBE_SQL: &str = "SELECT COUNT(*) AS n FROM \
-     (SELECT 1 FROM event_tags WHERE name = 'e' AND value = ?1 LIMIT ?2)";
+pub(crate) const WALK_PROBE_SQL: &str = "SELECT COUNT(*) AS visited, COUNT(x.len) AS n, \
+            COALESCE(SUM(CASE WHEN x.len <= ?4 THEN x.len ELSE 0 END), 0) AS bytes \
+     FROM (SELECT CASE WHEN EXISTS (SELECT 1 FROM event_tags c \
+                                    WHERE c.name = 'e' AND c.value = ?2 AND c.event_id = t.event_id) \
+                  THEN (SELECT length(r.tags) FROM events r WHERE r.id = t.event_id AND r.kind = 42) \
+                  END AS len \
+           FROM event_tags t WHERE t.name = 'e' AND t.value = ?1 LIMIT ?3) x";
 
-/// The stored kind-42 rows that name `?1` in an `e` tag, oldest first on
-/// `idx_event_tags_time`, at most `?2` index rows ([`WALK_CAP`]). Reactions
-/// and other kinds are dropped after their primary-key read; rows filed in
-/// another channel, expired rows and rows that are neither posts nor edits
-/// are dropped by [`Tagged::from_event`] and [`classify_row`].
+/// The stored kind-42 rows that name key `?1` and channel `?2` in `e` tags,
+/// oldest first on `idx_event_tags_time`: at most `?3` index rows visited
+/// ([`WALK_VISIT_CAP`]), at most `?5` rows returned ([`WALK_CAP`]), tags
+/// longer than `?4` ([`MAX_TAGS_CHARS`]) returned as NULL. An index row
+/// that does not name the channel never reaches its post row.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, reason = "SQL is run through D1 only")
 )]
-pub(crate) const WALK_SQL: &str = "SELECT r.id AS id, r.created_at AS created_at, r.tags AS tags \
-     FROM (SELECT t.event_id AS eid FROM event_tags t \
-           WHERE t.name = 'e' AND t.value = ?1 \
-           ORDER BY t.created_at ASC, t.event_id ASC LIMIT ?2) w \
-     CROSS JOIN events r ON r.id = w.eid \
-     WHERE r.kind = 42";
+pub(crate) const WALK_SQL: &str =
+    "SELECT r.id AS id, r.created_at AS created_at, r.pubkey AS pubkey, \
+            CASE WHEN length(r.tags) <= ?4 THEN r.tags END AS tags \
+     FROM (SELECT w.eid AS eid \
+           FROM (SELECT t.event_id AS eid FROM event_tags t \
+                 WHERE t.name = 'e' AND t.value = ?1 \
+                 ORDER BY t.created_at ASC, t.event_id ASC LIMIT ?3) w \
+           WHERE EXISTS (SELECT 1 FROM event_tags c \
+                         WHERE c.name = 'e' AND c.value = ?2 AND c.event_id = w.eid)) k \
+     CROSS JOIN events r ON r.id = k.eid \
+     WHERE r.kind = 42 \
+     LIMIT ?5";
 
 /// One stored kind-42, as [`RESOLVE_ROOT_SQL`] and [`WALK_SQL`] return it.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct StoredRow {
     pub(crate) id: String,
     pub(crate) created_at: f64,
-    /// The row's `tags` column: a JSON array of string arrays.
-    pub(crate) tags: String,
+    pub(crate) pubkey: String,
+    /// The row's `tags` column, a JSON array of string arrays; `None` when
+    /// it is longer than [`MAX_TAGS_CHARS`] and was not fetched.
+    pub(crate) tags: Option<String>,
+}
+
+/// One row of [`WALK_PROBE_SQL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Probe {
+    /// Index rows naming the key, counted to [`WALK_VISIT_CAP`] + 1.
+    pub(crate) visited: u64,
+    /// The channel's kind-42 rows among them: what the walk returns.
+    pub(crate) rows: u64,
+    /// The characters of tags the walk would fetch for them.
+    pub(crate) bytes: u64,
 }
 
 /// The statements [`compute`] runs, so the pipeline is the same against D1
@@ -351,11 +444,12 @@ pub(crate) struct StoredRow {
 pub(crate) trait TopicDb {
     /// [`RESOLVE_ROOT_SQL`].
     async fn resolve_root(&self, id: &str) -> Result<Vec<StoredRow>, String>;
-    /// [`WALK_PROBE_SQL`]: index rows naming `key`, counted to at most
-    /// [`WALK_CAP`] + 1.
-    async fn walk_probe(&self, key: &str) -> Result<u64, String>;
+    /// [`WALK_PROBE_SQL`].
+    async fn walk_probe(&self, channel: &str, key: &str) -> Result<Probe, String>;
     /// [`WALK_SQL`].
-    async fn walk(&self, key: &str) -> Result<Vec<StoredRow>, String>;
+    async fn walk(&self, channel: &str, key: &str) -> Result<Vec<StoredRow>, String>;
+    /// Write `message` to the relay's log.
+    fn warn(&self, message: &str);
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +462,9 @@ pub(crate) trait TopicDb {
 pub(crate) struct Tagged {
     id: Id,
     created_at: u64,
+    /// Who wrote it, when the relay can tell: `None` for a sealed
+    /// envelope, whose stored author is the sealer.
+    author: Option<Id>,
     /// The first `reply`-marked `e` tag's value, as tagged.
     reply_to: Option<String>,
     /// The first `edit`-marked `e` tag's value, as tagged.
@@ -379,15 +476,15 @@ pub(crate) struct Tagged {
 }
 
 impl Tagged {
-    /// [`Self::from_event`] of a stored kind-42 row. A row whose tags are
-    /// not the JSON the relay writes names nothing.
-    fn from_stored(row: StoredRow, channel: &str, now: u64) -> Option<Self> {
+    /// [`Self::from_event`] of a stored kind-42 row and its fetched tags.
+    /// A row whose tags are not the JSON the relay writes names nothing.
+    fn from_stored(row: StoredRow, tags: &str, channel: &str, now: u64) -> Option<Self> {
         let stored = NostrEvent {
             id: row.id,
-            pubkey: String::new(),
+            pubkey: row.pubkey,
             created_at: row.created_at.max(0.0) as u64,
             kind: 42,
-            tags: serde_json::from_str(&row.tags).ok()?,
+            tags: serde_json::from_str(tags).ok()?,
             content: String::new(),
             sig: String::new(),
         };
@@ -415,14 +512,19 @@ impl Tagged {
                 .find(|t| t.len() >= 4 && t[0] == "e" && t[3] == marker)
                 .map(|t| t[1].clone())
         };
+        let original =
+            nostr_bbs_core::sealed::parse_sealed(&ev.tags).and_then(|s| Id::parse(&s.inner_id));
         Some(Self {
             id: Id::parse(&ev.id)?,
             created_at: ev.created_at,
+            author: match original {
+                Some(_) => None,
+                None => Id::parse(&ev.pubkey),
+            },
             reply_to: marked("reply"),
             edit_of: marked("edit"),
             quote: marked("quote").as_deref().and_then(Id::parse),
-            original: nostr_bbs_core::sealed::parse_sealed(&ev.tags)
-                .and_then(|s| Id::parse(&s.inner_id)),
+            original,
         })
     }
 
@@ -430,6 +532,23 @@ impl Tagged {
     /// and edits nothing.
     fn is_root_shaped(&self) -> bool {
         self.reply_to.is_none() && self.edit_of.is_none()
+    }
+
+    fn key(&self) -> (u64, Id) {
+        (self.created_at, self.id)
+    }
+}
+
+/// Whether `ev`'s tags, as the relay stores them, are longer than
+/// [`MAX_TAGS_CHARS`]: the test the statements make of a stored row, for
+/// an event just saved.
+fn tags_too_long(ev: &NostrEvent) -> bool {
+    match serde_json::to_string(&ev.tags) {
+        // Bytes bound characters from above: count only when it is close.
+        Ok(json) => {
+            json.len() as u64 > MAX_TAGS_CHARS && json.chars().count() as u64 > MAX_TAGS_CHARS
+        }
+        Err(_) => true,
     }
 }
 
@@ -476,18 +595,12 @@ pub(crate) struct Entry {
     pub(crate) original: Option<Box<Id>>,
     /// The post it quotes, when that is readable outside the ciphertext.
     pub(crate) quote: Option<Box<Id>>,
+    /// Its author, as an index into the topic's author table; `None` for a
+    /// sealed post, whose author the relay cannot read.
+    author: Option<u32>,
 }
 
 impl Entry {
-    fn from_tagged(t: &Tagged) -> Self {
-        Self {
-            id: t.id,
-            created_at: t.created_at,
-            original: t.original.map(Box::new),
-            quote: t.quote.map(Box::new),
-        }
-    }
-
     fn key(&self) -> (u64, Id) {
         (self.created_at, self.id)
     }
@@ -498,8 +611,8 @@ impl Entry {
     }
 }
 
-/// One edit in a topic.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One edit a page lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Edit {
     id: Id,
     /// The post or the earlier edit it replaces.
@@ -507,13 +620,25 @@ struct Edit {
     created_at: u64,
 }
 
+impl Edit {
+    fn key(&self) -> (u64, Id) {
+        (self.created_at, self.id)
+    }
+}
+
+/// An edit as walked, before it is placed.
+struct WalkedEdit {
+    edit: Edit,
+    author: Option<Id>,
+}
+
 /// What a saved event did to a memoised index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Absorbed {
     /// Nothing: not of this topic, or already held.
     Unchanged,
-    /// One row was added in place.
-    Grew,
+    /// The index took it in place.
+    Changed,
     /// The index can no longer be trusted and must be walked again.
     Stale,
 }
@@ -526,12 +651,142 @@ pub(crate) struct TopicIndex {
     keys: Vec<String>,
     /// The root, then the replies in `(created_at, id)` order. Never empty.
     posts: Vec<Entry>,
-    edits: Vec<Edit>,
+    /// The authors [`Entry::author`] indexes.
+    authors: Vec<Id>,
+    /// The edits listed for each post, by the post's stored id, in the
+    /// order described in the module docs: at most [`MAX_EDITS_PER_POST`].
+    listed: HashMap<Id, Vec<Edit>>,
+    /// Every edit that belongs to a post of the topic, with that post's
+    /// stored id, sorted by edit id: where a `focus` naming an edit lands,
+    /// listed or not. A plaintext post's edits by anyone but its author
+    /// are not here.
+    edit_posts: Vec<(Id, Id)>,
     /// When the index was walked, or last brought up to date in place.
     as_of: u64,
 }
 
 impl TopicIndex {
+    /// The index of a topic with these `posts` (the root first) and the
+    /// edits walked with them.
+    fn build(
+        channel: &str,
+        keys: Vec<String>,
+        posts: Vec<(Entry, Option<Id>)>,
+        edits: Vec<WalkedEdit>,
+        as_of: u64,
+    ) -> Self {
+        let mut author_ids: HashMap<Id, u32> = HashMap::new();
+        let mut authors: Vec<Id> = Vec::new();
+        let posts: Vec<Entry> = posts
+            .into_iter()
+            .map(|(mut entry, author)| {
+                entry.author = author.map(|a| {
+                    *author_ids.entry(a).or_insert_with(|| {
+                        authors.push(a);
+                        (authors.len() - 1) as u32
+                    })
+                });
+                entry
+            })
+            .collect();
+        let mut index = Self {
+            channel: channel.to_string(),
+            keys,
+            posts,
+            authors,
+            listed: HashMap::new(),
+            edit_posts: Vec::new(),
+            as_of,
+        };
+        index.place_edits(edits);
+        index
+    }
+
+    /// File the walked `edits` under their posts (see the module docs).
+    fn place_edits(&mut self, edits: Vec<WalkedEdit>) {
+        if edits.is_empty() {
+            return;
+        }
+        // Every name a post answers to, to its ordinal.
+        let mut post_of: HashMap<Id, usize> = HashMap::with_capacity(self.posts.len());
+        for (at, p) in self.posts.iter().enumerate() {
+            post_of.insert(p.id, at);
+            if let Some(original) = p.original.as_deref() {
+                post_of.entry(*original).or_insert(at);
+            }
+        }
+        for key in self.key_ids() {
+            post_of.entry(key).or_insert(0);
+        }
+        // Each edit's post: where its chain of targets ends.
+        let target_of: HashMap<Id, Id> = edits.iter().map(|e| (e.edit.id, e.edit.target)).collect();
+        let mut by_post: HashMap<usize, Vec<&WalkedEdit>> = HashMap::new();
+        for e in &edits {
+            let mut target = e.edit.target;
+            let mut found = post_of.get(&target).copied();
+            for _ in 0..EDIT_CHAIN_HOPS {
+                if found.is_some() {
+                    break;
+                }
+                match target_of.get(&target) {
+                    Some(next) => target = *next,
+                    None => break,
+                }
+                found = post_of.get(&target).copied();
+            }
+            if let Some(at) = found {
+                by_post.entry(at).or_default().push(e);
+            }
+        }
+        for (at, mut group) in by_post {
+            let post = &self.posts[at];
+            let author = post.author.map(|a| self.authors[a as usize]);
+            if let Some(author) = author {
+                group.retain(|e| e.author == Some(author));
+            }
+            if group.is_empty() {
+                continue;
+            }
+            self.edit_posts
+                .extend(group.iter().map(|e| (e.edit.id, post.id)));
+            let listed: Vec<Edit> = match author {
+                // The chain the clients follow: the newest edit of the
+                // post, then the newest edit of that edit.
+                Some(_) => {
+                    let mut chain: Vec<Edit> = Vec::new();
+                    while chain.len() < MAX_EDITS_PER_POST {
+                        let next = group
+                            .iter()
+                            .filter(|e| match chain.last() {
+                                Some(prev) => e.edit.target == prev.id,
+                                None => post_of.get(&e.edit.target) == Some(&at),
+                            })
+                            .filter(|e| chain.iter().all(|c| c.id != e.edit.id))
+                            .map(|e| e.edit)
+                            .max_by_key(Edit::key);
+                        match next {
+                            Some(edit) => chain.push(edit),
+                            None => break,
+                        }
+                    }
+                    chain
+                }
+                // Author unknown: the newest few, whoever signed them.
+                None => {
+                    let mut newest: Vec<Edit> = group.iter().map(|e| e.edit).collect();
+                    newest.sort_by_key(Edit::key);
+                    let surplus = newest.len().saturating_sub(MAX_EDITS_PER_POST);
+                    newest.split_off(surplus)
+                }
+            };
+            if !listed.is_empty() {
+                self.listed.insert(post.id, listed);
+            }
+        }
+        self.edit_posts.sort_unstable();
+        self.edit_posts.dedup_by_key(|(edit, _)| *edit);
+    }
+
     /// The posts in page order; the root first.
     #[cfg(test)]
     pub(crate) fn posts(&self) -> &[Entry] {
@@ -546,6 +801,7 @@ impl TopicIndex {
             created_at,
             original: None,
             quote: None,
+            author: None,
         };
         let root_id = Id::parse(root).expect("a canonical root id");
         let mut all = vec![entry(root_id, 0)];
@@ -559,49 +815,43 @@ impl TopicIndex {
             channel: channel.to_string(),
             keys: vec![root.to_string()],
             posts: all,
-            edits: Vec::new(),
+            authors: Vec::new(),
+            listed: HashMap::new(),
+            edit_posts: Vec::new(),
             as_of,
         }
     }
 
+    /// Rows held against the memo's budget.
     fn rows(&self) -> usize {
-        self.posts.len() + self.edits.len()
+        self.posts.len() + self.edit_posts.len()
     }
 
     fn key_ids(&self) -> impl Iterator<Item = Id> + '_ {
         self.keys.iter().filter_map(|k| Id::parse(k))
     }
 
-    /// The post an edit chain starting at `target` ends on.
-    fn base_of(&self, target: Id, target_of: &HashMap<Id, Id>) -> Id {
-        let mut base = target;
-        for _ in 0..EDIT_CHAIN_HOPS {
-            match target_of.get(&base) {
-                Some(next) => base = *next,
-                None => break,
-            }
-        }
-        base
+    /// The ordinal of the post `id` names directly: a stored id, a sealed
+    /// inner id, or any root key.
+    fn post_named(&self, id: Id) -> Option<usize> {
+        self.posts
+            .iter()
+            .position(|p| p.is(id))
+            .or_else(|| self.key_ids().any(|k| k == id).then_some(0))
     }
 
-    fn target_of(&self) -> HashMap<Id, Id> {
-        self.edits.iter().map(|e| (e.id, e.target)).collect()
+    /// The stored id of the post the edit `id` belongs to.
+    fn post_of_edit(&self, id: Id) -> Option<Id> {
+        self.edit_posts
+            .binary_search_by_key(&id, |(edit, _)| *edit)
+            .ok()
+            .map(|at| self.edit_posts[at].1)
     }
 
-    /// The ordinal of the post `id` names: a stored id, a sealed inner id,
-    /// any root key, or an edit of one of those.
+    /// The ordinal of the post `id` names: directly, or as one of its edits.
     fn position(&self, id: Id) -> Option<usize> {
-        let direct = |id: Id| {
-            self.posts
-                .iter()
-                .position(|p| p.is(id))
-                .or_else(|| self.key_ids().any(|k| k == id).then_some(0))
-        };
-        direct(id).or_else(|| {
-            let target_of = self.target_of();
-            let target = *target_of.get(&id)?;
-            direct(self.base_of(target, &target_of))
-        })
+        self.post_named(id)
+            .or_else(|| self.post_named(self.post_of_edit(id)?))
     }
 
     /// The ordinal of the first post dated after `mark`. The replies are in
@@ -615,27 +865,22 @@ impl TopicIndex {
         (at < replies.len()).then_some(at + 1)
     }
 
-    /// The edits a page needs: those whose chain ends on one of its posts
-    /// or on the root (the title shows on every page), newest
-    /// [`MAX_EDITS`], oldest first.
-    fn edits_for(&self, page: &[Entry]) -> Vec<&Edit> {
-        if self.edits.is_empty() {
+    /// The edits a page needs: its posts' and the root's (the title shows
+    /// on every page), oldest first.
+    fn edits_for(&self, page: &[Entry]) -> Vec<Edit> {
+        if self.listed.is_empty() {
             return Vec::new();
         }
-        let mut wanted: HashSet<Id> = self.key_ids().collect();
-        for p in page {
-            wanted.insert(p.id);
-            wanted.extend(p.original.as_deref());
-        }
-        let target_of = self.target_of();
-        let mut edits: Vec<&Edit> = self
-            .edits
-            .iter()
-            .filter(|e| wanted.contains(&self.base_of(e.target, &target_of)))
+        let root = self.posts.first().map(|p| p.id);
+        let mut edits: Vec<Edit> = root
+            .into_iter()
+            .chain(page.iter().map(|p| p.id).filter(|id| Some(*id) != root))
+            .filter_map(|id| self.listed.get(&id))
+            .flatten()
+            .copied()
             .collect();
-        edits.sort_by_key(|e| (e.created_at, e.id));
-        let surplus = edits.len().saturating_sub(MAX_EDITS);
-        edits.split_off(surplus)
+        edits.sort_by_key(Edit::key);
+        edits
     }
 
     /// The frame payload for `selector`. `root` is the id the request
@@ -651,7 +896,7 @@ impl TopicIndex {
                 None,
             ),
             Selector::Last => (pages, None, None),
-            Selector::Focus(id) => match self.position(id) {
+            Selector::Focus(id) => match id.and_then(|id| self.position(id)) {
                 Some(at) => (page_of(at), Some(self.posts[at].id), None),
                 None => (pages, None, None),
             },
@@ -703,9 +948,10 @@ impl TopicIndex {
 
     /// Bring the index up to date with `ev`, a kind-42 just saved in this
     /// topic's channel (`sealed_original`: the original it wraps, if it is
-    /// an envelope). A reply newer than every post, and any edit, is added
-    /// in place; anything a fresh walk would place elsewhere, or that
-    /// changes what the root is, makes the index stale.
+    /// an envelope). A reply or an edit whose place the index can decide
+    /// alone is put there; anything only a walk can place, or that changes
+    /// what the root is, makes the index stale. The result is what a fresh
+    /// walk would hold.
     fn absorb(&mut self, ev: &NostrEvent, sealed_original: Option<&str>, now: u64) -> Absorbed {
         let is_key = |id: &str| self.keys.iter().any(|k| k == id);
         // The root itself, or an envelope of it, saved again or for the
@@ -723,55 +969,133 @@ impl TopicIndex {
         if sealed_original.is_some_and(is_key) {
             return Absorbed::Stale;
         }
+        // A walk would not fetch it, so it is not counted here either.
+        if tags_too_long(ev) {
+            return Absorbed::Unchanged;
+        }
         let Some(row) = Tagged::from_event(ev, &self.channel, now) else {
             return Absorbed::Unchanged;
         };
-        match classify_row(&row, &self.keys) {
+        let absorbed = match classify_row(&row, &self.keys) {
             RowClass::Other => Absorbed::Unchanged,
-            RowClass::Edit { target } => {
-                if self.edits.iter().any(|e| e.id == row.id) {
-                    return Absorbed::Unchanged;
+            RowClass::Edit { target } => self.absorb_edit(&row, target),
+            RowClass::Post => self.absorb_post(&row),
+        };
+        if absorbed == Absorbed::Changed {
+            self.as_of = now;
+        }
+        absorbed
+    }
+
+    fn absorb_post(&mut self, row: &Tagged) -> Absorbed {
+        let replies = &self.posts[1..];
+        let key = row.key();
+        let at = match replies.binary_search_by_key(&key, Entry::key) {
+            Ok(_) => return Absorbed::Unchanged,
+            Err(at) => at,
+        };
+        // An envelope is a migrated post: whether it shadows, or is
+        // shadowed by, a stored original is the walk's to decide.
+        if row.original.is_some() {
+            return Absorbed::Stale;
+        }
+        // Dated before the root: the root stays post #1, and the clients
+        // treat such a reply as one to fetch afresh.
+        if key < self.posts[0].key() {
+            return Absorbed::Stale;
+        }
+        // Its own envelope is already listed (in the same second, by the
+        // ADR-2017 format): the original shadows it.
+        let first = replies.partition_point(|p| p.created_at < row.created_at);
+        let enveloped = replies[first..]
+            .iter()
+            .take_while(|p| p.created_at == row.created_at)
+            .any(|p| p.original.as_deref() == Some(&row.id));
+        // Or it is the plaintext of something held as an edit.
+        if enveloped || self.post_of_edit(row.id).is_some() {
+            return Absorbed::Stale;
+        }
+        let author = row.author.map(|a| self.intern(a));
+        self.posts.insert(
+            at + 1,
+            Entry {
+                id: row.id,
+                created_at: row.created_at,
+                original: None,
+                quote: row.quote.map(Box::new),
+                author,
+            },
+        );
+        Absorbed::Changed
+    }
+
+    fn absorb_edit(&mut self, row: &Tagged, target: Id) -> Absorbed {
+        if self.post_of_edit(row.id).is_some() {
+            return Absorbed::Unchanged;
+        }
+        // The plaintext of an edit whose envelope is listed as a post (the
+        // module's known exception): walk again.
+        if self.posts.iter().any(|p| p.is(row.id)) {
+            return Absorbed::Stale;
+        }
+        // The post it belongs to: the one it names, or the one the edit it
+        // names belongs to. An edit of nothing held is not of this topic.
+        let named = self.post_named(target);
+        let Some(at) = named.or_else(|| self.post_named(self.post_of_edit(target)?)) else {
+            return Absorbed::Unchanged;
+        };
+        let post = &self.posts[at];
+        let post_id = post.id;
+        let author = post.author.map(|a| self.authors[a as usize]);
+        if author.is_some() && row.author != author {
+            return Absorbed::Unchanged;
+        }
+        let edit = Edit {
+            id: row.id,
+            target,
+            created_at: row.created_at,
+        };
+        let slot = self
+            .edit_posts
+            .binary_search_by_key(&edit.id, |(e, _)| *e)
+            .unwrap_or_else(|at| at);
+        self.edit_posts.insert(slot, (edit.id, post_id));
+        let listed = self.listed.entry(post_id).or_default();
+        match author {
+            // The clients' chain: the edit joins it where its target sits,
+            // if it is newer than what follows that target now.
+            Some(_) => {
+                let hop = match named {
+                    Some(_) => Some(0),
+                    None => listed.iter().position(|e| e.id == target).map(|p| p + 1),
+                };
+                if let Some(hop) = hop.filter(|hop| *hop < MAX_EDITS_PER_POST) {
+                    if listed.get(hop).is_none_or(|held| held.key() < edit.key()) {
+                        listed.truncate(hop);
+                        listed.push(edit);
+                    }
                 }
-                // The plaintext of an edit whose envelope is listed as a
-                // post (the module's known exception): walk again.
-                if self.posts.iter().any(|p| p.is(row.id)) {
-                    return Absorbed::Stale;
-                }
-                self.edits.push(Edit {
-                    id: row.id,
-                    target,
-                    created_at: row.created_at,
-                });
-                self.as_of = now;
-                Absorbed::Grew
             }
-            RowClass::Post => {
-                let replies = &self.posts[1..];
-                let key = (row.created_at, row.id);
-                if replies.binary_search_by_key(&key, Entry::key).is_ok() {
-                    return Absorbed::Unchanged;
+            None => {
+                listed.push(edit);
+                listed.sort_by_key(Edit::key);
+                if listed.len() > MAX_EDITS_PER_POST {
+                    listed.remove(0);
                 }
-                // An envelope is a migrated post: whether it shadows, or is
-                // shadowed by, a stored original is the walk's to decide.
-                if row.original.is_some() {
-                    return Absorbed::Stale;
-                }
-                if replies.last().is_some_and(|last| key < last.key()) {
-                    return Absorbed::Stale;
-                }
-                // Its own envelope is already listed (same second, by the
-                // ADR-2017 format): the original shadows it.
-                let enveloped = replies
-                    .iter()
-                    .rev()
-                    .take_while(|p| p.created_at == row.created_at)
-                    .any(|p| p.original.as_deref() == Some(&row.id));
-                if enveloped {
-                    return Absorbed::Stale;
-                }
-                self.posts.push(Entry::from_tagged(&row));
-                self.as_of = now;
-                Absorbed::Grew
+            }
+        }
+        if listed.is_empty() {
+            self.listed.remove(&post_id);
+        }
+        Absorbed::Changed
+    }
+
+    fn intern(&mut self, author: Id) -> u32 {
+        match self.authors.iter().position(|a| *a == author) {
+            Some(at) => at as u32,
+            None => {
+                self.authors.push(author);
+                (self.authors.len() - 1) as u32
             }
         }
     }
@@ -783,7 +1107,7 @@ impl TopicIndex {
             || self.posts.iter().any(|p| {
                 ids.contains(&p.id) || p.original.as_deref().is_some_and(|o| ids.contains(o))
             })
-            || self.edits.iter().any(|e| ids.contains(&e.id))
+            || self.edit_posts.iter().any(|(edit, _)| ids.contains(edit))
     }
 }
 
@@ -792,7 +1116,7 @@ impl TopicIndex {
 pub(crate) enum Walked {
     /// The topic's index.
     Index(TopicIndex),
-    /// More than [`WALK_CAP`] index rows name one of its keys.
+    /// The topic is past one of the walk's caps.
     TooLarge {
         /// The topic's root keys, so either id finds this verdict.
         keys: Vec<String>,
@@ -815,6 +1139,16 @@ impl Walked {
         }
     }
 
+    fn holds_any(&self, ids: &HashSet<Id>) -> bool {
+        match self {
+            Walked::Index(ix) => ix.holds_any(ids),
+            Walked::TooLarge { keys } => keys
+                .iter()
+                .filter_map(|k| Id::parse(k))
+                .any(|k| ids.contains(&k)),
+        }
+    }
+
     fn reply(&self, request: &Request) -> Reply {
         match self {
             Walked::Index(ix) => Ok(ix.answer(&request.root, &request.selector)),
@@ -829,7 +1163,7 @@ impl Walked {
 
 /// A topic's root and the ids replies may name for it.
 struct Resolved {
-    root: Entry,
+    root: Tagged,
     keys: Vec<String>,
 }
 
@@ -848,7 +1182,10 @@ async fn resolve<D: TopicDb>(
     };
     let read = |rows: Vec<StoredRow>| {
         rows.into_iter()
-            .filter_map(|r| Tagged::from_stored(r, channel, now))
+            .filter_map(|mut r| {
+                let tags = r.tags.take()?;
+                Tagged::from_stored(r, &tags, channel, now)
+            })
             .filter(Tagged::is_root_shaped)
             .collect::<Vec<Tagged>>()
     };
@@ -866,22 +1203,22 @@ async fn resolve<D: TopicDb>(
     let named = |id: Id| id == requested_id || wrapped == Some(id);
 
     // The plaintext root (at most one) and the envelopes wrapping it.
-    let mut plain: Option<Entry> = None;
-    let mut envelopes: Vec<Entry> = Vec::new();
-    for row in &rows {
+    let mut plain: Option<Tagged> = None;
+    let mut envelopes: Vec<Tagged> = Vec::new();
+    for row in rows {
         match row.original {
             Some(original) if named(original) => {
                 if envelopes.iter().all(|e| e.id != row.id) {
-                    envelopes.push(Entry::from_tagged(row));
+                    envelopes.push(row);
                 }
             }
             // An envelope of something else that happens to carry the id.
             Some(_) => {}
-            None if named(row.id) => plain = Some(Entry::from_tagged(row)),
+            None if named(row.id) => plain = Some(row),
             None => {}
         }
     }
-    envelopes.sort_by_key(Entry::key);
+    envelopes.sort_by_key(Tagged::key);
     // The original, when stored, is the topic (the clients' shadowing);
     // otherwise its first envelope.
     let root = match plain {
@@ -904,46 +1241,94 @@ async fn resolve<D: TopicDb>(
     Ok(Some(Resolved { root, keys }))
 }
 
-/// Walk the topic `root` names in `channel` at `now`; `None` when it is not
-/// a topic root of that channel (or nothing is stored under the id).
-///
-/// Statements per uncached answer: one root lookup (two for an envelope
-/// id), then per root key (one, or two to three for a sealed root) one
-/// probe and one walk. Rows read per key: the index rows naming it, twice
-/// (probe and walk, both on covering indexes), and one primary-key read
-/// for each: about three per index row. A key past [`WALK_CAP`] stops at
-/// the probe.
+fn entry_of(row: &Tagged) -> (Entry, Option<Id>) {
+    (
+        Entry {
+            id: row.id,
+            created_at: row.created_at,
+            original: row.original.map(Box::new),
+            quote: row.quote.map(Box::new),
+            author: None,
+        },
+        row.author,
+    )
+}
+
+/// [`compute_noting`] for a caller with nothing to tell about the keys.
+#[cfg(test)]
 pub(crate) async fn compute<D: TopicDb>(
     db: &D,
     channel: &str,
     root: &str,
     now: u64,
 ) -> Result<Option<Walked>, String> {
+    compute_noting(db, channel, root, now, |_| {}).await
+}
+
+/// Walk the topic `root` names in `channel` at `now`; `None` when it is not
+/// a topic root of that channel (or nothing is stored under the id).
+/// `keys_known` is told the topic's root keys as soon as they are resolved,
+/// before any walk statement runs.
+///
+/// Statements per uncached answer: one root lookup (two for an envelope
+/// id), then per root key (one, or two to three for a sealed root) one
+/// probe and one walk. Rows read per key, by each of the two: the index
+/// rows naming it, a covering-index lookup of the channel for each, and
+/// the post row of those that name the channel. A topic past [`WALK_CAP`],
+/// [`WALK_VISIT_CAP`] or [`WALK_TAGS_CHARS`] stops at its probes.
+pub(crate) async fn compute_noting<D: TopicDb>(
+    db: &D,
+    channel: &str,
+    root: &str,
+    now: u64,
+    keys_known: impl FnOnce(&[String]),
+) -> Result<Option<Walked>, String> {
     let Some(Resolved { root, keys }) = resolve(db, channel, root, now).await? else {
         return Ok(None);
     };
+    keys_known(&keys);
+    let mut bytes = 0u64;
     for key in &keys {
-        if db.walk_probe(key).await? > WALK_CAP {
+        let probe = db.walk_probe(channel, key).await?;
+        bytes += probe.bytes;
+        if probe.visited > WALK_VISIT_CAP || probe.rows > WALK_CAP || bytes > WALK_TAGS_CHARS {
             return Ok(Some(Walked::TooLarge { keys }));
         }
     }
     let mut rows: Vec<Tagged> = Vec::new();
+    let mut fetched = 0u64;
+    let mut skipped: Vec<String> = Vec::new();
     for key in &keys {
-        rows.extend(
-            db.walk(key)
-                .await?
-                .into_iter()
-                .filter_map(|r| Tagged::from_stored(r, channel, now)),
-        );
+        for mut row in db.walk(channel, key).await? {
+            let Some(tags) = row.tags.take() else {
+                skipped.push(row.id);
+                continue;
+            };
+            // Rows that arrived since the probes must not take the walk
+            // past the budget they cleared.
+            fetched += tags.chars().count() as u64;
+            if fetched > WALK_TAGS_CHARS {
+                return Ok(Some(Walked::TooLarge { keys }));
+            }
+            rows.extend(Tagged::from_stored(row, &tags, channel, now));
+        }
+    }
+    if let Some(first) = skipped.first() {
+        db.warn(&format!(
+            "TOPIC-PAGE: topic {} in channel {channel}: {} row(s) with tags over {MAX_TAGS_CHARS} characters \
+             not fetched, not counted (first {first})",
+            root.id,
+            skipped.len(),
+        ));
     }
     // One list in page order; a row naming two keys is one row.
-    rows.sort_by_key(|t| (t.created_at, t.id));
+    rows.sort_by_key(Tagged::key);
     rows.dedup_by_key(|t| t.id);
     let listed: HashSet<Id> = rows.iter().map(|t| t.id).collect();
     let key_ids: Vec<Id> = keys.iter().filter_map(|k| Id::parse(k)).collect();
 
-    let mut posts = vec![root];
-    let mut edits: Vec<Edit> = Vec::new();
+    let mut posts = vec![entry_of(&root)];
+    let mut edits: Vec<WalkedEdit> = Vec::new();
     for row in &rows {
         // The root never replies to itself; an envelope whose original is
         // itself listed is that original, not a second row.
@@ -951,22 +1336,21 @@ pub(crate) async fn compute<D: TopicDb>(
             continue;
         }
         match classify_row(row, &keys) {
-            RowClass::Post => posts.push(Entry::from_tagged(row)),
-            RowClass::Edit { target } => edits.push(Edit {
-                id: row.id,
-                target,
-                created_at: row.created_at,
+            RowClass::Post => posts.push(entry_of(row)),
+            RowClass::Edit { target } => edits.push(WalkedEdit {
+                edit: Edit {
+                    id: row.id,
+                    target,
+                    created_at: row.created_at,
+                },
+                author: row.author,
             }),
             RowClass::Other => {}
         }
     }
-    Ok(Some(Walked::Index(TopicIndex {
-        channel: channel.to_string(),
-        keys,
-        posts,
-        edits,
-        as_of: now,
-    })))
+    Ok(Some(Walked::Index(TopicIndex::build(
+        channel, keys, posts, edits, now,
+    ))))
 }
 
 // ---------------------------------------------------------------------------
@@ -987,6 +1371,19 @@ struct Memoised {
     read: u64,
 }
 
+/// A walk that has started and not yet been remembered.
+struct InFlight {
+    channel: String,
+    /// The root keys of the topic being walked: the id asked for, then all
+    /// of them once resolved.
+    keys: Vec<String>,
+    /// A post, an edit or an envelope naming one of `keys` was saved since
+    /// the walk began: its statements may have run before it.
+    overtaken: bool,
+    /// Ids deleted since the walk began: the walk may still list them.
+    deleted: HashSet<Id>,
+}
+
 #[derive(Default)]
 struct MemoInner {
     /// By the memo key of the topic's first root key.
@@ -995,7 +1392,8 @@ struct MemoInner {
     by_key: HashMap<String, String>,
     rows: usize,
     clock: u64,
-    generation: u64,
+    walks: HashMap<u64, InFlight>,
+    next_walk: u64,
 }
 
 impl MemoInner {
@@ -1012,24 +1410,70 @@ impl MemoInner {
     }
 }
 
+/// A walk's registration with the memo, from before its first statement
+/// until it is remembered or dropped: what lets [`TopicIndexMemo::insert`]
+/// tell whether a write to *this* topic overtook the walk.
+pub(crate) struct WalkTicket<'a> {
+    memo: &'a TopicIndexMemo,
+    id: u64,
+}
+
+impl WalkTicket<'_> {
+    /// Tell the memo every root key of the topic being walked.
+    pub(crate) fn keys_known(&self, keys: &[String]) {
+        if let Some(walk) = self.memo.inner.borrow_mut().walks.get_mut(&self.id) {
+            walk.keys = keys.to_vec();
+        }
+    }
+}
+
+impl Drop for WalkTicket<'_> {
+    fn drop(&mut self) {
+        self.memo.inner.borrow_mut().walks.remove(&self.id);
+    }
+}
+
 /// The walked topics, per `(channel, root key)`, each reused for
 /// [`MEMO_TTL_SECS`] and kept current in between: read only after
 /// admission.
 ///
-/// There is one relay Durable Object, so every write passes
-/// [`Self::note_saved`] or [`Self::note_deleted`] and every reader sees the
-/// result. A walk that was in flight while either ran may have read the
-/// rows from before it, so [`Self::insert`] takes the [`Self::generation`]
-/// the walk started under and refuses a walk that was overtaken.
+/// There is one relay Durable Object, and every event it stores passes
+/// [`Self::note_saved`], every kind-5 it honours [`Self::note_deleted`], so
+/// every reader sees those at once. Rows removed outside the Durable
+/// Object do not: report resolution (`moderation.rs`), the sealed-original
+/// purge (`admin_events.rs`), a user purge (`user_admin.rs`) and the
+/// retention and expiry sweep (`cron.rs`) run in the Worker, with no memo
+/// in reach, and a NIP-40 expiry simply passes. A memoised page can list
+/// such a post for up to [`MEMO_TTL_SECS`] after it is gone; the REQ that
+/// fetches the page's events does not return it.
+///
+/// A walk in flight while a write to its own topic lands may have read
+/// the rows from before it. Each walk therefore registers
+/// ([`Self::begin_walk`]), and [`Self::insert`] refuses one that a save
+/// naming its root keys, or a deletion of an id it holds, has overtaken.
+/// Writes to other topics do not touch it.
 #[derive(Default)]
 pub(crate) struct TopicIndexMemo {
     inner: RefCell<MemoInner>,
 }
 
 impl TopicIndexMemo {
-    /// The count of writes noted so far that could change a topic.
-    pub(crate) fn generation(&self) -> u64 {
-        self.inner.borrow().generation
+    /// Register a walk of the topic `root` names in `channel`, about to
+    /// start.
+    pub(crate) fn begin_walk(&self, channel: &str, root: &str) -> WalkTicket<'_> {
+        let mut inner = self.inner.borrow_mut();
+        inner.next_walk += 1;
+        let id = inner.next_walk;
+        inner.walks.insert(
+            id,
+            InFlight {
+                channel: channel.to_string(),
+                keys: vec![root.to_string()],
+                overtaken: false,
+                deleted: HashSet::new(),
+            },
+        );
+        WalkTicket { memo: self, id }
     }
 
     /// Rows held, across topics.
@@ -1064,21 +1508,29 @@ impl TopicIndexMemo {
         Some(read(&held.walked))
     }
 
-    /// Remember `walked` for `channel` from `now`, unless a write was noted
-    /// since `generation` was read (the walk may predate it). Returns
-    /// whether it was kept. Past [`MEMO_MAX_ROWS`] the expired topics go
-    /// first, then the least recently read.
-    pub(crate) fn insert(&self, channel: &str, walked: Walked, now: u64, generation: u64) -> bool {
+    /// Remember what the walk registered as `ticket` found, from `now`,
+    /// unless a write to its topic overtook it. Returns whether it was
+    /// kept. Past [`MEMO_MAX_ROWS`] the expired topics go first, then the
+    /// least recently read.
+    pub(crate) fn insert(&self, ticket: &WalkTicket<'_>, walked: Walked, now: u64) -> bool {
         let mut inner = self.inner.borrow_mut();
+        let Some(walk) = inner.walks.get(&ticket.id) else {
+            return false;
+        };
+        if walk.overtaken || walked.holds_any(&walk.deleted) {
+            return false;
+        }
+        let channel = walk.channel.clone();
         let Some(first) = walked.keys().first() else {
             return false;
         };
-        if inner.generation != generation {
-            return false;
-        }
-        let canonical = memo_key(channel, first);
+        let canonical = memo_key(&channel, first);
         // Whatever was held under any of these keys is superseded.
-        let aliases: Vec<String> = walked.keys().iter().map(|k| memo_key(channel, k)).collect();
+        let aliases: Vec<String> = walked
+            .keys()
+            .iter()
+            .map(|k| memo_key(&channel, k))
+            .collect();
         for alias in &aliases {
             if let Some(old) = inner.by_key.get(alias).cloned() {
                 inner.remove(&old);
@@ -1094,7 +1546,7 @@ impl TopicIndexMemo {
         inner.topics.insert(
             canonical.clone(),
             Memoised {
-                channel: channel.to_string(),
+                channel,
                 walked,
                 stored_at: now,
                 read,
@@ -1127,63 +1579,70 @@ impl TopicIndexMemo {
     }
 
     /// Bring the memo up to date with `ev`, just stored. Only a kind-42
-    /// can be a post or an edit; anything else changes no page.
+    /// can be a post or an edit; anything else changes no page. Only the
+    /// topics one of whose root keys `ev` names, wraps or is are touched,
+    /// memoised or being walked.
     pub(crate) fn note_saved(&self, ev: &NostrEvent, now: u64) {
         if ev.kind != 42 {
             return;
         }
-        let mut inner = self.inner.borrow_mut();
-        inner.generation += 1;
         let Some(channel) = nostr_bbs_core::sealed::channel_of(ev) else {
             return;
         };
+        let mut inner = self.inner.borrow_mut();
         let sealed_original = nostr_bbs_core::sealed::parse_sealed(&ev.tags).map(|s| s.inner_id);
-        // The topics this event can touch: those one of whose root keys it
-        // names in an `e` tag, wraps, or is.
-        let mut topics: Vec<String> = ev
+        let names: Vec<&str> = ev
             .tags
             .iter()
             .filter(|t| t.len() >= 2 && t[0] == "e")
             .map(|t| t[1].as_str())
             .chain(std::iter::once(ev.id.as_str()))
             .chain(sealed_original.as_deref())
+            .collect();
+        for walk in inner.walks.values_mut() {
+            if walk.channel == channel && walk.keys.iter().any(|k| names.contains(&k.as_str())) {
+                walk.overtaken = true;
+            }
+        }
+        let mut topics: Vec<String> = names
+            .iter()
             .filter_map(|name| inner.by_key.get(&memo_key(channel, name)).cloned())
             .collect();
         topics.sort_unstable();
         topics.dedup();
         for canonical in topics {
-            let absorbed = match inner.topics.get_mut(&canonical).map(|m| &mut m.walked) {
-                Some(Walked::Index(ix)) => ix.absorb(ev, sealed_original.as_deref(), now),
-                Some(Walked::TooLarge { .. }) | None => Absorbed::Unchanged,
+            let Some(Walked::Index(ix)) = inner.topics.get_mut(&canonical).map(|m| &mut m.walked)
+            else {
+                continue;
             };
+            let before = ix.rows();
+            let absorbed = ix.absorb(ev, sealed_original.as_deref(), now);
+            let after = ix.rows();
             match absorbed {
                 Absorbed::Unchanged => {}
-                Absorbed::Grew => inner.rows += 1,
+                Absorbed::Changed => inner.rows = (inner.rows + after).saturating_sub(before),
                 Absorbed::Stale => inner.remove(&canonical),
             }
         }
     }
 
     /// Drop every memoised topic holding one of `ids` (as its root, a
-    /// post, a sealed post's original, or an edit): the targets of a
-    /// deletion. Ids that are not event ids name nothing held.
+    /// post, a sealed post's original, or an edit), and keep any walk in
+    /// flight that turns out to hold one from being remembered: the
+    /// targets of a deletion. Ids that are not event ids name nothing held.
     pub(crate) fn note_deleted<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
         let ids: HashSet<Id> = ids.into_iter().filter_map(Id::parse).collect();
         if ids.is_empty() {
             return;
         }
         let mut inner = self.inner.borrow_mut();
-        inner.generation += 1;
+        for walk in inner.walks.values_mut() {
+            walk.deleted.extend(&ids);
+        }
         let stale: Vec<String> = inner
             .topics
             .iter()
-            .filter(|(_, m)| match &m.walked {
-                Walked::Index(ix) => ix.holds_any(&ids),
-                Walked::TooLarge { keys } => keys
-                    .iter()
-                    .filter_map(|k| Id::parse(k))
-                    .any(|k| ids.contains(&k)),
-            })
+            .filter(|(_, m)| m.walked.holds_any(&ids))
             .map(|(k, _)| k.clone())
             .collect();
         for canonical in stale {
@@ -1236,18 +1695,22 @@ impl TopicPages {
                     });
                 }
                 Role::Wait(slot) => match slot.wait().await {
-                    // Walked: the memo has it, unless a write overtook the
-                    // walk, in which case this request walks in its turn.
+                    // Walked: the memo has it, unless a write to this topic
+                    // overtook the walk, in which case this request walks
+                    // in its turn.
                     Ok(Outcome::Walked) => {}
                     Ok(Outcome::Missing) => return Err(Refusal::Missing),
                     Err(e) => return Err(Refusal::Unavailable(e)),
                 },
                 Role::Lead(guard) => {
-                    let generation = self.memo.generation();
-                    return match compute(db, channel, root, now).await {
+                    let ticket = self.memo.begin_walk(channel, root);
+                    let walked =
+                        compute_noting(db, channel, root, now, |keys| ticket.keys_known(keys))
+                            .await;
+                    return match walked {
                         Ok(Some(walked)) => {
                             let reply = walked.reply(request);
-                            self.memo.insert(channel, walked, now, generation);
+                            self.memo.insert(&ticket, walked, now);
                             guard.finish(Ok(Outcome::Walked));
                             reply
                         }
@@ -1349,34 +1812,54 @@ mod d1 {
                 &[
                     JsValue::from_str(id),
                     JsValue::from_f64(RESOLVE_LIMIT as f64),
+                    JsValue::from_f64(MAX_TAGS_CHARS as f64),
                 ],
             )
             .await
         }
 
-        async fn walk_probe(&self, key: &str) -> Result<u64, String> {
+        async fn walk_probe(&self, channel: &str, key: &str) -> Result<Probe, String> {
             #[derive(Deserialize)]
-            struct Probe {
+            struct Row {
+                visited: f64,
                 n: f64,
+                bytes: f64,
             }
-            let rows: Vec<Probe> = self
+            let rows: Vec<Row> = self
                 .all(
                     WALK_PROBE_SQL,
                     &[
                         JsValue::from_str(key),
-                        JsValue::from_f64((WALK_CAP + 1) as f64),
+                        JsValue::from_str(channel),
+                        JsValue::from_f64((WALK_VISIT_CAP + 1) as f64),
+                        JsValue::from_f64(MAX_TAGS_CHARS as f64),
                     ],
                 )
                 .await?;
-            Ok(rows.first().map_or(0, |r| r.n.max(0.0) as u64))
+            let row = rows.first().ok_or("the probe returned no row")?;
+            Ok(Probe {
+                visited: row.visited.max(0.0) as u64,
+                rows: row.n.max(0.0) as u64,
+                bytes: row.bytes.max(0.0) as u64,
+            })
         }
 
-        async fn walk(&self, key: &str) -> Result<Vec<StoredRow>, String> {
+        async fn walk(&self, channel: &str, key: &str) -> Result<Vec<StoredRow>, String> {
             self.all(
                 WALK_SQL,
-                &[JsValue::from_str(key), JsValue::from_f64(WALK_CAP as f64)],
+                &[
+                    JsValue::from_str(key),
+                    JsValue::from_str(channel),
+                    JsValue::from_f64(WALK_VISIT_CAP as f64),
+                    JsValue::from_f64(MAX_TAGS_CHARS as f64),
+                    JsValue::from_f64(WALK_CAP as f64),
+                ],
             )
             .await
+        }
+
+        fn warn(&self, message: &str) {
+            worker::console_warn!("{message}");
         }
     }
 }
@@ -1390,12 +1873,13 @@ impl TopicDb for NoD1 {
     async fn resolve_root(&self, _: &str) -> Result<Vec<StoredRow>, String> {
         Err("no D1 binding in a native build".into())
     }
-    async fn walk_probe(&self, _: &str) -> Result<u64, String> {
+    async fn walk_probe(&self, _: &str, _: &str) -> Result<Probe, String> {
         Err("no D1 binding in a native build".into())
     }
-    async fn walk(&self, _: &str) -> Result<Vec<StoredRow>, String> {
+    async fn walk(&self, _: &str, _: &str) -> Result<Vec<StoredRow>, String> {
         Err("no D1 binding in a native build".into())
     }
+    fn warn(&self, _: &str) {}
 }
 
 impl super::NostrRelayDO {
