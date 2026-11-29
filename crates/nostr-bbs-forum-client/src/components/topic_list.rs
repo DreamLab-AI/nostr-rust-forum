@@ -22,6 +22,7 @@ use crate::components::agent_badge::AgentBadge;
 use crate::components::avatar::{Avatar, AvatarSize};
 use crate::components::copy_key::KeyName;
 use crate::components::subscriptions_panel::{use_row_subscribe_swipe, SubscribeBell, SwipeStrip};
+use crate::components::swipe_actions::{frame_style, moving};
 use crate::utils::format_relative_time;
 use crate::utils::section_url::topic_path;
 
@@ -286,7 +287,7 @@ fn TopicRow(
         }
     };
     view! {
-        <div node_ref=frame data-anchor-id=anchor_id class=FRAME_CLASS>
+        <div node_ref=frame data-anchor-id=anchor_id class=FRAME_CLASS style=move || frame_style(moving(swipe))>
         <SwipeStrip state=swipe root=strip_root />
         <div class=ROW_CLASS style=card_style>
             <SubscribeBell root=bell_root channel=channel />

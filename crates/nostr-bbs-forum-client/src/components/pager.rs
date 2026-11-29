@@ -6,7 +6,6 @@
 //! [`pager_items`]; this adds the step links and renders them.
 
 use leptos::prelude::*;
-use leptos_router::components::A;
 
 use crate::app::base_href;
 use crate::pages::page_href;
@@ -85,17 +84,30 @@ pub fn Pager(
     /// DOM id of the `<nav>`, if any.
     #[prop(optional, into)]
     id: Option<String>,
+    /// Called when the reader follows one of the pager's links.
+    #[prop(optional)]
+    on_navigate: Option<Callback<()>>,
 ) -> impl IntoView {
     let links = pager_links(page, pages);
     if links.is_empty() {
         return ().into_any();
     }
     let href = move |n: u32| base_href(&page_href(&topic_path.get(), n));
-    let step = move |n: Option<u32>, text: &'static str, name: String| match n {
+    // Plain anchors, not the router's `<A>`: that marks every link to the
+    // same path `aria-current="page"`, ignoring the query, so every page
+    // number would be announced as current. The router's own click handling
+    // still navigates a plain same-origin anchor in place, base included.
+    let followed = move |_: leptos::ev::MouseEvent| {
+        if let Some(cb) = on_navigate {
+            cb.run(());
+        }
+    };
+    let step = move |n: Option<u32>, text: &'static str, name: String| {
+        match n {
         Some(n) => view! {
-            <A href=move || href(n) attr:class=format!("{CELL} {LINK}") attr:aria-label=name>
+            <a href=move || href(n) class=format!("{CELL} {LINK}") aria-label=name on:click=followed>
                 {text}
-            </A>
+            </a>
         }
         .into_any(),
         None => view! {
@@ -104,6 +116,7 @@ pub fn Pager(
             </span>
         }
         .into_any(),
+    }
     };
     let items = links
         .into_iter()
@@ -113,9 +126,9 @@ pub fn Pager(
             PagerLink::Next(n) => step(n, "\u{203A}", "Next page".to_string()),
             PagerLink::Last(n) => step(n, "\u{BB}", format!("Last page, page {pages}")),
             PagerLink::Page(n) => view! {
-                <A href=move || href(n) attr:class=format!("{CELL} {LINK}") attr:aria-label=format!("Page {n}")>
+                <a href=move || href(n) class=format!("{CELL} {LINK}") aria-label=format!("Page {n}") on:click=followed>
                     {n.to_string()}
-                </A>
+                </a>
             }
             .into_any(),
             PagerLink::Current(n) => view! {

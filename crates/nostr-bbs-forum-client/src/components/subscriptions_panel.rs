@@ -22,7 +22,9 @@ use leptos_router::components::A;
 use wasm_bindgen::JsCast;
 
 use crate::app::base_href;
-use crate::components::swipe_actions::{action_for, copy_link, hint_label, SwipeAction};
+use crate::components::swipe_actions::{
+    copy_link, hint_label, use_swipe_actions, SwipeAction, SwipeSurface,
+};
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::stores::subs_panel::{
     toggle_label, unread_badge, use_subs_panel, SubscribeToggle, TITLE_PLACEHOLDER,
@@ -170,40 +172,34 @@ pub(crate) fn toggle_with_notice(
     }
 }
 
-/// Attach the row swipe to `frame`; dropped with the row. Swipe right copies
-/// the topic's link (`href`, base-relative to the site's origin); swipe left
-/// subscribes or unsubscribes (signed-in members only). Returns the state the
-/// row renders from.
+/// Attach the row swipe to `frame`; dropped with the row. The forum's swipe
+/// rules apply ([`crate::components::swipe_actions`]): a finger only, never
+/// while zoomed in, never from the row's buttons. Swipe right copies the
+/// topic's link (`href`, a path from the site's root); swipe left
+/// subscribes or unsubscribes, for a signed-in member only (signed out the
+/// row does not move left). Returns the state the row renders from.
 pub fn use_row_subscribe_swipe(
     frame: NodeRef<html::Div>,
     root: String,
     channel: String,
     href: String,
 ) -> RowSwipeState {
-    let state = RowSwipeState::new();
     let toggle = SubscribeToggle::new();
     let toasts = use_toasts();
-    let guard: StoredValue<Option<RowSwipeGuard>, LocalStorage> = StoredValue::new_local(None);
     let root = StoredValue::new(root);
     let channel = StoredValue::new(channel);
     let href = StoredValue::new(href);
-    Effect::new(move |_| {
-        let Some(el) = frame.get() else {
-            return;
-        };
-        if guard.with_value(Option::is_some) {
-            return;
-        }
-        let el: web_sys::HtmlElement = el.unchecked_into();
-        let g = attach_row_swipe(&el, state, move |dir| match action_for(dir) {
+    use_swipe_actions(
+        frame,
+        SwipeSurface::Row,
+        move || toggle.available(),
+        move |action| match action {
             SwipeAction::CopyLink => copy_link(&href.get_value(), toasts),
             SwipeAction::ToggleSubscription => {
                 toggle_with_notice(toggle, toasts, &root.get_value(), &channel.get_value());
             }
-        });
-        guard.set_value(Some(g));
-    });
-    state
+        },
+    )
 }
 
 /// One panel row: numeral (if unread), name (one line, full title as a

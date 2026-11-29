@@ -29,6 +29,44 @@ use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param};
 use crate::utils::back_nav::{is_in_app_entry, is_up_link, restores_scroll, ForumRoute, FORUMS};
 
+/// How long a restore to a numbered topic page waits for that page to
+/// paint: the page request's own answer timeout.
+const THREAD_PAGE_WAIT_MS: i32 = crate::topics::TOPIC_PAGE_TIMEOUT_MS;
+
+/// The thread container's `data-topic-page` and `data-page`, if a thread is
+/// shown.
+fn thread_page_attrs() -> (Option<String>, Option<String>) {
+    let el = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("thread-page"));
+    match el {
+        Some(el) => (
+            el.get_attribute("data-topic-page"),
+            el.get_attribute("data-page"),
+        ),
+        None => (None, None),
+    }
+}
+
+/// Whether a restore may start. Anything but a numbered topic page
+/// (`want_page`) at once. A topic page once the thread shows that page
+/// painted (`state` "ready" with `shown` the same page number: the page
+/// left may still be on screen, ready, for a moment), or failed, or after
+/// [`THREAD_PAGE_WAIT_MS`] (`waited_ms`).
+fn restore_may_start(
+    want_page: Option<u32>,
+    state: Option<&str>,
+    shown: Option<&str>,
+    waited_ms: i32,
+) -> bool {
+    let Some(want) = want_page else {
+        return true;
+    };
+    waited_ms >= THREAD_PAGE_WAIT_MS
+        || state == Some("failed")
+        || (state == Some("ready") && shown.and_then(|p| p.parse::<u32>().ok()) == Some(want))
+}
+
 /// The part of a base-relative app path before its query or fragment.
 fn path_part(target: &str) -> &str {
     let end = target.find(['?', '#']).unwrap_or(target.len());
@@ -213,7 +251,7 @@ impl ScrollMemory {
         let key = scroll_key(&address);
         let target = self.state.try_update_value(|s| s.popped(&key, y)).flatten();
         if let Some(y) = target.filter(|_| restores(&address)) {
-            self.restore(y);
+            self.restore(y, topic_page(&address));
         }
     }
 
@@ -231,7 +269,10 @@ impl ScrollMemory {
         });
     }
 
-    fn restore(self, y: f64) {
+    /// Restore offset `y`. For a numbered topic page (`topic_page`), first
+    /// wait for that page to paint: until then the thread shows a
+    /// fixed-height placeholder, and the offset may not exist yet.
+    fn restore(self, y: f64, topic_page: Option<u32>) {
         let Some(generation) = self.state.try_update_value(|s| {
             s.restoring = true;
             s.generation = s.generation.wrapping_add(1);
@@ -239,7 +280,26 @@ impl ScrollMemory {
         }) else {
             return;
         };
-        self.restore_step(generation, y, 0, 0);
+        self.await_thread_page(generation, y, topic_page, 0);
+    }
+
+    /// Wait (in restore steps) until the thread shows page `topic_page`
+    /// painted, or failed, or [`THREAD_PAGE_WAIT_MS`] has passed; then
+    /// restore. Cancelled like any restore.
+    fn await_thread_page(self, generation: u32, y: f64, topic_page: Option<u32>, waited_ms: i32) {
+        let (state, shown) = thread_page_attrs();
+        if restore_may_start(topic_page, state.as_deref(), shown.as_deref(), waited_ms) {
+            self.restore_step(generation, y, 0, 0);
+            return;
+        }
+        crate::utils::set_timeout_once(
+            move || {
+                if self.state.try_with_value(|s| s.generation) == Some(generation) {
+                    self.await_thread_page(generation, y, topic_page, waited_ms + RESTORE_STEP_MS);
+                }
+            },
+            RESTORE_STEP_MS,
+        );
     }
 
     /// Put the window at `y` once the page is tall enough to hold it, and
@@ -408,7 +468,7 @@ pub fn provide_scroll_memory() -> ScrollMemory {
         });
         if let Some(Some(y)) = returning {
             if restores(&address) {
-                memory.restore(y);
+                memory.restore(y, topic_page(&address));
             }
         }
     });
@@ -641,6 +701,29 @@ mod tests {
             "the thread page scrolls to the linked post"
         );
         assert!(restores(&format!("{TOPIC}?page=2&focus=")));
+    }
+
+    #[test]
+    fn a_topic_page_is_restored_only_once_that_page_has_painted() {
+        assert!(
+            restore_may_start(None, None, None, 0),
+            "a list page: at once"
+        );
+        assert!(
+            !restore_may_start(Some(2), None, None, 0),
+            "thread not shown yet"
+        );
+        assert!(!restore_may_start(Some(2), Some("pending"), None, 400));
+        assert!(
+            !restore_may_start(Some(2), Some("ready"), Some("3"), 400),
+            "the page left is still on screen"
+        );
+        assert!(restore_may_start(Some(2), Some("ready"), Some("2"), 400));
+        assert!(restore_may_start(Some(2), Some("failed"), None, 400));
+        assert!(
+            restore_may_start(Some(2), Some("pending"), None, THREAD_PAGE_WAIT_MS),
+            "bounded by the page timeout"
+        );
     }
 
     #[test]

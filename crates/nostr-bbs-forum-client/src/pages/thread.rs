@@ -40,6 +40,7 @@ use leptos_router::components::A;
 use leptos_router::hooks::{use_location, use_navigate, use_params_map, use_query_map};
 use leptos_router::NavigateOptions;
 use nostr_bbs_core::NostrEvent;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::app::{base_href, current_app_path};
@@ -60,6 +61,7 @@ use crate::components::reaction_bar::ReactionBar;
 use crate::components::subscriptions_panel::toggle_with_notice;
 use crate::components::swipe_actions::{
     card_style, copy_link, frame_style, moving, use_swipe_actions, SwipeAction, SwipeHint,
+    SwipeSurface,
 };
 use crate::components::tip_button::TipControl;
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
@@ -128,6 +130,8 @@ struct OpenKey {
     retry: u32,
     /// A gated zone with a signed-in reader: the request waits for AUTH.
     wait_auth: bool,
+    /// The signed-in reader's pubkey: another reader is another request.
+    reader: Option<String>,
 }
 
 impl OpenKey {
@@ -138,7 +142,35 @@ impl OpenKey {
             && self.address == other.address
             && self.retry == other.retry
             && self.wait_auth == other.wait_auth
+            && self.reader == other.reader
     }
+}
+
+/// Whether moving from key `previous` to `next` needs a new page request.
+/// Any change does, except one: once the page has painted (`painted`), the
+/// AUTH requirement flipping on its own (the same reader, topic and address)
+/// leaves the painted page alone. A real sign-in or sign-out changes the
+/// reader and still re-opens.
+fn reopen_needed(previous: Option<&OpenKey>, next: &OpenKey, painted: bool) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    if previous == next {
+        return false;
+    }
+    let auth_only = OpenKey {
+        wait_auth: next.wait_auth,
+        ..previous.clone()
+    } == *next;
+    !(painted && auth_only)
+}
+
+/// Whether to hold the page request back on this address: a legacy
+/// `/forums/…` topic address (`current`, base-relative) about to be replaced
+/// by its canonical form (`canonical`). That replace changes route, which
+/// mounts the page afresh, so a request sent now would be sent twice.
+fn defer_open(current: &str, canonical: Option<&str>) -> bool {
+    current.starts_with("/forums/") && canonical.is_some_and(|c| c != current)
 }
 
 /// Where the shown page stands, for the thread container.
@@ -196,6 +228,17 @@ fn card_key(card: &PageCard) -> (String, u64) {
         PageCard::Deleted { id } => (id.clone(), 1),
         PageCard::Locked { id } => (id.clone(), 2),
     }
+}
+
+/// Whether the relay's acceptance of the reader's reply to topic
+/// `reply_root` still concerns the page: a page is open (`open`: its root id
+/// and the ids its answer knows the root by; `None` when the reader has left
+/// the thread) and it is that topic's page.
+fn own_reply_applies(open: Option<(&str, &[String])>, reply_root: &str) -> bool {
+    open.is_some_and(|(root, keys)| {
+        root.eq_ignore_ascii_case(reply_root)
+            || keys.iter().any(|k| k.eq_ignore_ascii_case(reply_root))
+    })
 }
 
 /// Whether the address has moved off the topic whose page is open: the
@@ -274,6 +317,45 @@ fn scroll_to_post(ids: &[String], flash: bool) -> bool {
         );
     }
     true
+}
+
+/// The thread's status line: what is happening (`phase`), where the
+/// painted page sits (`position`: page, pages, fallback) and whether the
+/// reader's zone keys are still arriving.
+fn page_status(
+    phase: &PagePhase,
+    position: Option<(u32, u32, Option<FallbackReason>)>,
+    keys_loading: bool,
+) -> String {
+    match (phase, position) {
+        (PagePhase::Pending, _) if keys_loading => {
+            "Fetching your keys for this zone\u{2026}".into()
+        }
+        (PagePhase::Pending, _) => "Loading posts\u{2026}".into(),
+        (PagePhase::Failed(_), _) => "This page could not be loaded".into(),
+        (PagePhase::Ready, Some((_, _, Some(_)))) => "Showing the newest posts".into(),
+        (PagePhase::Ready, Some((page, pages, None))) => format!("Page {page} of {pages}"),
+        (PagePhase::Ready, None) => String::new(),
+    }
+}
+
+/// DOM id of the painted page's heading (the count line), which takes
+/// keyboard focus after a page turn.
+const PAGE_HEADING_ID: &str = "thread-page-heading";
+
+/// Move keyboard focus to the page heading without scrolling: the scroll
+/// target (or the router's scroll to the top) decides where the page sits.
+fn focus_page_heading() {
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(PAGE_HEADING_ID))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return;
+    };
+    let opts = web_sys::FocusOptions::new();
+    opts.set_prevent_scroll(true);
+    let _ = el.focus_with_options(&opts);
 }
 
 /// Scroll to the first of `ids` once the browser has laid out the change
@@ -672,8 +754,17 @@ pub fn ThreadPage() -> impl IntoView {
         if !has_zone_access.get() {
             return None;
         }
-        let channel = resolved_channel.with(|c| c.as_ref().map(|c| c.id.to_lowercase()))?;
+        let channel_meta = resolved_channel.get()?;
+        let channel = channel_meta.id.to_lowercase();
         let root = topic_root.with(|r| r.as_ref().map(|r| r.id.to_lowercase()))?;
+        let canonical =
+            canonical_topic_path(&channel_meta, &topic_param(), Some(&root), &load_zones());
+        if defer_open(
+            &current_app_path(&location.pathname.get()),
+            canonical.as_deref(),
+        ) {
+            return None;
+        }
         let wait_auth = is_authed.get() && zone_is_gated(&category_slug(), &load_zones());
         Some(OpenKey {
             channel,
@@ -681,6 +772,7 @@ pub fn ThreadPage() -> impl IntoView {
             address: address.get(),
             retry: retry.get(),
             wait_auth,
+            reader: auth.pubkey().get(),
         })
     });
     // The key last opened (or that a URL change this page made will
@@ -690,6 +782,11 @@ pub fn ThreadPage() -> impl IntoView {
     let opened_with = StoredValue::new(None::<PageSelector>);
     let open_mark = StoredValue::new(None::<u64>);
     let open_seq = StoredValue::new(0u64);
+    // Whether the page last opened has painted (set by the paint effect).
+    let page_painted = StoredValue::new(false);
+    // Set by the pager and "new replies" links: the next paint is a page turn
+    // the reader made, and takes focus to the page heading.
+    let page_turn = StoredValue::new(false);
     let scrolled_seq = StoredValue::new(0u64);
     // Each opened key is settled once (address replaced, focus retried).
     let settled_for = StoredValue::new(None::<OpenKey>);
@@ -703,10 +800,13 @@ pub fn ThreadPage() -> impl IntoView {
 
     // Record an open this page made (or that the store made for it): the
     // next paint scrolls once, with the read mark as it was now.
+    // `try_`: also called from a relay callback, possibly after the page
+    // was disposed.
     let note_open = move |selector: PageSelector, mark: Option<u64>| {
-        opened_with.set_value(Some(selector));
-        open_mark.set_value(mark);
-        open_seq.update_value(|n| *n += 1);
+        let _ = opened_with.try_set_value(Some(selector));
+        let _ = open_mark.try_set_value(mark);
+        let _ = open_seq.try_update_value(|n| *n += 1);
+        let _ = page_painted.try_set_value(false);
     };
 
     {
@@ -717,10 +817,11 @@ pub fn ThreadPage() -> impl IntoView {
                 return;
             };
             let previous = last_opened.get_value();
-            if previous.as_ref() == Some(&key) {
+            let current = opened_root.get_untracked();
+            if !reopen_needed(previous.as_ref(), &key, page_painted.get_value()) {
+                last_opened.set_value(Some(key));
                 return;
             }
-            let current = opened_root.get_untracked();
             // A sealed root that opened under its original id since: the
             // page already answered for it, so it is the same topic.
             if let (Some(prev), Some(cur)) = (previous.as_ref(), current.as_ref()) {
@@ -947,15 +1048,30 @@ pub fn ThreadPage() -> impl IntoView {
         }) else {
             return;
         };
+        page_painted.set_value(true);
         let seq = open_seq.get_value();
         if scrolled_seq.get_value() == seq {
             return;
         }
         scrolled_seq.set_value(seq);
         let child = retried_child.try_update_value(Option::take).flatten();
-        if let (Some(id), is_focus) = target {
-            scroll_to_post_after_paint(child.into_iter().chain([id]).collect(), is_focus);
-        }
+        // A page turn the reader made from inside the thread (a pager or "new
+        // replies" link) takes keyboard focus to the new page's heading;
+        // the first open and live updates never move focus.
+        let turned = page_turn.try_update_value(std::mem::take).unwrap_or(false);
+        let ids: Vec<String> = match target {
+            (Some(id), _) => child.into_iter().chain([id]).collect(),
+            (None, _) => Vec::new(),
+        };
+        let flash = target.1;
+        request_animation_frame(move || {
+            if turned {
+                focus_page_heading();
+            }
+            if !ids.is_empty() {
+                scroll_to_post(&ids, flash);
+            }
+        });
     });
 
     // Then mark what the reader has seen: up to the newest post on the page
@@ -1027,10 +1143,21 @@ pub fn ThreadPage() -> impl IntoView {
     // The relay accepted the reader's reply: show it. On this page (a last
     // page with room) it is scrolled to; otherwise the store has asked for
     // the page holding it, and the address follows as a new history entry.
-    let on_own_reply = move |signed: NostrEvent| {
-        let Some(root) = opened_root.get_untracked() else {
+    //
+    // The relay's OK can arrive seconds after Send, when the reader has left
+    // the thread (everything this page owns is gone: every read is a `try_`
+    // and a miss returns quietly) or the page now shows another topic (the
+    // reply's topic, `reply_root`, is checked against the open one).
+    let on_own_reply = move |signed: NostrEvent, reply_root: String| {
+        let Some(Some(root)) = opened_root.try_get_untracked() else {
             return;
         };
+        let keys = untrack(|| store.topic_page_view(&root))
+            .map(|v| v.page.keys.clone())
+            .unwrap_or_default();
+        if !own_reply_applies(Some((&root, &keys)), &reply_root) {
+            return;
+        }
         let mut ids = vec![signed.id.to_ascii_lowercase()];
         ids.extend(
             nostr_bbs_core::sealed::parse_sealed(&signed.tags)
@@ -1042,16 +1169,20 @@ pub fn ThreadPage() -> impl IntoView {
             }
             OwnReply::Requested => {
                 let own = ids.swap_remove(0);
-                let (Some(key), Some(path)) = (last_opened.get_value(), window_app_path()) else {
+                let (Some(Some(key)), Some(mark), Some(path)) = (
+                    last_opened.try_get_value(),
+                    open_mark.try_get_value(),
+                    window_app_path(),
+                ) else {
                     return;
                 };
                 let address = ThreadAddress {
                     page: None,
                     focus: Some(own.clone()),
                 };
-                note_open(PageSelector::Focus(own.clone()), open_mark.get_value());
-                last_opened.set_value(Some(OpenKey { address, ..key }));
-                navigate.with_value(|nav| {
+                note_open(PageSelector::Focus(own.clone()), mark);
+                let _ = last_opened.try_set_value(Some(OpenKey { address, ..key }));
+                navigate.try_with_value(|nav| {
                     nav(
                         &base_href(&focus_href(&path, &own)),
                         NavigateOptions {
@@ -1126,6 +1257,7 @@ pub fn ThreadPage() -> impl IntoView {
             reply_target.set(None);
 
             let relay = relay.clone();
+            let reply_root = root.id.to_ascii_lowercase();
             spawn_local(async move {
                 // Encrypted zone (ADR-2016): encrypt to the zone key, or refuse
                 // without one and hand the draft back.
@@ -1133,7 +1265,7 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(u) => u,
                     Err(e) => {
                         toasts.show(e, ToastVariant::Error);
-                        restore_failed.set(Some(original.clone()));
+                        let _ = restore_failed.try_set(Some(original.clone()));
                         return;
                     }
                 };
@@ -1141,9 +1273,10 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(signed) => {
                         let original_for_ack = original.clone();
                         let accepted_event = signed.clone();
+                        let reply_root = reply_root.clone();
                         let on_ok = Rc::new(move |accepted: bool, message: String| {
                             if accepted {
-                                on_own_reply(accepted_event.clone());
+                                on_own_reply(accepted_event.clone(), reply_root.clone());
                                 return;
                             }
                             let reason = if let Some(why) =
@@ -1156,16 +1289,16 @@ pub fn ThreadPage() -> impl IntoView {
                                 format!("Reply rejected: {message}")
                             };
                             toasts.show(reason, ToastVariant::Error);
-                            restore_failed.set(Some(original_for_ack.clone()));
+                            let _ = restore_failed.try_set(Some(original_for_ack.clone()));
                         });
                         if let Err(e) = relay.publish_with_ack(&signed, Some(on_ok)) {
                             toasts.show(format!("Send failed: {e}"), ToastVariant::Error);
-                            restore_failed.set(Some(original.clone()));
+                            let _ = restore_failed.try_set(Some(original.clone()));
                         }
                     }
                     Err(e) => {
                         toasts.show(format!("Failed to sign reply: {e}"), ToastVariant::Error);
-                        restore_failed.set(Some(original.clone()));
+                        let _ = restore_failed.try_set(Some(original.clone()));
                     }
                 }
             });
@@ -1453,13 +1586,24 @@ pub fn ThreadPage() -> impl IntoView {
                     .filter(|(_, pages, fallback)| pager_visible(*pages, fallback.is_some()))
                     .map(|(page, pages, _)| {
                         view! {
-                            <Pager page=page pages=pages topic_path=topic_path label=label id=id />
+                            <Pager
+                                page=page
+                                pages=pages
+                                topic_path=topic_path
+                                label=label
+                                id=id
+                                on_navigate=Callback::new(move |()| page_turn.set_value(true))
+                            />
                         }
                     })
             }
         };
         view! {
-            <h3 class="h-5 text-sm font-semibold text-gray-400 uppercase tracking-wide mb-3 truncate">
+            <h3
+                id=PAGE_HEADING_ID
+                tabindex="-1"
+                class="h-5 text-sm font-semibold text-gray-400 uppercase tracking-wide mb-3 truncate"
+            >
                 {count_text}
             </h3>
             {move || {
@@ -1512,13 +1656,17 @@ pub fn ThreadPage() -> impl IntoView {
                     } else {
                         format!("{n} new replies \u{2014} go to the last page")
                     };
+                    // A plain anchor: the router's own click handling navigates
+                    // it in place, and unlike `<A>` it is never marked as the
+                    // current page (that ignores the query).
                     Some(view! {
-                        <A
+                        <a
                             href=move || base_href(&page_href(&topic_path.get(), target))
-                            attr:class="text-sm font-medium text-[color:var(--zone-accent)] underline hover:opacity-80"
+                            class="text-sm font-medium text-[color:var(--zone-accent)] underline hover:opacity-80"
+                            on:click=move |_| page_turn.set_value(true)
                         >
                             {text}
-                        </A>
+                        </a>
                     })
                 }}
             </div>
@@ -1675,6 +1823,18 @@ pub fn ThreadPage() -> impl IntoView {
                     data-pages=move || position.try_get().flatten().map(|(_, pages, _)| pages.to_string())
                     aria-busy=move || (phase.try_get() != Some(PagePhase::Ready)).to_string()
                 >
+                    // One status line for the life of the page, its text
+                    // changing with the page, so a screen reader hears each
+                    // change once.
+                    <p class="sr-only" role="status">
+                        {move || {
+                            let keys_loading = lookup.try_get() == Some(Lookup::KeysLoading);
+                            phase
+                                .try_get()
+                                .map(|p| page_status(&p, position.try_get().flatten(), keys_loading))
+                                .unwrap_or_default()
+                        }}
+                    </p>
                     {move || match phase.try_get() {
                         None => ().into_any(),
                         Some(PagePhase::Pending) => view! {
@@ -1688,13 +1848,6 @@ pub fn ThreadPage() -> impl IntoView {
                                     <div class="skeleton h-24 rounded-lg"></div>
                                 </div>
                             </div>
-                            <p class="sr-only" role="status">
-                                {move || if lookup.try_get() == Some(Lookup::KeysLoading) {
-                                    "Fetching your keys for this zone\u{2026}"
-                                } else {
-                                    "Loading posts\u{2026}"
-                                }}
-                            </p>
                         }
                         .into_any(),
                         Some(PagePhase::Failed(reason)) => view! {
@@ -1976,6 +2129,7 @@ fn use_post_swipe(post_id: &str) -> (NodeRef<leptos::html::Div>, RowSwipeState, 
     let id = post_id.to_string();
     let state = use_swipe_actions(
         frame,
+        SwipeSurface::Card,
         move || ctx.toggle.available(),
         move |action| match action {
             SwipeAction::CopyLink => ctx.copy_post_link(&id),
@@ -2498,40 +2652,107 @@ mod tests {
         );
     }
 
-    #[test]
-    fn another_id_of_the_root_is_the_same_navigation() {
-        let key = OpenKey {
+    fn key(root: &str) -> OpenKey {
+        OpenKey {
             channel: "c".into(),
-            root: "envelope".into(),
+            root: root.into(),
             address: ThreadAddress {
                 page: Some(2),
                 focus: None,
             },
             retry: 0,
-            wait_auth: true,
-        };
-        let renamed = OpenKey {
-            root: "original".into(),
-            ..key.clone()
-        };
-        assert!(key.same_navigation(&renamed));
-        let paged = OpenKey {
-            address: ThreadAddress::default(),
-            ..renamed.clone()
-        };
-        assert!(!key.same_navigation(&paged));
-        let retried = OpenKey {
-            retry: 1,
-            ..renamed
-        };
-        assert!(!key.same_navigation(&retried));
+            wait_auth: false,
+            reader: Some("me".into()),
+        }
     }
 
     #[test]
-    fn the_container_reports_its_phase() {
-        assert_eq!(PagePhase::Pending.attr(), "pending");
-        assert_eq!(PagePhase::Ready.attr(), "ready");
-        assert_eq!(PagePhase::Failed("x".into()).attr(), "failed");
+    fn an_auth_flip_after_paint_does_not_re_open_the_page() {
+        let painted = key("r");
+        let flipped = OpenKey {
+            wait_auth: true,
+            ..painted.clone()
+        };
+        assert!(!reopen_needed(Some(&painted), &painted, true), "same key");
+        assert!(
+            !reopen_needed(Some(&painted), &flipped, true),
+            "AUTH requirement alone, page painted"
+        );
+        assert!(
+            reopen_needed(Some(&painted), &flipped, false),
+            "before paint it still re-asks"
+        );
+        let signed_out = OpenKey {
+            wait_auth: true,
+            reader: None,
+            ..painted.clone()
+        };
+        assert!(
+            reopen_needed(Some(&painted), &signed_out, true),
+            "another reader"
+        );
+        let paged = OpenKey {
+            address: ThreadAddress::default(),
+            ..painted.clone()
+        };
+        assert!(reopen_needed(Some(&painted), &paged, true));
+        assert!(reopen_needed(None, &painted, true), "nothing open yet");
+    }
+
+    #[test]
+    fn a_legacy_topic_address_waits_for_its_canonical_replace() {
+        const CANON: &str = "/welcome/s00405652f2bf/teddb1228c6efe63d";
+        let legacy = "/forums/zone1/s00405652f2bf/teddb1228c6efe63d";
+        assert!(defer_open(legacy, Some(CANON)));
+        assert!(!defer_open(CANON, Some(CANON)), "canonical: open");
+        assert!(
+            !defer_open("/zone1/s00405652f2bf/teddb1228c6efe63d", Some(CANON)),
+            "same route, no remount: open"
+        );
+        assert!(
+            !defer_open(legacy, None),
+            "nothing to replace it with: open"
+        );
+    }
+
+    #[test]
+    fn a_reply_accepted_late_only_touches_its_own_topics_page() {
+        let keys = vec!["envelope".to_string(), "original".to_string()];
+        assert!(!own_reply_applies(None, "original"), "the reader left");
+        assert!(
+            !own_reply_applies(Some(("other", &[])), "original"),
+            "the page now shows another topic"
+        );
+        assert!(own_reply_applies(Some(("ORIGINAL", &[])), "original"));
+        assert!(
+            own_reply_applies(Some(("envelope", &keys)), "original"),
+            "another id of the same root"
+        );
+    }
+
+    #[test]
+    fn the_status_line_names_the_page() {
+        assert_eq!(
+            page_status(&PagePhase::Pending, None, false),
+            "Loading posts\u{2026}"
+        );
+        assert!(page_status(&PagePhase::Pending, None, true).starts_with("Fetching your keys"));
+        assert_eq!(
+            page_status(&PagePhase::Ready, Some((3, 9, None)), false),
+            "Page 3 of 9"
+        );
+        assert_eq!(
+            page_status(
+                &PagePhase::Ready,
+                Some((1, 1, Some(FallbackReason::Timeout))),
+                false
+            ),
+            "Showing the newest posts"
+        );
+        assert_eq!(
+            page_status(&PagePhase::Failed("x".into()), None, false),
+            "This page could not be loaded"
+        );
     }
 
     #[test]

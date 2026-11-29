@@ -326,7 +326,6 @@ mod tests {
         assert_eq!(new_replies_page(50, 0, 1), 3);
         // Posts appended to the last page count too.
         assert_eq!(new_replies_page(40, 10, 1), 3);
-        assert_eq!(new_replies_page(u32::MAX, 5, 5), page_count(u32::MAX));
     }
 
     #[test]

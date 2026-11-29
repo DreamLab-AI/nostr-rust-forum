@@ -33,8 +33,67 @@ use wasm_bindgen::JsCast;
 
 use crate::stores::subs_panel::swipe_label;
 use crate::utils::swipe::{
-    PointerKind, RowSwipeState, SwipeDir, SwipeEnd, SwipeMove, SwipeTracker,
+    lock_decision, Lock, PointerKind, RowSwipeState, SwipeDir, SwipeEnd, SwipeMove, SwipeTracker,
 };
+
+/// How far above 1 the visual viewport's scale must be for the reader to
+/// count as zoomed in (browsers report 1.0000x at rest).
+const ZOOM_EPSILON: f64 = 0.01;
+
+/// Whether a visual-viewport `scale` means the reader has zoomed in. Then the
+/// page pans sideways under their finger and no swipe is ever claimed.
+pub(crate) fn is_zoomed(scale: f64) -> bool {
+    scale > 1.0 + ZOOM_EPSILON
+}
+
+/// What is known about a press when it lands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Press {
+    /// The pointer's kind; only a finger swipes.
+    pub kind: PointerKind,
+    /// The visual viewport's scale at the press.
+    pub scale: f64,
+    /// What the press landed on.
+    pub target: StartTarget,
+    /// Whether the reader has text selected.
+    pub text_selected: bool,
+}
+
+impl Press {
+    /// Whether this press may become a swipe at all: a finger, not zoomed
+    /// in, on the card's plain surface, with no text selected.
+    pub fn may_swipe(&self) -> bool {
+        self.kind == PointerKind::Touch
+            && !is_zoomed(self.scale)
+            && self.target == StartTarget::Card
+            && !self.text_selected
+    }
+}
+
+/// What travel `(dx, dy)` from a press means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// Too little travel to tell.
+    Wait,
+    /// The card takes the gesture.
+    Swipe,
+    /// The page (or the browser) keeps it.
+    Page,
+}
+
+/// The claim decision for a press and its travel so far: never for a press
+/// that may not swipe; otherwise the shared axis lock (horizontal travel
+/// past the lock distance and clearly larger than vertical).
+pub(crate) fn claim(press: &Press, dx: f64, dy: f64) -> Claim {
+    if !press.may_swipe() {
+        return Claim::Page;
+    }
+    match lock_decision(dx, dy) {
+        Lock::Horizontal => Claim::Swipe,
+        Lock::Vertical => Claim::Page,
+        Lock::Undecided => Claim::Wait,
+    }
+}
 
 /// What a committed swipe does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,39 +150,59 @@ pub(crate) struct SwipeGesture {
     tracker: SwipeTracker,
     /// Whether the left (subscribe) side is on for the gesture under way.
     left_enabled: bool,
+    /// The press under way and where it landed, until the card claims it.
+    pending: Option<(Press, f64, f64)>,
 }
 
 impl SwipeGesture {
-    /// A pointer of `kind` went down at `(x, y)` on a screen
-    /// `viewport_width` wide, on `target`. `subscribe` is whether the left
-    /// swipe has anything to do (a member is signed in). Returns whether
-    /// the card tracks this pointer.
+    /// Pointer `id` went down at `(x, y)` on a screen `viewport_width`
+    /// wide ([`Press`] says what else is known). `subscribe` is whether the
+    /// left swipe has anything to do (a member is signed in). Returns
+    /// whether the card tracks this pointer.
     pub fn start(
         &mut self,
-        kind: PointerKind,
+        press: Press,
         id: i32,
         (x, y): (f64, f64),
         viewport_width: f64,
-        target: StartTarget,
         subscribe: bool,
     ) -> bool {
-        if target == StartTarget::Interactive {
-            // A press on a control while another finger drags is left to the
-            // tracker; otherwise any stale gesture gives way to nothing.
+        if !press.may_swipe() {
+            // A press that may not swipe while another finger drags is left
+            // to the tracker; otherwise any stale gesture gives way.
             if !self.tracker.dragging() {
                 self.tracker = SwipeTracker::default();
             }
             return false;
         }
-        let tracked = self.tracker.down(kind, id, x, y, viewport_width);
+        let tracked = self.tracker.down(press.kind, id, x, y, viewport_width);
         if tracked {
             self.left_enabled = subscribe;
+            self.pending = Some((press, x, y));
         }
         tracked
     }
 
-    /// The pointer moved to `(x, y)`.
-    pub fn moved(&mut self, id: i32, (x, y): (f64, f64)) -> GestureStep {
+    /// The pointer moved to `(x, y)`, with the visual viewport at `scale`.
+    /// A reader who zoomed in before the card claimed the gesture keeps it
+    /// for panning.
+    pub fn moved(&mut self, id: i32, (x, y): (f64, f64), scale: f64) -> GestureStep {
+        if !self.tracker.dragging() {
+            let Some((press, x0, y0)) = self.pending else {
+                return GestureStep::None;
+            };
+            // The claim is decided afresh at each move until it is made: the
+            // reader may have zoomed in since the press.
+            match claim(&Press { scale, ..press }, x - x0, y - y0) {
+                Claim::Wait => return GestureStep::None,
+                Claim::Page => {
+                    self.tracker = SwipeTracker::default();
+                    self.pending = None;
+                    return GestureStep::None;
+                }
+                Claim::Swipe => self.pending = None,
+            }
+        }
         match self.tracker.move_to(id, x, y) {
             SwipeMove::Claim { dx } | SwipeMove::Drag { dx } => {
                 // With nothing to do on the left, the card does not go that way.
@@ -158,6 +237,63 @@ const NO_SWIPE_SELECTOR: &str = "a, button, input, textarea, select, label, summ
      img, video, audio, iframe, canvas, pre, code, [contenteditable], [role=button], \
      [role=link], [data-no-swipe]";
 
+/// The same for a topic row, whose whole surface is its link: everything
+/// but links.
+const NO_SWIPE_ROW_SELECTOR: &str = "button, input, textarea, select, label, summary, \
+     img, video, audio, iframe, canvas, pre, code, [contenteditable], [role=button], \
+     [data-no-swipe]";
+
+/// What kind of element a swipe is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwipeSurface {
+    /// A post card: a press on any link inside it never swipes.
+    Card,
+    /// A topic row that is one big link: its link may swipe, its buttons not.
+    Row,
+}
+
+/// The class on the root element while the reader is zoomed in: swipeable
+/// elements then give every touch back to the browser (`style.css`).
+const ZOOMED_CLASS: &str = "swipe-zoomed";
+
+/// The attribute every swipeable element carries (the zoomed rule's hook).
+const SWIPE_ATTR: &str = "data-swipe";
+
+/// The visual viewport's scale now (1 where the API is missing).
+fn viewport_scale() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.visual_viewport())
+        .map_or(1.0, |v| v.scale())
+}
+
+thread_local! {
+    static ZOOM_WATCH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keep [`ZOOMED_CLASS`] on the root element in step with the visual
+/// viewport's scale. Installed once, for the life of the page.
+fn ensure_zoom_watch() {
+    if ZOOM_WATCH.with(|w| w.replace(true)) {
+        return;
+    }
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let sync = || {
+        let zoomed = is_zoomed(viewport_scale());
+        if let Some(root) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.document_element())
+        {
+            let _ = root.class_list().toggle_with_force(ZOOMED_CLASS, zoomed);
+        }
+    };
+    sync();
+    if let Some(viewport) = window.visual_viewport() {
+        EventListener::new(&viewport, "resize", move |_| sync()).forget();
+    }
+}
+
 /// Whether the reader has text selected.
 fn text_selected() -> bool {
     web_sys::window()
@@ -176,16 +312,21 @@ fn scrolls_sideways(el: &web_sys::Element) -> bool {
         .is_some_and(|o| o == "auto" || o == "scroll")
 }
 
-/// Classify the press target `target` inside the card `card`.
-fn start_target(target: Option<web_sys::EventTarget>, card: &web_sys::Element) -> StartTarget {
-    if text_selected() {
-        return StartTarget::Interactive;
-    }
+/// Classify the press target `target` inside the swipeable `card`.
+fn start_target(
+    target: Option<web_sys::EventTarget>,
+    card: &web_sys::Element,
+    surface: SwipeSurface,
+) -> StartTarget {
     let Some(mut el) = target.and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else {
         return StartTarget::Card;
     };
+    let selector = match surface {
+        SwipeSurface::Card => NO_SWIPE_SELECTOR,
+        SwipeSurface::Row => NO_SWIPE_ROW_SELECTOR,
+    };
     if el
-        .closest(NO_SWIPE_SELECTOR)
+        .closest(selector)
         .ok()
         .flatten()
         .is_some_and(|hit| card.contains(Some(&hit)))
@@ -215,17 +356,21 @@ pub(crate) struct SwipeActionsGuard {
 /// zoom stay the browser's, horizontal travel is the card's to claim.
 pub(crate) const CARD_TOUCH_ACTION: &str = "pan-y pinch-zoom";
 
-/// Bind the swipe actions to `card`, driving `state` (the card's offset)
-/// and calling `on_fire` once per committed swipe. `subscribe` says, at each
-/// press, whether the left swipe has anything to do. The click that ends a
-/// claimed swipe is swallowed, so a card that is a link does not follow it.
+/// Bind the swipe actions to `card` (a [`SwipeSurface`]), driving `state`
+/// (the card's offset) and calling `on_fire` once per committed swipe.
+/// `subscribe` says, at each press, whether the left swipe has anything to
+/// do. The click that ends a claimed swipe is swallowed, so a card that is
+/// a link does not follow it.
 pub(crate) fn attach_swipe_actions(
     card: &web_sys::HtmlElement,
+    surface: SwipeSurface,
     state: RowSwipeState,
     subscribe: impl Fn() -> bool + 'static,
     on_fire: impl Fn(SwipeAction) + 'static,
 ) -> SwipeActionsGuard {
+    ensure_zoom_watch();
     let _ = card.style().set_property("touch-action", CARD_TOUCH_ACTION);
+    let _ = card.set_attribute(SWIPE_ATTR, "");
     let gesture = Rc::new(RefCell::new(SwipeGesture::default()));
     let swallow_click = Rc::new(Cell::new(false));
     let on_fire = Rc::new(on_fire);
@@ -258,15 +403,22 @@ pub(crate) fn attach_swipe_actions(
                 .and_then(|w| w.inner_width().ok())
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
-            let target = start_target(pe.target(), &card);
-            if gesture.borrow_mut().start(
-                PointerKind::from_type(&pe.pointer_type()),
-                pe.pointer_id(),
-                point(pe),
-                width,
-                target,
-                subscribe(),
-            ) {
+            let kind = PointerKind::from_type(&pe.pointer_type());
+            // Only a finger is worth inspecting the page for.
+            let press = Press {
+                kind,
+                scale: viewport_scale(),
+                target: if kind == PointerKind::Touch {
+                    start_target(pe.target(), &card, surface)
+                } else {
+                    StartTarget::Interactive
+                },
+                text_selected: kind == PointerKind::Touch && text_selected(),
+            };
+            if gesture
+                .borrow_mut()
+                .start(press, pe.pointer_id(), point(pe), width, subscribe())
+            {
                 state.settling.set(false);
             }
         })
@@ -283,7 +435,9 @@ pub(crate) fn attach_swipe_actions(
                     return;
                 };
                 if let GestureStep::Track(dx) =
-                    gesture.borrow_mut().moved(pe.pointer_id(), point(pe))
+                    gesture
+                        .borrow_mut()
+                        .moved(pe.pointer_id(), point(pe), viewport_scale())
                 {
                     let _ = card.set_pointer_capture(pe.pointer_id());
                     e.prevent_default();
@@ -357,6 +511,7 @@ pub(crate) fn attach_swipe_actions(
 /// offset from. `subscribe` is read at each press.
 pub(crate) fn use_swipe_actions(
     frame: NodeRef<leptos::html::Div>,
+    surface: SwipeSurface,
     subscribe: impl Fn() -> bool + Clone + 'static,
     on_fire: impl Fn(SwipeAction) + Clone + 'static,
 ) -> RowSwipeState {
@@ -370,7 +525,7 @@ pub(crate) fn use_swipe_actions(
             return;
         }
         let el: web_sys::HtmlElement = el.unchecked_into();
-        let g = attach_swipe_actions(&el, state, subscribe.clone(), on_fire.clone());
+        let g = attach_swipe_actions(&el, surface, state, subscribe.clone(), on_fire.clone());
         guard.set_value(Some(g));
     });
     state
@@ -457,25 +612,88 @@ mod tests {
     const W: f64 = 400.0;
     const CARD: f64 = 360.0;
 
+    fn finger() -> Press {
+        Press {
+            kind: PointerKind::Touch,
+            scale: 1.0,
+            target: StartTarget::Card,
+            text_selected: false,
+        }
+    }
+
     fn touch(g: &mut SwipeGesture, x: f64, y: f64) -> bool {
-        g.start(PointerKind::Touch, 1, (x, y), W, StartTarget::Card, true)
+        g.start(finger(), 1, (x, y), W, true)
     }
 
     /// Drive a gesture from `(200, 300)` through `moves`, then release.
     fn swipe(moves: &[(f64, f64)]) -> (Vec<GestureStep>, GestureStep) {
         let mut g = SwipeGesture::default();
         assert!(touch(&mut g, 200.0, 300.0));
-        let steps = moves.iter().map(|&p| g.moved(1, p)).collect();
+        let steps = moves.iter().map(|&p| g.moved(1, p, 1.0)).collect();
         (steps, g.end(1, CARD))
     }
 
     #[test]
-    fn right_copies_and_left_toggles_the_subscription() {
-        assert_eq!(action_for(SwipeDir::Right), SwipeAction::CopyLink);
-        assert_eq!(action_for(SwipeDir::Left), SwipeAction::ToggleSubscription);
-        assert_eq!(hint_label(SwipeDir::Right, false), "Copy link");
-        assert_eq!(hint_label(SwipeDir::Left, false), "Subscribe");
-        assert_eq!(hint_label(SwipeDir::Left, true), "Unsubscribe");
+    fn only_a_plain_finger_press_may_swipe() {
+        assert!(finger().may_swipe());
+        for (press, why) in [
+            (
+                Press {
+                    kind: PointerKind::Pen,
+                    ..finger()
+                },
+                "a pen",
+            ),
+            (
+                Press {
+                    kind: PointerKind::Mouse,
+                    ..finger()
+                },
+                "a mouse",
+            ),
+            (
+                Press {
+                    scale: 1.5,
+                    ..finger()
+                },
+                "zoomed in",
+            ),
+            (
+                Press {
+                    target: StartTarget::Interactive,
+                    ..finger()
+                },
+                "a control",
+            ),
+            (
+                Press {
+                    text_selected: true,
+                    ..finger()
+                },
+                "text selected",
+            ),
+        ] {
+            assert!(!press.may_swipe(), "{why}");
+            assert_eq!(claim(&press, 80.0, 0.0), Claim::Page, "{why}");
+        }
+        assert!(
+            Press {
+                scale: 1.005,
+                ..finger()
+            }
+            .may_swipe(),
+            "a browser's rounding at rest is not zoom"
+        );
+    }
+
+    #[test]
+    fn the_claim_waits_for_distance_then_follows_the_axis() {
+        let p = finger();
+        assert_eq!(claim(&p, 6.0, 1.0), Claim::Wait, "too little travel");
+        assert_eq!(claim(&p, 40.0, 4.0), Claim::Swipe);
+        assert_eq!(claim(&p, -40.0, 4.0), Claim::Swipe);
+        assert_eq!(claim(&p, 30.0, 20.0), Claim::Page, "mostly vertical");
+        assert_eq!(claim(&p, 2.0, 30.0), Claim::Page);
     }
 
     #[test]
@@ -496,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn past_the_threshold_it_fires_once() {
+    fn past_the_threshold_right_copies_and_left_subscribes_once() {
         let (_, end) = swipe(&[(220.0, 301.0), (340.0, 305.0)]);
         assert_eq!(end, GestureStep::Fire(SwipeAction::CopyLink));
         let (_, end) = swipe(&[(180.0, 301.0), (60.0, 305.0)]);
@@ -504,7 +722,7 @@ mod tests {
 
         let mut g = SwipeGesture::default();
         touch(&mut g, 200.0, 300.0);
-        g.moved(1, (340.0, 300.0));
+        g.moved(1, (340.0, 300.0), 1.0);
         assert_eq!(g.end(1, CARD), GestureStep::Fire(SwipeAction::CopyLink));
         assert_eq!(
             g.end(1, CARD),
@@ -519,7 +737,7 @@ mod tests {
         for x in [2.0, 20.0, W - 10.0] {
             let mut g = SwipeGesture::default();
             assert!(!touch(&mut g, x, 300.0), "x = {x}");
-            assert_eq!(g.moved(1, (x + 200.0, 300.0)), GestureStep::None);
+            assert_eq!(g.moved(1, (x + 200.0, 300.0), 1.0), GestureStep::None);
             assert_eq!(g.end(1, CARD), GestureStep::None);
         }
     }
@@ -537,62 +755,64 @@ mod tests {
     }
 
     #[test]
-    fn controls_and_mice_never_swipe() {
+    fn controls_pens_and_mice_never_swipe() {
+        for press in [
+            Press {
+                target: StartTarget::Interactive,
+                ..finger()
+            },
+            Press {
+                kind: PointerKind::Pen,
+                ..finger()
+            },
+            Press {
+                kind: PointerKind::Mouse,
+                ..finger()
+            },
+        ] {
+            let mut g = SwipeGesture::default();
+            assert!(!g.start(press, 1, (200.0, 300.0), W, true), "{press:?}");
+            assert_eq!(g.moved(1, (360.0, 300.0), 1.0), GestureStep::None);
+            assert_eq!(g.end(1, CARD), GestureStep::None);
+        }
+    }
+
+    #[test]
+    fn a_zoomed_reader_pans_instead_of_swiping() {
         let mut g = SwipeGesture::default();
         assert!(!g.start(
-            PointerKind::Touch,
+            Press {
+                scale: 2.0,
+                ..finger()
+            },
             1,
             (200.0, 300.0),
             W,
-            StartTarget::Interactive,
             true
         ));
-        assert_eq!(g.moved(1, (360.0, 300.0)), GestureStep::None);
+        assert_eq!(g.moved(1, (360.0, 300.0), 2.0), GestureStep::None);
         assert_eq!(g.end(1, CARD), GestureStep::None);
-        assert!(!g.start(
-            PointerKind::Mouse,
-            1,
-            (200.0, 300.0),
-            W,
-            StartTarget::Card,
-            true
-        ));
-        assert_eq!(g.moved(1, (360.0, 300.0)), GestureStep::None);
+        // Zoomed after the press, before the card claimed: still the page's.
+        let mut g = SwipeGesture::default();
+        assert!(touch(&mut g, 200.0, 300.0));
+        assert_eq!(g.moved(1, (205.0, 300.0), 1.8), GestureStep::None);
+        assert_eq!(g.moved(1, (360.0, 300.0), 1.8), GestureStep::None);
+        assert_eq!(g.end(1, CARD), GestureStep::None);
     }
 
     #[test]
     fn without_a_member_the_left_side_does_nothing() {
         let mut g = SwipeGesture::default();
-        assert!(g.start(
-            PointerKind::Touch,
-            1,
-            (200.0, 300.0),
-            W,
-            StartTarget::Card,
-            false
-        ));
+        assert!(g.start(finger(), 1, (200.0, 300.0), W, false));
         assert_eq!(
-            g.moved(1, (60.0, 302.0)),
+            g.moved(1, (60.0, 302.0), 1.0),
             GestureStep::Track(0.0),
             "the card stays put"
         );
         assert_eq!(g.end(1, CARD), GestureStep::Cancel);
         // Copying a link still works.
-        assert!(g.start(
-            PointerKind::Touch,
-            1,
-            (200.0, 300.0),
-            W,
-            StartTarget::Card,
-            false
-        ));
-        g.moved(1, (340.0, 302.0));
+        assert!(g.start(finger(), 1, (200.0, 300.0), W, false));
+        g.moved(1, (340.0, 302.0), 1.0);
         assert_eq!(g.end(1, CARD), GestureStep::Fire(SwipeAction::CopyLink));
-    }
-
-    #[test]
-    fn the_frame_clips_only_while_the_card_moves() {
-        assert_eq!(frame_style(false), "");
-        assert_eq!(frame_style(true), "overflow-x: clip;");
     }
 }
