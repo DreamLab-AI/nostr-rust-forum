@@ -112,16 +112,19 @@ pub(crate) const WALK_CAP: u64 = 30_000;
 /// topic is `too-large`.
 pub(crate) const WALK_VISIT_CAP: u64 = 4 * WALK_CAP;
 
-/// Longest `tags` column, in characters, the relay will fetch for one row.
-/// A forum reply's tags are 250 to 500 characters and each mention adds
-/// about 75, so this leaves room for a hundred mentions. Ingest accepts far
-/// more (2,000 tags of 1,024-byte values); a row past this is not fetched,
-/// not counted and not listed, and the walk logs that it skipped it.
-pub(crate) const MAX_TAGS_CHARS: u64 = 8 * 1024;
+/// Longest `tags` column, in characters, the relay will fetch for one row:
+/// the most ingest accepts ([`crate::nip11::MAX_TAGS_SIZE`], in bytes,
+/// which is never fewer than the characters), so no post the relay stores
+/// today is left out. A row stored before that limit with longer tags is
+/// not fetched, not counted and not listed, and the walk logs that it
+/// skipped it.
+pub(crate) const MAX_TAGS_CHARS: u64 = crate::nip11::MAX_TAGS_SIZE as u64;
 
 /// Most characters of tags one topic's walk may fetch across its root
 /// keys, known from the probes before the walk runs. Past it the topic is
-/// `too-large`. [`WALK_CAP`] rows of ordinary replies are about 9 MB.
+/// `too-large`. [`WALK_CAP`] rows of ordinary replies (about 300
+/// characters of tags each) are 9 MB; 768 rows at [`MAX_TAGS_CHARS`] fill
+/// it.
 pub(crate) const WALK_TAGS_CHARS: u64 = 12 * 1024 * 1024;
 
 /// Most root keys one topic is walked under: the root, a sealed root's

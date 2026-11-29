@@ -1211,13 +1211,27 @@ fn a_crafted_row_naming_the_channel_too_is_fetched_but_never_listed() {
 fn a_row_with_oversized_tags_is_not_fetched_not_counted_and_is_logged() {
     let c = db();
     let r = hex(1);
-    let limit = MAX_TAGS_CHARS as usize;
+    // The bound is ingest's own: the largest tags the relay accepts are
+    // fetched, so no post it stores today is skipped.
+    let limit = crate::nip11::MAX_TAGS_SIZE;
+    assert_eq!(MAX_TAGS_CHARS as usize, limit);
+    let largest_accepted = padded_reply(&hex(3), C, &r, 1_020, limit);
+    assert!(!super::super::nip_handlers::tags_too_large(
+        &largest_accepted
+    ));
+    assert!(super::super::nip_handlers::tags_too_large(&padded_reply(
+        &hex(4),
+        C,
+        &r,
+        1_030,
+        limit + 1
+    )));
     store(
         &c,
         &[
             root(&r, C, 1_000),
             reply(&hex(2), C, &r, 1_010),
-            padded_reply(&hex(3), C, &r, 1_020, limit),
+            largest_accepted,
             padded_reply(&hex(4), C, &r, 1_030, limit + 1),
             padded_reply(&hex(5), C, &r, 1_040, 200_000),
         ],
@@ -1362,16 +1376,26 @@ fn every_statement_uses_the_existing_indexes_and_scans_nothing() {
     let c = db();
     let text = |s: &str| Value::Text(s.into());
     let int = Value::Integer;
-    let resolve = plan(&c, RESOLVE_ROOT_SQL, vec![text(C), int(4), int(8_192)]);
+    let resolve = plan(
+        &c,
+        RESOLVE_ROOT_SQL,
+        vec![text(C), int(4), int(MAX_TAGS_CHARS as i64)],
+    );
     let probe = plan(
         &c,
         WALK_PROBE_SQL,
-        vec![text(D), text(C), int(10), int(8_192)],
+        vec![text(D), text(C), int(10), int(MAX_TAGS_CHARS as i64)],
     );
     let walk = plan(
         &c,
         WALK_SQL,
-        vec![text(D), text(C), int(10), int(8_192), int(10)],
+        vec![
+            text(D),
+            text(C),
+            int(10),
+            int(MAX_TAGS_CHARS as i64),
+            int(10),
+        ],
     );
     for p in [&resolve, &probe, &walk] {
         for (_, _, line) in p {
