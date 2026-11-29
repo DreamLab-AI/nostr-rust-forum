@@ -545,15 +545,23 @@ impl AuthStore {
         persistence: KeyPersistence,
     ) -> Result<(), String> {
         self.refuse_while_signing_out()?;
-        // Tolerate a key typed from a sheet in groups ("nsec1 abcd efgh …"):
-        // no valid key contains whitespace.
-        let compact = zeroize::Zeroizing::new(key_input.split_whitespace().collect::<String>());
+        // Tolerate a key typed or transcribed from a sheet: grouped, in
+        // capitals, or with a `nostr:` prefix. See `normalise_typed_key`.
+        let compact = normalise_typed_key(key_input);
         let key_input = compact.as_str();
         let bytes = if key_input.starts_with("nsec1") {
-            decode_nsec(key_input)?
+            decode_nsec(key_input).map_err(|_| typed_nsec_problem(key_input))?
+        } else if key_input.starts_with("npub1") {
+            return Err(
+                "That is your public name (it starts with npub1), not your recovery key. \
+                 The recovery key starts with nsec1."
+                    .to_string(),
+            );
         } else {
             hex::decode(key_input).map_err(|_| {
-                "Invalid key. Paste a 64-char hex key or nsec1... bech32 key.".to_string()
+                "That doesn't look like a recovery key. It starts with nsec1 and is 63 \
+                 characters long (or is 64 characters of 0-9 and a-f)."
+                    .to_string()
             })?
         };
         if bytes.len() != 32 {
@@ -1021,6 +1029,55 @@ impl AuthStore {
     }
 }
 
+// -- Typed-key tolerance ------------------------------------------------------
+
+/// Length of an `nsec1…` key: 5-character prefix, 52 data, 6 checksum.
+const NSEC_LEN: usize = 63;
+
+/// Tidy a key typed by hand or produced by text recognition before decoding.
+///
+/// Drops whitespace and hyphens (a key copied in groups), a leading `nostr:`,
+/// and capitals: an `nsec1…` key is lower case by definition and hex decodes
+/// the same in either case, so lowering never changes which key is meant.
+/// It does not guess at misread characters; the checksum decides.
+fn normalise_typed_key(input: &str) -> zeroize::Zeroizing<String> {
+    let mut compact = zeroize::Zeroizing::new(String::with_capacity(input.len()));
+    for c in input.chars() {
+        if !c.is_whitespace() && c != '-' {
+            compact.extend(c.to_lowercase());
+        }
+    }
+    if let Some(rest) = compact.strip_prefix("nostr:") {
+        return zeroize::Zeroizing::new(rest.to_string());
+    }
+    compact
+}
+
+/// Say what is wrong with an `nsec1…` key that failed to decode, in words a
+/// member can act on. Names a position, never the key's characters.
+fn typed_nsec_problem(key: &str) -> String {
+    let len = key.chars().count();
+    // After `nsec1` only the bech32 alphabet is valid: no `1`, `b`, `i`, `o`.
+    const ALPHABET: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    if let Some(at) = key.chars().skip(5).position(|c| !ALPHABET.contains(c)) {
+        return format!(
+            "Character {} of that key (not counting spaces or dashes) can't be right. After nsec1 a recovery key never \
+             contains 1, b, i or o: the look-alikes are l (lower-case L) and 0 (zero). \
+             Scanning the sheet's QR code avoids typing it.",
+            at + 6
+        );
+    }
+    if len != NSEC_LEN {
+        return format!(
+            "A recovery key is {NSEC_LEN} characters long and that one is {len}. \
+             Check for a missed or doubled character, or scan the sheet's QR code instead."
+        );
+    }
+    "One or more characters in that key are wrong (it fails its built-in check). \
+     Compare it with the sheet again, or scan the sheet's QR code instead."
+        .to_string()
+}
+
 // -- Bech32 nsec decoder ------------------------------------------------------
 
 /// Decode an nsec1... bech32 string to raw 32-byte secret key.
@@ -1236,6 +1293,66 @@ mod tests {
             classify_prior(std::slice::from_ref(&a), true, &a),
             PriorIdentity::Other(None)
         );
+    }
+
+    // ── typed-key tolerance ─────────────────────────────────────────────
+
+    fn test_nsec() -> String {
+        bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("nsec").unwrap(), &[0x42u8; 32])
+            .unwrap()
+    }
+
+    #[test]
+    fn typed_key_in_capitals_groups_or_with_prefix_decodes() {
+        let nsec = test_nsec();
+        assert_eq!(nsec.len(), NSEC_LEN);
+        let grouped: String = nsec
+            .to_uppercase()
+            .as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(" - ");
+        for typed in [
+            nsec.to_uppercase(),
+            format!("Nsec1{}", &nsec[5..]),
+            grouped,
+            format!("nostr:{nsec}"),
+            format!("  {nsec}\n"),
+        ] {
+            let tidy = normalise_typed_key(&typed);
+            assert_eq!(tidy.as_str(), nsec);
+            assert_eq!(decode_nsec(&tidy).unwrap(), vec![0x42u8; 32]);
+        }
+        // Hex in capitals lowers to the same bytes.
+        assert_eq!(normalise_typed_key("AB CD").as_str(), "abcd");
+    }
+
+    #[test]
+    fn typed_nsec_problem_names_the_fault_not_the_key() {
+        let nsec = test_nsec();
+        // A character outside the alphabet: position reported, 1-based.
+        let mut bad: Vec<char> = nsec.chars().collect();
+        bad[9] = 'o';
+        let bad: String = bad.into_iter().collect();
+        let msg = typed_nsec_problem(&bad);
+        assert!(msg.starts_with("Character 10 "), "{msg}");
+        // Too short.
+        let msg = typed_nsec_problem(&nsec[..62]);
+        assert!(
+            msg.contains("63 characters long and that one is 62"),
+            "{msg}"
+        );
+        // Right shape, wrong character: checksum.
+        let mut wrong: Vec<char> = nsec.chars().collect();
+        wrong[20] = if wrong[20] == 'q' { 'p' } else { 'q' };
+        let wrong: String = wrong.into_iter().collect();
+        assert!(decode_nsec(&wrong).is_err());
+        let msg = typed_nsec_problem(&wrong);
+        assert!(msg.contains("fails its built-in check"), "{msg}");
+        for m in [typed_nsec_problem(&bad), typed_nsec_problem(&wrong)] {
+            assert!(!m.contains(&nsec[5..15]));
+        }
     }
 
     // ── decode_nsec ─────────────────────────────────────────────────────
