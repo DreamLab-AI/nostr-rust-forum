@@ -233,9 +233,10 @@ fn TopicRow(
 ) -> impl IntoView {
     let anchor_id = id.clone();
     // Subscribe controls: the bell (any pointer) and the row swipe (touch and
-    // pen). Both act on the same store; neither follows the row's link.
+    // pen; left subscribes, right copies the topic's link). Both act on the
+    // same store; neither follows the row's link.
     let frame = NodeRef::<leptos::html::Div>::new();
-    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel.clone());
+    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel.clone(), href.clone());
     let bell_root = id.clone();
     let strip_root = id.clone();
     // A topic briefly missing from the map (the row is about to go) keeps

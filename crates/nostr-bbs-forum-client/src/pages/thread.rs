@@ -57,14 +57,19 @@ use crate::components::mention_text::{normalise_mention_pubkey, MentionText};
 use crate::components::message_input::MessageInput;
 use crate::components::pager::{pager_visible, Pager};
 use crate::components::reaction_bar::ReactionBar;
+use crate::components::subscriptions_panel::toggle_with_notice;
+use crate::components::swipe_actions::{
+    card_style, copy_link, frame_style, moving, use_swipe_actions, SwipeAction, SwipeHint,
+};
 use crate::components::tip_button::TipControl;
-use crate::components::toast::{use_toasts, ToastVariant};
+use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::components::user_display::use_display_name_memo;
 use crate::relay::RelayConnection;
 use crate::stores::channels::{
     roots_key, topic_key, use_channel_store, ChannelMeta, FallbackReason, OwnReply,
 };
 use crate::stores::read_position::use_read_positions;
+use crate::stores::subs_panel::{toggle_label, SubscribeToggle};
 use crate::stores::topic_read::{read_mark_for, use_topic_read};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, Zone, ZoneVisibility};
@@ -74,6 +79,7 @@ use crate::utils::lookup::{
 };
 use crate::utils::section_url::{canonical_topic_path, find_by_section_slug, section_path};
 use crate::utils::slug_hash::matches_topic_slug;
+use crate::utils::swipe::RowSwipeState;
 use crate::utils::zone_theme::zone_accent_style_cfg;
 
 use crate::topics::pages::post_anchor_id;
@@ -1168,6 +1174,15 @@ pub fn ThreadPage() -> impl IntoView {
     let send_callback = Callback::new(do_send_reply);
     let noop_send = Callback::new(|_: String| {});
 
+    // What the post cards' swipe (and their Link button, and the heading's
+    // subscribe button) act on.
+    provide_context(ThreadSwipe {
+        root: Memo::new(move |_| topic_root.with(|r| r.as_ref().map(|r| r.id.clone()))),
+        channel: Memo::new(move |_| resolved_channel.with(|c| c.as_ref().map(|c| c.id.clone()))),
+        toggle: SubscribeToggle::new(),
+        toasts,
+    });
+
     // Tap "Reply" on any post → quote it, then bring the single bottom composer
     // into view. The reply still appends to the end of the topic
     // (quote-and-append), never nests.
@@ -1602,7 +1617,10 @@ pub fn ThreadPage() -> impl IntoView {
                 Some(view! {
                     <header class="topic-heading">
                         {title}
-                        <p class="topic-heading-section text-gray-400">{section}</p>
+                        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 min-h-8">
+                            <p class="topic-heading-section text-gray-400">{section}</p>
+                            <TopicSubscribeButton />
+                        </div>
                     </header>
                 })
             }}
@@ -1908,6 +1926,119 @@ fn DeleteControls(
     }
 }
 
+/// What a post card's swipe acts on: the topic it belongs to. Provided by
+/// [`ThreadPage`] for the cards it renders.
+#[derive(Clone, Copy)]
+struct ThreadSwipe {
+    /// The topic root's id, once known.
+    root: Memo<Option<String>>,
+    /// The section's channel id, once resolved.
+    channel: Memo<Option<String>>,
+    toggle: SubscribeToggle,
+    toasts: ToastStore,
+}
+
+impl ThreadSwipe {
+    /// Whether the reader follows the topic. Reactive.
+    fn subscribed(self) -> bool {
+        self.root
+            .with(|r| r.as_deref().is_some_and(|r| self.toggle.pressed(r)))
+    }
+
+    /// Copy the link to post `post_id`: the topic's address with the post in
+    /// focus, which opens on the post's page and scrolls to it.
+    fn copy_post_link(self, post_id: &str) {
+        let Some(path) = window_app_path() else {
+            return;
+        };
+        copy_link(&base_href(&focus_href(&path, post_id)), self.toasts);
+    }
+
+    /// Subscribe to the topic, or unsubscribe: the subscribe button's path.
+    fn toggle_subscription(self) {
+        let (Some(root), Some(channel)) = (self.root.get_untracked(), self.channel.get_untracked())
+        else {
+            return;
+        };
+        toggle_with_notice(self.toggle, self.toasts, &root, &channel);
+    }
+}
+
+/// The swipe actions of the card for post `post_id`: the frame to bind
+/// them to, the card's swipe state and whether the topic is followed (for
+/// the hint). Right copies the post's link; left subscribes or
+/// unsubscribes (signed-in members only).
+fn use_post_swipe(post_id: &str) -> (NodeRef<leptos::html::Div>, RowSwipeState, Signal<bool>) {
+    let frame = NodeRef::<leptos::html::Div>::new();
+    let Some(ctx) = use_context::<ThreadSwipe>() else {
+        return (frame, RowSwipeState::new(), Signal::derive(|| false));
+    };
+    let id = post_id.to_string();
+    let state = use_swipe_actions(
+        frame,
+        move || ctx.toggle.available(),
+        move |action| match action {
+            SwipeAction::CopyLink => ctx.copy_post_link(&id),
+            SwipeAction::ToggleSubscription => ctx.toggle_subscription(),
+        },
+    );
+    (frame, state, Signal::derive(move || ctx.subscribed()))
+}
+
+/// A post's "Link" button: copies the link to the post (what swiping right
+/// does), for every reader and every pointer.
+#[component]
+fn PostLinkButton(post_id: String) -> impl IntoView {
+    let ctx = use_context::<ThreadSwipe>();
+    let id = StoredValue::new(post_id);
+    ctx.map(|ctx| {
+        view! {
+            <button
+                type="button"
+                class="text-xs text-gray-600 hover:text-[color:var(--zone-accent)] transition-colors"
+                aria-label="Copy link to this post"
+                title="Copy link to this post"
+                on:click=move |_| ctx.copy_post_link(&id.get_value())
+            >
+                "Link"
+            </button>
+        }
+    })
+}
+
+/// The topic's subscribe button in the heading (what swiping left on a post
+/// does): a real `<button>` with `aria-pressed`, shown to signed-in members,
+/// as the topic list's bell is. Its slot is always laid out at the button's
+/// size, so the button appearing later (sign-in settling) moves nothing.
+#[component]
+fn TopicSubscribeButton() -> impl IntoView {
+    let ctx = use_context::<ThreadSwipe>();
+    let button = ctx.map(|ctx| {
+        let pressed = Memo::new(move |_| ctx.subscribed());
+        view! {
+            <Show when=move || ctx.toggle.available() && ctx.root.with(Option::is_some)>
+                <button
+                    type="button"
+                    class=move || {
+                        if pressed.get() {
+                            "inline-flex items-center justify-center w-full h-8 px-3 rounded-md text-xs font-medium border border-amber-400/60 text-amber-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                        } else {
+                            "inline-flex items-center justify-center w-full h-8 px-3 rounded-md text-xs font-medium border border-gray-600 text-gray-300 hover:text-amber-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                        }
+                    }
+                    aria-pressed=move || if pressed.get() { "true" } else { "false" }
+                    aria-label=move || toggle_label(pressed.get())
+                    title=move || toggle_label(pressed.get())
+                    on:click=move |_| ctx.toggle_subscription()
+                >
+                    {move || if pressed.get() { "Subscribed" } else { "Subscribe" }}
+                </button>
+            </Show>
+        }
+    });
+    view! { <span class="inline-block w-28 h-8 shrink-0">{button}</span> }
+}
+
 /// The topic root post, rendered prominently at the top of the thread.
 #[component]
 fn RootPost(
@@ -1957,15 +2088,28 @@ fn RootPost(
     });
     let cancel_edit = Callback::new(move |()| editing_id.set(None));
     let noop = Callback::new(|_: String| {});
+    let (frame, swipe, subscribed) = use_post_swipe(&post.id);
+    let link_post_id = post_id.clone();
 
     view! {
+        // The frame holds the card's place and anchor; the card moves over the
+        // swipe hint while a finger drags it, and is back in place after.
+        <div
+            id=post_anchor_id(&post.id)
+            node_ref=frame
+            class="relative mt-4 rounded-xl scroll-mt-20 transition-shadow"
+            style=move || frame_style(moving(swipe))
+        >
+        <SwipeHint state=swipe subscribed=subscribed />
         // Topic-root card: its frame is the most prominent accent on the thread
         // page, so it wears the zone colour (#29) via the inherited
         // `--zone-accent` custom property set on the page root.
         <article
-            id=post_anchor_id(&post.id)
-            class="bg-gray-800/70 border rounded-xl p-5 mt-4 scroll-mt-20 transition-shadow"
-            style="border-color:color-mix(in srgb, var(--zone-accent) 25%, transparent)"
+            class="relative bg-gray-800/70 border rounded-xl p-5"
+            style=move || format!(
+                "border-color:color-mix(in srgb, var(--zone-accent) 25%, transparent); {}",
+                card_style(swipe)
+            )
         >
             <div class="flex items-start gap-3">
                 <Avatar pubkey=pk size=AvatarSize::Lg />
@@ -2004,6 +2148,7 @@ fn RootPost(
                                     aria-label="Reply to this topic"
                                 >"\u{21A9} Reply"</button>
                             </Show>
+                            <PostLinkButton post_id=link_post_id />
                             <TipControl event_id=post_id.clone() author_pubkey=post_pubkey.clone() open_down=true />
                         </div>
                     </div>
@@ -2036,6 +2181,7 @@ fn RootPost(
                 </div>
             </div>
         </article>
+        </div>
     }
 }
 
@@ -2109,11 +2255,22 @@ fn ReplyCard(
     let delete_post_pubkey = post_pubkey.clone();
     let tip_post_id = post_id.clone();
     let tip_post_pubkey = post_pubkey.clone();
+    let link_post_id = post_id.clone();
+    let (frame, swipe, subscribed) = use_post_swipe(&post_id);
     view! {
+        // The frame holds the card's place and anchor; the card moves over the
+        // swipe hint while a finger drags it, and is back in place after.
         <div
             id=post_anchor_id(&post_id)
             data-anchor-id=post_id.clone()
-            class="bg-gray-800/40 border border-gray-700/50 rounded-lg p-4 scroll-mt-20 transition-shadow"
+            node_ref=frame
+            class="relative rounded-lg scroll-mt-20 transition-shadow"
+            style=move || frame_style(moving(swipe))
+        >
+        <SwipeHint state=swipe subscribed=subscribed />
+        <div
+            class="relative bg-gray-800/40 border border-gray-700/50 rounded-lg p-4"
+            style=move || card_style(swipe)
             on:mouseenter=move |_| engaged.set(true)
             on:focusin=move |_| engaged.set(true)
             on:touchstart=move |_| engaged.set(true)
@@ -2157,6 +2314,7 @@ fn ReplyCard(
                                     aria-label="Reply to this post"
                                 >"\u{21A9} Reply"</button>
                             </Show>
+                            <PostLinkButton post_id=link_post_id />
                             <Show when=controls_shown>
                                 <TipControl event_id=tip_post_id.clone() author_pubkey=tip_post_pubkey.clone() open_down=true />
                             </Show>
@@ -2199,6 +2357,7 @@ fn ReplyCard(
                     <ReactionBar event_id=react_id author_pubkey=react_pk />
                 </div>
             </div>
+        </div>
         </div>
     }
 }

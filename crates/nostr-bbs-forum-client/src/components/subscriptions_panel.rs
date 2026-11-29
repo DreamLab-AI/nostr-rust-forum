@@ -22,9 +22,10 @@ use leptos_router::components::A;
 use wasm_bindgen::JsCast;
 
 use crate::app::base_href;
-use crate::components::toast::{use_toasts, ToastVariant};
+use crate::components::swipe_actions::{action_for, copy_link, hint_label, SwipeAction};
+use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::stores::subs_panel::{
-    swipe_label, toggle_label, unread_badge, use_subs_panel, SubscribeToggle, TITLE_PLACEHOLDER,
+    toggle_label, unread_badge, use_subs_panel, SubscribeToggle, TITLE_PLACEHOLDER,
 };
 use crate::stores::thread_subs::{use_thread_subs, SubscribedTopic};
 use crate::utils::swipe::{
@@ -109,8 +110,10 @@ pub fn SubscribeBell(
     }
 }
 
-/// What a row swipe reveals behind the row: the bell and what the swipe
-/// will do, on the side the row is moving away from. Hidden at rest.
+/// What a row swipe reveals behind the row: what the swipe will do, on the
+/// side the row is moving away from. Right copies the topic's link; left
+/// (shown only to a signed-in member) subscribes or unsubscribes, with the
+/// bell. Hidden at rest.
 #[component]
 pub fn SwipeStrip(
     /// The row's swipe state.
@@ -122,29 +125,60 @@ pub fn SwipeStrip(
     let subs = use_thread_subs();
     let root = StoredValue::new(root);
     view! {
-        {move || state.revealing().map(|dir| {
+        {move || state.revealing().and_then(|dir| {
             let pressed = subs.is_subscribed(&root.get_value());
-            let side = match dir {
+            let (side, bell) = match dir {
                 // Row slides left: the strip shows on the right.
-                SwipeDir::Left => "absolute inset-0 rounded-lg bg-amber-500/20 flex items-center justify-end gap-2 px-5 text-amber-200 text-sm font-medium",
-                SwipeDir::Right => "absolute inset-0 rounded-lg bg-amber-500/20 flex items-center justify-start gap-2 px-5 text-amber-200 text-sm font-medium",
+                SwipeDir::Left => {
+                    if !subs.available() {
+                        return None;
+                    }
+                    ("absolute inset-0 rounded-lg bg-amber-500/20 flex items-center justify-end gap-2 px-5 text-amber-200 text-sm font-medium", Some(bell_svg(!pressed, "w-4 h-4")))
+                }
+                SwipeDir::Right => ("absolute inset-0 rounded-lg bg-amber-500/20 flex items-center justify-start gap-2 px-5 text-amber-200 text-sm font-medium", None),
             };
-            view! {
+            Some(view! {
                 <div class=side aria-hidden="true">
-                    {bell_svg(!pressed, "w-4 h-4")}
-                    <span>{swipe_label(pressed)}</span>
+                    {bell}
+                    <span>{hint_label(dir, pressed)}</span>
                 </div>
-            }
+            })
         })}
     }
 }
 
-/// Attach the row swipe to `frame` while a member is signed in; dropped with
-/// the row (or on sign-out). Returns the state the row renders from.
+/// Follow or stop following topic `root` of `channel` through the same path
+/// as [`SubscribeBell`], and confirm the outcome ("Subscribed",
+/// "Unsubscribed", or the refusal). Does nothing without a signed-in
+/// member, as the bell is not shown then.
+pub(crate) fn toggle_with_notice(
+    toggle: SubscribeToggle,
+    toasts: ToastStore,
+    root: &str,
+    channel: &str,
+) {
+    if !toggle.available() {
+        return;
+    }
+    match toggle.toggle(root, channel) {
+        Ok(true) => toasts.show("Subscribed".to_string(), ToastVariant::Success),
+        Ok(false) => toasts.show("Unsubscribed".to_string(), ToastVariant::Success),
+        Err(e) => {
+            toasts.show(e.to_string(), ToastVariant::Warning);
+            toggle.clear_error();
+        }
+    }
+}
+
+/// Attach the row swipe to `frame`; dropped with the row. Swipe right copies
+/// the topic's link (`href`, base-relative to the site's origin); swipe left
+/// subscribes or unsubscribes (signed-in members only). Returns the state the
+/// row renders from.
 pub fn use_row_subscribe_swipe(
     frame: NodeRef<html::Div>,
     root: String,
     channel: String,
+    href: String,
 ) -> RowSwipeState {
     let state = RowSwipeState::new();
     let toggle = SubscribeToggle::new();
@@ -152,24 +186,22 @@ pub fn use_row_subscribe_swipe(
     let guard: StoredValue<Option<RowSwipeGuard>, LocalStorage> = StoredValue::new_local(None);
     let root = StoredValue::new(root);
     let channel = StoredValue::new(channel);
+    let href = StoredValue::new(href);
     Effect::new(move |_| {
-        let available = toggle.available();
         let Some(el) = frame.get() else {
             return;
         };
-        let attached = guard.with_value(Option::is_some);
-        if available && !attached {
-            let el: web_sys::HtmlElement = el.unchecked_into();
-            let g = attach_row_swipe(&el, state, move |_dir| {
-                if let Err(e) = toggle.toggle(&root.get_value(), &channel.get_value()) {
-                    toasts.show(e.to_string(), ToastVariant::Warning);
-                    toggle.clear_error();
-                }
-            });
-            guard.set_value(Some(g));
-        } else if !available && attached {
-            guard.set_value(None);
+        if guard.with_value(Option::is_some) {
+            return;
         }
+        let el: web_sys::HtmlElement = el.unchecked_into();
+        let g = attach_row_swipe(&el, state, move |dir| match action_for(dir) {
+            SwipeAction::CopyLink => copy_link(&href.get_value(), toasts),
+            SwipeAction::ToggleSubscription => {
+                toggle_with_notice(toggle, toasts, &root.get_value(), &channel.get_value());
+            }
+        });
+        guard.set_value(Some(g));
     });
     state
 }
