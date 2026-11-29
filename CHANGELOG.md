@@ -59,10 +59,11 @@ open, settle and scroll wiring of both views has no automated test. Deploy the r
   its topic rows still toggle the subscription in both directions.
 - **Forum client: fixed picture box (#144).** Images and videos sit in one box 300 px tall whatever their state, and a
   failed link preview keeps its 112 px frame. Measured in headless Chrome against a static harness, not the compiled app.
-- **Not yet removed: client-core landing code.** The forum and BBS thread views no longer use the landing and re-pin
-  code, the cursor paging or the window. `topics::landing` (`history_settled`, `landing_target`), `thread_events`,
-  `THREAD_WINDOW` and the move of `post_anchor_id` into `topics::pages` remain in client-core until the retirement
-  change merges.
+- **Removed: whole-thread loading and landing code (#150, #151, #153).** Both thread views no longer use the landing and
+  re-pin code, the cursor paging or the window. #153 deleted client-core's `topics::landing` (`Landing`,
+  `history_settled`, `landing_target`), `thread_events`, `thread_replies`, `ChannelStore::register_topic` and the old-way
+  `route_to_list` branch, and moved `post_anchor_id` into `topics::pages`; no behaviour change (client-core is not
+  published). `THREAD_WINDOW` and its `window.__ENV__` setting are still in `stores/channels.rs`.
 - **Known limit.** A whitelisted writer can make one topic `too-large`, and so unopenable through `TOPIC-PAGE` (readers
   fall back to the newest 25 posts), by posting very many large referencing posts. A chunked walk would remove the lever;
   it is not built.

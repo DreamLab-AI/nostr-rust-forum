@@ -1,7 +1,7 @@
 # ADR-2039 evidence index — thread pages
 
 Index of what is on main for [ADR-2039](../../adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md)
-and what was reported about it, as of kit `f732599` (2026-11-29). **Every figure below is cited from a merged PR body and
+and what was reported about it, as of kit `47dd6b2` (2026-11-29). **Every figure below is cited from a merged PR body and
 was not re-run for this index.** The PR bodies are the primary record; this file only points at them. Requirements and
 their test names: [`../../prd/prd-thread-pages.md`](../../prd/prd-thread-pages.md).
 
@@ -16,6 +16,7 @@ their test names: [`../../prd/prd-thread-pages.md`](../../prd/prd-thread-pages.m
 | #148 | `7614a98` | Client-core: reactive layer, `stores/channels/topic_pages.rs`, `stores/topic_read.rs`, one-shot verb map in `relay.rs`, `ReactionStore::ingest` | `cargo test -p nostr-bbs-client-core` 1,410 passed, 1 ignored (27 store tests, 7 relay tests, 8 in `topic_read.rs`, 1 reaction test); forum 238 and BBS 99 passed; five behaviours checked by breaking the code |
 | #150 | `5249017` | BBS: thread view as one numbered page, `views/thread_pages.rs`, router `?page=N` and `/p/<post>`, pager and keys, ASCII picture box | `cargo test -p nostr-bbs-bbs-client` 130 passed (32 added: router 4, `thread_pages.rs` 27, picture box 1); 16 deliberate breaks each failed a named test; `scripts/anti-drift-lint.sh` clean |
 | #151 | `f732599` | Forum: thread view as one numbered page, `pages/thread_address.rs`, `components/pager.rs`, `components/swipe_actions.rs`, scroll memory. Commits `1d5781c` (pages), `5609cd0` (swipe), `d07be5f` (review fixes) | `cargo test -p nostr-bbs-forum-client` 277 passed (264 at `1d5781c`; 35 new over main's 238); fmt, clippy (native and wasm32), wasm32 check and `scripts/anti-drift-lint.sh` clean; mutation checks listed in the PR, none against the edge-zone or fire-once tests, and fix 3 (anchors) has no unit test |
+| #153 | `47dd6b2` | Client-core: removes `topics/landing.rs`, `thread_events`, `thread_replies`, `referenced_event_ids`, `ChannelStore::register_topic`, the `topic_targets` map and the old-way `route_to_list` branch; `post_anchor_id` moves to `topics/pages.rs`. No behaviour change | The PR body gives no counts. Client-core 1,424 to 1,406 tests and 1,813 in total, as reported by the coordinating agent |
 
 Count of `#[test]` attributes in the new files at `f732599` (a grep, for orientation; it does not replace the PR
 figures. The relay file's 61 is the PR's 59 plus the two ignored measurement tests, `measure_topic_page_cost` and
@@ -44,8 +45,7 @@ From #150 and #151: see ADR-2039, "Verification", for what was not tested.
 
 ## Outstanding
 
-- **Retirement of client-core's landing code** (`topics/landing.rs`, `thread_events`, `THREAD_WINDOW`, the move of
-  `post_anchor_id`): not done. PRD TP-20 is not met, and ADR-2039's `implementation_status` is `partial` until it is.
+- **`THREAD_WINDOW`** (`stores/channels.rs:2744`, `configured_thread_window`, `thread_window_max`, used by `enforce_window`): still present after #153. PRD TP-20 is met except for it, and ADR-2039's `implementation_status` stays `partial` until it is removed or shown to be needed.
 - **Not run anywhere:** the reactive open, settle and scroll wiring of both thread views (compiled and linted for wasm,
   no automated test); real `setTimeout`, the NIP-11 fetch with no cached document, localStorage persistence and
   cross-tab marks, and the account switch in `provide_topic_read` (#148); the relay on a deployed Durable Object or
