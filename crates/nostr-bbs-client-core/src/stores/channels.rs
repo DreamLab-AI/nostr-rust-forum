@@ -1379,9 +1379,9 @@ impl ChannelStore {
             if on_page {
                 return Some((key.to_string(), ev));
             }
-            if let Some(z) = self.zone_store() {
-                z.forget(std::slice::from_ref(&ev.id));
-            }
+            // Not `forget` outright: a channel list may hold this very
+            // event, and must keep its ciphertext for a key yet to come.
+            self.forget_unheld(vec![ev.id]);
             return None;
         }
         let Some((channel, topic)) = self.topic_targets.with_value(|m| m.get(key).cloned()) else {

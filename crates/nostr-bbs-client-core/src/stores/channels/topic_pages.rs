@@ -34,6 +34,15 @@
 //! ([`ChannelStore::topic_page_fallback`] tells a view so). Any other
 //! refusal (`restricted`, `auth-required`, ...) is a failure the view shows:
 //! [`TopicPageState::Failed`].
+//!
+//! A dropped socket is not an old relay. A request the connection could not
+//! send yet, or whose socket went away before the answer, is sent (again)
+//! by the connection once a socket is open and, for a gated zone, signed
+//! in; its answer clock runs only while it is on the wire. If no socket
+//! opens for about a minute, or the connection is closed for good, the
+//! page fails (`offline: ...`, `disconnected: ...`) and nothing is left
+//! running. A NIP-11 document that could not be fetched says nothing about
+//! the relay either: the verb is sent, and the relay's answer decides.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -63,6 +72,25 @@ const PAGE_CACHE_PAGES: usize = 8;
 /// How often a refused page body REQ is asked again before the page fails
 /// (the relay refuses a REQ when a connection briefly holds too many).
 const BODY_RETRIES: u8 = 1;
+
+/// How many answer periods ([`TOPIC_PAGE_TIMEOUT_MS`] each) in a row a
+/// request may wait unsent (no open socket, or AUTH unresolved) before the
+/// page fails with [`NOT_CONNECTED_REASON`]: about a minute. The relay
+/// connection gives up on a stalled sign-in well inside that, so in
+/// practice this bounds a socket that never opens.
+const HELD_PERIODS_MAX: u32 = 8;
+
+/// The reason a page fails with when its request could not be sent for
+/// [`HELD_PERIODS_MAX`] periods.
+const NOT_CONNECTED_REASON: &str = "offline: no connection to the relay";
+
+/// Whether to send the verb, given the relay's NIP-11 document or why it
+/// could not be fetched. A document decides. Without one nothing is known:
+/// the verb is sent, and an old relay's unknown-verb `NOTICE` then leads to
+/// the fallback. A failed fetch is not "not advertised".
+fn worth_asking(doc: Result<&serde_json::Value, &str>) -> bool {
+    doc.map_or(true, pages::advertised)
+}
 
 /// Why a topic is shown as its newest posts on a single page, not as
 /// numbered pages.
@@ -251,6 +279,8 @@ impl Live {
 /// The reactive state of one open topic.
 #[derive(Clone, Debug)]
 struct OpenPage {
+    /// The request this is the state of (see `Request::gen`).
+    gen: u64,
     state: TopicPageState,
     fallback: Option<FallbackReason>,
     body_settled: bool,
@@ -259,8 +289,9 @@ struct OpenPage {
 }
 
 impl OpenPage {
-    fn pending() -> Self {
+    fn pending(gen: u64) -> Self {
         Self {
+            gen,
             state: TopicPageState::Pending,
             fallback: None,
             body_settled: false,
@@ -402,6 +433,10 @@ pub(super) struct TopicPages {
     requests: StoredValue<HashMap<String, Request>, LocalStorage>,
     cache: StoredValue<PageCache>,
     last_gen: StoredValue<u64>,
+    /// Lower-case root id -> the request whose page has been reported
+    /// ready: a page that may paint stays paintable until another is asked
+    /// for, whatever arrives afterwards.
+    painted: StoredValue<HashMap<String, u64>>,
 }
 
 impl TopicPages {
@@ -411,6 +446,7 @@ impl TopicPages {
             requests: StoredValue::new_local(HashMap::new()),
             cache: StoredValue::new(PageCache::default()),
             last_gen: StoredValue::new(0),
+            painted: StoredValue::new(HashMap::new()),
         }
     }
 
@@ -525,6 +561,13 @@ fn now_secs() -> u64 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The ids whose decrypt state `forget_unheld` dropped, for tests (which
+    /// run without a zone-key store to ask).
+    static FORGOTTEN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Run `f` once, `delay_ms` from now.
 #[cfg(target_arch = "wasm32")]
 fn after_ms(delay_ms: i32, f: impl FnOnce() + 'static) {
@@ -612,28 +655,27 @@ impl ChannelStore {
         }
         self.drop_topic_list(&root);
         tp.open.update(|m| {
-            m.insert(root.clone(), OpenPage::pending());
+            m.insert(root.clone(), OpenPage::pending(gen));
         });
 
         if let Some(doc) = crate::relay::info::cached() {
             self.send_topic_page(&root, gen, pages::advertised(&doc));
             return;
         }
-        // The NIP-11 fetch is part of the wait, as it is for section stats.
+        // The document is still being fetched. A fetch that fails, or is
+        // not back in time, says nothing about the relay: the verb is sent
+        // and the relay's own answer decides.
         let store = *self;
         {
             let root = root.clone();
             after_ms(TOPIC_PAGE_TIMEOUT_MS, move || {
-                if store.topic_pages.current(&root, gen, Phase::Info).is_some() {
-                    store.start_fallback(&root, gen, FallbackReason::Timeout);
-                }
+                store.send_topic_page(&root, gen, true);
             });
         }
         leptos::task::spawn_local(async move {
-            let advertised = crate::relay::info::nip11()
-                .await
-                .is_ok_and(|doc| pages::advertised(&doc));
-            store.send_topic_page(&root, gen, advertised);
+            let doc = crate::relay::info::nip11().await;
+            let ask = worth_asking(doc.as_deref().map_err(String::as_str));
+            store.send_topic_page(&root, gen, ask);
         });
     }
 
@@ -647,6 +689,7 @@ impl ChannelStore {
         if let Some(mut request) = request {
             request.release();
         }
+        let _ = tp.painted.try_update_value(|m| m.remove(&root));
         if tp
             .open
             .try_with_untracked(|m| m.contains_key(&root))
@@ -752,13 +795,30 @@ impl ChannelStore {
     /// and deletions are folded into the reaction store, and, while the
     /// reader's zone keys are still arriving (`keys`, from
     /// [`key_state_memo`](crate::utils::lookup::key_state_memo)), none of
-    /// its posts is still locked ([`page_ready`]). Once true for a page it
-    /// stays true until another page is opened. Reactive.
+    /// its posts is still locked ([`page_ready`]).
+    ///
+    /// Once true for a page it stays true until another page is opened:
+    /// the store remembers that the page was reported ready, so a locked
+    /// answer or edit arriving later, or a change of `keys`, never takes a
+    /// painted page away. Reactive.
     pub fn topic_page_ready_for(&self, root: &str, keys: KeyState) -> bool {
-        self.topic_page_view(root).is_some_and(|view| {
+        let tp = self.topic_pages;
+        let root = root.to_lowercase();
+        let Some(gen) = tp.open.with(|m| m.get(&root).map(|e| e.gen)) else {
+            return false;
+        };
+        let painted = |m: &HashMap<String, u64>| m.get(&root) == Some(&gen);
+        if tp.painted.try_with_value(painted).unwrap_or(false) {
+            return true;
+        }
+        let ready = self.topic_page_view(&root).is_some_and(|view| {
             let undecided = view.undecided(keys);
             page_ready(&view.page, &view.events, &undecided, view.body_settled)
-        })
+        });
+        if ready {
+            let _ = tp.painted.try_update_value(|m| m.insert(root, gen));
+        }
+        ready
     }
 
     /// Everything a view renders topic `root`'s open page from, once the
@@ -848,14 +908,20 @@ impl ChannelStore {
             r.phase = Phase::Verb;
             r.verb = Some(id.clone());
         });
-        self.arm_answer_timeout(root, gen, id, false);
+        self.arm_answer_timeout(root, gen, id, false, 0);
     }
 
     /// Fail request `gen` over to the fallback if `TOPIC-PAGE` request `id`
-    /// has had [`TOPIC_PAGE_TIMEOUT_MS`] on the wire without an answer. A
-    /// frame still held for AUTH has not been asked yet: the clock restarts
-    /// until it has gone out (`grace` gives it one full period after that).
-    fn arm_answer_timeout(&self, root: &str, gen: u64, id: String, grace: bool) {
+    /// has had [`TOPIC_PAGE_TIMEOUT_MS`] on the wire of a live socket
+    /// without an answer.
+    ///
+    /// A frame the connection is holding (no open socket, a reconnect in
+    /// progress, or AUTH unresolved) has not been asked, or will be asked
+    /// again: the clock restarts, and once the frame has gone out `grace`
+    /// gives it one full period. `held_periods` counts the periods spent
+    /// held in a row; after [`HELD_PERIODS_MAX`] the page fails as not
+    /// connected, since there is no relay to fall back to either.
+    fn arm_answer_timeout(&self, root: &str, gen: u64, id: String, grace: bool, held_periods: u32) {
         let store = *self;
         let root = root.to_string();
         after_ms(TOPIC_PAGE_TIMEOUT_MS, move || {
@@ -863,9 +929,13 @@ impl ChannelStore {
                 return;
             };
             if req.relay.topic_page_held(&id) {
-                store.arm_answer_timeout(&root, gen, id, true);
+                if held_periods + 1 >= HELD_PERIODS_MAX {
+                    store.fail_topic_page(&root, gen, NOT_CONNECTED_REASON.to_string());
+                } else {
+                    store.arm_answer_timeout(&root, gen, id, true, held_periods + 1);
+                }
             } else if grace {
-                store.arm_answer_timeout(&root, gen, id, false);
+                store.arm_answer_timeout(&root, gen, id, false, 0);
             } else {
                 req.relay.cancel_topic_page(&id);
                 store
@@ -1305,13 +1375,10 @@ impl ChannelStore {
     /// Drop the decrypt state of the events `ids` that no list holds any
     /// more (one a channel list still shows must keep it, so that a key
     /// arriving later can open it).
-    fn forget_unheld(&self, ids: Vec<String>) {
+    pub(super) fn forget_unheld(&self, ids: Vec<String>) {
         if ids.is_empty() {
             return;
         }
-        let Some(zone) = self.zone_store() else {
-            return;
-        };
         let unheld: Vec<String> = self.channel_messages.with_untracked(|m| {
             let held: HashSet<&str> = m.values().flatten().map(|ev| ev.id.as_str()).collect();
             ids.iter()
@@ -1319,7 +1386,11 @@ impl ChannelStore {
                 .cloned()
                 .collect()
         });
-        zone.forget(&unheld);
+        #[cfg(test)]
+        FORGOTTEN.with(|f| f.borrow_mut().extend(unheld.iter().cloned()));
+        if let Some(zone) = self.zone_store() {
+            zone.forget(&unheld);
+        }
     }
 
     // -- Hooks called by the channel store --------------------------------------
@@ -1665,6 +1736,9 @@ mod tests {
             json!({ "section_stats": { "verb": "SECTION-STATS", "version": 1 } })
         };
         crate::relay::info::set(json!({ "nostr_bbs": block }));
+        // Nothing an earlier rig on this thread left behind.
+        TIMERS.with(|t| t.borrow_mut().clear());
+        FORGOTTEN.with(|f| f.borrow_mut().clear());
         let owner = Owner::new();
         owner.with(|| {
             let reactions = ReactionStore::with_progress(DeletionSyncState::default());
@@ -2045,16 +2119,217 @@ mod tests {
             // A body still arriving for the page left behind is dropped too.
             let page2 = rows(25, 30);
             r.answer(answer(2, 2, &page2, None));
-            let (old_body, _) = r.subs().pop().unwrap();
+            assert_eq!(r.subs().len(), 1, "page 2's body REQ is out");
             r.open(PageSelector::Number(1));
             assert!(r.subs().is_empty(), "the old body REQ is closed");
-            r.relay.test_deliver(&old_body, post("p025", 225));
-            r.relay.test_receipt(&old_body, false);
+            // Its end, had it been on its way already: request 2 is not the
+            // one now pending.
+            r.store.body_ended(ROOT, 2, events_of(&page2));
             assert_eq!(r.state(), TopicPageState::Pending);
             assert!(r.list().is_empty());
             // The old request's timers change nothing either.
             fire_timers(BODY_MS);
             assert_eq!(r.state(), TopicPageState::Pending);
+        });
+    }
+
+    #[test]
+    fn a_request_in_flight_survives_a_reconnect_and_does_not_fall_back() {
+        rig(true, |r| {
+            r.open(PageSelector::Number(2));
+            let id = r.verb_id();
+            // The socket drops with the request unanswered, and stays down
+            // past the answer timeout.
+            r.relay.test_socket_closed();
+            fire_timers(VERB_MS);
+            fire_timers(VERB_MS);
+            assert_eq!(
+                r.store.topic_page_fallback(ROOT),
+                None,
+                "a supporting relay that reconnects is not an old relay"
+            );
+            assert_eq!(r.state(), TopicPageState::Pending);
+            assert!(r.subs().is_empty(), "no newest-posts REQ");
+            // The next socket: the same request again, once.
+            r.relay.test_clear_sent();
+            r.relay.test_socket_opened();
+            assert_eq!(r.verb_frames().len(), 1, "sent again, once");
+            assert_eq!(r.verb_id(), id, "under the same id");
+            // It gets a full period from there.
+            fire_timers(VERB_MS);
+            assert_eq!(r.store.topic_page_fallback(ROOT), None);
+            let page = rows(25, 30);
+            r.answer(answer(2, 2, &page, None));
+            r.body(&events_of(&page));
+            assert!(r.store.topic_page_ready(ROOT));
+            assert_eq!(r.store.topic_page_fallback(ROOT), None);
+        });
+        // A live socket that never answers is still a genuine timeout.
+        rig(true, |r| {
+            r.open(PageSelector::Last);
+            r.relay.test_socket_closed();
+            fire_timers(VERB_MS);
+            r.relay.test_socket_opened();
+            fire_timers(VERB_MS);
+            assert_eq!(r.store.topic_page_fallback(ROOT), None, "one full period");
+            fire_timers(VERB_MS);
+            assert_eq!(
+                r.store.topic_page_fallback(ROOT),
+                Some(FallbackReason::Timeout)
+            );
+        });
+    }
+
+    #[test]
+    fn a_gated_topic_opened_while_reconnecting_waits_for_the_next_auth() {
+        rig(true, |r| {
+            r.relay.test_accept_auth();
+            r.relay.test_socket_closed();
+            r.store
+                .open_topic_page(&r.relay, CHAN, ROOT, PageSelector::Last, true);
+            assert!(r.verb_frames().is_empty(), "held in the reconnect gap");
+            r.relay.test_socket_opened();
+            assert!(r.verb_frames().is_empty(), "the new socket is anonymous");
+            r.relay.test_accept_auth();
+            assert_eq!(r.verb_frames().len(), 1, "one frame, after AUTH");
+            let page = first_page(1);
+            r.answer(answer(1, 1, &page, None));
+            assert_eq!(r.state().page().map(|p| p.page), Some(1), "not refused");
+        });
+    }
+
+    #[test]
+    fn disconnecting_fails_a_page_that_is_still_waiting() {
+        rig(true, |r| {
+            r.store
+                .open_topic_page(&r.relay, CHAN, ROOT, PageSelector::Last, true);
+            assert!(r.verb_frames().is_empty(), "held for AUTH");
+            r.relay.disconnect();
+            assert_eq!(
+                r.state(),
+                TopicPageState::Failed(crate::relay::DISCONNECTED_REASON.to_string())
+            );
+            assert_eq!(r.store.topic_page_fallback(ROOT), None);
+            // No newest-posts REQ is left to replay on the next socket, and
+            // the request's timer finds nothing to do.
+            assert!(r.subs().is_empty());
+            fire_timers(VERB_MS);
+            fire_timers(VERB_MS);
+            assert!(r.subs().is_empty());
+            assert_eq!(r.store.topic_page_fallback(ROOT), None);
+            r.relay.test_socket_opened();
+            r.relay.test_accept_auth();
+            assert!(r.verb_frames().is_empty(), "never sent");
+        });
+    }
+
+    #[test]
+    fn a_request_that_can_never_be_sent_fails_as_not_connected() {
+        rig(true, |r| {
+            r.relay.test_socket_closed();
+            r.open(PageSelector::Last);
+            for period in 1..HELD_PERIODS_MAX {
+                fire_timers(VERB_MS);
+                assert_eq!(r.state(), TopicPageState::Pending, "period {period}");
+            }
+            fire_timers(VERB_MS);
+            assert_eq!(
+                r.state(),
+                TopicPageState::Failed(NOT_CONNECTED_REASON.to_string())
+            );
+            assert_eq!(r.store.topic_page_fallback(ROOT), None);
+            assert!(r.subs().is_empty());
+            // Withdrawn: a socket that opens later sends nothing for it.
+            r.relay.test_socket_opened();
+            assert!(r.verb_frames().is_empty());
+            // No timer is left running.
+            fire_timers(VERB_MS);
+            assert!(TIMERS.with(|t| t.borrow().is_empty()));
+        });
+    }
+
+    #[test]
+    fn a_nip11_fetch_that_fails_is_not_a_relay_that_lacks_the_verb() {
+        let with = json!({ "nostr_bbs": { "topic_page": { "verb": "TOPIC-PAGE", "version": 1 } } });
+        let without = json!({ "nostr_bbs": {} });
+        assert!(worth_asking(Ok(&with)));
+        assert!(!worth_asking(Ok(&without)), "the document decides");
+        assert!(
+            worth_asking(Err("NIP-11 fetch failed")),
+            "unknown: ask, and let the relay's NOTICE decide"
+        );
+    }
+
+    #[test]
+    fn a_painted_page_stays_ready_whatever_arrives_later() {
+        rig(true, |r| {
+            let page = first_page(2);
+            let keys = KeyState::Progressing { until: 0.0 };
+            r.open(PageSelector::Last);
+            assert!(!r.store.topic_page_ready_for(ROOT, keys));
+            r.answer(answer(1, 1, &page, None));
+            assert!(!r.store.topic_page_ready_for(ROOT, keys), "no body yet");
+            r.body(&events_of(&page));
+            assert!(r.store.topic_page_ready_for(ROOT, keys), "painted");
+
+            // An encrypted answer to a post on the page arrives while the
+            // reader's keys are still coming: it is locked for now.
+            let mut locked = child_of("late-kid", "p001", 900);
+            locked
+                .tags
+                .push(vec!["zk".into(), "zone".into(), "1".into(), "pk".into()]);
+            // Through the usual read path: with no key it shows a placeholder.
+            let arrived = r.store.ingest(None, locked, CHAN).expect("admitted");
+            r.store.apply_page(vec![arrived]);
+            assert!(r.list().contains(&"late-kid".to_string()));
+            assert!(r.view().locked.contains("late-kid"));
+            assert!(
+                r.store.topic_page_ready_for(ROOT, keys),
+                "the painted page is not taken away"
+            );
+            assert!(r.store.topic_page_ready_for(ROOT, KeyState::Pending));
+
+            // The next page starts unpainted again.
+            r.open(PageSelector::Last);
+            assert!(!r.store.topic_page_ready_for(ROOT, keys));
+            r.store.close_topic_page(ROOT);
+            assert!(!r.store.topic_page_ready_for(ROOT, keys));
+        });
+    }
+
+    #[test]
+    fn an_event_the_page_refuses_keeps_its_decrypt_state_while_a_list_holds_it() {
+        let forgotten = || FORGOTTEN.with(|f| f.borrow().clone());
+        rig(true, |r| {
+            let key = topic_key(ROOT);
+            // The channel list holds an answer to a post on another page.
+            let held = child_of("held-elsewhere", "p900", 901);
+            r.live(held.clone());
+            let loose = child_of("held-nowhere", "p900", 902);
+
+            // Refused while the page is still pending, and once it is shown.
+            r.open(PageSelector::Last);
+            for round in ["pending", "painted"] {
+                FORGOTTEN.with(|f| f.borrow_mut().clear());
+                assert!(r
+                    .store
+                    .route_to_list(&key, CHAN.to_string(), held.clone())
+                    .is_none());
+                assert!(r
+                    .store
+                    .route_to_list(&key, CHAN.to_string(), loose.clone())
+                    .is_none());
+                assert_eq!(
+                    forgotten(),
+                    ["held-nowhere"],
+                    "{round}: only what no list holds is forgotten"
+                );
+                if round == "pending" {
+                    let page = first_page(2);
+                    r.answer(answer(1, 1, &page, None));
+                    r.body(&events_of(&page));
+                }
+            }
         });
     }
 

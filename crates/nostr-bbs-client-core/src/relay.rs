@@ -149,17 +149,40 @@ pub type VerbCallback = Rc<dyn Fn(Result<Value, String>)>;
 /// refused (`CLOSED`) or is unsupported (ADR-2038).
 pub type SectionStatsCallback = VerbCallback;
 
+/// What a one-shot request waits for before its frame goes out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    /// Nothing: the frame is sent (or queued for the next socket) at once
+    /// and never again. `SECTION-STATS`.
+    None,
+    /// An open socket. Should the socket drop before the answer, the frame
+    /// goes out again on the next one.
+    Socket,
+    /// An open socket on which NIP-42 AUTH is resolved (accepted, or given
+    /// up on): a request for a gated zone, which the relay refuses an
+    /// anonymous session. Re-sent after a reconnect, once that socket's
+    /// AUTH is resolved.
+    Auth,
+}
+
 /// A one-shot request verb awaiting its answer: one frame out, one answer
 /// back under the same id, no subscription held.
 struct OneShotRequest {
     /// The frame verb, which the answer repeats.
     verb: &'static str,
     on_answer: VerbCallback,
-    /// The frame, while it waits for NIP-42 AUTH to be accepted (a request
-    /// for a gated zone, which the relay would refuse an anonymous session).
-    /// `None` once it has been handed to the socket.
-    held: Option<String>,
+    gate: Gate,
+    /// The request frame, kept so a gated request can be sent later, or
+    /// again after a reconnect.
+    frame: String,
+    /// Whether the frame is waiting for its [`Gate`]: not on the wire of
+    /// the current socket. Never set for [`Gate::None`].
+    held: bool,
 }
+
+/// The reason a one-shot request fails with when the connection is closed
+/// for good ([`RelayConnection::disconnect`]) before its answer.
+pub const DISCONNECTED_REASON: &str = "disconnected: the relay connection was closed";
 
 /// Tracks a pending publish awaiting relay OK response.
 struct PendingPublish {
@@ -241,6 +264,10 @@ struct RelayInner {
     left_total: u64,
     /// Whether a delayed drain is already scheduled (avoids timer pile-up).
     drain_scheduled: bool,
+    /// Test builds have no socket: this stands in for "the socket is open"
+    /// where one-shot requests ask ([`socket_open`]).
+    #[cfg(test)]
+    test_open: Option<bool>,
     relay_url: String,
     /// A one-shot connection to a foreign relay (see [`RelayConnection::to_url`]):
     /// writes go out as soon as the socket is open instead of waiting for a
@@ -457,6 +484,8 @@ impl RelayConnection {
             queued_total: 0,
             left_total: 0,
             drain_scheduled: false,
+            #[cfg(test)]
+            test_open: None,
             relay_url,
             immediate_writes,
             seen_events: HashSet::new(),
@@ -596,6 +625,11 @@ impl RelayConnection {
                 // sends a challenge cannot hold writes forever either; the
                 // challenge, when it arrives, restarts the clock.
                 inner.auth_challenge_at = Some(js_sys::Date::now());
+                // One-shot requests still unanswered: taken out of the queues
+                // before they are flushed (a gated one must not go out ahead
+                // of this socket's AUTH); those that only need a socket are
+                // sent below.
+                let one_shots = one_shots_on_open(&mut inner);
                 // Flush pending frames queued while the socket was down —
                 // EXCEPT REQs: every live subscription is replayed below, so
                 // flushing a queued REQ too double-sends it (observed at boot,
@@ -623,6 +657,8 @@ impl RelayConnection {
                     }
                     watches.push((sub_id.clone(), seq, 0));
                 }
+                // One-shot requests the old socket never answered go again.
+                frames.extend(one_shots);
                 (frames, watches, inner.authed_sink)
             };
             // Borrow released — the paced queue re-borrows per frame.
@@ -673,7 +709,12 @@ impl RelayConnection {
             // check, REQ timeouts) now, not at the next open: a stall check
             // firing during the reconnect backoff would otherwise release held
             // writes into a queue that the next socket flushes before its AUTH.
-            self_clone.with_inner(|rc| rc.borrow_mut().conn_gen += 1);
+            self_clone.with_inner(|rc| {
+                let mut inner = rc.borrow_mut();
+                inner.conn_gen += 1;
+                // A request in flight will not be answered on this socket.
+                hold_one_shots(&mut inner);
+            });
             let current = self_clone.state.get_untracked();
             if current != ConnectionState::Disconnected {
                 self_clone.state.set(ConnectionState::Reconnecting);
@@ -697,7 +738,7 @@ impl RelayConnection {
     pub fn disconnect(&self) {
         self.state.set(ConnectionState::Disconnected);
         self.authenticated.set(false);
-        self.with_inner(|rc| {
+        let failed = self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
             if let Some(ws) = inner.ws.take() {
                 // Detach handlers before dropping the closures so the closing
@@ -726,15 +767,19 @@ impl RelayConnection {
             // session may be another account: they must not go out after its
             // AUTH is accepted.
             inner.deferred_writes.clear();
-            // Likewise a one-shot request still held for AUTH: it must not
-            // go out under the next session's sign-in. Its caller times out.
-            inner.one_shot.retain(|_, r| r.held.is_none());
             // Stale queued frames must not double-send after a reconnect —
             // the on_open flush + replay rebuilds everything still relevant.
             inner.left_total += inner.send_queue.len() as u64;
             inner.send_queue.clear();
             inner.send_times.clear();
+            // Likewise a one-shot request that waits for a socket or for
+            // AUTH: it must not go out under the next session's sign-in.
+            fail_one_shots_on_disconnect(&mut inner)
         });
+        // Borrow released: a callback may use the connection.
+        for on_answer in failed {
+            on_answer(Err(DISCONNECTED_REASON.to_string()));
+        }
     }
 
     /// Subscribe to events matching the given filters.
@@ -858,7 +903,7 @@ impl RelayConnection {
         self.one_shot(
             crate::topics::section_stats::SECTION_STATS_VERB,
             "stats",
-            false,
+            Gate::None,
             on_answer,
             |id| crate::topics::section_stats::section_stats_frame(id, channel),
         )
@@ -876,12 +921,19 @@ impl RelayConnection {
     /// whose NIP-11 document advertises it
     /// ([`crate::topics::pages::advertised`]). Holds no subscription.
     ///
-    /// With `wait_auth` (a topic in a gated zone) the frame is held until
-    /// the relay has accepted NIP-42 AUTH on the current socket, and goes
-    /// out then: a one-shot request is not replayed after AUTH as a REQ is,
-    /// so one sent early would be refused. Should the sign-in be given up
-    /// on, it goes out anyway and the relay's refusal is the answer.
-    /// [`Self::topic_page_held`] tells whether it is still waiting.
+    /// The frame goes out on an open socket; until one is open it is held.
+    /// With `wait_auth` (a topic in a gated zone) it is also held until the
+    /// relay has accepted NIP-42 AUTH on that socket: a one-shot request is
+    /// not replayed after AUTH as a REQ is, so one sent early would be
+    /// refused. Should the sign-in be given up on, it goes out anyway and
+    /// the relay's refusal is the answer.
+    ///
+    /// If the socket drops before the answer, the request is held again
+    /// and re-sent once on the next socket (after its AUTH, with
+    /// `wait_auth`), so a reconnect never loses it.
+    /// [`Self::topic_page_held`] tells whether it is waiting. When the
+    /// connection is closed for good ([`Self::disconnect`]), `on_answer`
+    /// gets [`DISCONNECTED_REASON`].
     pub fn topic_page(
         &self,
         channel: &str,
@@ -893,7 +945,7 @@ impl RelayConnection {
         self.one_shot(
             crate::topics::pages::TOPIC_PAGE_VERB,
             "tp",
-            wait_auth,
+            if wait_auth { Gate::Auth } else { Gate::Socket },
             on_answer,
             |id| crate::topics::pages::topic_page_frame(id, channel, root, sel),
         )
@@ -906,27 +958,22 @@ impl RelayConnection {
         self.cancel_one_shot(id);
     }
 
-    /// Whether `TOPIC-PAGE` request `id` is still waiting for AUTH to be
-    /// accepted before it is sent. A caller timing the relay's answer
-    /// starts its clock only once this is `false`.
+    /// Whether `TOPIC-PAGE` request `id` is waiting to be sent: for a
+    /// socket to open (at first, or after a reconnect), or for AUTH to be
+    /// resolved on it. A caller timing the relay's answer runs its clock
+    /// only while this is `false`.
     pub fn topic_page_held(&self, id: &str) -> bool {
-        self.with_inner(|rc| {
-            rc.borrow()
-                .one_shot
-                .get(id)
-                .is_some_and(|r| r.held.is_some())
-        })
+        self.with_inner(|rc| rc.borrow().one_shot.get(id).is_some_and(|r| r.held))
     }
 
     /// Register a one-shot request for `verb` under a fresh id
-    /// (`<prefix>_<n>`) and send the frame `frame(id)` builds, or, with
-    /// `wait_auth` on a socket whose AUTH is neither accepted nor given up
-    /// on, hold it until it is (see `release_held_one_shots`).
+    /// (`<prefix>_<n>`) and send the frame `frame(id)` builds, or hold it
+    /// until its `gate` is met (see `release_one_shots`).
     fn one_shot(
         &self,
         verb: &'static str,
         prefix: &str,
-        wait_auth: bool,
+        gate: Gate,
         on_answer: VerbCallback,
         frame: impl FnOnce(&str) -> String,
     ) -> String {
@@ -935,17 +982,15 @@ impl RelayConnection {
             inner.sub_counter += 1;
             let id = format!("{prefix}_{}", inner.sub_counter);
             let frame = frame(&id);
-            let hold = wait_auth && !inner.auth_accepted && !inner.auth_refused;
-            let (held, send) = if hold {
-                (Some(frame), None)
-            } else {
-                (None, Some(frame))
-            };
+            let held = !gate_met(&inner, gate);
+            let send = (!held).then(|| frame.clone());
             inner.one_shot.insert(
                 id.clone(),
                 OneShotRequest {
                     verb,
                     on_answer,
+                    gate,
+                    frame,
                     held,
                 },
             );
@@ -1340,7 +1385,7 @@ fn refuse_auth(inner_rc: &Rc<RefCell<RelayInner>>, reason: &str) {
         // One-shot requests held for AUTH go out too: the relay's refusal
         // is their answer.
         let mut deferred = std::mem::take(&mut inner.deferred_writes);
-        deferred.extend(take_held_one_shots(&mut inner));
+        deferred.extend(release_one_shots(&mut inner, |_| true));
         deferred
     };
     for msg in deferred {
@@ -1509,20 +1554,84 @@ fn arm_req_watch_in(
     );
 }
 
-/// The frames of the one-shot requests held for AUTH, in the order they were
-/// asked, each marked as sent.
-fn take_held_one_shots(inner: &mut RelayInner) -> Vec<String> {
-    let mut held: Vec<(u32, String)> = inner
+/// Whether the socket is open, as far as one-shot requests are concerned.
+fn socket_open(inner: &RelayInner) -> bool {
+    #[cfg(test)]
+    if let Some(open) = inner.test_open {
+        return open;
+    }
+    matches!(&inner.ws, Some(ws) if ws.ready_state() == WebSocket::OPEN)
+}
+
+/// Whether a one-shot request with `gate` may go out now.
+fn gate_met(inner: &RelayInner, gate: Gate) -> bool {
+    match gate {
+        Gate::None => true,
+        Gate::Socket => socket_open(inner),
+        Gate::Auth => socket_open(inner) && (inner.auth_accepted || inner.auth_refused),
+    }
+}
+
+/// The frames of the held one-shot requests whose gate `ready` says is now
+/// met, in the order they were asked, each marked as sent.
+fn release_one_shots(inner: &mut RelayInner, ready: impl Fn(Gate) -> bool) -> Vec<String> {
+    let mut frames: Vec<(u32, String)> = inner
         .one_shot
         .iter_mut()
-        .filter_map(|(id, r)| {
-            let frame = r.held.take()?;
+        .filter(|(_, r)| r.held && ready(r.gate))
+        .map(|(id, r)| {
+            r.held = false;
             let n = id.rsplit('_').next().and_then(|n| n.parse().ok());
-            Some((n.unwrap_or(u32::MAX), frame))
+            (n.unwrap_or(u32::MAX), r.frame.clone())
         })
         .collect();
-    held.sort();
-    held.into_iter().map(|(_, frame)| frame).collect()
+    frames.sort();
+    frames.into_iter().map(|(_, frame)| frame).collect()
+}
+
+/// The socket is gone (closed, or about to be replaced): every gated
+/// one-shot request not yet answered is held again, and any copy of its
+/// frame still queued is withdrawn, so it cannot be flushed onto the next
+/// socket before that socket's AUTH. `SECTION-STATS` is left as it is.
+fn hold_one_shots(inner: &mut RelayInner) {
+    let mut frames: HashSet<String> = HashSet::new();
+    for request in inner.one_shot.values_mut() {
+        if request.gate != Gate::None {
+            request.held = true;
+            frames.insert(request.frame.clone());
+        }
+    }
+    if frames.is_empty() {
+        return;
+    }
+    inner.pending_messages.retain(|m| !frames.contains(m));
+    let before = inner.send_queue.len();
+    inner.send_queue.retain(|m| !frames.contains(m));
+    inner.left_total += (before - inner.send_queue.len()) as u64;
+}
+
+/// A new socket is open and still anonymous: the frames of the one-shot
+/// requests to send on it now. Every unanswered gated request is held
+/// first (whether or not the old socket's close was seen), then those that
+/// only needed a socket go out again; those that need AUTH wait for it.
+fn one_shots_on_open(inner: &mut RelayInner) -> Vec<String> {
+    hold_one_shots(inner);
+    release_one_shots(inner, |gate| gate == Gate::Socket)
+}
+
+/// The connection is being closed for good: every gated one-shot request
+/// is dropped, and its callback returned to be told so.
+fn fail_one_shots_on_disconnect(inner: &mut RelayInner) -> Vec<VerbCallback> {
+    let ids: Vec<String> = inner
+        .one_shot
+        .iter()
+        .filter(|(_, r)| r.gate != Gate::None)
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.iter()
+        .filter_map(|id| inner.one_shot.remove(id))
+        .map(|r| r.on_answer)
+        .collect()
 }
 
 /// The one-shot request verb an unknown-verb `NOTICE` from an old relay is
@@ -1552,7 +1661,7 @@ fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
         // One-shot requests that waited for this (`RelayConnection::topic_page`
         // with `wait_auth`). They are sent once, here, not replayed: without
         // a socket they wait in the pending queue like any other frame.
-        let held = take_held_one_shots(&mut inner);
+        let held = release_one_shots(&mut inner, |_| true);
         let mut frames = Vec::new();
         let mut watches = Vec::new();
         if ws_live {
@@ -2279,10 +2388,151 @@ mod topic_page_tests {
         assert_eq!(c.test_sent().len(), 1, "sent once");
         c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 1}]));
         assert_eq!(seen.borrow().len(), 1);
-        // Once AUTH is accepted a gated request goes straight out.
+        // On an open socket whose AUTH is accepted a gated request goes
+        // straight out.
         let (later, _) = ask(&c, PageSelector::Last, true);
         assert!(!c.topic_page_held(&later));
         assert_eq!(c.test_sent().len(), 2);
+    }
+
+    #[test]
+    fn a_gated_request_made_while_reconnecting_waits_for_the_next_auth() {
+        let c = RelayConnection::for_tests();
+        c.test_accept_auth();
+        // The socket drops. Until the next one opens, the old socket's
+        // accepted AUTH says nothing about the session to come.
+        c.test_socket_closed();
+        let (id, seen) = ask(&c, PageSelector::Last, true);
+        assert!(c.topic_page_held(&id), "held in the reconnect gap");
+        assert!(c.test_sent().is_empty(), "not queued for the next socket");
+        c.test_socket_opened();
+        assert!(c.topic_page_held(&id), "the new socket is still anonymous");
+        assert!(c.test_sent().is_empty(), "nothing before its AUTH");
+        c.test_accept_auth();
+        assert_eq!(c.test_sent().len(), 1, "sent once, after AUTH");
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 1}]));
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_gated_frame_still_queued_when_the_socket_drops_is_held_again() {
+        let c = RelayConnection::for_tests();
+        c.test_accept_auth();
+        let (id, _) = ask(&c, PageSelector::Last, true);
+        assert_eq!(c.test_sent().len(), 1, "queued for the open socket");
+        // The socket drops with the frame still queued.
+        c.test_socket_closed();
+        assert!(c.topic_page_held(&id));
+        assert!(
+            c.test_sent().is_empty(),
+            "withdrawn: the next socket would flush it before AUTH"
+        );
+        c.test_socket_opened();
+        assert!(c.test_sent().is_empty());
+        c.test_accept_auth();
+        assert_eq!(c.test_sent().len(), 1);
+    }
+
+    #[test]
+    fn a_request_in_flight_is_sent_again_once_after_a_reconnect() {
+        let c = RelayConnection::for_tests();
+        let (id, seen) = ask(&c, PageSelector::Number(2), false);
+        let first = c.test_sent();
+        assert_eq!(first.len(), 1);
+        assert!(!c.topic_page_held(&id));
+        c.test_socket_closed();
+        assert!(c.topic_page_held(&id), "no socket to answer it");
+        // A new socket: the same frame, under the same id, once. An open
+        // seen without the close (the socket was replaced) does the same.
+        c.test_clear_sent();
+        c.test_socket_opened();
+        assert_eq!(c.test_sent(), first, "re-sent as it was");
+        assert!(!c.topic_page_held(&id));
+        c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 2}]));
+        assert_eq!(seen.borrow().len(), 1);
+        // Answered: the next reconnect sends nothing.
+        c.test_clear_sent();
+        c.test_socket_closed();
+        c.test_socket_opened();
+        assert!(c.test_sent().is_empty());
+    }
+
+    #[test]
+    fn a_request_made_with_no_socket_goes_out_when_one_opens() {
+        let c = RelayConnection::for_tests();
+        c.test_socket_closed();
+        let (id, _) = ask(&c, PageSelector::Last, false);
+        assert!(c.topic_page_held(&id));
+        assert!(c.test_sent().is_empty());
+        c.test_socket_opened();
+        assert_eq!(c.test_sent().len(), 1);
+        assert!(!c.topic_page_held(&id));
+    }
+
+    #[test]
+    fn section_stats_is_never_held_and_never_sent_again() {
+        let c = RelayConnection::for_tests();
+        c.test_socket_closed();
+        let (id, seen) = stats(&c);
+        assert_eq!(c.test_sent().len(), 1, "queued at once, socket or not");
+        c.test_socket_opened();
+        c.test_accept_auth();
+        c.test_socket_closed();
+        c.test_socket_opened();
+        assert_eq!(
+            c.test_sent().len(),
+            1,
+            "one frame, whatever the socket does"
+        );
+        // It survives a disconnect as before: its caller owns the timeout.
+        c.disconnect();
+        assert!(seen.borrow().is_empty());
+        assert!(c.inner.borrow().one_shot.contains_key(&id));
+    }
+
+    #[test]
+    fn a_sign_in_given_up_on_releases_a_held_request() {
+        let c = RelayConnection::for_tests();
+        let (id, _) = ask(&c, PageSelector::Last, true);
+        assert!(c.topic_page_held(&id));
+        c.test_give_up_auth();
+        assert!(!c.topic_page_held(&id));
+        assert_eq!(
+            c.test_sent().len(),
+            1,
+            "sent: the relay's refusal answers it"
+        );
+        // With AUTH given up on, the next gated request goes straight out.
+        let (later, _) = ask(&c, PageSelector::Last, true);
+        assert!(!c.topic_page_held(&later));
+    }
+
+    #[test]
+    fn disconnecting_fails_a_waiting_request_and_never_sends_it() {
+        let c = RelayConnection::for_tests();
+        // One sent and unanswered, one held for AUTH, one held for a socket.
+        let (flying, flying_seen) = ask(&c, PageSelector::Number(2), false);
+        let (gated, gated_seen) = ask(&c, PageSelector::Last, true);
+        c.test_socket_closed();
+        let (waiting, waiting_seen) = ask(&c, PageSelector::Number(3), false);
+        c.test_clear_sent();
+        c.disconnect();
+        for (id, seen) in [
+            (&flying, &flying_seen),
+            (&gated, &gated_seen),
+            (&waiting, &waiting_seen),
+        ] {
+            assert_eq!(
+                seen.borrow().as_slice(),
+                &[Err(DISCONNECTED_REASON.to_string())],
+                "{id}"
+            );
+            assert!(!c.inner.borrow().one_shot.contains_key(id.as_str()));
+        }
+        // The next session's socket and sign-in send none of them.
+        c.test_socket_opened();
+        c.test_accept_auth();
+        assert!(c.test_sent().is_empty());
     }
 
     #[test]
@@ -2302,7 +2552,41 @@ impl RelayConnection {
     /// A connection that never opens a socket; frames wait in the pending
     /// queue, where [`Self::test_sent`] reads them.
     pub(crate) fn for_tests() -> Self {
-        Self::build("ws://relay.test".into(), false)
+        let conn = Self::build("ws://relay.test".into(), false);
+        conn.inner.borrow_mut().test_open = Some(true);
+        conn
+    }
+
+    /// Forget the frames handed over so far.
+    pub(crate) fn test_clear_sent(&self) {
+        self.inner.borrow_mut().pending_messages.clear();
+    }
+
+    /// The socket closed: what `on_close` does for one-shot requests.
+    pub(crate) fn test_socket_closed(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.test_open = Some(false);
+        hold_one_shots(&mut inner);
+    }
+
+    /// A new socket opened, still anonymous: what `on_open` does for
+    /// one-shot requests (its other work needs a real socket).
+    pub(crate) fn test_socket_opened(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.test_open = Some(true);
+        inner.auth_accepted = false;
+        inner.auth_refused = false;
+        let frames = one_shots_on_open(&mut inner);
+        inner.pending_messages.extend(frames);
+    }
+
+    /// The sign-in on this socket was given up on: what `refuse_auth` does
+    /// for one-shot requests.
+    pub(crate) fn test_give_up_auth(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.auth_refused = true;
+        let frames = release_one_shots(&mut inner, |_| true);
+        inner.pending_messages.extend(frames);
     }
 
     /// Every frame handed to the connection so far, in order.

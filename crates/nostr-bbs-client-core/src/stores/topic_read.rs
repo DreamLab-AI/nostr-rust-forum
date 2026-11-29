@@ -22,7 +22,10 @@
 //! [`MAX_MARKS`] most recently moved marks. Not under
 //! `nostrbbs:read_positions`, whose map the index badges walk. Every write
 //! merges with what another tab stored, and a write by another tab is
-//! loaded. A signed-out reader's marks live in memory only. The marks hold
+//! loaded. A signed-out reader's marks live in memory only, and so do
+//! everyone's in a browser that withholds localStorage (storage disabled,
+//! or site data blocked): the store then works for the session and nothing
+//! throws. The marks hold
 //! topic ids and times, never titles or content; they stay on the device at
 //! sign-out, as the channel read positions do.
 //!
@@ -218,17 +221,13 @@ impl TopicReadStore {
     }
 
     /// Write the current account's marks, merged with what another tab has
-    /// stored since. Nothing is written for a signed-out reader, or once
-    /// the browser's stored session no longer names the owner (another tab
-    /// signed the account out).
+    /// stored since. Nothing is written for a signed-out reader. The owner
+    /// is the account this tab is signed in to, as the store tracks it
+    /// ([`Self::switch_owner`]).
     fn persist(&self) {
         let Some(owner) = self.owned.with_untracked(|o| o.owner.clone()) else {
             return;
         };
-        let session = crate::auth::persisted_session_pubkey();
-        if !crate::stores::thread_subs::persist_allowed(session.as_deref(), &owner) {
-            return;
-        }
         let stored = load(&owner, now_secs());
         self.owned.maybe_update(|o| o.marks.merge(&stored));
         let marks = self.owned.with_untracked(|o| o.marks.clone());
@@ -284,16 +283,20 @@ fn parse_stored(raw: Option<&str>, now: u64) -> TopicMarks {
         .unwrap_or_default()
 }
 
-/// `owner`'s stored marks; empty when absent or unreadable.
+/// The browser's localStorage, when there is one. `None` when the browser
+/// withholds it (storage disabled, or site data blocked): the marks then
+/// live in memory only, and nothing here throws.
+#[cfg(target_arch = "wasm32")]
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
+
+/// `owner`'s stored marks; empty when absent, unreadable, or when there is
+/// no storage to read.
 fn load(owner: &str, now: u64) -> TopicMarks {
     #[cfg(target_arch = "wasm32")]
-    let raw: Option<String> = {
-        use gloo::storage::Storage as _;
-        gloo::storage::LocalStorage::raw()
-            .get_item(&storage_key(owner))
-            .ok()
-            .flatten()
-    };
+    let raw: Option<String> =
+        local_storage().and_then(|s| s.get_item(&storage_key(owner)).ok().flatten());
     // Native builds have no browser storage: nothing is stored.
     #[cfg(not(target_arch = "wasm32"))]
     let raw: Option<String> = {
@@ -303,14 +306,16 @@ fn load(owner: &str, now: u64) -> TopicMarks {
     parse_stored(raw.as_deref(), now)
 }
 
-#[cfg(target_arch = "wasm32")]
+/// Write `owner`'s marks. A browser with no storage, or one that refuses
+/// the write (quota), keeps them in memory only.
 fn store(owner: &str, marks: &TopicMarks) {
-    use gloo::storage::Storage as _;
-    let _ = gloo::storage::LocalStorage::set(storage_key(owner), marks);
+    #[cfg(target_arch = "wasm32")]
+    if let (Some(storage), Ok(json)) = (local_storage(), serde_json::to_string(marks)) {
+        let _ = storage.set_item(&storage_key(owner), &json);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (owner, marks);
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-fn store(_owner: &str, _marks: &TopicMarks) {}
 
 // -- Context ------------------------------------------------------------------
 
