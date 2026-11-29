@@ -2877,21 +2877,17 @@ mod tests {
     }
 
     #[test]
-    fn a_topic_opened_the_old_way_keeps_the_old_list_rule() {
+    fn the_page_rule_decides_only_while_the_topic_is_open_as_a_page() {
         rig(true, |r| {
-            let key = r.store.register_topic(CHAN, ROOT);
+            let key = topic_key(ROOT);
             let route = |ev: NostrEvent| {
                 r.store
                     .route_to_list(&key, CHAN.to_string(), ev)
                     .map(|(list, _)| list)
             };
-            // Any reply to the topic, on whatever page it would be.
-            assert_eq!(route(post("p900", 900)), Some(key.clone()));
-            assert_eq!(route(child_of("other", "elsewhere", 901)), None);
             assert_eq!(r.store.topic_page_state(ROOT), None);
             assert!(!r.store.topic_page_is_open(&key));
 
-            // Once opened as a page, the page rule decides.
             let page = first_page(2);
             r.show(
                 PageSelector::Last,
@@ -2900,9 +2896,9 @@ mod tests {
             );
             assert_eq!(route(post("p900", 900)), None, "not on this page");
             assert_eq!(route(edit_of("ed", "p001", 902)), Some(key.clone()));
-            // Closed again, the old rule is back.
+            // Closed again, no page rule applies: the event stays in its channel.
             r.store.close_topic_page(ROOT);
-            assert_eq!(route(post("p900", 900)), Some(key));
+            assert_eq!(route(post("p900", 900)), Some(CHAN.to_string()));
         });
     }
 
