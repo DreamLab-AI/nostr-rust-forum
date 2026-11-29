@@ -149,6 +149,10 @@ fn download_recovery_html(sheet: RecoveryDownload<'_>) {
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 700px; margin: 0 auto; padding: 20px; color: #111; background: #fff; }}
   code {{ font-family: "SF Mono", "Cascadia Code", "Fira Code", monospace; word-break: break-all; }}
+  /* The key stays on ONE line so it copies out of a saved PDF in one piece,
+     and one click selects all of it. */
+  code.key {{ display: block; font-size: 12px; white-space: nowrap; word-break: normal; overflow-x: auto; user-select: all; -webkit-user-select: all; }}
+  @media print {{ code.key {{ overflow: visible; }} }}
   svg {{ width: 180px; height: 180px; }}
   .section {{ border: 1px solid #d1d5db; border-radius: 12px; padding: 16px; margin-bottom: 16px; }}
   .secret {{ border: 2px solid #dc2626; background: #fef2f2; }}
@@ -170,8 +174,9 @@ fn download_recovery_html(sheet: RecoveryDownload<'_>) {
   <p style="font-size:12px;color:#1f2937;margin:6px 0">This is the master key to your account. Anyone who reads it can sign in as you.</p>
   <div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap">
     <div style="flex-shrink:0">{nsec_qr}</div>
-    <div style="min-width:0;flex:1"><p style="font-size:10px;color:#dc2626;text-transform:uppercase;margin-bottom:4px">recovery key (nsec)</p><code style="font-size:12px">{nsec}</code></div>
   </div>
+  <p style="font-size:10px;color:#dc2626;text-transform:uppercase;margin:10px 0 4px">recovery key (nsec)</p>
+  <code class="key">{nsec}</code>
 </div>
 
 <div class="section">
@@ -339,6 +344,26 @@ pub(crate) fn RecoverySheet(
         printed.set(true);
     };
 
+    // Copy the recovery key exactly, for a password manager. Screen only.
+    let key_copied = RwSignal::new(false);
+    let key_for_copy = StoredValue::new(nsec.clone());
+    let on_copy_key = move |_| {
+        nostr_bbs_client_core::utils::clipboard::copy_text_then(
+            &key_for_copy.get_value(),
+            move |ok| {
+                if ok {
+                    key_copied.try_set(true);
+                    crate::utils::set_timeout_once(
+                        move || {
+                            key_copied.try_set(false);
+                        },
+                        2000,
+                    );
+                }
+            },
+        );
+    };
+
     let on_print = move |_| {
         if let Some(window) = web_sys::window() {
             window.print().ok();
@@ -411,6 +436,10 @@ pub(crate) fn RecoverySheet(
                  }\n\
                  .rs-qr svg { width: 160px; height: 160px; }\n\
                  .recovery-sheet code { word-break: break-all; }\n\
+                 .recovery-sheet code.rs-key { display: block; font-size: 12px; \
+                   white-space: nowrap; word-break: normal; overflow-x: auto; \
+                   user-select: all; -webkit-user-select: all; }\n\
+                 @media print { .recovery-sheet code.rs-key { overflow: visible; } }\n\
                  .rs-tearoff { border: 2px dashed #6b7280; border-radius: 0; \
                    position: relative; }\n\
                  @media print { .rs-tearoff { break-inside: avoid; } }"
@@ -499,20 +528,30 @@ pub(crate) fn RecoverySheet(
                             " in those apps — that\u{2019}s a different feature, not this key."
                         </p>
                     </details>
-                    <div class="flex flex-col sm:flex-row items-center gap-4">
-                        <div class="rs-qr flex-shrink-0" inner_html=nsec_qr></div>
-                        <div class="min-w-0 w-full">
-                            <p class="text-[10px] uppercase tracking-wide text-red-600 mb-1">
-                                "recovery key "
-                                <InfoTerm
-                                    term="(nsec)"
-                                    explainer="Your account's secret key — the technical name is \"nsec\". It's the master password for your account; never share it."
-                                    slug="nsec"
-                                />
-                            </p>
-                            <code class="block text-xs text-gray-900 font-mono">{nsec}</code>
-                        </div>
+                    <div class="rs-qr" inner_html=nsec_qr></div>
+                    // The key sits on its own full-width line and never wraps,
+                    // so it copies out of the saved PDF in one piece; one click
+                    // selects all of it (`.rs-key`).
+                    <div class="mt-3 flex items-center gap-3 mb-1">
+                        <p class="text-[10px] uppercase tracking-wide text-red-600">
+                            "recovery key "
+                            <InfoTerm
+                                term="(nsec)"
+                                explainer="Your account's secret key — the technical name is \"nsec\". It's the master password for your account; never share it."
+                                slug="nsec"
+                            />
+                        </p>
+                        <button
+                            type="button"
+                            on:click=on_copy_key
+                            class="rs-no-print text-xs font-semibold text-red-700 border border-red-300 rounded px-2 py-0.5 hover:bg-red-100"
+                            aria-label="Copy recovery key to clipboard"
+                            data-testid="recovery-key-copy"
+                        >
+                            {move || if key_copied.get() { "Copied" } else { "Copy" }}
+                        </button>
                     </div>
+                    <code class="rs-key text-gray-900 font-mono" data-testid="recovery-key-text">{nsec}</code>
                 </div>
 
                 // ── 📡 Server address (relay) ─────────────────────────────
