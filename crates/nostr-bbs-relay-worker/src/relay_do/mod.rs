@@ -18,6 +18,9 @@
 //! - `broadcast` -- Event broadcasting, NIP-16 treatment, wire protocol, rate limiting
 //! - `nip_handlers` -- NIP-01/09/42/45 protocol handlers, event storage, whitelist
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
+//! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
+//! - `post_rules` -- the SQL tag readers `SECTION-STATS` builds its statements from
+//! - `single_flight` -- one computation per key at a time, for both verbs
 
 mod broadcast;
 mod calendar_projection;
@@ -27,12 +30,15 @@ pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPRO
 mod mod_cache;
 mod nip42;
 mod nip_handlers;
+mod post_rules;
 mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
 mod section_stats;
 mod session;
+mod single_flight;
 mod storage;
+mod topic_page;
 
 use crate::auth::AdminCache;
 pub(crate) use mod_cache::ModCache;
@@ -77,6 +83,19 @@ pub(crate) fn section_stats_advert() -> serde_json::Value {
         "max_topics": section_stats::MAX_TOPICS,
         "count_visit_cap": section_stats::COUNT_VISIT_CAP,
         "memo_secs": section_stats::MEMO_TTL_SECS,
+    })
+}
+
+/// The NIP-11 `nostr_bbs.topic_page` block (ADR-2039): the verb, the wire
+/// version, the page size and the caps, from the constants the handler
+/// enforces.
+pub(crate) fn topic_page_advert() -> serde_json::Value {
+    serde_json::json!({
+        "verb": topic_page::VERB,
+        "version": topic_page::VERSION,
+        "per_page": topic_page::PER_PAGE,
+        "walk_cap": topic_page::WALK_CAP,
+        "memo_secs": topic_page::MEMO_TTL_SECS,
     })
 }
 
@@ -160,6 +179,9 @@ pub struct NostrRelayDO {
     /// ADR-2038: until when (seconds) to skip migration 0017's roots index
     /// after finding it missing.
     pub(crate) section_stats_index_retry: std::cell::Cell<u64>,
+    /// ADR-2039: the walked topics behind `TOPIC-PAGE` (read only after
+    /// admission; told of every save and deletion) and their single flight.
+    pub(crate) topic_pages: topic_page::TopicPages,
 }
 
 impl DurableObject for NostrRelayDO {
@@ -193,6 +215,7 @@ impl DurableObject for NostrRelayDO {
             section_stats_cache: TtlCache::new(section_stats::MEMO_TTL_SECS),
             section_stats_flight: section_stats::SingleFlight::default(),
             section_stats_index_retry: std::cell::Cell::new(0),
+            topic_pages: topic_page::TopicPages::default(),
         }
     }
 
@@ -423,6 +446,17 @@ impl DurableObject for NostrRelayDO {
                 };
                 let body = arr.get(2).cloned().unwrap_or(serde_json::Value::Null);
                 self.handle_section_stats(session_id, &ip, &ws, id, &body)
+                    .await;
+            }
+            topic_page::VERB => {
+                // ADR-2039: ["TOPIC-PAGE", <id>, {"channel", "root", <selector>}].
+                // A one-shot answer (or CLOSED), never a held subscription.
+                let Some(id) = arr[1].as_str().filter(|s| sub_id_ok(s)) else {
+                    Self::send_notice(&ws, "Invalid subscription ID");
+                    return Ok(());
+                };
+                let body = arr.get(2).cloned().unwrap_or(serde_json::Value::Null);
+                self.handle_topic_page(session_id, &ip, &ws, id, &body)
                     .await;
             }
             _ => {

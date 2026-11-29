@@ -1876,6 +1876,16 @@ impl NostrRelayDO {
             }
         }
         if saved {
+            // ADR-2039: bring the topic-page memo up to date before the OK,
+            // so a writer who then asks for the page holding their post
+            // finds it. A kind-5's targets leave the memo here too: its
+            // deletes run after the OK, and a page answered in between must
+            // not come from a memo that predates the deletion.
+            self.topic_pages.note_saved(&event, auth::js_now_secs());
+            if event.kind == 5 {
+                self.topic_pages
+                    .note_deleted(super::topic_page::deletion_targets(&event));
+            }
             Self::send_ok(ws, &event.id, true, "");
             self.broadcast_event(&event).await;
             // Activity tracking: increment posts_created and update last_active
@@ -1898,6 +1908,11 @@ impl NostrRelayDO {
                 let can_delete_any = is_admin
                     || trust::get_trust_level(&principal, &self.env).await >= TrustLevel::Trusted;
                 self.process_deletion(&event, can_delete_any).await;
+                // ADR-2039: the rows are gone now. A topic walked between
+                // the OK and this point may still list them: drop it, and
+                // stop any walk still in flight from being remembered.
+                self.topic_pages
+                    .note_deleted(super::topic_page::deletion_targets(&event));
             }
 
             // NIP-56: Process report events -- insert into reports table and check auto-hide
