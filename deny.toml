@@ -28,6 +28,9 @@ ignore = [
     "RUSTSEC-2026-0548",
     # Unmaintained / unsound transitive crates: see the same table.
     "RUSTSEC-2026-0374",
+    # curve25519-dalek 4.1.3 via age -> x25519-dalek: AVX-512 backend only,
+    # which needs a nightly compiler; see the same table.
+    "RUSTSEC-2026-0620",
 ]
 
 # ---------------------------------------------------------------------------
