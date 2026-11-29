@@ -69,14 +69,27 @@ thread_local! {
     static REFUSED_HOSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
-/// The site part of an http(s) URL, lowercased, without port or credentials.
+/// The site of a plain http(s) URL, lowercased.
+///
+/// `None` for anything but a bare host name: credentials, an explicit port, a
+/// backslash or an IP literal. The preview service refuses or reads those
+/// differently, so a refusal of such a URL says nothing about its site.
 fn host_of(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?.split(':').next()?;
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    let host = rest.split(['/', '?', '#']).next()?;
+    let plain = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    plain.then(|| host.to_ascii_lowercase())
+}
+
+/// Whether a 400 answer's `error` text is the allow-list refusal, the only
+/// refusal that holds for every link to the same site.
+fn is_allow_list_refusal(error: &str) -> bool {
+    error.contains("preview allow-list")
 }
 
 /// What this session already knows about `url`, if anything.
@@ -110,6 +123,17 @@ enum FetchError {
     Refused,
     /// Anything else: may work on a later try, so it is not remembered.
     Other,
+}
+
+impl OgData {
+    /// Nothing to show: no title, description, image or site name.
+    fn is_blank(&self) -> bool {
+        let blank = |f: &Option<String>| f.as_deref().is_none_or(|v| v.trim().is_empty());
+        blank(&self.title)
+            && blank(&self.description)
+            && blank(&self.image)
+            && blank(&self.site_name)
+    }
 }
 
 /// Internal loading state for the preview fetch.
@@ -171,6 +195,11 @@ pub(crate) fn LinkPreview(
                         let url_clone = fetch_url.clone();
                         wasm_bindgen_futures::spawn_local(async move {
                             match fetch_og_data(&url_clone).await {
+                                // Nothing to show: the plain link, not an
+                                // empty frame.
+                                Ok(data) if data.is_blank() => {
+                                    state_sig.set(PreviewState::Failed);
+                                }
                                 Ok(data) => {
                                     remember_loaded(&url_clone, &data);
                                     state_sig.set(PreviewState::Loaded(data));
@@ -338,7 +367,21 @@ async fn fetch_og_data(url: &str) -> Result<OgData, FetchError> {
 
     let resp: web_sys::Response = resp_val.unchecked_into();
     if !resp.ok() {
-        return Err(if resp.status() == 400 {
+        if resp.status() != 400 {
+            return Err(FetchError::Other);
+        }
+        // A 400 is also the answer to a malformed URL or a private address;
+        // only the allow-list refusal is about the site as a whole.
+        let error = match resp.json() {
+            Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise)
+                .await
+                .ok()
+                .and_then(|body| js_sys::Reflect::get(&body, &"error".into()).ok())
+                .and_then(|v| v.as_string())
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        return Err(if is_allow_list_refusal(&error) {
             FetchError::Refused
         } else {
             FetchError::Other
@@ -385,16 +428,56 @@ mod tests {
             host_of("https://Example.org/a?b#c").as_deref(),
             Some("example.org")
         );
-        assert_eq!(
-            host_of("http://u:p@example.org:8080/x").as_deref(),
-            Some("example.org")
-        );
+        // Not a bare host name: no site is named, so no site can be blamed.
+        for odd in [
+            "http://u:p@example.org/x",
+            "https://example.org:8443/x",
+            "https://a.example\\@example.org/",
+            "https://[::1]/",
+        ] {
+            assert_eq!(host_of(odd), None, "{odd}");
+        }
         assert_eq!(
             host_of("https://example.org").as_deref(),
             Some("example.org")
         );
         assert_eq!(host_of("ftp://example.org/"), None);
         assert_eq!(host_of("https:///path"), None);
+    }
+
+    #[test]
+    fn only_the_allow_list_refusal_is_about_the_site() {
+        assert!(is_allow_list_refusal(
+            "URL not allowed (this site is not on the forum's preview allow-list)"
+        ));
+        assert!(!is_allow_list_refusal(
+            "URL not allowed (private or internal address)"
+        ));
+        assert!(!is_allow_list_refusal("Invalid URL"));
+        assert!(!is_allow_list_refusal(""));
+    }
+
+    #[test]
+    fn a_refusal_of_an_odd_url_does_not_blame_its_site() {
+        remember_refused("https://me@odd.test/x");
+        remember_refused("https://odd.test:8443/x");
+        assert_eq!(known_outcome("https://odd.test/a"), None);
+    }
+
+    #[test]
+    fn a_preview_with_nothing_to_show_is_blank() {
+        assert!(OgData::default().is_blank());
+        assert!(OgData {
+            url: Some("https://x.test/".into()),
+            title: Some("  ".into()),
+            ..OgData::default()
+        }
+        .is_blank());
+        assert!(!OgData {
+            site_name: Some("X".into()),
+            ..OgData::default()
+        }
+        .is_blank());
     }
 
     #[test]
