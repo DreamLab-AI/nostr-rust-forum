@@ -108,6 +108,8 @@ pub fn App() -> impl IntoView {
     // Topic subscriptions (unread counts, private cross-device copy), shared
     // with the forum on this origin. Before `init_sync` below.
     nostr_bbs_client_core::stores::thread_subs::provide_thread_subs();
+    // Per-topic read marks: where a thread opens (its first unread post).
+    nostr_bbs_client_core::stores::topic_read::provide_topic_read();
     // The subscriptions panel's open/closed state on this device.
     nostr_bbs_client_core::stores::subs_panel::provide_subs_panel();
     // Encrypted-zone search loads at sign-in, not at the first search.
@@ -339,10 +341,15 @@ pub fn App() -> impl IntoView {
         cls
     };
 
+    // The view switches on the route's screen: a thread's page and linked
+    // post are followed by the thread view itself, so turning a page keeps
+    // it (and its resolved root) mounted and sends one page request.
+    let screen = Memo::new(move |_| router.route.with(Route::screen));
+
     view! {
         <div class=root_class>
             <TuiShell>
-                {move || match router.route.get() {
+                {move || match screen.get() {
                     Route::Landing => view! { <LandingView/> }.into_any(),
                     Route::Zones => view! { <ZonesView/> }.into_any(),
                     Route::Zone { slug } => view! { <ZoneView slug=slug/> }.into_any(),
@@ -353,9 +360,9 @@ pub fn App() -> impl IntoView {
                         zone,
                         channel_id,
                         root_id,
-                        focus,
+                        ..
                     } => {
-                        view! { <ThreadView zone=zone channel_id=channel_id root_id=root_id focus=focus/> }
+                        view! { <ThreadView zone=zone channel_id=channel_id root_id=root_id/> }
                             .into_any()
                     }
                     Route::Go { event_id, channel } => {

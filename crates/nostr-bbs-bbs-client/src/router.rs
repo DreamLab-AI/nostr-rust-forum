@@ -27,14 +27,18 @@ pub enum Route {
     Zone { slug: String },
     /// A board's topic list (kind-40 channel).
     Board { zone: String, channel_id: String },
-    /// A thread view (root kind-42 + kind-42/1111 replies), opened at its
-    /// newest post, or at post `focus` when set (a notification, a search
-    /// hit, a bookmark).
+    /// A thread view: one numbered page of the topic (root kind-42 +
+    /// kind-42/1111 replies). Opened at the page holding post `focus` when
+    /// set (a notification, a search hit, a bookmark), else at page `page`
+    /// when set, else at the page holding the reader's first unread post,
+    /// else at the last page.
     Thread {
         zone: String,
         channel_id: String,
         root_id: String,
         focus: Option<String>,
+        /// The page named in the address (`?page=N`), from 1.
+        page: Option<u32>,
     },
     /// A link to one post (`event_id`, optionally its channel), resolved to
     /// the topic that holds it and replaced by that [`Route::Thread`]. The
@@ -92,14 +96,18 @@ impl Route {
                 zone,
                 channel_id,
                 root_id,
-                focus: None,
-            } => format!("#/z/{zone}/b/{channel_id}/t/{root_id}"),
-            Route::Thread {
-                zone,
-                channel_id,
-                root_id,
-                focus: Some(f),
-            } => format!("#/z/{zone}/b/{channel_id}/t/{root_id}/p/{f}"),
+                focus,
+                page,
+            } => {
+                let mut hash = format!("#/z/{zone}/b/{channel_id}/t/{root_id}");
+                if let Some(f) = focus {
+                    hash.push_str(&format!("/p/{f}"));
+                }
+                if let Some(n) = page {
+                    hash.push_str(&format!("?page={n}"));
+                }
+                hash
+            }
             Route::Go {
                 event_id,
                 channel: None,
@@ -142,6 +150,12 @@ impl Route {
                 .find(|(key, v)| *key == k && !v.is_empty())
                 .map(|(_, v)| v.to_string())
         };
+        // A page number is a positive integer; anything else names none.
+        let page = || {
+            param("page")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n >= 1)
+        };
         let path = path.trim_matches('/');
         if path.is_empty() {
             return Route::Zones;
@@ -166,12 +180,14 @@ impl Route {
                 channel_id: (*channel_id).to_string(),
                 root_id: (*root_id).to_string(),
                 focus: param("focus"),
+                page: page(),
             },
             ["z", zone, "b", channel_id, "t", root_id, "p", focus] => Route::Thread {
                 zone: (*zone).to_string(),
                 channel_id: (*channel_id).to_string(),
                 root_id: (*root_id).to_string(),
                 focus: Some((*focus).to_string()),
+                page: page(),
             },
             ["go", event_id] => Route::Go {
                 event_id: (*event_id).to_string(),
@@ -210,6 +226,29 @@ impl Route {
             ["settings"] | ["config"] => Route::Settings,
             ["help"] | ["about"] => Route::Help,
             _ => Route::Zones,
+        }
+    }
+
+    /// The screen this route shows: the route itself, except that a thread
+    /// route forgets its page and linked post. The app switches views on
+    /// the screen, so turning a page (or following a link to another post
+    /// of the same topic) keeps the thread view mounted; the view follows
+    /// the page and focus itself.
+    pub fn screen(&self) -> Route {
+        match self {
+            Route::Thread {
+                zone,
+                channel_id,
+                root_id,
+                ..
+            } => Route::Thread {
+                zone: zone.clone(),
+                channel_id: channel_id.clone(),
+                root_id: root_id.clone(),
+                focus: None,
+                page: None,
+            },
+            other => other.clone(),
         }
     }
 
@@ -316,11 +355,14 @@ impl Route {
                 channel_id,
                 root_id,
                 focus,
+                page,
             } => {
                 let topic = format!("{}/{}", section(zone, channel_id), topic_slug(root_id));
-                match focus {
-                    Some(f) => format!("{topic}?focus={f}"),
-                    None => topic,
+                // A linked post decides its page in the forum too.
+                match (focus, page) {
+                    (Some(f), _) => format!("{topic}?focus={f}"),
+                    (None, Some(n)) => format!("{topic}?page={n}"),
+                    (None, None) => topic,
                 }
             }
             Route::Go { event_id, channel } => jump_link(event_id, channel.as_deref()),
@@ -581,12 +623,14 @@ mod tests {
                 channel_id: "abc123".into(),
                 root_id: "def456".into(),
                 focus: None,
+                page: None,
             },
             Route::Thread {
                 zone: "public".into(),
                 channel_id: "abc123".into(),
                 root_id: "def456".into(),
                 focus: Some("fff999".into()),
+                page: None,
             },
             Route::Go {
                 event_id: "e1".into(),
@@ -634,6 +678,75 @@ mod tests {
         }
     }
 
+    fn thread(focus: Option<&str>, page: Option<u32>) -> Route {
+        Route::Thread {
+            zone: "z1".into(),
+            channel_id: "c1".into(),
+            root_id: "r1".into(),
+            focus: focus.map(str::to_string),
+            page,
+        }
+    }
+
+    #[test]
+    fn thread_pages_round_trip() {
+        for (route, hash) in [
+            (thread(None, None), "#/z/z1/b/c1/t/r1"),
+            (thread(None, Some(3)), "#/z/z1/b/c1/t/r1?page=3"),
+            (thread(Some("p1"), None), "#/z/z1/b/c1/t/r1/p/p1"),
+            (thread(Some("p1"), Some(2)), "#/z/z1/b/c1/t/r1/p/p1?page=2"),
+        ] {
+            assert_eq!(route.to_hash(), hash);
+            assert_eq!(Route::from_hash(hash), route, "{hash}");
+        }
+    }
+
+    #[test]
+    fn thread_page_and_focus_parse_from_queries() {
+        assert_eq!(
+            Route::from_hash("#/z/z1/b/c1/t/r1?page=12"),
+            thread(None, Some(12))
+        );
+        assert_eq!(
+            Route::from_hash("#/z/z1/b/c1/t/r1?focus=p1&page=4"),
+            thread(Some("p1"), Some(4))
+        );
+        assert_eq!(
+            Route::from_hash("#/z/z1/b/c1/t/r1?page=4&focus=p1"),
+            thread(Some("p1"), Some(4))
+        );
+    }
+
+    #[test]
+    fn a_thread_page_that_is_not_a_positive_number_names_no_page() {
+        for bad in ["0", "abc", "-1", "", "2.5", "99999999999"] {
+            assert_eq!(
+                Route::from_hash(&format!("#/z/z1/b/c1/t/r1?page={bad}")),
+                thread(None, None),
+                "page={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_screen_of_a_thread_forgets_its_page_and_focus() {
+        assert_eq!(thread(Some("p1"), Some(3)).screen(), thread(None, None));
+        assert_eq!(thread(None, Some(3)).screen(), thread(None, None));
+        assert_eq!(Route::Help.screen(), Route::Help);
+        assert_ne!(
+            thread(None, None).screen(),
+            Route::Thread {
+                zone: "z1".into(),
+                channel_id: "c1".into(),
+                root_id: "r2".into(),
+                focus: None,
+                page: None,
+            }
+            .screen(),
+            "another topic is another screen"
+        );
+    }
+
     #[test]
     fn slash_command_parsing() {
         assert_eq!(
@@ -670,6 +783,7 @@ mod tests {
             channel_id: "c1".into(),
             root_id: "r1".into(),
             focus: Some("p1".into()),
+            page: None,
         };
         assert_eq!(
             t.parent(None),
@@ -710,7 +824,8 @@ mod tests {
                 zone: "z1".into(),
                 channel_id: "c1".into(),
                 root_id: "r1".into(),
-                focus: Some("p1".into())
+                focus: Some("p1".into()),
+                page: None,
             },
             "a query never ends up inside the root id"
         );
@@ -734,6 +849,7 @@ mod tests {
             channel_id: cid.clone(),
             root_id: root.clone(),
             focus: None,
+            page: None,
         };
         assert_eq!(
             thread.forum_path(&[], &[]),
@@ -744,8 +860,32 @@ mod tests {
             channel_id: cid.clone(),
             root_id: root.clone(),
             focus: Some("p1".into()),
+            page: None,
         };
         assert!(focused.forum_path(&[], &[]).ends_with("?focus=p1"));
+        let paged = Route::Thread {
+            zone: "zone-x".into(),
+            channel_id: cid.clone(),
+            root_id: root.clone(),
+            focus: None,
+            page: Some(4),
+        };
+        assert_eq!(
+            paged.forum_path(&[], &[]),
+            format!(
+                "/zone-x/{}/{}?page=4",
+                section_slug(&cid),
+                topic_slug(&root)
+            )
+        );
+        let both = Route::Thread {
+            zone: "zone-x".into(),
+            channel_id: cid.clone(),
+            root_id: root.clone(),
+            focus: Some("p1".into()),
+            page: Some(4),
+        };
+        assert!(both.forum_path(&[], &[]).ends_with("?focus=p1"));
         assert_eq!(
             Route::Go {
                 event_id: "e1".into(),
@@ -803,6 +943,7 @@ mod tests {
             channel_id: rants.id.clone(),
             root_id: root.clone(),
             focus: None,
+            page: None,
         };
         assert_eq!(
             Some(thread.forum_path(&zones, &channels)),

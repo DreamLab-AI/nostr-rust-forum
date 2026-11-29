@@ -972,6 +972,8 @@ pub fn HelpView() -> impl IntoView {
                         <div class="bbs-kv-row"><code>"g p"</code><span>"Go to Solid Pod"</span></div>
                         <div class="bbs-kv-row"><code>"s"</code><span>"Subscribe to / unsubscribe from the focused topic row"</span></div>
                         <div class="bbs-kv-row"><code>"Enter"</code><span>"Open the focused topic row"</span></div>
+                        <div class="bbs-kv-row"><code>"n / p"</code><span>"Next / previous page of a thread"</span></div>
+                        <div class="bbs-kv-row"><code>"N / P"</code><span>"Last / first page of a thread"</span></div>
                         <div class="bbs-kv-row"><code>"]"</code><span>"Show / hide subscribed topics"</span></div>
                         <div class="bbs-kv-row"><code>"["</code><span>"Show / hide the sidebar"</span></div>
                         <div class="bbs-kv-row"><code>"?"</code><span>"Open this Help screen"</span></div>

@@ -14,4 +14,5 @@ pub mod pod;
 pub mod search;
 pub mod system;
 pub mod thread;
+pub mod thread_pages;
 pub mod wallet;

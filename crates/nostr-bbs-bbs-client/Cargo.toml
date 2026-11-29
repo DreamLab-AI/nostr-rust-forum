@@ -82,7 +82,6 @@ web-sys = { workspace = true, features = [
     "MediaQueryList",
     "DomTokenList",
     "DomRect",
-    "ResizeObserver",
     "ScrollIntoViewOptions",
     "ScrollLogicalPosition",
     "Crypto",

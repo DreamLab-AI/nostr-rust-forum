@@ -12,6 +12,9 @@
 //! by the system back gesture or by going up. The browser's own restoration
 //! runs before a list has rendered, so on its own it can land short of (or
 //! at the top of) where the member was.
+//!
+//! A topic is read in numbered pages (`?page=N`), each its own history
+//! entry, so each page of a topic keeps its own position ([`scroll_key`]).
 
 use std::collections::HashMap;
 
@@ -25,6 +28,99 @@ use crate::auth::use_auth;
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param};
 use crate::utils::back_nav::{is_in_app_entry, is_up_link, restores_scroll, ForumRoute, FORUMS};
+
+/// How long a restore to a numbered topic page waits for that page to
+/// paint: the page request's own answer timeout.
+const THREAD_PAGE_WAIT_MS: i32 = crate::topics::TOPIC_PAGE_TIMEOUT_MS;
+
+/// The thread container's `data-topic-page` and `data-page`, if a thread is
+/// shown.
+fn thread_page_attrs() -> (Option<String>, Option<String>) {
+    let el = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("thread-page"));
+    match el {
+        Some(el) => (
+            el.get_attribute("data-topic-page"),
+            el.get_attribute("data-page"),
+        ),
+        None => (None, None),
+    }
+}
+
+/// Whether a restore may start. Anything but a numbered topic page
+/// (`want_page`) at once. A topic page once the thread shows that page
+/// painted (`state` "ready" with `shown` the same page number: the page
+/// left may still be on screen, ready, for a moment), or failed, or after
+/// [`THREAD_PAGE_WAIT_MS`] (`waited_ms`).
+fn restore_may_start(
+    want_page: Option<u32>,
+    state: Option<&str>,
+    shown: Option<&str>,
+    waited_ms: i32,
+) -> bool {
+    let Some(want) = want_page else {
+        return true;
+    };
+    waited_ms >= THREAD_PAGE_WAIT_MS
+        || state == Some("failed")
+        || (state == Some("ready") && shown.and_then(|p| p.parse::<u32>().ok()) == Some(want))
+}
+
+/// The part of a base-relative app path before its query or fragment.
+fn path_part(target: &str) -> &str {
+    let end = target.find(['?', '#']).unwrap_or(target.len());
+    &target[..end]
+}
+
+/// The value of query parameter `name` in `target` (an app path that may
+/// carry a query and a fragment).
+fn query_value<'a>(target: &'a str, name: &str) -> Option<&'a str> {
+    let query = target.split('#').next()?.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// `path` with the router's `search` (with or without its leading `?`).
+fn with_query(path: &str, search: &str) -> String {
+    let search = search.trim_start_matches('?');
+    if search.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{search}")
+    }
+}
+
+/// The page number a topic address names (`?page=N`, at least 1).
+fn topic_page(target: &str) -> Option<u32> {
+    if !matches!(ForumRoute::parse(target), ForumRoute::Topic { .. }) {
+        return None;
+    }
+    query_value(target, "page")?
+        .parse::<u32>()
+        .ok()
+        .map(|p| p.max(1))
+}
+
+/// The key a page's scroll position is kept under: its path, and for a
+/// numbered page of a topic `?page=N` too, so the pages of one topic do not
+/// share one position. Any other query and the fragment are ignored.
+pub(crate) fn scroll_key(target: &str) -> String {
+    let path = path_part(target);
+    match topic_page(target) {
+        Some(page) => format!("{path}?page={page}"),
+        None => path.to_string(),
+    }
+}
+
+/// Whether returning to `target` puts its saved position back: list pages
+/// (client-core's rule), and a numbered page of a topic. A link to a post
+/// (`focus`) is left to the thread page, which scrolls to that post.
+fn restores(target: &str) -> bool {
+    restores_scroll(target)
+        || (topic_page(target).is_some() && query_value(target, "focus").is_none_or(str::is_empty))
+}
 
 /// How long a restore keeps trying, in 50 ms steps (content arrives late).
 const RESTORE_ATTEMPTS: u32 = 40;
@@ -62,23 +158,35 @@ pub struct ScrollMemory {
 
 impl ScrollState {
     /// The current page's address was replaced in place, `from` → `to` (an
-    /// old-form section or topic URL made canonical): keep one entry, under
-    /// `to`, and let a restore already under way carry on there.
+    /// old-form section or topic URL made canonical; both paths without a
+    /// query): keep one entry per page, under `to`, and let a restore
+    /// already under way carry on there. Every page of a topic moves.
     fn rename(&mut self, from: &str, to: &str) {
         if from == to {
             return;
         }
-        if let Some(y) = self.positions.remove(from) {
-            self.positions.entry(to.to_string()).or_insert(y);
+        let moved = |key: &str| -> Option<String> {
+            (path_part(key) == from).then(|| format!("{to}{}", &key[from.len()..]))
+        };
+        let keys: Vec<String> = self
+            .positions
+            .keys()
+            .filter(|k| path_part(k) == from)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let (Some(y), Some(new_key)) = (self.positions.remove(&key), moved(&key)) {
+                self.positions.entry(new_key).or_insert(y);
+            }
         }
-        if self.returning_to.as_deref() == Some(from) {
-            self.returning_to = Some(to.to_string());
+        if let Some(target) = self.returning_to.as_deref().and_then(moved) {
+            self.returning_to = Some(target);
         }
-        if self.current == from {
-            self.current = to.to_string();
+        if let Some(current) = moved(&self.current) {
+            self.current = current.clone();
             if self.restoring {
                 // The route reaching `to` is the same page, not a fresh visit.
-                self.returning_to = Some(to.to_string());
+                self.returning_to = Some(current);
             }
         }
     }
@@ -133,18 +241,17 @@ impl ScrollMemory {
         self.state.update_value(|s| s.rename(from, to));
     }
 
-    /// History traversal (Back, the back gesture) to `path`. The router's
-    /// own popstate listener was registered first, and the route effect it
-    /// triggers runs as soon as that listener returns, so this usually runs
-    /// after the route has already reached `path`; see [`ScrollState::popped`].
-    fn popped(self, path: String) {
+    /// History traversal (Back, the back gesture) to `address` (an app path
+    /// with its query). The router's own popstate listener was registered
+    /// first, and the route effect it triggers runs as soon as that listener
+    /// returns, so this usually runs after the route has already reached
+    /// it; see [`ScrollState::popped`].
+    fn popped(self, address: String) {
         let y = scroll_y();
-        let target = self
-            .state
-            .try_update_value(|s| s.popped(&path, y))
-            .flatten();
-        if let Some(y) = target.filter(|_| restores_scroll(&path)) {
-            self.restore(y);
+        let key = scroll_key(&address);
+        let target = self.state.try_update_value(|s| s.popped(&key, y)).flatten();
+        if let Some(y) = target.filter(|_| restores(&address)) {
+            self.restore(y, topic_page(&address));
         }
     }
 
@@ -162,7 +269,10 @@ impl ScrollMemory {
         });
     }
 
-    fn restore(self, y: f64) {
+    /// Restore offset `y`. For a numbered topic page (`topic_page`), first
+    /// wait for that page to paint: until then the thread shows a
+    /// fixed-height placeholder, and the offset may not exist yet.
+    fn restore(self, y: f64, topic_page: Option<u32>) {
         let Some(generation) = self.state.try_update_value(|s| {
             s.restoring = true;
             s.generation = s.generation.wrapping_add(1);
@@ -170,7 +280,26 @@ impl ScrollMemory {
         }) else {
             return;
         };
-        self.restore_step(generation, y, 0, 0);
+        self.await_thread_page(generation, y, topic_page, 0);
+    }
+
+    /// Wait (in restore steps) until the thread shows page `topic_page`
+    /// painted, or failed, or [`THREAD_PAGE_WAIT_MS`] has passed; then
+    /// restore. Cancelled like any restore.
+    fn await_thread_page(self, generation: u32, y: f64, topic_page: Option<u32>, waited_ms: i32) {
+        let (state, shown) = thread_page_attrs();
+        if restore_may_start(topic_page, state.as_deref(), shown.as_deref(), waited_ms) {
+            self.restore_step(generation, y, 0, 0);
+            return;
+        }
+        crate::utils::set_timeout_once(
+            move || {
+                if self.state.try_with_value(|s| s.generation) == Some(generation) {
+                    self.await_thread_page(generation, y, topic_page, waited_ms + RESTORE_STEP_MS);
+                }
+            },
+            RESTORE_STEP_MS,
+        );
     }
 
     /// Put the window at `y` once the page is tall enough to hold it, and
@@ -234,9 +363,15 @@ fn max_scroll(window: &web_sys::Window) -> f64 {
 /// location).
 pub fn provide_scroll_memory() -> ScrollMemory {
     let location = use_location();
+    let address = move || {
+        with_query(
+            &current_app_path(&location.pathname.get()),
+            &location.search.get(),
+        )
+    };
     let memory = ScrollMemory {
         state: StoredValue::new(ScrollState {
-            current: current_app_path(&location.pathname.get_untracked()),
+            current: scroll_key(&untrack(address)),
             ..Default::default()
         }),
     };
@@ -261,8 +396,12 @@ pub fn provide_scroll_memory() -> ScrollMemory {
     // The router updates the location from its own popstate listener, but
     // the DOM is still the outgoing page here: take its offset now.
     let on_pop = window_event_listener(leptos::ev::popstate, move |_| {
-        if let Some(pathname) = web_sys::window().and_then(|w| w.location().pathname().ok()) {
-            memory.popped(current_app_path(&pathname));
+        let Some(location) = web_sys::window().map(|w| w.location()) else {
+            return;
+        };
+        if let Ok(pathname) = location.pathname() {
+            let search = location.search().unwrap_or_default();
+            memory.popped(with_query(&current_app_path(&pathname), &search));
         }
     });
     // An in-app link click: capture phase, so it runs before the router's
@@ -284,7 +423,7 @@ pub fn provide_scroll_memory() -> ScrollMemory {
                     let target = link.get_attribute("href").map(|h| current_app_path(&h));
                     let here = memory.state.with_value(|s| s.current.clone());
                     if let Some(target) = target.filter(|t| is_up_link(&here, t)) {
-                        memory.expect_return(target);
+                        memory.expect_return(scroll_key(&target));
                     }
                 }
             },
@@ -304,8 +443,12 @@ pub fn provide_scroll_memory() -> ScrollMemory {
         interrupts.into_iter().for_each(|h| h.remove());
     });
 
+    // Runs when the page changes: another path, or another page of a topic.
+    // A query change that names no other page (a linked post) is not one.
+    let key = Memo::new(move |_| scroll_key(&address()));
     Effect::new(move |_| {
-        let path = current_app_path(&location.pathname.get());
+        let path = key.get();
+        let address = untrack(address);
         let returning = memory.state.try_update_value(|s| {
             s.current = path.clone();
             s.frozen = false;
@@ -324,8 +467,8 @@ pub fn provide_scroll_memory() -> ScrollMemory {
             }
         });
         if let Some(Some(y)) = returning {
-            if restores_scroll(&path) {
-                memory.restore(y);
+            if restores(&address) {
+                memory.restore(y, topic_page(&address));
             }
         }
     });
@@ -518,6 +661,91 @@ mod tests {
         s.rename(OLD, CANONICAL);
         assert_eq!(s.positions.get(CANONICAL), Some(&900.0));
         assert_eq!(s.positions.len(), 1);
+    }
+
+    #[test]
+    fn each_page_of_a_topic_has_its_own_key() {
+        assert_eq!(scroll_key(TOPIC), TOPIC);
+        assert_eq!(
+            scroll_key(&format!("{TOPIC}?page=3")),
+            format!("{TOPIC}?page=3")
+        );
+        assert_eq!(
+            scroll_key(&format!("{TOPIC}?focus=ab&page=3#post-ab")),
+            format!("{TOPIC}?page=3"),
+            "a linked post and the fragment do not split the page's entry"
+        );
+        assert_eq!(
+            scroll_key(&format!("{TOPIC}?page=0")),
+            format!("{TOPIC}?page=1")
+        );
+        assert_eq!(scroll_key(&format!("{TOPIC}?page=x")), TOPIC);
+        assert_eq!(scroll_key(&format!("{TOPIC}?pages=3")), TOPIC);
+        assert_eq!(
+            scroll_key(&format!("{CANONICAL}?page=3")),
+            CANONICAL,
+            "only a topic is paged"
+        );
+        assert_eq!(with_query(TOPIC, "page=2"), format!("{TOPIC}?page=2"));
+        assert_eq!(with_query(TOPIC, "?page=2"), format!("{TOPIC}?page=2"));
+        assert_eq!(with_query(TOPIC, ""), TOPIC);
+    }
+
+    #[test]
+    fn a_numbered_topic_page_is_restored_but_a_linked_post_is_not() {
+        assert!(restores(CANONICAL), "a section is a list page");
+        assert!(restores(&format!("{TOPIC}?page=2")));
+        assert!(!restores(TOPIC), "no page: the thread page decides");
+        assert!(
+            !restores(&format!("{TOPIC}?page=2&focus=ab")),
+            "the thread page scrolls to the linked post"
+        );
+        assert!(restores(&format!("{TOPIC}?page=2&focus=")));
+    }
+
+    #[test]
+    fn a_topic_page_is_restored_only_once_that_page_has_painted() {
+        assert!(
+            restore_may_start(None, None, None, 0),
+            "a list page: at once"
+        );
+        assert!(
+            !restore_may_start(Some(2), None, None, 0),
+            "thread not shown yet"
+        );
+        assert!(!restore_may_start(Some(2), Some("pending"), None, 400));
+        assert!(
+            !restore_may_start(Some(2), Some("ready"), Some("3"), 400),
+            "the page left is still on screen"
+        );
+        assert!(restore_may_start(Some(2), Some("ready"), Some("2"), 400));
+        assert!(restore_may_start(Some(2), Some("failed"), None, 400));
+        assert!(
+            restore_may_start(Some(2), Some("pending"), None, THREAD_PAGE_WAIT_MS),
+            "bounded by the page timeout"
+        );
+    }
+
+    #[test]
+    fn a_renamed_topic_moves_every_page_entry() {
+        const OLD_TOPIC: &str = "/minimoonoir/s6d38b5f106d8/teddb1228c6efe63d";
+        let mut s = ScrollState {
+            current: format!("{OLD_TOPIC}?page=2"),
+            ..Default::default()
+        };
+        s.positions.insert(format!("{OLD_TOPIC}?page=1"), 100.0);
+        s.positions.insert(format!("{OLD_TOPIC}?page=2"), 200.0);
+        s.positions.insert(format!("{OLD_TOPIC}x?page=1"), 7.0);
+        s.rename(OLD_TOPIC, TOPIC);
+        assert_eq!(s.current, format!("{TOPIC}?page=2"));
+        assert_eq!(s.positions.get(&format!("{TOPIC}?page=1")), Some(&100.0));
+        assert_eq!(s.positions.get(&format!("{TOPIC}?page=2")), Some(&200.0));
+        assert_eq!(
+            s.positions.get(&format!("{OLD_TOPIC}x?page=1")),
+            Some(&7.0),
+            "another path sharing the prefix is left alone"
+        );
+        assert_eq!(s.positions.len(), 3);
     }
 
     #[test]

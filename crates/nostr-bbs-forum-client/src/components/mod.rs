@@ -60,6 +60,8 @@ pub mod canonical_address;
 pub mod continue_link;
 pub mod mobile_bottom_nav;
 pub mod notification_bell;
+pub mod pager;
+pub mod swipe_actions;
 
 // -- Forum/BBS Hierarchy (Stream 5) ------------------------------------------
 pub mod category_card;

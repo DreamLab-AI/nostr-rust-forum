@@ -65,13 +65,19 @@
 //! computation per channel runs at a time with every concurrent reader
 //! waiting for it, and at most [`MAX_CONCURRENT`] run at once.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use serde::Deserialize;
 
 use super::nip_handlers::{channel_read_decision_for, ReadDecision, ViewerContext};
+#[cfg_attr(
+    not(any(test, target_arch = "wasm32")),
+    allow(unused_imports, reason = "SQL is run through D1 only")
+)]
+use super::post_rules::{
+    expired, has_sealed, is_edit, marked_e, own_channel, sealed_inner, SEALED_COLUMN,
+};
+use super::single_flight;
 use crate::trust::ZoneLookupError;
 use crate::zone_config::ZoneConfig;
 
@@ -189,85 +195,6 @@ pub(crate) fn refusal_for(ctx: &ViewerContext) -> &'static str {
 // SQL
 // ---------------------------------------------------------------------------
 
-/// The value of the first `e` tag of `alias.tags` whose marker (4th element)
-/// is `marker`, in tag order.
-#[cfg_attr(
-    not(any(test, target_arch = "wasm32")),
-    allow(dead_code, reason = "SQL is run through D1 only")
-)]
-fn marked_e(alias: &str, marker: &str) -> String {
-    format!(
-        "(SELECT json_extract(jt.value, '$[1]') FROM json_each({alias}.tags) jt \
-          WHERE json_type(jt.value) = 'array' AND json_extract(jt.value, '$[0]') = 'e' \
-            AND json_extract(jt.value, '$[3]') = '{marker}' ORDER BY jt.key LIMIT 1)"
-    )
-}
-
-/// The channel an event is filed in: its first `root`-marked `e` tag, else
-/// its first `e` tag (`filter::channel_tag`, `sealed::channel_of`).
-#[cfg_attr(
-    not(any(test, target_arch = "wasm32")),
-    allow(dead_code, reason = "SQL is run through D1 only")
-)]
-fn own_channel(alias: &str) -> String {
-    format!(
-        "COALESCE({}, (SELECT json_extract(jt.value, '$[1]') FROM json_each({alias}.tags) jt \
-          WHERE json_type(jt.value) = 'array' AND json_array_length(jt.value) >= 2 \
-            AND json_extract(jt.value, '$[0]') = 'e' ORDER BY jt.key LIMIT 1))",
-        marked_e(alias, "root")
-    )
-}
-
-/// Whether the event is an edit (`["e", <target>, _, "edit"]`).
-#[cfg_attr(
-    not(any(test, target_arch = "wasm32")),
-    allow(dead_code, reason = "SQL is run through D1 only")
-)]
-fn is_edit(alias: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM json_each({alias}.tags) jt \
-          WHERE json_type(jt.value) = 'array' AND json_extract(jt.value, '$[0]') = 'e' \
-            AND json_extract(jt.value, '$[3]') = 'edit')"
-    )
-}
-
-/// Whether the event carries any `sealed` tag (well formed or not).
-#[cfg_attr(
-    not(any(test, target_arch = "wasm32")),
-    allow(dead_code, reason = "SQL is run through D1 only")
-)]
-fn has_sealed(alias: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM json_each({alias}.tags) jt \
-          WHERE json_type(jt.value) = 'array' AND json_extract(jt.value, '$[0]') = 'sealed')"
-    )
-}
-
-/// Whether the event has expired at `now_ph` under NIP-40, exactly as the
-/// REQ path decides (`storage::query_events_checked`: the first
-/// `expiration` tag's value as `u64::parse` reads it, an optional `+` then
-/// decimal digits with leading zeros allowed, strictly before now). Read from the row's own tags, like
-/// `filter::SQL_HAS_EXPIRATION`: an `event_tags` probe on `name =
-/// 'expiration'` let the planner walk every expiring row on the relay.
-#[cfg_attr(
-    not(any(test, target_arch = "wasm32")),
-    allow(dead_code, reason = "SQL is run through D1 only")
-)]
-fn expired(alias: &str, now_ph: &str) -> String {
-    // d: the digits after an optional '+'; z: d without leading zeros.
-    let v = "json_extract(jt.value, '$[1]')";
-    let d = format!("(CASE WHEN substr({v}, 1, 1) = '+' THEN substr({v}, 2) ELSE {v} END)");
-    let z = format!("ltrim({d}, '0')");
-    format!(
-        "COALESCE((SELECT CASE WHEN json_type(jt.value, '$[1]') = 'text' \
-             AND {d} <> '' AND {d} NOT GLOB '*[^0-9]*' AND length({z}) <= 18 \
-             THEN CAST({z} AS INTEGER) < {now_ph} ELSE 0 END \
-           FROM json_each({alias}.tags) jt \
-           WHERE json_type(jt.value) = 'array' AND json_array_length(jt.value) >= 2 \
-             AND json_extract(jt.value, '$[0]') = 'expiration' ORDER BY jt.key LIMIT 1), 0)"
-    )
-}
-
 /// Whether `r` is a reply to `value` in channel `?1` at time `?2`.
 #[cfg_attr(
     not(any(test, target_arch = "wasm32")),
@@ -296,10 +223,6 @@ fn root_shape() -> String {
         expired("ev", "?2"),
     )
 }
-
-/// The sealed-tags column of a root row (a JSON array of its `sealed` tags).
-const SEALED_COLUMN: &str = "(SELECT json_group_array(json(js.value)) FROM json_each(ev.tags) js \
-     WHERE json_type(js.value) = 'array' AND json_extract(js.value, '$[0]') = 'sealed') AS sealed";
 
 /// The channel's topic roots through migration 0017's partial index (topic
 /// roots only, keyed by the first tag's value): `?1` channel, `?2` now, `?3`
@@ -544,12 +467,7 @@ fn plan_topics(rows: Vec<Root>) -> Vec<TopicStat> {
     let mut shadow: HashMap<String, String> = HashMap::new(); // original -> envelope
     let mut out: Vec<TopicStat> = Vec::new();
     for r in rows {
-        let original = r
-            .sealed
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<Vec<String>>>(s).ok())
-            .and_then(|tags| nostr_bbs_core::sealed::parse_sealed(&tags))
-            .map(|s| s.inner_id);
+        let original = sealed_inner(r.sealed.as_deref());
         match original {
             Some(o) if ids.contains(&o) => {
                 shadow.insert(o, r.id.clone());
@@ -777,115 +695,15 @@ pub(crate) async fn compute<D: StatsDb>(
 
 /// A shared answer: the payload, `None` for a section that does not exist,
 /// or the error text.
-pub(crate) type Shared = Result<Option<serde_json::Value>, String>;
+pub(crate) type Shared = single_flight::Flown<Option<serde_json::Value>>;
 
-/// One waiter's slot for the leader's answer.
-pub(crate) struct Slot {
-    value: RefCell<Option<Shared>>,
-    waker: RefCell<Option<std::task::Waker>>,
-}
+/// Single flight per channel, at most [`MAX_CONCURRENT`] computations at
+/// once across channels; see [`single_flight::SingleFlight`].
+pub(crate) type SingleFlight =
+    single_flight::SingleFlight<Option<serde_json::Value>, MAX_CONCURRENT>;
 
-impl Slot {
-    fn new() -> Rc<Self> {
-        Rc::new(Self {
-            value: RefCell::new(None),
-            waker: RefCell::new(None),
-        })
-    }
-
-    fn fill(&self, v: Shared) {
-        if self.value.borrow().is_none() {
-            *self.value.borrow_mut() = Some(v);
-            if let Some(w) = self.waker.borrow_mut().take() {
-                w.wake();
-            }
-        }
-    }
-
-    /// The leader's answer, once it has one.
-    pub(crate) async fn wait(self: &Rc<Self>) -> Shared {
-        std::future::poll_fn(|cx| {
-            if let Some(v) = self.value.borrow_mut().take() {
-                return std::task::Poll::Ready(v);
-            }
-            *self.waker.borrow_mut() = Some(cx.waker().clone());
-            std::task::Poll::Pending
-        })
-        .await
-    }
-}
-
-/// Single flight per channel, and at most [`MAX_CONCURRENT`] computations
-/// in the isolate across channels (the COUNT builder's
-/// `InflightGuard`/`COUNT_FULL_MAX_CONCURRENT` pattern). Readers of a
-/// channel already being computed wait for that one answer (each was
-/// admitted on its own first); past the cap a new channel is refused busy.
-#[derive(Default)]
-pub(crate) struct SingleFlight {
-    inflight: RefCell<HashMap<String, Vec<Rc<Slot>>>>,
-    running: Cell<u32>,
-}
-
-/// What a request does: compute, wait for the computation running, or
-/// refuse.
-pub(crate) enum Role<'a> {
-    /// Compute, then [`LeadGuard::finish`].
-    Lead(LeadGuard<'a>),
-    /// Wait for the leader's answer.
-    Wait(Rc<Slot>),
-    /// Too many computations running.
-    Busy,
-}
-
-impl SingleFlight {
-    /// The role of a request for `key`.
-    pub(crate) fn begin(&self, key: &str) -> Role<'_> {
-        if let Some(waiters) = self.inflight.borrow_mut().get_mut(key) {
-            let slot = Slot::new();
-            waiters.push(slot.clone());
-            return Role::Wait(slot);
-        }
-        if self.running.get() >= MAX_CONCURRENT {
-            return Role::Busy;
-        }
-        self.running.set(self.running.get() + 1);
-        self.inflight
-            .borrow_mut()
-            .insert(key.to_string(), Vec::new());
-        Role::Lead(LeadGuard {
-            sf: self,
-            key: key.to_string(),
-        })
-    }
-}
-
-/// The leader's hold on its key and on one concurrency slot, released on
-/// drop; waiters not answered by then get an error.
-pub(crate) struct LeadGuard<'a> {
-    sf: &'a SingleFlight,
-    key: String,
-}
-
-impl LeadGuard<'_> {
-    /// Hand `answer` to every waiter and release the key.
-    pub(crate) fn finish(self, answer: Shared) {
-        self.release(answer);
-    }
-
-    fn release(&self, answer: Shared) {
-        let waiters = self.sf.inflight.borrow_mut().remove(&self.key);
-        for w in waiters.into_iter().flatten() {
-            w.fill(answer.clone());
-        }
-    }
-}
-
-impl Drop for LeadGuard<'_> {
-    fn drop(&mut self) {
-        self.release(Err("section stats computation abandoned".into()));
-        self.sf.running.set(self.sf.running.get().saturating_sub(1));
-    }
-}
+/// A request's part in a section's computation.
+pub(crate) type Role<'a> = single_flight::Role<'a, Option<serde_json::Value>, MAX_CONCURRENT>;
 
 // ---------------------------------------------------------------------------
 // Durable Object

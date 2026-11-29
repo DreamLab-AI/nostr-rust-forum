@@ -26,5 +26,6 @@ pub mod subs_panel;
 pub mod thread_subs;
 pub mod thread_subs_sync;
 pub mod tombstones;
+pub mod topic_read;
 pub mod zone_access;
 pub mod zones;
