@@ -104,7 +104,9 @@ impl ImageLoad {
     /// which does not affect loading.
     fn link_class(self) -> &'static str {
         match self {
-            Self::Pending => "post-media-link post-media-pending group",
+            // No `group` while pending: the open-full icon belongs to a shown
+            // picture, not to the placeholder.
+            Self::Pending => "post-media-link post-media-pending",
             Self::Shown => "post-media-link group",
             Self::Failed => "post-media-link post-media-gone",
         }
