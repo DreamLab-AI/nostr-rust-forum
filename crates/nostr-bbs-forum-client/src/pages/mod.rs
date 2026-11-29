@@ -28,6 +28,7 @@ mod settings;
 mod setup;
 mod table;
 mod thread;
+mod thread_address;
 mod wallet;
 
 // -- Re-exports ---------------------------------------------------------------
@@ -56,4 +57,5 @@ pub use setup::SetupPage;
 pub use signup::SignupPage;
 pub use table::TablePage;
 pub use thread::ThreadPage;
+pub(crate) use thread_address::page_href;
 pub use wallet::WalletPage;
