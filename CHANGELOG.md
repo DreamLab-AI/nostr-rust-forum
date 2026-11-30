@@ -18,6 +18,23 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Forum client: the iOS install card no longer pretends to install
+
+A member reported that on iPhone, Settings → Install the app offered a "Continue to the app" button. It saved the key in
+Safari, reloaded the page, and left them in Safari with no Home Screen app and a status line saying "Saved on this device".
+On iOS the Home Screen app has its own storage, so a key saved in Safari can never sign it in. All the step did was leave
+the private key stored in Safari. On iOS Safari the card now shows the Add to Home Screen steps, and nothing is saved and
+nothing reloads. The steps start with how to bring back a hidden Safari toolbar, say that Share may sit under the "···"
+menu, and end with leaving Safari for the new icon. A line says the forum works fine in Safari for anyone who would
+rather not install. The installed app still saves the key after its own first sign-in (`app.rs` standalone re-bake).
+
+The status line now reports only what the page can see. Outside the installed app it never says "installed". On iOS, if
+the old flow saved a key in Safari, the status line says so and offers Forget this device. Inside the installed app the
+card says so and hides the install controls. Android and desktop behave as before: save the key, then show the browser
+prompt or manual steps. The busy state is now cleared after a successful save. `pages/settings.rs` gains the pure
+functions `install_section` and `install_status`, with unit tests. `client-core`'s `ios_instructions` gains the toolbar
+and "···" steps, which onboarding shares. The unused `open_installed_app` (the `?pwa=1` navigation) is removed.
+
 ### Forum client: Enter inserts a new line in the post composer
 
 In the post and reply composer (`components/message_input.rs`), Enter and Shift+Enter now insert a new line; Ctrl+Enter, or
