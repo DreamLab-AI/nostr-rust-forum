@@ -710,6 +710,8 @@ pub(crate) fn MessageInput(
     });
 
     let on_keydown = Callback::new(move |ev: leptos::ev::KeyboardEvent| {
+        // `is_send_shortcut` decides; the mention picker below still takes a
+        // plain Enter to choose a candidate.
         let key = ev.key();
         if mention_open.get_untracked() {
             let len = mention_candidates.get_untracked().len();
@@ -743,7 +745,10 @@ pub(crate) fn MessageInput(
                 return;
             }
         }
-        if key == "Enter" && !ev.shift_key() {
+        // Plain Enter (and Shift+Enter) insert a new line, as in any textarea;
+        // Ctrl+Enter, or Cmd+Enter on macOS, sends. Keys pressed while an IME
+        // is composing never send.
+        if is_send_shortcut(&key, ev.ctrl_key(), ev.meta_key(), ev.is_composing()) {
             ev.prevent_default();
             // The Send button's own guards: an over-limit draft or a pending
             // upload is not sent, and must not be wiped by the clear that
@@ -1066,6 +1071,7 @@ pub(crate) fn MessageInput(
                     <button
                         class="w-8 h-8 flex items-center justify-center rounded-full bg-amber-500 hover:bg-amber-400 disabled:bg-gray-700 disabled:text-gray-500 text-gray-900 transition-all glow-hover flex-shrink-0"
                         on:click=move |_| do_send.run(())
+                        title="Send (Ctrl+Enter)"
                         disabled=move || is_empty() || is_over_limit() || uploading.get()
                         aria-label=move || {
                             if uploading.get() {
@@ -1109,9 +1115,42 @@ pub(crate) fn MessageInput(
 
 // -- Tests --------------------------------------------------------------------
 
+/// Whether a keydown in the composer should send the message.
+///
+/// Enter alone inserts a new line, as in any multi-line text box; only
+/// Ctrl+Enter (or Cmd+Enter on macOS) sends. A key pressed while an input
+/// method is composing text never sends, so confirming a CJK candidate with
+/// Enter cannot post a half-typed message.
+pub(crate) fn is_send_shortcut(key: &str, ctrl: bool, meta: bool, composing: bool) -> bool {
+    key == "Enter" && (ctrl || meta) && !composing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_enter_inserts_a_new_line() {
+        assert!(!is_send_shortcut("Enter", false, false, false));
+    }
+
+    #[test]
+    fn ctrl_or_cmd_enter_sends() {
+        assert!(is_send_shortcut("Enter", true, false, false));
+        assert!(is_send_shortcut("Enter", false, true, false));
+    }
+
+    #[test]
+    fn enter_while_composing_never_sends() {
+        assert!(!is_send_shortcut("Enter", true, false, true));
+        assert!(!is_send_shortcut("Enter", false, false, true));
+    }
+
+    #[test]
+    fn other_keys_with_ctrl_do_not_send() {
+        assert!(!is_send_shortcut("a", true, false, false));
+        assert!(!is_send_shortcut("Tab", true, false, false));
+    }
 
     #[test]
     fn detect_token_at_end() {

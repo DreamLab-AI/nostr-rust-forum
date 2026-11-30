@@ -18,6 +18,13 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Forum client: Enter inserts a new line in the post composer
+
+In the post and reply composer (`components/message_input.rs`), Enter and Shift+Enter now insert a new line; Ctrl+Enter, or
+Cmd+Enter on macOS, sends, as does the Send button (tooltip "Send (Ctrl+Enter)"). This matches the BBS client's
+"Ctrl+Enter to send". A key pressed while an input method is composing never sends. Enter still picks a candidate in the
+@-mention list. The DM composer is a single-line input and keeps Enter to send. Requested by a member.
+
 ### Relay: message and tag size limits are enforced (2026-11-29)
 
 Found by the security review of the thread-pages relay work. Not yet deployed at the time of writing.
