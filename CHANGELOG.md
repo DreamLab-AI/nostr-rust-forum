@@ -18,6 +18,21 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Link cards in encrypted zones for allow-listed sites; YouTube cards via oEmbed
+
+Operator decision, recorded in [ADR-2016](docs/adr/ADR-2016-end-to-end-encrypted-zones.md) (2026-11-30). A post in an
+end-to-end encrypted zone now gets a link card when its site is on the preview allow-list. The client checks
+`window.__ENV__.PREVIEW_ALLOWED_HOSTS` before any request, using the worker's matching rules, so a link to an unlisted
+site never reaches the preview worker. A URL with credentials, a port or an IP literal never passes. Without the list
+there are no cards in encrypted zones. Both render paths, `pages/thread.rs` and `components/message_bubble.rs`, go through
+`link_preview::card_link`.
+
+A card's image still loads from the third-party site in the viewer's browser. Deployments must add
+`PREVIEW_ALLOWED_HOSTS` to the forum client's `window.__ENV__`, or encrypted zones stay without cards.
+
+Preview worker: YouTube video links (`watch`, `shorts`, `live`, `youtu.be`, on `www.`, `m.` or `music.`) now get their card
+from YouTube's oEmbed answer. A plain fetch of the page failed with "too many redirects" at YouTube's consent or bot check.
+
 ### Forum client: thread page view reads page state with `try_*` (hardening; root cause not confirmed)
 
 A member's browser hit three fatal WASM panics (`reactive_graph-0.1.8/src/traits.rs:388`, "Tried to access a reactive
