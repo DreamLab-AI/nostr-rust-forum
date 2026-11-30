@@ -419,7 +419,10 @@ async fn xhr_attempt(
         let on_load = settle(|x| AttemptEnd::Done {
             status: x.status().unwrap_or(0),
             body: x.response_text().ok().flatten().unwrap_or_default(),
-            retry_after: x.get_response_header("Retry-After").ok().flatten(),
+            // Not read from the response: the worker does not expose
+            // `Retry-After` cross-origin, and asking for a hidden header logs
+            // a console error on every upload. The 2 s default applies.
+            retry_after: None,
         });
         let on_error = settle(|_| AttemptEnd::Network);
         let on_abort = settle(|_| AttemptEnd::Aborted);
