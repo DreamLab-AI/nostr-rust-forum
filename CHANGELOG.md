@@ -127,6 +127,54 @@ In the post and reply composer (`components/message_input.rs`), Enter and Shift+
 Cmd+Enter on macOS, sends, as does the Send button (tooltip "Send (Ctrl+Enter)"). This matches the BBS client's
 "Ctrl+Enter to send". A key pressed while an input method is composing never sends. Enter still picks a candidate in the
 @-mention list. The DM composer is a single-line input and keeps Enter to send. Requested by a member.
+### Pod worker: video and EPUB attachments in zone containers (2026-11-29)
+
+Package P1 of the video and EPUB attachments design. Not deployed, and not run on a real worker at the time of writing:
+the tests are native unit tests, and the streaming, `Content-Length` and cron behaviour is unverified until staging.
+
+- **Uploads.** A zone object PUT (`media/zones/<zone>/<name>`) also accepts video (`video/mp4` for .mp4 and .m4v,
+  `video/webm`, `video/quicktime` for .mov; up to 40 MiB) and EPUB (`application/epub+zip`; up to 20 MiB). The
+  declared type must match the extension (415 `unsupported_type`), and the file must start with the matching magic
+  bytes (415 `content_mismatch`): an `ftyp` box, the EBML magic, or a stored `mimetype` entry first in the EPUB
+  (an extra field is accepted). Names must be `<13-digit ms>-<4 hex>-<stem ≤ 48>.<ext>`, and a video's time must
+  be within 10 minutes of the request's arrival (400 `bad_object_name`). These files are create-only (412 `exists`).
+  Images are unchanged. DMs and other public paths refuse video and EPUB (415 `zone_only`).
+- **Kill switch.** `ZONE_MEDIA_VIDEO_EPUB = "off"` refuses new video and EPUB uploads (415 `media_type_disabled`).
+  Existing files are still served.
+- **Slow uploads.** The NIP-98 clock is now checked against the request's arrival, not the end of its body, so an
+  upload that takes longer than 60 s to send is no longer refused for it (new additive
+  `nostr_bbs_rate_limit::verify_nip98_at`). A body may take up to 15 minutes. Replay rows written by this path
+  live 1,020 s instead of 120 s, so a slowly sent replay cannot outlast the first request's row.
+- **Streaming and Range.** Object GETs stream from R2 instead of loading the whole object; only the opt-in
+  image→ASCII view still buffers. A single `bytes=` range is served as 206 with `Content-Range`. An unsatisfiable one
+  gets 416 with `Content-Range: bytes */<size>` (previously a silent 200). Multi-range requests are served whole, and
+  `If-Range` with a stale tag gets the whole object. HEAD carries `Content-Length`.
+- **Video links.** `GET …/<video>?ticket` (NIP-98, membership checked like any read) returns a link
+  `?exp=&sig=` valid for at most 15 minutes and never past the video's expiry. The link carries an HMAC-SHA256 tag
+  (RustCrypto `hmac`, constant-time verify) under the new Worker secret `MEDIA_TICKET_KEY` (64 hex). It allows GET
+  and HEAD only (405 otherwise), and only its responses carry `Cross-Origin-Resource-Policy: cross-origin`. Without
+  the secret, ticket requests answer 503 `ticket_key_missing` and nothing else is affected.
+- **EPUB serving.** Served as `application/epub+zip` with `Content-Disposition: attachment; filename="<name>"`,
+  `nosniff` and the sandbox CSP.
+- **Expiry.** Videos are deleted 14 days after the time in their name. A new table `media_expiry` (additive,
+  `CREATE TABLE IF NOT EXISTS`, in `REPLAY_DB`) is written before the object. An hourly cron (`[triggers] crons =
+  ["17 * * * *"]`, `#[event(scheduled)]`) deletes due objects and refunds the owner's quota in one D1 batch that
+  refunds only while the row exists, so a sweep, a retry and a DELETE refund once between them. The ticket request
+  answers 410 `expired` from the name alone.
+- **Moderation.** A static admin or a whitelist admin (active row) may DELETE any zone object, refunding the owner.
+- **Library crate.** `nostr-bbs-rate-limit` gains public API (additive, unreleased, version not bumped):
+  `verify_nip98_at`, `verify_nip98_at_with_store`, `MAX_TRANSFER_SECS`, `ARRIVAL_REPLAY_TTL_SECS`. The relay and
+  auth workers keep `verify_nip98` unchanged. This supersedes the note above that the published library crates are
+  unchanged since 1.0.0-beta.20.
+
+- **Review fixes.** A DELETE that races the owner's own video PUT no longer leaves an unbilled, never-swept object: after the
+  put the row is re-read, and if it is gone the object is removed and the upload fails 409 `upload_cancelled`. A video or EPUB
+  PUT or POST without `Content-Length` is refused 411 `length_required` (other names are still accepted without one), and one over the largest cap for its name (40 MiB
+  video, 20 MiB EPUB, otherwise the general cap) 413 `too_large`, before the body is read. Deprovision deletes the pod's
+  expiry rows, so the sweep cannot refund the same bytes twice. A failed EPUB put verifies with a head before refunding, as
+  video does. The sweep reads up to two pages of 100 per run (stopping when a page makes no progress), and a video under
+  1 KiB is refused (415 `content_mismatch`). Accepted as designed: bearer-ticket format (F6), 1,020 s replay rows (F7), and
+  the 416, `zone_only`, admin-DELETE, ticket-query and HEAD/GET-streaming behaviour changes (R1 to R5).
 
 ### Relay: message and tag size limits are enforced (2026-11-29)
 

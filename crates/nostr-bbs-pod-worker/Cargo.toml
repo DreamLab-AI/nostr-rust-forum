@@ -39,6 +39,8 @@ worker = { workspace = true, features = ["d1"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# Media ticket MAC (src/ticket.rs): HMAC-SHA256, constant-time verify.
+hmac = { workspace = true }
 hex = { workspace = true }
 # Deposit-address derivation (src/deposit_address.rs): secp256k1 point
 # tweaks, the TapTweak tagged hash, and segwit v1 address/script encoding.

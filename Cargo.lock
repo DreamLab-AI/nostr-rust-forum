@@ -3471,6 +3471,7 @@ dependencies = [
  "bitcoin",
  "getrandom 0.2.17",
  "hex",
+ "hmac 0.12.1",
  "js-sys",
  "k256",
  "nostr-bbs-ascii",
