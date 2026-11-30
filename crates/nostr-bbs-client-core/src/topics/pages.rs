@@ -905,6 +905,31 @@ pub fn scroll_target(
     page.posts[first_unread..].iter().find_map(card_for)
 }
 
+/// Where a page opens for a reader who has read all of it: the newest post
+/// on the topic's last page, so a caught-up reader lands where the
+/// conversation is (and next to the reply box) instead of at the top.
+///
+/// `None` unless every condition holds: no `focus` was asked for, the reader
+/// has a read mark (a topic never opened still opens at its top), this is
+/// the last page, and nothing on it is unread (no [`TopicPage::first_unread`]
+/// and no post newer than `read_mark`). `None` too when the page has a
+/// single card, which is already in view. Use it only where
+/// [`scroll_target`] gave `None`, and not for a page the reader turned to.
+pub fn caught_up_target(
+    page: &TopicPage,
+    cards: &[PageCard],
+    read_mark: Option<u64>,
+) -> Option<String> {
+    let mark = read_mark?;
+    if page.focus.is_some() || page.first_unread.is_some() || page.page != page.pages {
+        return None;
+    }
+    if page.posts.iter().any(|p| p.created_at > mark) || cards.len() < 2 {
+        return None;
+    }
+    cards.last().map(|card| card.id().to_string())
+}
+
 /// One element of the page navigation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PagerItem {
@@ -2188,6 +2213,48 @@ mod tests {
             ..page.clone()
         };
         assert_eq!(scroll_target(&second, &cards, None), Some("a".into()));
+    }
+
+    #[test]
+    fn a_caught_up_reader_lands_on_the_newest_post_of_the_last_page() {
+        let page = topic_page(
+            vec![row(ROOT, 100), row("a", 200), row("b", 300), row("c", 400)],
+            1,
+            1,
+        );
+        let cards = vec![
+            post_card("a", 200),
+            post_card("b", 300),
+            post_card("c", 400),
+        ];
+        assert_eq!(caught_up_target(&page, &cards, Some(400)), Some("c".into()));
+        assert_eq!(
+            caught_up_target(&page, &cards, Some(9_999)),
+            Some("c".into())
+        );
+        // Never opened: no read mark, so the page opens at its top.
+        assert_eq!(caught_up_target(&page, &cards, None), None);
+        // Something unread: the first unread post is the target, not this.
+        assert_eq!(caught_up_target(&page, &cards, Some(300)), None);
+        let unread = TopicPage {
+            first_unread: Some(3),
+            ..page.clone()
+        };
+        assert_eq!(caught_up_target(&unread, &cards, Some(400)), None);
+        // A linked post wins.
+        let focused = TopicPage {
+            focus: Some("a".into()),
+            ..page.clone()
+        };
+        assert_eq!(caught_up_target(&focused, &cards, Some(400)), None);
+        // Not the last page: a full page of read posts opens at its top.
+        let earlier = TopicPage {
+            pages: 2,
+            ..page.clone()
+        };
+        assert_eq!(caught_up_target(&earlier, &cards, Some(400)), None);
+        // One card is already in view.
+        assert_eq!(caught_up_target(&page, &cards[..1], Some(400)), None);
     }
 
     #[test]

@@ -37,6 +37,29 @@ records debts that nothing clears. New optional zone keys: `rotate_on_removal` (
 `rotate_freeze_grace_secs`. Not exercised against a live D1 database or in a browser; see the ADR's Verification and
 its list of known limits.
 Decision: [ADR-2040](docs/adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md).
+### Forum client: the page links of a topic no longer take the app down (the reported "disposed" panic)
+
+The panic a member reported (`Tried to access a reactive value that has already been disposed`, three times in a row)
+was located by disassembling the deployed build at the reported addresses: the frame that reads the signal builds a
+`?page=N` link. It is the `href` of each link in the topic pager (`components/pager.rs`), which read the topic address
+with `get`. When the topic page is torn down while those effects are queued, the address signal is already disposed and
+`get` panics. The read is now `try_get`, as the "new replies" link beside it already was. The earlier hardening (#159)
+was aimed at the post cards and did not touch this read. A source test pins it. Not reproduced in a browser.
+
+### Forum client: a topic you have read opens at its newest post
+
+A topic with nothing unread opened at the top of its last page, so a reader who had read everything scrolled down to
+reach the reply box. With a read mark, no unread post and no linked post, the page now opens on its newest post
+(`caught_up_target` in client-core `topics/pages.rs`). Unchanged: a topic with unread posts opens at the first unread
+one, a topic never opened opens at its top, and a page the reader turns to opens at its heading.
+
+### Forum client: a pinned section leads the zone page too
+
+A zone's `section_order` put a pinned section first on the Forums index tile and in the retro BBS, but the zone's own
+page (`pages/category.rs`) sorted its sections by name only, so a pin such as `section_order = ["zone2-rants"]` had no
+effect there. The zone page now uses the same rule (`section_cmp`, then name). Ordering only: no config, relay or key
+change. Two unit tests cover a pinned zone (reached by slug and by id) and an unpinned one.
+
 ### Forum client: post cards and the reaction bar read their own state with `try_*` (hardening; root cause not confirmed)
 
 Follow-up to the entry below, for the same three-panic report. That change covered values the thread page owns; this

@@ -86,9 +86,9 @@ use crate::utils::zone_theme::zone_accent_style_cfg;
 
 use crate::topics::pages::post_anchor_id;
 use crate::topics::{
-    board_events, edit_tags, edit_target_of, find_held, find_topic_root, first_line,
-    latest_version, parent_of, scroll_target, topic_reply_tags, view_key, PageCard, PageSelector,
-    QuotedRef, ReplyView, TopicPage, TopicPageState,
+    board_events, caught_up_target, edit_tags, edit_target_of, find_held, find_topic_root,
+    first_line, latest_version, parent_of, scroll_target, topic_reply_tags, view_key, PageCard,
+    PageSelector, QuotedRef, ReplyView, TopicPage, TopicPageState,
 };
 
 use super::section::{category_display_name, resolve_channel};
@@ -1034,7 +1034,8 @@ pub fn ThreadPage() -> impl IntoView {
     });
 
     // After paint, once per open: scroll to the linked post (outlined), else
-    // to the first unread post on the page, else stay at the top. The read
+    // to the first unread post on the page, else (everything read, last
+    // page) to the newest post, else stay at the top. The read
     // mark used is the one the page opened with, so marking the page read
     // below does not take the target away.
     Effect::new(move |_| {
@@ -1043,6 +1044,7 @@ pub fn ThreadPage() -> impl IntoView {
                 (
                     scroll_target(&s.page, &s.cards, open_mark.get_value()),
                     s.page.focus.is_some(),
+                    caught_up_target(&s.page, &s.cards, open_mark.get_value()),
                 )
             })
         }) else {
@@ -1060,8 +1062,11 @@ pub fn ThreadPage() -> impl IntoView {
         // the first open and live updates never move focus.
         let turned = page_turn.try_update_value(std::mem::take).unwrap_or(false);
         let ids: Vec<String> = match target {
-            (Some(id), _) => child.into_iter().chain([id]).collect(),
-            (None, _) => Vec::new(),
+            (Some(id), _, _) => child.into_iter().chain([id]).collect(),
+            // Everything read: land on the newest post, unless the reader
+            // turned to this page themselves (that opens at its heading).
+            (None, _, Some(last)) if !turned => vec![last],
+            (None, _, _) => Vec::new(),
         };
         let flash = target.1;
         request_animation_frame(move || {
