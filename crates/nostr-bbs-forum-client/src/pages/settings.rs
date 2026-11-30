@@ -235,7 +235,11 @@ pub fn SettingsPage() -> impl IntoView {
     // this very page; the retro BBS stays separately installable).
     let za = crate::stores::zone_access::use_zone_access();
     let pwa_feature_on = crate::utils::pwa_install::feature_enabled();
-    let pwa_is_ios = crate::utils::pwa_install::platform_is_ios();
+    // Which install guidance this page can honestly give (see `install_section`).
+    let pwa_section = install_section(
+        crate::utils::pwa_install::is_standalone(),
+        crate::utils::pwa_install::platform_is_ios(),
+    );
     let pwa_consented = RwSignal::new(false);
     let pwa_busy = RwSignal::new(false);
     // Manual install guidance (shown when this browser never offers a prompt).
@@ -252,10 +256,15 @@ pub fn SettingsPage() -> impl IntoView {
         });
     }
 
-    // Install: bake the key (when a readable one exists) then prompt/hand off
-    // one-shot boot, where the real install prompt / Add-to-Home-Screen lives.
+    // Install (browsers that can install from this page): bake the key (when a
+    // readable one exists), then fire the install prompt or show manual steps.
+    // iOS Safari never reaches here: its Home Screen app has separate storage,
+    // so a key saved in Safari could not sign it in and would only sit at rest.
     let on_pwa_install = move |_: leptos::ev::MouseEvent| {
-        if pwa_busy.get_untracked() || !pwa_consented.get_untracked() {
+        if pwa_section != InstallSection::InstallHere
+            || pwa_busy.get_untracked()
+            || !pwa_consented.get_untracked()
+        {
             return;
         }
         let zones = crate::stores::zones::load_zones();
@@ -266,16 +275,16 @@ pub fn SettingsPage() -> impl IntoView {
         ) else {
             return;
         };
-        let zone_id = zone.id;
         if auth.get().is_local_key {
             if let Some(secret) = auth.get_privkey_bytes() {
                 pwa_busy.set(true);
-                let zone_id = zone_id.clone();
+                let zone_id = zone.id;
                 wasm_bindgen_futures::spawn_local(async move {
                     match crate::utils::bake::bake(&secret, &zone_id).await {
                         Ok(()) => {
                             pwa_baked.set(true);
-                            proceed_to_install(zone_id.clone(), pwa_show_manual);
+                            pwa_busy.set(false);
+                            proceed_to_install(pwa_show_manual);
                         }
                         Err(e) => {
                             web_sys::console::error_1(
@@ -294,7 +303,7 @@ pub fn SettingsPage() -> impl IntoView {
         }
         // Passkey / NIP-07: no readable key to bake here — the app re-establishes
         // it on first launch (passkey tap or paste recovery key). Just link across.
-        proceed_to_install(zone_id, pwa_show_manual);
+        proceed_to_install(pwa_show_manual);
     };
 
     // Forget this device (forum-side unbake): delete the baked record + profile.
@@ -1549,24 +1558,38 @@ pub fn SettingsPage() -> impl IntoView {
                             </p>
                         </Show>
 
-                        // Explicit consent — Install stays disabled until ticked.
-                        <label class="flex items-start gap-2 cursor-pointer">
-                            <input
-                                type="checkbox"
-                                prop:checked=move || pwa_consented.get()
-                                on:change=move |_| pwa_consented.update(|c| *c = !*c)
-                                class="mt-1 rounded border-gray-600 bg-gray-900 text-amber-500 focus:ring-amber-500"
-                                data-testid="pwa-consent"
-                            />
-                            <span class="text-sm text-gray-300">
-                                "I understand and want to install this zone as an app on this device."
-                            </span>
-                        </label>
+                        // Already running as the installed app: nothing to install.
+                        <Show when=move || pwa_section == InstallSection::RunningAsApp>
+                            <p class="text-sm text-gray-300" data-testid="pwa-running-as-app">
+                                "You're using the installed app on this device."
+                            </p>
+                        </Show>
 
-                        // iOS: manual Add-to-Home-Screen steps + rebind note.
-                        <Show when=move || pwa_is_ios>
+                        // Explicit consent — Install stays disabled until ticked.
+                        <Show when=move || pwa_section == InstallSection::InstallHere>
+                            <label class="flex items-start gap-2 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || pwa_consented.get()
+                                    on:change=move |_| pwa_consented.update(|c| *c = !*c)
+                                    class="mt-1 rounded border-gray-600 bg-gray-900 text-amber-500 focus:ring-amber-500"
+                                    data-testid="pwa-consent"
+                                />
+                                <span class="text-sm text-gray-300">
+                                    "I understand and want to install this zone as an app on this device."
+                                </span>
+                            </label>
+                        </Show>
+
+                        // iOS Safari: installing is a Safari action this page
+                        // cannot perform or observe, so the steps ARE the flow.
+                        // No button here: nothing is saved in Safari, and the
+                        // key is saved inside the app after its first sign-in.
+                        <Show when=move || pwa_section == InstallSection::IosAddToHomeScreen>
                             <div class="bg-gray-800 rounded-lg p-3 space-y-2" data-testid="pwa-ios-steps">
-                                <p class="text-xs text-amber-300 font-semibold">"On iPhone / iPad"</p>
+                                <p class="text-sm text-amber-300 font-semibold">
+                                    "Install from Safari: this page can't do it for you"
+                                </p>
                                 <ol class="list-decimal list-inside text-sm text-gray-300 space-y-1">
                                     {crate::utils::pwa_install::ios_instructions()
                                         .into_iter()
@@ -1576,28 +1599,31 @@ pub fn SettingsPage() -> impl IntoView {
                                 <p class="text-xs text-gray-400">
                                     {crate::utils::pwa_install::ios_rebind_note()}
                                 </p>
+                                <p class="text-xs text-gray-400" data-testid="pwa-ios-browser-ok">
+                                    "Rather not install? Carry on using the forum here in Safari; nothing else is needed."
+                                </p>
                             </div>
                         </Show>
 
                         <div class="flex flex-wrap items-center gap-3 pt-1">
-                            <button
-                                on:click=on_pwa_install
-                                prop:disabled=move || !pwa_consented.get() || pwa_busy.get()
-                                class="text-sm bg-amber-500 hover:bg-amber-400 disabled:bg-gray-600 disabled:cursor-not-allowed text-gray-900 font-semibold px-4 py-2 rounded-lg transition-colors"
-                                data-testid="pwa-install"
-                            >
-                                {move || {
-                                    if pwa_busy.get() {
-                                        "Saving…"
-                                    } else if pwa_is_ios {
-                                        "Continue to the app"
-                                    } else if pwa_can_bake.get() {
-                                        "Install app"
-                                    } else {
-                                        "Open the app to install"
-                                    }
-                                }}
-                            </button>
+                            <Show when=move || pwa_section == InstallSection::InstallHere>
+                                <button
+                                    on:click=on_pwa_install
+                                    prop:disabled=move || !pwa_consented.get() || pwa_busy.get()
+                                    class="text-sm bg-amber-500 hover:bg-amber-400 disabled:bg-gray-600 disabled:cursor-not-allowed text-gray-900 font-semibold px-4 py-2 rounded-lg transition-colors"
+                                    data-testid="pwa-install"
+                                >
+                                    {move || {
+                                        if pwa_busy.get() {
+                                            "Saving…"
+                                        } else if pwa_can_bake.get() {
+                                            "Install app"
+                                        } else {
+                                            "Open the app to install"
+                                        }
+                                    }}
+                                </button>
+                            </Show>
 
                             <Show when=move || pwa_baked.get()>
                                 <button
@@ -1634,13 +1660,7 @@ pub fn SettingsPage() -> impl IntoView {
 
                         // Status line.
                         <p class="text-xs text-gray-500" data-testid="pwa-status">
-                            {move || {
-                                if pwa_baked.get() {
-                                    "Saved on this device."
-                                } else {
-                                    "Not installed on this device."
-                                }
-                            }}
+                            {move || install_status(pwa_section, pwa_baked.get())}
                         </p>
                     </div>
                 </Show>
@@ -2075,27 +2095,113 @@ async fn provision_pod(auth: crate::auth::AuthStore) -> Result<(), String> {
 
 /// After a bake (or for a passkey/NIP-07 session that has nothing to bake),
 /// fire the stashed install prompt (the forum carries its own manifest, so
-/// `beforeinstallprompt` fires on this very page). When no prompt is
-/// available: iOS keeps the one-shot hand-off (its Add-to-Home-Screen steps
-/// are already on screen), every other browser gets inline manual guidance
-/// (`show_manual`) — Firefox desktop cannot install at all and Safari on Mac
-/// uses File → Add to Dock, so a redirect would just reload this page.
-fn proceed_to_install(zone_id: String, show_manual: RwSignal<bool>) {
+/// `beforeinstallprompt` fires on this very page). When no prompt is available
+/// or it is not shown, show inline manual guidance (`show_manual`): Firefox
+/// desktop cannot install at all and Safari on Mac uses File → Add to Dock.
+/// iOS never calls this (see [`InstallSection::IosAddToHomeScreen`]).
+fn proceed_to_install(show_manual: RwSignal<bool>) {
     use crate::utils::pwa_install;
     if pwa_install::deferred_prompt_available() {
         wasm_bindgen_futures::spawn_local(async move {
             if !pwa_install::trigger_prompt().await {
-                if pwa_install::platform_is_ios() {
-                    pwa_install::open_installed_app(&zone_id);
-                } else {
-                    show_manual.set(true);
-                }
+                show_manual.set(true);
             }
         });
-    } else if pwa_install::platform_is_ios() {
-        pwa_install::open_installed_app(&zone_id);
     } else {
         show_manual.set(true);
+    }
+}
+
+/// Which install guidance the Settings card gives. Only states this page can
+/// observe are modelled: a browser tab cannot tell whether the app was added to
+/// a Home Screen elsewhere, so there is no "installed" state outside the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallSection {
+    /// This page is the installed app (standalone display mode).
+    RunningAsApp,
+    /// iOS / iPadOS Safari: install is Share → Add to Home Screen, done by the
+    /// user in Safari. The Home Screen app has its own storage, so nothing is
+    /// saved here; the app saves the key after its own first sign-in.
+    IosAddToHomeScreen,
+    /// A browser that installs from this page (prompt or manual steps); the key
+    /// is saved first because the installed app shares this storage.
+    InstallHere,
+}
+
+/// Pure choice of [`InstallSection`] (unit-tested).
+pub(crate) fn install_section(standalone: bool, ios: bool) -> InstallSection {
+    if standalone {
+        InstallSection::RunningAsApp
+    } else if ios {
+        InstallSection::IosAddToHomeScreen
+    } else {
+        InstallSection::InstallHere
+    }
+}
+
+/// The status line under the install card. It never reports an install from a
+/// browser tab, and on iOS it names a key saved by the old flow, which the Home
+/// Screen app cannot read, so the user can remove it.
+pub(crate) fn install_status(section: InstallSection, baked: bool) -> &'static str {
+    match (section, baked) {
+        (InstallSection::RunningAsApp, true) => {
+            "Installed. Your key is saved in this app on this device."
+        }
+        (InstallSection::RunningAsApp, false) => "Installed.",
+        (InstallSection::IosAddToHomeScreen, true) => {
+            "Not installed from here yet. A copy of your key is saved in Safari on this phone; the Home Screen app can't use it, so you can remove it with Forget this device."
+        }
+        (InstallSection::IosAddToHomeScreen, false) => {
+            "Not installed from here yet. Safari doesn't tell this page when you add the app, so follow the steps above, then open the new icon."
+        }
+        (InstallSection::InstallHere, true) => {
+            "Your key is saved on this device for the installed app."
+        }
+        (InstallSection::InstallHere, false) => "Not installed on this device.",
+    }
+}
+
+#[cfg(test)]
+mod install_section_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_wins_on_every_platform() {
+        assert_eq!(install_section(true, true), InstallSection::RunningAsApp);
+        assert_eq!(install_section(true, false), InstallSection::RunningAsApp);
+    }
+
+    #[test]
+    fn ios_safari_gets_the_add_to_home_screen_steps() {
+        assert_eq!(
+            install_section(false, true),
+            InstallSection::IosAddToHomeScreen
+        );
+    }
+
+    #[test]
+    fn other_browsers_install_from_the_page() {
+        assert_eq!(install_section(false, false), InstallSection::InstallHere);
+    }
+
+    #[test]
+    fn a_browser_tab_on_ios_never_claims_an_install() {
+        for baked in [false, true] {
+            let s = install_status(InstallSection::IosAddToHomeScreen, baked);
+            assert!(s.starts_with("Not installed"), "{s}");
+            assert!(!s.contains("Saved on this device"), "{s}");
+        }
+        assert!(
+            install_status(InstallSection::IosAddToHomeScreen, true).contains("Forget this device")
+        );
+    }
+
+    #[test]
+    fn only_the_installed_app_says_installed() {
+        for baked in [false, true] {
+            assert!(install_status(InstallSection::RunningAsApp, baked).starts_with("Installed"));
+            assert!(!install_status(InstallSection::InstallHere, baked).starts_with("Installed"));
+        }
     }
 }
 
