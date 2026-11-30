@@ -38,6 +38,12 @@ use crate::zone_crypto::auto_grant::{
     gate_split, plan_grant_missing, plan_new_key, report_summary, send_grants, tab_gate, AutoGrant,
     GateRecords, PendingReview, TabPlan, ZoneRule,
 };
+use crate::zone_crypto::rotation::{
+    self as rot, DismissReply, Gate, Mode, PendingKeyAction, Resume, ZoneOwed,
+};
+use crate::zone_crypto::rotation_run::{
+    held_keys, run_rotation, try_use_rotation_store, RotateJob, RotationStore,
+};
 use crate::zone_crypto::store::{try_use_zone_key_store, ZoneKeyStore};
 use crate::zone_crypto::{generate_zone_key, grant_targets, ZoneKey, AGENT_COHORT};
 
@@ -87,6 +93,21 @@ pub fn ZoneEncryptionTab() -> impl IntoView {
             .into_any();
     };
 
+    // ADR-2040: the relay's rotation registry. Probed when this tab opens
+    // while it is unsettled (the sign-in sweep makes the first attempt for a
+    // signer that does not prompt; a NIP-07 admin's is made here, once per
+    // opening). Only a 404 settles it off. Off, the default, adds nothing to
+    // this tab: with the client flag off `probe_admin` sends nothing.
+    let rotation = try_use_rotation_store();
+    if let (Some(rotation), Some(signer), Some(me)) =
+        (rotation, auth.get_signer(), auth.pubkey().get_untracked())
+    {
+        let retry = !auth.state().with_untracked(|s| s.is_nip07);
+        spawn_local(async move {
+            rotation.probe_admin(signer, &me, retry).await;
+        });
+    }
+
     // Members a card's action held back, shown in the approval list straight
     // away (re-checking would re-read the roster and look up every inbox key,
     // one extension prompt per member for a NIP-07 admin).
@@ -111,11 +132,221 @@ pub fn ZoneEncryptionTab() -> impl IntoView {
                  when someone leaves so they cannot read anything posted afterwards. Agents get \
                  a key only in zones the operator configured with agent_keys."
             </p>
+            {rotation.map(|r| view! { <RotationBar rotation=r /> })}
             <PendingApprovals held=held />
             {zones.into_iter().map(|z| view! { <ZoneKeyCard zone=z keys=keys members_ready=members_ready held=held /> }).collect_view()}
         </div>
     }
     .into_any()
+}
+
+/// The line above the cards while the relay's rotation registry is on: how
+/// many zones owe a rotation, and a button to read the registry again.
+#[component]
+fn RotationBar(rotation: RotationStore) -> impl IntoView {
+    let auth = use_auth();
+    let note: RwSignal<Option<String>> = RwSignal::new(None);
+    let busy = RwSignal::new(false);
+    let refresh = move |_| {
+        let Some(signer) = auth.get_signer() else {
+            note.set(Some("Sign in again to check.".into()));
+            return;
+        };
+        busy.set(true);
+        spawn_local(async move {
+            let r = rotation.refresh(&*signer).await;
+            let _ = busy.try_set(false);
+            let _ = note.try_set(r.err());
+        });
+    };
+    view! {
+        {move || rotation.admin_on_tracked().then(|| {
+            let owing = rotation.state().with(|s| s.zones.iter().filter(|z| z.owes()).count());
+            view! {
+                <div class="flex flex-wrap items-center gap-3 text-sm text-gray-300">
+                    <span>{match owing {
+                        0 => "No zone owes a key rotation.".to_string(),
+                        1 => "1 zone owes a key rotation.".to_string(),
+                        n => format!("{n} zones owe a key rotation."),
+                    }}</span>
+                    <button
+                        class="px-2 py-1 text-xs rounded border border-gray-600 text-gray-200 hover:bg-gray-700 disabled:opacity-50"
+                        disabled=move || busy.get()
+                        on:click=refresh
+                    >"Refresh"</button>
+                    {move || note.get().map(|n| view! { <span class="text-xs text-red-300">{n}</span> })}
+                </div>
+            }
+        })}
+    }
+}
+
+/// Why a debt opened, in words (the relay's reason codes).
+fn debt_reason_text(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("removed") => "a member was removed",
+        Some("cohort_revoked") => "a cohort was taken away",
+        Some("admin_revoked") => "an admin was demoted",
+        Some("reset") => "the member list was reset",
+        Some("config") => "the zone's access rules changed",
+        _ => "someone lost access",
+    }
+}
+
+/// `secs` (unix) as `YYYY-MM-DD HH:MM UTC`.
+fn when_text(secs: u64) -> String {
+    rot::utc_minute(secs)
+}
+
+/// The posting line of a debt: nothing special for `owed`, the freeze time
+/// for `freeze`.
+fn mode_text(mode: Mode, freeze_at: Option<u64>) -> String {
+    match (mode, freeze_at) {
+        (Mode::Freeze, Some(t)) => format!(
+            "Posting in this zone stops at {} unless the key is rotated.",
+            when_text(t)
+        ),
+        (Mode::Freeze, None) => "Posting in this zone stops if the key is not rotated.".into(),
+        (Mode::Owed, _) => "Posting continues until the key is rotated.".into(),
+    }
+}
+
+/// The most removed members one panel lists.
+const REMOVED_LISTED: usize = 20;
+
+/// A zone's rotation debt or live claim, with "Rotate now" and "Dismiss".
+#[component]
+fn DebtPanel(
+    zone: ZoneOwed,
+    rotation: RotationStore,
+    busy: RwSignal<bool>,
+    can_rotate: Signal<bool>,
+    on_rotate: Callback<()>,
+    status: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let auth = use_auth();
+    let asking = RwSignal::new(false);
+    let reason = RwSignal::new(String::new());
+    let owes = zone.owes();
+    let zone_id = zone.zone.clone();
+    let seq = zone.seq;
+    let note = {
+        let z = zone_id.clone();
+        move || rotation.state().with(|s| s.notes.get(&z).cloned())
+    };
+
+    let dismiss = {
+        let zone_id = zone_id.clone();
+        move |_| {
+            let why = reason.get_untracked().trim().to_string();
+            if why.is_empty() {
+                status.set(Some("Say why before dismissing.".into()));
+                return;
+            }
+            let Some(signer) = auth.get_signer() else {
+                status.set(Some("Sign in again to dismiss.".into()));
+                return;
+            };
+            let zone_id = zone_id.clone();
+            busy.set(true);
+            spawn_local(async move {
+                let r = rotation.dismiss(&*signer, &zone_id, seq, &why).await;
+                let _ = busy.try_set(false);
+                let _ = status.try_set(Some(match r {
+                    Ok(DismissReply::Cleared) => {
+                        let _ = asking.try_set(false);
+                        let _ = reason.try_set(String::new());
+                        "Dismissed. The reason is recorded.".to_string()
+                    }
+                    Ok(DismissReply::Changed) => {
+                        "Another removal arrived since this was shown. The list is reloaded: \
+                         check it, then rotate or dismiss again."
+                            .to_string()
+                    }
+                    Ok(DismissReply::NoDebt) => {
+                        "Nothing was owed any more. The list is reloaded.".to_string()
+                    }
+                    Ok(DismissReply::Refused(e)) => e,
+                    Err(e) => e,
+                }));
+            });
+        }
+    };
+
+    let removed: Vec<String> = zone
+        .removed
+        .iter()
+        .map(|r| r.pubkey.to_ascii_lowercase())
+        .collect();
+    let more = removed.len().saturating_sub(REMOVED_LISTED);
+    let claim = zone.claim.clone().filter(|c| c.live);
+
+    view! {
+        <div class="rounded border border-amber-500/40 bg-amber-500/5 p-3 space-y-2">
+            {owes.then(|| view! {
+                <p class="text-sm font-semibold text-amber-300">
+                    {format!(
+                        "A key rotation has been owed since {} because {}.",
+                        zone.owed_since.map(when_text).unwrap_or_default(),
+                        debt_reason_text(zone.reason.as_deref())
+                    )}
+                </p>
+                <p class="text-xs text-gray-400">{mode_text(zone.mode, zone.freeze_at)}</p>
+            })}
+            {(!removed.is_empty()).then(|| view! {
+                <div class="text-xs text-gray-400 space-y-1">
+                    <p>"Removed, and left out of the new key:"</p>
+                    <ul class="flex flex-wrap gap-x-3 gap-y-1">
+                        {removed.into_iter().take(REMOVED_LISTED).map(|pk| view! {
+                            <li><CopyKey full=pk.clone() /></li>
+                        }).collect_view()}
+                    </ul>
+                    {(more > 0).then(|| view! { <p>{format!("and {more} more")}</p> })}
+                </div>
+            })}
+            {zone.removed_truncated.then(|| view! {
+                <p class="text-xs text-amber-300">{rot::TRUNCATION_WARNING}</p>
+            })}
+            {claim.map(|c| view! {
+                <p class="text-xs text-gray-300">
+                    "Being rotated by "
+                    <CopyKey full=c.claimed_by.clone() />
+                    {format!(" since {}.", when_text(c.claimed_at))}
+                </p>
+            })}
+            {move || note().map(|n| view! { <p class="text-xs text-amber-300">{n}</p> })}
+            {owes.then(|| view! {
+                <div class="flex flex-wrap items-center gap-2">
+                    <button
+                        class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-gray-900 text-sm font-semibold disabled:opacity-50"
+                        disabled=move || busy.get() || !can_rotate.get()
+                        on:click=move |_| on_rotate.run(())
+                    >"Rotate now"</button>
+                    <button
+                        class="px-3 py-1.5 rounded-lg border border-gray-600 text-gray-200 hover:bg-gray-700 text-sm disabled:opacity-50"
+                        disabled=move || busy.get()
+                        on:click=move |_| asking.update(|a| *a = !*a)
+                    >"Dismiss"</button>
+                </div>
+                {move || asking.get().then(|| view! {
+                    <div class="flex flex-wrap items-center gap-2">
+                        <input
+                            type="text"
+                            class="flex-1 min-w-[12rem] px-2 py-1 text-sm rounded bg-gray-900 border border-gray-600 text-gray-100"
+                            placeholder="Why no rotation is needed (recorded)"
+                            prop:value=move || reason.get()
+                            on:input=move |ev| reason.set(event_target_value(&ev))
+                        />
+                        <button
+                            class="px-2 py-1 text-xs rounded bg-red-500/20 hover:bg-red-500/30 text-red-200 disabled:opacity-50"
+                            disabled=move || busy.get() || reason.with(|r| r.trim().is_empty())
+                            on:click=dismiss.clone()
+                        >"Dismiss this debt"</button>
+                    </div>
+                })}
+            })}
+        </div>
+    }
 }
 
 /// First-grant confirmation gate (deepsec #1). The sign-in sweep auto-grants
@@ -662,6 +893,22 @@ fn ZoneKeyCard(
 
     let busy = RwSignal::new(false);
     let status: RwSignal<Option<String>> = RwSignal::new(None);
+    // ADR-2040: the rotation registry, if the relay serves it. Every use below
+    // is behind `admin_on()`, so with it off this card is what it was.
+    let rotation = try_use_rotation_store();
+    let removed_now = move || rotation.map(|r| r.removed_snapshot()).unwrap_or_default();
+    // This zone's entry in the relay's rotation list, when it owes or has a
+    // live claim. A memo, so the panel is rebuilt only when the entry changes
+    // (not when some other part of the registry state does).
+    let debt_entry = Memo::new(move |_| {
+        let r = rotation?;
+        let zid = zone.with_value(|z| z.id.clone());
+        r.state().with(|s| {
+            s.zone(&zid)
+                .filter(|z| z.owes() || z.claim.as_ref().is_some_and(|c| c.live))
+                .cloned()
+        })
+    });
     let sent: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
     // Also send earlier epochs to members being granted the current key, so a
     // late joiner can read older messages. On by default; the admin can opt out.
@@ -748,6 +995,7 @@ fn ZoneKeyCard(
         }
         let relay = relay_for_ledger.clone();
         let signer = auth.get_signer();
+        let excluded = removed_now();
         let (zone_id, floor) = zone.with_value(|z| (z.id.clone(), z.history_from_epoch));
         spawn_local(async move {
             // Show what this device knows straight away, then fold in the
@@ -759,7 +1007,7 @@ fn ZoneKeyCard(
             let Some(signer) = signer else {
                 return;
             };
-            let g = tab_gate(&relay, &*signer, keys, &zone_id, floor).await;
+            let g = tab_gate(&relay, &*signer, keys, &zone_id, floor, excluded).await;
             if let Some(key) = &latest_key {
                 let _ = sent.try_set(keys.grants_sent(&key.zone, key.epoch).await);
             }
@@ -971,6 +1219,7 @@ fn ZoneKeyCard(
         let grant = grant.clone();
         let fresh_roster = fresh_roster.clone();
         let relay = relay.clone();
+        let admin = admin.clone();
         move |rotate: bool| {
             let plan = mint_plan();
             let crate::zone_crypto::keyset::MintPlan::Mint {
@@ -994,6 +1243,7 @@ fn ZoneKeyCard(
             }
             let grant = grant.clone();
             let relay = relay.clone();
+            let admin = admin.clone();
             fresh_roster(Box::new(move || {
                 let Some(signer) = auth.get_signer() else {
                     status.set(Some("Sign in again to create a key.".into()));
@@ -1002,39 +1252,118 @@ fn ZoneKeyCard(
                 let me = me();
                 let rule = zone.with_value(rule_of);
                 let members = roster();
+                let admins: HashSet<String> = admin.state.users.with_untracked(|u| {
+                    u.iter()
+                        .filter(|u| u.is_admin)
+                        .map(|u| u.pubkey.to_ascii_lowercase())
+                        .collect()
+                });
                 busy.set(true);
                 spawn_local(async move {
+                    // ADR-2040: what to do about the registry. With the client
+                    // flag off this is `Legacy` at once (no request), and
+                    // everything below is what it was. With it on and the
+                    // probe unsettled, nothing is minted or granted: a rotation
+                    // without the registry would drop the exclusions.
+                    let mut fresh = false;
+                    let registry = match rotation {
+                        None => None,
+                        Some(r) => {
+                            let res = r.resolve_gate(&*signer, &me).await;
+                            match res.gate {
+                                Gate::Legacy => None,
+                                Gate::Unresolved => {
+                                    let _ = busy.try_set(false);
+                                    let _ = status.try_set(Some(rot::REGISTRY_UNREACHABLE.into()));
+                                    return;
+                                }
+                                // Only a Rotate goes through the registry;
+                                // Create runs as before.
+                                Gate::Registry => {
+                                    fresh = res.fresh;
+                                    rotate.then_some(r)
+                                }
+                            }
+                        }
+                    };
+                    // Read after the probe: it is what fills the exclusions.
+                    let excluded = removed_now();
+                    // An unfinished claim of this admin's, with its key held
+                    // here (a page reload mid fan-out): resume that epoch
+                    // instead of minting another.
+                    let resume_key = match registry {
+                        Some(r) => {
+                            if !fresh {
+                                let _ = r.refresh(&*signer).await;
+                            }
+                            // A completion whose reply was lost is adopted,
+                            // not rotated over.
+                            let _ = r.adopt_completed(keys, &me, &rule.id).await;
+                            let claim = r
+                                .state()
+                                .with_untracked(|s| s.zone(&rule.id).and_then(|z| z.claim.clone()));
+                            match rot::resume_decision(
+                                &me,
+                                claim.as_ref(),
+                                &held_keys(keys, &rule.id),
+                            ) {
+                                Resume::Key { epoch, pubkey } => keys
+                                    .all_for_zone(&rule.id)
+                                    .into_iter()
+                                    .find(|k| k.epoch == epoch && k.pubkey == pubkey),
+                                Resume::Fresh => None,
+                            }
+                        }
+                        None => None,
+                    };
                     // Who is known for the zone, read before the new key
                     // exists (it has no grants yet): the same record the
                     // sign-in sweep reads, never the roster.
-                    let g =
-                        tab_gate(&relay, &*signer, keys, &rule.id, rule.history_from_epoch).await;
+                    let g = tab_gate(
+                        &relay,
+                        &*signer,
+                        keys,
+                        &rule.id,
+                        rule.history_from_epoch,
+                        excluded.clone(),
+                    )
+                    .await;
                     let _ = busy.try_set(false);
-                    // Re-plan after the round trips: a key may have arrived.
-                    let crate::zone_crypto::keyset::MintPlan::Mint { epoch, .. } = mint_plan()
-                    else {
-                        status.set(Some(
-                            "A key cannot be created yet: see the note on this card.".into(),
-                        ));
-                        return;
-                    };
-                    if epoch != next_epoch {
-                        status.set(Some(format!(
-                            "Keys changed while loading members (now epoch {epoch} would be next). Nothing was created; try again."
-                        )));
-                        return;
-                    }
-                    let mut key = match generate_zone_key(&rule.id, next_epoch, &me, now_secs()) {
-                        Ok(k) => k,
-                        Err(e) => {
-                            status.set(Some(format!("Could not create a key: {e}")));
-                            return;
+                    let resumed = resume_key.is_some();
+                    let key = match resume_key {
+                        Some(k) => k,
+                        None => {
+                            // Re-plan after the round trips: a key may have arrived.
+                            let crate::zone_crypto::keyset::MintPlan::Mint { epoch, .. } =
+                                mint_plan()
+                            else {
+                                status.set(Some(
+                                    "A key cannot be created yet: see the note on this card."
+                                        .into(),
+                                ));
+                                return;
+                            };
+                            if epoch != next_epoch {
+                                status.set(Some(format!(
+                                    "Keys changed while loading members (now epoch {epoch} would be next). Nothing was created; try again."
+                                )));
+                                return;
+                            }
+                            let mut key =
+                                match generate_zone_key(&rule.id, next_epoch, &me, now_secs()) {
+                                    Ok(k) => k,
+                                    Err(e) => {
+                                        status.set(Some(format!("Could not create a key: {e}")));
+                                        return;
+                                    }
+                                };
+                            // Saved before anything is sent, and refused if this
+                            // device holds a different key for the epoch; not sent
+                            // under until its grants land (see `pending_delivery`).
+                            key.pending_delivery = true;
+                            key
                         }
                     };
-                    // Saved before anything is sent, and refused if this
-                    // device holds a different key for the epoch; not sent
-                    // under until its grants land (see `pending_delivery`).
-                    key.pending_delivery = true;
                     // The new key goes to every known member in one batch;
                     // anyone else is held for approval.
                     let plan = plan_new_key(&rule, &members, &me, &key, &g);
@@ -1048,7 +1377,7 @@ fn ZoneKeyCard(
                     });
                     match new_key_confirmation(
                         rotate,
-                        next_epoch,
+                        key.epoch,
                         plan.receiving(&me),
                         pending,
                         unverified,
@@ -1073,6 +1402,48 @@ fn ZoneKeyCard(
                         }
                     }
                     let _ = gate.try_set(Some(g));
+                    if let Some(rotation) = registry {
+                        // Through the registry: claim, store the key, grant
+                        // admins then members with a heartbeat, complete.
+                        held_back(&plan);
+                        let note = plan.held_note();
+                        let recipients: Vec<String> =
+                            plan.grants.into_iter().flat_map(|(_, r)| r).collect();
+                        let floor_epoch = key.epoch.saturating_sub(1);
+                        busy.set(true);
+                        status.set(Some(if resumed {
+                            "Finishing the rotation you started…".to_string()
+                        } else {
+                            "Rotating: claiming the zone, then granting the new key…".to_string()
+                        }));
+                        let zone_id = rule.id.clone();
+                        let outcome = run_rotation(RotateJob {
+                            store: keys,
+                            relay: relay.clone(),
+                            signer,
+                            rotation,
+                            me,
+                            rule,
+                            key,
+                            resumed,
+                            floor_epoch,
+                            recipients,
+                            admins,
+                            on_recorded: Rc::new(move |_, pk| {
+                                let _ = sent.try_update(|s| {
+                                    s.insert(pk.to_string());
+                                });
+                            }),
+                        })
+                        .await;
+                        let _ = busy.try_set(false);
+                        let text = outcome.message(&zone_id);
+                        let _ = status.try_set(Some(match note {
+                            Some(n) => format!("{text} {n}"),
+                            None => text,
+                        }));
+                        return;
+                    }
                     match keys.insert_local(key).await {
                         Ok(()) => {
                             held_back(&plan);
@@ -1090,6 +1461,197 @@ fn ZoneKeyCard(
     let fresh_roster = StoredValue::new_local(fresh_roster);
 
     let relay_btn = StoredValue::new_local(relay.clone());
+
+    // "Grant to members missing it", as it was before ADR-2040: re-read the
+    // roster, restore the relay-held grant record, plan, send.
+    let plain_grant = StoredValue::new_local(move || {
+        fresh_roster.with_value(|f| {
+            f(Box::new(move || {
+                let recipients = missing();
+                let history = include_history.get_untracked();
+                let zone_id = zone.with_value(|z| z.id.clone());
+                let floor = crate::zone_crypto::history_floor(&zone_id);
+                let all = keys.all_for_zone(&zone_id);
+                // Every held key below the floor: say why
+                // nothing goes, rather than "everyone has it".
+                if let Some(block) = crate::zone_crypto::floor_block(&zone_id, &all, floor) {
+                    status.set(Some(block.explain()));
+                    return;
+                }
+                let held = crate::zone_crypto::grantable_keys(all, floor);
+                let relay_btn = relay_btn.get_value();
+                let Some(signer_btn) = auth.get_signer() else {
+                    status.set(Some("Sign in again to grant keys.".into()));
+                    return;
+                };
+                let me_now = me();
+                let excluded = removed_now();
+                busy.set(true);
+                spawn_local(async move {
+                    // Restores the relay-held record of every
+                    // grantable key, then says who is known.
+                    let g =
+                        tab_gate(&relay_btn, &*signer_btn, keys, &zone_id, floor, excluded).await;
+                    let mut earlier = std::collections::HashMap::new();
+                    for k in &held {
+                        earlier.insert(k.epoch, keys.grants_sent(&k.zone, k.epoch).await);
+                    }
+                    // Members the restored record shows as
+                    // granted the newest key are not missing.
+                    let have = held
+                        .iter()
+                        .map(|k| k.epoch)
+                        .max()
+                        .and_then(|e| earlier.get(&e).cloned())
+                        .unwrap_or_default();
+                    let recipients: Vec<String> = recipients
+                        .into_iter()
+                        .filter(|pk| !have.contains(pk))
+                        .collect();
+                    let _ = busy.try_set(false);
+                    let plan = plan_grant_missing(
+                        &zone_id,
+                        &recipients,
+                        &me_now,
+                        &held,
+                        &g,
+                        history,
+                        |e| earlier.get(&e).cloned().unwrap_or_default(),
+                    );
+                    let _ = gate.try_set(Some(g));
+                    held_back(&plan);
+                    let note = plan.held_note();
+                    grant.with_value(|f| f(plan.grants, note));
+                });
+            }))
+        })
+    });
+
+    // The same button with the registry's client flag on (ADR-2040). In order:
+    // settle the registry (probing if need be; unsettled refuses), and for a
+    // pending key read the list afresh, adopt a completion whose reply was
+    // lost, resume this admin's own claim, refuse a rotation key the registry
+    // no longer expects, and only then fall through to the plain grant.
+    let registry_grant = StoredValue::new_local(move || {
+        let Some(rotation) = rotation else {
+            plain_grant.with_value(|f| f());
+            return;
+        };
+        let Some(signer) = auth.get_signer() else {
+            status.set(Some("Sign in again to grant keys.".into()));
+            return;
+        };
+        let me_now = me();
+        let zid = zone.with_value(|z| z.id.clone());
+        busy.set(true);
+        spawn_local(async move {
+            let res = rotation.resolve_gate(&*signer, &me_now).await;
+            match res.gate {
+                Gate::Unresolved => {
+                    let _ = busy.try_set(false);
+                    let _ = status.try_set(Some(rot::REGISTRY_UNREACHABLE.into()));
+                    return;
+                }
+                Gate::Legacy => {
+                    let _ = busy.try_set(false);
+                    let _ = plain_grant.try_with_value(|f| f());
+                    return;
+                }
+                Gate::Registry => {}
+            }
+            let pending = held_keys(keys, &zid)
+                .into_iter()
+                .max_by_key(|k| k.epoch)
+                .filter(|k| k.pending_delivery);
+            if let Some(p) = pending {
+                // A decision about an unfinished key needs the list as it is
+                // now (skipped when the probe just read it).
+                if !res.fresh {
+                    if let Err(e) = rotation.refresh(&*signer).await {
+                        let _ = busy.try_set(false);
+                        let _ = status.try_set(Some(e));
+                        return;
+                    }
+                }
+                let entry = rotation
+                    .state()
+                    .try_with_untracked(|s| s.zone(&zid).cloned())
+                    .flatten();
+                let held = held_keys(keys, &zid);
+                let action = rot::pending_key_action(
+                    Gate::Registry,
+                    &me_now,
+                    entry.as_ref(),
+                    &held,
+                    Some(&p),
+                );
+                match action {
+                    PendingKeyAction::AlreadyComplete => {
+                        let done = rotation.adopt_completed(keys, &me_now, &zid).await;
+                        let _ = busy.try_set(false);
+                        let _ = status.try_set(Some(match done {
+                            Some(e) => format!(
+                                "Key epoch {e} was already recorded complete by the relay. \
+                                 It is now in use; nothing more needed sending."
+                            ),
+                            None => format!(
+                                "The relay lists key epoch {} as complete, but this device has no \
+                                 record of sending it to you. Nothing was granted: rotate again.",
+                                p.epoch
+                            ),
+                        }));
+                        return;
+                    }
+                    PendingKeyAction::Resume => {
+                        let _ = busy.try_set(false);
+                        let _ = create_or_rotate.try_with_value(|f| f(true));
+                        return;
+                    }
+                    PendingKeyAction::RotateAgain => {
+                        // With no claim on the zone, the completion may have
+                        // gone through with its reply lost and the debt
+                        // cleared, which drops the zone from the list. Ask.
+                        let unclaimed = entry.as_ref().is_none_or(|z| z.claim.is_none());
+                        if unclaimed
+                            && rotation
+                                .confirm_completed(
+                                    &*signer, keys, &me_now, &zid, p.epoch, &p.pubkey,
+                                )
+                                .await
+                        {
+                            let _ = busy.try_set(false);
+                            let _ = status.try_set(Some(format!(
+                                "Key epoch {} was already recorded complete by the relay. \
+                                 It is now in use; nothing more needed sending.",
+                                p.epoch
+                            )));
+                            return;
+                        }
+                        let _ = busy.try_set(false);
+                        let _ = status.try_set(Some(format!(
+                            "Key epoch {} was started here, but the relay is no longer expecting \
+                             it (its rotation was taken over, abandoned or not listed). It was not \
+                             granted. Rotate again to start a new epoch.",
+                            p.epoch
+                        )));
+                        return;
+                    }
+                    PendingKeyAction::Plain => {}
+                }
+            }
+            let _ = busy.try_set(false);
+            let _ = plain_grant.try_with_value(|f| f());
+        });
+    });
+
+    // Flag off: straight to the plain grant, with no gate and no request.
+    let grant_click = StoredValue::new_local(move || {
+        if rotation.is_some() && crate::zone_crypto::inbox_key::zone_rotation_enabled() {
+            registry_grant.with_value(|f| f());
+        } else {
+            plain_grant.with_value(|f| f());
+        }
+    });
     let title = zone.with_value(|z| {
         if z.display_name.is_empty() {
             z.id.clone()
@@ -1129,60 +1691,7 @@ fn ZoneKeyCard(
                                 disabled=move || busy.get() || !members_ready.get()
                                     || (missing_split().map_or_else(|| missing().is_empty(), |s| s.send.is_empty())
                                         && !latest().is_some_and(|k| k.pending_delivery))
-                                on:click=move |_| fresh_roster.with_value(|f| f(Box::new(move || {
-                                    let recipients = missing();
-                                    let history = include_history.get_untracked();
-                                    let zone_id = zone.with_value(|z| z.id.clone());
-                                    let floor = crate::zone_crypto::history_floor(&zone_id);
-                                    let all = keys.all_for_zone(&zone_id);
-                                    // Every held key below the floor: say why
-                                    // nothing goes, rather than "everyone has it".
-                                    if let Some(block) = crate::zone_crypto::floor_block(&zone_id, &all, floor) {
-                                        status.set(Some(block.explain()));
-                                        return;
-                                    }
-                                    let held = crate::zone_crypto::grantable_keys(all, floor);
-                                    let relay_btn = relay_btn.get_value();
-                                    let Some(signer_btn) = auth.get_signer() else {
-                                        status.set(Some("Sign in again to grant keys.".into()));
-                                        return;
-                                    };
-                                    let me_now = me();
-                                    busy.set(true);
-                                    spawn_local(async move {
-                                        // Restores the relay-held record of every
-                                        // grantable key, then says who is known.
-                                        let g = tab_gate(&relay_btn, &*signer_btn, keys, &zone_id, floor).await;
-                                        let mut earlier = std::collections::HashMap::new();
-                                        for k in &held {
-                                            earlier.insert(k.epoch, keys.grants_sent(&k.zone, k.epoch).await);
-                                        }
-                                        // Members the restored record shows as
-                                        // granted the newest key are not missing.
-                                        let have = held
-                                            .iter()
-                                            .map(|k| k.epoch)
-                                            .max()
-                                            .and_then(|e| earlier.get(&e).cloned())
-                                            .unwrap_or_default();
-                                        let recipients: Vec<String> =
-                                            recipients.into_iter().filter(|pk| !have.contains(pk)).collect();
-                                        let _ = busy.try_set(false);
-                                        let plan = plan_grant_missing(
-                                            &zone_id,
-                                            &recipients,
-                                            &me_now,
-                                            &held,
-                                            &g,
-                                            history,
-                                            |e| earlier.get(&e).cloned().unwrap_or_default(),
-                                        );
-                                        let _ = gate.try_set(Some(g));
-                                        held_back(&plan);
-                                        let note = plan.held_note();
-                                        grant.with_value(|f| f(plan.grants, note));
-                                    });
-                                })))
+                                on:click=move |_| grant_click.with_value(|f| f())
                             >{move || match missing_split() {
                                 Some(s) if !s.pending.is_empty() || !s.unverified.is_empty() => format!(
                                     "Grant to members missing it ({}) · {} held for approval",
@@ -1201,6 +1710,25 @@ fn ZoneKeyCard(
                     })}
                 </div>
             </header>
+
+            // ADR-2040: a rotation owed, or one in progress. Nothing here
+            // unless the relay's registry is on and lists this zone.
+            {move || rotation.and_then(|r| {
+                let z = debt_entry.get()?;
+                let can = Signal::derive(move || {
+                    latest().is_some() && members_ready.get() && !mint_waiting()
+                });
+                Some(view! {
+                    <DebtPanel
+                        zone=z
+                        rotation=r
+                        busy=busy
+                        can_rotate=can
+                        on_rotate=Callback::new(move |_| create_or_rotate.with_value(|f| f(true)))
+                        status=status
+                    />
+                })
+            })}
 
             {move || (latest().map(|k| k.epoch).unwrap_or(0) > 1).then(|| view! {
                 <label class="flex items-center gap-2 text-sm text-gray-300">
@@ -1355,6 +1883,27 @@ mod tests {
             Some(name.to_string()),
             cohorts.iter().map(|c| c.to_string()).collect(),
         )
+    }
+
+    #[test]
+    fn a_debt_reads_in_plain_words() {
+        assert_eq!(debt_reason_text(Some("removed")), "a member was removed");
+        assert_eq!(
+            debt_reason_text(Some("admin_revoked")),
+            "an admin was demoted"
+        );
+        assert_eq!(
+            debt_reason_text(Some("something new")),
+            "someone lost access"
+        );
+        assert_eq!(debt_reason_text(None), "someone lost access");
+        assert_eq!(when_text(1_700_000_000), "2023-11-14 22:13 UTC");
+        assert_eq!(
+            mode_text(Mode::Owed, None),
+            "Posting continues until the key is rotated."
+        );
+        assert!(mode_text(Mode::Freeze, None).contains("stops"));
+        assert!(mode_text(Mode::Freeze, Some(1_700_000_000)).contains("2023-11-14 22:13 UTC"));
     }
 
     #[test]

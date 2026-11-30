@@ -2481,6 +2481,18 @@ impl ZoneWriter {
         }
     }
 
+    /// After the relay refused a post (`message` is its reason): when it says
+    /// the zone's key was superseded (ADR-2040), ask the relay again for this
+    /// member's grants so the new key is adopted. Any other message, a missing
+    /// store, or no running grant sync does nothing.
+    pub fn on_refusal(&self, message: &str) {
+        if super::rotation::is_superseded_refusal(message) {
+            if let Some(keys) = self.keys {
+                let _ = keys.recheck_grants();
+            }
+        }
+    }
+
     /// [`prepare_outgoing`] for `channel_id`. Without a channel store the
     /// event passes through; the relay still refuses plaintext in an
     /// encrypted zone.

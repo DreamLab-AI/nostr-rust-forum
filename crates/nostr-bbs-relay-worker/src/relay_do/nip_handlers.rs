@@ -1627,6 +1627,21 @@ impl NostrRelayDO {
                     );
                     return;
                 }
+                // ADR-2040 decisions 10 and 11: freeze while a rotation is owed,
+                // and refuse a superseded epoch. Skipped (no D1 read) unless
+                // ZONE_ROTATION_ENABLED is "true"; fails open.
+                if let Err(reason) = self
+                    .rotation_gate(
+                        &zone_cfg,
+                        &zone,
+                        &event.tags,
+                        crate::zone_rotation::GateScope::Full,
+                    )
+                    .await
+                {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
             }
             // F2: a reply's topic must be a stored message in this channel.
             if let Some(root) = nostr_bbs_core::sealed::reply_root_of(&event) {
@@ -1693,6 +1708,25 @@ impl NostrRelayDO {
             ) {
                 Self::send_ok(ws, &event.id, false, reason);
                 return;
+            }
+            // ADR-2040 decision 11: a comment encrypted to a superseded epoch.
+            if event.kind == 1111 {
+                if let RefScope::Zones(zs) = &scope {
+                    for z in zs {
+                        if let Err(reason) = self
+                            .rotation_gate(
+                                &cfg,
+                                z,
+                                &event.tags,
+                                crate::zone_rotation::GateScope::StaleOnly,
+                            )
+                            .await
+                        {
+                            Self::send_ok(ws, &event.id, false, reason);
+                            return;
+                        }
+                    }
+                }
             }
         }
 
@@ -1840,6 +1874,29 @@ impl NostrRelayDO {
             };
             if let Some(zone) = bound {
                 if let Err(reason) = self.zone_group_gate(&zone, &event.tags).await {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
+            }
+        }
+
+        // ADR-2040: a kanban board or card that carries a `zk` for its zone tag
+        // is encrypted to that zone's key and follows the kind-42 rules.
+        if crate::zone_rotation::enabled(&self.env)
+            && nostr_bbs_core::is_kanban_kind(event.kind)
+            && event.tags.iter().any(|t| t.len() >= 2 && t[0] == "zk")
+        {
+            if let Some(zone) = nostr_bbs_core::read_zone_tag(&event) {
+                let cfg = ZoneConfig::load(&self.env);
+                if let Err(reason) = self
+                    .rotation_gate(
+                        &cfg,
+                        zone,
+                        &event.tags,
+                        crate::zone_rotation::GateScope::Full,
+                    )
+                    .await
+                {
                     Self::send_ok(ws, &event.id, false, reason);
                     return;
                 }
@@ -2912,9 +2969,7 @@ pub(crate) fn channel_read_decision(
 /// empty); otherwise the viewer needs the whitelist admin flag or one of the
 /// zone's required cohorts. Unknown zones deny, as `cohorts_can_read` does.
 pub(crate) fn zone_read_permitted(zones: &ZoneConfig, zone: &str, ctx: &ViewerContext) -> bool {
-    zones.is_public_read(zone)
-        || ctx.viewer_is_admin
-        || zones.cohorts_can_read(zone, &ctx.viewer_cohorts)
+    zones.can_read(zone, &ctx.viewer_cohorts, ctx.viewer_is_admin)
 }
 
 impl NostrRelayDO {
@@ -3559,6 +3614,60 @@ impl NostrRelayDO {
             }
         }
         Some(set)
+    }
+
+    /// ADR-2040: the per-zone rotation memo through the 60 s per-DO memo. The
+    /// empty state (no epoch, no debt) is cached too. `None` when D1 could not
+    /// answer; that failure is remembered for
+    /// [`crate::zone_rotation::MEMO_FAILOPEN_TTL_SECS`] so a D1 error does not
+    /// put a read on every encrypted-zone write (ADR-2018), and the gates fail
+    /// open meanwhile.
+    async fn rotation_memo(&self, zone: &str) -> Option<crate::zone_rotation::RotationMemo> {
+        let now = auth::js_now_secs();
+        if let Some(hit) = self.zone_rotation_cache.get(zone, now) {
+            return Some(hit);
+        }
+        if self.zone_rotation_failopen.get(zone, now).is_some() {
+            return None;
+        }
+        let Some(fresh) = crate::zone_rotation::load_memo(&self.env, zone).await else {
+            self.zone_rotation_failopen.insert(zone, (), now);
+            return None;
+        };
+        self.zone_rotation_cache.insert(zone, fresh, now);
+        Some(fresh)
+    }
+
+    /// ADR-2040 decisions 10 and 11 for a write into `zone`. With
+    /// `ZONE_ROTATION_ENABLED` off this returns before touching D1 or the memo.
+    /// A zone that is not encrypted, or a memo that cannot be loaded, admits
+    /// the write: these gates defend against honest-but-stale clients and must
+    /// never take the forum down.
+    pub(crate) async fn rotation_gate(
+        &self,
+        cfg: &ZoneConfig,
+        zone: &str,
+        tags: &[Vec<String>],
+        scope: crate::zone_rotation::GateScope,
+    ) -> std::result::Result<(), &'static str> {
+        if !crate::zone_rotation::enabled(&self.env) {
+            return Ok(());
+        }
+        let Some(zone_cfg) = cfg.get(zone) else {
+            return Ok(());
+        };
+        if !cfg.is_encrypted(zone) {
+            return Ok(());
+        }
+        let memo = self.rotation_memo(zone).await;
+        crate::zone_rotation::gate_verdict(
+            true,
+            scope,
+            zone_cfg,
+            memo.as_ref(),
+            tags,
+            auth::js_now_secs(),
+        )
     }
 
     /// ADR-2028 decisions 4 and 6 for an event bound to `zone`: the `zk` group

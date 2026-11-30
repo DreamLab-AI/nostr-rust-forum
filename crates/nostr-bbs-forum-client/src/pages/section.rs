@@ -914,6 +914,9 @@ pub fn SectionPage() -> impl IntoView {
             <div class="flex items-start justify-between gap-3 mt-2 mb-4">
                 <div class="min-w-0">
                     <h1 class="text-2xl font-bold text-white">{header_name}</h1>
+                    <crate::components::zone_rotation_notice::ZoneRotationNotice zone_slug=Signal::derive(move || {
+                        params.try_with(|p| p.get("category").unwrap_or_default()).unwrap_or_default()
+                    }) />
                     {move || header_desc().and_then(|d| {
                         if d.is_empty() { None } else {
                             Some(view! { <p class="text-sm text-gray-400 mt-1">{d}</p> })
@@ -1198,6 +1201,7 @@ async fn publish_topic_root(
 
     let on_ok = Rc::new(move |accepted: bool, msg: String| {
         if !accepted {
+            zone_writer.on_refusal(&msg);
             let display = if let Some(why) = crate::zone_crypto::explain_relay_rejection(&msg) {
                 why
             } else if msg.contains("whitelist") {

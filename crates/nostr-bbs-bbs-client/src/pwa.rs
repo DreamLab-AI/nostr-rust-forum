@@ -577,6 +577,8 @@ mod tests {
             kanban: false,
             search: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: nostr_bbs_config::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }
     }
 

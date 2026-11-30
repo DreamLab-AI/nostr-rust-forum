@@ -73,6 +73,36 @@ pub struct Zone {
     /// name no channel and is ignored (config validation refuses it).
     #[serde(default)]
     pub channels: Vec<String>,
+    /// ADR-2040: whether agent-cohort members may hold this zone's key. Part of
+    /// the rotation fingerprint: turning it off narrows who may hold keys.
+    #[serde(default)]
+    pub agent_keys: bool,
+    /// ADR-2040 decision 10: what the relay does while a rotation is owed.
+    /// Absent or unrecognised reads as [`RotateOnRemoval::Owed`].
+    #[serde(default)]
+    pub rotate_on_removal: RotateOnRemoval,
+    /// ADR-2040: seconds a `freeze` zone keeps taking posts after a removal.
+    /// Absent or malformed reads as [`DEFAULT_ROTATE_FREEZE_GRACE_SECS`].
+    #[serde(default = "default_rotate_freeze_grace_secs")]
+    pub rotate_freeze_grace_secs: u64,
+}
+
+/// Default for [`Zone::rotate_freeze_grace_secs`]; equals the config schema's.
+pub const DEFAULT_ROTATE_FREEZE_GRACE_SECS: u64 = 86_400;
+
+fn default_rotate_freeze_grace_secs() -> u64 {
+    DEFAULT_ROTATE_FREEZE_GRACE_SECS
+}
+
+/// Mirrors `nostr_bbs_config::schema::RotateOnRemoval`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RotateOnRemoval {
+    /// Posting continues while a rotation is owed (default).
+    #[default]
+    Owed,
+    /// Posts are refused once the grace period has passed.
+    Freeze,
 }
 
 impl Zone {
@@ -272,6 +302,29 @@ impl ZoneConfig {
                     }
                 }
             }
+            // ADR-2040: a malformed rotation setting must not make the whole
+            // config unparseable (every zone would go dark). It falls back to
+            // the default for this zone only; validation rejects it before deploy.
+            if let Some(obj) = v.as_object_mut() {
+                // Before ADR-2040 the relay ignored `agent_keys`, so a deployed
+                // config may carry a value that is not a boolean. It reads as
+                // off for this zone instead of blanking the config.
+                if obj.get("agent_keys").is_some_and(|a| !a.is_boolean()) {
+                    obj.remove("agent_keys");
+                }
+                if obj
+                    .get("rotate_on_removal")
+                    .is_some_and(|r| !matches!(r.as_str(), Some("owed" | "freeze")))
+                {
+                    obj.remove("rotate_on_removal");
+                }
+                if obj
+                    .get("rotate_freeze_grace_secs")
+                    .is_some_and(|g| g.as_u64().is_none())
+                {
+                    obj.remove("rotate_freeze_grace_secs");
+                }
+            }
             let Ok(zone) = serde_json::from_value::<Zone>(v.clone()) else {
                 return Self::default();
             };
@@ -430,6 +483,12 @@ impl ZoneConfig {
                 }
             }
         }
+    }
+
+    /// The one read rule: public-read zone, the admin flag, or a required
+    /// cohort. `zone_read_permitted` and the rotation debt writer both call it.
+    pub fn can_read(&self, id: &str, cohorts: &[String], is_admin: bool) -> bool {
+        self.is_public_read(id) || is_admin || self.cohorts_can_read(id, cohorts)
     }
 
     /// Decide write access for a member given their cohort list, using the
@@ -776,6 +835,51 @@ mod tests {
         for key in ["chanels", "channles", "CHANNELS", "pin", "pinned"] {
             assert!(is_misspelt_pin_key(key), "{key}");
         }
+    }
+
+    /// Before ADR-2040 the relay ignored `agent_keys`, `rotate_on_removal` and
+    /// `rotate_freeze_grace_secs`. A deployed config holding a wrong-typed
+    /// value in any of them must still load every zone.
+    #[test]
+    fn wrong_typed_rotation_fields_do_not_blank_the_config() {
+        let c = ZoneConfig::from_json(
+            r#"[{"id":"open","required_cohorts":["m"]},
+                {"id":"staff","required_cohorts":["staff"],"encrypted":true,
+                 "agent_keys":"true","rotate_on_removal":7,"rotate_freeze_grace_secs":"soon"}]"#,
+        );
+        assert!(c.cohorts_can_read("open", &["m".to_string()]));
+        assert!(c.cohorts_can_read("staff", &["staff".to_string()]));
+        let staff = c.get("staff").expect("staff zone loads");
+        assert!(!staff.agent_keys);
+        assert_eq!(staff.rotate_on_removal, RotateOnRemoval::Owed);
+        assert_eq!(
+            staff.rotate_freeze_grace_secs,
+            DEFAULT_ROTATE_FREEZE_GRACE_SECS
+        );
+    }
+
+    /// The shape of a deployed `ZONE_CONFIG` written before the rotation
+    /// fields existed (boolean `agent_keys`, `history_from_epoch`, `kanban`,
+    /// `section_order`, pinned `channels`). Every zone must load, with the
+    /// rotation fields at their defaults.
+    #[test]
+    fn a_deployed_config_from_before_rotation_loads_every_zone() {
+        let c = ZoneConfig::from_json(
+            r##"[{"id":"zone1","slug":"welcome","display_name":"Welcome","required_cohorts":[],"write_cohorts":["members","agent","alpha","beta","gamma"],"banner_image_url":"/images/a.webp","visibility":"public","encrypted":false,"accent_hex":"#22c55e"},{"id":"zone2","slug":"alpha","display_name":"Alpha","required_cohorts":["zone2","alpha"],"banner_image_url":"/images/a.webp","visibility":"locked","encrypted":true,"accent_hex":"#3b82f6","section_order":["zone2-talk"],"history_from_epoch":5},{"id":"zone3","kanban":true,"slug":"beta","display_name":"Beta","required_cohorts":["zone3","beta"],"banner_image_url":"/images/a.webp","visibility":"locked","encrypted":true,"accent_hex":"#f59e0b"},{"id":"zone4","kanban":true,"slug":"gamma","display_name":"Gamma","required_cohorts":["zone4","gamma"],"banner_image_url":"/images/a.webp","visibility":"locked","encrypted":true,"accent_hex":"#a855f7","agent_keys":true},{"id":"agents","slug":"agents","display_name":"Agents","required_cohorts":["agents"],"banner_image_url":"/images/a.webp","visibility":"locked","encrypted":true,"accent_hex":"#06b6d4","agent_keys":true,"channels":["abababababababababababababababababababababababababababababababab"]}]"##,
+        );
+        for id in ["zone1", "zone2", "zone3", "zone4", "agents"] {
+            let z = c.get(id).unwrap_or_else(|| panic!("{id} loads"));
+            assert_eq!(z.rotate_on_removal, RotateOnRemoval::Owed, "{id}");
+            assert_eq!(
+                z.rotate_freeze_grace_secs, DEFAULT_ROTATE_FREEZE_GRACE_SECS,
+                "{id}"
+            );
+        }
+        assert!(c.get("zone4").is_some_and(|z| z.agent_keys));
+        assert!(c.get("zone2").is_some_and(|z| !z.agent_keys));
+        assert!(c.cohorts_can_read("zone2", &["alpha".to_string()]));
+        assert!(!c.cohorts_can_read("zone2", &["beta".to_string()]));
+        assert!(c.cohorts_can_read("zone1", &[]));
     }
 
     #[test]

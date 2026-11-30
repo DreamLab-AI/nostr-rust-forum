@@ -294,11 +294,39 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         }
     }
 
+    // ADR-2040: what the target could read, read only with the feature on. A
+    // failed read skips the debt write, never the removal.
+    let rotation_on = crate::zone_rotation::enabled(env);
+    let rotation_before = if rotation_on {
+        match crate::zone_rotation::read_scope(&db, &target).await {
+            Ok(scope) => scope,
+            Err(e) => {
+                worker::console_warn!("zone rotation: reading {target} failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Remove the whitelist row (revokes all relay access).
     db.prepare("DELETE FROM whitelist WHERE pubkey = ?1")
         .bind(&[js_str(&target)])?
         .run()
         .await?;
+
+    // ADR-2040: record the departure after the removal has succeeded, as its
+    // own write. Failure is logged inside and never undoes the removal.
+    if let Some(before) = rotation_before {
+        crate::zone_rotation::record_departure(
+            env,
+            &target,
+            &before,
+            &crate::zone_rotation::ReadScope::default(),
+            crate::zone_rotation::REASON_ROW_DELETED,
+        )
+        .await;
+    }
 
     // Drop any alias rows referencing the deleted pubkey so stale attribution
     // cannot survive the user.

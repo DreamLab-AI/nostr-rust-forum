@@ -57,6 +57,14 @@ JEV_RATIONALE_CHECK = "1"
 # inference ingress; until then it reports unavailable. Never point it at an
 # unreachable container/loopback URL.
 
+# ADR-2040: with "true", clearing an admin flag also queues a row the relay turns
+# into a key-rotation debt. Exact string "true" enables; off is the default.
+# Keep it equal to the relay worker's ZONE_ROTATION_ENABLED. The relay worker,
+# this worker and the client flag must all be enabled together, workers first,
+# then the client: a relay-on / client-off mismatch records debts that nothing
+# clears, so a `freeze` zone would freeze with only Dismiss as the way out.
+ZONE_ROTATION_ENABLED = "false"
+
 RP_ID = "example.com"
 RP_NAME = "Nostr BBS"
 EXPECTED_ORIGIN = "https://example.com"

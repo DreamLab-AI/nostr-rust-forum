@@ -88,6 +88,8 @@ pub mod keyset;
 pub mod nip171;
 pub mod public_inbox;
 pub mod read_cache;
+pub mod rotation;
+pub mod rotation_run;
 pub mod store;
 pub mod tickets;
 pub mod wrap_queue;
@@ -763,11 +765,16 @@ pub async fn apply_write_plan(
 
 /// Turn a relay rejection into something a member can act on.
 pub fn explain_relay_rejection(message: &str) -> Option<String> {
-    message.contains(RELAY_REJECT_PLAINTEXT).then(|| {
-        "The relay refused this post because this zone is end-to-end encrypted and the \
-         message was not. Reload the page so the forum picks up your zone key, then try again."
-            .to_string()
-    })
+    if message.contains(RELAY_REJECT_PLAINTEXT) {
+        return Some(
+            "The relay refused this post because this zone is end-to-end encrypted and the \
+             message was not. Reload the page so the forum picks up your zone key, then try again."
+                .to_string(),
+        );
+    }
+    // ADR-2040: the two refusals of the rotation registry. The relay sends
+    // them only with the registry on.
+    rotation::explain_rotation_refusal(message)
 }
 
 // ---------------------------------------------------------------------------

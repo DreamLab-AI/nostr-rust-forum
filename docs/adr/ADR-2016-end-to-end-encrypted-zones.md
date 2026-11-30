@@ -80,6 +80,9 @@ an agent admin included — unless the zone sets `agent_keys = true`.
 
 **Membership changes.** Removing a member means rotating to a new epoch and
 granting it to everyone who remains (admin > Encryption > Rotate key).
+> Note 2026-11-30: [ADR-2040](ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md)
+> (proposed, implemented behind `ZONE_ROTATION_ENABLED`, off) makes a removal owe this
+> rotation and has an admin browser discharge it. With the flag off this paragraph stands.
 A grant carries one epoch, so a member added after a rotation would read only
 from the newest epoch on. "Grant to members missing it" therefore also sends
 the earlier epochs the admin holds (skipping recipients already recorded for

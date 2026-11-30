@@ -256,3 +256,14 @@ Group admission has two layers: for a zone-backed group it is derived from zone 
 home signs the authoritative 39002 either way. Neither adds a new trust level; gift-wrap
 admission (invariant 4) is unchanged. No invariant is added until the ADRs are accepted and
 implemented.
+
+## Zone key rotation is owed on removal — ADR-2040 (implemented, switched off)
+
+Until [ADR-2040](adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md) is enabled (`ZONE_ROTATION_ENABLED`, absent means off), zone rotation stays manual and a removed member's keys stay current until an admin rotates. Enabled, the key lifecycle for a zone changes in four ways:
+
+- **A removal owes a rotation.** Losing read access to an encrypted zone records a debt on the relay; the relay holds no key and learns only the epoch number and the new epoch public key.
+- **The relay is the authority on epoch numbers.** An admin claims a number over NIP-98; numbers are never reissued, so two admin devices cannot mint different keys for one epoch. Resuming an unfinished rotation needs the device that holds that epoch's secret.
+- **Removed pubkeys are excluded by name** from every grant for the zone while the debt is open, whatever the relay roster says. This extends the rule that the roster never widens key holders.
+- **A demoted admin's claim is cancelled,** and the zones they read only as an admin owe a rotation.
+
+Unchanged: no forward secrecy within an epoch; earlier epochs stay readable by whoever holds them; newcomers still receive earlier epochs by default; zone keys at rest are as described under "Zone keys at rest on a device". No invariant is added while the feature is off.

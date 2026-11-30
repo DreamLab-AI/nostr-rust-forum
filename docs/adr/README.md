@@ -28,7 +28,7 @@ governing document **in the same change**, and regenerate this index
 
 The [historical closeout map](../adr-history-closeout.md) resolves each frozen record to its current governing surface and remaining acceptance work. [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) is a proposed governance receipt contract; its presence in this index does not ratify it.
 
-_37 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
+_38 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 
 | ID | Title | Date | Decision | Impl | Activation | Supersedes | Superseded by | Owner | Repo |
 |----|-------|------|----------|------|------------|------------|---------------|-------|------|
@@ -69,3 +69,4 @@ _37 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 | [ADR-2036](ADR-2036-shared-client-core-and-retro-tui-redesign.md) | Extract shared nostr-bbs-client-core engine and re-imagine the retro BBS client as a responsive desktop and mobile TUI | 2026-11-26 | accepted | complete | staged | ADR-2008 | — | jjohare | nostr-rust-forum |
 | [ADR-2037](ADR-2037-pin-a-section-to-a-zone-from-zone-config.md) | Pin an existing section to a zone from zone config | 2026-11-28 | accepted | complete | staged | — | — | jjohare | nostr-rust-forum |
 | [ADR-2038](ADR-2038-one-request-returns-a-section-s-topic-stats.md) | One SECTION-STATS request returns every topic's last activity and reply count for a section | 2026-11-28 | accepted | complete | inactive | — | — | jjohare | nostr-rust-forum |
+| [ADR-2040](ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md) | Removal from an encrypted zone owes a key rotation; the relay registers epochs and an admin browser discharges the debt | 2026-11-30 | proposed | partial | inactive | — | — | jjohare | nostr-rust-forum |

@@ -502,6 +502,8 @@ pub fn App() -> impl IntoView {
     // Zone end-to-end encryption (ADR-2016): keys load from IndexedDB now,
     // before channel sync, so held keys decrypt the first messages to arrive.
     crate::zone_crypto::store::provide_zone_key_store(use_channel_store());
+    // ADR-2040 rotation registry state: off until a probe finds it on.
+    crate::zone_crypto::rotation_run::provide_rotation_store();
     // Topic subscriptions (unread counts, private cross-device copy). After
     // the relay, channel and zone-key stores it reads; before the bell's
     // `init_sync`, which raises notices for subscribed topics.
@@ -897,21 +899,46 @@ pub fn App() -> impl IntoView {
     if let Some(auto_grant) = crate::zone_crypto::auto_grant::AutoGrant::capture() {
         let relay_authed = relay.authenticated();
         let access = use_zone_access();
+        let is_admin = access.is_admin;
         let keys_loaded = auto_grant.keys_loaded();
         let auth_for_sweep = use_auth();
         let swept_for: StoredValue<Option<String>> = StoredValue::new(None);
+        let sweep_grant = auto_grant.clone();
         Effect::new(move |_| {
             let me = auth_for_sweep.pubkey().get();
             if me.is_none()
                 || swept_for.get_value() == me
                 || !relay_authed.get()
-                || !access.is_admin.get()
+                || !is_admin.get()
                 || !keys_loaded.get()
             {
                 return;
             }
             swept_for.set_value(me);
-            auto_grant.sweep();
+            // ADR-2040: with the client flag on, the sweep makes the first
+            // registry probe itself and waits for it before planning (see
+            // `AutoGrant::sweep`). Off (the default) changes nothing.
+            sweep_grant.sweep();
+        });
+
+        // Automatic discharge of an owed rotation (ADR-2040 decision 8): once
+        // per identity, when the registry is known to be on, the message sync
+        // has finished and the admin's keys are loaded. With the registry off
+        // this never fires.
+        let discharge_ready = auto_grant.discharge_ready();
+        let auth_for_discharge = use_auth();
+        let discharged_for: StoredValue<Option<String>> = StoredValue::new(None);
+        Effect::new(move |_| {
+            let me = auth_for_discharge.pubkey().get();
+            if me.is_none()
+                || discharged_for.get_value() == me
+                || !is_admin.get()
+                || !discharge_ready.get()
+            {
+                return;
+            }
+            discharged_for.set_value(me);
+            auto_grant.discharge_owed();
         });
     }
 

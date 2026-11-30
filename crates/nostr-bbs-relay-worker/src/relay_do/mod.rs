@@ -169,6 +169,10 @@ pub struct NostrRelayDO {
     pub(crate) epoch_rows_cache: TtlCache<Vec<(String, String)>>,
     /// ADR-2028: 60s memo of `zone/epoch` → first stored pubkey (positive only).
     pub(crate) zone_epoch_cache: TtlCache<String>,
+    /// ADR-2040: per-zone rotation state for the event-path gates.
+    pub(crate) zone_rotation_cache: TtlCache<crate::zone_rotation::RotationMemo>,
+    /// ADR-2040: zones whose memo load just failed (fail-open marker, short TTL).
+    pub(crate) zone_rotation_failopen: TtlCache<()>,
     /// ADR-2018: per-pubkey throttle for the trust-ledger activity writes.
     pub(crate) activity: ActivityLedger,
     /// ADR-2038: computed `SECTION-STATS` payloads per channel, reused for
@@ -211,6 +215,8 @@ impl DurableObject for NostrRelayDO {
             epoch_zone_cache: TtlCache::new(LOOKUP_TTL_SECS),
             epoch_rows_cache: TtlCache::new(LOOKUP_TTL_SECS),
             zone_epoch_cache: TtlCache::new(LOOKUP_TTL_SECS),
+            zone_rotation_cache: TtlCache::new(LOOKUP_TTL_SECS),
+            zone_rotation_failopen: TtlCache::new(crate::zone_rotation::MEMO_FAILOPEN_TTL_SECS),
             activity: ActivityLedger::new(),
             section_stats_cache: TtlCache::new(section_stats::MEMO_TTL_SECS),
             section_stats_flight: section_stats::SingleFlight::default(),

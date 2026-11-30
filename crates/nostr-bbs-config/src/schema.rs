@@ -357,6 +357,57 @@ pub struct Zone {
     /// source), so it reveals that the channel exists, though not its content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<String>,
+    /// What the relay does while a removal from this zone has not yet been
+    /// followed by a key rotation (ADR-2040 decision 10). `owed` (default):
+    /// posting continues and the debt is only recorded. `freeze`: once
+    /// [`rotate_freeze_grace_secs`](Self::rotate_freeze_grace_secs) have passed
+    /// the relay refuses kind-42 posts into the zone until the rotation is
+    /// completed. Only meaningful on an `encrypted` zone. Omitted from the
+    /// projection when `owed`, so an existing config projects byte-for-byte as
+    /// before.
+    #[serde(default, skip_serializing_if = "RotateOnRemoval::is_owed")]
+    pub rotate_on_removal: RotateOnRemoval,
+    /// Seconds a `freeze` zone keeps accepting posts after a removal before
+    /// the relay refuses them (default 86400, one day). Ignored for `owed`.
+    /// Omitted from the projection when equal to the default.
+    #[serde(
+        default = "default_rotate_freeze_grace_secs",
+        skip_serializing_if = "is_default_rotate_freeze_grace_secs"
+    )]
+    pub rotate_freeze_grace_secs: u64,
+}
+
+/// Default for [`Zone::rotate_freeze_grace_secs`]: one day.
+pub const DEFAULT_ROTATE_FREEZE_GRACE_SECS: u64 = 86_400;
+
+/// Longest accepted [`Zone::rotate_freeze_grace_secs`]: 90 days.
+pub const MAX_ROTATE_FREEZE_GRACE_SECS: u64 = 90 * 86_400;
+
+fn default_rotate_freeze_grace_secs() -> u64 {
+    DEFAULT_ROTATE_FREEZE_GRACE_SECS
+}
+
+fn is_default_rotate_freeze_grace_secs(v: &u64) -> bool {
+    *v == DEFAULT_ROTATE_FREEZE_GRACE_SECS
+}
+
+/// Per-zone policy while a removal's key rotation is outstanding (ADR-2040).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RotateOnRemoval {
+    /// Posting continues; the debt is recorded and surfaced (default).
+    #[default]
+    Owed,
+    /// After the grace period the relay refuses kind-42 posts into the zone
+    /// until the rotation completes.
+    Freeze,
+}
+
+impl RotateOnRemoval {
+    /// Whether this is the default policy (used to omit it from projections).
+    pub fn is_owed(&self) -> bool {
+        matches!(self, Self::Owed)
+    }
 }
 
 /// Per-zone search mode.

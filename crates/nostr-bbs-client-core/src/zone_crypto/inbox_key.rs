@@ -77,6 +77,16 @@ pub fn grant_sweep_enabled() -> bool {
     env_flag(GRANT_SWEEP_ENV)
 }
 
+/// `window.__ENV__` key of the rotation-registry switch (ADR-2040).
+pub const ZONE_ROTATION_ENV: &str = "ZONE_ROTATION_ENABLED";
+
+/// Whether this client may ask the relay about the rotation registry
+/// (ADR-2040). Absent means off: no probe is sent, so a deployment that has
+/// not turned the feature on sees no extra request and no extra signer prompt.
+pub fn zone_rotation_enabled() -> bool {
+    env_flag(ZONE_ROTATION_ENV)
+}
+
 /// The decrypted backup payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxBackup {

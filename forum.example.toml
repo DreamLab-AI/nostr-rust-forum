@@ -127,6 +127,13 @@ banner_url   = ""                                     # optional ASCII-art / ima
 #                      before the move stay readable to whoever already holds the
 #                      old zone's key and synced them, and the list is public
 #                      (it ships in the page source). Omitted = no pins.
+#   rotate_on_removal: "owed" (default) | "freeze" (ADR-2040). Only for encrypted
+#                      zones. When a member is removed from the zone the relay
+#                      records that a key rotation is owed. "owed" keeps posting
+#                      open meanwhile; "freeze" makes the relay refuse posts to
+#                      the zone once `rotate_freeze_grace_secs` (default 86400,
+#                      max 7776000) have passed, until an admin rotates the key.
+#                      Needs the relay's ZONE_ROTATION_ENABLED = "true".
 #
 # Pick your own cohort taxonomy — "members"/"friends"/"family"/"business" below
 # is just one example. Cohorts are arbitrary string labels you assign to users.

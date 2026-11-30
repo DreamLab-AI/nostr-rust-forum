@@ -56,6 +56,7 @@ pub mod kanban;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_bridge;
 pub mod whitelist_sql;
+pub mod zone_rotation_sql;
 
 // ── Re-exports for ergonomic top-level use ─────────────────────────────────
 

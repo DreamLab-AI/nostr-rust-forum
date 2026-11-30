@@ -37,6 +37,8 @@ mod user_admin;
 mod whitelist;
 mod zone_config;
 mod zone_groups;
+mod zone_rotation;
+mod zone_rotation_api;
 
 /// Re-export so the `worker` crate runtime can discover the Durable Object.
 pub use relay_do::NostrRelayDO;
@@ -527,6 +529,12 @@ async fn route(req: Request, env: &Env, path: &str) -> Result<Response> {
     }
     if path == "/api/admin/alias" && method == Method::Post {
         return user_admin::handle_alias_set(req, env).await;
+    }
+
+    // ADR-2040: rotation registry. Only routed with ZONE_ROTATION_ENABLED
+    // "true"; otherwise these paths 404 like any unknown route.
+    if zone_rotation_api::is_route(path, &method) && zone_rotation::enabled(env) {
+        return zone_rotation_api::handle(req, env, path).await;
     }
 
     json_response(&req, env, &serde_json::json!({ "error": "Not found" }), 404)
@@ -1305,6 +1313,15 @@ async fn ensure_schema(env: &Env) -> bool {
         }
     }
 
+    // --- Zone rotation tables (ADR-2040, migration 0018) ---
+    // Created whatever ZONE_ROTATION_ENABLED says, so the flag can be turned on
+    // without a schema pass. A failure is logged and does NOT clear `ok`: like
+    // the tombstone tables above, these are additive, and failing the pass would
+    // keep it re-running (and the fingerprint unrecorded) on every request.
+    for failure in zone_rotation::ensure_tables(&db).await {
+        console_error!("ensure_schema: zone rotation table create failed: {failure}");
+    }
+
     // --- Kanban approval claims (migration 0015) ---
     for (name, sql) in [
         (
@@ -1846,6 +1863,10 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         }
         Err(e) => console_error!("trust demotion sweep failed: {e}"),
     }
+
+    // ADR-2040: settle queued admin demotions and compare zone fingerprints.
+    // A no-op (no reads, no writes) unless ZONE_ROTATION_ENABLED is "true".
+    zone_rotation::cron_pass(&env).await;
 
     // ADR-2023: drop push subscriptions the app stopped refreshing.
     push::sweep_stale(&env).await;

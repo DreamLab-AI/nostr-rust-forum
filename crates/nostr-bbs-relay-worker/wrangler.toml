@@ -46,6 +46,18 @@ ALLOWED_ORIGINS = "https://example.com"
 # Zone access config (JSON array of zone definitions consumed at ingress).
 # Empty array = no extra zone gating; operators overlay via forum-config/.
 ZONE_CONFIG = "[]"
+# ADR-2040: removal from an encrypted zone owes a key rotation. Exact string
+# "true" enables; anything else (absent, empty, "false") is off. Off means no
+# debt is recorded, the cron pass does nothing, the freeze / superseded-epoch
+# event gates are skipped and the /api/admin/zone-rotation* and
+# /api/zone-rotation/pending routes answer 404. The tables are created either
+# way. Set the same value on the auth worker so an admin demotion is queued.
+# Enable all three together: the relay worker, the auth worker and the client
+# flag, in that order (workers first, then the client). A relay-on / client-off
+# mismatch records debts that nothing clears (only the client discharges a
+# rotation), so a `freeze` zone would freeze after its grace period with
+# Dismiss as the only way out.
+ZONE_ROTATION_ENABLED = "false"
 # Revocable device keys (ADR-099). Exact string "true" enables; default off.
 # Must match the auth-worker and the client window.__ENV__ to take effect.
 DEVICE_KEYS_ENABLED = "false"
