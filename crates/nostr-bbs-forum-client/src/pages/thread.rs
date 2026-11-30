@@ -1556,33 +1556,44 @@ pub fn ThreadPage() -> impl IntoView {
 
     // "N replies · page 4 of 13" above the posts.
     let count_text = move || {
-        shown.with(|s| match s {
-            None => String::new(),
-            Some(s) if s.fallback.is_some() => "Newest replies".to_string(),
-            Some(s) => {
-                let n = s.page.total.saturating_sub(1).saturating_add(s.appended);
-                let replies = match n {
-                    0 => "No replies yet".to_string(),
-                    1 => "1 reply".to_string(),
-                    n => format!("{n} replies"),
-                };
-                if s.page.pages > 1 {
-                    format!("{replies} \u{B7} page {} of {}", s.page.page, s.page.pages)
-                } else {
-                    replies
+        shown
+            .try_with(|s| match s {
+                None => String::new(),
+                Some(s) if s.fallback.is_some() => "Newest replies".to_string(),
+                Some(s) => {
+                    let n = s.page.total.saturating_sub(1).saturating_add(s.appended);
+                    let replies = match n {
+                        0 => "No replies yet".to_string(),
+                        1 => "1 reply".to_string(),
+                        n => format!("{n} replies"),
+                    };
+                    if s.page.pages > 1 {
+                        format!("{replies} \u{B7} page {} of {}", s.page.page, s.page.pages)
+                    } else {
+                        replies
+                    }
                 }
-            }
-        })
+            })
+            .unwrap_or_default()
     };
 
     // The painted page: count, pager, the root on page 1, the cards, the new
     // replies line (its space is always held, so it never pushes anything)
     // and the pager again.
+    //
+    // Every read in these closures is a `try_`: they sit several render
+    // levels below the page and read page-owned memos (`shown`, `position`,
+    // `root_view`) that the channel store drives. Leptos 0.7 can run them once
+    // more after the page's owner is disposed (see
+    // `history_loader::read_cursor`); a store write in that window (such as
+    // the reader's own reply being placed on the page) would make a plain
+    // `get` panic and take the whole client down.
     let ready_view = move || {
         let pager = move |label: &'static str, id: &'static str| {
             move || {
                 position
-                    .get()
+                    .try_get()
+                    .flatten()
                     .filter(|(_, pages, fallback)| pager_visible(*pages, fallback.is_some()))
                     .map(|(page, pages, _)| {
                         view! {
@@ -1607,14 +1618,14 @@ pub fn ThreadPage() -> impl IntoView {
                 {count_text}
             </h3>
             {move || {
-                position.get().and_then(|(_, _, fallback)| fallback).map(|reason| view! {
+                position.try_get().flatten().and_then(|(_, _, fallback)| fallback).map(|reason| view! {
                     <p class="mb-3 text-sm text-amber-300/90" role="note">{fallback_note(reason)}</p>
                 })
             }}
             {pager("Pages", "thread-pager-top")}
             {move || {
-                (position.get().map(|(page, _, _)| page) == Some(1))
-                    .then(|| root_view.get())
+                (position.try_get().flatten().map(|(page, _, _)| page) == Some(1))
+                    .then(|| root_view.try_get().flatten())
                     .flatten()
                     .map(|root| view! {
                         <RootPost
@@ -1643,14 +1654,16 @@ pub fn ThreadPage() -> impl IntoView {
             </div>
             <div class="h-10 mt-3 flex items-center" aria-live="polite">
                 {move || {
-                    let (n, target) = shown.with(|s| {
-                        s.as_ref().filter(|s| s.new_elsewhere > 0).map(|s| {
-                            (
-                                s.new_elsewhere,
-                                new_replies_page(s.page.total, s.appended, s.new_elsewhere),
-                            )
+                    let (n, target) = shown
+                        .try_with(|s| {
+                            s.as_ref().filter(|s| s.new_elsewhere > 0).map(|s| {
+                                (
+                                    s.new_elsewhere,
+                                    new_replies_page(s.page.total, s.appended, s.new_elsewhere),
+                                )
+                            })
                         })
-                    })?;
+                        .flatten()?;
                     let text = if n == 1 {
                         "1 new reply \u{2014} go to the last page".to_string()
                     } else {
@@ -1661,7 +1674,7 @@ pub fn ThreadPage() -> impl IntoView {
                     // current page (that ignores the query).
                     Some(view! {
                         <a
-                            href=move || base_href(&page_href(&topic_path.get(), target))
+                            href=move || base_href(&page_href(&topic_path.try_get().unwrap_or_default(), target))
                             class="text-sm font-medium text-[color:var(--zone-accent)] underline hover:opacity-80"
                             on:click=move |_| page_turn.set_value(true)
                         >
@@ -1676,7 +1689,7 @@ pub fn ThreadPage() -> impl IntoView {
 
     view! {
         <Show
-            when=move || has_zone_access.get()
+            when=move || has_zone_access.try_get().unwrap_or(false)
             fallback=move || view! { <AccessDenied zone_id=category_slug() /> }
         >
         // Carry the zone accent through to this page (#29): `:category` IS the
@@ -1877,7 +1890,7 @@ pub fn ThreadPage() -> impl IntoView {
                     && loading.try_get() == Some(false)
             }>
                 <div id="thread-reply-composer" class="mt-6 bg-gray-800 border border-gray-700 rounded-lg p-3">
-                    {move || reply_target.get().map(|t| view! {
+                    {move || reply_target.try_get().flatten().map(|t| view! {
                         <div class="flex items-center gap-2 mb-2 px-2 py-1.5 rounded bg-gray-900/60 border-l-2 border-[color:var(--zone-accent)] text-xs">
                             <span class="text-gray-400 shrink-0">"Replying to"</span>
                             <span class="text-[color:var(--zone-accent)] font-medium shrink-0">{t.author.clone()}</span>
@@ -2292,7 +2305,7 @@ fn RootPost(
                         // The reply row: Reply, then tips at the far right
                         // (ADR-2021), away from the emoji reactions below.
                         <div class="ml-auto flex items-center gap-3">
-                            <Show when=move || can_reply.get()>
+                            <Show when=move || can_reply.try_get().unwrap_or(false)>
                                 <button
                                     class="text-xs text-gray-500 hover:text-[color:var(--zone-accent)] transition-colors"
                                     on:click=move |_: leptos::ev::MouseEvent| {
@@ -2458,7 +2471,7 @@ fn ReplyCard(
                         // The reply row: Reply, then tips at the far right
                         // (ADR-2021), away from the emoji reactions below.
                         <div class="ml-auto flex items-center gap-3">
-                            <Show when=move || can_reply.get()>
+                            <Show when=move || can_reply.try_get().unwrap_or(false)>
                                 <button
                                     class="text-xs text-gray-600 hover:text-[color:var(--zone-accent)] transition-colors"
                                     on:click=move |_: leptos::ev::MouseEvent| {
@@ -2722,6 +2735,53 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "navigate given a based path at lines {offenders:?}"
+        );
+    }
+
+    /// The page's view closures read page-owned reactive values only through
+    /// `try_*`. Leptos 0.7 can re-run a nested render closure after the page's
+    /// owner is disposed; a plain `get`/`with` on a disposed value panics
+    /// ("Tried to access a reactive value that has already been disposed"),
+    /// which aborts the WASM instance and leaves the client frozen until a
+    /// reload. The reactive graph cannot be driven in a unit test (no lib
+    /// target, no DOM), so this source check holds the line instead.
+    #[test]
+    fn the_page_view_never_reads_a_page_owned_value_with_a_panicking_read() {
+        let src = include_str!("thread.rs");
+        let start = src
+            .find(&["let count_text", " = move ||"].concat())
+            .expect("the view section starts at count_text");
+        let end = src[start..]
+            .find(&["#[cfg(test)]", "\nmod tests"].concat())
+            .map_or(src.len(), |e| start + e);
+        let flat: String = src[start..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let handles = [
+            "position",
+            "root_view",
+            "shown",
+            "topic_path",
+            "reply_target",
+            "can_reply",
+            "has_zone_access",
+            "lookup",
+            "phase",
+            "is_authed",
+        ];
+        let mut offenders = Vec::new();
+        for h in handles {
+            for read in [".get()", ".with("] {
+                let needle = [h, read].concat();
+                if flat.contains(&needle) {
+                    offenders.push(needle);
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "panicking reads of page-owned values in the view: {offenders:?}"
         );
     }
 
