@@ -315,8 +315,8 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
 fn DeleteMessageButton(
     #[prop(into)] event_id: String,
     #[prop(into)] pubkey: String,
-    /// The message text, for the zone video and EPUB links an admin's delete
-    /// takes down with it.
+    /// The message text, for the author's own zone video and EPUB links that
+    /// deleting the message takes down with it.
     #[prop(into)]
     content: String,
 ) -> impl IntoView {
@@ -332,7 +332,7 @@ fn DeleteMessageButton(
     };
     let show_confirm = RwSignal::new(false);
     let eid = StoredValue::new(event_id);
-    let attachments = StoredValue::new(zone_attachment_urls(&content));
+    let attachments = StoredValue::new(zone_attachment_urls(&content, &pubkey));
 
     // Context lookups happen inside the confirm handler (mirrors PinButton) so a
     // bubble rendered without a relay never panics at render time.
@@ -347,16 +347,12 @@ fn DeleteMessageButton(
         }
         let now = (js_sys::Date::now() / 1000.0) as u64;
         let target = eid.get_value();
-        // An admin's delete also removes the message's zone videos and books
-        // (best effort, and only once the relay has accepted the deletion).
+        // Deleting a message also removes the zone videos and books its
+        // author uploaded (best effort, and only once the relay has accepted
+        // the deletion). A link to someone else's file is never touched, so
+        // moderating a message cannot destroy a third member's upload.
         // Pictures are left alone: the pod keeps those as it always has.
-        let is_admin = use_context::<crate::stores::zone_access::ZoneAccess>()
-            .is_some_and(|za| za.is_admin.get_untracked());
-        let doomed = if is_admin {
-            attachments.get_value()
-        } else {
-            Vec::new()
-        };
+        let doomed = attachments.get_value();
         let cleanup_signer = auth.get_signer();
         let unsigned = nostr_bbs_core::UnsignedEvent {
             pubkey,
@@ -433,13 +429,20 @@ fn DeleteMessageButton(
     }
 }
 
-/// The zone video and EPUB links in a message: restricted pod URLs whose
-/// extension is a video or a book. Pictures are not included.
-fn zone_attachment_urls(content: &str) -> Vec<String> {
+/// The zone video and EPUB links in a message that live in its author's own
+/// pod: restricted pod URLs under `/pods/<author>/` whose extension is a video
+/// or a book. Pictures, and files in anyone else's pod, are not included.
+fn zone_attachment_urls(content: &str, author: &str) -> Vec<String> {
+    let author = author.trim().to_ascii_lowercase();
+    if author.len() != 64 || !author.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    let owned = format!("/pods/{author}/");
     extract_urls(content)
         .into_iter()
         .filter(|u| {
-            crate::utils::restricted_media::is_restricted_media_url(u)
+            u.to_ascii_lowercase().contains(&owned)
+                && crate::utils::restricted_media::is_restricted_media_url(u)
                 && crate::utils::attachment::kind_for_filename(
                     crate::utils::attachment::url_file_name(u),
                 )
@@ -492,7 +495,21 @@ mod attachment_tests {
     }
 
     #[test]
-    fn an_admin_delete_takes_down_zone_videos_and_books_only() {
+    fn a_delete_never_takes_down_a_file_in_someone_elses_pod() {
+        const OTHER: &str = "11876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
+        let theirs =
+            format!("{POD_API}/pods/{OTHER}/media/zones/zone2/1700000000000-00af-clip.mp4");
+        let mine = format!("{POD_API}/pods/{PK}/media/zones/zone2/1700000000000-00af-clip.mp4");
+        let text = format!("{theirs} {mine}");
+        assert_eq!(zone_attachment_urls(&text, PK), vec![mine.clone()]);
+        assert_eq!(zone_attachment_urls(&text, &PK.to_uppercase()), vec![mine]);
+        assert_eq!(zone_attachment_urls(&text, OTHER), vec![theirs]);
+        assert!(zone_attachment_urls(&text, "").is_empty());
+        assert!(zone_attachment_urls(&text, "not-a-key").is_empty());
+    }
+
+    #[test]
+    fn a_delete_takes_down_zone_videos_and_books_only() {
         let base = format!("{POD_API}/pods/{PK}/media/zones/zone2");
         let video = format!("{base}/1700000000000-00af-clip.mp4");
         let book = format!("{base}/1700000000000-00af-book.epub");
@@ -500,7 +517,7 @@ mod attachment_tests {
         let text = format!(
             "look {video} and {book} and {pic} and https://cdn.example/x.mp4 and {base}/../x.mp4"
         );
-        assert_eq!(zone_attachment_urls(&text), vec![video, book]);
-        assert!(zone_attachment_urls("no links").is_empty());
+        assert_eq!(zone_attachment_urls(&text, PK), vec![video, book]);
+        assert!(zone_attachment_urls("no links", PK).is_empty());
     }
 }

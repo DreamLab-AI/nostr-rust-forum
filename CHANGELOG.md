@@ -39,8 +39,9 @@ that was too big or the wrong type used to be dropped without a word.
 - **EPUB** size comes from a signed `HEAD` (once the card is on screen, within the first four embeds of a post, never
   unprompted under NIP-07). Download is a signed GET into a blob saved through `<a download>`; the pod URL is never
   navigated to.
-- **Admins** get "Remove attachment" on zone videos and EPUBs (a signed `DELETE`), and an admin deleting a chat message
-  also deletes its zone videos and EPUBs once the relay has accepted the deletion. Pictures are deliberately left out of
+- **Admins** get "Remove attachment" on zone videos and EPUBs (a signed `DELETE`), and deleting a chat message
+  (its author or an admin) also deletes the zone videos and EPUBs in the author's own pod once the relay has accepted the
+  deletion; a link to a file in anyone else's pod is never touched. Pictures are deliberately left out of
   both.
 - Topic posts (`thread.rs`) and chat now share one classifier, `is_embed_url`, so an EPUB link in a topic post renders
   as a card. A `youtube.com/watch` link with no `v=` id is no longer treated as media (it used to be hidden from the text
