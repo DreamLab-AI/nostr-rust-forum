@@ -151,7 +151,7 @@ pub(crate) fn MentionText(
                                         class="text-amber-400 font-medium hover:text-amber-300 hover:underline transition-colors"
                                         title=format!("@{}", username)
                                     >
-                                        {"@"}{move || display.get()}
+                                        {"@"}{move || display.try_get().unwrap_or_default()}
                                     </a>
                                     <KeyGlyph pubkey=pk_copy class="ml-0.5" />
                                 }.into_any()

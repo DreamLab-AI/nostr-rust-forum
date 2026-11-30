@@ -257,7 +257,7 @@ pub(crate) fn ReactionBar(
         <div class="flex items-center gap-1 flex-wrap mt-1">
             // Existing reaction pills
             <For
-                each=move || reactions.get()
+                each=move || reactions.try_get().unwrap_or_default()
                 key=|r| r.emoji.clone()
                 let:reaction
             >
@@ -314,9 +314,9 @@ pub(crate) fn ReactionBar(
                                         hover_timer.start(HOVER_OPEN_MS, move || who_open.set(true));
                                     }
                                 }
-                                aria-describedby=move || if who_open.get() { Some(format!("who-{}", emoji_for_who)) } else { None }
+                                aria-describedby=move || if who_open.try_get().unwrap_or_default() { Some(format!("who-{}", emoji_for_who)) } else { None }
                                 class=move || {
-                                    let is_mine = reactions.get()
+                                    let is_mine = reactions.try_get().unwrap_or_default()
                                         .iter()
                                         .find(|r| r.emoji == emoji)
                                         .map(|r| r.reacted_by_me)
@@ -372,11 +372,11 @@ pub(crate) fn ReactionBar(
                                 }
                                 aria-label=move || format!("Who reacted with {}", emoji_for_dialog)
                                 aria-haspopup="dialog"
-                                aria-expanded=move || if who_open.get() { "true" } else { "false" }
+                                aria-expanded=move || if who_open.try_get().unwrap_or_default() { "true" } else { "false" }
                             >
                                 "who"
                             </button>
-                            <Show when=move || who_open.get()>
+                            <Show when=move || who_open.try_get().unwrap_or_default()>
                                 <div
                                     id=move || format!("who-{}", emoji_in_popover.get_value())
                                     class="absolute bottom-full left-0 mb-1 glass-card px-2 py-1.5 rounded-xl shadow-lg z-50 w-max max-w-[14rem] text-xs"
@@ -390,12 +390,12 @@ pub(crate) fn ReactionBar(
                                     <div class="text-gray-400 mb-0.5 whitespace-nowrap">
                                         <span>{move || emoji_in_popover.get_value()}</span>
                                         " "
-                                        <span>{move || reactors.get().len()}</span>
+                                        <span>{move || reactors.try_get().unwrap_or_default().len()}</span>
                                     </div>
                                     <ul class="max-h-40 overflow-y-auto">
                                         {move || {
-                                            let me = auth.pubkey().get().unwrap_or_default();
-                                            let all = reactors.get();
+                                            let me = auth.pubkey().try_get().flatten().unwrap_or_default();
+                                            let all = reactors.try_get().unwrap_or_default();
                                             let extra = all.len().saturating_sub(MAX_LISTED_REACTORS);
                                             let mut rows: Vec<AnyView> = all
                                                 .iter()
@@ -446,7 +446,7 @@ pub(crate) fn ReactionBar(
                     on:click=move |_| show_picker.update(|v| *v = !*v)
                     aria-label="Add reaction"
                     aria-haspopup="true"
-                    aria-expanded=move || if show_picker.get() { "true" } else { "false" }
+                    aria-expanded=move || if show_picker.try_get().unwrap_or_default() { "true" } else { "false" }
                     // Native tooltip: zero layout cost and it cannot overlap or
                     // shift anything, unlike a positioned tooltip span inside an
                     // already-dense message row.
@@ -476,7 +476,7 @@ pub(crate) fn ReactionBar(
                     </svg>
                 </button>
 
-                <Show when=move || show_picker.get()>
+                <Show when=move || show_picker.try_get().unwrap_or_default()>
                     // Popover, not a settings page: one wrapped row of built-ins,
                     // one wrapped row of the viewer's own, one add box. Width is
                     // bounded so a long custom list wraps instead of stretching
@@ -569,7 +569,7 @@ pub(crate) fn ReactionBar(
                                 maxlength=MAX_EMOJI_CHARS.to_string()
                                 placeholder="Add emoji"
                                 aria-label="Add your own emoji"
-                                prop:value=move || emoji_draft.get()
+                                prop:value=move || emoji_draft.try_get().unwrap_or_default()
                                 on:input=move |ev| emoji_draft.set(event_target_value(&ev))
                                 on:keydown=move |ev| {
                                     if ev.key() == "Enter" {
