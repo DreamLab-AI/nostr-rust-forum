@@ -13,6 +13,7 @@ use worker::{Env, Request, Response, Result};
 use crate::audit;
 use crate::auth;
 use crate::cors::json_response;
+use crate::zone_rotation::{self as rotation, ReadScope};
 
 // ---------------------------------------------------------------------------
 // D1 row types
@@ -393,6 +394,16 @@ pub async fn handle_whitelist_add(mut req: Request, env: &Env) -> Result<Respons
     )
     .await;
 
+    // ADR-2040: a re-granted pubkey leaves the removed list of the zones this
+    // grant reaches. After the grant, as its own write; flag-gated.
+    if rotation::enabled(env) {
+        let granted = ReadScope {
+            cohorts: cohorts.clone(),
+            is_admin: false,
+        };
+        rotation::forget_removed(env, &pubkey, &granted).await;
+    }
+
     json_response(env, &json!({ "success": true }), 200)
 }
 
@@ -446,6 +457,21 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
         }
     }
 
+    // ADR-2040: what the target could read before the flag changes. Read only
+    // with the feature on; a failed read skips the debt write, never the change.
+    let rotation_on = rotation::enabled(env);
+    let rotation_before = if rotation_on {
+        match rotation::read_scope(&db, &target_pubkey).await {
+            Ok(scope) => scope,
+            Err(e) => {
+                worker::console_warn!("zone rotation: reading {target_pubkey} failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let admin_val = if new_admin_status { 1i32 } else { 0i32 };
     db.prepare("UPDATE whitelist SET is_admin = ?1 WHERE pubkey = ?2")
         .bind(&[js_f64(admin_val as f64), js_str(&target_pubkey)])?
@@ -469,6 +495,30 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
         None,
     )
     .await;
+
+    if rotation_on {
+        if new_admin_status {
+            // Promoted: they read every encrypted zone again.
+            let granted = ReadScope {
+                cohorts: Vec::new(),
+                is_admin: true,
+            };
+            rotation::forget_removed(env, &target_pubkey, &granted).await;
+        } else if let Some(before) = rotation_before.filter(|b| b.is_admin) {
+            let after = ReadScope {
+                cohorts: before.cohorts.clone(),
+                is_admin: false,
+            };
+            rotation::record_departure(
+                env,
+                &target_pubkey,
+                &before,
+                &after,
+                rotation::REASON_ADMIN_REVOKED,
+            )
+            .await;
+        }
+    }
 
     json_response(env, &json!({ "success": true }), 200)
 }
@@ -523,6 +573,11 @@ pub async fn handle_reset_db(mut req: Request, env: &Env) -> Result<Response> {
     // A reset is a clean slate: earlier NIP-09 tombstones go with the events.
     let _ = db.prepare("DELETE FROM deleted_events").run().await;
     let _ = db.prepare("DELETE FROM deleted_addresses").run().await;
+
+    // ADR-2040: every encrypted zone owes a rotation, and claims are cleared.
+    if rotation::enabled(env) {
+        rotation::owe_all_encrypted(env).await;
+    }
 
     json_response(
         env,
@@ -603,6 +658,20 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
                 .bind(&[js_str(&pubkey), js_str(&remove_json)])?,
         );
     }
+    // ADR-2040: the member's scope before the revoke, read only when the
+    // feature is on.
+    let rotation_on = rotation::enabled(env);
+    let rotation_before = if rotation_on && !change.remove.is_empty() {
+        match rotation::read_scope(&db, &pubkey).await {
+            Ok(scope) => scope,
+            Err(e) => {
+                worker::console_warn!("zone rotation: reading {pubkey} failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     db.batch(stmts).await?;
 
     // Audit trail: the delta, which is what the admin asked for.
@@ -618,6 +687,41 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
         None,
     )
     .await;
+
+    if rotation_on {
+        if let Some(before) = rotation_before {
+            let mut cohorts: Vec<String> = before
+                .cohorts
+                .iter()
+                .filter(|c| !change.remove.contains(c))
+                .cloned()
+                .collect();
+            for c in &change.add {
+                if !cohorts.contains(c) {
+                    cohorts.push(c.clone());
+                }
+            }
+            let after = ReadScope {
+                cohorts,
+                is_admin: before.is_admin,
+            };
+            rotation::record_departure(
+                env,
+                &pubkey,
+                &before,
+                &after,
+                rotation::REASON_COHORT_REVOKED,
+            )
+            .await;
+        }
+        if !change.add.is_empty() {
+            let granted = ReadScope {
+                cohorts: change.add.clone(),
+                is_admin: false,
+            };
+            rotation::forget_removed(env, &pubkey, &granted).await;
+        }
+    }
 
     json_response(env, &json!({ "success": true }), 200)
 }

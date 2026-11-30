@@ -18,6 +18,25 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Encrypted zones: removal owes a key rotation (ADR-2040), shipped switched off
+
+Removing someone from an encrypted zone used to leave the zone key as it was until an admin remembered to press
+"Rotate key". With `ZONE_ROTATION_ENABLED = "true"` on the relay worker, the auth worker and the client's
+`window.__ENV__`, a removal (whitelist delete, cohort change, admin demotion, zone reset) records a rotation debt on
+the relay; the relay assigns and registers epoch numbers on an admin's NIP-98 claim; an admin's browser mints the new
+key, grants it to everyone still entitled and excludes the removed pubkeys by name; and a zone set to
+`rotate_on_removal = "freeze"` goes read-only after `rotate_freeze_grace_secs` if nobody rotates. Members of a zone
+with a rotation pending see a notice.
+
+**Off by default.** With the switch absent (any value but the exact string `"true"`), the relay's new routes answer
+404, no gate reads D1, the removal handlers run their old statements, the client makes no extra request and asks for
+no extra signature, and an existing `ZONE_CONFIG` loads and projects byte for byte as before. The one thing that runs
+regardless is six `CREATE TABLE IF NOT EXISTS` statements in the relay's once-per-deploy schema pass (also in
+migration `0018_zone_rotation.sql`). Enable all three switches together, workers first: relay on with the client off
+records debts that nothing clears. New optional zone keys: `rotate_on_removal` (`owed` | `freeze`),
+`rotate_freeze_grace_secs`. Not exercised against a live D1 database or in a browser; see the ADR's Verification and
+its list of known limits.
+Decision: [ADR-2040](docs/adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md).
 ### Forum client: post cards and the reaction bar read their own state with `try_*` (hardening; root cause not confirmed)
 
 Follow-up to the entry below, for the same three-panic report. That change covered values the thread page owns; this

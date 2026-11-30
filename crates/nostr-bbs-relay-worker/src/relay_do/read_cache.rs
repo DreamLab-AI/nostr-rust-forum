@@ -431,6 +431,20 @@ impl ActivityLedger {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failopen_marker_suppresses_reloads_for_its_ttl_only() {
+        let ttl = crate::zone_rotation::MEMO_FAILOPEN_TTL_SECS;
+        let marker: TtlCache<()> = TtlCache::new(ttl);
+        assert!(marker.get("fam", 100).is_none());
+        marker.insert("fam", (), 100);
+        assert!(marker.get("fam", 100 + ttl - 1).is_some(), "no reload yet");
+        assert!(
+            marker.get("fam", 100 + ttl).is_none(),
+            "reload after the TTL"
+        );
+        assert!(marker.get("staff", 101).is_none(), "per zone");
+    }
+
     fn snap(as_of: u64) -> CountSnapshot {
         CountSnapshot {
             as_of,

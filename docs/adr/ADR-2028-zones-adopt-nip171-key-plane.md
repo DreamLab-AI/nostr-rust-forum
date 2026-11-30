@@ -139,6 +139,11 @@ unaffected.
 
 ## Hard blocker before `ZONE_GROUPS_ENABLED` is turned on (recorded 2026-10-20)
 
+> Note 2026-11-30: the admin path that carries the epoch number now exists as ADR-2040's claim
+> endpoint (`POST /api/admin/zone-rotation/claim`, flagged off). It registers epochs in its own
+> table; `zone_group_gate` still reads `zone_epoch_keys` and is unchanged, so this blocker stays
+> open until that gate is pointed at the registry and existing epochs are back-registered.
+
 The relay's one-key-per-`(zone, epoch)` binding (decision 6) must be established only by the
 zone owner through an authenticated admin path that carries the epoch NUMBER, not by member
 `zk` traffic. As built in Phase 4 (flagged off), the binding is first-write-wins over any

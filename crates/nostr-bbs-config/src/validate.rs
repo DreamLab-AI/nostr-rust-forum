@@ -316,6 +316,23 @@ pub fn validate_config(cfg: &ForumConfig) -> Result<(), String> {
                     ));
                 }
             }
+            // ADR-2040: `freeze` only has meaning where there is a key to
+            // rotate, and the grace period must be a sane bound.
+            if zone.rotate_on_removal == crate::schema::RotateOnRemoval::Freeze && !zone.encrypted {
+                return Err(format!(
+                    "zone '{}' has rotate_on_removal = \"freeze\" but encrypted = false — \
+                     there is no zone key to rotate; set encrypted = true or remove the setting",
+                    zone.id
+                ));
+            }
+            if zone.rotate_freeze_grace_secs > crate::schema::MAX_ROTATE_FREEZE_GRACE_SECS {
+                return Err(format!(
+                    "zone '{}' rotate_freeze_grace_secs must be at most {} (got {})",
+                    zone.id,
+                    crate::schema::MAX_ROTATE_FREEZE_GRACE_SECS,
+                    zone.rotate_freeze_grace_secs
+                ));
+            }
             // Slug (issue #45): the client resolves a URL segment to a zone by
             // slug-or-id, so a slug must be a clean URL segment, unique, and must
             // not equal a *different* zone's id (which would make one URL resolve
@@ -518,6 +535,8 @@ pub const ZONE_SCHEMA_KEYS: &[&str] = &[
     "kanban",
     "search",
     "channels",
+    "rotate_on_removal",
+    "rotate_freeze_grace_secs",
 ];
 
 /// Zone keys a deployed `ZONE_CONFIG` legitimately carries that the config
@@ -1179,6 +1198,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }
     }
 
@@ -1217,6 +1238,59 @@ operator = "tier-2"
         assert!(validate_config(&cfg)
             .unwrap_err()
             .contains("encrypted = false"));
+    }
+
+    #[test]
+    fn rotate_on_removal_rules() {
+        use crate::schema::RotateOnRemoval;
+        // Freeze on an encrypted zone with the default grace: accepted.
+        let mut cfg = baseline_cfg();
+        let mut z = zone_for_encryption(ZoneVisibility::Locked, true);
+        z.rotate_on_removal = RotateOnRemoval::Freeze;
+        cfg.zones = vec![z];
+        assert!(validate_config(&cfg).is_ok());
+
+        // Freeze on a plaintext zone: rejected.
+        let mut cfg = baseline_cfg();
+        let mut z = zone_for_encryption(ZoneVisibility::Locked, false);
+        z.rotate_on_removal = RotateOnRemoval::Freeze;
+        cfg.zones = vec![z];
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .contains("rotate_on_removal"));
+
+        // A grace beyond the bound: rejected.
+        let mut cfg = baseline_cfg();
+        let mut z = zone_for_encryption(ZoneVisibility::Locked, true);
+        z.rotate_freeze_grace_secs = crate::schema::MAX_ROTATE_FREEZE_GRACE_SECS + 1;
+        cfg.zones = vec![z];
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .contains("rotate_freeze_grace_secs"));
+    }
+
+    #[test]
+    fn rotation_fields_are_optional_and_omitted_when_default() {
+        use crate::schema::RotateOnRemoval;
+        // A zone as deployed today has neither field: it parses to the defaults.
+        let z: Zone = serde_json::from_str(r#"{"id":"z","display_name":"Z"}"#).unwrap();
+        assert_eq!(z.rotate_on_removal, RotateOnRemoval::Owed);
+        assert_eq!(
+            z.rotate_freeze_grace_secs,
+            crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS
+        );
+        // And projects byte-for-byte as before: neither key is emitted.
+        let json = serde_json::to_value(&z).unwrap();
+        assert!(json.get("rotate_on_removal").is_none());
+        assert!(json.get("rotate_freeze_grace_secs").is_none());
+        // Set, both appear and round-trip.
+        let z: Zone = serde_json::from_str(
+            r#"{"id":"z","display_name":"Z","rotate_on_removal":"freeze","rotate_freeze_grace_secs":60}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&z).unwrap();
+        assert_eq!(json["rotate_on_removal"], "freeze");
+        assert_eq!(json["rotate_freeze_grace_secs"], 60);
     }
 
     #[test]
@@ -1296,6 +1370,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }];
         assert!(validate_config(&cfg).is_ok());
     }
@@ -1320,6 +1396,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }];
         assert!(validate_config(&cfg).is_err());
     }
@@ -1344,6 +1422,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }
     }
 
@@ -1665,6 +1745,8 @@ bot_profile = "tag"
             kanban: true,
             search: Some(SearchMode::Sealed),
             channels: vec![PIN_A.into()],
+            rotate_on_removal: RotateOnRemoval::Freeze,
+            rotate_freeze_grace_secs: 1,
         };
         // Every field is set to a non-default value above, so no
         // `skip_serializing_if` can hide one, and this exhaustive pattern (no
@@ -1686,8 +1768,10 @@ bot_profile = "tag"
             kanban: _,
             search: _,
             channels: _,
+            rotate_on_removal: _,
+            rotate_freeze_grace_secs: _,
         } = full.clone();
-        const SCHEMA_FIELDS: usize = 16;
+        const SCHEMA_FIELDS: usize = 18;
         let json = serde_json::to_value(&full).unwrap();
         assert_eq!(json.as_object().unwrap().len(), SCHEMA_FIELDS);
         assert_eq!(ZONE_SCHEMA_KEYS.len(), SCHEMA_FIELDS);

@@ -1279,6 +1279,7 @@ pub fn ThreadPage() -> impl IntoView {
                                 on_own_reply(accepted_event.clone(), reply_root.clone());
                                 return;
                             }
+                            zone_writer.on_refusal(&message);
                             let reason = if let Some(why) =
                                 crate::zone_crypto::explain_relay_rejection(&message)
                             {
@@ -1404,6 +1405,7 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(signed) => {
                         let on_ok = Rc::new(move |accepted: bool, message: String| {
                             if !accepted {
+                                zone_writer.on_refusal(&message);
                                 let reason = if let Some(why) =
                                     crate::zone_crypto::explain_relay_rejection(&message)
                                 {
@@ -1749,6 +1751,9 @@ pub fn ThreadPage() -> impl IntoView {
             // failed, the error card below speaks for the page and no heading
             // is drawn. Colour comes from the Tailwind text utilities so the
             // light palette in `stores/preferences.rs` applies.
+            <crate::components::zone_rotation_notice::ZoneRotationNotice zone_slug=Signal::derive(move || {
+                params.try_with(|p| p.get("category").unwrap_or_default()).unwrap_or_default()
+            }) />
             {move || {
                 // `try_get`/`try_with`: see the breadcrumb above.
                 let title = match lookup.try_get()? {

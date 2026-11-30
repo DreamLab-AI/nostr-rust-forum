@@ -236,6 +236,25 @@ pub async fn handle_remove(
         Err(_) => return error_json(env, "RELAY_DB unavailable", 500),
     };
 
+    // ADR-2040: only with ZONE_ROTATION_ENABLED "true", note whether the target
+    // is an admin now, so the demotion can be queued once the flag is cleared.
+    let rotation_on = zone_rotation_enabled(env);
+    let was_admin = if rotation_on {
+        relay_db
+            .prepare("SELECT COUNT(*) AS count FROM whitelist WHERE pubkey = ?1 AND is_admin = 1")
+            .bind(&[JsValue::from_str(&body.pubkey)])
+            .ok()
+    } else {
+        None
+    };
+    let was_admin = match was_admin {
+        Some(stmt) => matches!(
+            stmt.first::<serde_json::Value>(Some("count")).await,
+            Ok(Some(v)) if v.as_f64().unwrap_or(0.0) > 0.0
+        ),
+        None => false,
+    };
+
     let update_whitelist = relay_db
         .prepare("UPDATE whitelist SET is_admin = 0 WHERE pubkey = ?1")
         .bind(&[JsValue::from_str(&body.pubkey)])?
@@ -243,6 +262,15 @@ pub async fn handle_remove(
         .await;
     if let Err(e) = update_whitelist {
         return error_json(env, &format!("RELAY_DB error: {e}"), 500);
+    }
+
+    // ADR-2040: queue the demotion for the relay, which holds the zone config
+    // and turns it into a rotation debt. After the flag is cleared, as its own
+    // batch: a failure is logged and never fails or undoes the removal. The
+    // auth worker has no reliable ZONE_CONFIG or ENCRYPTION_ENABLED, so it
+    // cannot decide the zones itself.
+    if was_admin {
+        queue_demotion(&relay_db, &body.pubkey).await;
     }
 
     // DB: also clear members.is_admin
@@ -330,6 +358,36 @@ pub async fn handle_delete_member(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Whether `ZONE_ROTATION_ENABLED` is exactly `"true"` (ADR-2040).
+fn zone_rotation_enabled(env: &Env) -> bool {
+    nostr_bbs_core::zone_rotation_sql::zone_rotation_enabled_var(
+        env.var(nostr_bbs_core::zone_rotation_sql::ZONE_ROTATION_ENABLED_VAR)
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref(),
+    )
+}
+
+/// Append one row to the relay's demotion queue, creating the table first.
+async fn queue_demotion(relay_db: &worker::D1Database, pubkey: &str) {
+    use nostr_bbs_core::zone_rotation_sql::{DEMOTION_ENQUEUE_SQL, DEMOTION_QUEUE_CREATE_SQL};
+    let now = now_secs() as f64;
+    let enqueue = relay_db
+        .prepare(DEMOTION_ENQUEUE_SQL)
+        .bind(&[JsValue::from_str(pubkey), JsValue::from_f64(now)]);
+    let result = match enqueue {
+        Ok(stmt) => {
+            relay_db
+                .batch(vec![relay_db.prepare(DEMOTION_QUEUE_CREATE_SQL), stmt])
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+        worker::console_warn!("zone rotation: queueing demotion of {pubkey} failed: {e}");
+    }
+}
 
 #[cfg(test)]
 mod tests {

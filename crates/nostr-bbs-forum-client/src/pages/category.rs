@@ -748,6 +748,7 @@ async fn publish_topic_root(
     // Publish with ack so relay rejections (e.g. not-yet-whitelisted) surface.
     let on_ok = Rc::new(move |accepted: bool, msg: String| {
         if !accepted {
+            zone_writer.on_refusal(&msg);
             let display = if let Some(why) = crate::zone_crypto::explain_relay_rejection(&msg) {
                 why
             } else if msg.contains("whitelist") {

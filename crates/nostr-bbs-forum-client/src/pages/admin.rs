@@ -728,6 +728,13 @@ fn UsersTab() -> impl IntoView {
                     .update_cohorts_signer(&pubkey, &add, &remove, &*signer)
                     .await
                     .is_ok();
+                // A cohort removed may owe a zone key rotation (ADR-2040).
+                // No request unless the relay's registry is known to be on.
+                if ok && !remove.is_empty() {
+                    if let Some(g) = auto_grant.clone() {
+                        g.after_removal();
+                    }
+                }
                 // A cohort added may open an encrypted zone: approve and send
                 // the keys of the zones those cohorts open, and only those.
                 if ok && !add.is_empty() {
@@ -740,25 +747,44 @@ fn UsersTab() -> impl IntoView {
     };
 
     let admin_for_admin_toggle = admin.clone();
+    let auto_grant_for_toggle = crate::zone_crypto::auto_grant::AutoGrant::capture();
     let on_toggle_admin = move |pubkey: String, new_admin_status: bool| {
         if let Some(signer) = auth.get_signer() {
             let admin_clone = admin_for_admin_toggle.clone();
+            let auto_grant = auto_grant_for_toggle.clone();
             spawn_local(async move {
-                let _ = admin_clone
+                let ok = admin_clone
                     .set_admin_signer(&pubkey, new_admin_status, &*signer)
-                    .await;
+                    .await
+                    .is_ok();
+                // A demoted admin may owe a rotation in zones they read only
+                // as an admin (ADR-2040).
+                if ok && !new_admin_status {
+                    if let Some(g) = auto_grant {
+                        g.after_removal();
+                    }
+                }
             });
         }
     };
 
     let admin_for_delete = admin.clone();
+    let auto_grant_for_delete = crate::zone_crypto::auto_grant::AutoGrant::capture();
     let on_delete_user = move |pubkey: String, also_delete_events: bool| {
         if let Some(signer) = auth.get_signer() {
             let admin_clone = admin_for_delete.clone();
+            let auto_grant = auto_grant_for_delete.clone();
             spawn_local(async move {
-                let _ = admin_clone
+                let ok = admin_clone
                     .delete_user_signer(&pubkey, also_delete_events, &*signer)
-                    .await;
+                    .await
+                    .is_ok();
+                // A removed member owes a zone key rotation (ADR-2040).
+                if ok {
+                    if let Some(g) = auto_grant {
+                        g.after_removal();
+                    }
+                }
             });
         }
     };

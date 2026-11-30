@@ -10,6 +10,7 @@ pub mod message_bubble;
 pub mod particle_canvas;
 pub mod sheet_scanner;
 pub mod welcome_onboarding;
+pub mod zone_rotation_notice;
 
 // -- Visual effects (WebGPU / Canvas2D / CSS fallback) -----------------------
 pub mod fx;
