@@ -92,7 +92,11 @@ pub fn Pager(
     if links.is_empty() {
         return ().into_any();
     }
-    let href = move |n: u32| base_href(&page_href(&topic_path.get(), n));
+    // `try_get`, not `get`: each link's `href` is its own render effect,
+    // and one already queued when the topic page is torn down (a route
+    // change moves the address these links are derived from) runs after
+    // `topic_path` is disposed. `get` panics there and takes the app down.
+    let href = move |n: u32| base_href(&page_href(&topic_path.try_get().unwrap_or_default(), n));
     // Plain anchors, not the router's `<A>`: that marks every link to the
     // same path `aria-current="page"`, ignoring the query, so every page
     // number would be announced as current. The router's own click handling
@@ -157,6 +161,23 @@ pub fn Pager(
 mod tests {
     use super::*;
     use PagerLink::*;
+
+    /// The crash a member reported: a page link's `href` effect ran after
+    /// the topic page was torn down and read the disposed address with
+    /// `get`. Source-level, as the tear-down order cannot be staged natively.
+    #[test]
+    fn a_page_link_never_reads_the_topic_address_with_a_panicking_read() {
+        let src: String = include_str!("pager.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(src.contains("topic_path.try_get()"));
+        assert!(!src.contains("topic_path.get()"));
+        assert!(!src.contains("topic_path.with("));
+    }
 
     #[test]
     fn a_single_page_has_no_pager() {

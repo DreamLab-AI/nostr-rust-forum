@@ -25,11 +25,11 @@ pub use board::{
 };
 pub use jump::{channel_events_across, fallback, find_held, parent_of, topic_root_of, Fallback};
 pub use pages::{
-    clamp_page, counts_as_post, ordinal_range, page_cards, page_count, page_of_ordinal, page_ready,
-    pager_items, place_live, post_anchor_id, scroll_target, selector_for, topic_page_frame,
-    LivePlacement, PageCard, PagePost, PageSelector, PagerItem, PostKey, TopicPage, TopicPageState,
-    POSTS_PER_PAGE, TOPIC_PAGE_TIMEOUT_MS, TOPIC_PAGE_UNKNOWN_NOTICE, TOPIC_PAGE_VERB,
-    TOPIC_PAGE_VERSION,
+    caught_up_target, clamp_page, counts_as_post, ordinal_range, page_cards, page_count,
+    page_of_ordinal, page_ready, pager_items, place_live, post_anchor_id, scroll_target,
+    selector_for, topic_page_frame, LivePlacement, PageCard, PagePost, PageSelector, PagerItem,
+    PostKey, TopicPage, TopicPageState, POSTS_PER_PAGE, TOPIC_PAGE_TIMEOUT_MS,
+    TOPIC_PAGE_UNKNOWN_NOTICE, TOPIC_PAGE_VERB, TOPIC_PAGE_VERSION,
 };
 pub use section_stats::{
     fold_section_stats, freeze_ready, SectionStats, SectionStatsState, TopicStat,

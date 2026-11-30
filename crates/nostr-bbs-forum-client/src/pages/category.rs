@@ -73,8 +73,16 @@ fn sections_for_zone(
         })
         .cloned()
         .collect();
-    // Stable, deterministic order: by name.
-    out.sort_by_key(|a| a.name.to_lowercase());
+    // Operator-pinned sections (the zone's `section_order`) first, in the
+    // configured order, then by name: the same rule the Forums index tile and
+    // the retro BBS use, so a pinned section leads on every surface.
+    let section_order = crate::stores::zones::resolve_zone_param(category_slug, zones)
+        .map(|z| z.section_order.clone())
+        .unwrap_or_default();
+    out.sort_by(|a, b| {
+        crate::stores::zones::section_cmp(&a.section, &b.section, &section_order)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     out
 }
 
@@ -766,4 +774,61 @@ async fn publish_topic_root(
         .map_err(|e| format!("Send failed: {e}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(name: &str, section: &str) -> ChannelMeta {
+        ChannelMeta {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            description: String::new(),
+            section: section.to_string(),
+            section_tag: section.to_string(),
+            picture: String::new(),
+            created_at: 0,
+        }
+    }
+
+    fn zones(section_order: &str) -> Vec<Zone> {
+        serde_json::from_str(&format!(
+            r#"[{{"id":"zone2","slug":"minimoonoir","display_name":"Minimoonoir",
+                "required_cohorts":["zone2"],"visibility":"locked","encrypted":true,
+                "section_order":{section_order}}}]"#
+        ))
+        .expect("zone config parses")
+    }
+
+    fn names(list: &[ChannelMeta]) -> Vec<&str> {
+        list.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_pinned_section_leads_the_zone_page() {
+        let channels = [
+            channel("Events", "zone2-events"),
+            channel("Music", "zone2-music"),
+            channel("Photos", "zone2-photos"),
+            channel("Rants", "zone2-rants"),
+        ];
+        let zs = zones(r#"["zone2-rants"]"#);
+        // By the zone's slug and by its id: both addresses reach the page.
+        for param in ["minimoonoir", "zone2"] {
+            let out = sections_for_zone(&channels, param, &zs);
+            assert_eq!(names(&out), ["Rants", "Events", "Music", "Photos"]);
+        }
+    }
+
+    #[test]
+    fn a_zone_with_no_pins_lists_sections_by_name() {
+        let channels = [
+            channel("photos", "zone2-photos"),
+            channel("Events", "zone2-events"),
+            channel("Music", "zone2-music"),
+        ];
+        let out = sections_for_zone(&channels, "minimoonoir", &zones("[]"));
+        assert_eq!(names(&out), ["Events", "Music", "photos"]);
+    }
 }
