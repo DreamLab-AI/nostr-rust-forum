@@ -220,3 +220,30 @@ Verification at `3c48e26`, by reading code; no cargo test or build was run. Comm
 returned `:38`, `:57`; `grep -n "fn post_body\|fn redact_legacy_preview\|const LEGACY_POST_BODY" crates/nostr-bbs-forum-client/src/stores/notifications.rs`
 returned `:100`, `:106`, `:1340`. CI run 45056144222 on that commit concluded `success` (its test step is
 `.github/workflows/ci.yml:113`). Not exercised in a browser: the thread of PR 92 records that the live test follows the repin.
+
+## Link cards for allow-listed sites — 2026-11-30
+
+**Decision (operator).** An encrypted post now gets a link card when its link's site is on the preview allow-list (the
+operator's `[preview].allowed_hosts`, the same list the preview worker enforces as `PREVIEW_ALLOWED_HOSTS`). This replaces
+"previews are off for encrypted posts" in the Decision section, for listed sites only. Members asked for cards in an
+encrypted zone, and the operator accepted the exposure below for sites they had already chosen to list.
+
+**What leaves the zone, and what does not.**
+- The worker learns the URL of a listed link and the time it was asked for.
+- A link to an unlisted site is never sent. The client checks the list before any request (`card_link` in
+  `components/link_preview.rs`), with the worker's matching rules: an entry matches the host itself or a subdomain of it.
+- A URL with credentials, a port or an IP literal never passes the check.
+- A deployment that does not give the client the list (`window.__ENV__.PREVIEW_ALLOWED_HOSTS` unset) shows no cards in
+  encrypted zones at all: the check fails closed.
+
+**Card images are a new, wider exposure.** A card's image is loaded from the third-party site in each viewer's browser, so
+that site sees the viewer's address, as it already does for YouTube and Vimeo players embedded in encrypted posts. The
+earlier reasoning covered only the worker.
+
+**YouTube.** A YouTube video page cannot be read by the worker (a consent or bot-check redirect that the SSRF guard
+refuses), so a video link (`watch`, `shorts`, `live`, `youtu.be`) gets its card from YouTube's oEmbed answer:
+`oembed::fetch_youtube_card` in the preview worker. `watch` and `youtu.be` links still show as an embedded player, as
+before. The new card serves `shorts`, `live` and other links that fall through to a card.
+
+**Both render paths use the gate:** `pages/thread.rs` (`PostBody`, judged by the `zk` tag) and
+`components/message_bubble.rs` (judged by the zone key store's `encrypted_ids`). The retro BBS client draws no link cards.

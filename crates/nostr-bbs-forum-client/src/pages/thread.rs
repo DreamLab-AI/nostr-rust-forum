@@ -1964,15 +1964,12 @@ fn PostBody(
 ) -> impl IntoView {
     let urls = extract_urls(&content);
     let (media_urls, link_urls): (Vec<_>, Vec<_>) = urls.into_iter().partition(|u| is_media_url(u));
-    // No link preview for a zone-encrypted post (ADR-2016): fetching one would
-    // hand the URL to the preview worker, outside the zone. The `zk` tag
-    // survives decryption, so the post's own tags say whether it was sealed.
+    // A zone-encrypted post gets a card only for a site on the preview
+    // allow-list (ADR-2016, 2026-11-30): fetching one hands the URL to the
+    // preview worker, outside the zone. The `zk` tag survives decryption, so
+    // the post's own tags say whether it was sealed.
     let zone_encrypted = tags.as_deref().is_some_and(crate::zone_crypto::has_zk_tag);
-    let first_link = if zone_encrypted {
-        None
-    } else {
-        link_urls.into_iter().next()
-    };
+    let first_link = crate::components::link_preview::card_link(link_urls, zone_encrypted);
     // Hide embedded media URLs from the visible text — the embed below (with its
     // own hover "open full" icon) is the representation.
     let text = crate::components::mention_text::strip_media_urls(&content, &media_urls);

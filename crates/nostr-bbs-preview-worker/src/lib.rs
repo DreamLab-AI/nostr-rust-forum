@@ -319,7 +319,14 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
             ),
         }
     } else {
-        match parse::fetch_open_graph_data(&target_url).await {
+        // A YouTube video's page sits behind a consent / bot check the SSRF
+        // guard refuses; its oEmbed answer gives the same card.
+        let og = if oembed::is_youtube_video_url(&target_url) {
+            oembed::fetch_youtube_card(&target_url).await
+        } else {
+            parse::fetch_open_graph_data(&target_url).await
+        };
+        match og {
             Ok(data) => {
                 let cache_payload = CachePayload::Og(data.clone());
                 put_to_cache(&target_url, &cache_payload, CACHE_TTL_OG, env).await;

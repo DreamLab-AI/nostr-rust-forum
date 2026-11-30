@@ -113,6 +113,61 @@ fn is_allow_list_refusal(error: &str) -> bool {
     error.contains("preview allow-list")
 }
 
+/// Env var naming the hosts the preview worker may fetch, the same value as
+/// the worker's `PREVIEW_ALLOWED_HOSTS` (both projected from the operator
+/// config's `[preview].allowed_hosts`).
+const ALLOWED_HOSTS_VAR: &str = "PREVIEW_ALLOWED_HOSTS";
+
+/// Whether `host` is on the allow-list `raw` (comma or whitespace separated).
+/// The worker's matching rules, exactly: entries are lowercased and lose a
+/// leading dot, and an entry matches the host itself or any subdomain of it.
+fn allow_list_allows(raw: &str, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    raw.split([',', ' ', '\t', '\n', '\r'])
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .any(|e| host == e || host.ends_with(&format!(".{e}")))
+}
+
+/// Whether a link in an end-to-end encrypted zone may get a card, given the
+/// allow-list `allowed` (`None` when the deployment sets none).
+///
+/// Fetching a card sends the URL to the preview worker, outside the zone
+/// (ADR-2016). So only a link the worker would fetch anyway is sent: a plain
+/// host name (no credentials, port or IP literal, see [`host_of`]) on the
+/// allow-list. No allow-list means no cards: the gate fails closed.
+fn encrypted_zone_may_preview(url: &str, allowed: Option<&str>) -> bool {
+    match (allowed, host_of(url)) {
+        (Some(raw), Some(host)) => allow_list_allows(raw, &host),
+        _ => false,
+    }
+}
+
+/// The link a post's card is fetched for: the first link, or in an end-to-end
+/// encrypted zone the first link whose site is on the preview allow-list.
+/// Reads the allow-list from `window.__ENV__` only in an encrypted zone.
+pub(crate) fn card_link(links: Vec<String>, zone_encrypted: bool) -> Option<String> {
+    if !zone_encrypted {
+        return links.into_iter().next();
+    }
+    let allowed = nostr_bbs_client_core::utils::relay_url::window_env(ALLOWED_HOSTS_VAR);
+    card_link_with(links, true, allowed.as_deref())
+}
+
+/// [`card_link`] with the allow-list passed in (unit-tested).
+fn card_link_with(
+    links: Vec<String>,
+    zone_encrypted: bool,
+    allowed: Option<&str>,
+) -> Option<String> {
+    let mut links = links.into_iter();
+    if zone_encrypted {
+        links.find(|u| encrypted_zone_may_preview(u, allowed))
+    } else {
+        links.next()
+    }
+}
+
 /// What this session already knows about `url`, if anything.
 fn known_outcome(url: &str) -> Option<PreviewState> {
     if let Some(data) = LOADED.with(|m| m.borrow().get(url).cloned()) {
@@ -455,6 +510,64 @@ fn strip_tags(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── encrypted-zone gate (ADR-2016, 2026-11-30) ─────────────────────────
+
+    const LIST: &str = "bbc.co.uk, youtube.com, youtu.be, .wikipedia.org";
+
+    #[test]
+    fn the_allow_list_matches_like_the_worker() {
+        assert!(allow_list_allows(LIST, "youtube.com"));
+        assert!(allow_list_allows(LIST, "www.youtube.com"));
+        assert!(allow_list_allows(LIST, "M.YouTube.com"));
+        assert!(allow_list_allows(LIST, "en.wikipedia.org"));
+        assert!(allow_list_allows(LIST, "wikipedia.org"));
+        assert!(!allow_list_allows(LIST, "notbbc.co.uk"));
+        assert!(!allow_list_allows(LIST, "evilyoutube.com"));
+        assert!(!allow_list_allows(LIST, "youtube.com.evil.com"));
+        assert!(!allow_list_allows("", "youtube.com"));
+    }
+
+    #[test]
+    fn an_encrypted_zone_previews_only_listed_plain_hosts() {
+        let ok = |u: &str| encrypted_zone_may_preview(u, Some(LIST));
+        assert!(ok("https://www.youtube.com/shorts/abc"));
+        assert!(ok("https://www.bbc.co.uk/news/1"));
+        assert!(!ok("https://www.theverge.com/tech/1"));
+        // Credentials, ports and IP literals never pass, whatever they name.
+        assert!(!ok("https://youtube.com@evil.com/"));
+        assert!(!ok("https://evil.com@youtube.com/"));
+        assert!(!ok("https://youtube.com:8443/watch"));
+        assert!(!ok("https://127.0.0.1/"));
+        assert!(!ok("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn no_allow_list_means_no_cards_in_an_encrypted_zone() {
+        assert!(!encrypted_zone_may_preview(
+            "https://youtube.com/watch",
+            None
+        ));
+    }
+
+    #[test]
+    fn the_card_link_skips_unlisted_sites_only_when_encrypted() {
+        let links = vec![
+            "https://www.theverge.com/a".to_string(),
+            "https://youtu.be/xyz".to_string(),
+        ];
+        // Unencrypted: the first link, listed or not (the worker refuses it).
+        assert_eq!(
+            card_link_with(links.clone(), false, Some(LIST)).as_deref(),
+            Some("https://www.theverge.com/a")
+        );
+        // Encrypted: the first listed link; nothing without an allow-list.
+        assert_eq!(
+            card_link_with(links.clone(), true, Some(LIST)).as_deref(),
+            Some("https://youtu.be/xyz")
+        );
+        assert_eq!(card_link_with(links, true, None), None);
+    }
 
     #[test]
     fn host_of_reads_the_site() {
