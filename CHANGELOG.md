@@ -168,8 +168,8 @@ the tests are native unit tests, and the streaming, `Content-Length` and cron be
   unchanged since 1.0.0-beta.20.
 
 - **Review fixes.** A DELETE that races the owner's own video PUT no longer leaves an unbilled, never-swept object: after the
-  put the row is re-read, and if it is gone the object is removed and the upload fails 409 `upload_cancelled`. A zone object
-  PUT or POST without `Content-Length` is refused 411 `length_required`, and one over the largest cap for its name (40 MiB
+  put the row is re-read, and if it is gone the object is removed and the upload fails 409 `upload_cancelled`. A video or EPUB
+  PUT or POST without `Content-Length` is refused 411 `length_required` (other names are still accepted without one), and one over the largest cap for its name (40 MiB
   video, 20 MiB EPUB, otherwise the general cap) 413 `too_large`, before the body is read. Deprovision deletes the pod's
   expiry rows, so the sweep cannot refund the same bytes twice. A failed EPUB put verifies with a head before refunding, as
   video does. The sweep reads up to two pages of 100 per run (stopping when a page makes no progress), and a video under

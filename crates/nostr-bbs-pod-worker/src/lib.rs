@@ -1329,9 +1329,9 @@ async fn fetch_inner(
         .unwrap_or(0);
 
     // Read body early so we can use it for both NIP-98 payload verification and R2 upload
-    // A zone object write is refused from its headers when it declares no
-    // length or one above the largest cap for its name, so an oversized or
-    // unbounded body is never buffered.
+    // A zone object write is refused from its headers when it declares a
+    // length above the largest cap for its name, or is a video or EPUB with no
+    // length at all, so an oversized body is never buffered.
     if matches!(method, Method::Put | Method::Post) {
         if let Some(zone_media::ZoneMediaPath::Object { name, .. }) =
             zone_media::classify(&resource_path)

@@ -287,18 +287,22 @@ pub struct UploadCheck<'a> {
 }
 
 /// Decide from the headers alone, before the body is read, whether a zone
-/// object write can be refused: no `Content-Length` is 411, and one above the
-/// largest cap that could apply to `name` is 413. `other_cap` is the cap for
-/// names that are neither video nor EPUB. A pass is not an acceptance:
+/// object write can be refused: a video or EPUB name with no `Content-Length`
+/// is 411, and a length above the largest cap that could apply to `name` is
+/// 413. `other_cap` is the cap for names that are neither video nor EPUB; those
+/// keep being accepted without a declared length, as they were before, so an
+/// image upload cannot start failing on a header the edge did not forward. A pass is not an acceptance:
 /// [`check_zone_upload`] still judges the body that arrives.
 pub fn precheck_declared_length(
     name: &str,
     declared_len: Option<u64>,
     other_cap: u64,
 ) -> Result<(), Refusal> {
-    let cap = kind_for_name(name).map_or(other_cap, Kind::max_bytes);
+    let kind = kind_for_name(name);
+    let cap = kind.map_or(other_cap, Kind::max_bytes);
     match declared_len {
-        None => Err(Refusal::LengthRequired),
+        None if kind.is_some() => Err(Refusal::LengthRequired),
+        None => Ok(()),
         Some(n) if n > cap => Err(Refusal::TooLarge),
         Some(_) => Ok(()),
     }
@@ -701,7 +705,8 @@ mod tests {
         const OTHER: u64 = 50 * 1024 * 1024;
         let p = |name: &str, n: Option<u64>| precheck_declared_length(name, n, OTHER);
         assert_eq!(p("a.mp4", None), Err(Refusal::LengthRequired));
-        assert_eq!(p("a.png", None), Err(Refusal::LengthRequired));
+        assert_eq!(p("a.epub", None), Err(Refusal::LengthRequired));
+        assert_eq!(p("a.png", None), Ok(()));
         assert_eq!(Refusal::LengthRequired.status(), 411);
         assert_eq!(Refusal::LengthRequired.reason(), "length_required");
         for name in ["a.mp4", "a.m4v", "a.webm", "a.MOV"] {
