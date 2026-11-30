@@ -891,7 +891,7 @@ mod tests {
         assert!(t.is_spent(1_700_000_901_000));
         // Another origin, another object, a missing or odd sig, a mismatched exp.
         for body in [
-            format!(r#"{{"url":"https://evil.example/x?exp=1&sig=a","exp":1}}"#),
+            r#"{"url":"https://evil.example/x?exp=1&sig=a","exp":1}"#.to_string(),
             format!(r#"{{"url":"{obj}x?exp=1&sig=a","exp":1}}"#),
             format!(r#"{{"url":"{obj}?exp=1&sig=","exp":1}}"#),
             format!(r#"{{"url":"{obj}?exp=1&sig=a%20b","exp":1}}"#),
