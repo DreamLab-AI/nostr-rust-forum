@@ -18,9 +18,59 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Thread pages: a topic opens on numbered pages of 25 posts (on main, 2026-11-29)
+
+Decided and recorded in [ADR-2039](docs/adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md) (with its
+Departures from the design); requirements and test pointers in [`docs/prd/prd-thread-pages.md`](docs/prd/prd-thread-pages.md);
+merged PRs, commits and test counts in [`docs/gap-close-evidence/adr-2039/README.md`](docs/gap-close-evidence/adr-2039/README.md).
+Merged as #144, #145, #146, #148, #150 and #151, with #147 (below) as a dependency. Not deployed. The unit tests pass as
+the PR bodies report; nothing has been run in a real browser, on a phone or against a deployed relay, and the reactive
+open, settle and scroll wiring of both views has no automated test. Deploy the relay before the clients.
+
+- **Relay: `TOPIC-PAGE` verb (#146).** One request, `["TOPIC-PAGE", <id>, {"channel", "root", and one of "page",
+  "at":"last", "focus", "after"}]`, is answered once with one page of a topic: up to 25 post ids in order, the topic's
+  total and page count, the edits that apply to the page, and where a linked or first unread post lands. The topic root
+  is post #1; edits never count; a deletion moves later posts up by one. Admission is the channel read rule REQ uses, and
+  a refused reader, a missing channel and a root from another channel get the same `CLOSED` text for a given reader. It
+  walks the existing tag index for the channel's kind-42 rows (no migration, no new index) and applies the counting rule
+  in Rust, bounded by 30,000 posts, 120,000 index rows visited, 12 MiB of tags and 16 KiB per row; a topic past any bound
+  is `too-large`. It keeps each topic's index in memory for 30 s, updated by writes before the writer's `OK`. Advertised in
+  NIP-11 as `nostr_bbs.topic_page {verb, version: 1, per_page: 25, walk_cap: 30000, memo_secs: 30}`. Local D1 `rows_read`
+  is 3,339 for a 500-post topic and 33,489 for 5,000 (miniflare; production not measured). The tag readers and single
+  flight moved out of `section_stats.rs` into `post_rules.rs` and `single_flight.rs`; SECTION-STATS behaves as before.
+- **Client core: page logic, store and read marks (#145, #148).** `topics::pages` (selector, counting rule, live
+  placement, page cards, paint gate, pager model), `stores::channels::topic_pages` (one page open per topic, body fetch,
+  an 8-page cache, live posts, own reply), per-topic read marks on the device (`nostrbbs:topic_read:v1:<pubkey>`, 500
+  topics), and one map of one-shot verbs in `relay.rs` shared with SECTION-STATS.
+- **BBS client: thread pages (#150).** A thread shows one page of 25 posts (the root plus 24 replies on page 1) with
+  `[<<] [<] Page 3 of 9 [>] [>>]` at top and bottom and keys `n`, `p` (next, previous) and `N`, `P` (last, first). Routes
+  `#/z/<zone>/b/<channel>/t/<root>?page=N` and `…/t/<root>/p/<post>`. A post's text-art picture sits in a fixed-height box.
+- **Forum client: thread pages (#151).** `/:category/:section/:topic?page=N`, `?focus=<64-hex id>` and `#post-<id>`; a
+  pager at top and bottom; the container carries `data-topic-page="pending|ready|failed"`, `data-page` and `data-pages`.
+  A thread opens at the linked post, else the page in the address, else the first unread post, else its last page. A page
+  is painted once; new posts append only to a last page with room and are otherwise announced as "N new replies"; a live
+  edit folds in place. Against a relay without the verb, on `too-large`, or after 8 s, a thread shows its newest 25 posts
+  as one page with a note and no pager.
+- **Forum client: swipe on posts, and row swipe changed (#151).** On touch screens, a swipe right on a post copies a
+  link to it and a swipe left subscribes or unsubscribes; a Link button on each post and a Subscribe button in the
+  topic heading do the same without swiping. Topic rows in the forum now copy the topic link on a right swipe and toggle
+  the subscription on a left swipe (before, either direction toggled; the 2026-11-28 entry below describes that earlier
+  behaviour); a signed-out visitor gets no left swipe. Finger only, not while zoomed in. The BBS has no swipe on posts and
+  its topic rows still toggle the subscription in both directions.
+- **Forum client: fixed picture box (#144).** Images and videos sit in one box 300 px tall whatever their state, and a
+  failed link preview keeps its 112 px frame. Measured in headless Chrome against a static harness, not the compiled app.
+- **Removed: whole-thread loading and landing code (#150, #151, #153).** Both thread views no longer use the landing and
+  re-pin code, the cursor paging or the window. #153 deleted client-core's `topics::landing` (`Landing`,
+  `history_settled`, `landing_target`), `thread_events`, `thread_replies`, `ChannelStore::register_topic` and the old-way
+  `route_to_list` branch, and moved `post_anchor_id` into `topics::pages`; no behaviour change (client-core is not
+  published). `THREAD_WINDOW` and its `window.__ENV__` setting are still in `stores/channels.rs`.
+- **Known limit.** A whitelisted writer can make one topic `too-large`, and so unopenable through `TOPIC-PAGE` (readers
+  fall back to the newest 25 posts), by posting very many large referencing posts. A chunked walk would remove the lever;
+  it is not built.
+
 ### Relay: message and tag size limits are enforced (2026-11-29)
 
-Found by the security review of the thread-pages relay work. Not yet deployed at the time of writing.
+Found by the security review of the thread-pages relay work (#147). Not yet deployed at the time of writing.
 
 - **Frame length.** A WebSocket frame over 131,072 bytes is refused with `NOTICE invalid: message too long` before it
   is parsed. NIP-11 `max_message_length` advertised 65,536 and nothing enforced it; it now advertises the enforced

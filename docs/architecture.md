@@ -17,8 +17,8 @@ sequenceDiagram
 
     B->>A: WebAuthn register/login
     A-->>B: Session token + NIP-98 bearer
-    B->>R: WebSocket (NIP-01 REQ/EVENT, NIP-45 COUNT, SECTION-STATS)
-    R-->>B: Subscribed events, counts, section stats
+    B->>R: WebSocket (NIP-01 REQ/EVENT, NIP-45 COUNT, SECTION-STATS, TOPIC-PAGE)
+    R-->>B: Subscribed events, counts, section stats, topic pages
     B->>P: PUT/GET pod resources
     P-->>B: LDP containers / ACL
     B->>S: Search query
@@ -305,6 +305,49 @@ sequenceDiagram
 
 Against a relay without the NIP-11 block, or on any refusal, `NOTICE` or 8 s timeout, the section stats count as failed
 and the page freezes on the window and the root list, with the per-topic pump filling every figure (the PR #130 behaviour).
+
+`TOPIC-PAGE` in the request lifecycle above is answered the same way for one topic's page; see the next section.
+
+## Thread pages
+
+Built and on main (`f732599`, with the client-core retirement at `47dd6b2`), not deployed and not yet observed in a browser ([ADR-2039](adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md), including its Departures from the design; requirements and test pointers in [`prd/prd-thread-pages.md`](prd/prd-thread-pages.md)). A thread page (forum `pages/thread.rs`, BBS `views/thread.rs`) shows one numbered page of 25 posts, the topic root being post #1. The relay says which posts are on the page; the shared client-core logic (`topics::pages`, `stores::channels::topic_pages`, `stores::topic_read`) fetches them with one REQ and paints once. The relay side is `relay_do/topic_page.rs`, with the tag readers in `post_rules.rs` and the single flight in `single_flight.rs`, both shared with SECTION-STATS.
+
+```mermaid
+sequenceDiagram
+    participant C as Client (forum or BBS)
+    participant N as relay-worker NIP-11 (HTTP)
+    participant R as relay-worker DO
+    participant D as D1 (events, event_tags)
+
+    C->>N: GET / (Accept: application/nostr+json), once per session
+    N-->>C: nostr_bbs.topic_page {verb, version 1, per_page 25, walk_cap 30000, memo_secs 30}
+    Note over C: selector = focus link, else page in the address, else read mark, else last page
+    Note over C,R: in a gated zone the request goes out after AUTH OK
+    C->>R: TOPIC-PAGE {channel, root, one selector}
+    R->>R: admission = channel_read_decision_for(42) on cached_channel_zone (pin first)
+    alt refused, no such channel, or root not in this channel
+        R-->>C: CLOSED auth-required / restricted (one text per reader, never an empty page)
+    else admitted, topic index memoised (30 s, kept current by writes)
+        R-->>C: TOPIC-PAGE {posts, edits, total, pages, page, focus, first_unread, last}
+    else admitted, no memo
+        R->>D: resolve root and its keys (stored id, sealed original, envelope)
+        R->>D: per key, probe then walk the e-tag index for kind 42 rows naming the channel (tags up to 16 KiB per row)
+        D-->>R: id, created_at, pubkey, tags; the counting rule is applied in Rust
+        alt over 30,000 posts, 120,000 index rows visited, or 12 MiB of tags
+            R-->>C: CLOSED too-large
+        else within the bounds
+            R-->>C: TOPIC-PAGE {posts, edits, total, pages, page, focus, first_unread, last}
+        end
+    end
+    C->>R: REQ page body (ids of posts, edits, quotes; kinds 5, 7, 42, 1111 by e-tag of page ids and sealed originals)
+    R-->>C: EVENT for each (gated per event as any REQ), then EOSE
+    Note over C: decrypt, fold edits, reactions and deletions
+    Note over C: paint once when all of it is in, then scroll once to the linked post or the first unread one
+    Note over C: mark read up to the newest post on this page
+    Note over C: no frame, a stale NOTICE, too-large or 8 s without an answer: newest 25 posts as one page, no pager
+```
+
+A page holds posts by one rule on both sides: the topic root is post #1, then the kind-42 events filed in the topic's channel whose first `reply`-marked `e` tag names the root (or a sealed root's other id), excluding edits and expired events, ordered by `(created_at, id)`. A deletion moves later posts up by one; links by post id are resolved on every request. The root is not a card: the view renders it and the page lists the other posts, so page 1 has up to 24 cards. On the last page with room a live reply is appended; elsewhere an "N new replies" marker counts it. Addresses are `?page=N`, `?focus=<id>` and `#post-<id>` in the forum and `…/t/<root>?page=N` and `…/t/<root>/p/<post>` in the BBS hash. Pictures, link previews, deleted and locked cards have fixed heights so that the page does not change height after paint; that is a design property and has been measured only in a static harness for the forum's pictures and previews (#144), not in the compiled app or a phone. In the forum, on touch screens, a swipe on a post copies its link (right) or toggles the topic subscription (left). The old landing and whole-thread loading code is gone from the views and from client-core (#153); `THREAD_WINDOW` remains in `stores/channels.rs`.
 
 ## Agent Control Surface Protocol
 
