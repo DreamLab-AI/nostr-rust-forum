@@ -17,6 +17,11 @@ pub const VIDEO_MAX_BYTES: u64 = 40 * 1024 * 1024;
 /// Largest EPUB accepted: 20 MiB.
 pub const EPUB_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
+/// Smallest body accepted as a video. A real clip is far larger; the floor
+/// stops a flood of 12-byte "videos" that pass the magic check, each costing
+/// a `media_expiry` row and a sweep delete.
+pub const VIDEO_MIN_BYTES: u64 = 1024;
+
 /// A video is removed this long after the time in its name: 14 days.
 pub const VIDEO_LIFETIME_SECS: u64 = 14 * 24 * 60 * 60;
 
@@ -207,6 +212,8 @@ pub enum Refusal {
     /// Name off-grammar, or a video's time too far from now: 400
     /// `bad_object_name`.
     BadObjectName,
+    /// No `Content-Length` on a zone object write: 411 `length_required`.
+    LengthRequired,
 }
 
 impl Refusal {
@@ -216,6 +223,7 @@ impl Refusal {
             Refusal::Disabled | Refusal::UnsupportedType | Refusal::ContentMismatch => 415,
             Refusal::TooLarge => 413,
             Refusal::BadObjectName => 400,
+            Refusal::LengthRequired => 411,
         }
     }
 
@@ -227,6 +235,7 @@ impl Refusal {
             Refusal::TooLarge => "too_large",
             Refusal::ContentMismatch => "content_mismatch",
             Refusal::BadObjectName => "bad_object_name",
+            Refusal::LengthRequired => "length_required",
         }
     }
 
@@ -241,6 +250,7 @@ impl Refusal {
             Refusal::TooLarge => "Videos can be up to 40 MB; EPUB files up to 20 MB",
             Refusal::ContentMismatch => "File contents do not match its type",
             Refusal::BadObjectName => "Object name is not a valid attachment name",
+            Refusal::LengthRequired => "A Content-Length header is required for zone uploads",
         }
     }
 }
@@ -276,6 +286,24 @@ pub struct UploadCheck<'a> {
     pub enabled: bool,
 }
 
+/// Decide from the headers alone, before the body is read, whether a zone
+/// object write can be refused: no `Content-Length` is 411, and one above the
+/// largest cap that could apply to `name` is 413. `other_cap` is the cap for
+/// names that are neither video nor EPUB. A pass is not an acceptance:
+/// [`check_zone_upload`] still judges the body that arrives.
+pub fn precheck_declared_length(
+    name: &str,
+    declared_len: Option<u64>,
+    other_cap: u64,
+) -> Result<(), Refusal> {
+    let cap = kind_for_name(name).map_or(other_cap, Kind::max_bytes);
+    match declared_len {
+        None => Err(Refusal::LengthRequired),
+        Some(n) if n > cap => Err(Refusal::TooLarge),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Apply the zone PUT rules for video and EPUB in order: kill switch, type
 /// against extension, size, magic bytes, name. Anything that is neither by
 /// extension nor by declared type is [`Upload::Image`].
@@ -294,6 +322,9 @@ pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
     let actual = c.body.len() as u64;
     if c.declared_len.is_some_and(|n| n > kind.max_bytes()) || actual > kind.max_bytes() {
         return Err(Refusal::TooLarge);
+    }
+    if matches!(kind, Kind::Video(_)) && actual < VIDEO_MIN_BYTES {
+        return Err(Refusal::ContentMismatch);
     }
     if !magic_matches(kind, c.body) {
         return Err(Refusal::ContentMismatch);
@@ -332,14 +363,14 @@ pub(crate) mod fixtures {
     pub fn mp4() -> Vec<u8> {
         let mut v = vec![0, 0, 0, 0x18];
         v.extend_from_slice(b"ftypisom");
-        v.extend_from_slice(&[0; 20]);
+        v.resize(super::VIDEO_MIN_BYTES as usize, 0);
         v
     }
 
     /// A minimal WebM head (EBML magic).
     pub fn webm() -> Vec<u8> {
         let mut v = vec![0x1A, 0x45, 0xDF, 0xA3];
-        v.extend_from_slice(&[0x9F; 28]);
+        v.resize(super::VIDEO_MIN_BYTES as usize, 0x9F);
         v
     }
 
@@ -649,5 +680,41 @@ mod tests {
         assert_eq!(VIDEO_LIFETIME_SECS, 1_209_600);
         assert_eq!(VIDEO_MAX_BYTES, 41_943_040);
         assert_eq!(EPUB_MAX_BYTES, 20_971_520);
+    }
+
+    #[test]
+    fn a_tiny_video_is_refused_and_the_floor_is_inclusive() {
+        let mut tiny = mp4();
+        tiny.truncate(VIDEO_MIN_BYTES as usize - 1);
+        assert_eq!(
+            check(VIDEO, "video/mp4", &tiny),
+            Err(Refusal::ContentMismatch)
+        );
+        assert!(matches!(
+            check(VIDEO, "video/mp4", &mp4()),
+            Ok(Upload::Video { .. })
+        ));
+    }
+
+    #[test]
+    fn precheck_requires_a_length_and_applies_the_largest_cap_for_the_name() {
+        const OTHER: u64 = 50 * 1024 * 1024;
+        let p = |name: &str, n: Option<u64>| precheck_declared_length(name, n, OTHER);
+        assert_eq!(p("a.mp4", None), Err(Refusal::LengthRequired));
+        assert_eq!(p("a.png", None), Err(Refusal::LengthRequired));
+        assert_eq!(Refusal::LengthRequired.status(), 411);
+        assert_eq!(Refusal::LengthRequired.reason(), "length_required");
+        for name in ["a.mp4", "a.m4v", "a.webm", "a.MOV"] {
+            assert_eq!(p(name, Some(VIDEO_MAX_BYTES)), Ok(()), "{name}");
+            assert_eq!(p(name, Some(VIDEO_MAX_BYTES + 1)), Err(Refusal::TooLarge));
+        }
+        assert_eq!(p("a.epub", Some(EPUB_MAX_BYTES)), Ok(()));
+        assert_eq!(
+            p("a.epub", Some(EPUB_MAX_BYTES + 1)),
+            Err(Refusal::TooLarge)
+        );
+        assert_eq!(p("a.png", Some(OTHER)), Ok(()));
+        assert_eq!(p("a.png", Some(OTHER + 1)), Err(Refusal::TooLarge));
+        assert_eq!(p("a.png", Some(0)), Ok(()));
     }
 }

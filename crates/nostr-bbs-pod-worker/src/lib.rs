@@ -1329,6 +1329,30 @@ async fn fetch_inner(
         .unwrap_or(0);
 
     // Read body early so we can use it for both NIP-98 payload verification and R2 upload
+    // A zone object write is refused from its headers when it declares no
+    // length or one above the largest cap for its name, so an oversized or
+    // unbounded body is never buffered.
+    if matches!(method, Method::Put | Method::Post) {
+        if let Some(zone_media::ZoneMediaPath::Object { name, .. }) =
+            zone_media::classify(&resource_path)
+        {
+            let declared = req_headers
+                .get("Content-Length")
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Err(refusal) =
+                media_types::precheck_declared_length(name, declared, MAX_BODY_SIZE)
+            {
+                return json_error_with_reason(
+                    &env,
+                    refusal.message(),
+                    refusal.status(),
+                    Some(refusal.reason()),
+                );
+            }
+        }
+    }
     let body_bytes: Option<Vec<u8>> = match method {
         Method::Put | Method::Post | Method::Patch => req.bytes().await.ok(),
         _ => None,
@@ -1491,6 +1515,20 @@ async fn fetch_inner(
         // Prefix-delete every object under `pods/{owner_pubkey}`. Pubkeys are a
         // fixed 64-hex length always followed by `/`, so this prefix can match
         // only THIS pod's keys — never a different owner's.
+        // Drop the pod's expiry rows first: the objects and their bytes are
+        // accounted for below, so a surviving row would make a later sweep
+        // refund them a second time. Failing here changes nothing, so a retry
+        // repeats the whole teardown; the object deletes and the quota
+        // decrement that follow are the existing best-effort steps.
+        if expiry::forget_pod(&quota_db, &owner_pubkey).await.is_err() {
+            return json_error_with_reason(
+                &env,
+                "storage temporarily unavailable, retry shortly",
+                503,
+                Some("quota_store_unavailable"),
+            );
+        }
+
         let prefix = format!("pods/{owner_pubkey}");
         let mut objects_deleted: u64 = 0;
         let mut bytes_freed: i64 = 0;
@@ -2418,6 +2456,18 @@ async fn fetch_inner(
                         expiry::refund_and_forget(&quota_db, &row.owner, row.bytes, &r2_key)
                             .await
                             .ok();
+                        // Second delete, after the row is gone. An upload racing
+                        // this DELETE has either (a) not yet re-read its row, so
+                        // it sees it gone and removes its own object, or (b)
+                        // already re-read it as present, in which case its write
+                        // landed before that read and so before this delete,
+                        // which removes it. Failure is logged only: a retry would
+                        // find no row and refund by size.
+                        if bucket.delete(&r2_key).await.is_err() {
+                            console_error!(
+                                "{{\"media_delete\":{{\"error\":\"second delete failed\"}}}}"
+                            );
+                        }
                         notifications::notify_change(&kv, &owner_pubkey, &resource_path, "Delete")
                             .await;
                         let resp_body = serde_json::json!({ "status": "deleted" });
@@ -2494,7 +2544,10 @@ fn exists_error(env: &Env) -> Result<Response> {
 ///
 /// Video: reserve quota, write the `media_expiry` row, then the create-only
 /// R2 put, so an object never exists without its row; any later failure runs
-/// the refund batch. EPUB: reserve quota, then the create-only put.
+/// the refund batch. EPUB: reserve quota, then the create-only put. After a
+/// video put the row is re-read; if a racing DELETE took it, the object is
+/// removed again (409 `upload_cancelled`). A put error refunds only when a
+/// head shows the object absent.
 #[allow(clippy::too_many_arguments)]
 async fn put_zone_attachment(
     env: &Env,
@@ -2554,32 +2607,48 @@ async fn put_zone_attachment(
         })
         .only_if(create_only_condition());
     let outcome = put.execute().await;
-    match (&outcome, video) {
-        (Ok(Some(_)), _) => {}
-        (_, false) => refund_reservation(quota_db, owner_pubkey, data_len, limit).await,
-        (Ok(None), true) => {
-            // Refused by the create-only condition: nothing of ours was
-            // written. Refund our reservation and drop our row together.
+    let put_result = match &outcome {
+        Ok(Some(_)) => expiry::PutResult::Written,
+        Ok(None) => expiry::PutResult::Refused,
+        Err(_) => expiry::PutResult::Errored,
+    };
+    let absent = if put_result == expiry::PutResult::Errored {
+        matches!(bucket.head(r2_key).await, Ok(None))
+    } else {
+        false
+    };
+    match expiry::settle_after_put(put_result, video, absent) {
+        expiry::Settle::Keep => {}
+        expiry::Settle::RefundReservation => {
+            refund_reservation(quota_db, owner_pubkey, data_len, limit).await
+        }
+        expiry::Settle::RefundAndForget => {
             expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
                 .await
                 .ok();
-        }
-        (Err(_), true) => {
-            // An error may hide a write that landed. Keep the row (and the
-            // reservation) unless the object is verifiably absent, so a video
-            // never exists without its row; an orphan row is refunded by the
-            // sweep at expiry.
-            if matches!(bucket.head(r2_key).await, Ok(None)) {
-                expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
-                    .await
-                    .ok();
-            }
         }
     }
     match outcome {
         Ok(Some(_)) => {}
         Ok(None) => return exists_error(env),
         Err(e) => return Err(e),
+    }
+
+    // A DELETE (or sweep) that ran while the put was in flight removed the
+    // row and refunded the bytes, then found no object to delete. The object
+    // we just wrote would be unbilled and never swept: remove it. The refund
+    // already happened, so there is none here. If D1 cannot say, the row is
+    // taken to be there (the usual case) and the sweep stays the backstop.
+    if video && expiry::row_state(quota_db, r2_key).await == expiry::RowState::Gone {
+        if bucket.delete(r2_key).await.is_err() {
+            console_error!("{{\"media_upload\":{{\"error\":\"orphan delete failed\"}}}}");
+        }
+        return json_error_with_reason(
+            env,
+            "The upload was cancelled by a delete while it was in flight",
+            409,
+            Some("upload_cancelled"),
+        );
     }
 
     notifications::notify_change(kv, owner_pubkey, resource_path, "Update").await;
