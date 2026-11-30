@@ -18,6 +18,20 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Forum client: thread page view reads page state with `try_*` (hardening; root cause not confirmed)
+
+A member's browser hit three fatal WASM panics (`reactive_graph-0.1.8/src/traits.rs:388`, "Tried to access a reactive
+value that has already been disposed") straight after posting a reply in an end-to-end encrypted thread on build
+`c52d95f3` (kit 4502bf7). That line is the tracked `Get::get`, so the panicking read was a plain `.get()`. The client
+was left frozen until a reload. Two staged reproductions with a symbol-carrying build did not trigger it, so the
+panicking call site is **not** confirmed. This change removes the remaining candidates of that kind in
+`pages/thread.rs`: the painted page's pager, fallback note, root-post and "new replies" closures (`position`,
+`root_view`, `shown`, `topic_path`), the composer's quote chip (`reply_target`), the page gate (`has_zone_access`)
+and the cards' Reply buttons (`can_reply`). They sit several render levels below the page and read page-owned values
+that the channel store drives, the same class #120 fixed elsewhere in this file. A source test
+(`the_page_view_never_reads_a_page_owned_value_with_a_panicking_read`) keeps them on `try_*`. Other components with the
+same pattern (`ReactionBar`, `KeyName`, per-card signals) are unchanged.
+
 ### Forum client: the iOS install card no longer pretends to install
 
 A member reported that on iPhone, Settings → Install the app offered a "Continue to the app" button. It saved the key in
