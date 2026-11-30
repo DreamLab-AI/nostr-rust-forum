@@ -11,17 +11,46 @@ use crate::components::mention_autocomplete::{
     local_candidates, merge_candidates, search_profiles, MentionAutocomplete, MentionCandidate,
     NETWORK_SEARCH_MIN_LEN,
 };
+use crate::utils::attachment::{
+    check_attachment, format_size, AttachmentKind, AttachmentRefusal, ACCEPT_IMAGES_ONLY,
+    ACCEPT_ZONE,
+};
 use crate::utils::image_compress::{
     compress_image_default, generate_thumbnail, is_accepted_image, MAX_FILE_SIZE,
 };
-use crate::utils::pod_client::upload_image_with_thumbnail_signer;
+use crate::utils::pod_client::{
+    attachment_upload_url, upload_file_xhr, upload_image_with_thumbnail_signer, UploadError,
+    UploadHandle,
+};
 
-/// Pending image attachment for preview before sending.
+/// The line the composer shows under a staged video.
+const VIDEO_LIFETIME_NOTE: &str = "Videos are removed after 14 days";
+
+/// Pending attachment for preview before sending: a picture (previewed
+/// through a data URL, compressed on send) or a video or EPUB (`kind` set,
+/// uploaded as is on send).
 #[derive(Clone, Debug)]
 struct ImageAttachment {
     file: web_sys::File,
     data_url: String,
     name: String,
+    /// `Some` for a video or EPUB; `None` for a picture.
+    kind: Option<AttachmentKind>,
+    size: u64,
+}
+
+/// The message for a picked file that is neither an accepted picture nor a
+/// video or EPUB, or a picture over the composer's size limit: said aloud
+/// where it used to be dropped without a word. What counts as an accepted
+/// picture is unchanged: the browser's MIME type decides (`is_accepted_image`).
+fn picture_refusal(mime_ok: bool, size: u64) -> Option<&'static str> {
+    if !mime_ok {
+        return Some(AttachmentRefusal::WrongType.message());
+    }
+    if size > MAX_FILE_SIZE {
+        return Some("Pictures can be up to 5 MB.");
+    }
+    None
 }
 
 /// The image on a paste event's clipboard, when the paste is an image and
@@ -251,6 +280,27 @@ pub(crate) fn MessageInput(
     // `upload_error`). Disables the send button while a photo is in flight.
     let uploading = RwSignal::new(false);
     let upload_error: RwSignal<Option<String>> = RwSignal::new(None);
+    // Bytes sent / total of a running video or EPUB upload, 0.0..=1.0.
+    let progress = RwSignal::new(0.0_f64);
+    // The running upload's cancel handle (`SendWrapper`: `!Send` Rc inside).
+    let upload_handle: StoredValue<Option<send_wrapper::SendWrapper<UploadHandle>>> =
+        StoredValue::new(None);
+    on_cleanup(move || {
+        // Leaving mid-upload cancels it: nothing may land on a composer that
+        // is gone, and an abandoned file must not stay on the pod.
+        if let Some(Some(h)) = upload_handle.try_update_value(Option::take) {
+            h.take().abort();
+        }
+    });
+    // Videos and EPUB files go to zone containers only: DMs and `media/public`
+    // stay image-only.
+    let zone_target = move || {
+        media_target
+            .and_then(|t| {
+                t.try_with(|t| matches!(t, crate::utils::restricted_media::MediaTarget::Zone(_)))
+            })
+            .unwrap_or(false)
+    };
     // Auth store captured in the component's reactive scope (Copy) so the send
     // callback can read pubkey/signer without re-entering context.
     let auth = use_auth();
@@ -630,6 +680,7 @@ pub(crate) fn MessageInput(
         if enable_image_upload {
             if let Some(a) = att {
                 let file = a.file.clone();
+                let kind = a.kind;
                 let pk = match auth.pubkey().get_untracked() {
                     Some(p) if !p.is_empty() => p,
                     _ => {
@@ -656,6 +707,54 @@ pub(crate) fn MessageInput(
                 upload_error.set(None);
                 uploading.set(true);
                 let base_text = text.clone();
+                if let (Some(kind), Some(container)) = (kind, target.container_path()) {
+                    // Video or EPUB: PUT the File as it is, with progress. The
+                    // name is stamped now, so a retry after a cancel or a
+                    // failure never reuses a name the first try may have made.
+                    progress.set(0.0);
+                    let url = attachment_upload_url(&a.name, kind, &pk, &container, None);
+                    let (handle, upload) = upload_file_xhr(
+                        &file,
+                        &url,
+                        kind.canonical_type(),
+                        kind,
+                        signer,
+                        move |loaded, total| {
+                            if total > 0.0 {
+                                progress.try_set((loaded / total).clamp(0.0, 1.0));
+                            }
+                        },
+                    );
+                    upload_handle.set_value(Some(send_wrapper::SendWrapper::new(handle)));
+                    spawn_local(async move {
+                        let result = upload.await;
+                        // A composer that unmounted meanwhile has aborted the
+                        // request; nothing below may touch it.
+                        if attachment.try_get_untracked().is_none() {
+                            return;
+                        }
+                        upload_handle.try_set_value(None);
+                        uploading.try_set(false);
+                        progress.try_set(0.0);
+                        match result {
+                            Ok(url) => {
+                                attachment.try_set(None);
+                                let combined = if base_text.trim().is_empty() {
+                                    url
+                                } else {
+                                    format!("{}\n{}", base_text.trim_end(), url)
+                                };
+                                finalize_send.run(combined);
+                            }
+                            // Cancel keeps the draft and the staged file.
+                            Err(UploadError::Cancelled) => {}
+                            Err(UploadError::Failed(m)) => {
+                                upload_error.try_set(Some(m));
+                            }
+                        }
+                    });
+                    return;
+                }
                 spawn_local(async move {
                     let compressed = match compress_image_default(&file).await {
                         Ok(b) => b,
@@ -769,26 +868,49 @@ pub(crate) fn MessageInput(
         }
     };
 
-    // Stage an image as the pending attachment: validated, previewed through
-    // a data URL, uploaded on send. One path for the file picker and paste.
+    // Stage a file as the pending attachment: validated, then uploaded on
+    // send. A picture is previewed through a data URL; a video or EPUB is
+    // staged as it is (`check_attachment`). One path for the file picker and
+    // paste, and a refusal is shown rather than dropped.
     let stage_image = move |file: web_sys::File| {
-        if !is_accepted_image(&file) {
-            return;
-        }
-        if file.size() as u64 > MAX_FILE_SIZE {
-            return;
-        }
         let fname = file.name();
+        let size = file.size() as u64;
+        match check_attachment(&fname, size, zone_target()) {
+            Some(Err(refusal)) => {
+                upload_error.set(Some(refusal.message().to_string()));
+                return;
+            }
+            Some(Ok(kind)) => {
+                upload_error.set(None);
+                attachment.set(Some(ImageAttachment {
+                    file,
+                    data_url: String::new(),
+                    name: fname,
+                    kind: Some(kind),
+                    size,
+                }));
+                return;
+            }
+            None => {}
+        }
+        if let Some(msg) = picture_refusal(is_accepted_image(&file), size) {
+            upload_error.set(Some(msg.to_string()));
+            return;
+        }
+        upload_error.set(None);
         let file_clone = file.clone();
         if let Ok(reader) = web_sys::FileReader::new() {
             let onload = wasm_bindgen::closure::Closure::wrap(Box::new(move |ev: web_sys::Event| {
                 let r: web_sys::FileReader = ev.target().unwrap().unchecked_into();
                 if let Ok(res) = r.result() {
                     if let Some(url) = res.as_string() {
-                        attachment.set(Some(ImageAttachment {
+                        // The composer may have gone while the file was read.
+                        attachment.try_set(Some(ImageAttachment {
                             file: file_clone.clone(),
                             data_url: url,
                             name: fname.clone(),
+                            kind: None,
+                            size,
                         }));
                     }
                 }
@@ -835,6 +957,14 @@ pub(crate) fn MessageInput(
 
     let clear_attachment = move |_| {
         attachment.set(None);
+    };
+
+    // Cancel a running upload: aborts the request and keeps the draft text and
+    // the staged file, so Send can be pressed again.
+    let cancel_upload = move |_| {
+        if let Some(h) = upload_handle.try_get_value().flatten() {
+            h.abort();
+        }
     };
 
     let preview_html = move || {
@@ -892,7 +1022,7 @@ pub(crate) fn MessageInput(
                     <input
                         node_ref=file_input_ref
                         type="file"
-                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        accept=move || if zone_target() { ACCEPT_ZONE } else { ACCEPT_IMAGES_ONLY }
                         class="hidden"
                         on:change=on_image_selected
                     />
@@ -903,28 +1033,102 @@ pub(crate) fn MessageInput(
 
             // Image attachment preview
             {move || {
-                attachment.get().map(|att| view! {
-                    <div class="mb-2 flex items-start gap-2 p-2 bg-gray-800/60 rounded-xl border border-gray-700/50">
-                        <img
-                            src=att.data_url.clone()
-                            alt="Attachment preview"
-                            class="w-16 h-16 object-cover rounded-lg border border-gray-600/50"
-                        />
-                        <div class="flex-1 min-w-0">
-                            <p class="text-xs text-gray-400 truncate">{att.name.clone()}</p>
-                            <p class="text-[10px] text-gray-600">"Will be compressed & uploaded"</p>
+                attachment.get().map(|att| {
+                    let kind = att.kind;
+                    let size_text = format_size(att.size);
+                    let name = att.name.clone();
+                    let data_url = att.data_url.clone();
+                    view! {
+                        <div class="mb-2 flex items-start gap-2 p-2 bg-gray-800/60 rounded-xl border border-gray-700/50">
+                            {match kind {
+                                None => view! {
+                                    <img
+                                        src=data_url
+                                        alt="Attachment preview"
+                                        class="w-16 h-16 object-cover rounded-lg border border-gray-600/50"
+                                    />
+                                }
+                                .into_any(),
+                                Some(k) => view! {
+                                    <div
+                                        class="w-16 h-16 flex items-center justify-center rounded-lg border border-gray-600/50 text-amber-400 flex-shrink-0"
+                                        aria-hidden="true"
+                                    >
+                                        <svg class="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                                            {if k.is_video() {
+                                                view! { <path d="M8 5v14l11-7z" stroke-linejoin="round"/> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <path d="M4 19.5A2.5 2.5 0 016.5 17H20" stroke-linecap="round" stroke-linejoin="round"/>
+                                                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z" stroke-linecap="round" stroke-linejoin="round"/>
+                                                }
+                                                .into_any()
+                                            }}
+                                        </svg>
+                                    </div>
+                                }
+                                .into_any(),
+                            }}
+                            <div class="flex-1 min-w-0">
+                                <p class="text-xs text-gray-400 truncate">{name}</p>
+                                {match kind {
+                                    None => view! {
+                                        <p class="text-[10px] text-gray-600">"Will be compressed & uploaded"</p>
+                                    }
+                                    .into_any(),
+                                    Some(k) => view! {
+                                        <p class="text-[10px] text-gray-500">{size_text}</p>
+                                        {k.is_video().then(|| view! {
+                                            <p class="text-[10px] text-gray-500">{VIDEO_LIFETIME_NOTE}</p>
+                                        })}
+                                        <Show when=move || uploading.try_get().unwrap_or(false)>
+                                            <div
+                                                class="mt-1 h-1.5 w-full rounded bg-gray-700 overflow-hidden"
+                                                role="progressbar"
+                                                aria-valuemin="0"
+                                                aria-valuemax="100"
+                                                aria-valuenow=move || (progress.try_get().unwrap_or(0.0) * 100.0).round() as i32
+                                            >
+                                                <div
+                                                    class="h-full bg-amber-500"
+                                                    style=move || format!("width: {:.0}%", progress.try_get().unwrap_or(0.0) * 100.0)
+                                                ></div>
+                                            </div>
+                                        </Show>
+                                    }
+                                    .into_any(),
+                                }}
+                            </div>
+                            {move || {
+                                if uploading.try_get().unwrap_or(false) && kind.is_some() {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="px-2 py-1 text-xs text-gray-300 hover:text-red-400 border border-gray-600/50 rounded-md flex-shrink-0"
+                                            on:click=cancel_upload
+                                        >
+                                            "Cancel"
+                                        </button>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <button
+                                            class="p-1 text-gray-500 hover:text-red-400 transition-colors flex-shrink-0"
+                                            on:click=clear_attachment
+                                            title="Remove attachment"
+                                        >
+                                            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                                <line x1="18" y1="6" x2="6" y2="18" stroke-linecap="round"/>
+                                                <line x1="6" y1="6" x2="18" y2="18" stroke-linecap="round"/>
+                                            </svg>
+                                        </button>
+                                    }
+                                    .into_any()
+                                }
+                            }}
                         </div>
-                        <button
-                            class="p-1 text-gray-500 hover:text-red-400 transition-colors flex-shrink-0"
-                            on:click=clear_attachment
-                            title="Remove attachment"
-                        >
-                            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <line x1="18" y1="6" x2="6" y2="18" stroke-linecap="round"/>
-                                <line x1="6" y1="6" x2="18" y2="18" stroke-linecap="round"/>
-                            </svg>
-                        </button>
-                    </div>
+                    }
                 })
             }}
 
@@ -1075,7 +1279,7 @@ pub(crate) fn MessageInput(
                         disabled=move || is_empty() || is_over_limit() || uploading.get()
                         aria-label=move || {
                             if uploading.get() {
-                                "Uploading photo"
+                                "Uploading attachment"
                             } else if is_editing {
                                 "Save edit"
                             } else {
@@ -1085,7 +1289,7 @@ pub(crate) fn MessageInput(
                     >
                         {move || {
                             if uploading.get() {
-                                // Spinner while the photo uploads to the pod.
+                                // Spinner while the attachment uploads to the pod.
                                 view! {
                                     <svg class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                                         <path d="M12 2v4m0 12v4m-7.07-3.93l2.83-2.83m8.48-8.48l2.83-2.83M2 12h4m12 0h4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83" stroke-linecap="round"/>
@@ -1280,5 +1484,27 @@ mod tests {
         assert!(is_mention_char('@'));
         assert!(!is_mention_char(' '));
         assert!(!is_mention_char('!'));
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::picture_refusal;
+    use crate::utils::image_compress::MAX_FILE_SIZE;
+
+    #[test]
+    fn pictures_are_accepted_exactly_as_before_and_refusals_are_spoken() {
+        // An accepted MIME type within the limit is staged, as it always was.
+        assert_eq!(picture_refusal(true, 1), None);
+        assert_eq!(picture_refusal(true, MAX_FILE_SIZE), None);
+        // A file the old code dropped silently now says why. In particular a
+        // `.png` with an empty MIME type is still refused, not newly staged.
+        assert!(picture_refusal(false, 1)
+            .unwrap()
+            .contains("cannot be attached"));
+        assert_eq!(
+            picture_refusal(true, MAX_FILE_SIZE + 1),
+            Some("Pictures can be up to 5 MB.")
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! Shared utility functions used across forum-client components.
 
+pub mod attachment;
 pub mod back_nav;
 pub mod bake;
 pub mod bootstrap;

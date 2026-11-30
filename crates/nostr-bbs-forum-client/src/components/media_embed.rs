@@ -1,4 +1,11 @@
-//! Inline media embeds for images, direct video files, and YouTube videos.
+//! Inline media embeds for images, direct video files, EPUB books and YouTube
+//! videos.
+//!
+//! Zone attachments (video, EPUB) live on the pod behind NIP-98, so neither an
+//! `<video src>` nor an `<a href>` can reach them directly: a video is played
+//! through a short-lived ticket link ([`RestrictedVideo`]) and a book is
+//! downloaded through a signed fetch into a blob ([`EpubCard`]). Neither ever
+//! navigates to the pod URL.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -8,8 +15,15 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::stores::preferences::use_preferences;
+use crate::utils::attachment::{
+    epub_title, format_size, url_file_name, video_life_for, video_title, VideoLife,
+};
+use crate::utils::pod_client::POD_API;
 use crate::utils::restricted_media::{
-    cache_blob, cached_blob, fetch_restricted_blob, is_restricted_media_url, RestrictedFetchError,
+    cache_blob, cached_blob, delete_restricted_object, fetch_restricted_attachment,
+    fetch_restricted_blob, head_restricted_size, is_restricted_media_url,
+    is_restricted_media_url_for, mint_video_ticket, save_blob_as, RestrictedFetchError,
+    TicketError,
 };
 
 /// How many zone-restricted images in one post load on sight; later ones wait
@@ -23,6 +37,8 @@ enum MediaType {
     /// A directly-hosted video file (mp4/webm/ogg/mov) -- rendered with a
     /// native `<video controls>` player.
     Video,
+    /// An EPUB book, shown as a card with a Download button.
+    Epub,
     YouTube(String), // video ID
     Unknown,
 }
@@ -47,6 +63,10 @@ fn detect_media(url: &str) -> MediaType {
         if path.ends_with(ext) {
             return MediaType::Video;
         }
+    }
+
+    if path.ends_with(".epub") {
+        return MediaType::Epub;
     }
 
     // YouTube: youtube.com/watch?v=ID or youtu.be/ID
@@ -80,6 +100,14 @@ fn detect_media(url: &str) -> MediaType {
     }
 
     MediaType::Unknown
+}
+
+/// Whether a URL is something [`MediaEmbed`] renders (image, video file, EPUB
+/// or YouTube). Both post classifiers use this one function: the text of a post
+/// hides every URL classified as media, so a URL counted as media here but not
+/// rendered would vanish from the post.
+pub(crate) fn is_embed_url(url: &str) -> bool {
+    !matches!(detect_media(url), MediaType::Unknown)
 }
 
 /// Load progress of a plain `<img>` embed.
@@ -207,25 +235,15 @@ pub(crate) fn MediaEmbed(
             }
             .into_any()
             }
-            MediaType::Video => {
-                // Native HTML5 player for directly-hosted video (e.g. an uploaded
-                // .mp4 on the user's pod). Lazy metadata preload keeps the feed light.
-                let video_url = url.clone();
-                view! {
-                    <div class="post-media-box">
-                        <video
-                            src=video_url
-                            class="post-media-video"
-                            controls=true
-                            preload="metadata"
-                            playsinline=true
-                        >
-                            "Your browser does not support embedded video."
-                        </video>
-                    </div>
-                }
-                .into_any()
+            MediaType::Video if is_restricted_media_url_for(&url, POD_API) => view! {
+                <RestrictedVideo url=url.clone() />
             }
+            .into_any(),
+            MediaType::Video => view! { <PlainVideo url=url.clone() /> }.into_any(),
+            MediaType::Epub => view! {
+                <EpubCard url=url.clone() position=position />
+            }
+            .into_any(),
             MediaType::YouTube(video_id) => {
                 let embed_url = format!("https://www.youtube-nocookie.com/embed/{}", video_id);
 
@@ -516,6 +534,633 @@ fn RestrictedImage(
     }
 }
 
+/// A directly-hosted video on a foreign host: the native player in the media
+/// box, with an error state in place of a silent black rectangle.
+#[component]
+fn PlainVideo(url: String) -> impl IntoView {
+    let failed = RwSignal::new(false);
+    let src = url.clone();
+    let href = url;
+    view! {
+        <div class="post-media-box">
+            {move || {
+                if failed.try_get().unwrap_or(true) {
+                    let href = href.clone();
+                    view! {
+                        <div class="post-media-state text-gray-400 text-xs">
+                            <span>"This video can't be played here."</span>
+                            <a
+                                class="underline"
+                                href=href
+                                target="_blank"
+                                rel="noopener noreferrer"
+                            >
+                                "Open link"
+                            </a>
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    // Lazy metadata preload keeps the feed light.
+                    view! {
+                        <video
+                            src=src.clone()
+                            class="post-media-video"
+                            controls=true
+                            preload="metadata"
+                            playsinline=true
+                            on:error=move |_| {
+                                failed.try_set(true);
+                            }
+                        >
+                            "Your browser does not support embedded video."
+                        </video>
+                    }
+                    .into_any()
+                }
+            }}
+        </div>
+    }
+}
+
+/// What a zone video's box shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VideoState {
+    /// The placeholder: tap to play.
+    Idle,
+    /// Asking the pod for a playback link.
+    Minting,
+    /// Playing from this ticketed link.
+    Playing(String),
+    /// The 14 days are up; chosen from the name, or by the pod's 410.
+    Expired,
+    /// 401/403, or signed out.
+    Locked,
+    /// The pod has no ticket key configured.
+    Unavailable,
+    /// The object is gone (404).
+    Gone,
+    /// The browser cannot decode the file (for example HEVC in Firefox), or
+    /// the link failed after a re-mint.
+    CantPlay,
+    /// An admin removed it.
+    Removed,
+    /// Anything else.
+    Failed,
+}
+
+/// The state a zone video starts in. A name whose 14 days are up renders
+/// "Video expired" at once, with no request.
+fn initial_video_state(url: &str, pod_base: &str, now_ms: u64) -> VideoState {
+    match video_life_for(url, pod_base, now_ms) {
+        VideoLife::Expired => VideoState::Expired,
+        VideoLife::Until(_) | VideoLife::Unknown => VideoState::Idle,
+    }
+}
+
+/// What to do when the player reports an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorAction {
+    /// The link has run out: mint another and resume.
+    Remint,
+    /// The file will not play: show the can't-play state.
+    CantPlay,
+}
+
+/// Decide between a re-mint and the can't-play state. A lapsed ticket looks
+/// like a decode failure to the player (a 403 mid-stream is `MEDIA_ERR_SRC_NOT_SUPPORTED`
+/// too), so the ticket's own `exp` decides: if it has run out, and no re-mint
+/// has been tried yet, mint once more; otherwise the file itself is the cause.
+fn error_action(now_ms: u64, ticket_exp_ms: u64, remints_done: u8) -> ErrorAction {
+    if remints_done == 0 && now_ms.saturating_add(5_000) >= ticket_exp_ms {
+        ErrorAction::Remint
+    } else {
+        ErrorAction::CantPlay
+    }
+}
+
+/// Everything the video box's handlers share. All `Copy`, so the closures
+/// that capture it stay `Send` and survive a rebuilt card without holding a
+/// disposed signal: every read after an await is a `try_*`.
+#[derive(Clone, Copy)]
+struct VideoCtx {
+    state: RwSignal<VideoState>,
+    url: StoredValue<String>,
+    ticket_exp_ms: StoredValue<u64>,
+    resume_at: StoredValue<f64>,
+    remints: StoredValue<u8>,
+    auth: crate::auth::AuthStore,
+}
+
+/// Mint a ticket and start (or resume) playback.
+fn start_video(ctx: VideoCtx) {
+    let Some(url) = ctx.url.try_get_value() else {
+        return;
+    };
+    if matches!(
+        ctx.state.try_get_untracked(),
+        None | Some(VideoState::Minting)
+    ) {
+        return;
+    }
+    let Some(signer) = ctx.auth.get_signer() else {
+        ctx.state.try_set(VideoState::Locked);
+        return;
+    };
+    ctx.state.try_set(VideoState::Minting);
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = mint_video_ticket(&url, signer.as_ref()).await;
+        let next = match result {
+            Ok(ticket) => {
+                ctx.ticket_exp_ms.try_set_value(ticket.expires_at_ms);
+                VideoState::Playing(ticket.url)
+            }
+            Err(TicketError::Locked) => VideoState::Locked,
+            Err(TicketError::Expired) => VideoState::Expired,
+            Err(TicketError::Gone) => VideoState::Gone,
+            Err(TicketError::Unavailable) => VideoState::Unavailable,
+            Err(TicketError::Failed(e)) => {
+                web_sys::console::warn_1(&format!("[zone video] {e}").into());
+                VideoState::Failed
+            }
+        };
+        ctx.state.try_set(next);
+    });
+}
+
+/// The player reported an error: re-mint once if the link has lapsed, else
+/// show the can't-play state.
+fn on_video_error(ctx: VideoCtx, current_time: f64) {
+    let now = js_sys::Date::now() as u64;
+    let exp = ctx.ticket_exp_ms.try_get_value().unwrap_or(0);
+    let done = ctx.remints.try_get_value().unwrap_or(1);
+    match error_action(now, exp, done) {
+        ErrorAction::Remint => {
+            ctx.remints.try_set_value(done + 1);
+            ctx.resume_at.try_set_value(current_time);
+            // `start_video` refuses to run over `Minting`, and the player is
+            // still on screen with the dead link: leave `Playing` first.
+            ctx.state.try_set(VideoState::Idle);
+            start_video(ctx);
+        }
+        ErrorAction::CantPlay => {
+            ctx.state.try_set(VideoState::CantPlay);
+        }
+    }
+}
+
+/// "Available until 14 Dec 2026", dated in UK English.
+fn available_until(ms: u64) -> String {
+    let date = js_sys::Date::new(&JsValue::from_f64(ms as f64));
+    let opts = js_sys::Object::new();
+    for (k, v) in [("day", "numeric"), ("month", "short"), ("year", "numeric")] {
+        let _ = js_sys::Reflect::set(&opts, &JsValue::from_str(k), &JsValue::from_str(v));
+    }
+    let when: String = date.to_locale_date_string("en-GB", &opts).into();
+    format!("Available until {when}")
+}
+
+/// Download a zone attachment through the signed fetch and save it as
+/// `file_name`. `busy` is held while it runs; `error` gets a short message on
+/// failure.
+fn download_attachment(
+    url: String,
+    file_name: String,
+    auth: crate::auth::AuthStore,
+    busy: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+) {
+    if busy.try_get_untracked().unwrap_or(true) {
+        return;
+    }
+    let Some(signer) = auth.get_signer() else {
+        error.try_set(Some("Sign in to download.".into()));
+        return;
+    };
+    busy.try_set(true);
+    error.try_set(None);
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = fetch_restricted_attachment(&url, signer.as_ref()).await;
+        let outcome = match result {
+            Ok(blob) => save_blob_as(&blob, &file_name),
+            Err(RestrictedFetchError::Locked) => {
+                Err("You can't download this attachment.".to_string())
+            }
+            Err(RestrictedFetchError::Failed(e)) => {
+                web_sys::console::warn_1(&format!("[zone download] {e}").into());
+                Err("Download failed.".to_string())
+            }
+        };
+        if let Err(msg) = outcome {
+            error.try_set(Some(msg));
+        }
+        busy.try_set(false);
+    });
+}
+
+/// Admin-only "Remove attachment" for a zone object: a signed `DELETE`, which
+/// the pod authorises for the owner or an admin. Renders nothing for anyone
+/// else. On success `removed` is set so the embed shows its removed state.
+#[component]
+fn RemoveAttachment(url: String, removed: RwSignal<bool>) -> impl IntoView {
+    let auth = crate::auth::use_auth();
+    let is_admin = use_context::<crate::stores::zone_access::ZoneAccess>().map(|za| za.is_admin);
+    let url = StoredValue::new(url);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(Option::<String>::None);
+    let on_click = move |_| {
+        let confirmed = web_sys::window()
+            .and_then(|w| {
+                w.confirm_with_message(
+                    "Remove this attachment for everyone? This cannot be undone.",
+                )
+                .ok()
+            })
+            .unwrap_or(false);
+        if !confirmed || busy.try_get_untracked().unwrap_or(true) {
+            return;
+        }
+        let (Some(url), Some(signer)) = (url.try_get_value(), auth.get_signer()) else {
+            return;
+        };
+        busy.try_set(true);
+        error.try_set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match delete_restricted_object(&url, signer.as_ref()).await {
+                Ok(()) => {
+                    removed.try_set(true);
+                }
+                Err(e) => {
+                    web_sys::console::warn_1(&format!("[zone remove] {e:?}").into());
+                    error.try_set(Some("Could not remove it.".to_string()));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <Show when=move || is_admin.is_some_and(|a| a.try_get().unwrap_or(false))>
+            <button
+                type="button"
+                class="post-attachment-remove"
+                disabled=move || busy.try_get().unwrap_or(true)
+                on:click=on_click
+            >
+                {move || error.try_get().flatten().unwrap_or_else(|| "Remove attachment".to_string())}
+            </button>
+        </Show>
+    }
+}
+
+/// A zone video (`…/media/zones/<zone>/<stamp>-<stem>.mp4`).
+///
+/// A `<video src>` cannot send NIP-98, so tapping the placeholder asks the pod
+/// for a short-lived ticketed link (membership is checked at that moment) and
+/// plays from it. Everything sits in the same 300 px `.post-media-box` as an
+/// image, with a fixed caption row, so no state changes the height. A name
+/// whose 14 days are up shows "Video expired" with no request at all.
+#[component]
+fn RestrictedVideo(url: String) -> impl IntoView {
+    let auth = crate::auth::use_auth();
+    let now = js_sys::Date::now() as u64;
+    let life = video_life_for(&url, POD_API, now);
+    let file_name = url_file_name(&url).to_string();
+    let title = video_title(&file_name);
+    let caption = match life {
+        VideoLife::Until(at) => Some(available_until(at)),
+        VideoLife::Expired | VideoLife::Unknown => None,
+    };
+
+    let ctx = VideoCtx {
+        state: RwSignal::new(initial_video_state(&url, POD_API, now)),
+        url: StoredValue::new(url.clone()),
+        ticket_exp_ms: StoredValue::new(0),
+        resume_at: StoredValue::new(0.0),
+        remints: StoredValue::new(0),
+        auth,
+    };
+    let removed = RwSignal::new(false);
+    Effect::new(move |_| {
+        if removed.try_get().unwrap_or(false) {
+            ctx.state.try_set(VideoState::Removed);
+        }
+    });
+    let video_ref = NodeRef::<leptos::html::Video>::new();
+    Effect::new(move |_| {
+        if let Some(el) = video_ref.get() {
+            if let Ok(promise) = el.play() {
+                // Autoplay may be refused (no user gesture left after the
+                // mint); the controls are on screen, so the refusal is benign.
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                });
+            }
+        }
+    });
+
+    let busy = RwSignal::new(false);
+    let dl_error = RwSignal::new(Option::<String>::None);
+    let remove_url = url.clone();
+    let dl_url = url;
+    let dl_name = file_name;
+
+    let note = |text: &'static str| {
+        view! { <div class="post-media-state text-gray-400 text-xs">{text}</div> }.into_any()
+    };
+
+    view! {
+        <div class="post-media-box">
+            <div class="post-video">
+                <div class="post-video-main">
+                    {move || match ctx.state.try_get().unwrap_or(VideoState::Failed) {
+                        VideoState::Playing(src) => view! {
+                            <video
+                                node_ref=video_ref
+                                src=src
+                                class="post-video-el"
+                                controls=true
+                                preload="metadata"
+                                playsinline=true
+                                on:loadedmetadata=move |ev| {
+                                    // The player took the link: a later lapse may
+                                    // be re-minted again.
+                                    ctx.remints.try_set_value(0);
+                                    let at = ctx.resume_at.try_get_value().unwrap_or(0.0);
+                                    if at > 0.0 {
+                                        ctx.resume_at.try_set_value(0.0);
+                                        if let Some(v) = ev
+                                            .target()
+                                            .and_then(|t| t.dyn_into::<web_sys::HtmlVideoElement>().ok())
+                                        {
+                                            v.set_current_time(at);
+                                        }
+                                    }
+                                }
+                                on:error=move |ev| {
+                                    let at = ev
+                                        .target()
+                                        .and_then(|t| t.dyn_into::<web_sys::HtmlVideoElement>().ok())
+                                        .map(|v| v.current_time())
+                                        .unwrap_or(0.0);
+                                    on_video_error(ctx, at);
+                                }
+                            ></video>
+                        }
+                        .into_any(),
+                        VideoState::Idle => view! {
+                            <button
+                                type="button"
+                                class="post-video-play text-gray-300 text-xs"
+                                on:click=move |_| start_video(ctx)
+                            >
+                                <svg class="w-8 h-8 flex-shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                    <path d="M8 5v14l11-7z"/>
+                                </svg>
+                                <span class="post-video-title">{title.clone()}</span>
+                                <span>"Tap to play"</span>
+                            </button>
+                        }
+                        .into_any(),
+                        VideoState::Minting => view! {
+                            <div
+                                class="post-media-state post-media-skeleton text-gray-500 text-xs"
+                                aria-busy="true"
+                            >
+                                "Loading video…"
+                            </div>
+                        }
+                        .into_any(),
+                        VideoState::Expired => view! {
+                            <div class="post-media-state text-gray-400 text-xs">
+                                <span class="post-video-title">"Video expired"</span>
+                                <span>"Videos are removed 14 days after upload."</span>
+                            </div>
+                        }
+                        .into_any(),
+                        VideoState::Locked => note("Video restricted to members of this zone"),
+                        VideoState::Unavailable => note("Video playback is not available right now."),
+                        VideoState::Gone => note("This video is no longer available."),
+                        VideoState::Removed => note("Attachment removed"),
+                        VideoState::Failed => view! {
+                            <button
+                                type="button"
+                                class="post-video-play text-gray-300 text-xs"
+                                on:click=move |_| {
+                                    ctx.state.try_set(VideoState::Idle);
+                                    start_video(ctx);
+                                }
+                            >
+                                "Could not load the video. Tap to retry."
+                            </button>
+                        }
+                        .into_any(),
+                        VideoState::CantPlay => {
+                            let url = dl_url.clone();
+                            let name = dl_name.clone();
+                            view! {
+                                <div class="post-media-state text-gray-400 text-xs">
+                                    <span>"This video can't play in this browser"</span>
+                                    <button
+                                        type="button"
+                                        class="underline"
+                                        disabled=move || busy.try_get().unwrap_or(true)
+                                        on:click=move |_| {
+                                            download_attachment(
+                                                url.clone(),
+                                                name.clone(),
+                                                auth,
+                                                busy,
+                                                dl_error,
+                                            )
+                                        }
+                                    >
+                                        {move || {
+                                            dl_error
+                                                .try_get()
+                                                .flatten()
+                                                .unwrap_or_else(|| "Download".to_string())
+                                        }}
+                                    </button>
+                                </div>
+                            }
+                            .into_any()
+                        }
+                    }}
+                </div>
+                <div class="post-video-caption text-gray-500 text-xs">
+                    <span class="post-video-until">{caption}</span>
+                    <RemoveAttachment url=remove_url removed=removed />
+                </div>
+            </div>
+        </div>
+    }
+}
+
+/// What an EPUB card shows beside its title.
+fn epub_meta(size: Option<u64>, error: Option<&str>, removed: bool) -> String {
+    if removed {
+        return "Attachment removed".to_string();
+    }
+    if let Some(e) = error {
+        return e.to_string();
+    }
+    match size {
+        Some(n) => format!("EPUB · {}", format_size(n)),
+        None => "EPUB".to_string(),
+    }
+}
+
+/// An EPUB link, as a fixed-height card (title from the file name, size from a
+/// signed `HEAD`, a Download button).
+///
+/// A zone book is fetched with a signed GET into a blob and saved through an
+/// `<a download>`; the pod URL is never navigated to (it would answer with
+/// `Content-Disposition: attachment`, but only for a request that carried
+/// NIP-98, which a navigation cannot). A book on another host is an ordinary
+/// link. The size lookup signs a request, so it waits until the card is on
+/// screen, stays within [`RESTRICTED_AUTOLOAD_PER_POST`], and is left to the
+/// Download tap for a NIP-07 signer (which may prompt per signature).
+#[component]
+fn EpubCard(url: String, #[prop(optional)] position: usize) -> impl IntoView {
+    let auth = crate::auth::use_auth();
+    let restricted = is_restricted_media_url_for(&url, POD_API);
+    let file_name = url_file_name(&url).to_string();
+    let title = epub_title(&file_name);
+
+    let card = NodeRef::<leptos::html::Div>::new();
+    let size = RwSignal::new(Option::<u64>::None);
+    let error = RwSignal::new(Option::<String>::None);
+    let busy = RwSignal::new(false);
+    let removed = RwSignal::new(false);
+
+    if restricted && position < RESTRICTED_AUTOLOAD_PER_POST {
+        let manual = auth.state().with_untracked(|st| st.is_nip07);
+        if !manual {
+            let size_url = url.clone();
+            Effect::new(move |_| {
+                let Some(el) = card.get() else {
+                    return;
+                };
+                let size_url = size_url.clone();
+                let callback = Closure::wrap(Box::new(
+                    move |entries: js_sys::Array, observer: web_sys::IntersectionObserver| {
+                        for i in 0..entries.length() {
+                            let entry: web_sys::IntersectionObserverEntry =
+                                entries.get(i).unchecked_into();
+                            if entry.is_intersecting() {
+                                observer.disconnect();
+                                let Some(signer) = auth.get_signer() else {
+                                    return;
+                                };
+                                let size_url = size_url.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    if let Ok(n) =
+                                        head_restricted_size(&size_url, signer.as_ref()).await
+                                    {
+                                        size.try_set(Some(n));
+                                    }
+                                });
+                                break;
+                            }
+                        }
+                    },
+                )
+                    as Box<dyn FnMut(js_sys::Array, web_sys::IntersectionObserver)>);
+                let opts = web_sys::IntersectionObserverInit::new();
+                opts.set_threshold(&JsValue::from_f64(0.01));
+                if let Ok(observer) = web_sys::IntersectionObserver::new_with_options(
+                    callback.as_ref().unchecked_ref(),
+                    &opts,
+                ) {
+                    let target: &web_sys::Element = &el;
+                    observer.observe(target);
+                    let guard = send_wrapper::SendWrapper::new((observer, callback));
+                    on_cleanup(move || {
+                        let (observer, callback) = guard.take();
+                        observer.disconnect();
+                        drop(callback);
+                    });
+                }
+            });
+        }
+    }
+
+    let download_url = url.clone();
+    let download_name = file_name.clone();
+    let remove_url = url.clone();
+    let link_url = url;
+
+    view! {
+        <div node_ref=card class="post-epub-card">
+            <svg class="post-epub-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M4 19.5A2.5 2.5 0 016.5 17H20" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <div class="post-epub-body">
+                <span class="post-epub-title">{title}</span>
+                <span class="post-epub-meta">
+                    {move || {
+                        epub_meta(
+                            size.try_get().flatten(),
+                            error.try_get().flatten().as_deref(),
+                            removed.try_get().unwrap_or(false),
+                        )
+                    }}
+                </span>
+            </div>
+            <div class="post-epub-actions">
+                <Show when=move || !removed.try_get().unwrap_or(true)>
+                    {
+                        let download_url = download_url.clone();
+                        let download_name = download_name.clone();
+                        let link_url = link_url.clone();
+                        move || {
+                            if restricted {
+                                let url = download_url.clone();
+                                let name = download_name.clone();
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="post-epub-download"
+                                        disabled=move || busy.try_get().unwrap_or(true)
+                                        on:click=move |_| {
+                                            download_attachment(
+                                                url.clone(),
+                                                name.clone(),
+                                                auth,
+                                                busy,
+                                                error,
+                                            )
+                                        }
+                                    >
+                                        "Download"
+                                    </button>
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <a
+                                        class="post-epub-download"
+                                        href=link_url.clone()
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                    >
+                                        "Download"
+                                    </a>
+                                }
+                                .into_any()
+                            }
+                        }
+                    }
+                </Show>
+                <Show when=move || restricted>
+                    <RemoveAttachment url=remove_url.clone() removed=removed />
+                </Show>
+            </div>
+        </div>
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +1241,135 @@ mod tests {
             );
         }
         assert!(seen > 0, "no post-media classes found in the markup");
+    }
+
+    #[test]
+    fn video_and_epub_boxes_have_fixed_heights() {
+        // The video sits in the same 300 px box as an image, in one pinned
+        // layer: a fixed caption row under a player area that may shrink.
+        let layer = rule(".post-video");
+        assert!(layer.contains("flex-direction: column;"), "{layer}");
+        assert!(rule(".post-video-main").contains("min-height: 0;"));
+        assert!(rule(".post-video-main").contains("flex: 1 1 auto;"));
+        let caption = rule(".post-video-caption");
+        assert!(caption.contains("flex: 0 0 1.75rem;"), "{caption}");
+        assert!(caption.contains("height: 1.75rem;"), "{caption}");
+        assert!(rule(".post-video-el").contains("object-fit: contain;"));
+        // The EPUB card has its own fixed height, whatever it holds.
+        let card = rule(".post-epub-card");
+        assert!(card.contains("--post-epub-h: 72px;"), "{card}");
+        assert!(card.contains("height: var(--post-epub-h);"), "{card}");
+        assert!(card.contains("overflow: hidden;"), "{card}");
+        assert!(rule(".post-epub-title").contains("text-overflow: ellipsis;"));
+    }
+
+    #[test]
+    fn every_video_and_epub_class_in_the_markup_is_in_the_stylesheet() {
+        let source = include_str!("media_embed.rs");
+        let mut seen = 0;
+        for class in source
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|w| {
+                (w.starts_with("post-video-")
+                    || w.starts_with("post-epub-")
+                    || w.starts_with("post-attachment-"))
+                    && !w.ends_with('-')
+            })
+        {
+            seen += 1;
+            assert!(
+                STYLE.contains(&format!(".{class} "))
+                    || STYLE.contains(&format!(".{class},"))
+                    || STYLE.contains(&format!(".{class}:")),
+                "style.css has no rule for `.{class}`"
+            );
+        }
+        assert!(seen > 0);
+    }
+
+    const PK: &str = "75876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
+    const POD: &str = "https://pods.example.com";
+    const MS: u64 = 1_700_000_000_000;
+
+    fn zone_video(ms: u64) -> String {
+        format!("{POD}/pods/{PK}/media/zones/zone2/{ms}-00af-clip.mp4")
+    }
+
+    #[test]
+    fn an_expired_video_is_chosen_from_the_name_alone() {
+        let day = 86_400_000;
+        let at = MS + 14 * day;
+        assert_eq!(
+            initial_video_state(&zone_video(MS), POD, at),
+            VideoState::Expired
+        );
+        assert_eq!(
+            initial_video_state(&zone_video(MS), POD, at - 1),
+            VideoState::Idle
+        );
+        // Not ours, or no stamp: never judged expired without asking the pod.
+        assert_eq!(
+            initial_video_state("https://cdn.example/a.mp4", POD, u64::MAX),
+            VideoState::Idle
+        );
+        assert_eq!(
+            initial_video_state(
+                &format!("{POD}/pods/{PK}/media/zones/zone2/old.mp4"),
+                POD,
+                u64::MAX
+            ),
+            VideoState::Idle
+        );
+    }
+
+    #[test]
+    fn a_lapsed_ticket_is_re_minted_once_and_a_codec_failure_is_not() {
+        let exp = 1_000_000;
+        // Mid-ticket: the file is the problem.
+        assert_eq!(error_action(exp - 60_000, exp, 0), ErrorAction::CantPlay);
+        // At or past the ticket's own expiry: mint once.
+        assert_eq!(error_action(exp, exp, 0), ErrorAction::Remint);
+        assert_eq!(error_action(exp + 600_000, exp, 0), ErrorAction::Remint);
+        // Never twice.
+        assert_eq!(error_action(exp + 600_000, exp, 1), ErrorAction::CantPlay);
+        // No ticket yet (exp 0) behaves as lapsed on the first error only.
+        assert_eq!(error_action(5, 0, 0), ErrorAction::Remint);
+    }
+
+    #[test]
+    fn the_epub_card_meta_line() {
+        assert_eq!(epub_meta(None, None, false), "EPUB");
+        assert_eq!(epub_meta(Some(1_572_864), None, false), "EPUB · 1.5 MB");
+        assert_eq!(
+            epub_meta(Some(1), Some("Download failed."), false),
+            "Download failed."
+        );
+        assert_eq!(epub_meta(Some(1), None, true), "Attachment removed");
+    }
+
+    #[test]
+    fn video_and_epub_urls_are_embeds_in_both_classifiers() {
+        assert_eq!(detect_media("https://x.test/a/book.epub"), MediaType::Epub);
+        assert_eq!(
+            detect_media("https://x.test/a/Book.EPUB?x=1"),
+            MediaType::Epub
+        );
+        for v in ["a.mp4", "a.m4v", "a.webm", "a.mov", "a.MOV"] {
+            assert_eq!(
+                detect_media(&format!("https://x.test/{v}")),
+                MediaType::Video,
+                "{v}"
+            );
+            assert!(is_embed_url(&format!("https://x.test/{v}")), "{v}");
+        }
+        assert!(is_embed_url(&zone_video(MS)));
+        assert!(is_embed_url(&format!(
+            "{POD}/pods/{PK}/media/zones/zone2/1-0000-b.epub"
+        )));
+        assert!(is_embed_url("https://x.test/p.png"));
+        assert!(is_embed_url("https://youtu.be/abc123"));
+        assert!(!is_embed_url("https://example.com/article"));
+        assert!(!is_embed_url("https://x.test/a.epub.html"));
     }
 
     #[test]

@@ -18,6 +18,50 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Forum client: video and EPUB attachments in zone channels (client side)
+
+The composer can attach a video (MP4, M4V, WebM, MOV; up to 40 MB) or an EPUB (up to 20 MB) in a zone channel, and
+posts show them: a zone video plays in the same 300 px box as a picture, an EPUB is a fixed 72 px card with a Download
+button. The type is taken from the file extension, never the browser's MIME type. DMs and `media/public` stay
+image-only; pictures are unchanged. The composer's picker lists the new types for zone targets only, and a wrong type
+or an oversize file now says so ("Videos can be up to 40 MB.", "EPUB files can be up to 20 MB.") where a picture
+that was too big or the wrong type used to be dropped without a word.
+
+- **Upload** starts on Send, by XHR, so the chip can show a progress bar and a Cancel button (Cancel keeps the draft and
+  the staged file). The body is the `File` itself; the NIP-98 payload hash comes from `crypto.subtle.digest`, so a
+  40 MiB video never enters wasm memory. A video's chip reads "Videos are removed after 14 days". Each Send stamps a
+  fresh object name; a 503 is retried once with a freshly signed token (the `Retry-After` header is not exposed
+  cross-origin, so the worker's 2 s is used).
+- **Playback** mints a 15-minute ticket on tap (`GET <object>?ticket`, NIP-98) and plays from the returned link. If the
+  player errors after the ticket's own `exp` has passed it re-mints once and resumes at `currentTime`; any other error
+  shows "This video can't play in this browser" with a Download button. A video whose name is more than 14 days old
+  shows "Video expired" with no request; otherwise the caption reads "Available until <date>".
+- **EPUB** size comes from a signed `HEAD` (once the card is on screen, within the first four embeds of a post, never
+  unprompted under NIP-07). Download is a signed GET into a blob saved through `<a download>`; the pod URL is never
+  navigated to.
+- **Admins** get "Remove attachment" on zone videos and EPUBs (a signed `DELETE`), and an admin deleting a chat message
+  also deletes its zone videos and EPUBs once the relay has accepted the deletion. Pictures are deliberately left out of
+  both.
+- Topic posts (`thread.rs`) and chat now share one classifier, `is_embed_url`, so an EPUB link in a topic post renders
+  as a card. A `youtube.com/watch` link with no `v=` id is no longer treated as media (it used to be hidden from the text
+  and rendered as nothing).
+- New in `nostr-bbs-client-core`: `utils::attachment` (types, caps, name grammar, `video_expires_at_ms`),
+  `create_nip98_token_with_signer_hash`, `upload_file_xhr`, and the ticket, signed HEAD/DELETE and download helpers in
+  `utils::restricted_media`. The existing bytes-based NIP-98 function now delegates to the hash-based one.
+
+**Needs the pod worker's video and EPUB support (package P1, not yet deployed) and the `MEDIA_TICKET_KEY` secret.**
+Until then a video or EPUB upload is refused by the worker and a ticket request fails (the box shows "Could not load
+the video"); nothing else changes.
+
+Verified: native unit tests for the extension and type table, the object-name grammar (mirrored from the worker's
+`parse_name`), `video_expires_at_ms`, default stems, the expired-without-a-request choice, ticket-response parsing, the
+upload error messages, the re-mint decision, both URL classifiers, the box and card height rules in `style.css`, and
+that the bytes and hash NIP-98 paths build the same unsigned event; `cargo clippy --target wasm32-unknown-unknown`
+and a wasm check of the retro BBS client. **Not verified:** any of it in a browser or against a deployed worker. In
+particular the XHR upload and progress, abort, `crypto.subtle` hashing of a 40 MiB file, `<video>` playback and seeking
+through a ticket (including iPhone Safari), the re-mint after 15 minutes, the can't-play state on a real HEVC file, the
+EPUB download (a programmatic `<a download>` of a blob after an async fetch, notably on iOS Safari) and the admin removal are untested end to end, and so are the `Content-Length` of a `HEAD` through the Workers runtime and whether the deployed CSP has a `media-src`. A Cancel pressed after the whole body has been sent can leave an EPUB on the pod (a video still expires).
+
 ### Encrypted zones: removal owes a key rotation (ADR-2040), shipped switched off
 
 Removing someone from an encrypted zone used to leave the zone key as it was until an admin remembered to press

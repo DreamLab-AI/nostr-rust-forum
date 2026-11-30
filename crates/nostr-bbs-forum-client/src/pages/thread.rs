@@ -53,7 +53,7 @@ use crate::components::canonical_address::keep_address_canonical;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::copy_key::KeyName;
 use crate::components::link_preview::LinkPreview;
-use crate::components::media_embed::MediaEmbed;
+use crate::components::media_embed::{is_embed_url, MediaEmbed};
 use crate::components::mention_text::{normalise_mention_pubkey, MentionText};
 use crate::components::message_input::MessageInput;
 use crate::components::pager::{pager_visible, Pager};
@@ -1941,22 +1941,6 @@ fn extract_urls(text: &str) -> Vec<String> {
     urls
 }
 
-/// Whether a URL is an inline-media resource (image, direct video, or YouTube).
-fn is_media_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    let path = lower.split('?').next().unwrap_or(&lower);
-    let media_exts = [
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".mp4", ".webm", ".ogg", ".ogv", ".mov",
-        ".m4v",
-    ];
-    for ext in &media_exts {
-        if path.ends_with(ext) {
-            return true;
-        }
-    }
-    lower.contains("youtube.com/watch") || lower.contains("youtu.be/")
-}
-
 /// Body of a post: mention-rendered text, inline media embeds for media URLs,
 /// and a link-preview card for the first non-media URL.
 #[component]
@@ -1973,7 +1957,7 @@ fn PostBody(
     tags: Option<Vec<Vec<String>>>,
 ) -> impl IntoView {
     let urls = extract_urls(&content);
-    let (media_urls, link_urls): (Vec<_>, Vec<_>) = urls.into_iter().partition(|u| is_media_url(u));
+    let (media_urls, link_urls): (Vec<_>, Vec<_>) = urls.into_iter().partition(|u| is_embed_url(u));
     // A post in an encrypted zone gets a card only for a site on the preview
     // allow-list (ADR-2016, 2026-11-30): fetching one hands the URL to the
     // preview worker, outside the zone. Judged by the zone (the route's
@@ -2947,11 +2931,12 @@ mod tests {
     }
 
     #[test]
-    fn is_media_url_classifies_correctly() {
-        assert!(is_media_url("https://pod.example.com/a/photo.jpg"));
-        assert!(is_media_url("https://pod.example.com/a/clip.mp4?v=2"));
-        assert!(is_media_url("https://youtu.be/abc123"));
-        assert!(!is_media_url("https://example.com/article"));
+    fn is_embed_url_classifies_correctly() {
+        assert!(is_embed_url("https://pod.example.com/a/photo.jpg"));
+        assert!(is_embed_url("https://pod.example.com/a/clip.mp4?v=2"));
+        assert!(is_embed_url("https://pod.example.com/a/book.epub"));
+        assert!(is_embed_url("https://youtu.be/abc123"));
+        assert!(!is_embed_url("https://example.com/article"));
     }
 
     // ── Own-post controls (Edit/Delete on a just-sent post) ─────────────────

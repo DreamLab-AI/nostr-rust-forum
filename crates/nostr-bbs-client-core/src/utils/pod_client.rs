@@ -12,6 +12,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Blob;
 
+use crate::utils::attachment::AttachmentKind;
 use crate::utils::restricted_media::MediaTarget;
 
 /// Default pod API URL (overridden by VITE_POD_API_URL at compile time).
@@ -197,6 +198,374 @@ async fn put_blob_signer(
     Ok(url)
 }
 
+/// Object name for a video or EPUB upload: [`pod_object_name_with_default`]
+/// with the kind's default stem (`video` or `book`). The result matches the
+/// worker's grammar (`{13-digit ms}-{4 hex}-{stem}.{ext}`) when `stamp` is
+/// [`upload_stamp`] output.
+pub fn attachment_object_name(filename: &str, stamp: &str, kind: AttachmentKind) -> String {
+    pod_object_name_with_default(filename, stamp, kind.default_stem())
+}
+
+/// A fresh `{ms}-{4 hex}` stamp for an object name. Taken at the moment of
+/// upload, never at attach time: a video's name is checked against the
+/// server's clock, and a retry after an abort must not reuse a name the
+/// aborted request may already have created.
+pub fn upload_stamp() -> String {
+    format!(
+        "{}-{:04x}",
+        js_sys::Date::now() as u64,
+        (js_sys::Math::random() * 65536.0) as u32
+    )
+}
+
+/// The PUT URL for a video or EPUB `file_name` in the pod `container`
+/// (`media/zones/<zone>`), stamped now. The name only holds `[A-Za-z0-9._-]`,
+/// so the signed `u` tag and the wire URL cannot differ.
+pub fn attachment_upload_url(
+    file_name: &str,
+    kind: AttachmentKind,
+    pubkey: &str,
+    container: &str,
+    pod_api_url: Option<&str>,
+) -> String {
+    let name = attachment_object_name(file_name, &upload_stamp(), kind);
+    format!(
+        "{}/pods/{}/{}/{}",
+        pod_api_url.unwrap_or(POD_API),
+        pubkey,
+        container,
+        name
+    )
+}
+
+/// Why an upload did not complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadError {
+    /// The user cancelled it (see [`UploadHandle::abort`]); not a failure to
+    /// report.
+    Cancelled,
+    /// A message fit to show the user.
+    Failed(String),
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Upload cancelled"),
+            Self::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The user-facing message for a refused upload, from the worker's status and
+/// JSON body (`{"error":…,"reason":…}`).
+///
+/// Branches on `reason` where the status alone is ambiguous: a 413 with
+/// `too_large` is the type's size cap, a 413 without a reason is the owner's
+/// storage quota.
+pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> String {
+    let reason = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("reason").and_then(|r| r.as_str().map(str::to_owned)));
+    let what = if kind.is_video() { "video" } else { "EPUB" };
+    match (status, reason.as_deref()) {
+        (413, Some("too_large")) => kind.too_large_message().to_string(),
+        (413, _) => "Your storage is full.".to_string(),
+        (415, Some("media_type_disabled")) => {
+            "Video and EPUB uploads are switched off for now.".to_string()
+        }
+        (415, Some("zone_only")) => {
+            "Videos and EPUB files can only be attached in zone channels.".to_string()
+        }
+        (415, _) => format!("That file does not look like a valid {what}."),
+        (400, Some("bad_object_name")) => {
+            "The upload was refused. Check that your device clock is correct and try again."
+                .to_string()
+        }
+        (401, _) => "Sign-in expired, or your device clock is wrong. Sign in again.".to_string(),
+        (403, _) => "You are not allowed to attach files in this zone.".to_string(),
+        (412, Some("exists")) => "That file was already uploaded. Send again.".to_string(),
+        (503, _) => "Storage is busy. Try again in a moment.".to_string(),
+        (s, _) => format!("Upload failed (HTTP {s})."),
+    }
+}
+
+/// Seconds to wait before the one retry of a 503: the `Retry-After` value when
+/// the browser may read it, else the 2 s the worker sends. Capped at 10 s. A
+/// cross-origin response hides `Retry-After` unless the worker exposes it,
+/// which it does not, so the default is the usual case.
+pub fn retry_delay_secs(retry_after: Option<&str>) -> u64 {
+    retry_after
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map_or(2, |s| s.min(10))
+}
+
+/// Cancels a running [`upload_file_xhr`]. Cheap to clone.
+#[derive(Clone)]
+pub struct UploadHandle {
+    state: std::rc::Rc<UploadState>,
+}
+
+struct UploadState {
+    cancelled: std::cell::Cell<bool>,
+    xhr: std::cell::RefCell<Option<web_sys::XmlHttpRequest>>,
+}
+
+impl UploadHandle {
+    /// Abort the upload: the running request is aborted and the future
+    /// resolves to [`UploadError::Cancelled`]. Safe to call at any time,
+    /// including twice or after completion.
+    pub fn abort(&self) {
+        self.state.cancelled.set(true);
+        let xhr = self.state.xhr.borrow().clone();
+        if let Some(xhr) = xhr {
+            let _ = xhr.abort();
+        }
+    }
+}
+
+/// SHA-256 of a file as lower-case hex, computed by the browser
+/// (`crypto.subtle.digest`) so the file's bytes stay in the JS heap and never
+/// enter wasm memory.
+pub async fn sha256_file_hex(file: &Blob) -> Result<String, String> {
+    let read_err = |e: wasm_bindgen::JsValue| {
+        web_sys::console::error_1(&e);
+        "Could not read the selected file. Please choose it again.".to_string()
+    };
+    let buffer = JsFuture::from(file.array_buffer())
+        .await
+        .map_err(read_err)?;
+    let subtle = web_sys::window()
+        .ok_or("No window")?
+        .crypto()
+        .map_err(|e| format!("{e:?}"))?
+        .subtle();
+    let promise = subtle
+        .digest_with_str_and_buffer_source("SHA-256", buffer.unchecked_ref::<js_sys::Object>())
+        .map_err(|e| format!("{e:?}"))?;
+    let digest = JsFuture::from(promise).await.map_err(read_err)?;
+    let bytes = js_sys::Uint8Array::new(&digest).to_vec();
+    Ok(hex::encode(bytes))
+}
+
+/// Event handlers kept alive while an XHR is in flight.
+type EventClosures =
+    std::rc::Rc<std::cell::RefCell<Vec<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>>>>;
+
+/// The upload-progress handler kept alive while an XHR is in flight.
+type ProgressClosure = std::rc::Rc<
+    std::cell::RefCell<Option<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::ProgressEvent)>>>,
+>;
+
+/// How one XHR attempt ended.
+enum AttemptEnd {
+    Done {
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+    },
+    Network,
+    Aborted,
+}
+
+/// Resolve after `ms` milliseconds.
+async fn sleep_ms(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
+/// One signed PUT of `file` by XHR (the only way to see upload progress).
+async fn xhr_attempt(
+    file: &Blob,
+    url: &str,
+    content_type: &str,
+    auth_header: &str,
+    state: &std::rc::Rc<UploadState>,
+    on_progress: &std::rc::Rc<dyn Fn(f64, f64)>,
+) -> Result<AttemptEnd, String> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wasm_bindgen::closure::Closure;
+
+    let js = |e: wasm_bindgen::JsValue| format!("{e:?}");
+    let xhr = web_sys::XmlHttpRequest::new().map_err(js)?;
+    xhr.open("PUT", url).map_err(js)?;
+    xhr.set_request_header("Authorization", auth_header)
+        .map_err(js)?;
+    xhr.set_request_header("Content-Type", content_type)
+        .map_err(js)?;
+
+    let end: Rc<RefCell<Option<AttemptEnd>>> = Rc::new(RefCell::new(None));
+    let keep: EventClosures = Rc::new(RefCell::new(Vec::new()));
+    let progress_keep: ProgressClosure = Rc::new(RefCell::new(None));
+
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let settle = |outcome: fn(&web_sys::XmlHttpRequest) -> AttemptEnd| {
+            let end = end.clone();
+            let xhr = xhr.clone();
+            let resolve = resolve.clone();
+            Closure::wrap(Box::new(move |_: web_sys::Event| {
+                if end.borrow().is_none() {
+                    *end.borrow_mut() = Some(outcome(&xhr));
+                }
+                let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+            }) as Box<dyn FnMut(web_sys::Event)>)
+        };
+        let on_load = settle(|x| AttemptEnd::Done {
+            status: x.status().unwrap_or(0),
+            body: x.response_text().ok().flatten().unwrap_or_default(),
+            retry_after: x.get_response_header("Retry-After").ok().flatten(),
+        });
+        let on_error = settle(|_| AttemptEnd::Network);
+        let on_abort = settle(|_| AttemptEnd::Aborted);
+        xhr.set_onload(Some(on_load.as_ref().unchecked_ref()));
+        xhr.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        xhr.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+        xhr.set_ontimeout(Some(on_error.as_ref().unchecked_ref()));
+        keep.borrow_mut().extend([on_load, on_error, on_abort]);
+        if let Ok(upload) = xhr.upload() {
+            let on_progress = on_progress.clone();
+            let cb = Closure::wrap(Box::new(move |ev: web_sys::ProgressEvent| {
+                if ev.length_computable() {
+                    on_progress(ev.loaded(), ev.total());
+                }
+            }) as Box<dyn FnMut(web_sys::ProgressEvent)>);
+            upload.set_onprogress(Some(cb.as_ref().unchecked_ref()));
+            *progress_keep.borrow_mut() = Some(cb);
+        }
+    });
+
+    *state.xhr.borrow_mut() = Some(xhr.clone());
+    // `abort()` between the cancelled-check in the caller and here would find
+    // no request to stop: check once more now that it is registered.
+    if state.cancelled.get() {
+        *state.xhr.borrow_mut() = None;
+        return Ok(AttemptEnd::Aborted);
+    }
+    // The body is the File itself: the browser streams it from disk.
+    let sent = xhr.send_with_opt_blob(Some(file));
+    let result = match sent {
+        Ok(()) => {
+            let _ = JsFuture::from(promise).await;
+            Ok(end.borrow_mut().take().unwrap_or(AttemptEnd::Network))
+        }
+        Err(e) => Err(js(e)),
+    };
+
+    // The request is settled: detach the handlers, then drop the closures.
+    xhr.set_onload(None);
+    xhr.set_onerror(None);
+    xhr.set_onabort(None);
+    xhr.set_ontimeout(None);
+    if let Ok(upload) = xhr.upload() {
+        upload.set_onprogress(None);
+    }
+    *state.xhr.borrow_mut() = None;
+    keep.borrow_mut().clear();
+    *progress_keep.borrow_mut() = None;
+    result
+}
+
+/// PUT `file` to `url` by XHR with a NIP-98 token and progress reporting.
+///
+/// Returns a handle to cancel it and the future that performs the upload; the
+/// future does nothing until polled. `on_progress(loaded, total)` is called
+/// with byte counts while the body is sent.
+///
+/// The payload hash is the file's SHA-256 from `crypto.subtle.digest`
+/// ([`sha256_file_hex`]) and the body is the `File` itself, so a 40 MiB video
+/// is never copied into wasm memory. The token is signed after the hash and
+/// immediately before the request; a retry (one, after a 503) signs a fresh
+/// token, because the worker's replay guard refuses a repeated one.
+///
+/// On success the value is `url`: the worker answers `{"status":"ok"}`
+/// without a location.
+pub fn upload_file_xhr(
+    file: &web_sys::File,
+    url: &str,
+    content_type: &str,
+    kind: AttachmentKind,
+    signer: std::rc::Rc<dyn nostr_bbs_core::signer::Signer>,
+    on_progress: impl Fn(f64, f64) + 'static,
+) -> (
+    UploadHandle,
+    impl std::future::Future<Output = Result<String, UploadError>>,
+) {
+    let state = std::rc::Rc::new(UploadState {
+        cancelled: std::cell::Cell::new(false),
+        xhr: std::cell::RefCell::new(None),
+    });
+    let handle = UploadHandle {
+        state: state.clone(),
+    };
+    let file = file.clone();
+    let url = url.to_string();
+    let content_type = content_type.to_string();
+    let on_progress: std::rc::Rc<dyn Fn(f64, f64)> = std::rc::Rc::new(on_progress);
+    let fut = async move {
+        let failed = |m: String| UploadError::Failed(m);
+        let hash = sha256_file_hex(&file).await.map_err(failed)?;
+        let mut attempt = 0;
+        loop {
+            if state.cancelled.get() {
+                return Err(UploadError::Cancelled);
+            }
+            let token = crate::auth::nip98::create_nip98_token_with_signer_hash(
+                signer.as_ref(),
+                &url,
+                "PUT",
+                Some(&hash),
+            )
+            .await
+            .map_err(|e| failed(format!("Could not sign the upload: {e}")))?;
+            if state.cancelled.get() {
+                return Err(UploadError::Cancelled);
+            }
+            let end = xhr_attempt(
+                &file,
+                &url,
+                &content_type,
+                &format!("Nostr {token}"),
+                &state,
+                &on_progress,
+            )
+            .await
+            .map_err(|e| {
+                web_sys::console::error_1(&e.clone().into());
+                failed("Could not start the upload.".to_string())
+            })?;
+            match end {
+                AttemptEnd::Aborted => return Err(UploadError::Cancelled),
+                AttemptEnd::Network => {
+                    return Err(failed(
+                        "Could not reach the media server. Check your connection.".into(),
+                    ))
+                }
+                AttemptEnd::Done { status, .. } if (200..300).contains(&status) => {
+                    return Ok(url);
+                }
+                AttemptEnd::Done {
+                    status: 503,
+                    retry_after,
+                    ..
+                } if attempt == 0 => {
+                    attempt += 1;
+                    sleep_ms((retry_delay_secs(retry_after.as_deref()) * 1000) as i32).await;
+                }
+                AttemptEnd::Done { status, body, .. } => {
+                    return Err(failed(upload_error_message(status, &body, kind)));
+                }
+            }
+        }
+    };
+    (handle, fut)
+}
+
 /// Upload both a compressed image and its thumbnail via `Signer`, returning (image_url, thumb_url).
 ///
 /// Both go to the container `target` names: `media/public` for DMs and
@@ -247,6 +616,13 @@ fn encode_path_segment(segment: &str) -> String {
 /// trimmed and capped at 48 characters (`image` when nothing is left), and
 /// the extension lower-cased and reduced to alphanumerics.
 pub fn pod_object_name(filename: &str, stamp: &str) -> String {
+    pod_object_name_with_default(filename, stamp, "image")
+}
+
+/// [`pod_object_name`] with a caller-chosen stem for a name that folds to
+/// nothing (`video` and `book` for attachments, see
+/// [`attachment_object_name`]).
+pub fn pod_object_name_with_default(filename: &str, stamp: &str, default_stem: &str) -> String {
     let (stem, ext) = match filename.rsplit_once('.') {
         Some((s, e)) if !e.is_empty() => (s, Some(e)),
         _ => (filename, None),
@@ -268,7 +644,7 @@ pub fn pod_object_name(filename: &str, stamp: &str) -> String {
         .take(48)
         .collect();
     let stem = if stem.is_empty() {
-        "image".to_string()
+        default_stem.to_string()
     } else {
         stem
     };
@@ -350,6 +726,75 @@ mod object_name_tests {
         let b = pod_object_name("image.png", "11");
         assert_ne!(a, b);
         assert_eq!(thumb_filename(&a), "10-image_thumb.png");
+    }
+
+    #[test]
+    fn attachments_default_to_video_and_book_stems() {
+        use super::attachment_object_name;
+        use crate::utils::attachment::{kind_for_filename, parse_name};
+        let v = |n: &str| {
+            attachment_object_name(n, "1700000000000-00af", kind_for_filename(n).unwrap())
+        };
+        assert_eq!(v(".mp4"), "1700000000000-00af-video.mp4");
+        assert_eq!(v("😀.MOV"), "1700000000000-00af-video.mov");
+        assert_eq!(v(".epub"), "1700000000000-00af-book.epub");
+        assert_eq!(v("…….EPUB"), "1700000000000-00af-book.epub");
+        // A real name keeps its stem, and the result is a name the worker accepts.
+        assert_eq!(v("My Trip (1).m4v"), "1700000000000-00af-My-Trip-1.m4v");
+        for n in [
+            "a.mp4",
+            "My Trip (1).m4v",
+            "x.webm",
+            "War and Peace.epub",
+            ".mov",
+        ] {
+            assert!(parse_name(&v(n)).is_some(), "{n} -> {}", v(n));
+        }
+        // Images keep `image`.
+        assert_eq!(pod_object_name(".png", "7"), "7-image.png");
+    }
+
+    #[test]
+    fn upload_errors_read_as_the_design_says() {
+        use super::{retry_delay_secs, upload_error_message};
+        use crate::utils::attachment::kind_for_filename;
+        let video = kind_for_filename("a.mp4").unwrap();
+        let book = kind_for_filename("a.epub").unwrap();
+        let too_large = r#"{"error":"x","reason":"too_large"}"#;
+        assert_eq!(
+            upload_error_message(413, too_large, video),
+            "Videos can be up to 40 MB."
+        );
+        assert_eq!(
+            upload_error_message(413, too_large, book),
+            "EPUB files can be up to 20 MB."
+        );
+        // A quota 413 carries no reason.
+        assert_eq!(
+            upload_error_message(413, r#"{"error":"Quota exceeded"}"#, video),
+            "Your storage is full."
+        );
+        assert_eq!(upload_error_message(413, "", book), "Your storage is full.");
+        assert_eq!(
+            upload_error_message(415, r#"{"reason":"media_type_disabled"}"#, video),
+            "Video and EPUB uploads are switched off for now."
+        );
+        assert!(
+            upload_error_message(415, r#"{"reason":"content_mismatch"}"#, book).contains("EPUB")
+        );
+        assert!(upload_error_message(415, "not json", video).contains("video"));
+        assert!(
+            upload_error_message(400, r#"{"reason":"bad_object_name"}"#, video).contains("clock")
+        );
+        assert_eq!(
+            upload_error_message(500, "", video),
+            "Upload failed (HTTP 500)."
+        );
+        assert_eq!(retry_delay_secs(None), 2);
+        assert_eq!(retry_delay_secs(Some("3")), 3);
+        assert_eq!(retry_delay_secs(Some("999")), 10);
+        assert_eq!(retry_delay_secs(Some("0")), 2);
+        assert_eq!(retry_delay_secs(Some("soon")), 2);
     }
 
     #[test]
