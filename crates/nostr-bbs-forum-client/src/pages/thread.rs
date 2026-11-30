@@ -1964,11 +1964,19 @@ fn PostBody(
 ) -> impl IntoView {
     let urls = extract_urls(&content);
     let (media_urls, link_urls): (Vec<_>, Vec<_>) = urls.into_iter().partition(|u| is_media_url(u));
-    // A zone-encrypted post gets a card only for a site on the preview
+    // A post in an encrypted zone gets a card only for a site on the preview
     // allow-list (ADR-2016, 2026-11-30): fetching one hands the URL to the
-    // preview worker, outside the zone. The `zk` tag survives decryption, so
-    // the post's own tags say whether it was sealed.
-    let zone_encrypted = tags.as_deref().is_some_and(crate::zone_crypto::has_zk_tag);
+    // preview worker, outside the zone. Judged by the zone (the route's
+    // `:category`) as well as the post's own `zk` tag, so a plaintext post in
+    // an encrypted zone is gated too.
+    let in_encrypted_zone = leptos_router::hooks::use_params_map()
+        .with_untracked(|p| p.get("category"))
+        .map_or_else(
+            || crate::components::link_preview::category_in_encrypted_zone(""),
+            |c| crate::components::link_preview::category_in_encrypted_zone(&c),
+        );
+    let zone_encrypted =
+        in_encrypted_zone || tags.as_deref().is_some_and(crate::zone_crypto::has_zk_tag);
     let first_link = crate::components::link_preview::card_link(link_urls, zone_encrypted);
     // Hide embedded media URLs from the visible text — the embed below (with its
     // own hover "open full" icon) is the representation.

@@ -84,10 +84,13 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
     // A zone-encrypted message gets a card only for a site on the preview
     // allow-list (ADR-2016, 2026-11-30): fetching one hands the URL to the
     // preview worker, outside the zone.
-    let zone_encrypted = crate::zone_crypto::store::try_use_zone_key_store().is_some_and(|s| {
-        s.encrypted_ids
-            .with_untracked(|ids| ids.contains(&event_id))
-    });
+    // Judged by the channel's zone as well as by decryption, so a plaintext
+    // message in an encrypted zone is gated too.
+    let zone_encrypted = crate::components::link_preview::channel_in_encrypted_zone(&channel_id)
+        || crate::zone_crypto::store::try_use_zone_key_store().is_some_and(|s| {
+            s.encrypted_ids
+                .with_untracked(|ids| ids.contains(&event_id))
+        });
     let first_link_url = crate::components::link_preview::card_link(link_urls, zone_encrypted);
     // Hide embedded media URLs from the visible text — the embed below carries
     // its own hover "open full" affordance, so the bare URL is just noise.

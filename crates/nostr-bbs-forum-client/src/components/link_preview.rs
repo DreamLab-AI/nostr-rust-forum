@@ -154,6 +154,48 @@ pub(crate) fn card_link(links: Vec<String>, zone_encrypted: bool) -> Option<Stri
     card_link_with(links, true, allowed.as_deref())
 }
 
+/// Whether posts shown under the zone route segment `category` (the thread
+/// page's `:category`) are in an end-to-end encrypted zone. Judged by the
+/// zone, not the post: a plaintext post in an encrypted zone (for example one
+/// imported before the zone was sealed) is gated too. With encryption on, a
+/// route that names no known zone counts as encrypted, so the gate fails closed.
+pub(crate) fn category_in_encrypted_zone(category: &str) -> bool {
+    let zones = crate::stores::zones::load_zones();
+    zone_gate(
+        crate::zone_crypto::encryption_enabled(),
+        crate::stores::zones::resolve_zone_param(category, &zones).map(|z| z.encrypted),
+    )
+}
+
+/// Whether messages in channel `channel_id` are in an end-to-end encrypted
+/// zone, by the channel's section. As [`category_in_encrypted_zone`], an
+/// unknown channel or section counts as encrypted while encryption is on.
+pub(crate) fn channel_in_encrypted_zone(channel_id: &str) -> bool {
+    if !crate::zone_crypto::encryption_enabled() {
+        return false;
+    }
+    let section = use_context::<crate::stores::channels::ChannelStore>().and_then(|store| {
+        store.channels.with_untracked(|cs| {
+            cs.iter()
+                .find(|c| c.id == channel_id)
+                .map(|c| c.section.clone())
+        })
+    });
+    let zones = crate::stores::zones::load_zones();
+    let flag = section
+        .as_deref()
+        .and_then(|s| crate::stores::zones::section_to_zone(s, &zones))
+        .and_then(|zid| zones.iter().find(|z| z.id == zid).map(|z| z.encrypted));
+    zone_gate(true, flag)
+}
+
+/// The zone rule both checks share (unit-tested): nothing is encrypted with
+/// the master gate off; otherwise the zone's own flag, and an unknown zone
+/// counts as encrypted.
+fn zone_gate(encryption_on: bool, zone_encrypted: Option<bool>) -> bool {
+    encryption_on && zone_encrypted.unwrap_or(true)
+}
+
 /// [`card_link`] with the allow-list passed in (unit-tested).
 fn card_link_with(
     links: Vec<String>,
@@ -540,6 +582,15 @@ mod tests {
         assert!(!ok("https://youtube.com:8443/watch"));
         assert!(!ok("https://127.0.0.1/"));
         assert!(!ok("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn the_zone_decides_and_an_unknown_zone_counts_as_encrypted() {
+        assert!(zone_gate(true, Some(true)));
+        assert!(!zone_gate(true, Some(false)));
+        assert!(zone_gate(true, None));
+        assert!(!zone_gate(false, Some(true)));
+        assert!(!zone_gate(false, None));
     }
 
     #[test]

@@ -25,7 +25,9 @@ end-to-end encrypted zone now gets a link card when its site is on the preview a
 `window.__ENV__.PREVIEW_ALLOWED_HOSTS` before any request, using the worker's matching rules, so a link to an unlisted
 site never reaches the preview worker. A URL with credentials, a port or an IP literal never passes. Without the list
 there are no cards in encrypted zones. Both render paths, `pages/thread.rs` and `components/message_bubble.rs`, go through
-`link_preview::card_link`.
+`link_preview::card_link`. The gate now goes by the zone as well as the post. Until now a plaintext post in an encrypted zone
+(one imported before the zone was sealed, for instance) sent its link to the worker whatever the site. With encryption on, an
+unknown zone counts as encrypted.
 
 A card's image still loads from the third-party site in the viewer's browser. Deployments must add
 `PREVIEW_ALLOWED_HOSTS` to the forum client's `window.__ENV__`, or encrypted zones stay without cards.

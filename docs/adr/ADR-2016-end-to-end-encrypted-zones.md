@@ -245,5 +245,11 @@ refuses), so a video link (`watch`, `shorts`, `live`, `youtu.be`) gets its card 
 `oembed::fetch_youtube_card` in the preview worker. `watch` and `youtu.be` links still show as an embedded player, as
 before. The new card serves `shorts`, `live` and other links that fall through to a card.
 
-**Both render paths use the gate:** `pages/thread.rs` (`PostBody`, judged by the `zk` tag) and
-`components/message_bubble.rs` (judged by the zone key store's `encrypted_ids`). The retro BBS client draws no link cards.
+**Both render paths use the gate, judged by the zone.** A post is gated when its zone is encrypted
+(`pages/thread.rs` `PostBody` by the route's `:category`, `components/message_bubble.rs` by the channel's section) or
+when the post itself was sealed (`zk` tag, `encrypted_ids`). With encryption on, an unknown zone counts as encrypted. The
+retro BBS client draws no link cards.
+
+**This closes an earlier leak.** Before this change the gate looked only at the post. A plaintext post in an encrypted zone,
+such as one imported before the zone was sealed, therefore had its link sent to the worker whatever its site: a member's
+console on 2026-11-30 shows a theverge.com request from Minimoonoir. A staged run of the post-only gate reproduced it.
