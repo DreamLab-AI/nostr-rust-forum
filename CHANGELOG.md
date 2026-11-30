@@ -18,6 +18,19 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Forum client: post cards and the reaction bar read their own state with `try_*` (hardening; root cause not confirmed)
+
+Follow-up to the entry below, for the same three-panic report. That change covered values the thread page owns; this
+one covers values a post card owns. Cards are keyed by content, so an edit, a decrypt or a new child reply disposes
+and rebuilds a card while the page stays up, and the card's nested closures stay subscribed to app-level stores (the
+reaction aggregate, thread subscriptions, the profile cache) for a task hop longer. A store write in that window
+re-ran them against the disposed card. With an extension signer each decrypt lands as its own store write, which is
+the likely reason the report came from a NIP-07 user; that is an inference from the code, not something observed.
+Changed to `try_*`: `ReactionBar` (`reactions`, `reactors`, the "who reacted" and picker flags, the emoji draft), the
+thread cards' `is_author`, `can_delete`, `is_editing`, `engaged`, `is_own` and the Subscribe button's `pressed`, and
+the display-name reads in `KeyName`, mentions, the tip button and message bubbles. A source test
+(`a_post_card_never_reads_its_own_values_with_a_panicking_read`) keeps the card and reaction-bar reads on `try_*`. The
+panic was not reproduced before or after, so this is not confirmed as the fix.
 ### Link cards in encrypted zones for allow-listed sites; YouTube cards via oEmbed
 
 Operator decision, recorded in [ADR-2016](docs/adr/ADR-2016-end-to-end-encrypted-zones.md) (2026-11-30). A post in an

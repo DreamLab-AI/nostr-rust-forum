@@ -77,7 +77,7 @@ pub fn UserDisplay(
                 on:click=move |_| open.update(|o| *o = !*o)
             >
                 <Avatar pubkey=pk_avatar size=size />
-                <span class=name_cls>{move || display_name.get()}</span>
+                <span class=name_cls>{move || display_name.try_get().unwrap_or_default()}</span>
             </button>
             // The trigger opens the popover; while the name is still the
             // abridged key, a copy glyph sits beside it.

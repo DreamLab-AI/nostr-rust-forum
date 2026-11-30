@@ -214,7 +214,7 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
                         class="font-semibold text-sm text-amber-400 cursor-pointer hover:text-amber-300 transition-colors"
                         on:click=on_name_click
                     >
-                        {move || display_name.get()}
+                        {move || display_name.try_get().unwrap_or_default()}
                     </span>
                     // The name opens the profile; while it is still the
                     // abridged key, a copy glyph sits beside it.

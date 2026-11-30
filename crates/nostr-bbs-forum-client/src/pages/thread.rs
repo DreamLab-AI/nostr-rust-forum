@@ -2018,10 +2018,11 @@ fn EditControls(
     editing_id: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let pid = post_id.clone();
-    let is_author = Signal::derive(move || is_own_post(&my_pubkey.get(), &post_pubkey));
+    let is_author =
+        Signal::derive(move || is_own_post(&my_pubkey.try_get().unwrap_or_default(), &post_pubkey));
     let pid_click = pid.clone();
     move || {
-        if !is_author.get() {
+        if !is_author.try_get().unwrap_or_default() {
             return None;
         }
         let pid = pid_click.clone();
@@ -2055,8 +2056,9 @@ fn DeleteControls(
     is_admin: Signal<bool>,
     on_delete: Callback<String>,
 ) -> impl IntoView {
-    let can_delete =
-        Signal::derive(move || is_admin.get() || is_own_post(&my_pubkey.get(), &post_pubkey));
+    let can_delete = Signal::derive(move || {
+        is_admin.get() || is_own_post(&my_pubkey.try_get().unwrap_or_default(), &post_pubkey)
+    });
     let show_confirm = RwSignal::new(false);
     let pid = StoredValue::new(post_id);
     let on_confirm = Callback::new(move |()| on_delete.run(pid.get_value()));
@@ -2075,7 +2077,7 @@ fn DeleteControls(
     };
 
     view! {
-        <Show when=move || can_delete.get()>
+        <Show when=move || can_delete.try_get().unwrap_or_default()>
             <button
                 class="ml-auto opacity-60 hover:opacity-100 text-xs text-gray-500 hover:text-red-400 transition-colors flex items-center gap-1"
                 title="Delete post"
@@ -2192,18 +2194,18 @@ fn TopicSubscribeButton() -> impl IntoView {
                 <button
                     type="button"
                     class=move || {
-                        if pressed.get() {
+                        if pressed.try_get().unwrap_or_default() {
                             "inline-flex items-center justify-center w-full h-8 px-3 rounded-md text-xs font-medium border border-amber-400/60 text-amber-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                         } else {
                             "inline-flex items-center justify-center w-full h-8 px-3 rounded-md text-xs font-medium border border-gray-600 text-gray-300 hover:text-amber-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                         }
                     }
-                    aria-pressed=move || if pressed.get() { "true" } else { "false" }
-                    aria-label=move || toggle_label(pressed.get())
-                    title=move || toggle_label(pressed.get())
+                    aria-pressed=move || if pressed.try_get().unwrap_or_default() { "true" } else { "false" }
+                    aria-label=move || toggle_label(pressed.try_get().unwrap_or_default())
+                    title=move || toggle_label(pressed.try_get().unwrap_or_default())
                     on:click=move |_| ctx.toggle_subscription()
                 >
-                    {move || if pressed.get() { "Subscribed" } else { "Subscribe" }}
+                    {move || if pressed.try_get().unwrap_or_default() { "Subscribed" } else { "Subscribe" }}
                 </button>
             </Show>
         }
@@ -2325,7 +2327,7 @@ fn RootPost(
                         </div>
                     </div>
                     <Show
-                        when=move || is_editing.get()
+                        when=move || is_editing.try_get().unwrap_or_default()
                         fallback={
                             let content = content.clone();
                             let tags = tags.clone();
@@ -2418,9 +2420,15 @@ fn ReplyCard(
     // that never fires `mouseenter`.
     let engaged = RwSignal::new(false);
     let own_pubkey = post_pubkey.clone();
-    let is_own = Signal::derive(move || is_own_post(&my_pubkey.get(), &own_pubkey));
-    let controls_shown =
-        move || reply_controls_shown(engaged.get(), is_editing.get(), is_own.get());
+    let is_own =
+        Signal::derive(move || is_own_post(&my_pubkey.try_get().unwrap_or_default(), &own_pubkey));
+    let controls_shown = move || {
+        reply_controls_shown(
+            engaged.try_get().unwrap_or_default(),
+            is_editing.try_get().unwrap_or_default(),
+            is_own.try_get().unwrap_or_default(),
+        )
+    };
     let edit_post_id = post_id.clone();
     let edit_post_pubkey = post_pubkey.clone();
     let delete_post_id = post_id.clone();
@@ -2502,7 +2510,7 @@ fn ReplyCard(
                         }
                     })}
                     <Show
-                        when=move || is_editing.get()
+                        when=move || is_editing.try_get().unwrap_or_default()
                         fallback={
                             let content = content.clone();
                             let tags = tags.clone();
@@ -2787,6 +2795,62 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "panicking reads of page-owned values in the view: {offenders:?}"
+        );
+    }
+
+    /// A post card's own reactive values (and the reaction bar's) are read only
+    /// through `try_*` as well. Cards are keyed by content, so an edit, a
+    /// decrypt or a new child reply disposes and rebuilds a card on a live
+    /// page; its nested closures stay subscribed to app-level stores
+    /// (reactions, thread subscriptions, the profile cache) for a task hop
+    /// longer, and a store write in that window re-runs them against the
+    /// disposed card. Same panic, same frozen client, as the page-level case.
+    #[test]
+    fn a_post_card_never_reads_its_own_values_with_a_panicking_read() {
+        let flatten =
+            |src: &str| -> String { src.chars().filter(|c| !c.is_whitespace()).collect() };
+        let thread = flatten(include_str!("thread.rs"));
+        let bar = flatten(include_str!("../components/reaction_bar.rs"));
+        let checks: [(&str, &String, &[&str]); 2] = [
+            (
+                "thread.rs",
+                &thread,
+                &[
+                    "is_author",
+                    "can_delete",
+                    "pressed",
+                    "is_editing",
+                    "engaged",
+                    "is_own",
+                ],
+            ),
+            (
+                "reaction_bar.rs",
+                &bar,
+                &[
+                    "reactions",
+                    "reactors",
+                    "who_open",
+                    "show_picker",
+                    "emoji_draft",
+                ],
+            ),
+        ];
+        let mut offenders = Vec::new();
+        for (file, flat, handles) in checks {
+            for h in handles {
+                for (i, _) in flat.match_indices(&[h, ".get()"].concat()) {
+                    // A longer identifier ending in the handle is another value.
+                    let before = flat[..i].chars().next_back();
+                    if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        offenders.push(format!("{file}: {h}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "panicking reads of card-owned values: {offenders:?}"
         );
     }
 
