@@ -140,20 +140,19 @@ thread_local! {
     static NIP98_NONCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Build an unsigned NIP-98 event, sign it through the supplied [`Signer`],
-/// and return the base64-encoded `Authorization: Nostr <token>` payload.
+/// Build the unsigned NIP-98 event for `url` and `method`: `u`, `method` and a
+/// uniqueness `nonce` tag, plus a `payload` tag when `payload_hex` is given.
 ///
-/// Mirrors `nostr_bbs_core::nip98::create_token_at` but routes the signing
-/// step through the Signer trait so non-PRF backends (NIP-07, hardware) can
-/// participate.
-pub async fn create_nip98_token_with_signer(
-    signer: &dyn Signer,
+/// Pure (the clock and nonce are arguments), so the bytes and hash variants of
+/// the token functions are testable to produce the same event.
+pub(crate) fn build_unsigned_nip98(
+    pubkey: &str,
     url: &str,
     method: &str,
-    body: Option<&[u8]>,
-) -> Result<String, Nip98ClientError> {
-    let now_secs = (Date::now() / 1000.0) as u64;
-
+    payload_hex: Option<&str>,
+    now_secs: u64,
+    nonce: &str,
+) -> UnsignedEvent {
     let mut tags = vec![
         vec!["u".to_string(), url.to_string()],
         vec!["method".to_string(), method.to_string()],
@@ -165,27 +164,78 @@ pub async fn create_nip98_token_with_signer(
     // guard 401s the duplicate, blanking the data until a manual refresh. A
     // per-call nonce makes each token's id unique; extra tags are ignored by
     // NIP-98 validators (they only read `u`, `method`, and `payload`).
+    tags.push(vec!["nonce".to_string(), nonce.to_string()]);
+    if let Some(hex) = payload_hex {
+        tags.push(vec!["payload".to_string(), hex.to_string()]);
+    }
+    UnsignedEvent {
+        pubkey: pubkey.to_string(),
+        created_at: now_secs,
+        kind: HTTP_AUTH_KIND,
+        tags,
+        content: String::new(),
+    }
+}
+
+/// Lower-case hex SHA-256 of `bytes` (the NIP-98 `payload` tag value).
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Whether `s` is a SHA-256 digest as lower-case hex (64 characters).
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Build an unsigned NIP-98 event, sign it through the supplied [`Signer`],
+/// and return the base64-encoded `Authorization: Nostr <token>` payload.
+///
+/// Mirrors `nostr_bbs_core::nip98::create_token_at` but routes the signing
+/// step through the Signer trait so non-PRF backends (NIP-07, hardware) can
+/// participate. The `payload` tag is the SHA-256 of `body` when one is given.
+pub async fn create_nip98_token_with_signer(
+    signer: &dyn Signer,
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+) -> Result<String, Nip98ClientError> {
+    let payload_hex = body.map(sha256_hex);
+    create_nip98_token_with_signer_hash(signer, url, method, payload_hex.as_deref()).await
+}
+
+/// [`create_nip98_token_with_signer`] for a body that is already hashed: the
+/// caller passes the lower-case hex SHA-256 of the body (or `None` for none).
+///
+/// A large upload is hashed by the browser (`crypto.subtle.digest`) so its
+/// bytes never enter the wasm heap. A value that is not 64 lower-case hex
+/// characters is refused rather than signed.
+pub async fn create_nip98_token_with_signer_hash(
+    signer: &dyn Signer,
+    url: &str,
+    method: &str,
+    payload_hex: Option<&str>,
+) -> Result<String, Nip98ClientError> {
+    if let Some(hex) = payload_hex {
+        if !is_sha256_hex(hex) {
+            return Err(Nip98ClientError::TokenCreation(
+                "payload hash is not 64 lower-case hex characters".into(),
+            ));
+        }
+    }
+    let now_secs = (Date::now() / 1000.0) as u64;
     let nonce = NIP98_NONCE.with(|c| {
         let v = c.get().wrapping_add(1);
         c.set(v);
         v
     });
-    tags.push(vec![
-        "nonce".to_string(),
-        format!("{}-{}", Date::now() as u64, nonce),
-    ]);
-    if let Some(body_bytes) = body {
-        let hash = Sha256::digest(body_bytes);
-        tags.push(vec!["payload".to_string(), hex::encode(hash)]);
-    }
-
-    let unsigned = UnsignedEvent {
-        pubkey: signer.public_key().to_string(),
-        created_at: now_secs,
-        kind: HTTP_AUTH_KIND,
-        tags,
-        content: String::new(),
-    };
+    let unsigned = build_unsigned_nip98(
+        signer.public_key(),
+        url,
+        method,
+        payload_hex,
+        now_secs,
+        &format!("{}-{}", Date::now() as u64, nonce),
+    );
 
     let signed = signer
         .sign_event(unsigned)
@@ -305,4 +355,62 @@ pub async fn fetch_with_nip98_get_signer(
 
     text.as_string()
         .ok_or_else(|| Nip98ClientError::Fetch("Response body not a string".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PK: &str = "75876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
+    const URL: &str = "https://pod.example/pods/x/media/zones/z/1-0000-a.mp4";
+
+    /// Two signed tokens never match byte for byte (`created_at`, the nonce and
+    /// the Schnorr signature all vary), so "the same token" is the same
+    /// unsigned event: the bytes variant hashes with [`sha256_hex`] and then
+    /// takes the hash variant's path, so an event built from the digest of the
+    /// bytes equals one built from the literal published digest.
+    #[test]
+    fn hash_variant_builds_the_event_the_bytes_variant_does() {
+        // FIPS 180-2 test vector: SHA-256("abc").
+        let published = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256_hex(b"abc"), published);
+        let via_bytes = build_unsigned_nip98(
+            PK,
+            URL,
+            "PUT",
+            Some(&sha256_hex(b"abc")),
+            1_700_000_000,
+            "n-1",
+        );
+        let via_hash = build_unsigned_nip98(PK, URL, "PUT", Some(published), 1_700_000_000, "n-1");
+        assert_eq!(
+            serde_json::to_string(&via_bytes).unwrap(),
+            serde_json::to_string(&via_hash).unwrap()
+        );
+        assert!(via_hash
+            .tags
+            .iter()
+            .any(|t| t == &vec!["payload".to_string(), published.to_string()]));
+    }
+
+    #[test]
+    fn payload_tag_is_present_only_with_a_hash() {
+        let with = build_unsigned_nip98(PK, URL, "PUT", Some(&"ab".repeat(32)), 1, "n");
+        let without = build_unsigned_nip98(PK, URL, "GET", None, 1, "n");
+        assert!(with.tags.iter().any(|t| t[0] == "payload"));
+        assert!(!without.tags.iter().any(|t| t[0] == "payload"));
+        assert_eq!(with.kind, 27235);
+        assert_eq!(with.tags[0], vec!["u", URL]);
+        assert_eq!(with.tags[1], vec!["method", "PUT"]);
+        assert_eq!(with.content, "");
+    }
+
+    #[test]
+    fn only_lower_case_sha256_hex_is_signed() {
+        assert!(is_sha256_hex(&"0f".repeat(32)));
+        assert!(!is_sha256_hex(&"0F".repeat(32)));
+        assert!(!is_sha256_hex(&"0f".repeat(31)));
+        assert!(!is_sha256_hex(&"zz".repeat(32)));
+        assert!(!is_sha256_hex(""));
+    }
 }

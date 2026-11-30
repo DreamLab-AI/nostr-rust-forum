@@ -123,6 +123,12 @@ web-sys = { workspace = true, features = [
     "HtmlMediaElement",
     "HtmlVideoElement",
     "ImageData",
+    "XmlHttpRequest",
+    "XmlHttpRequestUpload",
+    "XmlHttpRequestEventTarget",
+    "ProgressEvent",
+    "HtmlAnchorElement",
+    "MediaError",
 ] }
 gloo = { workspace = true }
 futures-util = { workspace = true }
