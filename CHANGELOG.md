@@ -18,6 +18,15 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Poker: group no-limit at the practice table, opted in per deployment
+
+`[poker.group] practice = true` (with `max_seats`, 3 to 9, default 6) adds "No-limit, N seats" to the practice tab: you
+and a house bot in every other seat, the bet sized with a slider, a number field and quick sizes (min, half pot, pot, all
+in), and positions shown as BTN, SB and BB. It is for practice chips only, shown flat (the 3D table seats two), and not
+coached. This is the forum client only: the BBS poker door stays heads-up. Omit the section and nothing changes: `POKER_CONFIG` stays byte-for-byte as before. Money tables stay heads-up
+limit. `tests/multiway.rs` holds the Rust engine to the JavaScript on 120 recorded 3 to 9 seat no-limit hands with side
+pots. Decision: [ADR-2041](docs/adr/ADR-2041-group-no-limit-tables-opted-into-per-deployment.md).
+
 ### Relay: `WRITES_CLOSED` retires a relay without losing its history
 
 Set the relay worker var `WRITES_CLOSED` to a short message (for example where the new relay is) and every `EVENT` is

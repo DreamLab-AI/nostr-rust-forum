@@ -1,8 +1,12 @@
-//! `/table`: the poker table — heads-up fixed-limit hold'em.
+//! `/table`: the poker table — heads-up fixed-limit hold'em, and, where the
+//! operator opted in, group no-limit hold'em at the practice table.
 //!
 //! Two tables share the page. The **practice table** runs entirely in the
-//! browser for chips that are worth nothing: each hand both stacks reset to
-//! the buy-in, the shuffle is committed before the deal (the page shows
+//! browser for chips that are worth nothing: each hand every stack resets to
+//! the buy-in. It deals heads-up limit against one house bot, or, with
+//! `[poker.group] practice` on (kit ADR-2041), a group no-limit hand of three
+//! to nine seats with a house bot in every seat but the member's, the bet
+//! sized with a slider and quick sizes. Either way the shuffle is committed before the deal (the page shows
 //! SHA-256 of a fresh seed, deals from it, reveals it when the hand ends),
 //! and the bot decides from its own seat's view with randomness derived from
 //! the seed. The **asset tables** ([`crate::poker::live`]) — the DREAM table
@@ -15,12 +19,13 @@
 //! scheduled game links to; one table is open at a time, so one inbox and
 //! one set of keyboard shortcuts are live.
 //!
-//! Either table can be shown in 3D ([`crate::components::table3d`]), a
+//! A heads-up table can be shown in 3D ([`crate::components::table3d`]), a
 //! member's choice kept in the preferences store. The scene renders the same
 //! seat view and log the flat table does; the flat table stays in the page as
 //! the accessible text layer (visually hidden while the scene draws) and as
 //! the fallback wherever the scene cannot start. While the scene is still
-//! showing what just happened, the action buttons wait for it.
+//! showing what just happened, the action buttons wait for it. The scene
+//! lays out two seats, so a group table is always the flat table.
 
 use leptos::ev;
 use leptos::prelude::*;
@@ -47,12 +52,35 @@ use crate::wallet::{chain, use_wallets};
 
 /// The member's seat at the practice table.
 const HERO: u32 = 0;
-/// The house bot's seat at the practice table.
-const BOT: u32 = 1;
 /// How long the bot "thinks", so each turn can be read.
 const BOT_DELAY_MS: i32 = 500;
 /// Hands kept in the history card.
 const HISTORY_LEN: usize = 20;
+
+/// The practice table's game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// Heads-up fixed-limit against one house bot.
+    HeadsUp,
+    /// No-limit with this many seats, the member's included, a house bot in
+    /// every other.
+    Group(u32),
+}
+
+impl Format {
+    /// Seats dealt.
+    fn seats(self) -> u32 {
+        match self {
+            Self::HeadsUp => 2,
+            Self::Group(n) => n,
+        }
+    }
+
+    /// Whether bets come in fixed sizes.
+    fn limit(self) -> bool {
+        self == Self::HeadsUp
+    }
+}
 
 /// Which table is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,7 +331,7 @@ fn seat_panel(
     let Some(s) = v.seats.get(seat as usize).cloned() else {
         return ().into_any();
     };
-    let position = if seat == v.button { "SB" } else { "BB" };
+    let position = poker::position_of(v, seat);
     let dealer = seat == v.button;
     let to_act = v.phase == "act" && v.to_act == seat as i32;
     let ring = if to_act {
@@ -331,7 +359,9 @@ fn seat_panel(
             <div class="min-w-0 space-y-1">
                 <div class="flex items-center gap-2 flex-wrap">
                     <span class="font-semibold text-white truncate">{label}</span>
-                    <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gray-700 text-gray-200">{position}</span>
+                    {position.map(|p| view! {
+                        <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gray-700 text-gray-200">{p}</span>
+                    })}
                     {dealer.then(|| view! {
                         <span class="text-[10px] font-bold w-5 h-5 inline-flex items-center justify-center rounded-full bg-white text-gray-900" title="Dealer button">"D"</span>
                     })}
@@ -409,6 +439,119 @@ fn action_bar(
             {button(Choice::Fold, "1", "col-start-1 bg-gray-700 hover:bg-gray-600 text-gray-100")}
             {button(Choice::Passive, "2", "col-start-2 bg-gray-600 hover:bg-gray-500 text-white")}
             {button(Choice::Aggressive, "3", "col-start-3 bg-amber-500 hover:bg-amber-400 text-gray-900")}
+        </div>
+    }
+    .into_any()
+}
+
+/// The no-limit action bar: fold, check or call, and a bet or raise to the
+/// total chosen with the slider, the number field or a quick size. The total
+/// is held to the legal range on every change, so the button always names an
+/// action the engine accepts.
+fn no_limit_bar(
+    l: Option<Legal>,
+    pot: u64,
+    raise_to: RwSignal<u64>,
+    waiting: bool,
+    busy: bool,
+    on_act: impl Fn(Choice) + Copy + 'static,
+    on_raise: impl Fn() + Copy + 'static,
+) -> AnyView {
+    let Some(l) = l else {
+        return view! {
+            <p class="text-sm text-gray-500 text-center py-2">
+                {if waiting { "Waiting for the other seats…" } else { "" }}
+            </p>
+        }
+        .into_any();
+    };
+    let open = poker::raise_action(&l, l.min_raise_to).is_some();
+    let (min_to, max_to) = (l.min_raise_to, l.max_raise_to);
+    let set_to = move |v: u64| raise_to.set(v.clamp(min_to, max_to));
+    let presets = poker::raise_presets(&l, pot);
+    let fold = poker::choice_label(&l, Choice::Fold);
+    let passive = poker::choice_label(&l, Choice::Passive);
+    let l_label = l.clone();
+    let raise_label = move || poker::raise_label(&l_label, raise_to.get()).unwrap_or_default();
+    view! {
+        <div class="space-y-2">
+            <div class="grid grid-cols-3 gap-2">
+                {fold.map(|label| view! {
+                    <button
+                        class="col-start-1 min-h-[44px] px-2 sm:px-4 py-3 rounded-lg font-semibold text-sm leading-tight touch-manipulation transition-colors disabled:opacity-50 disabled:cursor-wait bg-gray-700 hover:bg-gray-600 text-gray-100"
+                        prop:disabled=busy
+                        on:click=move |_| on_act(Choice::Fold)
+                    >
+                        {label}<span class="kbd-hint ml-2 text-[10px] opacity-60 font-mono">"1"</span>
+                    </button>
+                })}
+                {passive.map(|label| view! {
+                    <button
+                        class="col-start-2 min-h-[44px] px-2 sm:px-4 py-3 rounded-lg font-semibold text-sm leading-tight touch-manipulation transition-colors disabled:opacity-50 disabled:cursor-wait bg-gray-600 hover:bg-gray-500 text-white"
+                        prop:disabled=busy
+                        on:click=move |_| on_act(Choice::Passive)
+                    >
+                        {label}<span class="kbd-hint ml-2 text-[10px] opacity-60 font-mono">"2"</span>
+                    </button>
+                })}
+                {open.then(|| view! {
+                    <button
+                        class="col-start-3 min-h-[44px] px-2 sm:px-4 py-3 rounded-lg font-semibold text-sm leading-tight touch-manipulation transition-colors disabled:opacity-50 disabled:cursor-wait bg-amber-500 hover:bg-amber-400 text-gray-900"
+                        prop:disabled=busy
+                        on:click=move |_| on_raise()
+                    >
+                        {raise_label}<span class="kbd-hint ml-2 text-[10px] opacity-60 font-mono">"3"</span>
+                    </button>
+                })}
+            </div>
+            {open.then(|| view! {
+                <div class="rounded-lg bg-gray-800/60 p-2 space-y-2">
+                    <div class="flex items-center gap-2">
+                        <input
+                            type="range"
+                            class="flex-1 accent-amber-500 min-h-[44px]"
+                            min=min_to.to_string()
+                            max=max_to.to_string()
+                            step="1"
+                            aria-label="Bet size"
+                            prop:value=move || raise_to.get().to_string()
+                            on:input=move |ev| {
+                                if let Ok(v) = event_target_value(&ev).parse::<u64>() {
+                                    set_to(v);
+                                }
+                            }
+                        />
+                        <input
+                            type="number"
+                            inputmode="numeric"
+                            class="w-24 bg-gray-900 border border-gray-600 focus:border-amber-500 rounded-lg px-2 py-2 text-white text-sm font-mono focus:outline-none"
+                            min=min_to.to_string()
+                            max=max_to.to_string()
+                            aria-label="Bet or raise to"
+                            prop:value=move || raise_to.get().to_string()
+                            on:change=move |ev| {
+                                if let Ok(v) = event_target_value(&ev).parse::<u64>() {
+                                    set_to(v);
+                                }
+                            }
+                        />
+                    </div>
+                    <div class="flex gap-2 flex-wrap">
+                        {presets.into_iter().map(|(label, to)| view! {
+                            <button
+                                class=move || if raise_to.get() == to {
+                                    "min-h-[36px] px-3 py-1.5 rounded-md text-xs font-semibold bg-amber-500/30 text-amber-200 ring-1 ring-amber-400"
+                                } else {
+                                    "min-h-[36px] px-3 py-1.5 rounded-md text-xs font-semibold bg-gray-700 text-gray-200 hover:bg-gray-600"
+                                }
+                                on:click=move |_| set_to(to)
+                            >
+                                {label}" "<span class="font-mono opacity-70">{to}</span>
+                            </button>
+                        }).collect_view()}
+                    </div>
+                </div>
+            })}
         </div>
     }
     .into_any()
@@ -680,11 +823,19 @@ fn TableSurface(
 fn PracticeTable() -> impl IntoView {
     let config = poker::PokerConfig::load();
     let coach = config.coach();
+    let group_seats = config.group_seats();
     let prefs = use_preferences();
     let stakes = StoredValue::new(config.stakes());
-    let bot: StoredValue<RosterEntry> =
-        StoredValue::new(poker::pick_bot(&poker::roster(), &config.bot_profile));
+    let roster = poker::roster();
+    // Seat 1 is the operator's house bot heads-up; at a group table the
+    // other seats follow it round the roster (`poker::group_bots`).
+    let bots: StoredValue<Vec<RosterEntry>> = StoredValue::new(poker::group_bots(
+        &roster,
+        &config.bot_profile,
+        group_seats.unwrap_or(2).saturating_sub(1) as usize,
+    ));
 
+    let format = RwSignal::new(Format::HeadsUp);
     let stake_idx = RwSignal::new(0usize);
     let hand: RwSignal<Option<HandState>> = RwSignal::new(None);
     let next_seed: RwSignal<Option<String>> = RwSignal::new(poker::fresh_seed());
@@ -695,6 +846,8 @@ fn PracticeTable() -> impl IntoView {
     let session_net = RwSignal::new(0i64);
     let history: RwSignal<Vec<HistoryRow>> = RwSignal::new(Vec::new());
     let next_button = StoredValue::new(HERO);
+    // The no-limit bar's chosen total, reset to the minimum each new turn.
+    let raise_to = RwSignal::new(0u64);
     // Bumped on every state change; a pending bot turn from an older state
     // sees the mismatch and stands down.
     let turn = StoredValue::new(0u64);
@@ -705,6 +858,26 @@ fn PracticeTable() -> impl IntoView {
         Memo::new(move |_| hand.with(|h| h.as_ref().and_then(|h| poker::legal(h).ok().flatten())));
     let in_play = Memo::new(move |_| hand.with(|h| h.as_ref().is_some_and(|h| h.hand.in_play())));
     let hero_turn = Memo::new(move |_| legal.get().is_some_and(|l| l.seat == HERO));
+    // the hand on the table, not the one about to be dealt, decides the bar
+    let dealt_limit = Memo::new(move |_| {
+        hand.with(|h| h.as_ref().map_or(format.get().limit(), |h| h.hand.limit))
+    });
+    let group_on_table = Memo::new(move |_| {
+        hand.with(|h| {
+            h.as_ref()
+                .map_or(!format.get().limit(), |h| h.hand.seats.len() > 2)
+        })
+    });
+    // seats on the table: the dealt hand's, else the chosen game's. A memo,
+    // so the group layout is rebuilt only when the count changes, not on
+    // every action.
+    let table_seats =
+        Memo::new(move |_| hand.with(|h| h.as_ref().map_or(format.get().seats(), |h| h.hand.n)));
+    Effect::new(move |_| {
+        if let Some(l) = legal.get().filter(|l| l.seat == HERO) {
+            raise_to.set(l.min_raise_to);
+        }
+    });
     // The 3D table is still showing what just happened: the buttons wait.
     let table_busy = RwSignal::new(false);
     let inspect: RwSignal<Option<String>> = RwSignal::new(None);
@@ -754,34 +927,53 @@ fn PracticeTable() -> impl IntoView {
             return;
         };
         let stake: Stake = stakes.with_value(|s| s[stake_idx.get_untracked().min(s.len() - 1)]);
-        let button = next_button.get_value();
+        let fmt = format.get_untracked();
+        let mut seats = vec![SeatConfig {
+            name: "You".into(),
+            stack: stake.buyin,
+        }];
+        bots.with_value(|b| {
+            seats.extend(
+                b.iter()
+                    .take(fmt.seats() as usize - 1)
+                    .map(|bot| SeatConfig {
+                        name: bot.name.clone(),
+                        stack: stake.buyin,
+                    }),
+            );
+        });
+        // every practice stack resets to the buy-in, so no seat is empty, but
+        // the button still only ever lands on a live seat (ADR-2041)
+        let stacks: Vec<u64> = seats.iter().map(|s| s.stack).collect();
+        let button = next_button.get_value() % stacks.len() as u32;
         let cfg = HandConfig {
-            seats: vec![
-                SeatConfig {
-                    name: "You".into(),
-                    stack: stake.buyin,
-                },
-                SeatConfig {
-                    name: bot.with_value(|b| b.name.clone()),
-                    stack: stake.buyin,
-                },
-            ],
+            seats,
             button,
             sb: stake.sb,
             bb: stake.bb,
             ante: 0,
             seed_hex: seed.clone(),
-            limit: true,
+            limit: fmt.limit(),
         };
         match poker::new_hand(&cfg) {
             Ok(h) => {
-                next_button.set_value(if button == HERO { BOT } else { HERO });
+                next_button.set_value(poker::next_button(button, &stacks));
                 next_seed.set(None);
                 dealt_commit.set(Some(poker::seed_commit(&seed)));
                 outcome.set(None);
                 error.set(None);
                 settle(h);
             }
+            Err(e) => error.set(Some(e)),
+        }
+    };
+
+    let apply = move |action: poker::Action| {
+        let Some(h) = hand.get_untracked() else {
+            return;
+        };
+        match poker::act(&h, &action) {
+            Ok(next) => settle(next),
             Err(e) => error.set(Some(e)),
         }
     };
@@ -793,28 +985,30 @@ fn PracticeTable() -> impl IntoView {
         let Some(l) = legal.get_untracked() else {
             return;
         };
-        let Some(action) = poker::action_for(&l, choice) else {
-            return;
+        // a no-limit bet or raise goes to the total the sizer holds
+        let action = if choice == Choice::Aggressive && !dealt_limit.get_untracked() {
+            poker::raise_action(&l, raise_to.get_untracked())
+        } else {
+            poker::action_for(&l, choice)
         };
-        let Some(h) = hand.get_untracked() else {
-            return;
-        };
-        match poker::act(&h, &action) {
-            Ok(next) => settle(next),
-            Err(e) => error.set(Some(e)),
+        if let Some(action) = action {
+            apply(action);
         }
     };
+    let hero_raise = move || hero_act(Choice::Aggressive);
 
-    // The bot's turn: keyed on the hand itself (not the legal envelope, which
-    // can repeat across streets), played after a short pause.
+    // A bot's turn: keyed on the hand itself (not the legal envelope, which
+    // can repeat across streets), played after a short pause. Every seat but
+    // the member's is a bot, deciding from its own seat's view.
     Effect::new(move |_| {
-        let bot_to_act = hand.with(|h| {
+        let bot_seat = hand.with(|h| {
             h.as_ref()
-                .is_some_and(|h| h.hand.in_play() && h.hand.to_act == BOT as i32)
+                .filter(|h| h.hand.in_play() && h.hand.to_act > HERO as i32)
+                .map(|h| h.hand.to_act as u32)
         });
-        if !bot_to_act {
+        let Some(seat) = bot_seat else {
             return;
-        }
+        };
         let token = turn.get_value();
         set_timeout_once(
             move || {
@@ -826,8 +1020,12 @@ fn PracticeTable() -> impl IntoView {
                     return;
                 };
                 let seed = poker::bot_seed(&h.hand.seed_hex, h.hand.log.len());
-                let profile = bot.with_value(|b| b.profile.clone());
-                let action = match poker::bot_decide(&h, BOT, &profile, &seed) {
+                let profile = bots.with_value(|b| {
+                    b.get(seat as usize - 1)
+                        .map(|b| b.profile.clone())
+                        .unwrap_or_default()
+                });
+                let action = match poker::bot_decide(&h, seat, &profile, &seed) {
                     Ok(a) => a,
                     Err(e) => {
                         error.set(Some(format!("The bot could not decide: {e}")));
@@ -840,10 +1038,7 @@ fn PracticeTable() -> impl IntoView {
                         a
                     }
                 };
-                match poker::act(&h, &action) {
-                    Ok(next) => settle(next),
-                    Err(e) => error.set(Some(e)),
-                }
+                apply(action);
             },
             BOT_DELAY_MS,
         );
@@ -875,8 +1070,20 @@ fn PracticeTable() -> impl IntoView {
     on_cleanup(move || keys.remove());
 
     // ── view pieces ──────────────────────────────────────────────────────
-    let bot_label = bot.with_value(|b| format!("{} {}", b.emoji, b.name));
-    let bot_blurb = bot.with_value(|b| format!("{} · plays {}", b.blurb, b.profile));
+    let bot_label = move |seat: u32| -> String {
+        bots.with_value(|b| {
+            b.get(seat as usize - 1)
+                .map(|b| format!("{} {}", b.emoji, b.name))
+                .unwrap_or_default()
+        })
+    };
+    let bot_blurb = move |seat: u32| -> String {
+        bots.with_value(|b| {
+            b.get(seat as usize - 1)
+                .map(|b| format!("{} · plays {}", b.blurb, b.profile))
+                .unwrap_or_default()
+        })
+    };
 
     let stake_select = move || {
         stakes.with_value(|list| {
@@ -897,15 +1104,28 @@ fn PracticeTable() -> impl IntoView {
 
     let bar = move || {
         let l = legal.get().filter(|l| l.seat == HERO);
-        action_bar(l, in_play.get(), table_busy.get(), hero_act)
+        if dealt_limit.get() {
+            action_bar(l, in_play.get(), table_busy.get(), hero_act)
+        } else {
+            let pot = seat_view.with(|v| v.as_ref().map_or(0, |v| v.pot));
+            no_limit_bar(
+                l,
+                pot,
+                raise_to,
+                in_play.get(),
+                table_busy.get(),
+                hero_act,
+                hero_raise,
+            )
+        }
     };
 
     // the seats' display names, for the narration and the tap read-outs
     let names = move || -> Vec<String> {
-        vec![
-            "You".to_string(),
-            bot.with_value(|b| format!("{} {}", b.emoji, b.name)),
-        ]
+        let n = table_seats.get();
+        std::iter::once("You".to_string())
+            .chain((1..n).map(bot_label))
+            .collect()
     };
     let told = Signal::derive(move || {
         if let Some(o) = outcome.get() {
@@ -991,71 +1211,148 @@ fn PracticeTable() -> impl IntoView {
         }
     };
 
+    // The opponent seats before the first deal: names and styles only.
+    let waiting_seat = move |seat: u32| {
+        view! {
+            <div class="rounded-xl bg-gray-900/60 p-4 ring-1 ring-gray-700/50">
+                <p class="font-semibold text-white">{bot_label(seat)}</p>
+                <p class="text-xs text-gray-500 italic">{bot_blurb(seat)}</p>
+            </div>
+        }
+        .into_any()
+    };
+    let opponent = move |v: Option<SeatView>, seat: u32| match v {
+        Some(v) => seat_panel(
+            &v,
+            seat,
+            bot_label(seat).into_any(),
+            Some(bot_blurb(seat)),
+            "chips",
+            false,
+        ),
+        None => waiting_seat(seat),
+    };
+    let pot_line = move || {
+        seat_view.get().map(|v| {
+            view! {
+                "Pot "<span class="font-mono text-amber-300">{v.pot}</span>
+                <span class="text-gray-500">" · "{v.street.clone()}</span>
+            }
+        })
+    };
+    let subtitle = move || {
+        match format.get() {
+        Format::HeadsUp => {
+            "Heads-up limit hold'em against the house bot. Practice chips only — no funds move."
+                .to_string()
+        }
+        Format::Group(n) => format!(
+            "No-limit hold'em, {n} seats: you and {} house bots. Practice chips only — no funds move.",
+            n - 1
+        ),
+    }
+    };
+
     view! {
         <div class="max-w-5xl mx-auto px-4 py-6 space-y-4">
             <div class="flex items-start justify-between gap-4 flex-wrap">
                 <div>
                     <h1 class="text-2xl font-bold text-white">"Practice table"</h1>
-                    <p class="text-sm text-gray-400">
-                        "Heads-up limit hold'em against the house bot. Practice chips only — no funds move."
-                    </p>
+                    <p class="text-sm text-gray-400">{subtitle}</p>
                 </div>
-                <label class="text-sm text-gray-300 flex items-center gap-2">
-                    "Stakes"
-                    <select
-                        class="bg-gray-800 border border-gray-600 focus:border-amber-500 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-1 focus:ring-amber-500 disabled:opacity-50"
-                        prop:disabled=move || in_play.get()
-                        on:change=move |ev| {
-                            if let Ok(i) = event_target_value(&ev).parse::<usize>() {
-                                stake_idx.set(i);
+                <div class="flex items-center gap-3 flex-wrap">
+                    {group_seats.map(|max| view! {
+                        <label class="text-sm text-gray-300 flex items-center gap-2">
+                            "Game"
+                            <select
+                                class="bg-gray-800 border border-gray-600 focus:border-amber-500 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-1 focus:ring-amber-500 disabled:opacity-50"
+                                prop:disabled=move || in_play.get()
+                                on:change=move |ev| {
+                                    let n = event_target_value(&ev).parse::<u32>().unwrap_or(2);
+                                    format.set(if n > 2 { Format::Group(n) } else { Format::HeadsUp });
+                                    next_button.set_value(HERO);
+                                    hand.set(None);
+                                    outcome.set(None);
+                                }
+                                aria-label="Game"
+                            >
+                                <option value="2" selected=move || format.get() == Format::HeadsUp>
+                                    "Heads-up limit"
+                                </option>
+                                {(poker::GROUP_MIN_SEATS..=max).map(|n| view! {
+                                    <option value=n.to_string() selected=move || format.get() == Format::Group(n)>
+                                        {format!("No-limit, {n} seats")}
+                                    </option>
+                                }).collect_view()}
+                            </select>
+                        </label>
+                    })}
+                    <label class="text-sm text-gray-300 flex items-center gap-2">
+                        "Stakes"
+                        <select
+                            class="bg-gray-800 border border-gray-600 focus:border-amber-500 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-1 focus:ring-amber-500 disabled:opacity-50"
+                            prop:disabled=move || in_play.get()
+                            on:change=move |ev| {
+                                if let Ok(i) = event_target_value(&ev).parse::<usize>() {
+                                    stake_idx.set(i);
+                                }
                             }
-                        }
-                        aria-label="Stakes"
-                    >
-                        {stake_select}
-                    </select>
-                </label>
+                            aria-label="Stakes"
+                        >
+                            {stake_select}
+                        </select>
+                    </label>
+                </div>
             </div>
 
             <div class="grid gap-4 lg:grid-cols-3">
                 <div class="lg:col-span-2 space-y-4">
                     <div class="glass-card p-4 sm:p-6 space-y-4">
-                        <TableSurface
-                            frame=frame3d
-                            near_name=Signal::derive(|| "You".to_string())
-                            far_name=Signal::derive(move || bot.with_value(|b| b.name.clone()))
-                            unit="chips"
-                            busy=table_busy
-                            narration=told
-                            inspect=inspect
-                            on_pick=on_pick
-                        >
-                            {
-                                let bot_label = bot_label.clone();
-                                let bot_blurb = bot_blurb.clone();
-                                move || match seat_view.get() {
-                                    Some(v) => seat_panel(&v, BOT, bot_label.clone().into_any(), Some(bot_blurb.clone()), "chips", false),
-                                    None => view! {
-                                        <div class="rounded-xl bg-gray-900/60 p-4 ring-1 ring-gray-700/50">
-                                            <p class="font-semibold text-white">{bot_label.clone()}</p>
-                                            <p class="text-xs text-gray-500 italic">{bot_blurb.clone()}</p>
-                                        </div>
-                                    }.into_any(),
-                                }
-                            }
+                        {move || if group_on_table.get() {
+                            // a group table: always flat; the scene seats two.
+                            // Its card inspection is provided here, owned by
+                            // this branch: the heads-up surface's own goes
+                            // with that surface when the game changes, and a
+                            // slot reading it then would read disposed state.
+                            let peek_live = provide_flat_peek(Signal::derive(|| true), frame3d.into());
+                            let n = table_seats.get();
+                            view! {
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    {(1..n).map(|seat| {
+                                        move || opponent(seat_view.get(), seat)
+                                    }).collect_view()}
+                                </div>
+                                <div class="flex flex-col items-center gap-2 py-2">
+                                    <div class="flex gap-1.5 sm:gap-2">{board}</div>
+                                    <p class="text-sm text-gray-300">{pot_line}</p>
+                                </div>
+                                {move || seat_view.get().map(|v| seat_panel(&v, HERO, "You".into_any(), None, "chips", true))}
+                                <p class="sr-only" aria-live="polite">{move || told.get()}</p>
+                                <p class="sr-only" aria-live="polite">{move || peek_live.get()}</p>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <TableSurface
+                                    frame=frame3d
+                                    near_name=Signal::derive(|| "You".to_string())
+                                    far_name=Signal::derive(move || bots.with_value(|b| b.first().map(|b| b.name.clone()).unwrap_or_default()))
+                                    unit="chips"
+                                    busy=table_busy
+                                    narration=told
+                                    inspect=inspect
+                                    on_pick=on_pick
+                                >
+                                    {move || opponent(seat_view.get(), 1)}
 
-                            <div class="flex flex-col items-center gap-2 py-2">
-                                <div class="flex gap-1.5 sm:gap-2">{board}</div>
-                                <p class="text-sm text-gray-300">
-                                    {move || seat_view.get().map(|v| view! {
-                                        "Pot "<span class="font-mono text-amber-300">{v.pot}</span>
-                                        <span class="text-gray-500">" · "{v.street.clone()}</span>
-                                    })}
-                                </p>
-                            </div>
+                                    <div class="flex flex-col items-center gap-2 py-2">
+                                        <div class="flex gap-1.5 sm:gap-2">{board}</div>
+                                        <p class="text-sm text-gray-300">{pot_line}</p>
+                                    </div>
 
-                            {move || seat_view.get().map(|v| seat_panel(&v, HERO, "You".into_any(), None, "chips", true))}
-                        </TableSurface>
+                                    {move || seat_view.get().map(|v| seat_panel(&v, HERO, "You".into_any(), None, "chips", true))}
+                                </TableSurface>
+                            }.into_any()
+                        }}
 
                         {move || outcome.get().map(|o| {
                             let tone = net_tone(o.hero_net);
@@ -1085,12 +1382,21 @@ fn PracticeTable() -> impl IntoView {
                         })}
 
                         <p class="kbd-hint text-xs text-gray-500">
-                            "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise · Enter next hand"
+                            {move || if dealt_limit.get() {
+                                "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise · Enter next hand"
+                            } else {
+                                "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise to the size set · Enter next hand"
+                            }}
                         </p>
+                        <Show when=move || group_on_table.get() && prefs.with(|p| p.poker_table_3d)>
+                            <p class="text-xs text-gray-500">"The 3D table seats two, so a group table is shown flat."</p>
+                        </Show>
                     </div>
 
+                    // The coach is told heads-up limit rules; a group hand
+                    // would get the wrong game, so it stays with heads-up.
                     {coach.map(|coach| view! {
-                        <Show when=move || prefs.with(|p| p.poker_coach)>
+                        <Show when=move || prefs.with(|p| p.poker_coach) && !group_on_table.get()>
                             <PokerCoach
                                 coach=coach.clone()
                                 hand=hand
