@@ -941,6 +941,75 @@ pub struct Poker {
     /// practice table asks for advice by DM. `None` hides the coach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coach_pubkey: Option<String>,
+    /// `[poker.group]`: group no-limit tables, off unless the deployment opts
+    /// in (kit ADR-2041). Omitted, every table stays heads-up fixed-limit.
+    #[serde(default, skip_serializing_if = "PokerGroup::is_off")]
+    pub group: PokerGroup,
+}
+
+/// `[poker.group]`: group no-limit hold'em, opted into per deployment
+/// (kit ADR-2041).
+///
+/// `practice = true` adds a group no-limit table to the practice tab: the
+/// member and `max_seats - 1` house bots, for practice chips only. Money
+/// tables stay heads-up fixed-limit whatever this says; ADR-2041 records
+/// what a group table that settles on a chain needs first.
+///
+/// # Example
+///
+/// ```
+/// use nostr_bbs_config::schema::Poker;
+///
+/// let p: Poker = toml::from_str("[group]\npractice = true\nmax_seats = 9\n").unwrap();
+/// p.validate().unwrap();
+/// assert!(p.group.practice);
+/// let env: serde_json::Value = serde_json::from_str(&p.to_env_json()).unwrap();
+/// assert_eq!(env["group"]["practice"], true);
+/// assert_eq!(env["group"]["max_seats"], 9);
+///
+/// // off by default, and then not projected at all
+/// assert!(!Poker::default().group.practice);
+/// assert!(!Poker::default().to_env_json().contains("group"));
+///
+/// let wide: Poker = toml::from_str("[group]\npractice = true\nmax_seats = 10\n").unwrap();
+/// assert!(wide.validate().is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PokerGroup {
+    /// Offer the group no-limit practice table. Defaults to `false`.
+    #[serde(default)]
+    pub practice: bool,
+    /// Seats at a group table, the member included: 3 to 9. Defaults to `6`.
+    #[serde(default = "default_poker_group_max_seats")]
+    pub max_seats: u32,
+}
+
+/// The fewest seats a group table deals to.
+pub const POKER_GROUP_MIN_SEATS: u32 = 3;
+/// The most seats a group table deals to: nine hands of two cards and a
+/// five-card board use 23 of the 52 cards.
+pub const POKER_GROUP_MAX_SEATS: u32 = 9;
+
+impl Default for PokerGroup {
+    fn default() -> Self {
+        Self {
+            practice: false,
+            max_seats: default_poker_group_max_seats(),
+        }
+    }
+}
+
+impl PokerGroup {
+    /// Whether no group table is offered, so the projection leaves the key
+    /// out and a deployment that never opted in renders what it did before.
+    pub fn is_off(&self) -> bool {
+        !self.practice
+    }
+}
+
+fn default_poker_group_max_seats() -> u32 {
+    6
 }
 
 impl Default for Poker {
@@ -953,6 +1022,7 @@ impl Default for Poker {
             citizen_pubkey: None,
             citizens: BTreeMap::new(),
             coach_pubkey: None,
+            group: PokerGroup::default(),
         }
     }
 }
@@ -969,6 +1039,8 @@ struct PokerEnv<'a> {
     citizens: BTreeMap<&'a str, &'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coach_pubkey: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<PokerGroup>,
 }
 
 fn is_lower_hex64(s: &str) -> bool {
@@ -1014,9 +1086,10 @@ impl Poker {
     /// DREAM table. Every key is always present (`citizen_pubkey` is `null`
     /// and `citizens` is `{}` when unset), in declaration order, so the deploy
     /// pipeline's hand-synced mirror can be diffed against this output
-    /// byte-for-byte. The one exception is `coach_pubkey`, written last and
-    /// only when set, so a deployment without a coach projects exactly what
-    /// it did before the key existed.
+    /// byte-for-byte. The exceptions are `coach_pubkey` and then `group`
+    /// (`{"practice":true,"max_seats":N}`), written last and only when set,
+    /// so a deployment without a coach or group tables projects exactly what
+    /// it did before those keys existed.
     pub fn to_env_json(&self) -> String {
         let env = PokerEnv {
             stakes_bb: &self.stakes_bb,
@@ -1026,6 +1099,7 @@ impl Poker {
             citizen_pubkey: self.citizen_for(LEGACY_CITIZEN_CHAIN),
             citizens: self.effective_citizens(),
             coach_pubkey: self.coach_pubkey.as_deref(),
+            group: (!self.group.is_off()).then_some(self.group),
         };
         // Plain strings, integers, an `Option<&str>` and a string-keyed map
         // cannot fail to serialise.
@@ -1038,7 +1112,8 @@ impl Poker {
     /// every `citizens` key a `sidestr:<name>` chain id and every value a
     /// 64-character lowercase hex pubkey; and, when both the scalar and
     /// `citizens` name the [`LEGACY_CITIZEN_CHAIN`] house seat, the same key;
-    /// and, when present, a 64-character lowercase hex `coach_pubkey`.
+    /// when present, a 64-character lowercase hex `coach_pubkey`; and a
+    /// `group.max_seats` of 3 to 9.
     ///
     /// # Errors
     ///
@@ -1113,6 +1188,12 @@ impl Poker {
                 ));
             }
         }
+        let seats = self.group.max_seats;
+        if !(POKER_GROUP_MIN_SEATS..=POKER_GROUP_MAX_SEATS).contains(&seats) {
+            return Err(format!(
+                "poker.group.max_seats must be {POKER_GROUP_MIN_SEATS} to {POKER_GROUP_MAX_SEATS} (got {seats})"
+            ));
+        }
         Ok(())
     }
 }
@@ -1185,6 +1266,10 @@ mod poker_tests {
             citizen_pubkey: Some("0f".repeat(32)),
             citizens: BTreeMap::from([("sidestr:dreamlab-txbt4".into(), "1e".repeat(32))]),
             coach_pubkey: Some("2d".repeat(32)),
+            group: PokerGroup {
+                practice: true,
+                max_seats: 7,
+            },
         };
         // the projection folds the scalar into the map; read back, it names
         // the same house seats
@@ -1192,6 +1277,7 @@ mod poker_tests {
         assert_eq!(back.effective_citizens(), p.effective_citizens());
         assert_eq!(back.citizen_pubkey, p.citizen_pubkey);
         assert_eq!(back.coach_pubkey, p.coach_pubkey);
+        assert_eq!(back.group, p.group);
         assert_eq!(
             (back.stakes_bb.clone(), back.buyin_bb),
             (p.stakes_bb.clone(), p.buyin_bb)

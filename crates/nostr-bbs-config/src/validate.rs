@@ -1045,6 +1045,24 @@ operator = "tier-2"
     }
 
     #[test]
+    fn poker_group_seats_bounded_and_off_by_default() {
+        let mut cfg = baseline_cfg();
+        assert!(!cfg.poker.group.practice);
+        cfg.poker.group.practice = true;
+        for (seats, ok) in [(2, false), (3, true), (6, true), (9, true), (10, false)] {
+            cfg.poker.group.max_seats = seats;
+            let got = validate_config(&cfg);
+            assert_eq!(got.is_ok(), ok, "max_seats {seats}: {got:?}");
+            if !ok {
+                assert!(got.unwrap_err().contains("poker.group.max_seats"));
+            }
+        }
+        // a misspelt key under [poker.group] is refused, not silently ignored
+        let typo: Result<Poker, _> = toml::from_str("[group]\npractise = true\n");
+        assert!(typo.is_err());
+    }
+
+    #[test]
     fn provision_relative_private_dir_rejected() {
         let mut cfg = baseline_cfg();
         cfg.provision.private_dir = "private/".into();

@@ -145,7 +145,36 @@ pub struct PokerConfig {
     /// The coach agent the practice table asks for advice (`[poker]
     /// coach_pubkey`); absent hides the coach. Read through [`Self::coach`].
     pub coach_pubkey: Option<String>,
+    /// `[poker.group]`: the group no-limit practice table, when the operator
+    /// opted in (kit ADR-2041). Read through [`Self::group_seats`].
+    pub group: GroupConfig,
 }
+
+/// The operator's `[poker.group]` section as projected into `POKER_CONFIG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct GroupConfig {
+    /// Offer the group no-limit practice table.
+    pub practice: bool,
+    /// Seats at the table, the member included.
+    pub max_seats: u32,
+}
+
+impl Default for GroupConfig {
+    fn default() -> Self {
+        Self {
+            practice: false,
+            max_seats: GROUP_DEFAULT_SEATS,
+        }
+    }
+}
+
+/// The fewest seats a group table deals to.
+pub const GROUP_MIN_SEATS: u32 = 3;
+/// The most seats a group table deals to.
+pub const GROUP_MAX_SEATS: u32 = 9;
+/// Seats at a group table when the operator names no number.
+pub const GROUP_DEFAULT_SEATS: u32 = 6;
 
 impl Default for PokerConfig {
     fn default() -> Self {
@@ -156,6 +185,7 @@ impl Default for PokerConfig {
             citizen_pubkey: None,
             citizens: BTreeMap::new(),
             coach_pubkey: None,
+            group: GroupConfig::default(),
         }
     }
 }
@@ -213,6 +243,16 @@ impl PokerConfig {
     pub fn coach(&self) -> Option<String> {
         let pk = self.coach_pubkey.as_deref()?.trim().to_ascii_lowercase();
         nostr_bbs_poker::fair::is_hex64(&pk).then_some(pk)
+    }
+
+    /// The seats at the group no-limit practice table, the member included,
+    /// when the operator opted in; `None` offers only the heads-up table. An
+    /// out-of-range count is clamped to 3..=9 rather than trusted, since the
+    /// projection is plain JSON in the page.
+    pub fn group_seats(&self) -> Option<u32> {
+        self.group
+            .practice
+            .then(|| self.group.max_seats.clamp(GROUP_MIN_SEATS, GROUP_MAX_SEATS))
     }
 
     /// The tables on offer: every distinct big blind of at least 2 (so the
@@ -503,6 +543,136 @@ pub fn legal_of_view(v: &SeatView) -> Option<Legal> {
     })
 }
 
+/// The house bots for a group table of `bots` opponents: the roster in its
+/// own order, starting from the operator's profile, round again when there
+/// are more seats than characters, a repeat named with a numeral ("Wren II")
+/// so every seat reads differently in the narration.
+pub fn group_bots(roster: &[RosterEntry], profile: &str, bots: usize) -> Vec<RosterEntry> {
+    let first = pick_bot(roster, profile);
+    if roster.is_empty() {
+        return vec![first; bots]
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut b)| {
+                b.name = numbered(&b.name, i);
+                b
+            })
+            .collect();
+    }
+    let start = roster.iter().position(|r| *r == first).unwrap_or(0);
+    (0..bots)
+        .map(|i| {
+            let mut b = roster[(start + i) % roster.len()].clone();
+            b.name = numbered(&b.name, i / roster.len());
+            b
+        })
+        .collect()
+}
+
+/// `name` for the first round of the roster, then `name II`, `name III`, …
+fn numbered(name: &str, round: usize) -> String {
+    const NUMERALS: [&str; 8] = ["", " II", " III", " IV", " V", " VI", " VII", " VIII"];
+    match NUMERALS.get(round) {
+        Some(suffix) => format!("{name}{suffix}"),
+        None => format!("{name} {}", round + 1),
+    }
+}
+
+/// The seat after `button` that is dealt in, for the next hand's button: the
+/// engine expects the button on a live seat (with two live seats it makes
+/// the button post the small blind and act first), so an empty seat is
+/// skipped. `stacks` are the next hand's starting stacks.
+pub fn next_button(button: u32, stacks: &[u64]) -> u32 {
+    let n = stacks.len() as u32;
+    if n == 0 {
+        return 0;
+    }
+    (1..=n)
+        .map(|k| (button + k) % n)
+        .find(|&i| stacks[i as usize] > 0)
+        .unwrap_or(button % n)
+}
+
+/// A seat's position label in a view: `SB`/`BB` heads-up (the button posts
+/// the small blind), and at a group table `BTN`, `SB`, `BB` for the button
+/// and the two live seats after it; `None` for every other seat.
+pub fn position_of(v: &SeatView, seat: u32) -> Option<&'static str> {
+    let n = v.seats.len() as u32;
+    let live: Vec<u32> = (1..=n)
+        .map(|k| (v.button + k) % n)
+        .filter(|&i| v.seats.get(i as usize).is_some_and(|s| !s.out))
+        .collect();
+    if live.len() == 2 {
+        return Some(if seat == v.button { "SB" } else { "BB" });
+    }
+    if seat == v.button {
+        Some("BTN")
+    } else if live.first() == Some(&seat) {
+        Some("SB")
+    } else if live.get(1) == Some(&seat) {
+        Some("BB")
+    } else {
+        None
+    }
+}
+
+/// A no-limit bet or raise to `amount`, held to the legal range: below the
+/// minimum it becomes the minimum, above the stack it becomes all in.
+/// `None` when no bet or raise is open.
+pub fn raise_action(legal: &Legal, amount: u64) -> Option<Action> {
+    let action = if legal.allows("bet") {
+        "bet"
+    } else if legal.allows("raise") {
+        "raise"
+    } else {
+        return None;
+    };
+    Some(Action {
+        seat: legal.seat,
+        action: action.to_string(),
+        amount: Some(amount.clamp(legal.min_raise_to, legal.max_raise_to)),
+    })
+}
+
+/// The label for a no-limit bet or raise to `amount`: `BET 40`, `RAISE TO
+/// 120`, or `ALL IN 300` when it puts the whole stack in.
+pub fn raise_label(legal: &Legal, amount: u64) -> Option<String> {
+    let a = raise_action(legal, amount)?;
+    let to = a.amount.unwrap_or_default();
+    Some(if to >= legal.max_raise_to {
+        format!("ALL IN {to}")
+    } else if a.action == "bet" {
+        format!("BET {to}")
+    } else {
+        format!("RAISE TO {to}")
+    })
+}
+
+/// The quick sizes a no-limit bar offers, as (label, total): the minimum,
+/// half the pot, the pot, and all in, each held to the legal range and
+/// without repeats. A pot-sized raise goes to the bet to match plus the pot
+/// after calling it; `pot` is every chip committed this hand.
+pub fn raise_presets(legal: &Legal, pot: u64) -> Vec<(&'static str, u64)> {
+    if !legal.allows("bet") && !legal.allows("raise") {
+        return Vec::new();
+    }
+    let after_call = pot.saturating_add(legal.call_amount);
+    let clamp = |to: u64| to.clamp(legal.min_raise_to, legal.max_raise_to);
+    let mut out: Vec<(&'static str, u64)> = Vec::new();
+    for (label, to) in [
+        ("Min", legal.min_raise_to),
+        ("½ pot", legal.current_bet.saturating_add(after_call / 2)),
+        ("Pot", legal.current_bet.saturating_add(after_call)),
+        ("All in", legal.max_raise_to),
+    ] {
+        let to = clamp(to);
+        if !out.iter().any(|&(_, t)| t == to) {
+            out.push((label, to));
+        }
+    }
+    out
+}
+
 /// A card name split for display: rank (`T` shown as `10`), suit glyph, and
 /// whether the suit is red.
 pub fn card_parts(name: &str) -> (String, String, bool) {
@@ -613,7 +783,9 @@ pub fn summarise_named(
         }
     };
 
-    let text = if result.winners.len() > 1 {
+    let text = if hand.seats.iter().filter(|s| !s.out).count() > 2 {
+        multiway_text(hand, result, &who, &shown)
+    } else if result.winners.len() > 1 {
         let hand_text = result
             .winners
             .first()
@@ -650,6 +822,55 @@ pub fn summarise_named(
         "No winner recorded.".to_string()
     };
     Some(HandOutcome { hero_net, text })
+}
+
+/// A finished group hand in one sentence: each seat that came out ahead,
+/// with its gain and, at a showdown, the hand it showed; a split names how
+/// many shared; a hand won without a showdown says everyone else folded.
+fn multiway_text(
+    hand: &Hand,
+    result: &nostr_bbs_poker::engine::HandResult,
+    who: &impl Fn(usize) -> (String, &'static str),
+    shown: &impl Fn(usize) -> String,
+) -> String {
+    let mut gainers: Vec<(usize, u64)> = result
+        .winners
+        .iter()
+        .map(|w| w.seat as usize)
+        .filter_map(|i| {
+            let net = hand.seats.get(i).map(net_of)?;
+            (net > 0).then_some((i, net.unsigned_abs()))
+        })
+        .collect();
+    gainers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    gainers.dedup_by_key(|g| g.0);
+    if gainers.is_empty() {
+        return "Everyone got their chips back.".to_string();
+    }
+    if !result.showdown {
+        let (i, won) = gainers[0];
+        let (name, verb) = who(i);
+        return format!("{name} {verb} {} — everyone else folded.", chips(won));
+    }
+    let parts: Vec<String> = gainers
+        .iter()
+        .map(|&(i, won)| {
+            let (name, verb) = who(i);
+            let with = shown(i);
+            if with.is_empty() {
+                format!("{name} {verb} {}", chips(won))
+            } else {
+                format!("{name} {verb} {} with {with}", chips(won))
+            }
+        })
+        .collect();
+    let split = result
+        .pots
+        .first()
+        .filter(|p| p.winners.len() > 1)
+        .map(|p| format!("Split pot ({} ways): ", p.winners.len()))
+        .unwrap_or_default();
+    format!("{split}{}.", parts.join("; "))
 }
 
 /// `1 chip`, `4 chips`.
@@ -1063,5 +1284,212 @@ mod tests {
         assert_eq!(describe(&e("deal", 0, None, None), &names, 0), None);
         assert_eq!(seed_commit(&"ab".repeat(32)).len(), 64);
         assert_ne!(bot_seed("s", 1), bot_seed("s", 2));
+    }
+
+    // -- group tables (ADR-2041) ------------------------------------------
+
+    use nostr_bbs_poker::engine as rs;
+
+    fn group_cfg(stacks: &[u64], button: u32) -> HandConfig {
+        HandConfig {
+            seats: stacks
+                .iter()
+                .enumerate()
+                .map(|(i, &stack)| SeatConfig {
+                    name: if i == 0 {
+                        "You".into()
+                    } else {
+                        format!("Bot {i}")
+                    },
+                    stack,
+                })
+                .collect(),
+            button,
+            sb: 1,
+            bb: 2,
+            ante: 0,
+            seed_hex: "5e".repeat(32),
+            limit: false,
+        }
+    }
+
+    #[test]
+    fn group_seats_only_when_opted_in_and_clamped() {
+        assert_eq!(PokerConfig::default().group_seats(), None);
+        let parse = |j: &str| PokerConfig::from_json(j).group_seats();
+        // a projection from before the key existed parses, with no group table
+        assert_eq!(parse(r#"{"stakes_bb":[2],"buyin_bb":100}"#), None);
+        assert_eq!(parse(r#"{"group":{"practice":false,"max_seats":6}}"#), None);
+        assert_eq!(parse(r#"{"group":{"practice":true}}"#), Some(6));
+        assert_eq!(
+            parse(r#"{"group":{"practice":true,"max_seats":9}}"#),
+            Some(9)
+        );
+        assert_eq!(
+            parse(r#"{"group":{"practice":true,"max_seats":2}}"#),
+            Some(3)
+        );
+        assert_eq!(
+            parse(r#"{"group":{"practice":true,"max_seats":40}}"#),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn group_bots_start_at_the_profile_and_name_repeats_apart() {
+        let roster: Vec<RosterEntry> = serde_json::from_str(ROSTER).unwrap();
+        assert!(roster.len() >= 2);
+        let bots = group_bots(&roster, &roster[1].profile, 8);
+        assert_eq!(bots.len(), 8);
+        assert_eq!(bots[0].name, roster[1].name);
+        assert_eq!(bots[0].profile, roster[1].profile);
+        let mut names: Vec<&str> = bots.iter().map(|b| b.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 8, "every seat reads differently: {bots:?}");
+        assert!(bots.iter().any(|b| b.name.ends_with(" II")));
+        // with no roster at all the seats are still named apart
+        let fallback = group_bots(&[], "tag", 3);
+        assert_eq!(fallback.len(), 3);
+        assert_ne!(fallback[0].name, fallback[1].name);
+    }
+
+    #[test]
+    fn next_button_moves_round_and_skips_empty_seats() {
+        assert_eq!(next_button(0, &[5, 5, 5]), 1);
+        assert_eq!(next_button(2, &[5, 5, 5]), 0);
+        assert_eq!(next_button(0, &[5, 0, 5]), 2);
+        assert_eq!(next_button(1, &[0, 5, 0, 5]), 3);
+        assert_eq!(next_button(3, &[0, 5, 0, 5]), 1);
+        assert_eq!(next_button(0, &[]), 0);
+    }
+
+    #[test]
+    fn positions_follow_the_engine_heads_up_and_group() {
+        // heads-up: the engine makes the button the small blind
+        let h = rs::new_hand(&group_cfg(&[200, 200], 1)).unwrap();
+        let v = rs::seat_view(&h, 0);
+        assert_eq!(h.sb_seat, 1);
+        assert_eq!(position_of(&v, 1), Some("SB"));
+        assert_eq!(position_of(&v, 0), Some("BB"));
+        // six seats, button on 4: the engine's blinds are 5 and 0
+        let h = rs::new_hand(&group_cfg(&[200; 6], 4)).unwrap();
+        let v = rs::seat_view(&h, 0);
+        assert_eq!((h.sb_seat, h.bb_seat), (5, 0));
+        assert_eq!(position_of(&v, 4), Some("BTN"));
+        assert_eq!(position_of(&v, h.sb_seat), Some("SB"));
+        assert_eq!(position_of(&v, h.bb_seat), Some("BB"));
+        assert_eq!(position_of(&v, 2), None);
+        // an empty seat after the button is passed over, as the engine does
+        let h = rs::new_hand(&group_cfg(&[200, 200, 0, 200, 200], 1)).unwrap();
+        let v = rs::seat_view(&h, 0);
+        assert_eq!(position_of(&v, h.sb_seat), Some("SB"));
+        assert_eq!(position_of(&v, h.bb_seat), Some("BB"));
+        assert_eq!(h.sb_seat, 3);
+    }
+
+    #[test]
+    fn no_limit_sizes_stay_inside_the_legal_range() {
+        // six seats, deep: first to act preflop faces the big blind
+        let h = rs::new_hand(&group_cfg(&[200; 6], 0)).unwrap();
+        let l = rs::legal(&h).unwrap();
+        assert!(l.allows("raise"));
+        assert_eq!((l.current_bet, l.call_amount, l.min_raise_to), (2, 2, 4));
+        let pot = rs::seat_view(&h, l.seat).pot;
+        assert_eq!(pot, 3);
+        let presets = raise_presets(&l, pot);
+        let totals: Vec<u64> = presets.iter().map(|p| p.1).collect();
+        // min 4; half pot 2 + 5/2 = 4 (a repeat, dropped); pot 2 + 5 = 7; all in 200
+        assert_eq!(totals, vec![4, 7, 200]);
+        assert!(totals
+            .iter()
+            .all(|&t| (l.min_raise_to..=l.max_raise_to).contains(&t)));
+        // a size below the minimum is raised to it, above the stack is all in
+        assert_eq!(raise_action(&l, 1).unwrap().amount, Some(4));
+        assert_eq!(
+            raise_action(&l, 10_000).unwrap().amount,
+            Some(l.max_raise_to)
+        );
+        assert_eq!(raise_label(&l, 7).as_deref(), Some("RAISE TO 7"));
+        assert_eq!(raise_label(&l, 10_000).as_deref(), Some("ALL IN 200"));
+        // every sized action the bar can send is one the engine accepts
+        for (_, to) in presets {
+            rs::act(&h, &raise_action(&l, to).unwrap()).expect("the engine accepts the size");
+        }
+        // with no bet or raise open there are no sizes
+        let mut closed = l.clone();
+        closed.actions = vec!["fold".into(), "call".into()];
+        assert!(raise_presets(&closed, pot).is_empty());
+        assert!(raise_action(&closed, 7).is_none());
+    }
+
+    #[test]
+    fn a_group_hand_is_told_from_the_heros_side() {
+        // everyone but the big blind folds: a fold win, no showdown
+        let mut h = rs::new_hand(&group_cfg(&[200; 4], 0)).unwrap();
+        while h.in_play() {
+            let l = rs::legal(&h).unwrap();
+            h = rs::act(
+                &h,
+                &Action {
+                    seat: l.seat,
+                    action: "fold".into(),
+                    amount: None,
+                },
+            )
+            .unwrap();
+        }
+        let o = summarise(&h, 0, |_: &[u8]| String::new()).unwrap();
+        assert!(o.text.contains("everyone else folded"), "{}", o.text);
+        assert!(
+            o.text.starts_with(&h.seats[h.bb_seat as usize].name),
+            "{}",
+            o.text
+        );
+
+        // every seat checks or calls down: a showdown between four
+        let mut h = rs::new_hand(&group_cfg(&[200; 4], 0)).unwrap();
+        while h.in_play() {
+            let l = rs::legal(&h).unwrap();
+            let a = if l.allows("check") { "check" } else { "call" };
+            h = rs::act(
+                &h,
+                &Action {
+                    seat: l.seat,
+                    action: a.into(),
+                    amount: None,
+                },
+            )
+            .unwrap();
+        }
+        let names = |cards: &[u8]| -> String {
+            if cards.is_empty() {
+                String::new()
+            } else {
+                "a hand".into()
+            }
+        };
+        let o = summarise(&h, 0, names).unwrap();
+        let r = h.result.as_ref().unwrap();
+        assert!(r.showdown);
+        let hero_net = h.seats[0].stack as i64 - 200;
+        assert_eq!(o.hero_net, hero_net);
+        assert!(o.text.contains("with a hand"), "{}", o.text);
+        if r.pots[0].winners.len() > 1 {
+            assert!(o.text.starts_with("Split pot ("), "{}", o.text);
+        }
+        // heads-up hands keep the sentence they always had
+        let mut hu = rs::new_hand(&group_cfg(&[200, 200], 0)).unwrap();
+        hu = rs::act(
+            &hu,
+            &Action {
+                seat: 0,
+                action: "fold".into(),
+                amount: None,
+            },
+        )
+        .unwrap();
+        let o = summarise(&hu, 0, |_: &[u8]| String::new()).unwrap();
+        assert_eq!(o.text, "Bot 1 wins 1 chip — you folded.");
     }
 }

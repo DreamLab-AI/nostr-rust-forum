@@ -415,6 +415,12 @@ bot_profile = "tag"                                    # house-bot style (tight-
 # [poker.citizens]
 # "sidestr:dreamlab"       = "<64-char lowercase hex>"
 # "sidestr:dreamlab-txbt4" = "<64-char lowercase hex>"
+# Group no-limit hold'em (kit ADR-2041), off unless opted in. `practice = true`
+# adds "No-limit, N seats" to the practice tab: the member and a house bot in
+# every other seat, practice chips only. Money tables stay heads-up limit.
+# [poker.group]
+# practice  = true
+# max_seats = 6                                         # 3 to 9, the member included
 
 
 # ─── Operator custody tier ───────────────────────────────────────────────────
