@@ -421,6 +421,8 @@ bot_profile = "tag"                                    # house-bot style (tight-
 # [poker.group]
 # practice  = true
 # max_seats = 6                                         # 3 to 9, the member included
+# money     = true    # group tables at the chain tables too (ADR-2042), shown only where the
+#                     # house seat runs with --group-max-seats N and its offer says it deals them
 
 
 # ─── Operator custody tier ───────────────────────────────────────────────────

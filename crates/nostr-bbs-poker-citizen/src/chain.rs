@@ -243,7 +243,7 @@ pub struct Facts {
     /// The asset paid with a `hand:<root>` record: root → recipient pubkey →
     /// units. Recipients are members and the house alike, so a hand two
     /// members played is seen settled too.
-    pub hand_payments: BTreeMap<String, BTreeMap<String, u64>>,
+    pub hand_payments: crate::ledger::HandPayments,
     /// Every transaction id on the chain.
     pub txids: HashSet<String>,
     /// The transactions on the chain that the assets rule rejected: their
@@ -346,7 +346,7 @@ pub fn scan(
 type Scanned<F> = (
     StateOf<F>,
     AssetView,
-    BTreeMap<String, BTreeMap<String, u64>>,
+    crate::ledger::HandPayments,
     HashSet<String>,
     HashSet<String>,
 );
@@ -357,7 +357,7 @@ fn scan_in<F: HeaderFamily>(
     dat: &[u8],
     now: Option<u32>,
 ) -> Result<Scanned<F>, String> {
-    let mut hand_payments: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut hand_payments: crate::ledger::HandPayments = BTreeMap::new();
     let mut txids = HashSet::new();
     let mut invalid_txids = HashSet::new();
     let (state, assets) = replay_in::<F>(doc, dat, now, |txdata, outcomes| {
@@ -367,12 +367,17 @@ fn scan_in<F: HeaderFamily>(
             if outcomes.iter().any(|o| o.txid == txid && o.error.is_some()) {
                 invalid_txids.insert(txid.to_string());
             }
-            let Some(root) = records_of(tx)
-                .into_iter()
-                .find_map(|(_, t)| nostr_bbs_poker::rules::parse_hand_memo(&t).map(str::to_string))
+            let records = records_of(tx);
+            let Some(root) = records
+                .iter()
+                .find_map(|(_, t)| nostr_bbs_poker::rules::parse_hand_memo(t).map(str::to_string))
             else {
                 continue;
             };
+            // a group settlement names whose debt it pays (forum ADR-2041)
+            let tag: Option<String> = records
+                .iter()
+                .find_map(|(_, t)| nostr_bbs_poker::group::parse_from_memo(t).map(str::to_string));
             let Some(outcome) = outcomes.iter().find(|o| o.txid == txid) else {
                 continue;
             };
@@ -387,33 +392,56 @@ fn scan_in<F: HeaderFamily>(
                     .copied()
                     .unwrap_or(0)
             };
-            // output 0 is the recipient's carrier (the transfer builder's
-            // shape); any later output to a different key is change, so
-            // only the first carrier of each key counts
-            let payer: Option<String> = tx
+            let outs: Vec<(Option<String>, u64)> = tx
                 .output
                 .iter()
                 .enumerate()
-                .skip(1)
-                .find(|(v, _)| carried(*v) > 0)
-                .and_then(|(_, o)| pubkey_of_script(&o.script_pubkey));
-            for (v, o) in tx.output.iter().enumerate() {
-                let units = carried(v);
-                let Some(to) = pubkey_of_script(&o.script_pubkey) else {
-                    continue;
-                };
-                if units == 0 || Some(&to) == payer.as_ref() && v > 0 {
-                    continue;
-                }
-                *hand_payments
-                    .entry(root.clone())
-                    .or_default()
-                    .entry(to)
-                    .or_default() += units;
-            }
+                .map(|(v, o)| (pubkey_of_script(&o.script_pubkey), carried(v)))
+                .collect();
+            tally_hand_payment(&mut hand_payments, &root, tag.as_deref(), &outs);
         }
     })?;
     Ok((state, assets, hand_payments, txids, invalid_txids))
+}
+
+/// Count one settlement transfer for hand `root` into `paid`, from its
+/// outputs in order as (recipient pubkey, if a key script; units of the
+/// asset carried).
+///
+/// A transfer tagged `from:<payer>` (`tag`, a group settlement, forum
+/// ADR-2041) names its payer: an output back to the payer is change, and
+/// every other carrier counts as paid by the payer. An untagged one is read
+/// by the transfer builder's shape: output 0 is the recipient's carrier and
+/// the first later carrier is the payer's change, so later outputs to that
+/// key are skipped.
+pub fn tally_hand_payment(
+    paid: &mut crate::ledger::HandPayments,
+    root: &str,
+    tag: Option<&str>,
+    outs: &[(Option<String>, u64)],
+) {
+    let payer: Option<&str> = tag.or_else(|| {
+        outs.iter()
+            .skip(1)
+            .find(|(_, units)| *units > 0)
+            .and_then(|(k, _)| k.as_deref())
+    });
+    for (v, (to, units)) in outs.iter().enumerate() {
+        let Some(to) = to else { continue };
+        let change = Some(to.as_str()) == payer && (tag.is_some() || v > 0);
+        if *units == 0 || change {
+            continue;
+        }
+        let p = paid
+            .entry(root.to_string())
+            .or_default()
+            .entry(to.clone())
+            .or_default();
+        p.any += units;
+        if let Some(t) = tag {
+            *p.by.entry(t.to_string()).or_default() += units;
+        }
+    }
 }
 
 impl Facts {
@@ -492,6 +520,22 @@ pub fn build_payment(
     root: &str,
     now: u64,
 ) -> Result<Payment, String> {
+    let memos = vec![nostr_bbs_poker::rules::hand_memo(root)];
+    build_payment_with(key, facts, held, to_pubkey, amount, &memos, now)
+}
+
+/// As [`build_payment`], with the memos given: a group settlement (forum
+/// ADR-2041) carries `hand:<root>` and `from:<payer>`
+/// ([`nostr_bbs_poker::group::from_memo`]).
+pub fn build_payment_with(
+    key: &AgentKey,
+    facts: &Facts,
+    held: &[OutPoint],
+    to_pubkey: &str,
+    amount: u64,
+    memos: &[String],
+    now: u64,
+) -> Result<Payment, String> {
     let to = script_of(to_pubkey).ok_or("the member's pubkey is not 64 hex characters")?;
     let me = key.script();
     if to == me {
@@ -504,7 +548,6 @@ pub fn build_payment(
         .filter(|c| !held.contains(&c.outpoint))
         .collect();
     let chain = facts.state.document();
-    let memos = vec![nostr_bbs_poker::rules::hand_memo(root)];
     let t = build_transfer(
         &TransferRequest {
             chain,
@@ -514,7 +557,7 @@ pub fn build_payment(
             asset: facts.asset,
             to: &to.to_hex_string(),
             amount,
-            memos: &memos,
+            memos,
             fee: None,
         },
         &key.spend_signer(),
@@ -691,5 +734,32 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn hand_payments_are_tallied_by_payee_and_tagged_payer() {
+        let k = |c: char| Some(c.to_string().repeat(64));
+        let (a, b, w) = ("a".repeat(64), "b".repeat(64), "w".repeat(64));
+        let mut paid = crate::ledger::HandPayments::new();
+        // untagged heads-up shape: [winner 6, change back to payer 94]
+        tally_hand_payment(&mut paid, "r0", None, &[(k('w'), 6), (k('a'), 94)]);
+        assert_eq!(paid["r0"][&w].any, 6);
+        assert!(paid["r0"][&w].by.is_empty());
+        assert!(!paid["r0"].contains_key(&a), "change is not a payment");
+        // tagged group shape: each loser pays the winner with its own transfer
+        tally_hand_payment(&mut paid, "r", Some(&a), &[(k('w'), 10), (k('a'), 90)]);
+        tally_hand_payment(&mut paid, "r", Some(&b), &[(k('w'), 7)]);
+        assert_eq!(paid["r"][&w].any, 17);
+        assert_eq!(paid["r"][&w].by[&a], 10);
+        assert_eq!(paid["r"][&w].by[&b], 7);
+        assert!(!paid["r"].contains_key(&a));
+        // a tagged transfer with change first and the payee second still
+        // counts the payee: the tag, not the position, says what is change
+        tally_hand_payment(&mut paid, "r2", Some(&b), &[(k('b'), 50), (k('w'), 5)]);
+        assert_eq!(paid["r2"][&w].by[&b], 5);
+        assert!(!paid["r2"].contains_key(&b));
+        // outputs carrying none of the asset, or not to a key, count nothing
+        tally_hand_payment(&mut paid, "r3", Some(&a), &[(None, 9), (k('w'), 0)]);
+        assert!(!paid.contains_key("r3"));
     }
 }

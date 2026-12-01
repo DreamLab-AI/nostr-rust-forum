@@ -29,6 +29,29 @@ pub struct Agreed {
     pub sb: u64,
     /// The buy-in of that table, base units.
     pub buyin: u64,
+    /// For a group table (forum ADR-2041), the most seats the house said it
+    /// holds; `0` for a heads-up hand. A group hand is bound by
+    /// [`crate::group::bind_group`] against [`Agreed::group`], not by
+    /// [`bind_settlement`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub group_max: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Agreed {
+    /// What a group table agreement binds a hand to, or `None` for a
+    /// heads-up one.
+    pub fn group(&self) -> Option<crate::group::AgreedGroup> {
+        (self.group_max > 0).then_some(crate::group::AgreedGroup {
+            bb: self.bb,
+            sb: self.sb,
+            buyin: self.buyin,
+            max: self.group_max,
+        })
+    }
 }
 
 /// What the house's `Done` message claims about a hand, from one member's
@@ -254,6 +277,7 @@ mod tests {
             bb: 20,
             sb: 10,
             buyin: 2_000,
+            group_max: 0,
         }
     }
 

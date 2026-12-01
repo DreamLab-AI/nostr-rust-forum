@@ -107,6 +107,16 @@ pub enum VerifyError {
     /// The seed is not `sha256(secret ‖ nonce)`.
     #[error("the seed is not the one the secret and the nonce fix")]
     Seed,
+    /// There is not exactly one nonce per player (every seat but the
+    /// house's). A nonce beyond the players' would let the dealer try values
+    /// until the deck suited it while every player's own nonce still showed.
+    #[error("the hand has {got} nonces for {want} players")]
+    Nonces {
+        /// Nonces given.
+        got: usize,
+        /// Players (seats less the house's).
+        want: usize,
+    },
     /// The record's seed is not the claimed one.
     #[error("the record names a different seed")]
     RecordSeed,
@@ -140,6 +150,60 @@ pub enum VerifyError {
     Mismatch(String),
 }
 
+/// Whether every action the record gives seat `seat` is one that seat's
+/// player sent (`sent`, in the order sent), or a check or fold: what a house
+/// may do for a player whose turn ran out. A dealer could otherwise write a
+/// legal hand in which a member called or raised what they never chose and
+/// have them pay for it. Sent actions the record leaves out (refused, or
+/// answering a stale state) are skipped.
+///
+/// # Errors
+///
+/// The index into the record's actions of the first action the player did
+/// not send and a timeout could not have made, with what it was.
+pub fn own_actions_sent(
+    record: &HandRecord,
+    seat: u32,
+    sent: &[Action],
+) -> Result<(), (usize, String)> {
+    let mut next = 0usize;
+    for (index, entry) in record.actions.iter().enumerate() {
+        let HandAction::Act {
+            seat: s, act, to, ..
+        } = entry
+        else {
+            continue;
+        };
+        if *s != seat {
+            continue;
+        }
+        let name = match act {
+            Act::Fold => "fold",
+            Act::Check => "check",
+            Act::Call => "call",
+            Act::Bet => "bet",
+            Act::Raise => "raise",
+        };
+        let same = |a: &Action| {
+            a.action == name && (!matches!(act, Act::Bet | Act::Raise) || a.amount == *to)
+        };
+        if let Some(k) = sent[next.min(sent.len())..].iter().position(same) {
+            next += k + 1;
+            continue;
+        }
+        if !matches!(act, Act::Fold | Act::Check) {
+            return Err((
+                index,
+                match to {
+                    Some(t) => format!("{name} to {t}"),
+                    None => name.to_string(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn describe(a: &Action) -> String {
     match a.amount {
         Some(n) => format!("{} {n}", a.action),
@@ -151,6 +215,17 @@ fn describe(a: &Action) -> String {
 pub fn verify(engine: &dyn Engine, claim: &Claim<'_>) -> Result<Hand, VerifyError> {
     if !fair::check_commit(claim.secret, claim.commit) {
         return Err(VerifyError::Commitment);
+    }
+    let want = claim
+        .record
+        .seats
+        .len()
+        .saturating_sub(usize::from(claim.house_seat.is_some()));
+    if claim.nonces.len() != want || !claim.nonces.iter().all(|n| fair::is_hex64(n)) {
+        return Err(VerifyError::Nonces {
+            got: claim.nonces.len(),
+            want,
+        });
     }
     let nonces: Vec<&str> = claim.nonces.iter().map(String::as_str).collect();
     if fair::seed_of_many(claim.secret, &nonces) != claim.seed {
@@ -374,6 +449,24 @@ mod tests {
             ..claim.clone()
         };
         assert_eq!(verify(&RustEngine, &bad), Err(VerifyError::Seed));
+        // an extra nonce, the dealer's lever for grinding the deck while the
+        // player's own nonce still shows, or none at all
+        let bad = Claim {
+            nonces: vec![nonce.clone(), "33".repeat(32)],
+            ..claim.clone()
+        };
+        assert_eq!(
+            verify(&RustEngine, &bad),
+            Err(VerifyError::Nonces { got: 2, want: 1 })
+        );
+        let bad = Claim {
+            nonces: vec![],
+            ..claim.clone()
+        };
+        assert!(matches!(
+            verify(&RustEngine, &bad),
+            Err(VerifyError::Nonces { .. })
+        ));
         // a different profile: the house's play no longer matches the book
         // (unless this seed's hand had no house decision, which the script
         // guarantees against: the house acts preflop at least)
@@ -489,5 +582,72 @@ mod tests {
             Err(VerifyError::HousePlay { index, .. }) => assert_eq!(index, idx),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_player_pays_only_for_actions_they_sent_or_a_timeout_could_make() {
+        let secret = "11".repeat(32);
+        let nonce = "22".repeat(32);
+        let (h, _) = play(&secret, &nonce, &["raise", "check", "check", "check"]);
+        let record = record_of(&h, None).unwrap();
+        // what seat 0 really did, in order, as its browser sent it
+        let mine: Vec<Action> = record
+            .actions
+            .iter()
+            .filter_map(|e| match e {
+                HandAction::Act {
+                    seat: 0, act, to, ..
+                } => Some(Action {
+                    seat: 0,
+                    action: format!("{act:?}").to_lowercase(),
+                    amount: *to,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert!(mine.iter().any(|a| a.action == "raise"), "{mine:?}");
+        assert_eq!(own_actions_sent(&record, 0, &mine), Ok(()));
+        // a refused send in between is skipped
+        let mut with_refused = vec![Action {
+            seat: 0,
+            action: "bet".into(),
+            amount: Some(999),
+        }];
+        with_refused.extend(mine.iter().cloned());
+        assert_eq!(own_actions_sent(&record, 0, &with_refused), Ok(()));
+        // the raise was never sent: refused, pointing at it
+        let without_raise: Vec<Action> = mine
+            .iter()
+            .filter(|a| a.action != "raise")
+            .cloned()
+            .collect();
+        let err = own_actions_sent(&record, 0, &without_raise).unwrap_err();
+        assert!(err.1.starts_with("raise"), "{err:?}");
+        // a raise sent to another size is not this one
+        let resized: Vec<Action> = mine
+            .iter()
+            .map(|a| Action {
+                amount: a.amount.map(|t| t + 20),
+                ..a.clone()
+            })
+            .collect();
+        assert!(own_actions_sent(&record, 0, &resized).is_err());
+        // checks and folds the house made on a timeout need no send
+        let only_raise: Vec<Action> = mine
+            .iter()
+            .filter(|a| a.action == "raise")
+            .cloned()
+            .collect();
+        let calls = record.actions.iter().any(|e| {
+            matches!(
+                e,
+                HandAction::Act {
+                    seat: 0,
+                    act: Act::Call,
+                    ..
+                }
+            )
+        });
+        assert_eq!(own_actions_sent(&record, 0, &only_raise).is_ok(), !calls);
     }
 }

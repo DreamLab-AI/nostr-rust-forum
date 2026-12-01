@@ -951,9 +951,15 @@ pub struct Poker {
 /// (kit ADR-2041).
 ///
 /// `practice = true` adds a group no-limit table to the practice tab: the
-/// member and `max_seats - 1` house bots, for practice chips only. Money
-/// tables stay heads-up fixed-limit whatever this says; ADR-2041 records
-/// what a group table that settles on a chain needs first.
+/// member and `max_seats - 1` house bots, for practice chips only.
+///
+/// `money = true` lets the chain tables offer group tables too: members of
+/// a house seat that deals them (`nostr-bbs-poker-citizen
+/// --group-max-seats N`, its offer saying `group_max > 0`) open and join
+/// no-limit tables of three or more, the house dealing with no seat of its
+/// own, each loser paying each winner it owes on the chain (ADR-2041). The
+/// forum shows them only where the house's offer says it deals them, so a
+/// house seat not yet updated leaves the money tables heads-up.
 ///
 /// # Example
 ///
@@ -970,6 +976,12 @@ pub struct Poker {
 /// // off by default, and then not projected at all
 /// assert!(!Poker::default().group.practice);
 /// assert!(!Poker::default().to_env_json().contains("group"));
+/// // money is left out of the projection unless it is on
+/// assert!(!p.to_env_json().contains("money"));
+/// let m: Poker = toml::from_str("[group]\nmoney = true\n").unwrap();
+/// let env: serde_json::Value = serde_json::from_str(&m.to_env_json()).unwrap();
+/// assert_eq!(env["group"]["money"], true);
+/// assert_eq!(env["group"]["practice"], false);
 ///
 /// let wide: Poker = toml::from_str("[group]\npractice = true\nmax_seats = 10\n").unwrap();
 /// assert!(wide.validate().is_err());
@@ -980,6 +992,10 @@ pub struct PokerGroup {
     /// Offer the group no-limit practice table. Defaults to `false`.
     #[serde(default)]
     pub practice: bool,
+    /// Offer group tables at the chain tables, where the house seat deals
+    /// them. Defaults to `false`; left out of the projection when off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub money: bool,
     /// Seats at a group table, the member included: 3 to 9. Defaults to `6`.
     #[serde(default = "default_poker_group_max_seats")]
     pub max_seats: u32,
@@ -995,6 +1011,7 @@ impl Default for PokerGroup {
     fn default() -> Self {
         Self {
             practice: false,
+            money: false,
             max_seats: default_poker_group_max_seats(),
         }
     }
@@ -1004,7 +1021,7 @@ impl PokerGroup {
     /// Whether no group table is offered, so the projection leaves the key
     /// out and a deployment that never opted in renders what it did before.
     pub fn is_off(&self) -> bool {
-        !self.practice
+        !self.practice && !self.money
     }
 }
 
@@ -1268,6 +1285,7 @@ mod poker_tests {
             coach_pubkey: Some("2d".repeat(32)),
             group: PokerGroup {
                 practice: true,
+                money: true,
                 max_seats: 7,
             },
         };

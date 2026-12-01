@@ -14,6 +14,7 @@
 //! | [`record`] | An engine hand → a HAND.md record | — |
 //! | [`protocol`] | The member ↔ house messages | — |
 //! | [`bind`] | Check a hand's reported settlement and opponent against the verified replay, and derive the payment from it | — |
+//! | [`group`] | Group money tables: seat order, the button, the transfer set and the `from:` memo, and binding a group `Done` to its replay | — |
 //! | [`verify`] | Replay a finished hand from its seed and check the house played by the book | — |
 //!
 //! # The table, in one paragraph
@@ -72,6 +73,7 @@ pub mod bind;
 pub mod bots;
 pub mod engine;
 pub mod fair;
+pub mod group;
 pub mod protocol;
 pub mod record;
 pub mod rules;

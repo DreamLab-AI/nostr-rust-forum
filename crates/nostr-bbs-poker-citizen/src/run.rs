@@ -93,6 +93,14 @@ pub struct Cli {
     /// An operator's pubkey (64 hex, or npub1…) to send alerts to as a gift-wrapped direct message on the forum relay: halted payout debts and a producer that keeps refusing. Each debt and cause is sent once per window. The relay must admit this key as a gift-wrap recipient (whitelisted, e.g. the operator's forum account) or it refuses the DM. Unset, alerts go to stderr only.
     #[arg(long, env = "POKER_CITIZEN_ALERT_PUBKEY", value_name = "PUBKEY")]
     alert_pubkey: Option<String>,
+    /// Deal group tables of up to this many members (3 to 9), no-limit, the house holding no seat (forum ADR-2041); 0 deals none. The forum shows group tables only where its `[poker.group] money` is on and this house's offer says it deals them.
+    #[arg(
+        long,
+        env = "POKER_GROUP_MAX_SEATS",
+        default_value_t = 0,
+        value_name = "N"
+    )]
+    group_max_seats: u32,
     /// How often the chain is re-read, seconds.
     #[arg(long, default_value_t = 15)]
     poll_secs: u64,
@@ -179,6 +187,15 @@ pub async fn main() -> Result<(), String> {
     if stakes_bb.is_empty() {
         return Err("--stakes-bb lists no big blind".into());
     }
+    if cli.group_max_seats != 0
+        && !(nostr_bbs_poker::group::MIN_SEATS..=nostr_bbs_poker::group::MAX_SEATS)
+            .contains(&cli.group_max_seats)
+    {
+        return Err(format!(
+            "--group-max-seats must be 0 or 3 to 9 (got {})",
+            cli.group_max_seats
+        ));
+    }
     let state = match std::fs::read_to_string(&cli.state) {
         Ok(json) => State::parse(&json)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
@@ -191,6 +208,7 @@ pub async fn main() -> Result<(), String> {
         daily_cap: cli.daily_cap,
         claim_grace_secs: cli.claim_grace_secs,
         ticker: served.ticker.clone(),
+        group_max: cli.group_max_seats,
     };
     let house = House {
         pubkey: pubkey.clone(),
@@ -408,6 +426,16 @@ impl Runner {
             hero_asset: f.units_of(hero),
             house_asset: f.units_of_script(&self.key.script(), &held),
         }
+    }
+
+    /// Deal the group tables that are due, checking every member's holding
+    /// on the chain as read; nothing is dealt before the chain has been read.
+    fn deal_due(&mut self, now: u64) -> Vec<Effect> {
+        let Some(f) = &self.facts else {
+            return Vec::new();
+        };
+        let holdings = |pk: &str| f.units_of(pk);
+        self.citizen.deal_due(now, &holdings)
     }
 
     async fn send(&mut self, relay: &mut Relay, to: &str, msg: &ToHero) {
@@ -657,7 +685,8 @@ impl Runner {
             }
         };
         let balances = self.balances_for(&hero);
-        let effects = self.citizen.handle(&hero, msg, now, balances);
+        let mut effects = self.citizen.handle(&hero, msg, now, balances);
+        effects.extend(self.deal_due(now));
         // a message that changed the table is saved with its id before
         // anything it produced is sent; one that changed nothing writes
         // nothing, and is remembered in memory only
@@ -709,6 +738,7 @@ impl Runner {
                     self.refresh_chain().await;
                     let now = now_secs();
                     let mut effects = self.citizen.tick(now);
+                    effects.extend(self.deal_due(now));
                     if let Some(f) = &self.facts {
                         effects.extend(self.citizen.payments_seen(&f.hand_payments, now));
                     }

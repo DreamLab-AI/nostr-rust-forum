@@ -3,7 +3,7 @@ id: ADR-2041
 title: Offer group no-limit hold'em where a deployment opts in, starting at the practice table; money tables stay heads-up limit until their settlement is built
 date: 2026-12-01
 decision_status: accepted
-implementation_status: partial
+implementation_status: complete
 activation_status: staged
 supersedes: []
 superseded_by: []
@@ -12,8 +12,8 @@ owner: jjohare
 review_trigger: a deployment turning on [poker.group] practice (the activation step); any proposal to deal a group hand that settles on a chain; a proposal to let the house bot take a seat at a money table with more than two seats; a vendored-engine update (regenerate both fixture files); the 3D scene gaining more than two seats
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class:
-acceptance_boundary:
+evidence_class: source+test
+acceptance_boundary: The practice table's native tests, the multiway fixtures and a browser run on a local build establish the practice table; the money tables' evidence is ADR-2042's. Live play by a member is not established here.
 ---
 
 # ADR-2041: Offer group no-limit hold'em where a deployment opts in, starting at the practice table
@@ -119,3 +119,10 @@ At the base `f7b6864`, with this change applied:
   that the disposed heads-up surface had provided, and the page panicked (`flat_peek.rs`, disposed
   signal). The group branch now provides its own flat peek. Its layout is keyed on a seat-count memo, so
   it is not rebuilt on every action.
+
+## Amendment 2026-12-02
+
+Decision 8's money-table work is built in [ADR-2042](ADR-2042-group-money-tables-settle-one-transfer-per-debt.md):
+the house deals group tables with no seat when started with `--group-max-seats`, `[poker.group] money` lets the
+forum show them, and each debt is settled by its own transfer tagged `from:<payer>`. With that, this ADR's
+`implementation_status` is complete for what it decided; activation of the money tables is tracked on ADR-2042.

@@ -213,6 +213,7 @@ mod tests {
             bb: 20,
             sb: 10,
             buyin: 2_000,
+            group_max: 0,
         }
     }
 

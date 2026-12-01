@@ -40,7 +40,7 @@ use crate::components::fx::use_render_tier;
 use crate::components::poker_coach::PokerCoach;
 use crate::components::poker_schedule::ScheduleGameModal;
 use crate::components::table3d::{self, PeekGroup, Pick, PickTarget, Table3d, Table3dStatus};
-use crate::poker::live::{LiveStore, Pay};
+use crate::poker::live::{group_receipt, LegStatus, LiveStore, Pay};
 use crate::poker::{
     self, AssetTable, Choice, HandConfig, HandOutcome, HandState, HistoryRow, Legal, RosterEntry,
     SeatConfig, SeatView, Stake,
@@ -1458,6 +1458,22 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
     };
     let live = LiveStore::new(relay.clone(), signer, auth, wallet, &me, &citizen);
     let citizen_pk = StoredValue::new(citizen.clone());
+    // Group tables (ADR-2041): shown only where the operator opted in and
+    // this house's offer says it deals them.
+    let poker_cfg = StoredValue::new(poker::PokerConfig::load());
+    let group_money = Memo::new(move |_| {
+        live.offer
+            .get()
+            .is_some_and(|o| poker_cfg.with_value(|c| c.group_money(o.group_max)))
+    });
+    let group_players = Memo::new(move |_| match (live.hand.get(), live.finished.get()) {
+        (Some(h), _) => h.players,
+        (None, Some(f)) => f.players,
+        _ => Vec::new(),
+    });
+    let group_on_table = Memo::new(move |_| !group_players.get().is_empty());
+    let table_seats = Memo::new(move |_| group_players.get().len());
+    let raise_to = RwSignal::new(0u64);
 
     // Join once the relay session is NIP-42 authenticated: the inbox REQ is
     // gated on it.
@@ -1496,6 +1512,26 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
         let Some(w) = wallet else { return };
         let Some(snap) = w.snapshot() else { return };
         let Some(f) = live.finished.get() else { return };
+        if let Pay::Group(legs) = &f.pay {
+            for l in legs
+                .iter()
+                .filter(|l| !l.pays && l.status == LegStatus::Awaiting)
+            {
+                let Some(payer) = chain::script_of(&l.who) else {
+                    continue;
+                };
+                if let Some(txid) = group_receipt(
+                    &snap.txs,
+                    &f.root,
+                    &payer.to_hex_string(),
+                    &my_script_hex,
+                    l.amount,
+                ) {
+                    live.received_group(&f.root, &l.who, &txid);
+                }
+            }
+            return;
+        }
         if !matches!(f.pay, Pay::Awaiting { .. }) {
             return;
         }
@@ -1521,9 +1557,27 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
     let inspect: RwSignal<Option<String>> = RwSignal::new(None);
     let hero_act = move |choice: Choice| {
         if my_turn.get_untracked() && !live.busy.get_untracked() && !table_busy.get_untracked() {
-            live.act(choice);
+            if group_on_table.get_untracked() {
+                live.act_to(choice, raise_to.get_untracked());
+            } else {
+                live.act(choice);
+            }
         }
     };
+    let hero_raise = move || hero_act(Choice::Aggressive);
+    // each of our turns at a group table starts the bet size at the minimum
+    Effect::new(move |_| {
+        if !my_turn.get() || !group_on_table.get_untracked() {
+            return;
+        }
+        if let Some(l) = live
+            .hand
+            .get_untracked()
+            .and_then(|h| legal_of_view_live(&h))
+        {
+            raise_to.set(l.min_raise_to);
+        }
+    });
     let keys = window_event_listener(ev::keydown, move |e: web_sys::KeyboardEvent| {
         if e.ctrl_key() || e.meta_key() || e.alt_key() || e.repeat() || typing_into_field(&e) {
             return;
@@ -1535,6 +1589,7 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                 && !live.busy.get_untracked()
                 && !table_busy.get_untracked()
                 && live.waiting.get_untracked().is_none()
+                && live.group.get_untracked().is_none()
             {
                 e.prevent_default();
                 live.sit();
@@ -1576,6 +1631,7 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
             && !table_busy.get()
             && live.offer.get().is_some()
             && live.waiting.get().is_none()
+            && live.group.get().is_none()
             && balance.get().is_some_and(|(d, _)| d >= chosen_buyin.get())
     });
 
@@ -1607,13 +1663,30 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
     };
 
     let bar = move || {
-        let l = live.hand.get().and_then(|h| legal_of_view_live(&h));
-        action_bar(
-            l,
-            in_play.get() && !my_turn.get(),
-            table_busy.get(),
-            hero_act,
-        )
+        let hand = live.hand.get();
+        let l = hand
+            .as_ref()
+            .filter(|h| h.view.to_act == h.seat as i32)
+            .and_then(legal_of_view_live);
+        if group_on_table.get() {
+            let pot = hand.as_ref().map_or(0, |h| h.view.pot);
+            no_limit_bar(
+                l,
+                pot,
+                raise_to,
+                in_play.get() && !my_turn.get(),
+                table_busy.get(),
+                hero_act,
+                hero_raise,
+            )
+        } else {
+            action_bar(
+                hand.and_then(|h| legal_of_view_live(&h)),
+                in_play.get() && !my_turn.get(),
+                table_busy.get(),
+                hero_act,
+            )
+        }
     };
 
     // The 3D table's frame: the hand in play, else the one just finished,
@@ -1646,7 +1719,7 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
     let told = Signal::derive(move || match (live.hand.get(), live.finished.get()) {
         (Some(h), _) => latest_line(
             &h.log,
-            &seat_names(h.seat, &h.opponent, h.house, live),
+            &live_names(h.seat, &h.opponent, h.house, &h.players, live),
             h.seat,
         ),
         (None, Some(f)) => f.text,
@@ -1655,11 +1728,11 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
     let on_pick = Callback::new(move |p: Pick| {
         let text = match (live.hand.get_untracked(), live.finished.get_untracked()) {
             (Some(h), _) => {
-                let names = seat_names(h.seat, &h.opponent, h.house, live);
+                let names = live_names(h.seat, &h.opponent, h.house, &h.players, live);
                 Some(pick_text(p, &h.view, &names, unit))
             }
             (None, Some(f)) => {
-                let names = seat_names(f.seat, &f.opponent, f.house, live);
+                let names = live_names(f.seat, &f.opponent, f.house, &f.players, live);
                 Some(pick_text(p, &f.view, &names, unit))
             }
             _ => None,
@@ -1670,11 +1743,11 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
     let story = move || {
         let (log, seat, names) = match (live.hand.get(), live.finished.get()) {
             (Some(h), _) => {
-                let names = seat_names(h.seat, &h.opponent, h.house, live);
+                let names = live_names(h.seat, &h.opponent, h.house, &h.players, live);
                 (h.log, h.seat, names)
             }
             (None, Some(f)) => {
-                let names = seat_names(f.seat, &f.opponent, f.house, live);
+                let names = live_names(f.seat, &f.opponent, f.house, &f.players, live);
                 (f.log, f.seat, names)
             }
             _ => return ().into_any(),
@@ -1698,6 +1771,37 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
             Pay::Received(txid) => view! { <p class="text-xs text-green-300">"Paid to you — transfer "<span class="font-mono break-all">{txid.clone()}</span></p> }.into_any(),
             Pay::Awaiting { amount } => view! { <p class="text-xs text-amber-300">"You are owed "{*amount}" "{unit}"; waiting for the chain to show it."</p> }.into_any(),
             Pay::Queued { amount, .. } => view! { <p class="text-xs text-amber-300">"You owe "{*amount}" "{unit}". Your last payment is still confirming; this one goes out by itself when it lands (about a minute)."</p> }.into_any(),
+            Pay::Group(legs) => {
+                let rows = legs.iter().map(|l| {
+                    let who = l.who.clone();
+                    let (tone, line) = match (&l.status, l.pays) {
+                        (LegStatus::Owed(None), _) => ("text-amber-300", format!("You owe {} {unit}", l.amount)),
+                        (LegStatus::Owed(Some(e)), _) => ("text-red-400", format!("You owe {} {unit} (not sent: {e})", l.amount)),
+                        (LegStatus::Queued, _) => ("text-amber-300", format!("You owe {} {unit}; it goes out when your last payment lands", l.amount)),
+                        (LegStatus::Sent(t), _) => ("text-gray-300", format!("You paid {} {unit} · {}…", l.amount, &t[..t.len().min(12)])),
+                        (LegStatus::Awaiting, _) => ("text-amber-300", format!("Owes you {} {unit}; waiting for the chain", l.amount)),
+                        (LegStatus::Received(t), _) => ("text-green-300", format!("Paid you {} {unit} · {}…", l.amount, &t[..t.len().min(12)])),
+                    };
+                    let dir = if l.pays { "to " } else { "from " };
+                    view! {
+                        <li class=format!("text-xs {tone}")>
+                            {line}" — "{dir}<Name pubkey=who />
+                        </li>
+                    }
+                }).collect_view();
+                let retry = legs.iter().any(|l| l.pays && matches!(l.status, LegStatus::Owed(Some(_))));
+                view! {
+                    <ul class="space-y-0.5">{rows}</ul>
+                    {retry.then(|| view! {
+                        <button
+                            class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-gray-900"
+                            on:click=move |_| live.pay_now()
+                        >
+                            "Pay now"
+                        </button>
+                    })}
+                }.into_any()
+            }
             Pay::Owed { amount, error, .. } => {
                 let amount = *amount;
                 view! {
@@ -1724,6 +1828,133 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
             </div>
         }
         .into_any()
+    };
+
+    // A group hand is shown flat: the 3D scene seats two. Its card
+    // inspection is provided by this branch, so a slot never reads the
+    // heads-up surface's after the game changes (ADR-2041 Decision 4).
+    let group_surface = move || {
+        let peek_live = provide_flat_peek(Signal::derive(|| true), frame3d.into());
+        let n = table_seats.get();
+        let now = move || match (live.hand.get(), live.finished.get()) {
+            (Some(h), _) => Some((h.view, h.seat)),
+            (None, Some(f)) => Some((f.view, f.seat)),
+            _ => None,
+        };
+        view! {
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {(0..n).map(|i| move || {
+                    let (v, seat) = now()?;
+                    if i as u32 == seat {
+                        return None;
+                    }
+                    let pk = group_players.get().get(i).cloned()?;
+                    Some(seat_panel(
+                        &v,
+                        i as u32,
+                        view! { <KeyName pubkey=pk key_class="font-mono" /> }.into_any(),
+                        Some("a member · the house deals".to_string()),
+                        unit,
+                        false,
+                    ))
+                }).collect_view()}
+            </div>
+            <div class="flex flex-col items-center gap-2 py-2">
+                <div class="flex gap-1.5 sm:gap-2">{board}</div>
+                {move || now().map(|(v, _)| view! {
+                    <p class="text-sm text-gray-300">
+                        "Pot "<span class="font-mono text-amber-300">{v.pot}</span>
+                        <span class="text-gray-500">" · "{v.street.clone()}</span>
+                    </p>
+                })}
+            </div>
+            {move || now().map(|(v, seat)| seat_panel(&v, seat, "You".into_any(), None, unit, true))}
+            <p class="sr-only" aria-live="polite">{move || told.get()}</p>
+            <p class="sr-only" aria-live="polite">{move || peek_live.get()}</p>
+        }
+        .into_any()
+    };
+
+    let group_card = move || {
+        let o = live.offer.get()?;
+        let at = live.group.get();
+        let free = balance.get().map_or(0, |(d, _)| d);
+        let lobby_ok = !in_play.get()
+            && !live.busy.get()
+            && !table_busy.get()
+            && live.waiting.get().is_none()
+            && at.is_none();
+        let me_now = live.me();
+        let open_label = live
+            .offer
+            .get()
+            .and_then(|o| o.tables.into_iter().find(|t| t.bb == live.stake_bb.get()))
+            .map(|t| format!("Open a group table at {}", t.label))
+            .unwrap_or_else(|| "Open a group table".into());
+        let mine = at.map(|g| {
+            let when = if g.deal_at.is_some() {
+                "Three have joined: it deals shortly, or at once when full.".to_string()
+            } else {
+                "It needs three to deal, and closes if no one else joins within five minutes.".to_string()
+            };
+            view! {
+                <div class="rounded-lg bg-amber-900/30 border border-amber-500/40 p-3 text-sm space-y-2">
+                    <p class="text-gray-100">
+                        {format!("You are at a {}/{} group table: {} of {} joined. ", g.sb, g.bb, g.players.len(), g.max)}
+                        {when}
+                    </p>
+                    <ul class="text-xs text-gray-300 space-y-0.5">
+                        {g.players.iter().map(|p| view! { <li><Name pubkey=p.clone() /></li> }).collect_view()}
+                    </ul>
+                    <button
+                        class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-700 hover:bg-gray-600 text-gray-100"
+                        on:click=move |_| live.leave_group()
+                    >
+                        "Leave the table"
+                    </button>
+                </div>
+            }
+        });
+        let others = o
+            .groups
+            .iter()
+            .filter(|g| !g.players.contains(&me_now))
+            .map(|g| {
+                let commit = g.commit.clone();
+                let afford = free >= g.buyin;
+                view! {
+                    <li class="flex items-center justify-between gap-2 text-sm">
+                        <span class="text-gray-200">
+                            {format!("{}/{} · {} of {} · buy-in {} {unit}", g.sb, g.bb, g.players.len(), g.max, g.buyin)}
+                        </span>
+                        <button
+                            class="px-2 py-1 rounded text-xs font-semibold bg-gray-700 hover:bg-gray-600 text-amber-300 disabled:opacity-50"
+                            prop:disabled=!(lobby_ok && afford)
+                            on:click=move |_| live.join_group(&commit)
+                        >
+                            "Join"
+                        </button>
+                    </li>
+                }
+            })
+            .collect_view();
+        Some(view! {
+            <div class="glass-card p-4 space-y-2">
+                <h2 class="text-sm font-semibold text-white">"Group tables"</h2>
+                <p class="text-[11px] text-gray-500">
+                    {format!("No-limit for 3 to {} members. The house deals and holds no seat; seats go in key order and the button is drawn from the shuffle. Each loser pays each winner it owes, one transfer each.", o.group_max)}
+                </p>
+                {mine}
+                <ul class="space-y-1">{others}</ul>
+                <button
+                    class="w-full min-h-[40px] px-3 py-2 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-gray-900 disabled:opacity-50"
+                    prop:disabled=!(lobby_ok && free >= chosen_buyin.get())
+                    on:click=move |_| live.open_group()
+                >
+                    {open_label}
+                </button>
+            </div>
+        })
     };
 
     let present_list = move || {
@@ -1791,7 +2022,11 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                 <div>
                     <h1 class="text-2xl font-bold text-white">{table.title()}</h1>
                     <p class="text-sm text-gray-400">
-                        {format!("Heads-up limit hold'em for {unit} on {} (testnet, no value). The house deals every hand; the loser pays the winner one transfer.", profile.id)}
+                        {move || if group_money.get() {
+                            format!("Heads-up limit hold'em, or no-limit group tables, for {unit} on {} (testnet, no value). The house deals every hand; losers pay winners on the chain.", profile.id)
+                        } else {
+                            format!("Heads-up limit hold'em for {unit} on {} (testnet, no value). The house deals every hand; the loser pays the winner one transfer.", profile.id)
+                        }}
                     </p>
                 </div>
                 <div class="text-right text-sm text-gray-300">
@@ -1814,6 +2049,10 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
             <div class="grid gap-4 lg:grid-cols-3">
                 <div class="lg:col-span-2 space-y-4">
                     <div class="glass-card p-4 sm:p-6 space-y-4">
+                        {move || if group_on_table.get() {
+                            group_surface()
+                        } else {
+                            view! {
                         <TableSurface
                             frame=frame3d
                             near_name=Signal::derive(|| "You".to_string())
@@ -1875,6 +2114,8 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                             }
                         }}
                         </TableSurface>
+                            }.into_any()
+                        }}
 
                         {settlement}
                         {bar}
@@ -1921,8 +2162,15 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                         </Show>
 
                         <p class="kbd-hint text-xs text-gray-500">
-                            "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise · Enter sit"
+                            {move || if group_on_table.get() {
+                                "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise to the size set"
+                            } else {
+                                "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise · Enter sit"
+                            }}
                         </p>
+                        <Show when=move || group_on_table.get()>
+                            <p class="text-xs text-gray-500">"The 3D table seats two, so a group table is shown flat."</p>
+                        </Show>
                     </div>
 
                     <div class="glass-card p-4 text-xs space-y-2">
@@ -1941,6 +2189,7 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                         <ul class="space-y-1">{present_list}</ul>
                         <p class="text-[10px] text-gray-500">"House: "<span class="font-mono break-all">{citizen_pk.get_value()}</span></p>
                     </div>
+                    {move || if group_money.get() { group_card().into_any() } else { ().into_any() }}
                     <div class="glass-card p-4 space-y-2">
                         <h2 class="text-sm font-semibold text-white">"This hand"</h2>
                         <ul class="text-xs text-gray-400 space-y-0.5">{story}</ul>
@@ -1977,6 +2226,31 @@ fn seat_names(seat: u32, opponent: &str, house: bool, live: LiveStore) -> Vec<St
                 "You".to_string()
             } else {
                 other.clone()
+            }
+        })
+        .collect()
+}
+
+/// The display names for a live hand's seats: a group hand's every member
+/// by name and "You", or a heads-up hand's two ([`seat_names`]).
+fn live_names(
+    seat: u32,
+    opponent: &str,
+    house: bool,
+    players: &[String],
+    live: LiveStore,
+) -> Vec<String> {
+    if players.is_empty() {
+        return seat_names(seat, opponent, house, live);
+    }
+    players
+        .iter()
+        .enumerate()
+        .map(|(i, pk)| {
+            if i as u32 == seat {
+                "You".to_string()
+            } else {
+                crate::components::user_display::use_display_name_tracked(pk)
             }
         })
         .collect()
