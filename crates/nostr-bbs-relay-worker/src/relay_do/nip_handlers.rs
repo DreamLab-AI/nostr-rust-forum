@@ -1124,6 +1124,18 @@ impl NostrRelayDO {
         ip: &str,
         event: NostrEvent,
     ) {
+        // A retired relay (WRITES_CLOSED set) refuses every write, loudly,
+        // before any other check: nothing is stored, admitted or broadcast.
+        let closed = self
+            .env
+            .var(super::writes_closed::WRITES_CLOSED_VAR)
+            .ok()
+            .map(|v| v.to_string());
+        if let Some(reason) = super::writes_closed::writes_closed_reason(closed.as_deref()) {
+            Self::send_ok(ws, &event.id, false, &reason);
+            return;
+        }
+
         // Rate limit
         if !self.check_rate_limit(ip) {
             Self::send_notice(ws, "rate limit exceeded");

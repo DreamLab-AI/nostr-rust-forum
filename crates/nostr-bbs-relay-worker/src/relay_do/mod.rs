@@ -39,6 +39,7 @@ mod session;
 mod single_flight;
 mod storage;
 mod topic_page;
+mod writes_closed;
 
 use crate::auth::AdminCache;
 pub(crate) use mod_cache::ModCache;
