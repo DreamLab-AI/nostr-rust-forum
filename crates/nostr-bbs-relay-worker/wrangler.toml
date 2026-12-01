@@ -7,6 +7,10 @@ command = "worker-build --release"
 
 [vars]
 
+# Retired-relay mode: a non-empty message refuses every EVENT with a NIP-01
+# "blocked:" reason (reads keep working). Leave unset on a live relay.
+# WRITES_CLOSED = "moved to wss://new-relay.example"
+
 # System One advisory integration. Errors retain the existing result.
 JEV_TRIAGE = "1"
 JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone"

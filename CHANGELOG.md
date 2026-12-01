@@ -18,6 +18,16 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Relay: `WRITES_CLOSED` retires a relay without losing its history
+
+Set the relay worker var `WRITES_CLOSED` to a short message (for example where the new relay is) and every `EVENT` is
+refused with `["OK", id, false, "blocked: this relay is closed to writes: <message>"]` before any other check: nothing is
+stored, admitted or broadcast. `REQ`, `COUNT` and NIP-42 `AUTH` keep working, so the old relay stays readable for
+switch-back and as a record. Unset or blank leaves writes open. HTTP admin endpoints are not affected. Why: a relay kept
+after a move kept answering `accepted` to writes nobody read, so forgotten clients and agents looked healthy.
+The deployment-specific `e2e-smoke-test.mjs` and `e2e-forum-test.mjs` (unreferenced since May, hard-coded to one
+deployment's retired workers) are removed.
+
 ### Encrypted zones: removal owes a key rotation (ADR-2040), shipped switched off
 
 Removing someone from an encrypted zone used to leave the zone key as it was until an admin remembered to press
