@@ -294,6 +294,10 @@ pub struct LiveStore {
     /// The actions this page sent, by hand: a finished hand is paid only if
     /// the record charges us for nothing else (checks and folds aside).
     sent: StoredValue<HashMap<String, Vec<nostr_bbs_poker::engine::Action>>>,
+    /// Our signed join proofs, by table, so a repeated join resends the same.
+    joins: StoredValue<HashMap<String, SignedJoin>>,
+    /// Tables whose join is still being signed.
+    joining: StoredValue<HashSet<String>>,
 }
 
 /// Whether an offer sent at `at` shows that the hand last shown (sent at
@@ -436,8 +440,9 @@ fn actions_check(
 }
 
 /// The latest transfer among `txs` that pays group hand `root` to `mine` (a
-/// script, hex) from `payer` (a script, hex), once the chain shows at least
-/// `amount` paid that way in all.
+/// script, hex) tagged `from:<payer>` (a pubkey: the attribution the house's
+/// ledger clears the debt by), once the chain shows at least `amount` paid
+/// that way in all.
 pub fn group_receipt(
     txs: &[chain::TxSummary],
     root: &str,
@@ -450,7 +455,7 @@ pub fn group_receipt(
         .filter(|t| {
             t.broken.is_none()
                 && t.hand_root.as_deref() == Some(root)
-                && t.ins.iter().any(|l| l.script.eq_ignore_ascii_case(payer))
+                && t.hand_from.as_deref() == Some(payer)
         })
         .collect();
     let to_me = |t: &&chain::TxSummary| -> u64 {
@@ -575,6 +580,8 @@ impl LiveStore {
             shown: StoredValue::new(None),
             paying: StoredValue::new(false),
             sent: StoredValue::new(HashMap::new()),
+            joins: StoredValue::new(HashMap::new()),
+            joining: StoredValue::new(HashSet::new()),
         };
         if let Some(why) = unreadable {
             store.notice.set(Some(format!(
@@ -771,9 +778,15 @@ impl LiveStore {
             return;
         };
         self.busy.set(true);
+        // a call is remembered with what it cost, so it cannot later stand
+        // for a dearer one
+        let mut kept = action.clone();
+        if kept.action == "call" {
+            kept.amount = Some(l.call_amount);
+        }
         self.sent.update_value(|m| {
             if let Some(v) = m.get_mut(&h.commit) {
-                v.push(action.clone());
+                v.push(kept);
             }
         });
         self.send(ToCitizen::Act {
@@ -802,9 +815,15 @@ impl LiveStore {
             return;
         };
         self.busy.set(true);
+        // a call is remembered with what it cost, so it cannot later stand
+        // for a dearer one
+        let mut kept = action.clone();
+        if kept.action == "call" {
+            kept.amount = Some(l.call_amount);
+        }
         self.sent.update_value(|m| {
             if let Some(v) = m.get_mut(&h.commit) {
-                v.push(action.clone());
+                v.push(kept);
             }
         });
         self.send(ToCitizen::Act {
@@ -941,66 +960,82 @@ impl LiveStore {
             ));
             return;
         };
-        // a second click before the house answers sends the same nonce: the
-        // house keeps the first join, and the hand must check against it
-        let kept = self.nonces.with_value(|n| n.get(&commit).cloned());
-        let Some(nonce) = kept.or_else(fresh_seed) else {
-            self.error.set(Some(
-                "This browser offers no secure random source, so no shuffle can be committed."
-                    .into(),
-            ));
+        // A second click before the house answers resends the same join:
+        // the house keeps the first, and the hand must check against its
+        // nonce and the table agreed then.
+        if self.group.get_untracked().is_some() {
+            self.error
+                .set(Some("You are already waiting at a group table.".into()));
             return;
-        };
-        self.nonces.update_value(|n| {
-            n.insert(commit.clone(), nonce.clone());
-        });
+        }
+        if self.joining.with_value(|j| j.contains(&commit)) {
+            return; // the first click's join is still being signed
+        }
+        if let Some(proof) = self.joins.with_value(|j| j.get(&commit).cloned()) {
+            let agreed_bb = self
+                .agreed
+                .with_value(|a| a.get(&commit).map(|a| a.bb))
+                .unwrap_or(bb);
+            self.send_join(commit, agreed_bb, proof);
+            return;
+        }
         self.agreed.update_value(|a| {
             a.insert(commit.clone(), agreed);
         });
-        self.remember_choices();
+        self.joining.update_value(|j| {
+            j.insert(commit.clone());
+        });
         self.error.set(None);
-        // the join carries our signed proof that this key joins this table
-        // with this nonce, so the house can neither seat someone in our
-        // place nor change our nonce (ADR-2042)
+        // The join carries our signed proof that this key joins this table,
+        // and our nonce is the hash of its signature, so the house can
+        // neither seat someone in our place nor choose our nonce (ADR-2042).
         let (Some(out), Some(me)) = (self.outbox(), self.me.try_get_value()) else {
             return;
         };
-        let error = self.error;
+        let store = *self;
         wasm_bindgen_futures::spawn_local(async move {
             let unsigned = nostr_bbs_core::event::UnsignedEvent {
                 pubkey: me,
                 created_at: Self::now(),
                 kind: nostr_bbs_poker::group::JOIN_PROOF_KIND,
                 tags: vec![vec!["p".to_string(), out.citizen.clone()]],
-                content: nostr_bbs_poker::group::join_proof_content(&commit, &nonce),
+                content: nostr_bbs_poker::group::join_proof_content(&commit),
             };
-            let proof = match out.signer.sign_event(unsigned).await {
+            let signed = out.signer.sign_event(unsigned).await;
+            store.joining.try_update_value(|j| {
+                j.remove(&commit);
+            });
+            let proof = match signed {
                 Ok(ev) => signed_join_of(&ev),
                 Err(e) => {
-                    error.try_set(Some(format!("Could not sign your join: {e}")));
+                    store
+                        .error
+                        .try_set(Some(format!("Could not sign your join: {e}")));
                     return;
                 }
             };
-            let msg = ToCitizen::Join {
-                v: VERSION,
-                commit,
-                bb,
-                nonce,
-                proof,
-            };
-            match gift_wrap_with_signer_kind(
-                out.signer.as_ref(),
-                &out.citizen,
-                RUMOR_KIND,
-                &msg.to_json(),
-            )
-            .await
-            {
-                Ok(ev) => out.relay.publish(&ev),
-                Err(e) => {
-                    error.try_set(Some(format!("Could not reach the house: {e}")));
-                }
-            }
+            let Some(proof) = proof else { return };
+            let nonce = nostr_bbs_poker::group::nonce_of(&proof);
+            store.nonces.try_update_value(|n| {
+                n.insert(commit.clone(), nonce);
+            });
+            store.joins.try_update_value(|j| {
+                j.insert(commit.clone(), proof.clone());
+            });
+            store.remember_choices();
+            store.send_join(commit, bb, proof);
+        });
+    }
+
+    /// Send a join for `commit` carrying `proof` (its nonce is the proof's).
+    fn send_join(&self, commit: String, bb: u64, proof: SignedJoin) {
+        let nonce = nostr_bbs_poker::group::nonce_of(&proof);
+        self.send(ToCitizen::Join {
+            v: VERSION,
+            commit,
+            bb,
+            nonce,
+            proof: Some(proof),
         });
     }
 
@@ -1191,7 +1226,11 @@ impl LiveStore {
                 return;
             };
             let to_hex = to.to_hex_string();
-            if let Some(txid) = w.paid_hand_to(&mine, root, &to_hex, leg.amount) {
+            // what this browser or the chain already shows sent for this
+            // leg counts, and only the rest goes out
+            let (sent_so_far, last) = w.hand_paid_to(&mine, &me, root, &to_hex);
+            if sent_so_far >= leg.amount {
+                let txid = last.unwrap_or_default();
                 self.set_leg(root, i, LegStatus::Sent(txid.clone()));
                 self.send(ToCitizen::Paid {
                     root: root.to_string(),
@@ -1200,15 +1239,16 @@ impl LiveStore {
                 });
                 continue;
             }
+            let rest = leg.amount - sent_so_far;
             if let Some((free, incoming)) = w.asset_now_and_incoming(&mine) {
-                if free < leg.amount && free.saturating_add(incoming) >= leg.amount {
+                if free < rest && free.saturating_add(incoming) >= rest {
                     self.set_leg(root, i, LegStatus::Queued);
                     self.pay_group_when_landed(root.to_string(), i, QUEUE_POLLS);
                     return;
                 }
             }
             match w
-                .send_asset_for_group_hand(&auth, to, leg.amount, root, &me)
+                .send_asset_for_group_hand(&auth, to, rest, root, &me)
                 .await
             {
                 Ok(txid) => {
@@ -2249,6 +2289,8 @@ mod tests {
                 .collect(),
             tip_event: None,
             hand_root: Some(root.into()),
+            // the payer's tag, as a group settlement carries it
+            hand_from: ins.first().map(|s| s.to_string()),
             broken: None,
             coinbase: false,
         }
@@ -2349,5 +2391,10 @@ mod tests {
         let mut broken = txs.clone();
         broken[3].broken = Some("rule".into());
         assert_eq!(group_receipt(&broken, "r", payer, me, 10), None);
+        // an untagged payment does not count: the house's ledger would not
+        // clear the debt by it either
+        let mut untagged = txs.clone();
+        untagged[3].hand_from = None;
+        assert_eq!(group_receipt(&untagged, "r", payer, me, 10), None);
     }
 }

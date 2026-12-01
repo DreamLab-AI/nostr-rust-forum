@@ -152,7 +152,10 @@ pub enum VerifyError {
 
 /// Whether every action the record gives seat `seat` is one that seat's
 /// player sent (`sent`, in the order sent), or a check or fold: what a house
-/// may do for a player whose turn ran out. A dealer could otherwise write a
+/// may do for a player whose turn ran out. A sent call carries in `amount`
+/// the chips it cost when the player chose it (`Legal::call_amount`), and
+/// matches only a recorded call of that cost, so a cheap call cannot stand
+/// for a dear one; a bet or raise matches only its own total. A dealer could otherwise write a
 /// legal hand in which a member called or raised what they never chose and
 /// have them pay for it. Sent actions the record leaves out (refused, or
 /// answering a stale state) are skipped.
@@ -169,7 +172,10 @@ pub fn own_actions_sent(
     let mut next = 0usize;
     for (index, entry) in record.actions.iter().enumerate() {
         let HandAction::Act {
-            seat: s, act, to, ..
+            seat: s,
+            act,
+            to,
+            amount,
         } = entry
         else {
             continue;
@@ -185,7 +191,12 @@ pub fn own_actions_sent(
             Act::Raise => "raise",
         };
         let same = |a: &Action| {
-            a.action == name && (!matches!(act, Act::Bet | Act::Raise) || a.amount == *to)
+            a.action == name
+                && match act {
+                    Act::Bet | Act::Raise => a.amount == *to,
+                    Act::Call => a.amount == *amount,
+                    Act::Fold | Act::Check => true,
+                }
         };
         if let Some(k) = sent[next.min(sent.len())..].iter().position(same) {
             next += k + 1;
@@ -596,11 +607,18 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 HandAction::Act {
-                    seat: 0, act, to, ..
+                    seat: 0,
+                    act,
+                    to,
+                    amount,
                 } => Some(Action {
                     seat: 0,
                     action: format!("{act:?}").to_lowercase(),
-                    amount: *to,
+                    amount: if matches!(act, Act::Call) {
+                        *amount
+                    } else {
+                        *to
+                    },
                 }),
                 _ => None,
             })
@@ -632,6 +650,22 @@ mod tests {
             })
             .collect();
         assert!(own_actions_sent(&record, 0, &resized).is_err());
+        // a call sent at one cost does not stand for a call at another
+        let dearer: Vec<Action> = mine
+            .iter()
+            .map(|a| {
+                if a.action == "call" {
+                    Action {
+                        amount: a.amount.map(|c| c + 180),
+                        ..a.clone()
+                    }
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        let calls_made = mine.iter().any(|a| a.action == "call");
+        assert_eq!(own_actions_sent(&record, 0, &dearer).is_err(), calls_made);
         // checks and folds the house made on a timeout need no send
         let only_raise: Vec<Action> = mine
             .iter()

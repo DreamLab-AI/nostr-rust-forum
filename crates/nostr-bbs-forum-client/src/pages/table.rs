@@ -1517,16 +1517,10 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                 .iter()
                 .filter(|l| !l.pays && l.status == LegStatus::Awaiting)
             {
-                let Some(payer) = chain::script_of(&l.who) else {
-                    continue;
-                };
-                if let Some(txid) = group_receipt(
-                    &snap.txs,
-                    &f.root,
-                    &payer.to_hex_string(),
-                    &my_script_hex,
-                    l.amount,
-                ) {
+                // attributed by the payment's from: tag, as the house's ledger does
+                if let Some(txid) =
+                    group_receipt(&snap.txs, &f.root, &l.who, &my_script_hex, l.amount)
+                {
                     live.received_group(&f.root, &l.who, &txid);
                 }
             }

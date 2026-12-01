@@ -3848,7 +3848,8 @@ mod tests {
     }
 
     /// `pk`'s signed join proof for `commit` and `nonce`.
-    fn signed_join(pk: &str, commit: &str, nonce: &str) -> SignedJoin {
+    /// `pk`'s signed join proof for `commit`; its nonce is `group::nonce_of`.
+    fn signed_join(pk: &str, commit: &str) -> SignedJoin {
         let key = nostr_bbs_core::keys::signing_key_from_bytes(&sk_for(pk)).unwrap();
         let ev = nostr_bbs_core::event::sign_event(
             nostr_bbs_core::event::UnsignedEvent {
@@ -3856,7 +3857,7 @@ mod tests {
                 created_at: 1_000,
                 kind: group::JOIN_PROOF_KIND,
                 tags: vec![vec!["p".into(), house().pubkey]],
-                content: group::join_proof_content(commit, nonce),
+                content: group::join_proof_content(commit),
             },
             &key,
         )
@@ -3864,19 +3865,16 @@ mod tests {
         serde_json::from_value(serde_json::to_value(ev).unwrap()).unwrap()
     }
 
-    fn nonce_of(pk: &str) -> String {
-        format!("{:0>64}", &pk[..2])
-    }
-
     fn join(c: &mut Citizen, who: &str, commit: &str, now: u64) -> Vec<Effect> {
+        let proof = signed_join(who, commit);
         c.handle(
             who,
             ToCitizen::Join {
                 v: VERSION,
                 commit: commit.into(),
                 bb: 20,
-                nonce: nonce_of(who),
-                proof: Some(signed_join(who, commit, &nonce_of(who))),
+                nonce: group::nonce_of(&proof),
+                proof: Some(proof),
             },
             now,
             RICH,
@@ -3957,9 +3955,10 @@ mod tests {
         assert!(!live.hand.limit, "group tables are no-limit");
         assert_eq!(live.hand.button, group::button_of(&live.seed, 6));
         let nonces: Vec<&str> = live.nonces.iter().map(String::as_str).collect();
+        // each seat's nonce is the one its own signed proof fixes
         assert_eq!(
-            nonces,
-            seated.iter().map(|p| nonce_of(p)).collect::<Vec<_>>()
+            live.nonces,
+            live.proofs.iter().map(group::nonce_of).collect::<Vec<_>>()
         );
         assert_eq!(live.seed, fair::seed_of_many(&live.secret, &nonces));
         assert!(c.groups.is_empty());
@@ -4266,15 +4265,14 @@ mod tests {
         let mut c = group_citizen(6);
         let (a, b) = (gm('a'), gm('b'));
         let commit = offer_commit(&hello(&mut c, &a, 1_000));
-        let n = nonce_of(&a);
-        let try_join = |c: &mut Citizen, proof: Option<SignedJoin>| {
+        let try_join = |c: &mut Citizen, nonce: String, proof: Option<SignedJoin>| {
             c.handle(
                 &a,
                 ToCitizen::Join {
                     v: VERSION,
                     commit: commit.clone(),
                     bb: 20,
-                    nonce: n.clone(),
+                    nonce,
                     proof,
                 },
                 1_000,
@@ -4282,25 +4280,37 @@ mod tests {
             )
         };
         let refused = |out: &[Effect]| matches!(&out[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("signed join proof"));
-        // none; another key's; for another nonce; for another table; tampered
-        assert!(refused(&try_join(&mut c, None)));
+        let mine = signed_join(&a, &commit);
+        let n = group::nonce_of(&mine);
+        // none; another key's; a nonce other than the proof's; another
+        // table's; a forged signature
+        assert!(refused(&try_join(&mut c, n.clone(), None)));
+        let theirs = signed_join(&b, &commit);
         assert!(refused(&try_join(
             &mut c,
-            Some(signed_join(&b, &commit, &n))
+            group::nonce_of(&theirs),
+            Some(theirs)
         )));
         assert!(refused(&try_join(
             &mut c,
-            Some(signed_join(&a, &commit, &"ee".repeat(32)))
+            "ee".repeat(32),
+            Some(mine.clone())
         )));
+        let elsewhere = signed_join(&a, &"9".repeat(64));
         assert!(refused(&try_join(
             &mut c,
-            Some(signed_join(&a, &"9".repeat(64), &n))
+            group::nonce_of(&elsewhere),
+            Some(elsewhere)
         )));
-        let mut forged = signed_join(&a, &commit, &n);
+        let mut forged = mine.clone();
         forged.sig = "00".repeat(64);
-        assert!(refused(&try_join(&mut c, Some(forged))));
-        // its own, for this table and nonce: joined, and the proof is kept
-        let out = try_join(&mut c, Some(signed_join(&a, &commit, &n)));
+        assert!(refused(&try_join(
+            &mut c,
+            group::nonce_of(&forged),
+            Some(forged)
+        )));
+        // its own, for this table, with the nonce it fixes: joined, kept
+        let out = try_join(&mut c, n, Some(mine));
         assert!(
             matches!(&out[0], Effect::Send(_, ToHero::Group { .. })),
             "{out:?}"

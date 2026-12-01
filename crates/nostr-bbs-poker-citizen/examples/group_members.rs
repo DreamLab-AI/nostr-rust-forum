@@ -192,7 +192,6 @@ fn signed_join(
     me: &str,
     citizen: &str,
     commit: &str,
-    nonce: &str,
 ) -> Result<group::SignedJoin, String> {
     let key = nostr_bbs_core::keys::signing_key_from_bytes(sk).map_err(|e| e.to_string())?;
     let ev = nostr_bbs_core::event::sign_event(
@@ -201,19 +200,13 @@ fn signed_join(
             created_at: now_secs(),
             kind: group::JOIN_PROOF_KIND,
             tags: vec![vec!["p".into(), citizen.to_string()]],
-            content: group::join_proof_content(commit, nonce),
+            content: group::join_proof_content(commit),
         },
         &key,
     )
     .map_err(|e| e.to_string())?;
     serde_json::from_value(serde_json::to_value(ev).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())
-}
-
-fn nonce() -> String {
-    let mut b = [0u8; 32];
-    getrandom::getrandom(&mut b).expect("an OS random source");
-    hex::encode(b)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -312,7 +305,8 @@ async fn member(ctx: &Ctx, idx: usize, path: PathBuf) -> Result<Report, String> 
                     let Some(t) = tables.iter().find(|t| t.bb == bb) else {
                         return Err(format!("{tag} no table at {bb}"));
                     };
-                    let n = nonce();
+                    let proof = signed_join(&sk, &me, &cli.citizen, &c)?;
+                    let n = group::nonce_of(&proof);
                     send(
                         &mut relay,
                         &sk,
@@ -323,7 +317,7 @@ async fn member(ctx: &Ctx, idx: usize, path: PathBuf) -> Result<Report, String> 
                             commit: c.clone(),
                             bb,
                             nonce: n.clone(),
-                            proof: Some(signed_join(&sk, &me, &cli.citizen, &c, &n)?),
+                            proof: Some(proof),
                         },
                     )
                     .await;
@@ -345,8 +339,9 @@ async fn member(ctx: &Ctx, idx: usize, path: PathBuf) -> Result<Report, String> 
                     tried_while_owing = true;
                     println!("{tag} tries to open a table while owing {}", owed.len());
                     send(&mut relay, &sk, &me, &cli.citizen, &{
-                        let n = nonce();
-                        let proof = Some(signed_join(&sk, &me, &cli.citizen, &commit, &n)?);
+                        let p = signed_join(&sk, &me, &cli.citizen, &commit)?;
+                        let n = group::nonce_of(&p);
+                        let proof = Some(p);
                         ToCitizen::Join {
                             v: VERSION,
                             commit,

@@ -534,18 +534,19 @@ impl WalletStore {
             .map(|t| t.txid.clone())
     }
 
-    /// The transfer that pays hand `root` from `script` to `to_script`, once
-    /// this browser's pending list and the chain together show at least
-    /// `amount` sent that way. A group hand (forum ADR-2042) can owe several
-    /// winners under one root, so a payment is matched on the payee as well,
-    /// and a short payment does not count as the whole.
-    pub fn paid_hand_to(
+    /// What this member has already sent group hand `root` to `to_script`:
+    /// the units, counting this browser's pending transfers and the chain's
+    /// transfers from `script` tagged `from:<me>` (the tag the house's ledger
+    /// clears a group debt by, forum ADR-2042), and the latest such
+    /// transfer's id. A short payment counts for what it carried, so only the
+    /// rest is sent again.
+    pub fn hand_paid_to(
         &self,
         script: &bitcoin::Script,
+        me: &str,
         root: &str,
         to_script: &str,
-        amount: u64,
-    ) -> Option<String> {
+    ) -> (u64, Option<String>) {
         let pending = self.pending.get_untracked();
         let mine_pending: Vec<&Pending> = pending
             .iter()
@@ -553,13 +554,16 @@ impl WalletStore {
                 p.hand_root.as_deref() == Some(root) && p.to.eq_ignore_ascii_case(to_script)
             })
             .collect();
-        let me = script.to_hex_string();
+        let my_script = script.to_hex_string();
         let snap = self.snapshot_untracked();
         let on_chain: Vec<(String, u64)> = snap
             .iter()
             .flat_map(|s| s.txs.iter())
             .filter(|t| {
-                t.hand_root.as_deref() == Some(root) && t.ins.iter().any(|l| l.script == me)
+                t.broken.is_none()
+                    && t.hand_root.as_deref() == Some(root)
+                    && t.hand_from.as_deref() == Some(me)
+                    && t.ins.iter().any(|l| l.script == my_script)
             })
             .map(|t| {
                 let n = t
@@ -573,19 +577,17 @@ impl WalletStore {
             .filter(|(_, n)| *n > 0)
             .collect();
         // a pending transfer the chain now shows is counted once
-        let total: u64 = on_chain.iter().map(|(_, n)| n).sum::<u64>()
+        let total = on_chain.iter().map(|(_, n)| n).sum::<u64>()
             + mine_pending
                 .iter()
                 .filter(|p| !on_chain.iter().any(|(t, _)| *t == p.txid))
                 .map(|p| p.asset)
                 .sum::<u64>();
-        if total < amount || amount == 0 {
-            return None;
-        }
-        mine_pending
+        let last = mine_pending
             .last()
             .map(|p| p.txid.clone())
-            .or_else(|| on_chain.last().map(|(t, _)| t.clone()))
+            .or_else(|| on_chain.last().map(|(t, _)| t.clone()));
+        (total, last)
     }
 
     /// The asset tipped on a post on this chain, the mirror's count plus this

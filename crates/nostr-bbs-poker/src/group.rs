@@ -22,12 +22,15 @@
 //!   clears. Without it, two losers owing one winner under one root could
 //!   not be told apart, and one payment could clear both debts.
 //!
-//! - **Every seat is signed for.** Each member signs a join proof
-//!   ([`SignedJoin`], a Nostr event of kind [`JOIN_PROOF_KIND`] whose content
-//!   is `<commit>:<nonce>`) and sends it with its join; `Done` carries every
-//!   seat's proof. So the house can neither put a key that never joined in a
-//!   seat (to take a winner's payment), nor add or change a nonce to grind
-//!   the seed: every seat's nonce is the one its own key signed.
+//! - **Every seat is signed for, and its nonce comes from that signature.**
+//!   Each member signs a join proof ([`SignedJoin`], a Nostr event of kind
+//!   [`JOIN_PROOF_KIND`] whose content is the table's commitment) and its
+//!   nonce *is* the hash of that signature ([`nonce_of`]); `Done` carries
+//!   every seat's proof. A BIP-340 signature is unpredictable to anyone
+//!   without the key, so the house cannot choose a nonce, add one, or put
+//!   another key in a seat after the deal: a different key's proof gives a
+//!   different nonce, so a different seed, so a different deck, and the hand
+//!   no longer replays.
 //!
 //! [`bind_group`] holds a house's `Done` for a group hand to all of this and
 //! to what the member agreed to, and returns what the member pays and is
@@ -58,8 +61,9 @@ pub const JOIN_PROOF_KIND: u64 = 20780;
 
 /// A member's signed join proof: a Nostr event (NIP-01 shape, so the
 /// forum's event type reads and writes it unchanged) of kind
-/// [`JOIN_PROOF_KIND`] whose content is [`join_proof_content`]. Its
-/// signature is checked by the caller's Nostr library; this crate checks
+/// [`JOIN_PROOF_KIND`] whose content is [`join_proof_content`], the table's
+/// commitment. The member's nonce for the table is [`nonce_of`] the proof.
+/// Its signature is checked by the caller's Nostr library; this crate checks
 /// what it says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedJoin {
@@ -79,18 +83,27 @@ pub struct SignedJoin {
     pub sig: String,
 }
 
-/// What a member signs to join group table `commit` with `nonce`.
-pub fn join_proof_content(commit: &str, nonce: &str) -> String {
-    format!("{commit}:{nonce}")
+/// What a member signs to join group table `commit`: the commitment itself.
+pub fn join_proof_content(commit: &str) -> String {
+    commit.to_string()
 }
 
-/// Whether `proof` is `member`'s join of table `commit` with `nonce`, as far
-/// as its content goes (the caller checks its signature).
+/// The nonce a join proof fixes: SHA-256 of its signature's hex text, as 64
+/// lowercase hex. Nobody without the member's key can predict it, and the
+/// member cannot usefully choose it (the house's secret is unknown to them).
+pub fn nonce_of(proof: &SignedJoin) -> String {
+    fair::commit(&proof.sig)
+}
+
+/// Whether `proof` is `member`'s join of table `commit` and `nonce` is the
+/// nonce it fixes, as far as its content goes (the caller checks its
+/// signature).
 pub fn proof_says(proof: &SignedJoin, member: &str, commit: &str, nonce: &str) -> bool {
     proof.kind == JOIN_PROOF_KIND
         && proof.pubkey == member
+        && proof.content == join_proof_content(commit)
         && fair::is_hex64(nonce)
-        && proof.content == join_proof_content(commit, nonce)
+        && nonce == nonce_of(proof)
 }
 
 /// One transfer a group hand owes, by seat.
@@ -447,12 +460,8 @@ mod tests {
         true
     }
 
-    fn nonce_for(name: &str) -> String {
-        format!("{:0>64}", &name[..4])
-    }
-
     fn nonces_of(names: &[String]) -> Vec<String> {
-        names.iter().map(|n| nonce_for(n)).collect()
+        proofs_of(names).iter().map(nonce_of).collect()
     }
 
     /// Proofs that say the right thing; their signatures are the caller's
@@ -466,8 +475,10 @@ mod tests {
                 created_at: 1,
                 kind: JOIN_PROOF_KIND,
                 tags: vec![],
-                content: join_proof_content(COMMIT, &nonce_for(n)),
-                sig: "00".repeat(64),
+                content: join_proof_content(COMMIT),
+                // a stand-in signature unique to the key, so each seat's
+                // nonce differs
+                sig: format!("{:0>128}", &n[..8]),
             })
             .collect()
     }
@@ -903,8 +914,14 @@ mod tests {
         let mut by_other = proofs.clone();
         by_other[0].pubkey = pk('2');
         assert_eq!(bind(&nonces, &by_other, &ok), Err(GroupBindError::Proof(0)));
+        // another key's proof re-signed for the same seat gives another
+        // nonce: the seat's nonce no longer matches, so a substituted winner
+        // cannot keep the dealt hand
+        let mut resigned = proofs.clone();
+        resigned[0].sig = format!("{:0>128}", "beef");
+        assert_eq!(bind(&nonces, &resigned, &ok), Err(GroupBindError::Proof(0)));
         let mut other_table = proofs.clone();
-        other_table[0].content = join_proof_content(&"d1".repeat(32), &nonces[0]);
+        other_table[0].content = join_proof_content(&"d1".repeat(32));
         assert_eq!(
             bind(&nonces, &other_table, &ok),
             Err(GroupBindError::Proof(0))
