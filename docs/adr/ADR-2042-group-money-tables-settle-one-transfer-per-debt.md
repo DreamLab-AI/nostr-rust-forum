@@ -178,9 +178,9 @@ After the merge (`22d987c`, kit #166), with the house seat restarted on that bin
   by another transaction, so the 30-minute rule (drop a pending transfer whose coins are still
   unspent) never fired, and the leg counted as paid with no way to send it again.
 - Fix (this record's follow-up): the wallet drops a pending transfer as soon as a coin it spends is
-  spent by another transaction the chain shows (`still_pending`). The table then turns a leg whose
-  transfer is neither pending nor on chain back to owed with the reason (`payment_lost`), and
-  "Pay now" sends it again. Covered by `a_pending_transfer_whose_coin_was_spent_elsewhere_is_dropped`
+  spent by another transaction the chain shows (`fate`: refused, not merely expired). The table then turns a leg whose
+  transfer the wallet saw refused back to owed with the reason (`payment_lost`), and
+  "Pay now" sends it again. A transfer dropped only by the 30-minute rule is not turned back. It may have been mined after the mirror last looked, and paying it again would pay twice. A cross-family review (Codex, OpenAI) raised this. Covered by `a_pending_transfer_whose_coin_was_spent_elsewhere_is_dropped`
   (which fails with the conflict rule removed) and `a_payment_the_chain_refused_is_owed_again`.
 - Not exercised live: a hand with several winners, where one loser pays several legs. That path is
   covered only by the `group` module's exhaustive settlement tests and the citizen binding tests.

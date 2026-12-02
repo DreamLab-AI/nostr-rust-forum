@@ -1364,7 +1364,7 @@ impl LiveStore {
     }
 
     /// Our transfer `txid` for group hand `root` will never land: the
-    /// wallet dropped it and the chain does not show it. Its legs are owed
+    /// chain refused it (the wallet saw one of its coins spent elsewhere). Its legs are owed
     /// again, and "Pay now" sends them afresh.
     pub fn payment_lost(&self, root: &str, txid: &str) {
         if txid.is_empty() {

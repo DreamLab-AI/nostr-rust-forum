@@ -162,34 +162,49 @@ impl Spender {
 /// taken to have been dropped, and its coins are released.
 const PENDING_TTL: u64 = 30 * 60;
 
-/// Whether pending transaction `p` can still land, read against `snap`.
-///
-/// It cannot once the chain shows it, nor once a coin it spends was
-/// created in `snap` and is spent there by another transaction: a
-/// conflict, which happens when the same key spends from a second wallet
-/// before this browser's mirror shows it. The producer refuses such a
-/// transaction and never mines it, and a relay's `OK` does not say so.
-/// Its coins all still unspent after [`PENDING_TTL`] means it was dropped.
-/// A coin the snapshot does not know yet (an older mirror) proves
-/// nothing, and the entry is kept.
-fn still_pending(p: &Pending, snap: &chain::Snapshot, now: u64) -> bool {
+/// What became of one pending transaction, read against a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It may still land.
+    Waiting,
+    /// The chain shows it.
+    Mined,
+    /// A coin it spends was created in the snapshot and is spent there by
+    /// another transaction: a conflict, as when the same key spends from a
+    /// second wallet before this browser's mirror shows it. The producer
+    /// refuses it and never mines it, and a relay's `OK` does not say so.
+    /// Certain, unlike [`Fate::Expired`].
+    Refused,
+    /// Its coins are all still unspent after [`PENDING_TTL`]: taken to be
+    /// dropped, though a lagging mirror may yet show it mined.
+    Expired,
+}
+
+/// Read pending transaction `p` against `snap` at `now`. A coin the
+/// snapshot does not know yet (an older mirror) proves nothing.
+fn fate(p: &Pending, snap: &chain::Snapshot, now: u64) -> Fate {
     if snap.contains(&p.txid) {
-        return false;
+        return Fate::Mined;
     }
     let coins: Vec<OutPoint> = p
         .spent
         .iter()
         .filter_map(|s| s.parse::<OutPoint>().ok())
         .collect();
-    let conflicted = coins
+    if coins
         .iter()
-        .any(|op| snap.contains(&op.txid.to_string()) && !snap.unspent(op));
-    if conflicted {
-        return false;
+        .any(|op| snap.contains(&op.txid.to_string()) && !snap.unspent(op))
+    {
+        return Fate::Refused;
     }
-    let still_unspent = coins.iter().all(|op| snap.unspent(op));
-    !(still_unspent && now.saturating_sub(p.at) > PENDING_TTL)
+    if coins.iter().all(|op| snap.unspent(op)) && now.saturating_sub(p.at) > PENDING_TTL {
+        return Fate::Expired;
+    }
+    Fate::Waiting
 }
+
+/// How many refused transfers a wallet remembers for this page's life.
+const REFUSED_KEPT: usize = 32;
 
 /// One chain's wallet: its reactive state, created once per offered chain
 /// at the app root.
@@ -211,6 +226,8 @@ pub struct WalletStore {
     session_key: StoredValue<Option<SendWrapper<zeroize::Zeroizing<[u8; 32]>>>>,
     pending_owner: StoredValue<String>,
     refresh_armed: StoredValue<bool>,
+    /// Transfers the wallet dropped as [`Fate::Refused`], newest last.
+    refused: StoredValue<Vec<String>>,
 }
 
 /// Every chain's wallet, and which one the member is looking at.
@@ -357,6 +374,7 @@ impl WalletStore {
             session_key: StoredValue::new(None),
             pending_owner: StoredValue::new(String::new()),
             refresh_armed: StoredValue::new(false),
+            refused: StoredValue::new(Vec::new()),
         }
     }
 
@@ -462,8 +480,24 @@ impl WalletStore {
             return;
         };
         let now = now_secs();
-        self.pending
-            .update(|list| list.retain(|p| still_pending(p, &snap, now)));
+        let mut refused = Vec::new();
+        self.pending.update(|list| {
+            list.retain(|p| match fate(p, &snap, now) {
+                Fate::Waiting => true,
+                Fate::Refused => {
+                    refused.push(p.txid.clone());
+                    false
+                }
+                Fate::Mined | Fate::Expired => false,
+            })
+        });
+        if !refused.is_empty() {
+            self.refused.update_value(|r| {
+                r.extend(refused);
+                let over = r.len().saturating_sub(REFUSED_KEPT);
+                r.drain(..over);
+            });
+        }
         self.save_pending();
     }
 
@@ -533,10 +567,12 @@ impl WalletStore {
         Some((free, incoming_units(all, free, sent)))
     }
 
-    /// Whether `txid` is one of this browser's transfers still waiting for
-    /// the chain.
-    pub fn is_pending(&self, txid: &str) -> bool {
-        self.pending.get_untracked().iter().any(|p| p.txid == txid)
+    /// Whether `txid` is a transfer of ours the chain refused: one of its
+    /// coins was spent by another transaction, so it can never land and
+    /// paid nothing. A transfer merely dropped after [`PENDING_TTL`] is not
+    /// one, since a lagging mirror may yet show it mined.
+    pub fn was_refused(&self, txid: &str) -> bool {
+        self.refused.with_value(|r| r.iter().any(|t| t == txid))
     }
 
     /// The transfer that already pays hand `root` from `script`: one waiting
@@ -1101,24 +1137,13 @@ mod tests {
             at,
         };
         let mine = "22".repeat(32);
-        assert!(
-            !still_pending(&p(spent, &mine, now), &snap, now),
-            "conflicted"
-        );
-        assert!(still_pending(&p(unspent, &mine, now), &snap, now), "fresh");
-        assert!(
-            still_pending(&p(unknown, &mine, now), &snap, now),
-            "unknown coin"
-        );
-        assert!(
-            !still_pending(&p(unspent, &mine, now - PENDING_TTL - 1), &snap, now),
-            "dropped after the ttl"
-        );
+        assert_eq!(fate(&p(spent, &mine, now), &snap, now), Fate::Refused);
+        assert_eq!(fate(&p(unspent, &mine, now), &snap, now), Fate::Waiting);
+        assert_eq!(fate(&p(unknown, &mine, now), &snap, now), Fate::Waiting);
+        let old = now - PENDING_TTL - 1;
+        assert_eq!(fate(&p(unspent, &mine, old), &snap, now), Fate::Expired);
         let shown = snap.txs.last().unwrap().txid.clone();
-        assert!(
-            !still_pending(&p(unspent, &shown, now), &snap, now),
-            "mined"
-        );
+        assert_eq!(fate(&p(unspent, &shown, now), &snap, now), Fate::Mined);
     }
 
     /// A pending list saved before ADR-2021 still reads.
