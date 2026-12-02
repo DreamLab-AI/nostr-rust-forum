@@ -51,7 +51,8 @@ max_seats`).
    corner tags have room (`camera.js` `GROUP_X`); each tag is clamped inside the canvas by its own size,
    and seat tags that would still meet are lifted apart, the nearer seat keeping its place (`tags.js`).
    On a phone a tag stacks its chips under the name. Before the first hand the page sends the empty frame
-   `{seats: n}` (`table3d::empty_frame`), so an empty group table already shows its ring.
+   `{seats: n}` (`table3d::empty_frame`), so an empty practice group table, whose size the member chose,
+   already shows its ring. A DREAM group table's size is set by who joins, so it shows its ring from the deal.
 7. **Past six, the table stays flat.** A practice group of seven to nine is wider than the scene lays out:
    `TableSurface` shows the flat table with a one-line note when 3D is on.
 8. **Each surface owns its flat inspection.** Group tables render through the same `TableSurface` as
@@ -83,6 +84,16 @@ At each of the browser seat's four turns, every shown seat tag had been placed (
 idle. At a phone-width viewport (canvas 424px), the six tags overlapped none of each other and stayed
 inside the canvas. The hand ran to showdown. The browser verified the replay and paid its 2-unit leg,
 and the harness reported `PASS` with every member cleared.
+
+During that hand's first turn after a fresh load, the action buttons appeared while the scene still
+showed the previous heads-up hand. They cannot act on it. Each change of table size reaches the scene
+either as a beat or as a snap. A beat holds `busy` until the beat that lands on the new size has played
+(`startBeat`). A snap re-seats the scene in the same call (`snapTo`). The action bar is disabled while
+`busy` holds (`pages/table.rs`, `table_busy`). A sampled rerun (250 ms, site `d2abd0e`) showed FOLD,
+CALL and ALL IN disabled for the first 2.0 s of the deal, then enabled, with six seat tags shown and
+all six placed. A second rerun, starting from a restored heads-up hand, was stopped by a pending group
+the house still held from the previous run. In that rerun the 2→6 change was therefore checked from the
+code paths above, not observed live.
 
 Not covered: while the browser waits at an open DREAM group table before the first deal, the scene still
 draws the heads-up ring. The money page switches to the group surface only once a hand is dealt, because
