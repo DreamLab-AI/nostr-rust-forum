@@ -53,6 +53,8 @@ Amends [ADR-2020](ADR-2020-dream-poker-table-house-seat-and-dealt-member-hands.m
    The heads-up limit bar is unchanged.
 4. **A group table is shown flat.** The 3D scene lays out two sides (`table3d/layout.js` `sideOf`), so a
    hand with more than two seats always renders as the flat table, and the page says why when 3D is on.
+   *Amended by [ADR-2043](ADR-2043-the-3d-table-seats-a-group-of-three-to-six.md): the scene now seats three
+   to six round the rail; only a practice group of seven to nine stays flat.*
    Position labels follow the engine: heads-up the button is the small blind; at a group table they read
    `BTN`, `SB`, `BB` for the button and the next two live seats (`position_of`).
 5. **The coach stays with heads-up.** Both coach prompts state heads-up fixed-limit rules
@@ -87,7 +89,7 @@ Amends [ADR-2020](ADR-2020-dream-poker-table-house-seat-and-dealt-member-hands.m
 - Each website deploy now carries two places to keep in step: `[poker.group]` in the forum config, and
   `deploy.yml`'s hand-synced `POKER_CONFIG_JSON` mirror.
 - Group hands are not drawn in 3D and are not coached. Either one becomes a follow-on, recorded by this
-  ADR's review trigger.
+  ADR's review trigger. (3D landed as ADR-2043; coaching is still heads-up.)
 - The money-table work in Decision 8 is unbuilt. Until it lands, `implementation_status` stays `partial`.
 
 ## Verification

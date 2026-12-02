@@ -106,7 +106,8 @@ Implements [ADR-2041](ADR-2041-group-no-limit-tables-opted-into-per-deployment.m
 - A group hand puts up to `seats − 1` transfers on the chain, and a member owing two winners waits about a
   block between them.
 - The BBS door shows a group hand's settlement but cannot open or join a group table.
-- The 3D table and the coach stay heads-up (ADR-2041 Decisions 4 and 5).
+- The coach stays heads-up (ADR-2041 Decision 5). The 3D table stayed heads-up too until
+  [ADR-2043](ADR-2043-the-3d-table-seats-a-group-of-three-to-six.md) seated three to six.
 - What no check can prevent: the house holds every hand and sees every card (ADR-2020), so a seat whose key
   the house controls plays with the house's knowledge. Members choose whom they sit with; the house cannot
   seat anyone without that key's own signature.

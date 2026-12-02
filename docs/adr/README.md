@@ -28,7 +28,7 @@ governing document **in the same change**, and regenerate this index
 
 The [historical closeout map](../adr-history-closeout.md) resolves each frozen record to its current governing surface and remaining acceptance work. [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) is a proposed governance receipt contract; its presence in this index does not ratify it.
 
-_40 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
+_41 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 
 | ID | Title | Date | Decision | Impl | Activation | Supersedes | Superseded by | Owner | Repo |
 |----|-------|------|----------|------|------------|------------|---------------|-------|------|
@@ -72,3 +72,4 @@ _40 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 | [ADR-2040](ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md) | Removal from an encrypted zone owes a key rotation; the relay registers epochs and an admin browser discharges the debt | 2026-11-30 | proposed | partial | inactive | — | — | jjohare | nostr-rust-forum |
 | [ADR-2041](ADR-2041-group-no-limit-tables-opted-into-per-deployment.md) | Offer group no-limit hold'em where a deployment opts in, starting at the practice table; money tables stay heads-up limit until their settlement is built | 2026-12-01 | accepted | complete | staged | — | — | jjohare | nostr-rust-forum |
 | [ADR-2042](ADR-2042-group-money-tables-settle-one-transfer-per-debt.md) | Deal group no-limit tables for the chain asset, the house holding no seat, each debt settled by its own tagged transfer | 2026-12-02 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
+| [ADR-2043](ADR-2043-the-3d-table-seats-a-group-of-three-to-six.md) | The 3D table seats a group of three to six round the rail | 2026-12-02 | accepted | complete | staged | — | — | jjohare | nostr-rust-forum |

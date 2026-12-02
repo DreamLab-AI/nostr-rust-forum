@@ -26,13 +26,13 @@ import { CameraRig } from './camera.js';
 import { Overlay } from './overlay.js';
 import { Director, emptyModel } from './director.js';
 import { Timeline, arc, lerp } from './timeline.js';
-import { CARD_IDS, pileAmounts, planBeat, posesOf } from './choreography.js';
+import { CARD_IDS, PILE_IDS, pileAmounts, planBeat, posesOf } from './choreography.js';
 import { groupCards, groupOnFelt, groupsOf, pickOnFelt } from './picking.js';
 import { Inspector, faceOnLayout, flourishPose } from './inspect.js';
 import { PeekKeys } from './peek-keys.js';
 import { AdaptiveDpr, dprCap, startTier } from './quality.js';
 import { blobMaterial, buttonFace, buttonMaterials, chipMasks, tiling } from './materials.js';
-import { CARD, LAYOUT, sideOf } from './layout.js';
+import { CARD, MAX_SEATS, anchorsFor, spotsFor } from './layout.js';
 
 /** The look when the operator sets none. */
 export const DEFAULT_THEME = Object.freeze({
@@ -516,7 +516,9 @@ class Table3D {
     this.atlas.retain(cardsOf(model));
     const poses = posesOf(model);
     for (const id of CARD_IDS) this.cards.place(id, poses[id]);
-    this.chips.configure(model.hero | 0, model.sb || 1);
+    this.cards.setSeats(model.seats.length);
+    this.rig.setSeats(model.seats.length);
+    this.chips.configure(model.hero | 0, model.sb || 1, model.seats.length);
     this.chips.set(pileAmounts(model));
     this.placeButton(model);
     this.winners = model.phase === 'done' && model.winners ? model.winners.map((w) => w.seat) : [];
@@ -527,7 +529,7 @@ class Table3D {
       this.button.visible = false;
       return;
     }
-    const a = LAYOUT[sideOf(model.button, model.hero | 0)].button;
+    const a = anchorsFor(model.button, model.hero | 0, model.seats.length).button;
     this.button.position.set(a.x, 0, a.z);
     this.button.visible = true;
   }
@@ -536,7 +538,11 @@ class Table3D {
     this.current = item;
     this.setBusy(true);
     this.atlas.retain([...cardsOf(item.before), ...cardsOf(item.after)]);
-    this.chips.configure(item.after.hero | 0, item.after.sb || 1);
+    // the table's size is the one the beat lands on: a reset to a group hand
+    // moves the deck and the piles before its cards fly
+    this.cards.setSeats(item.after.seats.length);
+    this.rig.setSeats(item.after.seats.length);
+    this.chips.configure(item.after.hero | 0, item.after.sb || 1, item.after.seats.length);
     if (item.beat.type === 'reset' || item.beat.type === 'clear') this.winners = [];
     const plan = planBeat(item, { reducedMotion: this.opts.reducedMotion });
     for (const mv of plan.moves) this.schedule(mv, item, plan);
@@ -644,10 +650,10 @@ class Table3D {
         break;
       }
       case 'pulse':
-        tl.add({ ...base, start: () => this.overlay.pulse(mv.seat, item.after, mv.duration + 240) });
+        tl.add({ ...base, start: () => this.overlay.pulse(mv.seat, mv.duration + 240) });
         break;
       case 'button': {
-        const a = LAYOUT[sideOf(mv.seat, item.after.hero | 0)].button;
+        const a = anchorsFor(mv.seat, item.after.hero | 0, item.after.seats.length).button;
         let from = null;
         tl.add({
           ...base,
@@ -704,7 +710,8 @@ class Table3D {
   // ── blob shadows (low tier) ───────────────────────────────────────────────
 
   buildBlobs() {
-    const n = CARD_IDS.length + 5 + 6 + 2;
+    // every card, the deck, every pile, the flights, the button
+    const n = CARD_IDS.length + 1 + PILE_IDS.length + 2 * MAX_SEATS + 1;
     this.blobAlpha = new THREE.InstancedBufferAttribute(new Float32Array(n), 1);
     this.blobAlpha.setUsage(THREE.DynamicDrawUsage);
     const geo = new THREE.PlaneGeometry(1, 1);
@@ -741,7 +748,8 @@ class Table3D {
       const fade = Math.max(0, 1 - height * 12) * s.alpha * (1 - this.inspector.levelOf(id));
       put(s.x, s.z, CARD.w * 1.5, CARD.h * 1.35, s.yaw, fade);
     }
-    put(LAYOUT.deck.x, LAYOUT.deck.z, CARD.h * 1.4, CARD.w * 1.5, 0, 0.9);
+    const deck = spotsFor(this.director.model.seats.length).deck;
+    put(deck.x, deck.z, CARD.h * 1.4, CARD.w * 1.5, 0, 0.9);
     for (const f of this.chips.footprints()) {
       const fade = f.lifted ? Math.max(0.2, 1 - f.lifted * 10) : 1;
       put(f.x, f.z, f.r * 2.5, f.r * 2.5, 0, fade);
@@ -871,23 +879,29 @@ class Table3D {
     return Math.abs(px) <= CARD.w / 2 + 0.004 && Math.abs(pz) <= CARD.h / 2 + 0.004;
   }
 
-  /** The free band between the seat labels, in canvas pixels. */
+  /**
+   * The free band between the seat labels, in canvas pixels: below every
+   * other seat's label in the top half, above the hero's.
+   */
   labelBand() {
     const root = this.overlay.root;
     if (!root) return null;
-    const far = root.querySelector('[data-t3d-anchor="far-seat"]');
-    const near = root.querySelector('[data-t3d-anchor="near-seat"]');
+    const model = this.director.model;
+    const hero = model.hero | 0;
     const c = this.canvas.getBoundingClientRect();
     const h = this.size.h;
     let top = 0;
     let bottom = h;
-    if (far) {
-      const r = far.getBoundingClientRect();
-      if (r.height > 0 && r.bottom - c.top < h / 2) top = r.bottom - c.top;
-    }
-    if (near) {
-      const r = near.getBoundingClientRect();
-      if (r.height > 0 && r.top - c.top > h / 2) bottom = r.top - c.top;
+    for (let s = 0; s < model.seats.length; s++) {
+      const el = root.querySelector(`[data-t3d-anchor="seat-${s}"]`);
+      if (!el || el.hidden) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height <= 0) continue;
+      if (s === hero) {
+        if (r.top - c.top > h / 2) bottom = Math.min(bottom, r.top - c.top);
+      } else if (r.bottom - c.top < h / 2) {
+        top = Math.max(top, r.bottom - c.top);
+      }
     }
     return { top, bottom };
   }

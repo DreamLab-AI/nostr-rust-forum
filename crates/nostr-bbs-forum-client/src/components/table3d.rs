@@ -1,6 +1,7 @@
 //! The 3D poker table: a Three.js scene of the same seat view and log the DOM
 //! table renders, for members who switch it on (Settings is not involved: the
-//! table page carries the toggle, stored as `poker_table_3d`).
+//! table page carries the toggle, stored as `poker_table_3d`). It seats a
+//! heads-up table or a group table of three to six (ADR-2043).
 //!
 //! The scene lives in `js/table3d/` and three.js in `assets/vendor/`; neither
 //! is loaded until this component mounts. The seam is the wasm-bindgen
@@ -191,7 +192,7 @@ pub enum PickTarget {
     Pot,
     /// The hero's stack.
     Stack,
-    /// The other seat: its cards, its stack, or the rail in front of it.
+    /// Another seat: its cards, its stack, or the rail in front of it.
     Seat,
 }
 
@@ -204,6 +205,19 @@ pub struct Pick {
     pub seat: Option<u32>,
 }
 
+/// The most seats the scene lays out: the group table maximum.
+pub const MAX_SEATS: u32 = 6;
+
+/// The frame for a group table of `seats` before its first hand: no view,
+/// only the size (`table3d/director.js` `emptySize`), so the scene rings its
+/// seats from the start. Heads-up, and any size the scene does not lay out,
+/// need none: the scene's empty table is heads-up.
+pub fn empty_frame(seats: u32) -> Option<String> {
+    (3..=MAX_SEATS)
+        .contains(&seats)
+        .then(|| serde_json::json!({ "seats": seats }).to_string())
+}
+
 /// A group of cards the member can lift up for a closer look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeekGroup {
@@ -211,33 +225,59 @@ pub enum PeekGroup {
     Hole,
     /// The community cards dealt so far.
     Board,
-    /// The other seat's cards, once shown at showdown.
+    /// The other seat's cards heads-up, once shown at showdown.
     Villain,
+    /// At a group table, this engine seat's cards, once shown (below
+    /// [`MAX_SEATS`], never the hero's own).
+    Seat(u32),
 }
 
+/// The scene's names for [`PeekGroup::Seat`], by engine seat.
+const SEAT_GROUPS: [&str; MAX_SEATS as usize] =
+    ["seat0", "seat1", "seat2", "seat3", "seat4", "seat5"];
+
 impl PeekGroup {
+    /// Every group the scene can show, in tab order.
+    pub fn all() -> impl Iterator<Item = Self> {
+        [Self::Hole, Self::Board, Self::Villain]
+            .into_iter()
+            .chain((0..MAX_SEATS).map(Self::Seat))
+    }
+
     /// The group's name in the scene's events and the `data-t3d-peek` buttons.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Hole => "hole",
             Self::Board => "board",
             Self::Villain => "villain",
+            Self::Seat(n) => SEAT_GROUPS.get(n as usize).copied().unwrap_or("seat"),
         }
     }
 
     /// Read a group name from the scene; `None` for anything else.
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Hole, Self::Board, Self::Villain]
-            .into_iter()
-            .find(|g| g.as_str() == s)
+        Self::all().find(|g| g.as_str() == s)
     }
 
     /// The group in words, as the inspect announcement and its button say it.
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Hole => "your hole cards",
-            Self::Board => "the board",
-            Self::Villain => "their cards",
+            Self::Hole => "your hole cards".into(),
+            Self::Board => "the board".into(),
+            Self::Villain => "their cards".into(),
+            Self::Seat(n) => format!("seat {}'s cards", n + 1),
+        }
+    }
+
+    /// As [`label`](Self::label), naming a group seat by its player when
+    /// `names` (by engine seat) has one.
+    pub fn label_named(self, names: &[String]) -> String {
+        match self {
+            Self::Seat(n) => match names.get(n as usize).filter(|s| !s.is_empty()) {
+                Some(name) => format!("{name}'s cards"),
+                None => self.label(),
+            },
+            _ => self.label(),
         }
     }
 }
@@ -257,14 +297,21 @@ pub struct Peek {
 /// engine's `card_name` in the page): "Inspecting your hole cards: A♠ K♥",
 /// or nothing once the cards are back on the felt.
 pub fn peek_text(peek: &Peek, name: impl Fn(u8) -> String) -> String {
+    peek_text_named(peek, name, &[])
+}
+
+/// As [`peek_text`], naming a group seat's cards by its player from `seats`
+/// (display names by engine seat): "Inspecting Ada's cards: Q♦ Q♣".
+pub fn peek_text_named(peek: &Peek, name: impl Fn(u8) -> String, seats: &[String]) -> String {
     if !peek.inspecting {
         return String::new();
     }
+    let group = peek.group.label_named(seats);
     let cards: Vec<String> = peek.cards.iter().map(|&c| name(c)).collect();
     if cards.is_empty() {
-        format!("Inspecting {}", peek.group.label())
+        format!("Inspecting {group}")
     } else {
-        format!("Inspecting {}: {}", peek.group.label(), cards.join(" "))
+        format!("Inspecting {group}: {}", cards.join(" "))
     }
 }
 
@@ -399,12 +446,10 @@ pub fn Table3d(
     busy: RwSignal<bool>,
     /// Where the scene stands.
     status: RwSignal<Table3dStatus>,
-    /// The hero's label.
+    /// Every seat's label, by engine seat: the hero's is "You". Two for a
+    /// heads-up table, three to six at a group table.
     #[prop(into)]
-    near_name: Signal<String>,
-    /// The other seat's label.
-    #[prop(into)]
-    far_name: Signal<String>,
+    names: Signal<Vec<String>>,
     /// The chip unit printed after amounts: `chips`, `DREAM`.
     unit: &'static str,
     /// The four-colour deck.
@@ -472,7 +517,12 @@ pub fn Table3d(
                                         }
                                     }
                                     Some(Table3dEvent::Peek(p)) => {
-                                        peek_live.try_set(peek_text(&p, crate::poker::card_name));
+                                        let seats = names.try_get_untracked().unwrap_or_default();
+                                        peek_live.try_set(peek_text_named(
+                                            &p,
+                                            crate::poker::card_name,
+                                            &seats,
+                                        ));
                                     }
                                     Some(Table3dEvent::Lost(reason)) => {
                                         busy.try_set(false);
@@ -563,30 +613,41 @@ pub fn Table3d(
     view! {
         <div class="t3d-stage">
             <canvas node_ref=canvas_ref class="t3d-canvas" aria-hidden="true"></canvas>
+            // One tag and one bet line per seat a table can have, by engine
+            // seat: the scene (js/table3d/overlay.js) places them for the
+            // table's size and hides the seats it does not have, so this DOM
+            // never depends on the seat count.
             <div data-t3d-overlay="" class="t3d-overlay" aria-hidden="true">
-                <div data-t3d-anchor="far-seat" class="t3d-tag">
-                    <span class="t3d-name">{move || far_name.get()}</span>
-                    <span class="t3d-num"><span data-t3d-field="far-stack"></span>" "{unit}</span>
-                </div>
-                <div data-t3d-anchor="near-seat" class="t3d-tag">
-                    <span class="t3d-name">{move || near_name.get()}</span>
-                    <span class="t3d-num"><span data-t3d-field="near-stack"></span>" "{unit}</span>
-                </div>
-                <div data-t3d-anchor="far-bet" class="t3d-amount"><span data-t3d-field="far-bet"></span></div>
-                <div data-t3d-anchor="near-bet" class="t3d-amount"><span data-t3d-field="near-bet"></span></div>
+                {(0..MAX_SEATS)
+                    .map(|i| {
+                        let i = i as usize;
+                        view! {
+                            <div data-t3d-anchor=format!("seat-{i}") class="t3d-tag" hidden=true>
+                                <span class="t3d-name">{move || names.with(|n| n.get(i).cloned().unwrap_or_default())}</span>
+                                <span class="t3d-num"><span data-t3d-field=format!("stack-{i}")></span>" "{unit}</span>
+                            </div>
+                        }
+                    })
+                    .collect_view()}
+                {(0..MAX_SEATS)
+                    .map(|i| view! {
+                        <div data-t3d-anchor=format!("bet-{i}") class="t3d-amount" hidden=true>
+                            <span data-t3d-field=format!("bet-{i}")></span>
+                        </div>
+                    })
+                    .collect_view()}
                 <div data-t3d-anchor="pot" class="t3d-amount t3d-pot">"Pot "<span data-t3d-field="pot"></span></div>
             </div>
             // Keyboard access to inspection (js/table3d/peek-keys.js): one
             // tab stop per group the table has face up, laid over its cards;
             // Enter or Space lifts it, Escape or Tab away drops it.
-            {[PeekGroup::Hole, PeekGroup::Board, PeekGroup::Villain]
-                .into_iter()
+            {PeekGroup::all()
                 .map(|g| view! {
                     <button
                         type="button"
                         class="t3d-peek"
                         data-t3d-peek=g.as_str()
-                        aria-label=format!("Inspect {}", g.label())
+                        aria-label=move || format!("Inspect {}", names.with(|n| g.label_named(n)))
                         aria-pressed="false"
                         hidden=true
                     ></button>
@@ -613,6 +674,26 @@ fn report(reply: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_table_tells_the_scene_its_size_before_a_hand() {
+        assert_eq!(
+            empty_frame(2),
+            None,
+            "heads-up is the scene's own empty table"
+        );
+        for n in 3..=MAX_SEATS {
+            let f: serde_json::Value = serde_json::from_str(&empty_frame(n).unwrap()).unwrap();
+            assert_eq!(f["seats"], n);
+            assert!(f.get("view").is_none(), "an empty frame carries no view");
+        }
+        assert_eq!(
+            empty_frame(MAX_SEATS + 1),
+            None,
+            "past six the table is flat"
+        );
+        assert_eq!(empty_frame(0), None);
+    }
 
     const VIEW_SHOWDOWN: &str =
         include_str!("../../../nostr-bbs-client-core/src/poker/testdata/view_showdown.json");
@@ -764,10 +845,14 @@ mod tests {
 
     #[test]
     fn peek_groups_round_trip_and_announce_their_cards() {
-        for g in [PeekGroup::Hole, PeekGroup::Board, PeekGroup::Villain] {
+        let all: Vec<PeekGroup> = PeekGroup::all().collect();
+        assert_eq!(all.len(), 3 + MAX_SEATS as usize);
+        for g in all {
             assert_eq!(PeekGroup::parse(g.as_str()), Some(g));
         }
         assert_eq!(PeekGroup::parse("pot"), None);
+        assert_eq!(PeekGroup::parse("seat6"), None, "past the last seat");
+        assert_eq!(PeekGroup::parse("seat"), None);
         // the page names cards with the engine; a stand-in here
         let name = |c: u8| ["A♠", "K♥", "7♣", "2♦", "T♠"][usize::from(c) % 5].to_string();
         let mut p = Peek {
@@ -782,7 +867,47 @@ mod tests {
         p.group = PeekGroup::Villain;
         p.cards = vec![];
         assert_eq!(peek_text(&p, name), "Inspecting their cards");
+        // a group seat: by its player where the page knows the name
+        p.group = PeekGroup::Seat(3);
+        p.cards = vec![0, 2];
+        assert_eq!(peek_text(&p, name), "Inspecting seat 4's cards: A♠ 7♣");
+        let seats: Vec<String> = ["You", "Ada", "", "Bo"].map(String::from).to_vec();
+        assert_eq!(
+            peek_text_named(&p, name, &seats),
+            "Inspecting Bo's cards: A♠ 7♣"
+        );
+        p.group = PeekGroup::Seat(2);
+        assert_eq!(
+            peek_text_named(&p, name, &seats),
+            "Inspecting seat 3's cards: A♠ 7♣",
+            "no name: the seat"
+        );
         p.inspecting = false;
         assert_eq!(peek_text(&p, name), "", "dropping clears the announcement");
+    }
+
+    #[test]
+    fn a_tap_on_any_group_seat_parses() {
+        for seat in 0..MAX_SEATS {
+            assert_eq!(
+                parse_event(&format!(
+                    r#"{{"type":"pick","target":"seat","seat":{seat}}}"#
+                )),
+                Some(Table3dEvent::Pick(Pick {
+                    target: PickTarget::Seat,
+                    seat: Some(seat)
+                }))
+            );
+            assert_eq!(
+                parse_event(&format!(
+                    r#"{{"type":"peek","group":"seat{seat}","inspecting":true,"cards":[1,2]}}"#
+                )),
+                Some(Table3dEvent::Peek(Peek {
+                    group: PeekGroup::Seat(seat),
+                    inspecting: true,
+                    cards: vec![1, 2]
+                }))
+            );
+        }
     }
 }

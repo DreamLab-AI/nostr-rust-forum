@@ -14,22 +14,34 @@
 // serialises it (camelCase), `log` the hand's whole log so far, and `handKey`
 // anything that changes from one hand to the next (the shuffle commitment).
 // Two consecutive hands can have identical views, so the key is what tells
-// them apart.
+// them apart. A frame with no view is the empty table; `{seats: n}` gives
+// its size, so a group table rings its seats before the first hand.
+
+import { MAX_SEATS } from './layout.js';
 
 /** A seat with nothing in front of it. */
 function emptySeat() {
   return { stack: 0, bet: 0, folded: false, allIn: false, out: false, cards: null, mucked: false };
 }
 
-/** The table before any hand: no cards, no chips, no button. */
-export function emptyModel() {
+/**
+ * The size an empty frame asks for: its `seats` when that is a table the
+ * scene lays out (two to MAX_SEATS), otherwise heads-up.
+ */
+export function emptySize(frame) {
+  const n = Number(frame && frame.seats);
+  return Number.isInteger(n) && n >= 2 && n <= MAX_SEATS ? n : 2;
+}
+
+/** The table of `n` seats before any hand: no cards, no chips, no button. */
+export function emptyModel(n = 2) {
   return {
     handKey: null,
     hero: 0,
     button: null,
     sb: 0,
     bb: 0,
-    seats: [emptySeat(), emptySeat()],
+    seats: Array.from({ length: n }, emptySeat),
     board: [],
     pot: 0,
     winners: null,
@@ -177,7 +189,7 @@ export function applyBeat(model, beat) {
   const m = cloneModel(model);
   switch (beat.type) {
     case 'clear':
-      return emptyModel();
+      return emptyModel(beat.seats || 2);
     case 'reset': {
       const fresh = emptyModel();
       fresh.handKey = beat.handKey;
@@ -414,16 +426,22 @@ export class Director {
   update(frame) {
     const first = this.handKey === undefined;
     if (!frame || !frame.view) {
-      this.target = emptyModel();
+      const n = emptySize(frame);
+      this.target = emptyModel(n);
       this.cursor = 0;
       if (first) {
         this.handKey = null;
-        this.model = emptyModel();
+        this.model = emptyModel(n);
         return 'snap';
       }
-      if (this.handKey === null && this.queue.length === 0) return 'none';
+      if (this.handKey === null && this.queue.length === 0) {
+        // already empty: only a change of size moves anything
+        if (this.model.seats.length === n) return 'none';
+        this.model = emptyModel(n);
+        return 'snap';
+      }
       this.handKey = null;
-      this.push({ type: 'clear' });
+      this.push({ type: 'clear', seats: n });
       return 'queued';
     }
     const { view } = frame;

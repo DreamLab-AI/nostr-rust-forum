@@ -1,7 +1,7 @@
 # The 3D poker table
 
-A Three.js scene of the heads-up table at `/table`, for both the practice
-table and the DREAM table. It renders exactly the state the flat table
+A Three.js scene of the table at `/table`, heads-up or a group of three to
+six (ADR-2043), for both the practice table and the DREAM table. It renders exactly the state the flat table
 renders, a `SeatView` plus the hand's log, and adds nothing to the record.
 Members switch it on with the **3D table** toggle on the table page (stored
 as `poker_table_3d` in the preferences store, beside `poker_table`).
@@ -30,6 +30,7 @@ js/table3d/                 the scene (copied verbatim by Trunk to <public-url>/
   inspect.js       (pure)   card inspection: state machine, flourishes, face-on layout
   peek-keys.js              keyboard buttons for inspection (stand-in DOM in tests)
   overlay.js                pins the DOM labels, writes the numbers the chips reached
+  tags.js                   lifts seat tags clear of one another (pure, node-tested)
   quality.js       (pure)   start tier, DPR cap, adaptive pixel ratio
   three.js                  the one import of the vendored three.js
 assets/vendor/three-0.186.1/ three.js, minified, specifiers rewritten (VENDORED.md)
@@ -80,9 +81,36 @@ the engine:
   began. `null` empties the table.
 - **Events:** `{"type":"ready","backend","tier"}`, `{"type":"busy","value"}`,
   `{"type":"pick","target":"heroCards"|"pot"|"stack"|"seat","seat"}`,
-  `{"type":"peek","group":"hole"|"board"|"villain","inspecting","cards"}`,
+  `{"type":"peek","group":"hole"|"board"|"villain"|"seat0"…"seat5","inspecting","cards"}`,
   `{"type":"quality","dpr"}`, `{"type":"lost","reason"}`. A listener added
   after start is sent `ready` and the current `busy` at once.
+
+### Seats
+
+Seats are placed by their position from the hero, never by engine seat
+number (`layout.js` `anchorsFor`). Heads-up the other seat sits opposite
+(`LAYOUT.near`, `LAYOUT.far`). A group of three to six is spaced evenly round
+the felt's edge by arc length (`seatLayout`), the hero at the bottom centre
+and play running to the hero's left; each seat keeps its cards, stack, bet
+line, button and tag in its own frame, and its face-down cards lie along its
+rail, folded so they never read upside down for the hero (`foldYaw`). At a
+group table the deck and the muck sit in line with the board (`spotsFor`).
+
+Everything else is by engine seat: cards `s0c0…s5c1`, piles `stack0…5` and
+`bet0…5`, overlay tags `seat-N` (field `stack-N`) and `bet-N` (field
+`bet-N`), and peek groups `seatN` at a group table (`villain` heads-up). The
+page renders six of each tag and peek button; the overlay hides the seats a
+table lacks, so the DOM never depends on the seat count. The node test
+`at every table size nothing on the felt overlaps…` gates the ring, with
+heads-up as its control. A practice group of seven to nine is shown flat.
+
+A group table's corner tags sit beyond the rail's ends, so the camera frames
+it a little wider (`camera.js` `GROUP_X`). Every tag is clamped inside the
+canvas by its own size, and seat tags that would still meet (a phone's square
+stage) are lifted apart, the nearer seat keeping its place (`tags.js`
+`separate`). On a phone the tags stack the chips under the name. Before a
+group table's first hand the page sends the empty frame `{seats: n}`
+(`table3d::empty_frame`), so the seats ring the felt from the start.
 
 ### Backend detection
 
@@ -160,8 +188,8 @@ three frames are skipped.
 
 All cards are one `InstancedMesh` of an extruded rounded rectangle (63.5 ×
 88.9 mm at 1.2× scale, 0.4 mm thick). The faces live in one 2048² canvas
-atlas with 15 slots (the back plus 14 faces; a heads-up hand shows at most
-nine), repainted as cards are dealt, so GPU memory is fixed. Pips, indices
+atlas with 20 slots (the back plus 19 faces; a six-way showdown shows at
+most seventeen), repainted as cards are dealt, so GPU memory is fixed. Pips, indices
 and the back (a guilloché field and a four-suit medallion) are drawn in
 code; the court figures are Fomin's (below), loaded when a court card is
 first dealt, with a drawn court standing in until it arrives. The
@@ -180,7 +208,8 @@ the table reacts to hover.
 - **The lift.** The group rises off the felt and travels to a face-on row in
   front of the camera on a cubic ease-out (700 ms), filling about 80% of the
   canvas's shorter side where the row's shape allows (never more than 92% of
-  the width), and laid out between the two seat labels; the bet and pot tags
+  the width), and laid out below the other seats' labels in the top half and
+  above the hero's; the bet and pot tags
   step aside while it is up (`data-t3d-inspecting` on the overlay). Leaving
   drops it on a cubic ease-in (500 ms) to exactly its resting pose. Every
   tween starts from where the cards are, so re-entering mid-drop reverses
