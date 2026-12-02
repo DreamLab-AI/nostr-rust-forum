@@ -55,10 +55,15 @@ Implements [ADR-2041](ADR-2041-group-no-limit-tables-opted-into-per-deployment.m
    house still chooses *when* to deal, so whether a fourth member gets in is its call; the gathering
    window bounds that, and it is recorded here rather than hidden.
 5a. **Every seat is signed for by its own key.** A `Join` carries the member's join proof
-   (`group::SignedJoin`, a NIP-01 event of kind 20780 whose content is `<commit>:<nonce>`), and the house
-   refuses a join without a valid one. `Done` carries every seat's proof in seat order. The house can
-   therefore neither seat a key that never joined (to take a winner's payment) nor add or change a nonce
-   (to grind the seed). `verify` also refuses a hand without exactly one nonce per player, which closes
+   (`group::SignedJoin`, a NIP-01 event of kind 20780 whose content is the table's commitment), and the
+   member's nonce is the hash of that proof's signature (`group::nonce_of`), so the key that signed is
+   bound to the deck it dealt. The house refuses a join without a valid one. `Done` carries every seat's
+   proof in seat order. The house can therefore neither seat a key that never joined (to take a winner's
+   payment), nor swap in another key after the deal (its nonce would change the deck), nor add or change
+   a nonce (to grind the seed); a BIP-340 signature cannot be predicted without the key, and two
+   signatures sharing a nonce would need a SHA-256 collision. Only a signature in lowercase hex counts
+   (`group::sig_is_canonical`): signature checks read hex in either case, so a relayer could otherwise
+   recase another member's signature to try other decks. `verify` also refuses a hand without exactly one nonce per player, which closes
    the same grinding lever at heads-up tables.
 5. **The transfer set is fixed by the replay.** `group::transfers` matches losers to winners in seat order:
    at most `seats − 1` transfers, each from one loser to one winner, clearing every seat's delta exactly.
@@ -121,6 +126,11 @@ OpenAI `gpt-6-astra` through the Codex consultant (the producer was Anthropic Cl
 5. a double click overwrote the nonce (medium), fixed by reusing the stored nonce;
 6. a short payment counted as a whole leg on the client (medium), fixed by summing against the amount.
 
+A closure check on the fixes found three gaps, each confirmed and closed in this change: a signature's
+hex could be recased to change its nonce (fixed by `sig_is_canonical`), a join proof was not kept across
+a reload so a retry signed a new one (now kept with the hand's choices), and a queued leg waited for the
+whole amount rather than what was still owed (now the remainder).
+
 ## Verification
 
 At the base `a82e0a9`, with this change applied:
@@ -130,7 +140,7 @@ At the base `a82e0a9`, with this change applied:
   reordered player list, an inflated, redirected or dropped transfer, a wrong buy-in or root, other
   blinds, a size beyond what was agreed, the house in a seat, a moved button, a limit hand, unsorted seats
   and heads-up; the protocol test that a heads-up offer and `Paid` serialise as before.
-- `cargo test -p nostr-bbs-poker-citizen`: 78 tests, including six members dealt in pubkey order whose
+- `cargo test -p nostr-bbs-poker-citizen`: 81 tests, including six members dealt in pubkey order whose
   every `Done` verifies and binds; the gathering clock; members dropped at the deal for spent funds; leave
   and lapse; a house without group tables refusing `Join`; a full table; the turn clock; a group hand
   surviving a restart and a reordered one voided; a loser refused until each tagged payment is seen while
@@ -139,3 +149,12 @@ At the base `a82e0a9`, with this change applied:
   root, payer and payee.
 - `cargo clippy -D warnings` on the six touched crates (native, and wasm32 for the two clients), and
   `cargo fmt --check`.
+
+On the live relay and chain (DreamLab, `sidestr:dreamlab`, 2026-12-02), with the house seat at this
+branch's `5ed5f3f` started `--group-max-seats 6`, `examples/group_members --open --late-payer 1` drove six
+member keys through one table: all six joined with signed proofs, the full table dealt at once, every
+member's `Done` verified and bound (seats 0 to 5, five members net −2, one net +10, nets summing to zero),
+the five losers each paid the winner one transfer tagged `hand:<root>` and `from:<payer>`, the late payer
+was refused a new table while owing and then paid, and every member's next offer showed nothing owed.
+The house clears a group debt only from the payer's tagged units, so each clearance is the chain scan
+reading that payer's tag. Result `PASS`.

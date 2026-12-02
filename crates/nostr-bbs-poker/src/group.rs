@@ -91,8 +91,23 @@ pub fn join_proof_content(commit: &str) -> String {
 /// The nonce a join proof fixes: SHA-256 of its signature's hex text, as 64
 /// lowercase hex. Nobody without the member's key can predict it, and the
 /// member cannot usefully choose it (the house's secret is unknown to them).
+///
+/// Only a signature written in canonical lowercase hex fixes a nonce
+/// ([`sig_is_canonical`]): signature checks decode hex in either case, so
+/// without that rule whoever relays a proof could recase its signature and
+/// so change the nonce without breaking the signature.
 pub fn nonce_of(proof: &SignedJoin) -> String {
     fair::commit(&proof.sig)
+}
+
+/// Whether a proof's signature is 128 lowercase hex, the one spelling that
+/// fixes its nonce.
+pub fn sig_is_canonical(proof: &SignedJoin) -> bool {
+    proof.sig.len() == 128
+        && proof
+            .sig
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Whether `proof` is `member`'s join of table `commit` and `nonce` is the
@@ -102,6 +117,7 @@ pub fn proof_says(proof: &SignedJoin, member: &str, commit: &str, nonce: &str) -
     proof.kind == JOIN_PROOF_KIND
         && proof.pubkey == member
         && proof.content == join_proof_content(commit)
+        && sig_is_canonical(proof)
         && fair::is_hex64(nonce)
         && nonce == nonce_of(proof)
 }
@@ -920,6 +936,26 @@ mod tests {
         let mut resigned = proofs.clone();
         resigned[0].sig = format!("{:0>128}", "beef");
         assert_eq!(bind(&nonces, &resigned, &ok), Err(GroupBindError::Proof(0)));
+        // the same signature in capitals verifies just as well, but would
+        // fix another nonce: a relayer could recase it to grind the seed, so
+        // only lowercase signatures count
+        let mut lower = proofs.clone();
+        let mut lower_nonces = nonces.clone();
+        lower[0].sig = "ab".repeat(64);
+        lower_nonces[0] = nonce_of(&lower[0]);
+        let mut recased = lower.clone();
+        let mut recased_nonces = lower_nonces.clone();
+        recased[0].sig = lower[0].sig.to_ascii_uppercase();
+        recased_nonces[0] = nonce_of(&recased[0]);
+        assert_ne!(recased_nonces[0], lower_nonces[0]);
+        assert!(!matches!(
+            bind(&lower_nonces, &lower, &ok),
+            Err(GroupBindError::Proof(0))
+        ));
+        assert_eq!(
+            bind(&recased_nonces, &recased, &ok),
+            Err(GroupBindError::Proof(0))
+        );
         let mut other_table = proofs.clone();
         other_table[0].content = join_proof_content(&"d1".repeat(32));
         assert_eq!(

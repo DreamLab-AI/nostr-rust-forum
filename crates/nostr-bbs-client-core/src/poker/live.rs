@@ -543,13 +543,13 @@ impl LiveStore {
         citizen: &str,
     ) -> Self {
         // what we chose for hands still in flight survives a reload
-        let (kept_nonces, kept_agreed, unreadable) =
+        let (kept_nonces, kept_agreed, kept_joins, unreadable) =
             match Choices::load(&BrowserStorage, me, Self::now()) {
                 Ok(c) => {
                     let (n, a) = c.maps();
-                    (n, a, None)
+                    (n, a, c.joins(), None)
                 }
-                Err(e) => (HashMap::new(), HashMap::new(), Some(e)),
+                Err(e) => (HashMap::new(), HashMap::new(), HashMap::new(), Some(e)),
             };
         let store = Self {
             offer: RwSignal::new(None),
@@ -580,7 +580,7 @@ impl LiveStore {
             shown: StoredValue::new(None),
             paying: StoredValue::new(false),
             sent: StoredValue::new(HashMap::new()),
-            joins: StoredValue::new(HashMap::new()),
+            joins: StoredValue::new(kept_joins),
             joining: StoredValue::new(HashSet::new()),
         };
         if let Some(why) = unreadable {
@@ -600,16 +600,18 @@ impl LiveStore {
     /// As [`LiveStore::remember_choices`], dropping the hands in `removed`
     /// from what is kept. Entries other tabs keep are left alone.
     fn remember_choices_dropping(&self, removed: &[&str]) {
-        let (Some(me), Some(nonces), Some(agreed)) = (
+        let (Some(me), Some(nonces), Some(agreed), Some(joins)) = (
             self.me.try_get_value(),
             self.nonces.try_get_value(),
             self.agreed.try_get_value(),
+            self.joins.try_get_value(),
         ) else {
             return;
         };
         let now = Self::now();
         let mut kept = Choices::load(&BrowserStorage, &me, now).unwrap_or_default();
         kept.sync(&nonces, &agreed, removed, now);
+        kept.sync_joins(&joins);
         if let Err(why) = kept.save(&BrowserStorage, &me) {
             self.error.try_set(Some(format!(
                 "This browser will not keep the table's records ({why}). If you reload during this hand you will not be able to pay for it from here."
@@ -1300,18 +1302,19 @@ impl LiveStore {
                 if f.root != root {
                     return;
                 }
-                let amount = leg.amount;
-                let funds = store
-                    .wallet
-                    .try_get_value()
-                    .flatten()
-                    .zip(
-                        store
-                            .me
-                            .try_get_value()
-                            .as_deref()
-                            .and_then(chain::script_of),
-                    )
+                let me = store.me.try_get_value().unwrap_or_default();
+                let wallet = store.wallet.try_get_value().flatten();
+                let mine = chain::script_of(&me);
+                // only what is still owed on this leg has to be spendable
+                let sent_so_far = match (&wallet, &mine, chain::script_of(&leg.who)) {
+                    (Some(w), Some(m), Some(to)) => {
+                        w.hand_paid_to(m, &me, &root, &to.to_hex_string()).0
+                    }
+                    _ => 0,
+                };
+                let amount = leg.amount.saturating_sub(sent_so_far);
+                let funds = wallet
+                    .zip(mine)
                     .and_then(|(w, m)| w.asset_now_and_incoming(&m));
                 match funds {
                     Some((free, _)) if free >= amount => {
