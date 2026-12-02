@@ -406,8 +406,6 @@ fn pay_group_from(bound: Result<BoundGroup, String>) -> Pay {
     Pay::Group(legs)
 }
 
-/// Why a finished hand is not paid by itself when this page did not see it
-/// from the start.
 /// Why a leg we paid is owed again: the chain refused the transfer.
 const LOST: &str = "that payment never reached the chain (one of its coins had already been spent elsewhere), so nothing was paid; pay again";
 
@@ -425,6 +423,8 @@ fn lose_payment(legs: &mut [Leg], txid: &str) -> bool {
     changed
 }
 
+/// Why a finished hand is not paid by itself when this page did not see it
+/// from the start.
 const UNSEEN: &str = "this page did not see the whole hand (it was reloaded), so it cannot confirm every action of yours in the record; read the hand log, then pay";
 
 /// A signed event as the group module's join proof (the same NIP-01 shape).
@@ -1364,8 +1364,8 @@ impl LiveStore {
     }
 
     /// Our transfer `txid` for group hand `root` will never land: the
-    /// chain refused it (the wallet saw one of its coins spent elsewhere). Its legs are owed
-    /// again, and "Pay now" sends them afresh.
+    /// chain refused it (the wallet saw one of its coins spent elsewhere).
+    /// Its legs are owed again, and "Pay now" sends them afresh.
     pub fn payment_lost(&self, root: &str, txid: &str) {
         if txid.is_empty() {
             return;
