@@ -19,13 +19,14 @@
 //! scheduled game links to; one table is open at a time, so one inbox and
 //! one set of keyboard shortcuts are live.
 //!
-//! A heads-up table can be shown in 3D ([`crate::components::table3d`]), a
-//! member's choice kept in the preferences store. The scene renders the same
-//! seat view and log the flat table does; the flat table stays in the page as
-//! the accessible text layer (visually hidden while the scene draws) and as
-//! the fallback wherever the scene cannot start. While the scene is still
-//! showing what just happened, the action buttons wait for it. The scene
-//! lays out two seats, so a group table is always the flat table.
+//! A table can be shown in 3D ([`crate::components::table3d`]), a member's
+//! choice kept in the preferences store: heads-up, or a group table of three
+//! to six seats round the rail (ADR-2043). The scene renders the same seat
+//! view and log the flat table does; the flat table stays in the page as the
+//! accessible text layer (visually hidden while the scene draws) and as the
+//! fallback wherever the scene cannot start. While the scene is still showing
+//! what just happened, the action buttons wait for it. A practice group of
+//! seven to nine is wider than the scene lays out, so it stays flat.
 
 use leptos::ev;
 use leptos::prelude::*;
@@ -702,21 +703,24 @@ fn pick_text(p: Pick, v: &SeatView, names: &[String], unit: &str) -> String {
     }
 }
 
-/// The table itself. With the member's 3D toggle on and a GPU backend to
-/// draw with, the scene shows over the flat table, which then stays in the
-/// page only for screen readers; while the scene is loading, or if it fails,
-/// the flat table shows as before. `children` is the flat table.
+/// The table itself, heads-up or a group of three to six. With the member's
+/// 3D toggle on and a GPU backend to draw with, the scene shows over the flat
+/// table, which then stays in the page only for screen readers; while the
+/// scene is loading, or if it fails, the flat table shows as before.
+/// `children` is the flat table.
 #[component]
 fn TableSurface(
     /// The frame for the scene (`table3d::frame_json`).
     #[prop(into)]
     frame: Signal<Option<String>>,
-    /// The hero's label.
+    /// Every seat's label by engine seat, the hero's "You": two heads-up,
+    /// three to six at a group table.
     #[prop(into)]
-    near_name: Signal<String>,
-    /// The other seat's label.
-    #[prop(into)]
-    far_name: Signal<String>,
+    names: Signal<Vec<String>>,
+    /// Seats at the table. Past [`table3d::MAX_SEATS`] the scene cannot lay
+    /// the table out, so the flat table shows, with a note when 3D is on.
+    #[prop(default = 2)]
+    seats: u32,
     /// The chip unit: `chips`, or the table's ticker (`DREAM`, `BLAKES7`).
     unit: &'static str,
     /// Set while the scene is still showing what happened.
@@ -734,7 +738,9 @@ fn TableSurface(
     let tier = use_render_tier();
     let backend = Memo::new(move |_| table3d::available_backend(tier.get()));
     let status = RwSignal::new(Table3dStatus::Loading);
-    let on = Memo::new(move |_| prefs.with(|p| p.poker_table_3d) && backend.get().is_some());
+    let fits = seats <= table3d::MAX_SEATS;
+    let wanted = Memo::new(move |_| prefs.with(|p| p.poker_table_3d) && backend.get().is_some());
+    let on = Memo::new(move |_| wanted.get() && fits);
     let show = Memo::new(move |_| on.get() && !status.with(Table3dStatus::is_failed));
     let ready = Memo::new(move |_| on.get() && status.with(Table3dStatus::is_ready));
     let four_colour = Signal::derive(move || prefs.with(|p| p.poker_four_colour));
@@ -743,6 +749,9 @@ fn TableSurface(
     // the flat table's own card inspection, live only while it is the table
     // shown (the 3D table has its own); a new frame drops it
     let peek_live = provide_flat_peek(Signal::derive(move || !ready.get()), frame);
+    // before a group table's first hand the scene is told its size, so the
+    // seats ring the felt from the start (the flat inspection needs no frame)
+    let scene_frame = Signal::derive(move || frame.get().or_else(|| table3d::empty_frame(seats)));
 
     // Switching the scene off releases the buttons and lets a later switch-on
     // try again after a failure.
@@ -767,12 +776,11 @@ fn TableSurface(
         <Show when=move || show.get()>
             {move || backend.get_untracked().map(|b| view! {
                 <Table3d
-                    frame=frame
+                    frame=scene_frame
                     backend=b
                     busy=busy
                     status=status
-                    near_name=near_name
-                    far_name=far_name
+                    names=names
                     unit=unit
                     four_colour=four_colour
                     free_look=free_look
@@ -809,6 +817,11 @@ fn TableSurface(
             }),
             _ => None,
         }}
+        {move || (wanted.get() && !fits).then(|| view! {
+            <p class="text-xs text-gray-500">
+                {format!("The 3D table seats up to {}, so this table of {seats} is shown flat.", table3d::MAX_SEATS)}
+            </p>
+        })}
         <div class=move || if ready.get() { "sr-only" } else { "space-y-4" }>
             {children()}
             <p class="sr-only" aria-live="polite">{move || peek_live.get()}</p>
@@ -1309,33 +1322,43 @@ fn PracticeTable() -> impl IntoView {
                 <div class="lg:col-span-2 space-y-4">
                     <div class="glass-card p-4 sm:p-6 space-y-4">
                         {move || if group_on_table.get() {
-                            // a group table: always flat; the scene seats two.
-                            // Its card inspection is provided here, owned by
-                            // this branch: the heads-up surface's own goes
-                            // with that surface when the game changes, and a
-                            // slot reading it then would read disposed state.
-                            let peek_live = provide_flat_peek(Signal::derive(|| true), frame3d.into());
+                            // a group table, in 3D too (ADR-2043). Each branch
+                            // builds its own surface, so the flat table's card
+                            // inspection it provides is owned by the branch and
+                            // goes with it when the game changes; a slot never
+                            // reads the other branch's disposed state (ADR-2041).
                             let n = table_seats.get();
                             view! {
-                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                    {(1..n).map(|seat| {
-                                        move || opponent(seat_view.get(), seat)
-                                    }).collect_view()}
-                                </div>
-                                <div class="flex flex-col items-center gap-2 py-2">
-                                    <div class="flex gap-1.5 sm:gap-2">{board}</div>
-                                    <p class="text-sm text-gray-300">{pot_line}</p>
-                                </div>
-                                {move || seat_view.get().map(|v| seat_panel(&v, HERO, "You".into_any(), None, "chips", true))}
-                                <p class="sr-only" aria-live="polite">{move || told.get()}</p>
-                                <p class="sr-only" aria-live="polite">{move || peek_live.get()}</p>
+                                <TableSurface
+                                    frame=frame3d
+                                    names=Signal::derive(move || practice_tags(n, bots))
+                                    seats=n
+                                    unit="chips"
+                                    busy=table_busy
+                                    // the flat layer below announces every line
+                                    // itself, 3D or not, so the surface stays quiet
+                                    narration=Signal::derive(String::new)
+                                    inspect=inspect
+                                    on_pick=on_pick
+                                >
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        {(1..n).map(|seat| {
+                                            move || opponent(seat_view.get(), seat)
+                                        }).collect_view()}
+                                    </div>
+                                    <div class="flex flex-col items-center gap-2 py-2">
+                                        <div class="flex gap-1.5 sm:gap-2">{board}</div>
+                                        <p class="text-sm text-gray-300">{pot_line}</p>
+                                    </div>
+                                    {move || seat_view.get().map(|v| seat_panel(&v, HERO, "You".into_any(), None, "chips", true))}
+                                    <p class="sr-only" aria-live="polite">{move || told.get()}</p>
+                                </TableSurface>
                             }.into_any()
                         } else {
                             view! {
                                 <TableSurface
                                     frame=frame3d
-                                    near_name=Signal::derive(|| "You".to_string())
-                                    far_name=Signal::derive(move || bots.with_value(|b| b.first().map(|b| b.name.clone()).unwrap_or_default()))
+                                    names=Signal::derive(move || practice_tags(2, bots))
                                     unit="chips"
                                     busy=table_busy
                                     narration=told
@@ -1388,9 +1411,6 @@ fn PracticeTable() -> impl IntoView {
                                 "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise to the size set · Enter next hand"
                             }}
                         </p>
-                        <Show when=move || group_on_table.get() && prefs.with(|p| p.poker_table_3d)>
-                            <p class="text-xs text-gray-500">"The 3D table seats two, so a group table is shown flat."</p>
-                        </Show>
                     </div>
 
                     // The coach is told heads-up limit rules; a group hand
@@ -1720,6 +1740,38 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
         (None, Some(f)) => display(f.opponent),
         _ => house_name(),
     });
+    // the 3D table's seat tags by engine seat: a group hand's members by
+    // name, or heads-up "You" and the opponent as `far_name` names them
+    let seat_tags = Signal::derive(move || {
+        let (seat, players) = match (live.hand.get(), live.finished.get()) {
+            (Some(h), _) => (h.seat, h.players),
+            (None, Some(f)) => (f.seat, f.players),
+            _ => (0, Vec::new()),
+        };
+        if players.is_empty() {
+            let far = far_name.get();
+            return (0..2)
+                .map(|i| {
+                    if i == seat {
+                        "You".to_string()
+                    } else {
+                        far.clone()
+                    }
+                })
+                .collect();
+        }
+        players
+            .iter()
+            .enumerate()
+            .map(|(i, pk)| {
+                if i as u32 == seat {
+                    "You".to_string()
+                } else {
+                    display(pk.clone())
+                }
+            })
+            .collect::<Vec<_>>()
+    });
     let told = Signal::derive(move || match (live.hand.get(), live.finished.get()) {
         (Some(h), _) => latest_line(
             &h.log,
@@ -1834,11 +1886,11 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
         .into_any()
     };
 
-    // A group hand is shown flat: the 3D scene seats two. Its card
-    // inspection is provided by this branch, so a slot never reads the
-    // heads-up surface's after the game changes (ADR-2041 Decision 4).
+    // A group hand, in 3D too (ADR-2043). It builds its own surface, so the
+    // flat table's card inspection the surface provides is owned by this
+    // branch and a slot never reads the heads-up surface's after the game
+    // changes (ADR-2041).
     let group_surface = move || {
-        let peek_live = provide_flat_peek(Signal::derive(|| true), frame3d.into());
         let n = table_seats.get();
         let now = move || match (live.hand.get(), live.finished.get()) {
             (Some(h), _) => Some((h.view, h.seat)),
@@ -1846,6 +1898,18 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
             _ => None,
         };
         view! {
+            <TableSurface
+                frame=frame3d
+                names=seat_tags
+                seats=u32::try_from(n).unwrap_or(u32::MAX)
+                unit=unit
+                busy=table_busy
+                // the flat layer below announces every line itself, 3D or
+                // not, so the surface stays quiet
+                narration=Signal::derive(String::new)
+                inspect=inspect
+                on_pick=on_pick
+            >
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {(0..n).map(|i| move || {
                     let (v, seat) = now()?;
@@ -1874,7 +1938,7 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
             </div>
             {move || now().map(|(v, seat)| seat_panel(&v, seat, "You".into_any(), None, unit, true))}
             <p class="sr-only" aria-live="polite">{move || told.get()}</p>
-            <p class="sr-only" aria-live="polite">{move || peek_live.get()}</p>
+            </TableSurface>
         }
         .into_any()
     };
@@ -2059,8 +2123,7 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                             view! {
                         <TableSurface
                             frame=frame3d
-                            near_name=Signal::derive(|| "You".to_string())
-                            far_name=far_name
+                            names=seat_tags
                             unit=unit
                             busy=table_busy
                             narration=told
@@ -2172,9 +2235,6 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                                 "Keys: 1 / F fold · 2 / C check or call · 3 / R bet or raise · Enter sit"
                             }}
                         </p>
-                        <Show when=move || group_on_table.get()>
-                            <p class="text-xs text-gray-500">"The 3D table seats two, so a group table is shown flat."</p>
-                        </Show>
                     </div>
 
                     <div class="glass-card p-4 text-xs space-y-2">
@@ -2232,6 +2292,21 @@ fn seat_names(seat: u32, opponent: &str, house: bool, live: LiveStore) -> Vec<St
                 other.clone()
             }
         })
+        .collect()
+}
+
+/// The 3D table's seat tags at the practice table: "You" in the hero's seat,
+/// then each house bot's name round the table, as the heads-up tag has
+/// always shown the house bot.
+fn practice_tags(n: u32, bots: StoredValue<Vec<RosterEntry>>) -> Vec<String> {
+    std::iter::once("You".to_string())
+        .chain((1..n).map(|seat| {
+            bots.with_value(|b| {
+                b.get(seat as usize - 1)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_default()
+            })
+        }))
         .collect()
 }
 

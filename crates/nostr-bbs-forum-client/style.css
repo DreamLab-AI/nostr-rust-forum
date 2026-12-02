@@ -1443,6 +1443,16 @@ button.post-media-state {
 .t3d-name { color: #f3f4f6; font-weight: 600; max-width: 12rem; overflow: hidden; text-overflow: ellipsis; }
 .t3d-num { color: #fcd34d; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem; }
 
+/* a phone's square stage is a third of a desktop's width, and a group table
+   rings it with up to six tags: stack each tag's chips under its name, half
+   as wide, and cut long names short (the flat table and the narration carry
+   them whole) */
+@media (max-width: 639px) {
+    .t3d-tag { flex-direction: column; align-items: center; gap: 0; padding: 0.15rem 0.5rem; border-radius: 0.6rem; font-size: 0.6875rem; line-height: 1.2; }
+    .t3d-name { max-width: 6.5rem; }
+    .t3d-num { font-size: 0.625rem; }
+}
+
 .t3d-tag[data-t3d-active] {
     border-color: rgba(251, 191, 36, 0.9);
     box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.35), 0 2px 12px rgba(0, 0, 0, 0.4);

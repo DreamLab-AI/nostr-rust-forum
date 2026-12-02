@@ -29,15 +29,17 @@ import {
   startStacks,
 } from '../js/table3d/director.js';
 import { Timeline, Easing, arc } from '../js/table3d/timeline.js';
-import { DENOMS, breakdown, pileLayout, shownValue, minDenomIndex, COLUMN_MAX } from '../js/table3d/stacks.js';
+import { DENOMS, breakdown, pileLayout, shownValue, minDenomIndex, COLUMN_MAX, PILE_TARGET, chipCapacity } from '../js/table3d/stacks.js';
 import { AtlasSlots, ATLAS, cardParts, pipLayout, drawFace, drawBack } from '../js/table3d/card-faces.js';
-import { planBeat, durations } from '../js/table3d/choreography.js';
-import { pickOnFelt, groupCards, groupOnFelt, groupsOf, PEEK_GROUPS } from '../js/table3d/picking.js';
+import { planBeat, durations, posesOf, pileAmounts, CARD_IDS, PILE_IDS, deckPose } from '../js/table3d/choreography.js';
+import { pickOnFelt, groupCards, groupOnFelt, groupsOf, seatOfGroup, PEEK_GROUPS } from '../js/table3d/picking.js';
 import { Inspector, PEEK, FLOURISHES, faceOnLayout, flourishPose } from '../js/table3d/inspect.js';
 import { PeekKeys } from '../js/table3d/peek-keys.js';
 import { AdaptiveDpr, dprCap, startTier } from '../js/table3d/quality.js';
-import { LAYOUT, CARD } from '../js/table3d/layout.js';
-import { bestFive, newHand, act, seatView } from '../js/librepoker/poker.js';
+import {
+  LAYOUT, CARD, TABLE, MAX_SEATS, seatLayout, anchorsFor, positionOf, spotsFor, holeYaw, foldYaw, edgeAt, PERIMETER,
+} from '../js/table3d/layout.js';
+import { bestFive, newHand, act, seatView, legal, rngFromSeed } from '../js/librepoker/poker.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = JSON.parse(
@@ -450,7 +452,7 @@ test('inspection groups: the hero cards, the board, and the other seat only once
   assert.deepEqual(groupsOf(m), ['hole', 'board']);
   m.seats[1].cards = [7, 8];
   assert.deepEqual(groupCards(m, 'villain'), { ids: ['s1c0', 's1c1'], cards: [7, 8] });
-  assert.deepEqual(groupsOf(m), PEEK_GROUPS);
+  assert.deepEqual(groupsOf(m), ['hole', 'board', 'villain']);
   // from seat 1 the groups follow the hero
   m.hero = 1;
   assert.deepEqual(groupCards(m, 'hole').ids, ['s1c0', 's1c1']);
@@ -691,7 +693,11 @@ test('keyboard: Enter and Space toggle, Escape and blur drop, and dispose leaves
   });
   assert.ok(els.every((e) => e.listenerCount === 2));
   keys.sync(new Set(['hole', 'board']), null, new Map([['hole', { x: 10, y: 20, w: 100, h: 80 }]]));
-  assert.deepEqual(els.map((e) => e.hidden), [false, false, true], 'the face-down seat has no tab stop');
+  assert.deepEqual(
+    els.map((e) => e.hidden),
+    PEEK_GROUPS.map((g) => g !== 'hole' && g !== 'board'),
+    'the face-down seats have no tab stop',
+  );
   assert.equal(els[0].style.transform, 'translate(10.0px, 20.0px)');
   assert.equal(els[0].style.width, '100.0px');
   const enter = els[0].fire('keydown', { key: 'Enter' });
@@ -763,4 +769,381 @@ test('the pixel ratio drops on slow windows, never below 1, and recovers slowly'
   assert.equal(a.current, 1, 'two good windows are not enough');
   fast();
   assert.equal(a.current, 1.25);
+});
+
+
+// ── group tables (ADR-2043) ─────────────────────────────────────────────────
+
+const multiway = JSON.parse(readFileSync(join(here, '../../nostr-bbs-poker/tests/fixtures/multiway.json'), 'utf8'));
+/** The recorded multi-way hands the scene draws: three to six seats. */
+const groupHands = multiway.hands.filter((h) => h.cfg.seats.length <= MAX_SEATS);
+
+/** The frames the page sends for one recorded multi-way hand, seen from `seat`. */
+function multiFramesOf(hand, seat) {
+  const key = hand.cfg.seedHex;
+  const frames = [{ handKey: key, view: seatView(hand.dealt, seat), log: hand.dealt.log }];
+  for (const step of hand.steps) frames.push({ handKey: key, view: seatView(step.after, seat), log: step.after.log });
+  return frames;
+}
+
+/** Play `frames` through a fresh director, requiring no drift at any step. */
+function landAll(frames, label) {
+  const d = new Director({ bestFive, maxQueue: 1e9 });
+  d.update(null);
+  for (const frame of frames) {
+    d.update(frame);
+    drain(d);
+    const diff = diffModels(d.model, d.target);
+    assert.deepEqual(diff, [], `${label}: ${JSON.stringify(diff)}`);
+    d.reconcile();
+  }
+  assert.equal(d.drift, 0, label);
+  return d;
+}
+
+/**
+ * A seeded multi-way no-limit hand of `n` seats with uneven stacks, played
+ * with a mix that goes all in often (side pots, run-outs, refunds), as the
+ * frames each seat's page would receive. Returns `{frames(seat), final}`.
+ */
+function playGroupHand(rng, n, idx) {
+  const bb = 10;
+  const stacks = Array.from({ length: n }, () => {
+    const k = rng();
+    return k < 0.3 ? bb * (1 + ((rng() * 5) | 0)) : k < 0.6 ? bb * (8 + ((rng() * 20) | 0)) : bb * 100;
+  });
+  let seed = '';
+  for (let i = 0; i < 8; i++) seed += ((rng() * 0x100000000) >>> 0).toString(16).padStart(8, '0');
+  let h = newHand({ seats: stacks.map((stack, i) => ({ name: `P${i}`, stack })), button: idx % n, sb: bb / 2, bb, seedHex: seed });
+  const states = [h];
+  for (let guard = 0; guard < 400 && h.phase === 'act'; guard++) {
+    const L = legal(h);
+    const r = rng();
+    let a;
+    if (L.actions.includes('raise') && r < 0.25) a = { seat: L.seat, action: 'raise', amount: L.maxRaiseTo };
+    else if (L.actions.includes('bet') && r < 0.25) a = { seat: L.seat, action: 'bet', amount: L.maxRaiseTo };
+    else if (L.actions.includes('raise') && r < 0.35) a = { seat: L.seat, action: 'raise', amount: L.minRaiseTo };
+    else if (L.actions.includes('fold') && r > 0.85) a = { seat: L.seat, action: 'fold' };
+    else if (L.actions.includes('check')) a = { seat: L.seat, action: 'check' };
+    else if (L.actions.includes('call')) a = { seat: L.seat, action: 'call' };
+    else a = { seat: L.seat, action: L.actions[0], amount: L.minRaiseTo };
+    h = act(h, a);
+    states.push(h);
+  }
+  assert.equal(h.phase, 'done', 'the generated hand finished');
+  return {
+    final: h,
+    frames: (seat) => states.map((st) => ({ handKey: seed, view: seatView(st, seat), log: st.log })),
+  };
+}
+
+test('group seats ring the felt: the hero at the bottom, play running to the left, heads-up unchanged', () => {
+  // heads-up is exactly the near and far sides it always was
+  const hu = seatLayout(2);
+  for (const k of ['hole', 'stack', 'bet', 'button', 'seat']) {
+    assert.deepEqual(hu[0][k], LAYOUT.near[k]);
+    assert.deepEqual(hu[1][k], LAYOUT.far[k]);
+  }
+  assert.equal(holeYaw(hu[0], 0), LAYOUT.near.holeYaw[0]);
+  assert.equal(holeYaw(hu[1], 1), LAYOUT.far.holeYaw[1]);
+  assert.equal(spotsFor(2).deck, LAYOUT.deck);
+  // the far seat heads-up is turned half a revolution: folded to square
+  assert.ok(Math.abs(foldYaw(Math.PI)) < 1e-12);
+  // the felt's edge is continuous all the way round
+  for (let i = 0; i < 400; i++) {
+    const a = edgeAt((i / 400) * PERIMETER);
+    const b = edgeAt(((i + 1) / 400) * PERIMETER);
+    assert.ok(Math.hypot(a.x - b.x, a.z - b.z) < (PERIMETER / 400) * 1.01, `edge jumps at ${i}`);
+  }
+  for (let n = 3; n <= MAX_SEATS; n++) {
+    const ring = seatLayout(n);
+    assert.equal(ring.length, n);
+    // the hero sits at the bottom centre, nearest the camera
+    assert.ok(Math.abs(ring[0].bet.x) < 1e-9 && ring[0].bet.z > 0);
+    // the seat to the hero's left is on the −x side; the one to the right on +x
+    assert.ok(ring[1].bet.x < 0, `n=${n}: seat 1 sits to the hero's left`);
+    assert.ok(ring[n - 1].bet.x > 0, `n=${n}: the last seat sits to the hero's right`);
+    for (let hero = 0; hero < n; hero++) {
+      for (let seat = 0; seat < n; seat++) {
+        assert.equal(anchorsFor(seat, hero, n), ring[positionOf(seat, hero, n)]);
+      }
+      assert.equal(anchorsFor(hero, hero, n), ring[0], 'the hero is always nearest the camera');
+    }
+  }
+});
+
+/** Every footprint on a table of `n` seats: cards as turned rectangles, piles as discs. */
+function footprints(n) {
+  const R = { stack: 0.065, bet: 0.05, pot: 0.055, button: 0.032 };
+  const hw = CARD.w / 2;
+  const hh = CARD.h / 2;
+  const out = [];
+  seatLayout(n).forEach((a, p) => {
+    a.hole.forEach((c, i) => out.push({ who: `p${p}.hole${i}`, pair: `p${p}`, rect: [c.x, c.z, hw, hh, holeYaw(a, i)] }));
+    out.push({ who: `p${p}.stack`, circ: [a.stack.x, a.stack.z, R.stack] });
+    out.push({ who: `p${p}.bet`, circ: [a.bet.x, a.bet.z, R.bet] });
+    out.push({ who: `p${p}.button`, circ: [a.button.x, a.button.z, R.button] });
+  });
+  LAYOUT.board.forEach((c, i) => out.push({ who: `board${i}`, pair: 'board', rect: [c.x, c.z, hw, hh, 0] }));
+  out.push({ who: 'pot', circ: [LAYOUT.pot.x, LAYOUT.pot.z, R.pot] });
+  const sp = spotsFor(n);
+  out.push({ who: 'deck', rect: [sp.deck.x, sp.deck.z, hw, hh, Math.PI / 2] });
+  out.push({ who: 'muck', circ: [sp.muck.x, sp.muck.z, Math.hypot(hw, hh) + 0.014] });
+  return out;
+}
+/** A turned rectangle's corners: three's yaw takes local x to (cos, −sin). */
+function corners([x, z, w, h, y]) {
+  const c = Math.cos(y);
+  const s = Math.sin(y);
+  return [[-w, -h], [w, -h], [w, h], [-w, h]].map(([a, b]) => [x + a * c + b * s, z - a * s + b * c]);
+}
+function overlaps(a, b) {
+  if (a.circ && b.circ) return Math.hypot(a.circ[0] - b.circ[0], a.circ[1] - b.circ[1]) < a.circ[2] + b.circ[2];
+  if (a.rect && b.rect) {
+    const pa = corners(a.rect);
+    const pb = corners(b.rect);
+    const axes = [a.rect[4], b.rect[4]].flatMap((y) => [[Math.cos(y), -Math.sin(y)], [Math.sin(y), Math.cos(y)]]);
+    const span = (ps, ax) => ps.map(([x, z]) => x * ax[0] + z * ax[1]);
+    return axes.every((ax) => {
+      const p = span(pa, ax);
+      const q = span(pb, ax);
+      return Math.max(...p) > Math.min(...q) && Math.max(...q) > Math.min(...p);
+    });
+  }
+  const c = a.circ ? a : b;
+  const [x, z, w, h, y] = (a.rect ? a : b).rect;
+  const dx = c.circ[0] - x;
+  const dz = c.circ[1] - z;
+  const lx = dx * Math.cos(y) - dz * Math.sin(y);
+  const lz = dx * Math.sin(y) + dz * Math.cos(y);
+  return Math.hypot(Math.max(Math.abs(lx) - w, 0), Math.max(Math.abs(lz) - h, 0)) < c.circ[2];
+}
+function onFelt(x, z, r) {
+  const straight = TABLE.halfLength - TABLE.halfDepth;
+  return Math.hypot(Math.max(Math.abs(x) - straight, 0), z) + r <= TABLE.halfDepth;
+}
+
+test('at every table size nothing on the felt overlaps and nothing hangs off it (heads-up is the control)', () => {
+  for (let n = 2; n <= MAX_SEATS; n++) {
+    const fp = footprints(n);
+    for (const f of fp) {
+      const pts = f.circ ? [f.circ] : corners(f.rect).map(([x, z]) => [x, z, 0]);
+      for (const [x, z, r] of pts) assert.ok(onFelt(x, z, r), `n=${n}: ${f.who} hangs off the felt`);
+    }
+    for (let i = 0; i < fp.length; i++) {
+      for (let j = i + 1; j < fp.length; j++) {
+        if (fp[i].pair && fp[i].pair === fp[j].pair) continue;
+        assert.ok(!overlaps(fp[i], fp[j]), `n=${n}: ${fp[i].who} overlaps ${fp[j].who}`);
+      }
+    }
+  }
+  // the check bites: the heads-up bet line pushed onto the hole cards fails it
+  const bad = footprints(2).map((f) => (f.who === 'p0.bet' ? { ...f, circ: [0, 0.33, 0.05] } : f));
+  assert.ok(bad.some((f, i) => bad.some((g, j) => j > i && !(f.pair && f.pair === g.pair) && overlaps(f, g))));
+});
+
+test('every recorded multi-way hand of three to six seats lands from every seat with no drift', () => {
+  const sizes = new Set();
+  for (const hand of groupHands) {
+    const n = hand.cfg.seats.length;
+    sizes.add(n);
+    for (let seat = 0; seat < n; seat++) {
+      const d = landAll(multiFramesOf(hand, seat), `hand ${hand.cfg.seedHex.slice(0, 8)} n=${n} seat ${seat}`);
+      const final = modelFromView(seatView(hand.final, seat), hand.cfg.seedHex, bestFive);
+      assert.deepEqual(diffModels(d.model, final), []);
+    }
+  }
+  assert.deepEqual([...sizes].sort(), [3, 4, 5, 6]);
+  assert.ok(groupHands.length >= 60, `only ${groupHands.length} hands`);
+});
+
+test('multi-way frames that skip states still land without drift', () => {
+  for (const hand of groupHands) {
+    const n = hand.cfg.seats.length;
+    for (let seat = 0; seat < n; seat++) {
+      const frames = multiFramesOf(hand, seat);
+      landAll(frames.filter((_, i) => i % 3 === 0 || i === frames.length - 1), `sparse ${hand.cfg.seedHex.slice(0, 8)} seat ${seat}`);
+    }
+  }
+});
+
+test('generated all-in-heavy group hands land with no drift, and cover side pots, splits, run-outs, refunds and fold-outs at every size', () => {
+  const rng = rngFromSeed('7a'.repeat(32));
+  for (let n = 3; n <= MAX_SEATS; n++) {
+    const seen = { multiPot: 0, split: 0, runout: 0, refund: 0, foldout: 0, hands: 0 };
+    for (let i = 0; i < 400 && !(seen.hands >= 40 && Object.values(seen).every((v) => v > 0)); i++) {
+      const g = playGroupHand(rng, n, i);
+      seen.hands += 1;
+      const r = g.final.result;
+      if (r.pots.length > 1) seen.multiPot += 1;
+      if (r.winners.length > 1) seen.split += 1;
+      if (g.final.log.some((e) => e.ev === 'runout')) seen.runout += 1;
+      if (g.final.log.some((e) => e.ev === 'refund')) seen.refund += 1;
+      if (g.final.log.some((e) => e.ev === 'win')) seen.foldout += 1;
+      for (let seat = 0; seat < n; seat++) {
+        const d = landAll(g.frames(seat), `generated n=${n} #${i} seat ${seat}`);
+        assert.deepEqual(diffModels(d.model, modelFromView(seatView(g.final, seat), d.handKey, bestFive)), []);
+      }
+    }
+    for (const [k, v] of Object.entries(seen)) assert.ok(v > 0, `n=${n}: no ${k} among ${seen.hands} hands`);
+  }
+});
+
+test('one director follows a table that changes size between hands, with no drift', () => {
+  const d = new Director({ bestFive, maxQueue: 1e9 });
+  d.update(null);
+  const seq = [fixtures.hands[0], groupHands.find((h) => h.cfg.seats.length === 6), fixtures.hands[1], groupHands.find((h) => h.cfg.seats.length === 3)];
+  for (const hand of seq) {
+    const frames = hand.cfg.seats.length === 2 ? framesOf(hand, 0) : multiFramesOf(hand, 0);
+    for (const f of frames) {
+      d.update(f);
+      drain(d);
+      assert.deepEqual(diffModels(d.model, d.target), []);
+      d.reconcile();
+    }
+  }
+  assert.equal(d.drift, 0);
+});
+
+test('every group beat has a plan; cards come from the group deck and rest at their own seat', () => {
+  let deals = 0;
+  for (const hand of groupHands) {
+    const n = hand.cfg.seats.length;
+    const seat = 1 % n;
+    const d = new Director({ bestFive, maxQueue: 1e9 });
+    d.update(null);
+    for (const f of multiFramesOf(hand, seat)) {
+      d.update(f);
+      for (let item = d.next(); item; item = d.next()) {
+        const plan = planBeat(item);
+        assert.ok(Number.isFinite(plan.duration) && plan.duration >= 0);
+        const reduced = planBeat(item, { reducedMotion: true });
+        assert.ok(reduced.duration <= durations.reduced.max && reduced.moves.every((m) => !m.arc));
+        // piles name every pile id, and past the last seat they are empty
+        assert.deepEqual(Object.keys(plan.piles).sort(), [...PILE_IDS].sort());
+        for (let s = n; s < MAX_SEATS; s++) assert.equal(plan.piles[`stack${s}`] + plan.piles[`bet${s}`], 0);
+        if (item.beat.type === 'deal') {
+          deals += 1;
+          const flights = plan.moves.filter((m) => m.kind === 'card');
+          assert.ok(flights.length >= 2 * hand.final.seats.filter((x) => !x.out).length);
+          assert.ok(flights.every((m) => m.from.x === spotsFor(n).deck.x && m.from.z === spotsFor(n).deck.z));
+        }
+        // every visible hole card rests at its own seat's anchor, or in the muck
+        const poses = posesOf(item.after);
+        for (let s = 0; s < MAX_SEATS; s++) {
+          for (let c = 0; c < 2; c++) {
+            const p = poses[`s${s}c${c}`];
+            if (s >= n) {
+              assert.equal(p.visible, false, `seat ${s} does not exist at n=${n}`);
+              continue;
+            }
+            if (!p.visible || item.after.seats[s].mucked) continue;
+            const a = anchorsFor(s, item.after.hero, n).hole[c];
+            assert.ok(Math.abs(p.x - a.x) < 1e-9 && Math.abs(p.z - a.z) < 1e-9);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(deals >= groupHands.length);
+  assert.equal(CARD_IDS.length, 2 * MAX_SEATS + 5);
+});
+
+test('the chip mesh holds every pile at its ceiling and every flight at once', () => {
+  const capOf = (kind) => {
+    let m = 0;
+    for (const amt of [1, 7, 99, 999, 4321, 99999, 1234567, 99999999]) {
+      for (const sb of [1, 5, 25, 100]) m = Math.max(m, breakdown(amt, sb, kind).reduce((a, p) => a + p.count, 0));
+    }
+    return m;
+  };
+  for (const kind of ['stack', 'bet', 'pot', 'flight']) assert.ok(capOf(kind) <= PILE_TARGET[kind].cap, kind);
+  const worst = MAX_SEATS * (capOf('stack') + capOf('bet')) + capOf('pot') + 2 * MAX_SEATS * capOf('flight');
+  assert.ok(worst <= chipCapacity(MAX_SEATS, 2 * MAX_SEATS), `${worst} chips`);
+});
+
+test('the atlas holds a six-way showdown without evicting a card in use', () => {
+  assert.ok(ATLAS.slots - 1 >= 2 * MAX_SEATS + 5);
+  assert.ok(ATLAS.cols * ATLAS.cellW <= ATLAS.width && ATLAS.rows * ATLAS.cellH <= ATLAS.height);
+  assert.ok(Math.abs(ATLAS.cardW / ATLAS.cardH - 400 / 560) < 1e-9, 'the card keeps its shape');
+  const slots = new AtlasSlots();
+  const hand = Array.from({ length: 2 * MAX_SEATS + 5 }, (_, i) => (i * 3) % 52);
+  slots.retain(hand);
+  const got = new Map(hand.map((c) => [c, slots.slotFor(c).slot]));
+  assert.equal(new Set(got.values()).size, hand.length, 'every face has its own slot');
+  for (const c of hand) assert.equal(slots.peek(c), got.get(c));
+});
+
+test('at a group table a tap finds each seat, and each shown hand is its own inspection group', () => {
+  for (let n = 3; n <= MAX_SEATS; n++) {
+    for (const hero of [0, n - 1]) {
+      const m = emptyModel();
+      m.hero = hero;
+      m.seats = Array.from({ length: n }, (_, i) => ({ stack: 100, bet: 0, folded: false, allIn: false, out: false, cards: i === hero ? [1, 2] : [null, null], mucked: false }));
+      m.board = [10, 11, 12];
+      for (let s = 0; s < n; s++) {
+        const a = anchorsFor(s, hero, n);
+        const want = s === hero ? { type: 'pick', target: 'heroCards', seat: hero } : { type: 'pick', target: 'seat', seat: s };
+        assert.deepEqual(pickOnFelt(a.hole[0], m), want, `n=${n} hero ${hero} seat ${s}`);
+        if (s !== hero) assert.deepEqual(pickOnFelt(a.stack, m), want);
+      }
+      assert.equal(groupCards(m, 'villain'), null, 'no villain at a group table');
+      assert.deepEqual(groupsOf(m), ['hole', 'board']);
+      // seat (hero+1) shows down; seat (hero+2) folds face down
+      const shown = (hero + 1) % n;
+      m.seats[shown].cards = [40, 41];
+      m.seats[(hero + 2) % n].folded = true;
+      m.seats[(hero + 2) % n].mucked = true;
+      assert.deepEqual(groupsOf(m), ['hole', 'board', `seat${shown}`]);
+      assert.equal(seatOfGroup(m, `seat${shown}`), shown);
+      assert.equal(seatOfGroup(m, `seat${hero}`), null, "the hero's own cards are 'hole'");
+      assert.equal(seatOfGroup(m, `seat${n}`), null, 'no such seat');
+      assert.equal(groupOnFelt(anchorsFor(shown, hero, n).hole[1], m), `seat${shown}`);
+      assert.equal(groupOnFelt(anchorsFor((hero + 2) % n, hero, n).hole[0], m), null);
+    }
+  }
+});
+
+test('seat tags that would touch are lifted apart, nearer seat first', async () => {
+  const { separate } = await import('../js/table3d/tags.js');
+  // control: tags already clear of each other stay where they project
+  const clear = [{ x: 60, y: 300, hw: 50, hh: 15 }, { x: 250, y: 300, hw: 50, hh: 15 }];
+  separate(clear);
+  assert.deepEqual(clear.map((b) => b.y), [300, 300]);
+  // the 390px six-seat case seen in the browser: Gunner (nearer) and Cook
+  // overlapped by 4px; Cook, farther (higher), moves up, Gunner stays
+  const gunner = { x: 91, y: 340, hw: 54, hh: 16 };
+  const cook = { x: 190, y: 321, hw: 48, hh: 16 };
+  separate([cook, gunner]);
+  assert.equal(gunner.y, 340);
+  assert.ok(cook.y <= gunner.y - gunner.hh - cook.hh, `cook lifted clear (${cook.y})`);
+  // never above the canvas top, even when that leaves an overlap
+  const low = { x: 50, y: 20, hw: 40, hh: 12 };
+  const high = { x: 60, y: 15, hw: 40, hh: 12 };
+  separate([low, high]);
+  assert.equal(high.y, 12);
+  // a chain: each farther tag clears the one below it
+  const chain = [0, 1, 2].map((i) => ({ x: 100 + i * 10, y: 300 - i * 5, hw: 40, hh: 10 }));
+  separate(chain);
+  for (let i = 1; i < chain.length; i++) assert.ok(chain[i].y <= chain[i - 1].y - 20, `link ${i}`);
+});
+
+test('an empty frame sizes the table before its first hand', async () => {
+  const { emptySize } = await import('../js/table3d/director.js');
+  // control: no frame, or no size, is the heads-up table it always was
+  assert.equal(emptySize(null), 2);
+  assert.equal(emptySize({}), 2);
+  for (const n of [2, 3, 4, 5, 6]) assert.equal(emptySize({ seats: n }), n);
+  // a size the scene does not lay out falls back rather than breaking it
+  for (const bad of [1, 7, 9, 2.5, '4x', -3]) assert.equal(emptySize({ seats: bad }), 2, String(bad));
+  const d = new Director({ bestFive });
+  assert.equal(d.update({ seats: 6 }), 'snap');
+  assert.equal(d.model.seats.length, 6);
+  // the same empty size again moves nothing; a new size snaps to it
+  assert.equal(d.update({ seats: 6 }), 'none');
+  assert.equal(d.update({ seats: 4 }), 'snap');
+  assert.equal(d.model.seats.length, 4);
+  // a clear after a hand keeps the table's size
+  assert.equal(applyBeat(emptyModel(5), { type: 'clear', seats: 5 }).seats.length, 5);
+  assert.equal(applyBeat(emptyModel(5), { type: 'clear' }).seats.length, 2);
 });
