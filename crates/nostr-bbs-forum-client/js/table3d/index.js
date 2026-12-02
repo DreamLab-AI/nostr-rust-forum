@@ -456,7 +456,7 @@ class Table3D {
     if (cardsChanged || chipsChanged || this.button.userData.moving) this.commitBlobs();
     if (camMoving || cardsChanged || chipsChanged || this.needsRender) {
       this.renderer.render(this.scene, this.rig.camera);
-      this.overlay.place(this.rig.camera, this.size.w, this.size.h);
+      this.overlay.place(this.rig.camera, this.size.w, this.size.h, this.director.model);
       this.overlay.write(this.chips.amounts, this.director.model, this.winners);
       this.syncPeekKeys();
       this.needsRender = false;

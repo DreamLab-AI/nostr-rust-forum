@@ -84,9 +84,15 @@ export class Overlay {
     this.locate();
   }
 
-  /** Move every label to where its anchor projects, in CSS pixels. */
-  place(camera, width, height) {
+  /**
+   * Move every label to where its anchor projects, in CSS pixels, for the
+   * table `model` describes. The size comes first: a table that grows (the
+   * group view arriving) shows and places its new seats in this frame, as an
+   * idle table waiting on the hero draws no later frame to catch them.
+   */
+  place(camera, width, height, model = null) {
     if (this.anchors.some((a) => !a.el.isConnected)) this.scan();
+    if (model) this.configure(model.hero | 0, model.seats.length);
     const spots = [];
     for (const a of this.anchors) {
       if (!a.at) continue;
