@@ -4,7 +4,7 @@ title: The 3D table seats a group of three to six round the rail
 date: 2026-12-02
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: "db1a5cf (the base this change was verified on)"
@@ -67,3 +67,24 @@ max_seats`).
 - A six-seat table is tighter than heads-up: stacks sit closer to the cards. The footprint test in
   `tools/table3d-test.mjs` is the gate for any change to the ring, and heads-up is its control.
 - The coach stays heads-up (ADR-2041 Decision 5).
+
+## Live evidence
+
+The first deploy (kit `60983f3`, #169; site `9f0bf01`) showed a defect. A browser key opened a 1/2 DREAM
+group table on dreamlab-ai.com with 3D on, and five scripted keys joined (hand `194888cb…`,
+2026-12-02, about 09:40Z). The scene drew the six-seat ring, cards and chips correctly. But while the browser
+seat was to act, seats 2–5's name tags sat stacked at the canvas's top-left: their anchors were shown
+with no transform. The overlay had placed the tags for the old heads-up size before `write()` resized
+it, and a table waiting on the hero draws no further frame. Kit `637fc3d` (#170) sizes the overlay in
+`place()` first. Its node test drives the real `Overlay` and failed before the fix.
+
+After that fix (site `d2abd0e`, loaded fresh), the same setup dealt a second six-seat hand (`311a9d7a…`).
+At each of the browser seat's four turns, every shown seat tag had been placed (`unplaced=0`), the scene
+idle. At a phone-width viewport (canvas 424px), the six tags overlapped none of each other and stayed
+inside the canvas. The hand ran to showdown. The browser verified the replay and paid its 2-unit leg,
+and the harness reported `PASS` with every member cleared.
+
+Not covered: while the browser waits at an open DREAM group table before the first deal, the scene still
+draws the heads-up ring. The money page switches to the group surface only once a hand is dealt, because
+the table's final size (three to six, by who joins) is not known before then. A practice group, whose
+size is chosen, is sized before its first hand (`empty_frame`).
