@@ -10,7 +10,8 @@
 // atlas, the choreography's beat plans, felt picking and card inspection
 // (the state machine, its flourishes and layout, and the keyboard buttons
 // on stand-in elements). No browser and no
-// three.js: the modules under test import nothing.
+// three.js: the modules under test import nothing, except overlay.js, whose
+// one three.js import (Vector3) a module hook swaps for a stand-in.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1146,4 +1147,51 @@ test('an empty frame sizes the table before its first hand', async () => {
   // a clear after a hand keeps the table's size
   assert.equal(applyBeat(emptyModel(5), { type: 'clear', seats: 5 }).seats.length, 5);
   assert.equal(applyBeat(emptyModel(5), { type: 'clear' }).seats.length, 2);
+});
+
+test('a table that grows places its new tags in the same frame', async () => {
+  // overlay.js imports three.js only for Vector3.project; a module hook
+  // points that import at a stand-in whose camera is a plain mapping
+  const { register } = await import('node:module');
+  const stub = 'export class Vector3 { set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; } project(c) { return c.project(this); } }';
+  const hooks = `export async function resolve(s, c, next) {
+    if (s === './three.js' && c.parentURL && c.parentURL.endsWith('/table3d/overlay.js')) {
+      return { url: 'data:text/javascript,' + encodeURIComponent(${JSON.stringify(stub)}), shortCircuit: true };
+    }
+    return next(s, c);
+  }`;
+  register('data:text/javascript,' + encodeURIComponent(hooks));
+  const { Overlay } = await import('../js/table3d/overlay.js');
+
+  // stand-in labels, one per anchor the page renders (MAX_SEATS of each)
+  const names = [...[0, 1, 2, 3, 4, 5].flatMap((i) => [`seat-${i}`, `bet-${i}`]), 'pot'];
+  const els = names.map((name) => ({
+    name, hidden: true, isConnected: true, offsetWidth: 80, offsetHeight: 20, style: { transform: '' },
+    getAttribute: () => name,
+  }));
+  const root = { querySelectorAll: (sel) => (sel === '[data-t3d-anchor]' ? els : []) };
+  // world x/z in roughly [-1.5, 1.5] onto NDC
+  const camera = { project: (v) => ({ x: v.x / 2, y: -v.z / 2 }) };
+  const model = (n) => ({ hero: 0, seats: Array.from({ length: n }, () => ({})) });
+  const tag = (name) => els.find((e) => e.name === name);
+
+  // control: the heads-up table, as before; the seats it lacks stay hidden
+  const o = new Overlay(root);
+  o.place(camera, 600, 380, model(2));
+  assert.ok(tag('seat-1').style.transform, 'heads-up opponent placed');
+  assert.equal(tag('seat-2').hidden, true);
+  assert.equal(tag('seat-2').style.transform, '');
+
+  // the group view arrives: one place() with the new model sizes and
+  // places every seat, without waiting for a later frame that an idle
+  // table (the hero to act) never draws
+  o.place(camera, 600, 380, model(6));
+  for (let s = 0; s < 6; s++) {
+    assert.equal(tag(`seat-${s}`).hidden, false, `seat-${s} shown`);
+    assert.match(tag(`seat-${s}`).style.transform, /^translate\(/, `seat-${s} placed`);
+  }
+  // and shrinking again hides the seats that left
+  o.place(camera, 600, 380, model(3));
+  assert.equal(tag('seat-3').hidden, true);
+  assert.equal(tag('seat-2').hidden, false);
 });
