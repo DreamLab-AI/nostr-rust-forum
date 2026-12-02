@@ -86,14 +86,23 @@ inside the canvas. The hand ran to showdown. The browser verified the replay and
 and the harness reported `PASS` with every member cleared.
 
 During that hand's first turn after a fresh load, the action buttons appeared while the scene still
-showed the previous heads-up hand. They cannot act on it. Each change of table size reaches the scene
-either as a beat or as a snap. A beat holds `busy` until the beat that lands on the new size has played
-(`startBeat`). A snap re-seats the scene in the same call (`snapTo`). The action bar is disabled while
-`busy` holds (`pages/table.rs`, `table_busy`). A sampled rerun (250 ms, site `d2abd0e`) showed FOLD,
-CALL and ALL IN disabled for the first 2.0 s of the deal, then enabled, with six seat tags shown and
-all six placed. A second rerun, starting from a restored heads-up hand, was stopped by a pending group
-the house still held from the previous run. In that rerun the 2→6 change was therefore checked from the
-code paths above, not observed live.
+showed the previous heads-up hand. That snapshot did not record whether they were enabled. Three facts
+together show they could not act early:
+
+- The scene holds `busy` from the first beat it starts until its queue is empty, and it re-seats to each
+  beat's size as the beat starts (`startBeat`). A snap re-seats in the same call (`snapTo`).
+- The action bar is disabled while `busy` holds (`pages/table.rs`, `table_busy`).
+- The test "a group hand after a heads-up hand re-seats on its first beat, finished or mid-animation"
+  (`tools/table3d-test.mjs`) pins the remaining step. A six-seat group frame after a heads-up hand
+  returns `queued`, never reconcile-only. Its first beat is the reset onto six seats, and any heads-up
+  beats still queued run straight into it. A scene mounted on that frame snaps to six. The test fails
+  if the reset keeps the old size.
+
+A live rerun sampled every 250 ms (site `d2abd0e`) showed FOLD, CALL and ALL IN disabled for the first
+2.0 s of a six-seat deal, then enabled, with six seat tags shown and all six placed. That scene was
+already at six seats from the previous group hand, so it shows the gate holding at a deal, not across a
+2→6 change. A rerun from a restored heads-up hand was blocked: the page kept showing a pending group
+from the previous harness run, which disabled opening a new table.
 
 Not covered: while the browser waits at an open DREAM group table before the first deal, the scene still
 draws the heads-up ring. The money page switches to the group surface only once a hand is dealt, because

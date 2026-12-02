@@ -990,6 +990,45 @@ test('generated all-in-heavy group hands land with no drift, and cover side pots
   }
 });
 
+// The scene holds `busy` (and so the page's action bar) from the first beat it
+// starts until its queue is empty, and re-seats to each beat's `after` as the
+// beat starts; a snap re-seats at once. So the group's first frame must reach
+// the scene as a snap or as beats whose very first one lands on the group's
+// size, whether the heads-up hand before it has finished animating or not.
+test('a group hand after a heads-up hand re-seats on its first beat, finished or mid-animation', () => {
+  const six = groupHands.find((h) => h.cfg.seats.length === 6);
+  const first = multiFramesOf(six, 0)[0];
+  assert.equal(first.view.seats.length, 6);
+  for (const tail of [false, true]) {
+    const d = new Director({ bestFive, maxQueue: 1e9 });
+    d.update(null);
+    const heads = framesOf(fixtures.hands[0], 0);
+    for (const f of heads) {
+      d.update(f);
+      // tail: the heads-up hand's last beats are still queued when the group deals
+      if (!tail || f !== heads[heads.length - 1]) {
+        drain(d);
+        d.reconcile();
+      }
+    }
+    assert.equal(d.model.seats.length, 2);
+    const queuedBefore = d.pending;
+    assert.equal(tail, queuedBefore > 0, 'only the tail case leaves heads-up beats queued');
+    assert.equal(d.update(first), 'queued', `tail=${tail}: a new hand is never reconcile-only`);
+    const items = [];
+    for (let it = d.next(); it; it = d.next()) items.push(it);
+    const fromGroup = items.slice(queuedBefore);
+    assert.equal(fromGroup[0].beat.type, 'reset');
+    assert.ok(fromGroup.every((it) => it.after.seats.length === 6), `tail=${tail}: every group beat lands on six seats`);
+    // no gap: the heads-up tail runs straight into the reset, so busy never drops between them
+    assert.ok(items.slice(0, queuedBefore).every((it) => it.after.seats.length === 2));
+  }
+  // a scene mounted on the group's first frame snaps straight to six
+  const fresh = new Director({ bestFive });
+  assert.equal(fresh.update(first), 'snap');
+  assert.equal(fresh.model.seats.length, 6);
+});
+
 test('one director follows a table that changes size between hands, with no drift', () => {
   const d = new Director({ bestFive, maxQueue: 1e9 });
   d.update(null);
