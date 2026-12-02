@@ -412,7 +412,13 @@ const UNSEEN: &str = "this page did not see the whole hand (it was reloaded), so
 
 /// A signed event as the group module's join proof (the same NIP-01 shape).
 fn signed_join_of(ev: &NostrEvent) -> Option<SignedJoin> {
-    serde_json::from_value(serde_json::to_value(ev).ok()?).ok()
+    let mut proof: SignedJoin = serde_json::from_value(serde_json::to_value(ev).ok()?).ok()?;
+    // only lowercase hex fixes a nonce (`group::sig_is_canonical`); a signer
+    // that writes capitals signed the same bytes, so spell them canonically
+    proof.id.make_ascii_lowercase();
+    proof.pubkey.make_ascii_lowercase();
+    proof.sig.make_ascii_lowercase();
+    Some(proof)
 }
 
 /// Whether a join proof's id and signature are valid, by the forum's Nostr
@@ -2399,5 +2405,27 @@ mod tests {
         let mut untagged = txs.clone();
         untagged[3].hand_from = None;
         assert_eq!(group_receipt(&untagged, "r", payer, me, 10), None);
+    }
+
+    #[test]
+    fn a_join_signed_in_capitals_is_spelt_canonically_and_still_verifies() {
+        let key = nostr_bbs_core::keys::signing_key_from_bytes(&[7u8; 32]).unwrap();
+        let pubkey = hex::encode(key.verifying_key().to_bytes());
+        let mut ev = nostr_bbs_core::event::sign_event(
+            nostr_bbs_core::event::UnsignedEvent {
+                pubkey,
+                created_at: 1_000,
+                kind: nostr_bbs_poker::group::JOIN_PROOF_KIND,
+                tags: vec![],
+                content: "ab".repeat(32),
+            },
+            &key,
+        )
+        .unwrap();
+        ev.sig = ev.sig.to_ascii_uppercase();
+        ev.id = ev.id.to_ascii_uppercase();
+        let proof = signed_join_of(&ev).unwrap();
+        assert!(nostr_bbs_poker::group::sig_is_canonical(&proof));
+        assert!(proof_signed(&proof));
     }
 }
