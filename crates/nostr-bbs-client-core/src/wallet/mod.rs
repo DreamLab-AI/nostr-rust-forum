@@ -569,7 +569,7 @@ impl WalletStore {
 
     /// Whether `txid` is a transfer of ours the chain refused: one of its
     /// coins was spent by another transaction, so it can never land and
-    /// paid nothing. A transfer merely dropped after [`PENDING_TTL`] is not
+    /// paid nothing. A transfer merely dropped after thirty minutes is not
     /// one, since a lagging mirror may yet show it mined.
     pub fn was_refused(&self, txid: &str) -> bool {
         self.refused.with_value(|r| r.iter().any(|t| t == txid))
