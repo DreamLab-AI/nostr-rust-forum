@@ -2191,8 +2191,8 @@ fn PostLinkButton(post_id: String) -> impl IntoView {
 }
 
 /// The topic's subscribe button in the heading (what swiping left on a post
-/// does): a real `<button>` with `aria-pressed`, shown to signed-in members,
-/// as the topic list's bell is. Its slot is always laid out at the button's
+/// does): a real `<button>` with `aria-pressed`, shown to signed-in members.
+/// Its slot is always laid out at the button's
 /// size, so the button appearing later (sign-in settling) moves nothing.
 #[component]
 fn TopicSubscribeButton() -> impl IntoView {

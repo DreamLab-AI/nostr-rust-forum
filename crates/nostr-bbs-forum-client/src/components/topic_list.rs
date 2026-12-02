@@ -21,7 +21,7 @@ use crate::app::base_href;
 use crate::components::agent_badge::AgentBadge;
 use crate::components::avatar::{Avatar, AvatarSize};
 use crate::components::copy_key::KeyName;
-use crate::components::subscriptions_panel::{use_row_subscribe_swipe, SubscribeBell, SwipeStrip};
+use crate::components::subscriptions_panel::{use_row_subscribe_swipe, SwipeStrip};
 use crate::components::swipe_actions::{frame_style, moving};
 use crate::utils::format_relative_time;
 use crate::utils::section_url::topic_path;
@@ -154,9 +154,7 @@ const ROW_CLASS: &str =
     "relative block bg-gray-800/60 hover:bg-gray-800 border border-gray-700/60 \
      hover:border-amber-500/30 rounded-lg p-4 text-inherit transition-colors group";
 /// The row's three columns: avatar, title and byline, right-hand column.
-/// `pr-8` always reserves the subscribe bell's place (it is absolutely
-/// placed there), so the bell appearing never moves or resizes anything.
-const ROW_INNER_CLASS: &str = "flex items-start gap-3 pr-8";
+const ROW_INNER_CLASS: &str = "flex items-start gap-3";
 /// The avatar's slot (`AvatarSize::Md`, 36 px).
 const AVATAR_SLOT_CLASS: &str = "flex-shrink-0 mt-0.5";
 /// Title and byline.
@@ -233,12 +231,8 @@ fn TopicRow(
     channel: String,
 ) -> impl IntoView {
     let anchor_id = id.clone();
-    // Subscribe controls: the bell (any pointer) and the row swipe (touch and
-    // pen; left subscribes, right copies the topic's link). Both act on the
-    // same store; neither follows the row's link.
     let frame = NodeRef::<leptos::html::Div>::new();
-    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel.clone(), href.clone());
-    let bell_root = id.clone();
+    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel, href.clone());
     let strip_root = id.clone();
     // A topic briefly missing from the map (the row is about to go) keeps
     // showing what it showed. `try_with`: see `history_loader::read_cursor`.
@@ -290,7 +284,6 @@ fn TopicRow(
         <div node_ref=frame data-anchor-id=anchor_id class=FRAME_CLASS style=move || frame_style(moving(swipe))>
         <SwipeStrip state=swipe root=strip_root />
         <div class=ROW_CLASS style=card_style>
-            <SubscribeBell root=bell_root channel=channel />
             <div class=ROW_INNER_CLASS>
                 <div class=AVATAR_SLOT_CLASS>
                     {move || view! { <Avatar pubkey=last_pk.try_get().unwrap_or_default() size=AvatarSize::Md /> }}
@@ -465,11 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn the_subscribe_bell_has_a_reserved_place() {
-        // Always reserved (real rows and skeletons share the class), so the
-        // bell appearing after sign-in never moves the row's contents, and
-        // the frame adds no height of its own.
-        assert!(classes(ROW_INNER_CLASS).contains(&"pr-8"));
+    fn swipe_frame_adds_no_padding_or_border() {
         let frame = classes(FRAME_CLASS);
         assert!(frame.contains(&"relative"));
         assert!(!frame

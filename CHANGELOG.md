@@ -18,6 +18,13 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Topic rows: no bell
+
+The subscribe bell is gone from topic rows, and so is the row padding reserved for it. On touch and pen, swiping left
+still subscribes or unsubscribes, and swiping right still copies the topic's link. With a mouse or keyboard, open the
+topic and use its Subscribe button (`aria-pressed`, focus ring), which is unchanged. The subscribed-topics panel's empty
+state now says this.
+
 ### Poker: group no-limit tables for the chain asset
 
 `[poker.group] money = true` with a house seat started with `--group-max-seats N` (3 to 9) adds group tables to the chain
