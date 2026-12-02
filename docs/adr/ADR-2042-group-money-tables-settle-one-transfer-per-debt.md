@@ -158,3 +158,29 @@ the five losers each paid the winner one transfer tagged `hand:<root>` and `from
 was refused a new table while owing and then paid, and every member's next offer showed nothing owed.
 The house clears a group debt only from the payer's tagged units, so each clearance is the chain scan
 reading that payer's tag. Result `PASS`.
+
+After the merge (`22d987c`, kit #166), with the house seat restarted on that binary and
+`POKER_GROUP_MAX_SEATS=6`, and the site deployed with `money = true` for DreamLab:
+
+- Scripted, six member keys (`group_members --open`): every hand dealt, and every `Done` verified
+  and bound. The harness reported `FAIL` because some test wallets held only asset carrier outputs
+  and could not pay fees ("0 sats mature, 530 needed"). That comes from how the test wallets were
+  funded, not from the protocol. Those legs were paid from the CLI with the same `hand:` and `from:`
+  memos, and the house cleared them by those tags.
+- Browser seat, a real signer on dreamlab-ai.com (hand `63fe93b8…`, one browser seat and five scripted
+  keys at a six-seat table): the house accepted the browser's join proof, so the canonical-signature
+  rule holds for the real signer. The browser verified the replay and bound the hand. Three scripted
+  losers paid automatically. The fourth lacked fee coins and was paid from the CLI with tags. The
+  browser's own leg showed "You paid … `0eb286d5…`", but it never landed. The producer refused it
+  ("input `15aad400…:1` is not an unspent coin"), because a CLI payment from the same key had
+  already spent that coin before the browser's mirror showed it. A relay's `OK` is not the
+  producer's verdict, and the wallet kept the refused transfer pending forever. Its coin was spent
+  by another transaction, so the 30-minute rule (drop a pending transfer whose coins are still
+  unspent) never fired, and the leg counted as paid with no way to send it again.
+- Fix (this record's follow-up): the wallet drops a pending transfer as soon as a coin it spends is
+  spent by another transaction the chain shows (`fate`: refused, not merely expired). The table then turns a leg whose
+  transfer the wallet saw refused back to owed with the reason (`payment_lost`), and
+  "Pay now" sends it again. A transfer dropped only by the 30-minute rule is not turned back. It may have been mined after the mirror last looked, and paying it again would pay twice. A cross-family review (Codex, OpenAI) raised this. Covered by `a_pending_transfer_whose_coin_was_spent_elsewhere_is_dropped`
+  (which fails with the conflict rule removed) and `a_payment_the_chain_refused_is_owed_again`.
+- Not exercised live: a hand with several winners, where one loser pays several legs. That path is
+  covered only by the `group` module's exhaustive settlement tests and the citizen binding tests.
