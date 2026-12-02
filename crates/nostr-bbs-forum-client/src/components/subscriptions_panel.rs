@@ -8,7 +8,6 @@
 //!   scrim or pressing Escape, with focus trapped while open. There is no
 //!   open-by-edge-swipe (that is the browser's back gesture) and no
 //!   open-by-swipe from the page (that is the row swipe).
-//! - [`SubscribeBell`]: the row's subscribe button.
 //! - [`SwipeStrip`]: what the row swipe reveals.
 //!
 //! Everything comes from client-core (`stores::thread_subs`,
@@ -26,9 +25,7 @@ use crate::components::swipe_actions::{
     copy_link, hint_label, use_swipe_actions, SwipeAction, SwipeSurface,
 };
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
-use crate::stores::subs_panel::{
-    toggle_label, unread_badge, use_subs_panel, SubscribeToggle, TITLE_PLACEHOLDER,
-};
+use crate::stores::subs_panel::{unread_badge, use_subs_panel, SubscribeToggle, TITLE_PLACEHOLDER};
 use crate::stores::thread_subs::{use_thread_subs, SubscribedTopic};
 use crate::utils::swipe::{
     attach_row_swipe, lock_decision, Lock, RowSwipeGuard, RowSwipeState, SwipeDir,
@@ -61,54 +58,6 @@ fn bell_svg(filled: bool, class: &'static str) -> impl IntoView {
             <path d="M18 8a6 6 0 10-12 0c0 7-3 9-3 9h18s-3-2-3-9" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M13.73 21a2 2 0 01-3.46 0" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-    }
-}
-
-/// The row's subscribe button: a real `<button>` with `aria-pressed`, a
-/// tooltip and a visible focus ring, absolutely placed in space the row
-/// reserves, so it never changes the row's height. Pressing it does not
-/// follow the row's link.
-#[component]
-pub fn SubscribeBell(
-    /// Topic root id.
-    #[prop(into)]
-    root: String,
-    /// Channel id.
-    #[prop(into)]
-    channel: String,
-) -> impl IntoView {
-    let toggle = SubscribeToggle::new();
-    let toasts = use_toasts();
-    let root = StoredValue::new(root);
-    let channel = StoredValue::new(channel);
-    let pressed = Memo::new(move |_| toggle.pressed(&root.get_value()));
-    let on_click = move |ev: web_sys::MouseEvent| {
-        ev.prevent_default();
-        ev.stop_propagation();
-        if let Err(e) = toggle.toggle(&root.get_value(), &channel.get_value()) {
-            toasts.show(e.to_string(), ToastVariant::Warning);
-            toggle.clear_error();
-        }
-    };
-    view! {
-        <Show when=move || toggle.available()>
-            <button
-                type="button"
-                class=move || {
-                    if pressed.get() {
-                        "absolute right-2 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full flex items-center justify-center text-amber-300 hover:bg-gray-700/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-                    } else {
-                        "absolute right-2 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full flex items-center justify-center text-gray-500 hover:text-amber-300 hover:bg-gray-700/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-                    }
-                }
-                aria-pressed=move || if pressed.get() { "true" } else { "false" }
-                aria-label=move || toggle_label(pressed.get())
-                title=move || toggle_label(pressed.get())
-                on:click=on_click
-            >
-                {move || bell_svg(pressed.get(), "w-4 h-4")}
-            </button>
-        </Show>
     }
 }
 
@@ -149,10 +98,7 @@ pub fn SwipeStrip(
     }
 }
 
-/// Follow or stop following topic `root` of `channel` through the same path
-/// as [`SubscribeBell`], and confirm the outcome ("Subscribed",
-/// "Unsubscribed", or the refusal). Does nothing without a signed-in
-/// member, as the bell is not shown then.
+/// Toggle a signed-in member's subscription and announce the outcome.
 pub(crate) fn toggle_with_notice(
     toggle: SubscribeToggle,
     toasts: ToastStore,
@@ -269,7 +215,7 @@ fn PanelBody(on_follow: Callback<()>) -> impl IntoView {
                 if list.is_empty() {
                     view! {
                         <p class="px-3 py-4 text-sm text-gray-500">
-                            "No subscribed topics yet. Use the bell on a topic to subscribe."
+                            "No subscribed topics yet. Swipe left on a topic or open it and choose Subscribe."
                         </p>
                     }
                     .into_any()
