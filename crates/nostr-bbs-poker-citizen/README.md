@@ -45,6 +45,18 @@ nostr-bbs-poker-citizen \
   --stakes-bb 2,10,20,100,200 --buyin-bb 100 --profile tag --daily-cap 20000
 ```
 
+Add `--group-max-seats 6` (`POKER_GROUP_MAX_SEATS`, 3 to 9; 0, the default,
+deals none) to deal group no-limit tables of three or more members, the house
+holding no seat (forum ADR-2042). The forum shows them only where its
+`[poker.group] money` is on. `examples/group_members.rs` drives several member
+keys through one live table, pays on the chain and checks every debt clears:
+
+```sh
+cargo run -p nostr-bbs-poker-citizen --example group_members -- \
+  --relay wss://relay.example.org --citizen <house pubkey> \
+  --keys a.key,b.key,c.key --open --late-payer 1
+```
+
 Every flag has an environment variable (`--help` lists them; the chain's are
 `POKER_CITIZEN_CHAIN`, `POKER_CITIZEN_ASSET` and `POKER_CITIZEN_TICKER`). The
 key file is 64 hex characters or an `nsec1…`; it is never a flag's value and

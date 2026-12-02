@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use nostr_bbs_poker::bots;
 use nostr_bbs_poker::engine::{self, Action, Hand, HandConfig, SeatConfig};
 use nostr_bbs_poker::fair;
-use nostr_bbs_poker::protocol::{Asset, Debt, TableOffer, ToCitizen, ToHero, VERSION};
+use nostr_bbs_poker::group::{self, SignedJoin};
+use nostr_bbs_poker::protocol::{Asset, Debt, GroupTable, TableOffer, ToCitizen, ToHero, VERSION};
 use nostr_bbs_poker::record::record_of;
 use nostr_bbs_poker::rules::{self, Settlement, Side};
 
@@ -35,6 +36,17 @@ pub const CHALLENGE_TTL: u64 = 120;
 /// hand, seconds. Without it an abandoned hand would hold the house's
 /// buy-in back from the bankroll and the daily cap for ever.
 pub const HAND_IDLE_SECS: u64 = 30 * 60;
+/// A group table that has reached three members deals this long after,
+/// unless it fills first, seconds.
+pub const GROUP_GATHER_SECS: u64 = 45;
+/// A group table that never reaches three members lapses this long after it
+/// was opened, seconds.
+pub const GROUP_TTL: u64 = 5 * 60;
+/// In a group hand a member has this long for each turn before the house
+/// checks for them, or folds them when checking is not allowed, seconds.
+/// Five other players are waiting; the heads-up idle limit would hold them
+/// for half an hour.
+pub const GROUP_TURN_SECS: u64 = 90;
 
 /// The table's parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +64,9 @@ pub struct Config {
     pub claim_grace_secs: u64,
     /// The table's asset as members read it (`DREAM`, `BLAKES7`).
     pub ticker: String,
+    /// The most seats a group table holds (3 to 9), or `0` for a house that
+    /// deals no group tables (forum ADR-2041).
+    pub group_max: u32,
 }
 
 impl Default for Config {
@@ -63,6 +78,7 @@ impl Default for Config {
             daily_cap: 20_000,
             claim_grace_secs: 30 * 60,
             ticker: "DREAM".into(),
+            group_max: 0,
         }
     }
 }
@@ -127,8 +143,8 @@ pub struct Balances {
 #[derive(Debug, Clone)]
 struct Live {
     /// The players' pubkeys in seat order; seat 1 is the house's for a
-    /// house hand.
-    seats: [String; 2],
+    /// house hand. More than two for a group hand.
+    seats: Vec<String>,
     house: bool,
     secret: String,
     nonces: Vec<String>,
@@ -137,6 +153,17 @@ struct Live {
     hand: Hand,
     /// When the hand last moved (or was recovered), unix seconds.
     updated: u64,
+    /// For a group hand, every seat's signed join proof in seat order.
+    proofs: Vec<SignedJoin>,
+}
+
+/// Whether a signed join proof's id and signature are valid (the forum's
+/// Nostr library checks them; `group::proof_says` checks what it says).
+pub fn proof_signed(proof: &SignedJoin) -> bool {
+    serde_json::to_value(proof)
+        .ok()
+        .and_then(|v| serde_json::from_value::<nostr_bbs_core::NostrEvent>(v).ok())
+        .is_some_and(|ev| nostr_bbs_core::event::verify_event(&ev))
 }
 
 /// What a voided hand shows of its deal.
@@ -155,6 +182,20 @@ struct Challenge {
     bb: u64,
     nonce: String,
     secret: String,
+    expires: u64,
+}
+
+/// A group table taking members.
+#[derive(Debug, Clone)]
+struct Forming {
+    secret: String,
+    bb: u64,
+    /// (member, nonce), in the order they joined.
+    members: Vec<(String, String)>,
+    /// Each member's signed join proof, by member.
+    proofs: HashMap<String, SignedJoin>,
+    /// When it reached three members, unix seconds.
+    min_at: Option<u64>,
     expires: u64,
 }
 
@@ -179,6 +220,8 @@ pub struct Citizen {
     sessions: HashMap<String, Session>,
     hands: HashMap<String, Live>,
     challenges: HashMap<String, Challenge>,
+    /// Group tables taking members, by commitment.
+    groups: HashMap<String, Forming>,
     /// The book.
     pub ledger: Ledger,
     secrets: Box<dyn FnMut() -> [u8; 32]>,
@@ -239,6 +282,7 @@ impl Citizen {
             sessions: HashMap::new(),
             hands: HashMap::new(),
             challenges: HashMap::new(),
+            groups: HashMap::new(),
             ledger,
             secrets,
             dirty: false,
@@ -319,7 +363,7 @@ impl Citizen {
     fn void(
         &mut self,
         commit: &str,
-        seats: &[String; 2],
+        seats: &[String],
         house: bool,
         reveal: Reveal,
         why: &str,
@@ -403,6 +447,7 @@ impl Citizen {
                 buyin: saved.buyin,
                 hand,
                 updated: now,
+                proofs: saved.proofs,
             },
         );
         Ok(())
@@ -414,21 +459,42 @@ impl Citizen {
             return Err("the secret does not match the commitment".into());
         }
         let nonces: Vec<&str> = s.nonces.iter().map(String::as_str).collect();
-        if nonces.len() != if s.house { 1 } else { 2 }
+        if nonces.len() != if s.house { 1 } else { s.seats.len() }
             || fair::seed_of_many(&s.secret, &nonces) != s.seed
         {
             return Err("the seed is not the one the secret and nonces fix".into());
         }
         let house = &self.house.pubkey;
+        let n = s.seats.len();
+        let group = !s.house && n > 2;
         let seats_ok = s.seats.iter().enumerate().all(|(i, pk)| {
             if s.house && i == HOUSE as usize {
                 pk == house
             } else {
                 fair::is_hex64(pk) && pk != house
             }
-        }) && s.seats[0] != s.seats[1];
+        }) && if group {
+            // a group hand seats its members in pubkey order, the button
+            // drawn from the seed, no-limit: the rules members bind it to
+            n <= group::MAX_SEATS as usize
+                && group::seat_order(&s.seats).as_deref() == Some(s.seats.as_slice())
+                && s.hand.button == group::button_of(&s.seed, n as u32)
+                && !s.hand.limit
+                && s.proofs.len() == n
+                && s.seats
+                    .iter()
+                    .zip(&s.proofs)
+                    .zip(&s.nonces)
+                    .all(|((pk, p), nonce)| {
+                        group::proof_says(p, pk, &s.commit, nonce) && proof_signed(p)
+                    })
+        } else {
+            n == 2 && s.seats[0] != s.seats[1]
+        };
         if !seats_ok {
-            return Err("the seats are not a member and the house, or two members".into());
+            return Err(
+                "the seats are not a member and the house, two members, or a group table's".into(),
+            );
         }
         if s.buyin == 0 {
             return Err("the buy-in is zero".into());
@@ -494,6 +560,7 @@ impl Citizen {
                 seed: l.seed.clone(),
                 buyin: l.buyin,
                 hand: l.hand.clone(),
+                proofs: l.proofs.clone(),
             })
             .collect();
         live.sort_by(|a, b| a.commit.cmp(&b.commit));
@@ -602,6 +669,7 @@ impl Citizen {
                 pk.as_str() != except
                     && now.saturating_sub(s.seen) <= PRESENCE_TTL
                     && !self.in_hand(pk)
+                    && self.forming_of(pk).is_none()
             })
             .map(|(pk, _)| pk.clone())
             .collect();
@@ -679,7 +747,63 @@ impl Citizen {
             owing,
             daily_cap_left: self.cap_left(now),
             present,
+            group_max: self.cfg.group_max,
+            groups: self.group_tables(),
         }
+    }
+
+    /// The group tables taking members, in commitment order.
+    fn group_tables(&self) -> Vec<GroupTable> {
+        let mut v: Vec<GroupTable> = self
+            .groups
+            .iter()
+            .filter_map(|(c, f)| self.group_table(c, f))
+            .collect();
+        v.sort_by(|a, b| a.commit.cmp(&b.commit));
+        v
+    }
+
+    fn group_table(&self, commit: &str, f: &Forming) -> Option<GroupTable> {
+        let stake = self.stake_for(f.bb)?;
+        Some(GroupTable {
+            commit: commit.to_string(),
+            bb: stake.bb,
+            sb: stake.sb,
+            buyin: stake.buyin,
+            players: f.members.iter().map(|(pk, _)| pk.clone()).collect(),
+            max: self.cfg.group_max,
+            deal_at: f.min_at.map(|t| t + GROUP_GATHER_SECS),
+            expires: f.expires,
+        })
+    }
+
+    /// The forming group table `member` has joined, if any.
+    fn forming_of(&self, member: &str) -> Option<String> {
+        self.groups
+            .iter()
+            .find(|(_, f)| f.members.iter().any(|(pk, _)| pk == member))
+            .map(|(c, _)| c.clone())
+    }
+
+    /// Tell every member of a forming table how it stands now.
+    fn group_news(&self, commit: &str) -> Vec<Effect> {
+        let Some(f) = self.groups.get(commit) else {
+            return Vec::new();
+        };
+        let Some(table) = self.group_table(commit, f) else {
+            return Vec::new();
+        };
+        f.members
+            .iter()
+            .map(|(pk, _)| {
+                Effect::Send(
+                    pk.clone(),
+                    ToHero::Group {
+                        table: table.clone(),
+                    },
+                )
+            })
+            .collect()
     }
 
     fn seat_of(live: &Live, member: &str) -> Option<u32> {
@@ -689,15 +813,33 @@ impl Citizen {
             .map(|i| i as u32)
     }
 
+    /// The other player of a heads-up hand; empty for a group hand.
+    fn opponent_of(live: &Live, seat: u32) -> String {
+        if live.seats.len() == 2 {
+            live.seats[1 - seat as usize].clone()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Every player in seat order for a group hand; empty heads-up.
+    fn players_of(live: &Live) -> Vec<String> {
+        if live.seats.len() > 2 {
+            live.seats.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn state_for(commit: &str, live: &Live, seat: u32) -> ToHero {
-        let other = live.seats[1 - seat as usize].clone();
         ToHero::State {
             commit: commit.to_string(),
             seat,
-            opponent: other,
+            opponent: Self::opponent_of(live, seat),
             house: live.house,
             view: engine::seat_view(&live.hand, seat),
             log: live.hand.log.clone(),
+            players: Self::players_of(live),
         }
     }
 
@@ -739,8 +881,24 @@ impl Citizen {
                     }
                 }
                 let offer = self.offer(from, now);
-                vec![Effect::Send(from.to_string(), offer)]
+                let mut out = vec![Effect::Send(from.to_string(), offer)];
+                // a reload while waiting at a group table: say how it stands
+                if let Some(c) = self.forming_of(from) {
+                    out.extend(
+                        self.group_news(&c)
+                            .into_iter()
+                            .filter(|e| matches!(e, Effect::Send(to, _) if to == from)),
+                    );
+                }
+                out
             }
+            ToCitizen::Join {
+                v,
+                commit,
+                bb,
+                nonce,
+                proof,
+            } => self.join(from, v, &commit, bb, &nonce, proof, now, balances),
             ToCitizen::Sit {
                 v,
                 commit,
@@ -753,11 +911,11 @@ impl Citizen {
                 action,
                 log_len,
             } => self.member_act(from, &commit, action, log_len, now),
-            ToCitizen::Paid { root, txid } => {
+            ToCitizen::Paid { root, txid, to } => {
                 if !fair::is_hex64(&root) || txid.len() != 64 {
                     return Vec::new();
                 }
-                if self.ledger.claim(from, &root, &txid, now) {
+                if self.ledger.claim(from, &root, &txid, to.as_deref(), now) {
                     self.dirty = true;
                     vec![Effect::Persist]
                 } else {
@@ -790,6 +948,7 @@ impl Citizen {
                     s.offer = None;
                     s.seen = 0;
                 }
+                out.extend(self.leave_group(from, now));
                 out
             }
             ToCitizen::Challenge {
@@ -857,6 +1016,13 @@ impl Citizen {
         if self.in_hand(member) {
             return err(member, Some(commit), "You are already in a hand.");
         }
+        if self.forming_of(member).is_some() {
+            return err(
+                member,
+                Some(commit),
+                "You are waiting at a group table; leave it first.",
+            );
+        }
         let session = self.sessions.entry(member.to_string()).or_default();
         session.seen = now;
         let Some((secret, offered)) = session.offer.take() else {
@@ -904,7 +1070,7 @@ impl Citizen {
         let session = self.sessions.entry(member.to_string()).or_default();
         let button = session.next_button;
         session.next_button = if button == HERO { HOUSE } else { HERO };
-        let seats = [member.to_string(), self.house.pubkey.clone()];
+        let seats = vec![member.to_string(), self.house.pubkey.clone()];
         self.deal(
             commit,
             seats,
@@ -915,6 +1081,7 @@ impl Citizen {
             &stake,
             button,
             now,
+            Vec::new(),
         )
     }
 
@@ -922,7 +1089,7 @@ impl Citizen {
     fn deal(
         &mut self,
         commit: &str,
-        seats: [String; 2],
+        seats: Vec<String>,
         house: bool,
         secret: String,
         nonces: Vec<String>,
@@ -930,6 +1097,7 @@ impl Citizen {
         stake: &rules::Stakes,
         button: u32,
         now: u64,
+        proofs: Vec<SignedJoin>,
     ) -> Vec<Effect> {
         let cfg = HandConfig {
             seats: seats
@@ -944,7 +1112,8 @@ impl Citizen {
             bb: stake.bb,
             ante: 0,
             seed_hex: seed.clone(),
-            limit: true,
+            // heads-up tables deal fixed-limit; group tables no-limit
+            limit: seats.len() == 2,
         };
         let hand = match engine::new_hand(&cfg) {
             Ok(h) => h,
@@ -967,6 +1136,7 @@ impl Citizen {
                 buyin: stake.buyin,
                 hand,
                 updated: now,
+                proofs,
             },
         );
         self.after_change(commit, now)
@@ -1009,6 +1179,13 @@ impl Citizen {
         };
         if self.in_hand(from) {
             return err(from, None, "You are already in a hand.");
+        }
+        if self.forming_of(from).is_some() {
+            return err(
+                from,
+                None,
+                "You are waiting at a group table; leave it first.",
+            );
         }
         self.sessions.entry(from.to_string()).or_default().seen = now;
         if !self.present(from, now).iter().any(|p| p == opponent) {
@@ -1105,13 +1282,20 @@ impl Citizen {
         if self.in_hand(from) || self.in_hand(&ch.from) {
             return err(from, Some(commit), "One of you is already in a hand.");
         }
+        if self.forming_of(from).is_some() || self.forming_of(&ch.from).is_some() {
+            return err(
+                from,
+                Some(commit),
+                "One of you is waiting at a group table.",
+            );
+        }
         self.sessions.entry(from.to_string()).or_default().seen = now;
         if let Some(why) = self.refusal(from, stake.buyin, balances.hero_asset, now) {
             return err(from, Some(commit), why);
         }
         self.challenges.remove(commit);
         let seed = fair::seed_of_many(&ch.secret, &[&ch.nonce, nonce]);
-        let seats = [ch.from.clone(), from.to_string()];
+        let seats = vec![ch.from.clone(), from.to_string()];
         // the challenger has the button
         self.deal(
             commit,
@@ -1123,7 +1307,238 @@ impl Citizen {
             &stake,
             0,
             now,
+            Vec::new(),
         )
+    }
+
+    /// Open a group table (with the commitment of the member's own offer)
+    /// or join one the offer listed (with its commitment).
+    #[allow(clippy::too_many_arguments)]
+    fn join(
+        &mut self,
+        member: &str,
+        v: u32,
+        commit: &str,
+        bb: u64,
+        nonce: &str,
+        proof: Option<SignedJoin>,
+        now: u64,
+        balances: Balances,
+    ) -> Vec<Effect> {
+        if v != VERSION {
+            return err(
+                member,
+                Some(commit),
+                format!("This table speaks protocol {VERSION}, not {v}."),
+            );
+        }
+        if self.cfg.group_max < group::MIN_SEATS {
+            return err(member, Some(commit), "This house deals no group tables.");
+        }
+        if member == self.house.pubkey {
+            return Vec::new();
+        }
+        if !fair::is_hex64(nonce) {
+            return err(
+                member,
+                Some(commit),
+                "Your nonce must be 64 lowercase hex characters.",
+            );
+        }
+        if self.in_hand(member) {
+            return err(member, Some(commit), "You are already in a hand.");
+        }
+        if self.forming_of(member).is_some() {
+            return err(
+                member,
+                Some(commit),
+                "You are already waiting at a group table.",
+            );
+        }
+        // every seat is signed for by its own key, with the nonce it plays
+        // under, so the house can neither seat a key that never joined nor
+        // change a nonce (ADR-2042)
+        let Some(proof) =
+            proof.filter(|p| group::proof_says(p, member, commit, nonce) && proof_signed(p))
+        else {
+            return err(
+                member,
+                Some(commit),
+                "Your join must carry your signed join proof for this table and nonce.",
+            );
+        };
+        self.sessions.entry(member.to_string()).or_default().seen = now;
+        let joining = self.groups.get(commit).map(|f| f.bb);
+        let bb = joining.unwrap_or(bb);
+        let Some(stake) = self.stake_for(bb) else {
+            return err(
+                member,
+                Some(commit),
+                format!("No table at a big blind of {bb}."),
+            );
+        };
+        if let Some(why) = self.refusal(member, stake.buyin, balances.hero_asset, now) {
+            return err(member, Some(commit), why);
+        }
+        if joining.is_some() {
+            let max = self.cfg.group_max as usize;
+            let f = self.groups.get_mut(commit).expect("present");
+            if f.members.len() >= max {
+                return err(member, Some(commit), "That table is full.");
+            }
+            f.members.push((member.to_string(), nonce.to_string()));
+            f.proofs.insert(member.to_string(), proof);
+            if f.members.len() >= group::MIN_SEATS as usize && f.min_at.is_none() {
+                f.min_at = Some(now);
+            }
+        } else {
+            let offered = self
+                .sessions
+                .get(member)
+                .and_then(|s| s.offer.as_ref())
+                .is_some_and(|(_, c)| c == commit);
+            if !offered {
+                // a table that dealt or lapsed, or a stale offer: a fresh one
+                let offer = self.offer(member, now);
+                return vec![
+                    Effect::Send(
+                        member.to_string(),
+                        ToHero::Error {
+                            commit: Some(commit.to_string()),
+                            message: "That table is no longer open; here is the lobby again."
+                                .into(),
+                        },
+                    ),
+                    Effect::Send(member.to_string(), offer),
+                ];
+            }
+            let (secret, _) = self
+                .sessions
+                .get_mut(member)
+                .and_then(|s| s.offer.take())
+                .expect("checked above");
+            self.groups.insert(
+                commit.to_string(),
+                Forming {
+                    secret,
+                    bb,
+                    members: vec![(member.to_string(), nonce.to_string())],
+                    proofs: HashMap::from([(member.to_string(), proof)]),
+                    min_at: None,
+                    expires: now + GROUP_TTL,
+                },
+            );
+        }
+        self.group_news(commit)
+    }
+
+    /// `member` leaves the group table they were waiting at, if any. A
+    /// table left empty closes; one that falls below three stops its deal
+    /// clock.
+    fn leave_group(&mut self, member: &str, _now: u64) -> Vec<Effect> {
+        let Some(commit) = self.forming_of(member) else {
+            return Vec::new();
+        };
+        let f = self.groups.get_mut(&commit).expect("present");
+        f.members.retain(|(pk, _)| pk != member);
+        f.proofs.remove(member);
+        if f.members.len() < group::MIN_SEATS as usize {
+            f.min_at = None;
+        }
+        let mut out = vec![Effect::Send(
+            member.to_string(),
+            ToHero::Declined {
+                commit: commit.clone(),
+                by: member.to_string(),
+            },
+        )];
+        if f.members.is_empty() {
+            self.groups.remove(&commit);
+        } else {
+            out.extend(self.group_news(&commit));
+        }
+        out
+    }
+
+    /// Deal every group table that is due: full, or past its gathering time
+    /// with three or more members. Each member is checked again first with
+    /// `holdings` (units of the asset a key holds now, from the chain):
+    /// anyone who has run up a debt or spent below the buy-in since joining
+    /// is dropped and told why, and a table left below three waits on.
+    pub fn deal_due(&mut self, now: u64, holdings: &dyn Fn(&str) -> u64) -> Vec<Effect> {
+        let max = self.cfg.group_max as usize;
+        let mut due: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(_, f)| {
+                f.members.len() >= max || f.min_at.is_some_and(|t| now >= t + GROUP_GATHER_SECS)
+            })
+            .map(|(c, _)| c.clone())
+            .collect();
+        due.sort();
+        let mut out = Vec::new();
+        for commit in due {
+            let Some(stake) = self.groups.get(&commit).and_then(|f| self.stake_for(f.bb)) else {
+                continue;
+            };
+            let members = self.groups[&commit].members.clone();
+            let mut dropped = Vec::new();
+            for (pk, _) in &members {
+                let why = if self.in_hand(pk) {
+                    Some("You are already in a hand.".to_string())
+                } else {
+                    self.refusal(pk, stake.buyin, holdings(pk), now)
+                };
+                if let Some(why) = why {
+                    dropped.push(pk.clone());
+                    out.extend(err(pk, Some(&commit), why));
+                    out.push(Effect::Send(
+                        pk.clone(),
+                        ToHero::Declined {
+                            commit: commit.clone(),
+                            by: self.house.pubkey.clone(),
+                        },
+                    ));
+                }
+            }
+            let f = self.groups.get_mut(&commit).expect("present");
+            f.members.retain(|(pk, _)| !dropped.contains(pk));
+            if f.members.len() < group::MIN_SEATS as usize {
+                f.min_at = None;
+                if f.members.is_empty() {
+                    self.groups.remove(&commit);
+                } else {
+                    out.extend(self.group_news(&commit));
+                }
+                continue;
+            }
+            let f = self.groups.remove(&commit).expect("present");
+            let pks: Vec<String> = f.members.iter().map(|(pk, _)| pk.clone()).collect();
+            let Some(seats) = group::seat_order(&pks) else {
+                continue;
+            };
+            let nonces: Vec<String> = seats
+                .iter()
+                .map(|pk| {
+                    f.members
+                        .iter()
+                        .find(|(m, _)| m == pk)
+                        .map(|(_, n)| n.clone())
+                        .expect("every seat joined with a nonce")
+                })
+                .collect();
+            let proofs: Vec<SignedJoin> = seats
+                .iter()
+                .filter_map(|pk| f.proofs.get(pk).cloned())
+                .collect();
+            let refs: Vec<&str> = nonces.iter().map(String::as_str).collect();
+            let seed = fair::seed_of_many(&f.secret, &refs);
+            let button = group::button_of(&seed, seats.len() as u32);
+            out.extend(self.deal(
+                &commit, seats, false, f.secret, nonces, seed, &stake, button, now, proofs,
+            ));
+        }
+        out
     }
 
     fn member_act(
@@ -1255,6 +1670,9 @@ impl Citizen {
                 )
             }
         };
+        if live.seats.len() > 2 {
+            return self.settle_group(commit, live, record, root, now);
+        }
         let mut out = Vec::new();
         // each player's side of the settlement
         for (i, pk) in live.seats.iter().enumerate() {
@@ -1282,6 +1700,9 @@ impl Citizen {
                     root: root.clone(),
                     buyin: live.buyin,
                     settlement,
+                    players: Vec::new(),
+                    transfers: Vec::new(),
+                    proofs: Vec::new(),
                 },
             ));
         }
@@ -1303,6 +1724,7 @@ impl Citizen {
                     amount,
                     since: now,
                     claimed: None,
+                    group: false,
                 });
             }
             Ok(Some(Settlement {
@@ -1343,6 +1765,7 @@ impl Citizen {
                         amount,
                         since: now,
                         claimed: None,
+                        group: false,
                     });
                 }
             }
@@ -1359,13 +1782,101 @@ impl Citizen {
         out
     }
 
-    /// The chain shows `hand:<root>` transfers (root → recipient pubkey →
-    /// base units): clear the debts they pay.
-    pub fn payments_seen(
+    /// Settle a group hand (forum ADR-2041): every member gets the record,
+    /// the reveal and the transfer set the replay fixes; each transfer is a
+    /// debt from one member to another that only its own `from:`-tagged
+    /// payment clears. The house holds no seat and moves no funds.
+    fn settle_group(
         &mut self,
-        paid: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>,
+        commit: &str,
+        live: Live,
+        record: rules::HandRecord,
+        root: String,
         now: u64,
     ) -> Vec<Effect> {
+        let transfers = match group::transfers_of(&live.hand, live.buyin) {
+            Ok(t) => t,
+            Err(e) => {
+                let why = format!("the hand cannot be settled: {e}");
+                return self.void(
+                    commit,
+                    &live.seats,
+                    false,
+                    Reveal {
+                        secret: live.secret,
+                        nonces: live.nonces,
+                        seed: live.seed,
+                        log: live.hand.log,
+                    },
+                    &why,
+                    now,
+                );
+            }
+        };
+        let mut out = Vec::new();
+        let mut nets = Vec::with_capacity(live.seats.len());
+        for (i, pk) in live.seats.iter().enumerate() {
+            let net = i128::from(live.hand.seats[i].stack) - i128::from(live.buyin);
+            let amount = net.unsigned_abs() as u64;
+            let settlement = match net.signum() {
+                0 => None,
+                1 => Some(Settlement {
+                    from: Side::Citizen,
+                    to: Side::Hero,
+                    amount,
+                }),
+                _ => Some(Settlement {
+                    from: Side::Hero,
+                    to: Side::Citizen,
+                    amount,
+                }),
+            };
+            out.push(Effect::Send(
+                pk.clone(),
+                ToHero::Done {
+                    commit: commit.to_string(),
+                    seat: i as u32,
+                    opponent: String::new(),
+                    house: false,
+                    view: engine::seat_view(&live.hand, i as u32),
+                    log: live.hand.log.clone(),
+                    secret: live.secret.clone(),
+                    nonces: live.nonces.clone(),
+                    seed: live.seed.clone(),
+                    record: record.clone(),
+                    root: root.clone(),
+                    buyin: live.buyin,
+                    settlement,
+                    players: live.seats.clone(),
+                    transfers: transfers.clone(),
+                    proofs: live.proofs.clone(),
+                },
+            ));
+            nets.push((pk.clone(), net as i64));
+        }
+        self.ledger.settled_group(&root, &nets, now);
+        for t in &transfers {
+            self.ledger.owed.push(Owed {
+                hero: live.seats[t.from as usize].clone(),
+                to: live.seats[t.to as usize].clone(),
+                root: root.clone(),
+                amount: t.amount,
+                since: now,
+                claimed: None,
+                group: true,
+            });
+        }
+        out.push(Effect::Persist);
+        for pk in &live.seats {
+            let offer = self.offer(pk, now);
+            out.push(Effect::Send(pk.clone(), offer));
+        }
+        out
+    }
+
+    /// The chain shows `hand:<root>` transfers (root → recipient → what was
+    /// paid, by tagged payer too): clear the debts they pay.
+    pub fn payments_seen(&mut self, paid: &crate::ledger::HandPayments, now: u64) -> Vec<Effect> {
         let cleared = self.ledger.payments_seen(paid, now);
         if cleared.is_empty() {
             Vec::new()
@@ -1529,6 +2040,57 @@ impl Citizen {
                 },
             ));
         }
+        // a group table that never reached three lapses
+        let mut lapsed_groups: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(_, f)| f.min_at.is_none() && f.expires < now)
+            .map(|(c, _)| c.clone())
+            .collect();
+        lapsed_groups.sort();
+        for commit in lapsed_groups {
+            if let Some(f) = self.groups.remove(&commit) {
+                for (pk, _) in f.members {
+                    out.push(Effect::Send(
+                        pk,
+                        ToHero::Declined {
+                            commit: commit.clone(),
+                            by: self.house.pubkey.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        // in a group hand a member who lets their turn run out is checked
+        // for, or folded when they cannot check
+        let mut slow: Vec<(String, String, u32, bool)> = self
+            .hands
+            .iter()
+            .filter(|(_, l)| {
+                l.seats.len() > 2
+                    && l.hand.in_play()
+                    && now.saturating_sub(l.updated) > GROUP_TURN_SECS
+            })
+            .filter_map(|(commit, l)| {
+                let seat = u32::try_from(l.hand.to_act).ok()?;
+                let can_check = engine::legal(&l.hand).is_some_and(|g| g.allows("check"));
+                Some((
+                    commit.clone(),
+                    l.seats.get(seat as usize)?.clone(),
+                    seat,
+                    can_check,
+                ))
+            })
+            .collect();
+        slow.sort();
+        for (commit, member, seat, can_check) in slow {
+            let action = Action {
+                seat,
+                action: if can_check { "check" } else { "fold" }.into(),
+                amount: None,
+            };
+            out.extend(self.member_act(&member, &commit, action, None, now));
+        }
         // a member who left a hand waiting on them folds it, so it settles
         // and releases what it holds
         let mut idle: Vec<(String, String, u32)> = self
@@ -1605,6 +2167,7 @@ mod tests {
             claim_grace_secs: 600,
             // a BLAKES7 house seat: every member-facing figure names it
             ticker: "BLAKES7".into(),
+            group_max: 0,
         }
     }
 
@@ -2325,18 +2888,25 @@ mod tests {
         let mut paid = std::collections::BTreeMap::new();
         paid.insert(
             root.clone(),
-            std::collections::BTreeMap::from([(HERO_PK.to_string(), 100u64)]),
+            std::collections::BTreeMap::from([(HERO_PK.to_string(), untagged(100))]),
         );
         assert_eq!(r.payments_seen(&paid, 1_200), [Effect::Persist]);
         assert!(r.payable(9_999, 120).is_empty());
     }
 
-    type Paid = std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>;
+    type Paid = crate::ledger::HandPayments;
+
+    fn untagged(any: u64) -> crate::ledger::PaidTo {
+        crate::ledger::PaidTo {
+            any,
+            by: std::collections::BTreeMap::new(),
+        }
+    }
 
     fn chain_pays(root: &str, hero: &str, amount: u64) -> Paid {
         Paid::from([(
             root.to_string(),
-            std::collections::BTreeMap::from([(hero.to_string(), amount)]),
+            std::collections::BTreeMap::from([(hero.to_string(), untagged(amount))]),
         )])
     }
 
@@ -2755,6 +3325,7 @@ mod tests {
             bb: 20,
             sb: 10,
             buyin,
+            group_max: 0,
         };
         let honest = Reported {
             seat,
@@ -3068,6 +3639,7 @@ mod tests {
             amount: 40,
             since: 900,
             claimed: None,
+            group: false,
         });
         let out = hello(&mut c, HERO_PK, 1_000);
         if let Effect::Send(_, ToHero::Offer { owed, .. }) = &out[0] {
@@ -3085,6 +3657,7 @@ mod tests {
             ToCitizen::Paid {
                 root: "1".repeat(64),
                 txid: "2".repeat(64),
+                to: None,
             },
             1_000,
             RICH,
@@ -3129,7 +3702,7 @@ mod tests {
         // the chain shows it, to the right recipient
         let mut paid = std::collections::BTreeMap::new();
         let mut to = std::collections::BTreeMap::new();
-        to.insert("c".repeat(64), 40u64);
+        to.insert("c".repeat(64), untagged(40));
         paid.insert("1".repeat(64), to);
         assert_eq!(c.payments_seen(&paid, 2_001), [Effect::Persist]);
         assert!(c.ledger.owed.iter().all(|o| o.root != "1".repeat(64)));
@@ -3236,5 +3809,563 @@ mod tests {
         );
         let again = hello(&mut c, HERO_PK, 1_002);
         assert!(matches!(&again[0], Effect::Send(_, ToHero::State { .. })));
+    }
+
+    // --- group tables (forum ADR-2041) ---
+
+    fn group_citizen(max: u32) -> Citizen {
+        let mut n = 0u8;
+        Citizen::new(
+            Config {
+                group_max: max,
+                ..config()
+            },
+            house(),
+            Ledger::default(),
+            Box::new(move || {
+                n = n.wrapping_add(1);
+                [n; 32]
+            }),
+        )
+    }
+
+    /// A test member's secret: 32 bytes of the letter's code, a valid key.
+    fn gm_sk(c: char) -> [u8; 32] {
+        [c as u8; 32]
+    }
+
+    /// A test member's pubkey, derived from its secret so it can sign.
+    fn gm(c: char) -> String {
+        nostr_bbs_core::keys::pubkey_hex(&gm_sk(c)).unwrap()
+    }
+
+    fn sk_for(pk: &str) -> [u8; 32] {
+        "0123456789abdef"
+            .chars()
+            .find(|c| gm(*c) == pk)
+            .map(gm_sk)
+            .expect("a test member")
+    }
+
+    /// `pk`'s signed join proof for `commit` and `nonce`.
+    /// `pk`'s signed join proof for `commit`; its nonce is `group::nonce_of`.
+    fn signed_join(pk: &str, commit: &str) -> SignedJoin {
+        let key = nostr_bbs_core::keys::signing_key_from_bytes(&sk_for(pk)).unwrap();
+        let ev = nostr_bbs_core::event::sign_event(
+            nostr_bbs_core::event::UnsignedEvent {
+                pubkey: pk.to_string(),
+                created_at: 1_000,
+                kind: group::JOIN_PROOF_KIND,
+                tags: vec![vec!["p".into(), house().pubkey]],
+                content: group::join_proof_content(commit),
+            },
+            &key,
+        )
+        .unwrap();
+        serde_json::from_value(serde_json::to_value(ev).unwrap()).unwrap()
+    }
+
+    fn join(c: &mut Citizen, who: &str, commit: &str, now: u64) -> Vec<Effect> {
+        let proof = signed_join(who, commit);
+        c.handle(
+            who,
+            ToCitizen::Join {
+                v: VERSION,
+                commit: commit.into(),
+                bb: 20,
+                nonce: group::nonce_of(&proof),
+                proof: Some(proof),
+            },
+            now,
+            RICH,
+        )
+    }
+
+    /// `who` (in join order) open and fill one table at 10/20; returns its
+    /// commitment.
+    fn gather(c: &mut Citizen, who: &[String], now: u64) -> String {
+        let commit = offer_commit(&hello(c, &who[0], now));
+        let out = join(c, &who[0], &commit, now);
+        assert!(
+            matches!(&out[0], Effect::Send(_, ToHero::Group { table }) if table.players == [who[0].clone()])
+        );
+        for pk in &who[1..] {
+            hello(c, pk, now);
+            let out = join(c, pk, &commit, now);
+            assert!(!out.is_empty(), "{pk} joined");
+            assert!(
+                out.iter()
+                    .all(|e| matches!(e, Effect::Send(_, ToHero::Group { .. }))),
+                "{out:?}"
+            );
+        }
+        commit
+    }
+
+    fn rich(_: &str) -> u64 {
+        10_000
+    }
+
+    #[test]
+    fn six_members_fill_a_table_and_it_deals_them_in_pubkey_order() {
+        let mut c = group_citizen(6);
+        // the offer says the house deals group tables
+        match &hello(&mut c, &gm('9'), 990)[0] {
+            Effect::Send(
+                _,
+                ToHero::Offer {
+                    group_max, groups, ..
+                },
+            ) => {
+                assert_eq!(*group_max, 6);
+                assert!(groups.is_empty());
+            }
+            e => panic!("{e:?}"),
+        }
+        let who: Vec<String> = "624153".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        // a full table is due at once
+        let dealt = c.deal_due(1_000, &rich);
+        let mut seated: Vec<String> = who.clone();
+        seated.sort();
+        let states: Vec<_> = dealt
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Send(
+                    to,
+                    ToHero::State {
+                        seat,
+                        players,
+                        opponent,
+                        house,
+                        ..
+                    },
+                ) => Some((to.clone(), *seat, players.clone(), opponent.clone(), *house)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(states.len(), 6, "every member sees the deal");
+        for (to, seat, players, opponent, house) in &states {
+            assert_eq!(players, &seated);
+            assert_eq!(&players[*seat as usize], to);
+            assert!(opponent.is_empty() && !house);
+        }
+        let live = &c.hands[&commit];
+        assert_eq!(live.seats, seated);
+        assert!(!live.hand.limit, "group tables are no-limit");
+        assert_eq!(live.hand.button, group::button_of(&live.seed, 6));
+        let nonces: Vec<&str> = live.nonces.iter().map(String::as_str).collect();
+        // each seat's nonce is the one its own signed proof fixes
+        assert_eq!(
+            live.nonces,
+            live.proofs.iter().map(group::nonce_of).collect::<Vec<_>>()
+        );
+        assert_eq!(live.seed, fair::seed_of_many(&live.secret, &nonces));
+        assert!(c.groups.is_empty());
+        assert_eq!(
+            c.reserved(),
+            0,
+            "the house holds no seat and reserves nothing"
+        );
+
+        // everyone calls down; each member's Done binds to its replay
+        let all = drive(&mut c, dealt, RICH);
+        let mut owed_total = 0;
+        for (seat, pk) in seated.iter().enumerate() {
+            let ToHero::Done {
+                commit: dc,
+                secret,
+                nonces,
+                seed,
+                record,
+                root,
+                buyin,
+                settlement,
+                players,
+                transfers,
+                proofs,
+                seat: s,
+                ..
+            } = done_for(&all, pk)
+            else {
+                unreachable!()
+            };
+            assert_eq!(*s as usize, seat);
+            let replayed = verify(
+                &RustEngine,
+                &Claim {
+                    commit: dc,
+                    secret,
+                    nonces: nonces.clone(),
+                    seed,
+                    record,
+                    house_seat: None,
+                    profile: "tag",
+                },
+            )
+            .expect("the hand verifies");
+            let b = group::bind_group(
+                &replayed,
+                record,
+                pk,
+                &house().pubkey,
+                &group::AgreedGroup {
+                    bb: 20,
+                    sb: 10,
+                    buyin: 2_000,
+                    max: 6,
+                },
+                &group::ReportedGroup {
+                    commit: dc,
+                    nonces,
+                    proofs,
+                    seat: *s,
+                    players,
+                    buyin: *buyin,
+                    root,
+                    transfers,
+                },
+                &proof_signed,
+            )
+            .expect("the house's report binds");
+            let net: i128 = b.receive.iter().map(|(_, a)| i128::from(*a)).sum::<i128>()
+                - b.pay.iter().map(|(_, a)| i128::from(*a)).sum::<i128>();
+            let said = match settlement {
+                None => 0,
+                Some(Settlement {
+                    from: Side::Hero,
+                    amount,
+                    ..
+                }) => -i128::from(*amount),
+                Some(Settlement { amount, .. }) => i128::from(*amount),
+            };
+            assert_eq!(net, said);
+            owed_total += b.pay.len();
+        }
+        // the book holds one tagged debt per transfer
+        assert_eq!(c.ledger.owed.len(), owed_total);
+        assert!(owed_total > 0);
+        assert!(c.ledger.owed.iter().all(|o| o.group));
+        assert_eq!(c.ledger.hands, 1, "one hand, however many seats");
+        // and every member gets the lobby again
+        for pk in &seated {
+            assert!(all
+                .iter()
+                .any(|e| matches!(e, Effect::Send(to, ToHero::Offer { .. }) if to == pk)));
+        }
+    }
+
+    #[test]
+    fn a_table_of_three_deals_after_the_gathering_time_unless_it_fills() {
+        let mut c = group_citizen(6);
+        let who: Vec<String> = "abd".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        match &hello(&mut c, &gm('9'), 1_001)[0] {
+            Effect::Send(_, ToHero::Offer { groups, .. }) => {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].commit, commit);
+                assert_eq!(groups[0].deal_at, Some(1_000 + GROUP_GATHER_SECS));
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(c.deal_due(1_000 + GROUP_GATHER_SECS - 1, &rich).is_empty());
+        let dealt = c.deal_due(1_000 + GROUP_GATHER_SECS, &rich);
+        assert!(dealt
+            .iter()
+            .any(|e| matches!(e, Effect::Send(_, ToHero::State { .. }))));
+        assert_eq!(c.hands[&commit].seats.len(), 3);
+    }
+
+    #[test]
+    fn members_who_spent_their_buy_in_or_ran_a_debt_are_dropped_at_the_deal() {
+        let mut c = group_citizen(6);
+        let who: Vec<String> = "abde".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        // d spent below the buy-in since joining: dropped, the other three play
+        let poor = gm('e');
+        let holdings = |pk: &str| if pk == poor { 100 } else { 10_000 };
+        let out = c.deal_due(1_000 + GROUP_GATHER_SECS, &holdings);
+        assert!(out.iter().any(|e| matches!(e, Effect::Send(to, ToHero::Error { message, .. }) if *to == poor && message.contains("buy-in"))));
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Effect::Send(to, ToHero::Declined { .. }) if *to == poor)));
+        assert_eq!(
+            Some(c.hands[&commit].seats.clone()),
+            group::seat_order(&who[..3])
+        );
+
+        // a table that falls below three waits on, its clock stopped
+        let mut c = group_citizen(6);
+        let commit = gather(&mut c, &who[..3], 1_000);
+        let holdings = |pk: &str| if pk == who[0] { 0 } else { 10_000 };
+        let out = c.deal_due(1_000 + GROUP_GATHER_SECS, &holdings);
+        assert!(!c.hands.contains_key(&commit));
+        assert_eq!(c.groups[&commit].members.len(), 2);
+        assert_eq!(c.groups[&commit].min_at, None);
+        assert!(out.iter().any(|e| matches!(e, Effect::Send(_, ToHero::Group { table }) if table.players.len() == 2 && table.deal_at.is_none())));
+    }
+
+    #[test]
+    fn a_table_can_be_left_and_lapses_if_it_never_reaches_three() {
+        let mut c = group_citizen(6);
+        let (a, b) = (gm('a'), gm('b'));
+        let commit = gather(&mut c, &[a.clone(), b.clone()], 1_000);
+        // b leaves: told, and a hears the table changed
+        let out = c.handle(
+            &b,
+            ToCitizen::Leave {
+                commit: Some(commit.clone()),
+            },
+            1_010,
+            RICH,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Effect::Send(to, ToHero::Declined { .. }) if *to == b)));
+        assert!(out.iter().any(|e| matches!(e, Effect::Send(to, ToHero::Group { table }) if *to == a && table.players == [a.clone()])));
+        // a member waiting at a table may not sit, challenge or join another
+        let own = offer_commit(&hello(&mut c, &a, 1_011));
+        let out = join(&mut c, &a, &own, 1_011);
+        assert!(
+            matches!(&out[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("already waiting"))
+        );
+        // it lapses: a is told, the table is gone
+        let out = c.tick(1_000 + GROUP_TTL + 1);
+        assert!(out.iter().any(|e| matches!(e, Effect::Send(to, ToHero::Declined { commit: dc, .. }) if *to == a && *dc == commit)));
+        assert!(c.groups.is_empty());
+    }
+
+    #[test]
+    fn a_house_without_group_tables_refuses_a_join_and_a_full_table_takes_no_more() {
+        let mut c = group_citizen(0);
+        let a = gm('a');
+        let commit = offer_commit(&hello(&mut c, &a, 1_000));
+        assert!(
+            matches!(&join(&mut c, &a, &commit, 1_000)[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("no group tables"))
+        );
+
+        let mut c = group_citizen(3);
+        let who: Vec<String> = "abd".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        let d = gm('e');
+        hello(&mut c, &d, 1_000);
+        let out = join(&mut c, &d, &commit, 1_000);
+        assert!(
+            matches!(&out[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("full")),
+            "{out:?}"
+        );
+        // a stale or unknown commitment gets the lobby again
+        let out = join(&mut c, &d, &"9".repeat(64), 1_000);
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Effect::Send(_, ToHero::Offer { .. }))));
+    }
+
+    #[test]
+    fn a_slow_member_is_checked_or_folded_after_the_turn_clock() {
+        let mut c = group_citizen(6);
+        let who: Vec<String> = "abd".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        c.deal_due(1_000, &rich); // not due yet: three, clock running
+        c.deal_due(1_000 + GROUP_GATHER_SECS, &rich);
+        let before = c.hands[&commit].hand.log.len();
+        let to_act = c.hands[&commit].hand.to_act;
+        assert!(
+            c.tick(1_000 + GROUP_GATHER_SECS + GROUP_TURN_SECS)
+                .is_empty()
+                || c.hands[&commit].hand.log.len() == before
+        );
+        let out = c.tick(1_000 + GROUP_GATHER_SECS + GROUP_TURN_SECS + 1);
+        assert!(!out.is_empty());
+        let h = &c.hands[&commit].hand;
+        assert!(h.log.len() > before);
+        let last = h
+            .log
+            .iter()
+            .rev()
+            .find(|e| e.seat == Some(to_act as u32))
+            .unwrap();
+        // preflop with a bet to call, the slow member cannot check: folded
+        assert_eq!(last.ev, "fold");
+    }
+
+    #[test]
+    fn a_group_hand_survives_a_restart_and_a_reordered_one_is_voided() {
+        let mut c = group_citizen(6);
+        let who: Vec<String> = "edba".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        c.deal_due(1_000 + GROUP_GATHER_SECS, &rich);
+        let (r, rec) = restarted(&c, 2_000);
+        assert_eq!(rec.resumed, vec![commit.clone()]);
+        assert_eq!(r.hands[&commit].seats, c.hands[&commit].seats);
+
+        // the same hand saved with its seats in another order does not prove itself
+        let mut state = c.state(Vec::new());
+        state.live[0].seats.swap(0, 1);
+        let (_, rec) = Citizen::restore(
+            Config {
+                group_max: 6,
+                ..config()
+            },
+            house(),
+            State::parse(&state.to_json()).unwrap(),
+            Box::new(|| [0x77; 32]),
+            2_000,
+        );
+        assert_eq!(rec.voided.len(), 1, "{rec:?}");
+    }
+
+    #[test]
+    fn a_loser_is_refused_the_next_table_until_each_tagged_payment_is_seen() {
+        let mut c = group_citizen(6);
+        let who: Vec<String> = "abdef1".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        let dealt = c.deal_due(1_000, &rich);
+        drive(&mut c, dealt, RICH);
+        assert!(!c.hands.contains_key(&commit));
+        let debts = c.ledger.owed.clone();
+        let loser = debts[0].hero.clone();
+        // the loser may not open another table
+        let own = offer_commit(&hello(&mut c, &loser, 2_000));
+        let out = join(&mut c, &loser, &own, 2_000);
+        assert!(
+            matches!(&out[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("owe")),
+            "{out:?}"
+        );
+        // an untagged payment of the right size to the right winner does not clear a group debt
+        let mut paid: Paid = std::collections::BTreeMap::new();
+        for d in debts.iter().filter(|d| d.hero == loser) {
+            paid.entry(d.root.clone())
+                .or_default()
+                .insert(d.to.clone(), untagged(d.amount));
+        }
+        c.payments_seen(&paid, 2_001);
+        assert!(c.ledger.owed.iter().any(|o| o.hero == loser));
+        // each tagged payment clears exactly its own debt
+        for d in &debts {
+            let p = paid
+                .entry(d.root.clone())
+                .or_default()
+                .entry(d.to.clone())
+                .or_default();
+            p.any += d.amount;
+            *p.by.entry(d.hero.clone()).or_default() += d.amount;
+        }
+        c.payments_seen(&paid, 2_002);
+        assert!(c.ledger.owed.is_empty());
+        let own = offer_commit(&hello(&mut c, &loser, 2_003));
+        assert!(matches!(
+            &join(&mut c, &loser, &own, 2_003)[0],
+            Effect::Send(_, ToHero::Group { .. })
+        ));
+    }
+
+    #[test]
+    fn a_join_without_its_own_signed_proof_is_refused() {
+        let mut c = group_citizen(6);
+        let (a, b) = (gm('a'), gm('b'));
+        let commit = offer_commit(&hello(&mut c, &a, 1_000));
+        let try_join = |c: &mut Citizen, nonce: String, proof: Option<SignedJoin>| {
+            c.handle(
+                &a,
+                ToCitizen::Join {
+                    v: VERSION,
+                    commit: commit.clone(),
+                    bb: 20,
+                    nonce,
+                    proof,
+                },
+                1_000,
+                RICH,
+            )
+        };
+        let refused = |out: &[Effect]| matches!(&out[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("signed join proof"));
+        let mine = signed_join(&a, &commit);
+        let n = group::nonce_of(&mine);
+        // none; another key's; a nonce other than the proof's; another
+        // table's; a forged signature
+        assert!(refused(&try_join(&mut c, n.clone(), None)));
+        let theirs = signed_join(&b, &commit);
+        assert!(refused(&try_join(
+            &mut c,
+            group::nonce_of(&theirs),
+            Some(theirs)
+        )));
+        assert!(refused(&try_join(
+            &mut c,
+            "ee".repeat(32),
+            Some(mine.clone())
+        )));
+        let elsewhere = signed_join(&a, &"9".repeat(64));
+        assert!(refused(&try_join(
+            &mut c,
+            group::nonce_of(&elsewhere),
+            Some(elsewhere)
+        )));
+        let mut forged = mine.clone();
+        forged.sig = "00".repeat(64);
+        assert!(refused(&try_join(
+            &mut c,
+            group::nonce_of(&forged),
+            Some(forged)
+        )));
+        // its own, for this table, with the nonce it fixes: joined, kept
+        let out = try_join(&mut c, n, Some(mine));
+        assert!(
+            matches!(&out[0], Effect::Send(_, ToHero::Group { .. })),
+            "{out:?}"
+        );
+        assert!(c.groups[&commit].proofs.contains_key(&a));
+    }
+
+    #[test]
+    fn every_done_carries_each_seats_proof_in_seat_order() {
+        let mut c = group_citizen(6);
+        let who: Vec<String> = "dba".chars().map(gm).collect();
+        let commit = gather(&mut c, &who, 1_000);
+        let dealt = c.deal_due(1_000 + GROUP_GATHER_SECS, &rich);
+        let all = drive(&mut c, dealt, RICH);
+        let ToHero::Done {
+            proofs,
+            players,
+            nonces,
+            ..
+        } = done_for(&all, &who[0])
+        else {
+            unreachable!()
+        };
+        assert_eq!(proofs.len(), 3);
+        for ((p, pk), n) in proofs.iter().zip(players).zip(nonces) {
+            assert!(group::proof_says(p, pk, &commit, n) && proof_signed(p));
+        }
+    }
+
+    #[test]
+    fn a_repeated_claim_does_not_restart_the_grace() {
+        let mut c = group_citizen(6);
+        c.ledger.owed.push(Owed {
+            hero: HERO_PK.into(),
+            to: OTHER_PK.into(),
+            root: "1".repeat(64),
+            amount: 40,
+            since: 900,
+            claimed: None,
+            group: true,
+        });
+        let paid = |c: &mut Citizen, at: u64| {
+            c.handle(
+                HERO_PK,
+                ToCitizen::Paid {
+                    root: "1".repeat(64),
+                    txid: "2".repeat(64),
+                    to: None,
+                },
+                at,
+                RICH,
+            )
+        };
+        paid(&mut c, 1_000);
+        paid(&mut c, 1_500);
+        assert_eq!(c.ledger.owed[0].claimed.as_ref().unwrap().at, 1_000);
     }
 }

@@ -156,6 +156,8 @@ pub struct PokerConfig {
 pub struct GroupConfig {
     /// Offer the group no-limit practice table.
     pub practice: bool,
+    /// Offer group tables at the chain tables, where the house deals them.
+    pub money: bool,
     /// Seats at the table, the member included.
     pub max_seats: u32,
 }
@@ -164,6 +166,7 @@ impl Default for GroupConfig {
     fn default() -> Self {
         Self {
             practice: false,
+            money: false,
             max_seats: GROUP_DEFAULT_SEATS,
         }
     }
@@ -253,6 +256,14 @@ impl PokerConfig {
         self.group
             .practice
             .then(|| self.group.max_seats.clamp(GROUP_MIN_SEATS, GROUP_MAX_SEATS))
+    }
+
+    /// Whether the chain tables may offer group tables: the operator opted
+    /// in and the house seat's offer says it deals them (`group_max`, 3 or
+    /// more). Both must hold, so a house seat not yet updated, or a
+    /// deployment that has not opted in, keeps the money tables heads-up.
+    pub fn group_money(&self, house_group_max: u32) -> bool {
+        self.group.money && house_group_max >= GROUP_MIN_SEATS
     }
 
     /// The tables on offer: every distinct big blind of at least 2 (so the

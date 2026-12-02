@@ -534,6 +534,62 @@ impl WalletStore {
             .map(|t| t.txid.clone())
     }
 
+    /// What this member has already sent group hand `root` to `to_script`:
+    /// the units, counting this browser's pending transfers and the chain's
+    /// transfers from `script` tagged `from:<me>` (the tag the house's ledger
+    /// clears a group debt by, forum ADR-2042), and the latest such
+    /// transfer's id. A short payment counts for what it carried, so only the
+    /// rest is sent again.
+    pub fn hand_paid_to(
+        &self,
+        script: &bitcoin::Script,
+        me: &str,
+        root: &str,
+        to_script: &str,
+    ) -> (u64, Option<String>) {
+        let pending = self.pending.get_untracked();
+        let mine_pending: Vec<&Pending> = pending
+            .iter()
+            .filter(|p| {
+                p.hand_root.as_deref() == Some(root) && p.to.eq_ignore_ascii_case(to_script)
+            })
+            .collect();
+        let my_script = script.to_hex_string();
+        let snap = self.snapshot_untracked();
+        let on_chain: Vec<(String, u64)> = snap
+            .iter()
+            .flat_map(|s| s.txs.iter())
+            .filter(|t| {
+                t.broken.is_none()
+                    && t.hand_root.as_deref() == Some(root)
+                    && t.hand_from.as_deref() == Some(me)
+                    && t.ins.iter().any(|l| l.script == my_script)
+            })
+            .map(|t| {
+                let n = t
+                    .outs
+                    .iter()
+                    .filter(|l| l.script.eq_ignore_ascii_case(to_script))
+                    .map(|l| l.asset)
+                    .sum();
+                (t.txid.clone(), n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        // a pending transfer the chain now shows is counted once
+        let total = on_chain.iter().map(|(_, n)| n).sum::<u64>()
+            + mine_pending
+                .iter()
+                .filter(|p| !on_chain.iter().any(|(t, _)| *t == p.txid))
+                .map(|p| p.asset)
+                .sum::<u64>();
+        let last = mine_pending
+            .last()
+            .map(|p| p.txid.clone())
+            .or_else(|| on_chain.last().map(|(t, _)| t.clone()));
+        (total, last)
+    }
+
     /// The asset tipped on a post on this chain, the mirror's count plus this
     /// browser's pending tips.
     pub fn tip_total(&self, event_id: &str) -> TipTotal {
@@ -718,6 +774,33 @@ impl WalletStore {
         root: &str,
     ) -> Result<String, String> {
         let memos = vec![nostr_bbs_poker::rules::hand_memo(root)];
+        self.send_asset_with(
+            auth,
+            to,
+            amount,
+            memos,
+            PendingKind::Hand,
+            None,
+            Some(root.to_string()),
+        )
+        .await
+    }
+
+    /// Pay one transfer a group hand owes (forum ADR-2041): the asset to
+    /// one winner with `hand:<root>` and `from:<payer>` beside the tally, so
+    /// the chain says which hand it paid and whose debt it clears.
+    pub async fn send_asset_for_group_hand(
+        &self,
+        auth: &AuthStore,
+        to: ScriptBuf,
+        amount: u64,
+        root: &str,
+        payer: &str,
+    ) -> Result<String, String> {
+        let memos = vec![
+            nostr_bbs_poker::rules::hand_memo(root),
+            nostr_bbs_poker::group::from_memo(payer),
+        ];
         self.send_asset_with(
             auth,
             to,

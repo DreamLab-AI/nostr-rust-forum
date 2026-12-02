@@ -18,6 +18,17 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Poker: group no-limit tables for the chain asset
+
+`[poker.group] money = true` with a house seat started with `--group-max-seats N` (3 to 9) adds group tables to the chain
+tables: open one or join one listed, it deals when full or 45 s after its third member, no-limit, the house dealing with
+no seat of its own. Seats go in pubkey order and the button is drawn from the shuffle, so the house chooses neither. When
+the hand ends your browser replays it and checks the house's account of who pays whom (`group::bind_group`) before paying;
+each loser pays each winner it owes with its own transfer, memos `hand:<root>` and `from:<payer>`, and the house clears a
+debt only from that debtor's own payment. A slow member is checked or folded after 90 s. The protocol stays version 1:
+every new field is additive. The forum shows group tables only where its house seat deals them, so a deployment that opts
+in before restarting its house seat stays heads-up. Decision: [ADR-2042](docs/adr/ADR-2042-group-money-tables-settle-one-transfer-per-debt.md).
+
 ### Poker: group no-limit at the practice table, opted in per deployment
 
 `[poker.group] practice = true` (with `max_seats`, 3 to 9, default 6) adds "No-limit, N seats" to the practice tab: you

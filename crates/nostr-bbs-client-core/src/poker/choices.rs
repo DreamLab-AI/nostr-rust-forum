@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use nostr_bbs_poker::bind::Agreed;
+use nostr_bbs_poker::group::SignedJoin;
 use serde::{Deserialize, Serialize};
 
 /// A hand's choices are kept this long, seconds: well past the ten minutes
@@ -72,6 +73,10 @@ pub struct Entry {
     /// The table, opponent and kind of hand we agreed to.
     #[serde(default)]
     pub agreed: Option<Agreed>,
+    /// The signed join proof a group table's nonce comes from, so a retry
+    /// after a reload resends the proof the house accepted, not a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<SignedJoin>,
     /// When it was first kept, unix seconds.
     pub at: u64,
 }
@@ -135,6 +140,7 @@ impl Choices {
             let e = self.entries.entry(k.clone()).or_insert(Entry {
                 nonce: None,
                 agreed: None,
+                join: None,
                 at: now,
             });
             e.nonce = nonces.get(k).cloned();
@@ -156,6 +162,23 @@ impl Choices {
             }
         }
         (nonces, agreed)
+    }
+
+    /// Keep the join proofs of hands already kept (see [`Choices::sync`]).
+    pub fn sync_joins(&mut self, joins: &HashMap<String, SignedJoin>) {
+        for (k, j) in joins {
+            if let Some(e) = self.entries.get_mut(k) {
+                e.join = Some(j.clone());
+            }
+        }
+    }
+
+    /// The kept join proofs, to seed a reloaded table.
+    pub fn joins(&self) -> HashMap<String, SignedJoin> {
+        self.entries
+            .iter()
+            .filter_map(|(k, e)| e.join.clone().map(|j| (k.clone(), j)))
+            .collect()
     }
 
     fn prune(&mut self, now: u64) {
@@ -213,6 +236,7 @@ mod tests {
             bb: 20,
             sb: 10,
             buyin: 2_000,
+            group_max: 0,
         }
     }
 
@@ -305,5 +329,36 @@ mod tests {
         assert!(Choices::load(&store, &me, 1_000)
             .unwrap_err()
             .contains("unreadable"));
+    }
+
+    #[test]
+    fn a_join_proof_survives_a_reload() {
+        let store = Mem::default();
+        let commit = "e".repeat(64);
+        let (n, a) = maps(&commit);
+        let proof = SignedJoin {
+            id: "1".repeat(64),
+            pubkey: "2".repeat(64),
+            created_at: 5,
+            kind: nostr_bbs_poker::group::JOIN_PROOF_KIND,
+            tags: vec![],
+            content: commit.clone(),
+            sig: "3".repeat(128),
+        };
+        let mut c = Choices::default();
+        c.sync(&n, &a, &[], 1_000);
+        c.sync_joins(&HashMap::from([
+            (commit.clone(), proof.clone()),
+            ("f".repeat(64), proof.clone()),
+        ]));
+        c.save(&store, "me").unwrap();
+        let mut back = Choices::load(&store, "me", 1_001).unwrap();
+        // a proof for a hand nobody kept is not kept either
+        assert_eq!(back.joins(), HashMap::from([(commit.clone(), proof)]));
+        // a later sync of the nonce and agreement leaves the proof alone
+        back.sync(&n, &a, &[], 1_002);
+        assert_eq!(back.joins().len(), 1);
+        back.sync(&n, &a, &[commit.as_str()], 1_003);
+        assert!(back.joins().is_empty());
     }
 }

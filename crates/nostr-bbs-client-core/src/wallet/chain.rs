@@ -281,6 +281,9 @@ pub struct TxSummary {
     pub tip_event: Option<String>,
     /// The poker hand it settles, when it carries `hand:<root>`.
     pub hand_root: Option<String>,
+    /// The payer a group settlement names (`from:<pubkey>`, forum ADR-2042),
+    /// if it carries one.
+    pub hand_from: Option<String>,
     /// Set when the assets rule reads it as broken: an asset it touched is gone.
     pub broken: Option<String>,
     /// A block's coinbase: a peg-in claim or the producer's fees.
@@ -464,6 +467,9 @@ fn replay_in<F: HeaderFamily>(
             let hand_root = records
                 .iter()
                 .find_map(|(_, t)| nostr_bbs_poker::rules::parse_hand_memo(t).map(str::to_string));
+            let hand_from = records
+                .iter()
+                .find_map(|(_, t)| nostr_bbs_poker::group::parse_from_memo(t).map(str::to_string));
             // a tip counts what output 0 carries of the asset, when the rule held
             if let (Some(ev), None) = (&tip_event, &broken) {
                 let n = outs.first().map(|l| l.asset).unwrap_or(0);
@@ -481,6 +487,7 @@ fn replay_in<F: HeaderFamily>(
                 outs,
                 tip_event,
                 hand_root,
+                hand_from,
                 broken,
                 coinbase,
             });
@@ -1131,6 +1138,7 @@ mod tests {
             ],
             tip_event: None,
             hand_root: None,
+            hand_from: None,
             broken: None,
             coinbase: false,
         };
