@@ -1513,6 +1513,15 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
         let Some(snap) = w.snapshot() else { return };
         let Some(f) = live.finished.get() else { return };
         if let Pay::Group(legs) = &f.pay {
+            // a transfer of ours the wallet dropped (the chain refused it)
+            // and the chain does not show never paid anyone: owed again
+            for l in legs.iter().filter(|l| l.pays) {
+                if let LegStatus::Sent(t) = &l.status {
+                    if !t.is_empty() && !snap.contains(t) && !w.is_pending(t) {
+                        live.payment_lost(&f.root, t);
+                    }
+                }
+            }
             for l in legs
                 .iter()
                 .filter(|l| !l.pays && l.status == LegStatus::Awaiting)

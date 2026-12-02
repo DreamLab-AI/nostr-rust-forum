@@ -408,6 +408,23 @@ fn pay_group_from(bound: Result<BoundGroup, String>) -> Pay {
 
 /// Why a finished hand is not paid by itself when this page did not see it
 /// from the start.
+/// Why a leg we paid is owed again: the chain refused the transfer.
+const LOST: &str = "that payment never reached the chain (one of its coins had already been spent elsewhere), so nothing was paid; pay again";
+
+/// Turn every leg we paid with `txid` back to owed, because that transfer
+/// can no longer land. Whether any leg changed.
+fn lose_payment(legs: &mut [Leg], txid: &str) -> bool {
+    let mut changed = false;
+    for l in legs
+        .iter_mut()
+        .filter(|l| l.pays && matches!(&l.status, LegStatus::Sent(t) if t == txid))
+    {
+        l.status = LegStatus::Owed(Some(LOST.into()));
+        changed = true;
+    }
+    changed
+}
+
 const UNSEEN: &str = "this page did not see the whole hand (it was reloaded), so it cannot confirm every action of yours in the record; read the hand log, then pay";
 
 /// A signed event as the group module's join proof (the same NIP-01 shape).
@@ -1344,6 +1361,24 @@ impl LiveStore {
             },
             QUEUE_POLL_MS,
         );
+    }
+
+    /// Our transfer `txid` for group hand `root` will never land: the
+    /// wallet dropped it and the chain does not show it. Its legs are owed
+    /// again, and "Pay now" sends them afresh.
+    pub fn payment_lost(&self, root: &str, txid: &str) {
+        if txid.is_empty() {
+            return;
+        }
+        self.finished.try_update(|f| {
+            if let Some(Finished {
+                pay: Pay::Group(legs),
+                ..
+            }) = f.as_mut().filter(|f| f.root == root)
+            {
+                lose_payment(legs, txid);
+            }
+        });
     }
 
     /// The chain shows `payer` paid us leg `i`'s amount for group hand `root`.
@@ -2427,5 +2462,30 @@ mod tests {
         let proof = signed_join_of(&ev).unwrap();
         assert!(nostr_bbs_poker::group::sig_is_canonical(&proof));
         assert!(proof_signed(&proof));
+    }
+
+    #[test]
+    fn a_payment_the_chain_refused_is_owed_again() {
+        let leg = |pays: bool, status: LegStatus| Leg {
+            pays,
+            who: "aa".repeat(32),
+            amount: 2,
+            status,
+        };
+        let mut legs = vec![
+            leg(true, LegStatus::Sent("t1".into())),
+            leg(true, LegStatus::Sent("t2".into())),
+            leg(false, LegStatus::Received("t1".into())),
+        ];
+        assert!(lose_payment(&mut legs, "t1"));
+        assert_eq!(legs[0].status, LegStatus::Owed(Some(LOST.into())));
+        // another transfer, and what we were paid, are left alone
+        assert_eq!(legs[1].status, LegStatus::Sent("t2".into()));
+        assert_eq!(legs[2].status, LegStatus::Received("t1".into()));
+        assert!(!lose_payment(&mut legs, "t9"));
+        assert!(
+            !Pay::Group(legs).all_sent(),
+            "an owed leg offers Pay now again"
+        );
     }
 }

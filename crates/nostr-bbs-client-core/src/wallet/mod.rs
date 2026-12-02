@@ -162,6 +162,35 @@ impl Spender {
 /// taken to have been dropped, and its coins are released.
 const PENDING_TTL: u64 = 30 * 60;
 
+/// Whether pending transaction `p` can still land, read against `snap`.
+///
+/// It cannot once the chain shows it, nor once a coin it spends was
+/// created in `snap` and is spent there by another transaction: a
+/// conflict, which happens when the same key spends from a second wallet
+/// before this browser's mirror shows it. The producer refuses such a
+/// transaction and never mines it, and a relay's `OK` does not say so.
+/// Its coins all still unspent after [`PENDING_TTL`] means it was dropped.
+/// A coin the snapshot does not know yet (an older mirror) proves
+/// nothing, and the entry is kept.
+fn still_pending(p: &Pending, snap: &chain::Snapshot, now: u64) -> bool {
+    if snap.contains(&p.txid) {
+        return false;
+    }
+    let coins: Vec<OutPoint> = p
+        .spent
+        .iter()
+        .filter_map(|s| s.parse::<OutPoint>().ok())
+        .collect();
+    let conflicted = coins
+        .iter()
+        .any(|op| snap.contains(&op.txid.to_string()) && !snap.unspent(op));
+    if conflicted {
+        return false;
+    }
+    let still_unspent = coins.iter().all(|op| snap.unspent(op));
+    !(still_unspent && now.saturating_sub(p.at) > PENDING_TTL)
+}
+
 /// One chain's wallet: its reactive state, created once per offered chain
 /// at the app root.
 #[derive(Clone, Copy)]
@@ -433,19 +462,8 @@ impl WalletStore {
             return;
         };
         let now = now_secs();
-        self.pending.update(|list| {
-            list.retain(|p| {
-                if snap.contains(&p.txid) {
-                    return false;
-                }
-                let still_unspent = p
-                    .spent
-                    .iter()
-                    .filter_map(|s| s.parse::<OutPoint>().ok())
-                    .all(|op| snap.unspent(&op));
-                !(still_unspent && now.saturating_sub(p.at) > PENDING_TTL)
-            });
-        });
+        self.pending
+            .update(|list| list.retain(|p| still_pending(p, &snap, now)));
         self.save_pending();
     }
 
@@ -513,6 +531,12 @@ impl WalletStore {
         let all = snap.balances(script, &[]).asset;
         let sent = self.pending.get_untracked().iter().map(|p| p.asset).sum();
         Some((free, incoming_units(all, free, sent)))
+    }
+
+    /// Whether `txid` is one of this browser's transfers still waiting for
+    /// the chain.
+    pub fn is_pending(&self, txid: &str) -> bool {
+        self.pending.get_untracked().iter().any(|p| p.txid == txid)
     }
 
     /// The transfer that already pays hand `root` from `script`: one waiting
@@ -1038,6 +1062,63 @@ mod tests {
         );
         assert_eq!(legacy_pending_key(chain::TXBT4_CHAIN_ID, &me), None);
         assert_ne!(legacy_pending_key(chain::CHAIN_ID, &me), Some(a));
+    }
+
+    /// A transfer whose coin another mined transaction spent can never
+    /// land and stops counting as paid; an unknown coin and a fresh one keep
+    /// it pending, and the chain showing it ends it.
+    #[test]
+    fn a_pending_transfer_whose_coin_was_spent_elsewhere_is_dropped() {
+        let snap = chain::replay(
+            &chain::DREAMLAB,
+            None,
+            include_bytes!("testdata/blocks.dat"),
+            None,
+        )
+        .unwrap();
+        // a coin the chain created and has since spent
+        let spent = snap
+            .txs
+            .iter()
+            .flat_map(|t| {
+                (0..t.outs.len() as u32).map(move |v| OutPoint::new(t.txid.parse().unwrap(), v))
+            })
+            .find(|op| !snap.unspent(op))
+            .expect("the test chain spends some coin");
+        let unspent = *snap.state.utxo().keys().next().unwrap();
+        let unknown = OutPoint::new("11".repeat(32).parse::<Txid>().unwrap(), 0);
+        let now = 1_000_000;
+        let p = |coin: OutPoint, txid: &str, at: u64| Pending {
+            txid: txid.into(),
+            kind: PendingKind::Asset,
+            to: "5120".into(),
+            asset: 2,
+            sats: 0,
+            fee: 507,
+            spent: vec![coin.to_string()],
+            tip_event: None,
+            hand_root: Some("ab".repeat(32)),
+            at,
+        };
+        let mine = "22".repeat(32);
+        assert!(
+            !still_pending(&p(spent, &mine, now), &snap, now),
+            "conflicted"
+        );
+        assert!(still_pending(&p(unspent, &mine, now), &snap, now), "fresh");
+        assert!(
+            still_pending(&p(unknown, &mine, now), &snap, now),
+            "unknown coin"
+        );
+        assert!(
+            !still_pending(&p(unspent, &mine, now - PENDING_TTL - 1), &snap, now),
+            "dropped after the ttl"
+        );
+        let shown = snap.txs.last().unwrap().txid.clone();
+        assert!(
+            !still_pending(&p(unspent, &shown, now), &snap, now),
+            "mined"
+        );
     }
 
     /// A pending list saved before ADR-2021 still reads.
