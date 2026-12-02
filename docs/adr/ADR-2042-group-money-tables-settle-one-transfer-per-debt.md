@@ -4,7 +4,7 @@ title: Deal group no-limit tables for the chain asset, the house holding no seat
 date: 2026-12-02
 decision_status: accepted
 implementation_status: complete
-activation_status: staged
+activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: "a82e0a9 (the base this change was verified on)"
@@ -184,3 +184,12 @@ After the merge (`22d987c`, kit #166), with the house seat restarted on that bin
   (which fails with the conflict rule removed) and `a_payment_the_chain_refused_is_owed_again`.
 - Not exercised live: a hand with several winners, where one loser pays several legs. That path is
   covered only by the `group` module's exhaustive settlement tests and the citizen binding tests.
+
+After the fix (kit `39ef9f5`, #167; site deployed at `3a66920`), with a fresh browser key that is not used
+by any other wallet: the browser opened a 1/2 group table on dreamlab-ai.com and five scripted keys
+joined it (hand `9849dd52…`, 2026-12-02 02:33Z). All six seats were dealt, verified and bound. The
+browser verified the replay and paid its 2-unit leg to the winner itself. The producer accepted that
+transfer from a public relay (tx `8c21353b…`, block 9398). The four scripted losers' tagged transfers
+were accepted in the next blocks. The harness reported `PASS`, with every scripted member cleared and
+the winner owed 10 by five payers. After a reload, the browser's "Open settlements" was empty: the
+house had cleared the browser's debt from its tagged payment.
