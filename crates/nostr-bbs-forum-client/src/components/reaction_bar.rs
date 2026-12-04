@@ -24,6 +24,11 @@
 //!    with a compact add box and a per-emoji remove control. Custom emoji are
 //!    ordinary NIP-25 kind-7 content strings, so they go through
 //!    `toggle_reaction` unchanged.
+//!
+//! The picker itself is now the shared
+//! [`EmojiPicker`], the same one
+//! the composer uses: quick row, recent, the viewer's own emoji, and the full
+//! catalogue fetched on demand. Every pick still goes through `toggle_reaction`.
 
 //!
 //! ## Attribution popover (user feedback, 2026-09-22)
@@ -43,10 +48,11 @@ use wasm_bindgen::JsCast;
 
 use crate::auth::use_auth;
 use crate::components::copy_key::KeyName;
+use crate::components::emoji_picker::EmojiPicker;
 use crate::components::fx::reaction_burst::ReactionBurst;
 use crate::relay::RelayConnection;
-use crate::stores::custom_emoji::{use_custom_emoji_store, MAX_EMOJI_CHARS};
 use crate::stores::reactions::use_reaction_store;
+use nostr_bbs_client_core::emoji::REACTION_QUICK;
 
 /// How long a touch must be held on a pill before it counts as a long press.
 const LONG_PRESS_MS: i32 = 500;
@@ -118,18 +124,6 @@ fn reactor_is_me(pubkey: &str, me: &str) -> bool {
     !me.is_empty() && pubkey.eq_ignore_ascii_case(me)
 }
 
-/// Common reaction emojis offered in the picker.
-const REACTION_EMOJIS: &[&str] = &[
-    "\u{1F44D}",
-    "\u{2764}\u{FE0F}",
-    "\u{1F602}",
-    "\u{1F525}",
-    "\u{1F389}",
-    "\u{1F440}",
-    "\u{1F4AF}",
-    "\u{1F64C}",
-];
-
 #[allow(unused_imports)]
 pub(crate) use nostr_bbs_client_core::types::Reaction;
 
@@ -166,14 +160,14 @@ pub(crate) fn ReactionBar(
     let relay_stored = StoredValue::new(expect_context::<RelayConnection>());
     let store = use_reaction_store();
 
-    // The viewer's own emoji. `use_custom_emoji_store` self-provisions if the
-    // app root never provided one, so a missing provider degrades to "no custom
-    // emoji" instead of an `expect_context` panic that would kill the runtime
-    // mid-message-list (see the note above about context at event time).
-    let custom_store = use_custom_emoji_store();
-    // Draft text for the add box. Held in a signal rather than read off a
-    // NodeRef so both the button and the Enter key path see the same value.
-    let emoji_draft = RwSignal::new(String::new());
+    // The add-reaction trigger, so Escape in the picker can hand focus back.
+    let trigger_ref = NodeRef::<leptos::html::Button>::new();
+    let close_picker = move || {
+        show_picker.set(false);
+        if let Some(el) = trigger_ref.get_untracked() {
+            let _ = el.focus();
+        }
+    };
 
     // Reactive, aggregated reactions for this event (all reactors, deduped).
     let reactions = store.reactions_for(&event_id);
@@ -239,17 +233,6 @@ pub(crate) fn ReactionBar(
                     ),
                 }
             });
-        }
-    };
-
-    // Commit whatever is in the add box. The store owns validation (trim,
-    // reject empty/whitespace/over-long, dedupe, cap) -- we only clear the box
-    // when it actually accepted something, so a rejected paste stays visible
-    // and editable rather than silently vanishing.
-    let add_custom_emoji = move || {
-        let raw = emoji_draft.get_untracked();
-        if custom_store.add(&raw) {
-            emoji_draft.set(String::new());
         }
     };
 
@@ -442,10 +425,11 @@ pub(crate) fn ReactionBar(
             // alone means no reflow, so nothing shifts as it brightens.
             <div class="relative">
                 <button
+                    node_ref=trigger_ref
                     class="inline-flex items-center justify-center w-6 h-6 rounded-full text-gray-500 opacity-70 hover:opacity-100 hover:text-amber-400 hover:bg-gray-700/50 focus-visible:opacity-100 focus-visible:text-amber-400 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/60 transition-all"
                     on:click=move |_| show_picker.update(|v| *v = !*v)
                     aria-label="Add reaction"
-                    aria-haspopup="true"
+                    aria-haspopup="dialog"
                     aria-expanded=move || if show_picker.try_get().unwrap_or_default() { "true" } else { "false" }
                     // Native tooltip: zero layout cost and it cannot overlap or
                     // shift anything, unlike a positioned tooltip span inside an
@@ -477,117 +461,20 @@ pub(crate) fn ReactionBar(
                 </button>
 
                 <Show when=move || show_picker.try_get().unwrap_or_default()>
-                    // Popover, not a settings page: one wrapped row of built-ins,
-                    // one wrapped row of the viewer's own, one add box. Width is
-                    // bounded so a long custom list wraps instead of stretching
-                    // the popover off-screen.
-                    <div
-                        class="absolute bottom-full left-0 mb-1 glass-card p-2 rounded-xl shadow-lg z-50 w-max max-w-[14rem]"
-                        role="dialog"
-                        aria-label="Add reaction"
-                    >
-                        <div class="flex gap-1 flex-wrap">
-                            {REACTION_EMOJIS.iter().map(|&emoji| {
-                                let emoji_static = emoji;
-                                let toggle = toggle_reaction;
-                                view! {
-                                    <button
-                                        class="emoji-btn text-base"
-                                        on:click=move |_| {
-                                            show_picker.set(false);
-                                            toggle(emoji_static.to_string());
-                                        }
-                                    >
-                                        {emoji_static}
-                                    </button>
-                                }
-                            }).collect_view()}
-                        </div>
-
-                        // The viewer's own emoji, separated by a hairline so it
-                        // is obvious which ones they own (and can remove).
-                        <Show when=move || !custom_store.emojis().is_empty()>
-                            <div class="flex gap-1 flex-wrap mt-1.5 pt-1.5 border-t border-gray-600/40">
-                                <For
-                                    each=move || custom_store.emojis()
-                                    key=|e| e.clone()
-                                    let:custom
-                                >
-                                    {
-                                        let for_click = custom.clone();
-                                        let for_remove = custom.clone();
-                                        let for_label = custom.clone();
-                                        let toggle = toggle_reaction;
-                                        view! {
-                                            <span class="relative inline-flex">
-                                                <button
-                                                    class="emoji-btn text-base"
-                                                    on:click=move |_| {
-                                                        show_picker.set(false);
-                                                        toggle(for_click.clone());
-                                                    }
-                                                >
-                                                    {custom.clone()}
-                                                </button>
-                                                // Remove control. Permanently
-                                                // rendered (not hover-only) for the
-                                                // same touch reason as the trigger
-                                                // above; it is small and dimmed so
-                                                // it stays out of the way, and it
-                                                // sits on the corner so it never
-                                                // reflows the emoji grid.
-                                                <button
-                                                    class="absolute -top-1 -right-1 w-3.5 h-3.5 inline-flex items-center justify-center rounded-full bg-gray-800 border border-gray-600/60 text-[9px] leading-none text-gray-400 opacity-80 hover:opacity-100 hover:text-red-400 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-red-400/60 transition-opacity"
-                                                    on:click=move |ev| {
-                                                        // Do not let the click fall
-                                                        // through to the emoji button
-                                                        // behind it and publish a
-                                                        // reaction we are deleting.
-                                                        ev.stop_propagation();
-                                                        custom_store.remove(&for_remove);
-                                                    }
-                                                    aria-label=move || format!("Remove {} from my emoji", for_label)
-                                                    title="Remove"
-                                                >
-                                                    "\u{00D7}"
-                                                </button>
-                                            </span>
-                                        }
-                                    }
-                                </For>
-                            </div>
-                        </Show>
-
-                        // Add box: "Configurable / add your own emojis". A plain
-                        // text input, because the OS emoji keyboard/picker is the
-                        // right tool for choosing a glyph and we should not try to
-                        // reimplement it inside a popover.
-                        <div class="flex items-center gap-1 mt-1.5 pt-1.5 border-t border-gray-600/40">
-                            <input
-                                type="text"
-                                class="w-20 px-1.5 py-0.5 rounded-md bg-gray-800/70 border border-gray-600/50 text-sm text-gray-100 placeholder-gray-500 focus:outline-none focus:border-amber-500/60"
-                                maxlength=MAX_EMOJI_CHARS.to_string()
-                                placeholder="Add emoji"
-                                aria-label="Add your own emoji"
-                                prop:value=move || emoji_draft.try_get().unwrap_or_default()
-                                on:input=move |ev| emoji_draft.set(event_target_value(&ev))
-                                on:keydown=move |ev| {
-                                    if ev.key() == "Enter" {
-                                        ev.prevent_default();
-                                        add_custom_emoji();
-                                    }
-                                }
-                            />
-                            <button
-                                class="px-1.5 py-0.5 rounded-md text-xs text-gray-300 bg-gray-700/60 hover:bg-amber-500/25 hover:text-amber-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/60 transition-colors"
-                                on:click=move |_| add_custom_emoji()
-                                aria-label="Save emoji"
-                                title="Save emoji"
-                            >
-                                "Add"
-                            </button>
-                        </div>
-                    </div>
+                    // The shared picker (components/emoji_picker.rs): this bar's
+                    // quick set first, then recent, the viewer's own emoji (add and
+                    // remove as before) and the full catalogue on demand. A pick goes
+                    // through `toggle_reaction`, exactly like a pill click.
+                    <EmojiPicker
+                        quick=REACTION_QUICK
+                        label="Add reaction"
+                        class="absolute bottom-full left-0 mb-1"
+                        on_select=move |emoji: String| {
+                            close_picker();
+                            toggle_reaction(emoji);
+                        }
+                        on_close=move || close_picker()
+                    />
                 </Show>
             </div>
         </div>

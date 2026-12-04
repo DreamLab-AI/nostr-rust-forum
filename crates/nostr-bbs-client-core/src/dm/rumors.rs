@@ -18,7 +18,7 @@ pub const KIND_REACTION: u64 = 7;
 pub const KIND_DELETION: u64 = 5;
 
 /// Longest reaction we will keep (an emoji sequence or `+` / `-`).
-const MAX_REACTION_CHARS: usize = 16;
+pub(crate) const MAX_REACTION_CHARS: usize = 16;
 /// Longest attachment URL we will keep.
 const MAX_URL_BYTES: usize = 2048;
 /// `imeta` tags added to one outgoing message, at most.

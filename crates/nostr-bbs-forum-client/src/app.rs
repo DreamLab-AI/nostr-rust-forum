@@ -36,6 +36,7 @@ use crate::stores::preferences::provide_preferences;
 use crate::stores::profile_cache::{provide_profile_cache, try_use_profile_cache};
 use crate::stores::read_position::provide_read_positions;
 use crate::stores::receipts::provide_receipt_store;
+use crate::stores::recent_emoji::provide_recent_emoji_store;
 use crate::stores::zone_access::{provide_zone_access, use_zone_access};
 
 // -- Base path for sub-directory deployment -----------------------------------
@@ -387,6 +388,7 @@ pub fn App() -> impl IntoView {
     // in sync across tabs; `use_custom_emoji_store` self-provisions from
     // localStorage without it, so this only adds the cross-tab listener.
     provide_custom_emoji_store();
+    provide_recent_emoji_store();
 
     // Admin alert producer: bell notifications for new members awaiting zone
     // access (no-op for non-admins). Mounted after the auth / zone-access /
