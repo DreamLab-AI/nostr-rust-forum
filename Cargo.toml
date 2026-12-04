@@ -43,6 +43,10 @@ members = [
     # poker, wallet, pod/search utilities) consumed by both browser clients.
     "crates/nostr-bbs-client-core",
 
+    # Maintainer tool: emojibase-data -> the forum client's lazily fetched
+    # emoji catalogue (assets/emoji/). Pure library + native-only binary.
+    "crates/nostr-bbs-emoji-gen",
+
     # Leptos CSR forum client.
     "crates/nostr-bbs-forum-client",
 

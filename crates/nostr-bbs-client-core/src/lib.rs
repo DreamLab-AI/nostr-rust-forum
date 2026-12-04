@@ -9,6 +9,7 @@ pub mod agent_disclosure;
 pub mod auth;
 pub mod base;
 pub mod dm;
+pub mod emoji;
 pub mod name_cache;
 pub mod poker;
 pub mod relay;

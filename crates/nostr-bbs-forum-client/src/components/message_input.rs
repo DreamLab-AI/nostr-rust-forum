@@ -2,11 +2,13 @@
 //! draft auto-save (debounced 2s to localStorage), and `@`-mention autocomplete.
 
 use leptos::prelude::*;
+use nostr_bbs_client_core::emoji::COMPOSER_QUICK;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::auth::use_auth;
 use crate::components::draft_indicator::{clear_draft, load_draft, save_draft, DraftIndicator};
+use crate::components::emoji_picker::EmojiPicker;
 use crate::components::mention_autocomplete::{
     local_candidates, merge_candidates, search_profiles, MentionAutocomplete, MentionCandidate,
     NETWORK_SEARCH_MIN_LEN,
@@ -60,34 +62,6 @@ const MAX_CHARS: usize = 4096;
 /// whatever closure was previously stored, so it never leaks via `.forget()`.
 type PendingTimerClosure =
     StoredValue<Option<send_wrapper::SendWrapper<wasm_bindgen::closure::Closure<dyn FnMut()>>>>;
-
-/// Common emojis for the quick picker.
-const EMOJIS: &[&str] = &[
-    "\u{1F44D}",
-    "\u{2764}\u{FE0F}",
-    "\u{1F602}",
-    "\u{1F525}",
-    "\u{1F389}",
-    "\u{1F440}",
-    "\u{1F4AF}",
-    "\u{1F64C}",
-    "\u{1F60D}",
-    "\u{1F914}",
-    "\u{1F44F}",
-    "\u{1F680}",
-    "\u{2728}",
-    "\u{1F60E}",
-    "\u{1F64F}",
-    "\u{1F631}",
-    "\u{1F60A}",
-    "\u{1F4A1}",
-    "\u{1F3AF}",
-    "\u{1F48E}",
-    "\u{1F30E}",
-    "\u{1F4AC}",
-    "\u{1F4AA}",
-    "\u{1F308}",
-];
 
 // -- Mention autocomplete ----------------------------------------------------
 //
@@ -334,6 +308,7 @@ pub(crate) fn MessageInput(
 
     let show_preview = RwSignal::new(false);
     let show_emoji = RwSignal::new(false);
+    let emoji_trigger_ref = NodeRef::<leptos::html::Button>::new();
     let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
 
     // Restore-on-failure: when the send path reports a rejected publish, it
@@ -760,8 +735,8 @@ pub(crate) fn MessageInput(
         }
     });
 
-    let insert_emoji = move |emoji: &'static str| {
-        content.update(|c| c.push_str(emoji));
+    let insert_emoji = move |emoji: String| {
+        content.update(|c| c.push_str(&emoji));
         show_emoji.set(false);
         if let Some(el) = textarea_ref.get() {
             let el: web_sys::HtmlElement = el.into();
@@ -1007,8 +982,12 @@ pub(crate) fn MessageInput(
                                     "p-1.5 rounded-lg text-gray-500 hover:text-gray-300 hover:bg-gray-700/50 transition-colors"
                                 }
                             }
+                            node_ref=emoji_trigger_ref
                             on:click=move |_| show_emoji.update(|v| *v = !*v)
                             title="Emoji picker"
+                            aria-label="Emoji picker"
+                            aria-haspopup="dialog"
+                            aria-expanded=move || if show_emoji.get() { "true" } else { "false" }
                         >
                             <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <circle cx="12" cy="12" r="10"/>
@@ -1019,21 +998,22 @@ pub(crate) fn MessageInput(
                         </button>
 
                         <Show when=move || show_emoji.get()>
-                            <div class="absolute bottom-full left-0 mb-2 glass-card p-2 rounded-xl shadow-lg z-50 w-64">
-                                <div class="emoji-grid">
-                                    {EMOJIS.iter().map(|&emoji| {
-                                        let emoji_static = emoji;
-                                        view! {
-                                            <button
-                                                class="emoji-btn"
-                                                on:click=move |_| insert_emoji(emoji_static)
-                                            >
-                                                {emoji_static}
-                                            </button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            </div>
+                            // The shared picker (components/emoji_picker.rs):
+                            // this composer's quick set, then recent, the
+                            // viewer's own emoji and the full catalogue on
+                            // demand. A pick is inserted at the end of the
+                            // draft, as before.
+                            <EmojiPicker
+                                quick=COMPOSER_QUICK
+                                label="Insert emoji"
+                                on_select=move |emoji: String| insert_emoji(emoji)
+                                on_close=move || {
+                                    show_emoji.set(false);
+                                    if let Some(el) = emoji_trigger_ref.get_untracked() {
+                                        let _ = el.focus();
+                                    }
+                                }
+                            />
                         </Show>
                     </div>
 

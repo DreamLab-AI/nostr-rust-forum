@@ -1,0 +1,22 @@
+[package]
+name = "nostr-bbs-emoji-gen"
+version = "0.1.0"
+edition = "2021"
+description = "Build-time generator for the forum client's lazily fetched emoji catalogue (emojibase-data → compact JSON)"
+license = "AGPL-3.0-only"
+repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
+rust-version = "1.85"
+# Maintainer tool run by scripts/gen-emoji-catalogue.sh; not a reusable library.
+publish = false
+
+[lib]
+# The conversion is pure, so the workspace wasm32 check still covers it.
+path = "src/lib.rs"
+
+[[bin]]
+name = "nostr-bbs-emoji-gen"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

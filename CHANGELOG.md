@@ -18,6 +18,14 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Emoji picker: the full set, searchable, fetched on demand
+
+The composer and the reaction bar share one emoji picker: their quick row first, then recently used, the member's own
+emoji (add and remove as before), and "More" with every emoji up to Emoji 15.0 by category, a skin-tone choice and a
+search box ("happy" finds 😀, `:tada:` finds 🎉). The catalogue is a separate file fetched the first time "More" or
+search is used, not part of the app bundle (which grows by about 21 KB gzip); if it cannot load, the quick, recent and
+own tiers still work and a Retry appears. Source data: emojibase-data 18.0.0, MIT ([ADR-2044](docs/adr/ADR-2044-emoji-catalogue-is-fetched-on-demand-not-compiled-in.md)).
+
 ### Topic rows: no bell
 
 The subscribe bell is gone from topic rows, and so is the row padding reserved for it. On touch and pen, swiping left
