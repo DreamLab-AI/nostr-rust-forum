@@ -174,7 +174,7 @@ fn PanelRow(topic: SubscribedTopic, on_follow: Callback<()>) -> impl IntoView {
     let inner = view! {
         <span class="flex items-center gap-2 w-full">
             <span class=NUMERAL_CLASS aria-hidden="true">{numeral_text}</span>
-            <span class=name_class>{name}</span>
+            <span class=name_class class:font-bold=(topic.unread > 0)>{name}</span>
         </span>
     };
     match topic.forum_path() {

@@ -690,15 +690,22 @@ pub fn board_events(window: &[NostrEvent], roots: &[NostrEvent]) -> Vec<NostrEve
 /// kind-42 `created_at`; `0` when the channel was never opened, so every
 /// message counts), as the forum index's "N new" chip counts them.
 pub fn unread_count(events: &[NostrEvent], last_read: u64) -> u32 {
-    events.iter().filter(|e| e.created_at > last_read).count() as u32
+    events
+        .iter()
+        .filter(|e| e.created_at > last_read && is_board_post(e))
+        .count() as u32
 }
 
-/// The newest kind-42 in `events` as (id, created_at), tie-broken by id:
+fn is_board_post(event: &NostrEvent) -> bool {
+    matches!(event.kind, 42 | 1111) && edit_target_of(event).is_none()
+}
+
+/// The newest post in `events` as (id, created_at), tie-broken by id:
 /// the position a board or topic view marks its channel read at.
 pub fn latest_post(events: &[NostrEvent]) -> Option<(String, u64)> {
     events
         .iter()
-        .filter(|e| e.kind == 42)
+        .filter(|e| is_board_post(e))
         .max_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -1001,7 +1008,9 @@ mod tests {
         let es = vec![
             ev("a", "x", "", 10, 42, vec![]),
             ev("b", "x", "", 30, 42, vec![]),
-            ev("c", "x", "", 20, 7, vec![]),
+            ev("c", "x", "", 40, 7, vec![]),
+            ev("edit", "x", "", 50, 42, vec![vec!["e", "b", "", "edit"]]),
+            ev("comment", "x", "", 20, 1111, vec![]),
         ];
         assert_eq!(unread_count(&es, 0), 3);
         assert_eq!(unread_count(&es, 15), 2);

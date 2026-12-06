@@ -614,8 +614,8 @@ impl ChannelStore {
         let mut out: HashMap<String, (String, u64)> = HashMap::new();
         self.channel_messages.with_untracked(|m| {
             for (cid, events) in m.iter() {
-                if let Some(ev) = events.iter().max_by_key(|e| e.created_at) {
-                    out.insert(cid.clone(), (ev.id.clone(), ev.created_at));
+                if let Some(post) = crate::topics::latest_post(events) {
+                    out.insert(cid.clone(), post);
                 }
             }
         });
@@ -963,12 +963,14 @@ impl ChannelStore {
                     if let Some(root) = topic {
                         store.note_inserted(&topic_key(&root), &event_id, event_ts);
                     }
-                    last_active.update(|m| {
-                        let ts = m.entry(cid).or_insert(0);
-                        if event_ts > *ts {
-                            *ts = event_ts;
-                        }
-                    });
+                    if !inserted.edit {
+                        last_active.update(|m| {
+                            let ts = m.entry(cid).or_insert(0);
+                            if event_ts > *ts {
+                                *ts = event_ts;
+                            }
+                        });
+                    }
                     store.notify_inserted(std::slice::from_ref(&inserted));
                 }
             }
@@ -1102,12 +1104,14 @@ impl ChannelStore {
                 if let Some(root) = topic {
                     store.note_inserted(&topic_key(&root), &event_id, event_ts);
                 }
-                last_active.update(|m| {
-                    let ts = m.entry(cid).or_insert(0);
-                    if event_ts > *ts {
-                        *ts = event_ts;
-                    }
-                });
+                if !inserted.edit {
+                    last_active.update(|m| {
+                        let ts = m.entry(cid).or_insert(0);
+                        if event_ts > *ts {
+                            *ts = event_ts;
+                        }
+                    });
+                }
                 store.notify_inserted(std::slice::from_ref(&inserted));
             }
         });
@@ -1254,9 +1258,11 @@ impl ChannelStore {
                 let meta = InsertedMessage::of(&cid, &ev);
                 if insert_message(m.entry(cid.clone()).or_default(), ev) {
                     inserted.push((cid.clone(), id, ts, topic));
+                    if !meta.edit {
+                        let n = newest.entry(cid).or_insert(0);
+                        *n = (*n).max(ts);
+                    }
                     hooked.push(meta);
-                    let n = newest.entry(cid).or_insert(0);
-                    *n = (*n).max(ts);
                 }
             }
         });

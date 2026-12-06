@@ -181,7 +181,7 @@ const LAST_BY_PILL_CLASS: &str = "flex items-center gap-1 min-w-0 shrink-[100] o
 /// it always takes two lines' height (`text-base` is 1.5rem a line), so a
 /// long encrypted-zone placeholder that decrypts to a short title, or the
 /// reverse, does not change the row's height.
-const TITLE_CLASS: &str = "font-semibold text-white group-hover:text-amber-400 \
+const TITLE_CLASS: &str = "text-white group-hover:text-amber-400 \
      transition-colors line-clamp-2 min-h-[3rem] sm:line-clamp-1 sm:min-h-0";
 /// `• {time} ago` inside the byline, on a phone only (from `sm` the time is
 /// in the right-hand column).
@@ -250,6 +250,13 @@ fn TopicRow(
                 .unwrap_or_default()
         })
     };
+    let read = crate::stores::topic_read::use_topic_read();
+    let unseen = Memo::new(move |_| {
+        topic.with(|t| {
+            t.as_ref()
+                .is_some_and(|t| read.has_unseen(&t.id, t.last_activity))
+        })
+    });
     let title = field(|t| topic_title(&t.content));
     let last_pk = field(|t| t.last_pubkey.clone());
     let author_pk = field(|t| t.pubkey.clone());
@@ -289,9 +296,10 @@ fn TopicRow(
                     {move || view! { <Avatar pubkey=last_pk.try_get().unwrap_or_default() size=AvatarSize::Md /> }}
                 </div>
                 <div class=LEFT_COLUMN_CLASS>
-                    <h3 class=TITLE_CLASS>
+                    <h3 class=TITLE_CLASS class:font-bold=move || unseen.get() class:font-normal=move || !unseen.get()>
                         <A href=href attr:class="no-underline text-inherit after:absolute after:inset-0 after:rounded-lg">
                             {move || title.try_get().unwrap_or_default()}
+                            <span class="sr-only">{move || if unseen.get() { ", unseen posts" } else { "" }}</span>
                         </A>
                     </h3>
                     <div class=BYLINE_ROW_CLASS>

@@ -67,7 +67,7 @@ pub fn ChannelCard(channel: ChannelInfo) -> impl IntoView {
         let last_read = last_read.get();
         messages_sig.with(|m| {
             m.get(&unread_cid)
-                .map(|events| events.iter().filter(|e| e.created_at > last_read).count() as u32)
+                .map(|events| crate::topics::unread_count(events, last_read))
                 .unwrap_or(0)
         })
     });

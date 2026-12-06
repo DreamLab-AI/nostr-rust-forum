@@ -94,7 +94,7 @@ pub fn SectionCard(
                         </h3>
                         {move || is_recent().then(|| view! {
                             <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded px-1.5 py-0.5">
-                                "new"
+                                "New since last visit"
                             </span>
                         })}
                     </div>

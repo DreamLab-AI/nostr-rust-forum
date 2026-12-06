@@ -180,6 +180,12 @@ impl TopicReadStore {
         self.owned.with(|o| o.marks.read_at(root))
     }
 
+    /// Whether this account has seen the latest activity on this device.
+    /// Section visits and subscription markers from other devices do not advance it.
+    pub fn has_unseen(&self, root: &str, latest: u64) -> bool {
+        self.read_at(root).is_none_or(|mark| latest > mark)
+    }
+
     /// Record that the reader has been shown topic `root` up to `upto`
     /// (seconds): the creation time of the newest post on the page just
     /// painted. Never moves the mark backwards and never past this device's
@@ -187,10 +193,16 @@ impl TopicReadStore {
     /// moves, so it is safe to call from an effect that also reads the
     /// mark.
     pub fn mark(&self, root: &str, upto: u64) {
+        self.mark_topics(std::iter::once(root), upto);
+    }
+
+    pub(super) fn mark_topics<'a>(&self, roots: impl Iterator<Item = &'a str>, upto: u64) {
         let now = now_secs();
         let mut moved = false;
         self.owned.maybe_update(|o| {
-            moved = o.marks.mark(root, upto, now);
+            for root in roots {
+                moved |= o.marks.mark(root, upto, now);
+            }
             moved
         });
         if moved {
@@ -262,7 +274,7 @@ fn later_mark(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// This device's clock, in seconds.
-fn now_secs() -> u64 {
+pub(super) fn now_secs() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
         (js_sys::Date::now() / 1000.0) as u64
@@ -352,6 +364,23 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_764_400_000;
+
+    #[test]
+    fn unseen_tracks_the_page_shown_to_this_account_and_browser() {
+        Owner::new().with(|| {
+            let store = TopicReadStore::new();
+            store.switch_owner(Some("alice".into()));
+            let other_browser = TopicReadStore::new();
+            assert!(store.has_unseen("a", 100));
+            store.mark("a", 100);
+            assert!(!store.has_unseen("a", 100));
+            assert!(store.has_unseen("a", 101), "later page or new reply");
+            assert!(store.has_unseen("b", 99), "unopened sibling");
+            assert!(other_browser.has_unseen("a", 100));
+            store.switch_owner(Some("bob".into()));
+            assert!(store.has_unseen("a", 100));
+        });
+    }
 
     #[test]
     fn a_mark_never_moves_backwards() {

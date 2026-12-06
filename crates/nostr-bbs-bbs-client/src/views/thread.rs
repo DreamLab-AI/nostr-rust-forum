@@ -278,11 +278,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
         });
     }
 
-    // What counts as new is what arrived since the reader last opened the
-    // board; opening it then marks the channel read at its newest post.
-    let last_read_at_open = read_pos
-        .last_read_timestamp(channel_id.clone())
-        .get_untracked();
     Effect::new(move |_| {
         let cid = cid.get_value();
         let latest = channels
@@ -632,7 +627,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
                                 topics=by_id
                                 zone=zone_rows.try_get_value().unwrap_or_default()
                                 channel_id=cid.try_get_value().unwrap_or_default()
-                                last_read_at_open=last_read_at_open
                                 encrypted=is_enc
                                 subs=row_subs
                             />
@@ -679,9 +673,6 @@ fn TopicRow(
     topics: Memo<HashMap<String, TopicSummary>>,
     zone: String,
     channel_id: String,
-    /// The channel's read position when the board was opened: a topic
-    /// active since then is NEW.
-    last_read_at_open: u64,
     encrypted: bool,
     /// The board's subscribe toggle: `[ ]`/`[*]` beside the card, a swipe on
     /// touch, `s` on the focused card.
@@ -722,11 +713,12 @@ fn TopicRow(
             })
             .unwrap_or(false)
     });
+    let topic_read = use_topic_read();
     let is_unread = Memo::new(move |_| {
         topic
             .try_with(|t| {
                 t.as_ref()
-                    .is_some_and(|t| t.last_activity > last_read_at_open)
+                    .is_some_and(|t| topic_read.has_unseen(&t.id, t.last_activity))
             })
             .unwrap_or(false)
     });
@@ -778,6 +770,7 @@ fn TopicRow(
                 // ellipsises it.
                 <strong
                     class="bbs-topic-title"
+                    class:bbs-topic-unseen=move || is_unread.get()
                     title=move || title.try_get().unwrap_or_default()
                 >
                     {move || title.try_get().unwrap_or_default()}
