@@ -1530,6 +1530,9 @@ impl ThreadSubsStore {
         let roots: Vec<String> = self
             .owned
             .with_untracked(|o| o.subs.active().map(|e| e.r.clone()).collect());
+        if let Some(local) = super::topic_read::try_use_topic_read() {
+            local.mark_topics(roots.iter().map(String::as_str), now);
+        }
         let changed = write_if(self.owned, |o| {
             let mut changed = false;
             for root in &roots {

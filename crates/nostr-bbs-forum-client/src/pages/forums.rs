@@ -129,14 +129,14 @@ pub fn ForumsPage() -> impl IntoView {
             if let Some(zone_id) = section_to_zone(&section, &zs) {
                 let cats = map.entry(zone_id).or_default();
                 let channel_msgs = msgs.get(&ch.id);
-                let post_count = channel_msgs.map(|v| v.len() as u32).unwrap_or(0);
+                let post_count = channel_msgs.map_or(0, |v| crate::topics::unread_count(v, 0));
                 // Unread = messages newer than this channel's last-read position.
                 // A channel with no read position counts every message as unread
                 // (it has never been opened). Read timestamps are the kind-42
                 // `created_at` recorded by mark_read in the channel view.
                 let last_read = read_ts.get(&ch.id).copied().unwrap_or(0);
                 let unread_count = channel_msgs
-                    .map(|v| v.iter().filter(|e| e.created_at > last_read).count() as u32)
+                    .map(|v| crate::topics::unread_count(v, last_read))
                     .unwrap_or(0);
                 // Ensure the section entry exists even if post_count == 0 so
                 // the category card still renders (section is known to exist).

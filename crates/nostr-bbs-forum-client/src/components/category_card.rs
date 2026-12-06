@@ -88,9 +88,9 @@ pub fn CategoryCard(
     // activity stands out against the muted total-count chip when scanning the
     // index; hidden when there is nothing new. `aria-label` is for screen readers.
     let has_unread = unread_count > 0;
-    let unread_label = format!("{} new", unread_count);
+    let unread_label = format!("{unread_count} since last visit");
     let unread_aria = format!(
-        "{} unread post{}",
+        "{} new post{} since your last section visit",
         unread_count,
         if unread_count == 1 { "" } else { "s" }
     );
@@ -145,6 +145,7 @@ pub fn CategoryCard(
                         {has_unread.then(|| view! {
                             <span
                                 class="inline-flex items-center gap-1 text-xs font-semibold rounded-full px-2.5 py-0.5 za-solid text-gray-900 shadow-sm animate-pulse"
+                                title=unread_aria.clone()
                                 aria-label=unread_aria
                             >
                                 <span class="w-1.5 h-1.5 rounded-full bg-gray-900/70" aria-hidden="true"></span>
