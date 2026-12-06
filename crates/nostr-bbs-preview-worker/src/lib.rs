@@ -53,14 +53,26 @@ struct OgPreviewResponse {
 }
 
 #[derive(Serialize)]
-struct TwitterEmbedResponse {
-    r#type: &'static str,
-    url: String,
-    html: String,
-    author_name: String,
-    author_url: String,
-    provider_name: String,
+struct TwitterEmbedResponse<'a> {
+    #[serde(flatten)]
+    embed: &'a TwitterCachePayload,
+    title: &'a str,
+    #[serde(rename = "siteName")]
+    site_name: &'a str,
+    description: Option<String>,
     cached: bool,
+}
+
+impl TwitterCachePayload {
+    fn card(&self, cached: bool) -> TwitterEmbedResponse<'_> {
+        TwitterEmbedResponse {
+            embed: self,
+            title: &self.author_name,
+            site_name: &self.provider_name,
+            description: oembed::post_text(&self.html),
+            cached,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -286,6 +298,16 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
     // Check CF Cache API
     if let Some(mut cached) = get_from_cache(&target_url).await {
         if let Ok(text) = cached.text().await {
+            if is_twitter {
+                if let Ok(embed) = serde_json::from_str::<TwitterCachePayload>(&text) {
+                    return json_response_extra(
+                        &embed.card(true),
+                        200,
+                        env,
+                        Some(("X-Cache", "HIT")),
+                    );
+                }
+            }
             if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&text) {
                 data["cached"] = serde_json::Value::Bool(true);
                 return json_response_extra(&data, 200, env, Some(("X-Cache", "HIT")));
@@ -299,16 +321,7 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
                 let cache_payload = CachePayload::Twitter(data.clone());
                 put_to_cache(&target_url, &cache_payload, CACHE_TTL_TWITTER, env).await;
 
-                let response = TwitterEmbedResponse {
-                    r#type: "twitter",
-                    url: data.url,
-                    html: data.html,
-                    author_name: data.author_name,
-                    author_url: data.author_url,
-                    provider_name: data.provider_name,
-                    cached: false,
-                };
-                json_response_extra(&response, 200, env, Some(("X-Cache", "MISS")))
+                json_response_extra(&data.card(false), 200, env, Some(("X-Cache", "MISS")))
             }
             Err(e) => json_response(
                 &ErrorResponse {
@@ -697,6 +710,24 @@ async fn scheduled(_event: ScheduledEvent, _env: Env, _ctx: ScheduleContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_cached_tweets_and_fresh_tweets_have_the_same_card_fields() {
+        let embed: TwitterCachePayload = serde_json::from_value(serde_json::json!({
+            "type":"twitter", "html":"<blockquote><p>A post</p></blockquote>",
+            "author_name":"Alice", "provider_name":"X", "url":"https://x.com/alice/status/1",
+            "author_url":"https://x.com/alice"
+        }))
+        .unwrap();
+        for cached in [false, true] {
+            let card = serde_json::to_value(embed.card(cached)).unwrap();
+            assert_eq!(card["title"], "Alice");
+            assert_eq!(card["description"], "A post");
+            assert_eq!(card["siteName"], "X");
+            assert_eq!(card["cached"], cached);
+            assert_eq!(card["html"], embed.html);
+        }
+    }
 
     #[test]
     fn upstream_errors_are_named_before_decoding() {

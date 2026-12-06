@@ -38,6 +38,19 @@ pub(crate) struct TwitterCachePayload {
     pub provider_name: String,
 }
 
+/// oEmbed puts the post in the first paragraph and attribution after it.
+pub(crate) fn post_text(html: &str) -> Option<String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static PARAGRAPH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<p(?:\s[^>]*)?>(.*?)</p>").unwrap());
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+    let captures = PARAGRAPH.captures(html)?;
+    let text = crate::parse::decode_html_entities(&TAG.replace_all(&captures[1], " "));
+    let description = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!description.is_empty()).then_some(description)
+}
+
 // ── Twitter detection ────────────────────────────────────────────────────────
 
 pub(crate) fn is_twitter_url(raw_url: &str) -> bool {
@@ -269,5 +282,17 @@ mod tests {
     fn rejects_non_twitter() {
         assert!(!is_twitter_url("https://example.com/"));
         assert!(!is_twitter_url("https://nottwitter.com/"));
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::post_text;
+
+    #[test]
+    fn reads_the_post_as_text_without_the_embed_attribution() {
+        let html = r#"<blockquote><p lang="en">Clouds &amp; rain<br><a href="/">today</a></p>— Weather</blockquote>"#;
+        assert_eq!(post_text(html).as_deref(), Some("Clouds & rain today"));
+        assert_eq!(post_text("<blockquote></blockquote>"), None);
     }
 }
