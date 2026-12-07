@@ -163,12 +163,8 @@ jobs:
   # Most crates in this workspace target wasm32 (CF Workers, Leptos CSR).
   # Some pull in secp256k1-sys which requires C compilation with 32-bit
   # stubs; on GitHub Actions ubuntu-latest this works if libc6-dev-i386 is
-  # installed. We install it and check the full workspace.
-  #
-  # If specific crates break, switch to per-crate checks:
-  #   cargo check --target wasm32-unknown-unknown -p nostr-bbs-config
-  #   cargo check --target wasm32-unknown-unknown -p nostr-bbs-preview-worker
-  #   ... etc
+  # installed. The VPS fetcher uses native TCP and DNS. The Linux workspace
+  # test and clippy jobs cover it.
   # ---------------------------------------------------------------------------
   wasm:
     name: wasm32 check
@@ -187,8 +183,8 @@ jobs:
       - name: Install 32-bit libc headers (for secp256k1-sys cross-compile)
         run: sudo apt-get update && sudo apt-get install -y libc6-dev-i386
 
-      - name: cargo check --workspace --target wasm32-unknown-unknown
-        run: cargo check --workspace --target wasm32-unknown-unknown
+      - name: Check WebAssembly targets
+        run: cargo check --workspace --exclude nostr-bbs-preview-fetcher --target wasm32-unknown-unknown
 
   # ---------------------------------------------------------------------------
   # Doc — catch broken intra-doc links and missing docs
