@@ -1,0 +1,51 @@
+# Isolated link-preview fetcher for the forum's preview Worker.
+# Outbound only: one wss connection to the relay and HTTP(S) to public
+# addresses. No listening socket, no home, no write access to the system.
+#
+# Host values stay on the host:
+#   /etc/preview-fetcher/key   the service secret (root, 0600; `nostr-bbs-preview-fetcher keygen`)
+#   /etc/preview-fetcher/env   PREVIEW_RELAY_URL=wss://...  PREVIEW_WORKER_PUBKEY=<64 hex>
+[Unit]
+Description=Forum link-preview fetcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/preview-fetcher/env
+LoadCredential=key:/etc/preview-fetcher/key
+ExecStart=/usr/local/bin/nostr-bbs-preview-fetcher run
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Defence in depth under the code's own address policy: no private,
+# loopback (except the local resolver), link-local or CGNAT destinations.
+IPAddressAllow=127.0.0.53/32 127.0.0.54/32
+IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 fc00::/7
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

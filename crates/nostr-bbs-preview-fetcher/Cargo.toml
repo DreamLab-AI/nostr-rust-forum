@@ -1,0 +1,29 @@
+[package]
+name = "nostr-bbs-preview-fetcher"
+version = "1.0.0-beta.20"
+edition = "2021"
+description = "Isolated link-preview fetcher: answers NIP-59 gift-wrapped preview requests from one pinned Worker key with text-only page metadata, outbound connections only"
+license = "AGPL-3.0-only"
+repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
+homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
+rust-version = "1.85"
+# A deployment daemon for one host role, not a reusable library.
+publish = false
+
+[dependencies]
+nostr-bbs-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+zeroize = { workspace = true }
+futures-util = { workspace = true }
+url = { workspace = true }
+regex = "1"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "sync", "signal"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+# No proxy, no decompression features: the client connects only to the
+# address this crate resolved and checked, and caps the bytes it reads.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
