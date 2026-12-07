@@ -24,3 +24,5 @@ js-sys = { workspace = true }
 nostr-bbs-rate-limit = { workspace = true }
 nostr-bbs-ascii = { workspace = true, features = ["decode"] }
 regex = "1"
+nostr = { workspace = true }
+getrandom = { workspace = true }

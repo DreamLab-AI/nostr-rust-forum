@@ -150,6 +150,13 @@ pub(crate) fn card_link(links: Vec<String>, zone_encrypted: bool) -> Option<Stri
     if !zone_encrypted {
         return links.into_iter().next();
     }
+    // A deployment may route cards for public sites to its own isolated fetcher.
+    // This explicitly opts encrypted threads into sending their link to that service.
+    if nostr_bbs_client_core::utils::relay_url::window_env("PREVIEW_PUBLIC_SITES").as_deref()
+        == Some("true")
+    {
+        return links.into_iter().find(|url| host_of(url).is_some());
+    }
     let allowed = nostr_bbs_client_core::utils::relay_url::window_env(ALLOWED_HOSTS_VAR);
     card_link_with(links, true, allowed.as_deref())
 }
