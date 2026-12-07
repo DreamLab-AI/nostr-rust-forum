@@ -70,6 +70,10 @@ members = [
     # and auth API and writes one receipt per probe. Pure library + native bin.
     "crates/nostr-bbs-governance-probe",
 
+    # Isolated VPS link-preview fetcher: NIP-59 request/reply with the preview
+    # Worker over the public relay; outbound only. Native bin.
+    "crates/nostr-bbs-preview-fetcher",
+
     # F26 / ADR-076 D5 — upstream `nostr` crate WASM/CF Workers compatibility
     # canary. Validates that the absorption path (Shape A) is viable on the
     # forum's specific build matrix before any nostr-core module deletion.
