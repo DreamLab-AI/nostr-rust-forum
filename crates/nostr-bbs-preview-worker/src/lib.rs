@@ -16,6 +16,7 @@
 //!   GET /stats            -- cache statistics (CF Cache API)
 //!   OPTIONS               -- CORS preflight
 
+mod federated;
 mod oembed;
 mod parse;
 mod ssrf;
@@ -283,15 +284,19 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
     }
 
     // SSRF check: say which rule refused (allow-list or internal address).
-    if let Some(refusal) = ssrf::refusal(&target_url) {
-        return json_response(
-            &ErrorResponse {
-                error: refusal.message().to_string(),
-            },
-            400,
-            env,
-        );
-    }
+    let via_peer = match ssrf::refusal(&target_url) {
+        Some(ssrf::Refusal::NotOnAllowList) if env.var("PREVIEW_FETCHER_PUBKEY").is_ok() => true,
+        Some(refusal) => {
+            return json_response(
+                &ErrorResponse {
+                    error: refusal.message().into(),
+                },
+                400,
+                env,
+            )
+        }
+        None => false,
+    };
 
     let is_twitter = oembed::is_twitter_url(&target_url);
 
@@ -315,7 +320,7 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
         }
     }
 
-    if is_twitter {
+    if is_twitter && !via_peer {
         match oembed::fetch_twitter_embed(&target_url).await {
             Ok(data) => {
                 let cache_payload = CachePayload::Twitter(data.clone());
@@ -334,7 +339,9 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
     } else {
         // A YouTube video's page sits behind a consent / bot check the SSRF
         // guard refuses; its oEmbed answer gives the same card.
-        let og = if oembed::is_youtube_video_url(&target_url) {
+        let og = if via_peer {
+            federated::fetch(env, &target_url).await
+        } else if oembed::is_youtube_video_url(&target_url) {
             oembed::fetch_youtube_card(&target_url).await
         } else {
             parse::fetch_open_graph_data(&target_url).await
