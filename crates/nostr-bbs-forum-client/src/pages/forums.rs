@@ -25,6 +25,13 @@ use crate::stores::zones::{load_zones, section_to_zone, Zone, ZoneVisibility};
 use crate::utils::section_url::{effective_section_tag, representative_channel};
 use crate::utils::zone_theme::{resolved_accent_hex, zone_tile_style};
 
+/// Whether to ask for a section's stats snapshot: never asked this page
+/// (`asked_at` is `None`), or its newest held post (`latest`, seconds; 0 for
+/// none) is newer than the one it was last asked at.
+fn should_ask_snapshot(asked_at: Option<u64>, latest: u64) -> bool {
+    asked_at.is_none_or(|at| latest > at)
+}
+
 /// Per-section post tallies projected into each category card.
 ///
 /// `total` is the existing "N posts" lifetime count; `unread` is the number of
@@ -34,6 +41,19 @@ use crate::utils::zone_theme::{resolved_accent_hex, zone_tile_style};
 pub struct SectionCounts {
     pub total: u32,
     pub unread: u32,
+    /// Topics with activity the reader has not seen, summed over the
+    /// section's channels whose section stats are known.
+    pub unread_topics: u32,
+    /// Channels in the section, and how many of them have section stats.
+    pub channels: u32,
+    pub with_stats: u32,
+}
+
+impl SectionCounts {
+    /// The section's unread topics, when every channel's stats are known.
+    pub fn known_unread_topics(&self) -> Option<u32> {
+        (self.channels > 0 && self.channels == self.with_stats).then_some(self.unread_topics)
+    }
 }
 
 // -- Zone -> section routing --------------------------------------------------
@@ -68,6 +88,7 @@ fn dismiss_welcome() {
 pub fn ForumsPage() -> impl IntoView {
     let store = use_channel_store();
     let read_store = use_read_positions();
+    let topic_read = crate::stores::topic_read::use_topic_read();
     let loading = store.loading;
     let auth = use_auth();
     let is_authed = auth.is_authenticated();
@@ -104,6 +125,48 @@ pub fn ForumsPage() -> impl IntoView {
         });
     }
 
+    // Section stats for every section listed, so each card can count its
+    // unread topics. Asked one at a time, once the relay has accepted AUTH
+    // (a gated zone's stats are refused before that); a signed-out reader
+    // has no read state to compare against, so nothing is asked. Asked
+    // again for a section only when a post newer than the one it was last
+    // asked at arrives: `asked` holds that time per channel, so a section
+    // whose request was refused or timed out is not asked again on every
+    // message, and no answer re-runs this.
+    {
+        let relay = expect_context::<crate::relay::RelayConnection>();
+        let asked = StoredValue::new(std::collections::HashMap::<String, u64>::new());
+        Effect::new(move |_| {
+            let chans = store.channels.get();
+            if !is_authed.get() || !relay.authenticated().get() {
+                return;
+            }
+            let wanted: Vec<String> = store.channel_messages.with(|msgs| {
+                let mut asked_now = asked.get_value();
+                let wanted = chans
+                    .iter()
+                    .filter(|ch| {
+                        let latest = msgs
+                            .get(&ch.id)
+                            .and_then(|v| crate::topics::latest_post(v))
+                            .map_or(0, |(_, at)| at);
+                        let due = should_ask_snapshot(asked_now.get(&ch.id).copied(), latest);
+                        if due {
+                            asked_now.insert(ch.id.clone(), latest);
+                        }
+                        due
+                    })
+                    .map(|ch| ch.id.clone())
+                    .collect();
+                asked.set_value(asked_now);
+                wanted
+            });
+            if !wanted.is_empty() {
+                store.request_section_snapshots(&relay, wanted);
+            }
+        });
+    }
+
     // Config-driven zone list, sourced once from `window.__ENV__.ZONE_CONFIG`
     // (falls back to the legacy 3-zone list). Stored in a StoredValue so the
     // render closures can clone it cheaply without re-parsing.
@@ -118,6 +181,7 @@ pub fn ForumsPage() -> impl IntoView {
         let chans = store.channels.get();
         let msgs = store.channel_messages.get();
         let read_ts = read_store.read_timestamps();
+        let subs = crate::stores::thread_subs::try_use_thread_subs();
         let zs = zones.get_value();
         let mut map = HashMap::<String, HashMap<String, SectionCounts>>::new();
         for ch in &chans {
@@ -143,9 +207,32 @@ pub fn ForumsPage() -> impl IntoView {
                 let entry = cats.entry(section).or_default();
                 entry.total += post_count;
                 entry.unread += unread_count;
+                // Unread topics, from the relay's stats for the whole
+                // section rather than the messages this session happens to
+                // hold: a section not opened for days still counts.
+                entry.channels += 1;
+                if let Some(stats) = store.section_snapshot(&ch.id) {
+                    entry.with_stats += 1;
+                    entry.unread_topics += crate::stores::topic_read::unseen_topics(
+                        subs.as_ref(),
+                        &topic_read,
+                        &stats,
+                    );
+                }
             }
         }
         map
+    });
+
+    // Unread topics across the sections whose cards show a count.
+    let unread_total = Memo::new(move |_| {
+        zone_categories.with(|zones| {
+            zones
+                .values()
+                .flat_map(|cats| cats.values())
+                .filter_map(|c| c.known_unread_topics())
+                .sum::<u32>()
+        })
     });
 
     // Live card labels (issue #44): when a section resolves to exactly one
@@ -224,6 +311,27 @@ pub fn ForumsPage() -> impl IntoView {
                 BreadcrumbItem::link("Home", "/"),
                 BreadcrumbItem::current("Forums"),
             ] />
+
+            // "Mark all read": moves the reader's floor to now, so every
+            // topic row and section chip clears at once. Shown only while
+            // something is unread.
+            <Show when=move || is_authed.get() && unread_total.get() != 0>
+                <div class="flex items-center justify-end gap-3 mb-4 text-sm">
+                    <span class="text-gray-400" data-unread-total="">
+                        {move || {
+                            let n = unread_total.get();
+                            format!("{n} unread topic{}", if n == 1 { "" } else { "s" })
+                        }}
+                    </span>
+                    <button
+                        type="button"
+                        class="px-3 py-1 rounded-lg border border-gray-600 text-gray-200 hover:text-white hover:border-amber-400/70 transition-colors"
+                        on:click=move |_| topic_read.mark_all_read()
+                    >
+                        "Mark all read"
+                    </button>
+                </div>
+            </Show>
 
             // Welcome card — shown once to new users
             <Show when=move || is_authed.get() && show_welcome.get()>
@@ -469,6 +577,7 @@ fn zone_tile(
                         icon="sparkle"
                         post_count=counts.total
                         unread_count=counts.unread
+                        unread_topics=counts.known_unread_topics()
                         accent_hex=accent_hex.clone()
                         zone_slug=zone_slug.clone()
                         zone_label=label.clone()
@@ -626,5 +735,32 @@ fn ZoneSkeleton() -> impl IntoView {
             </div>
             <div class="h-24 skeleton rounded-lg"></div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod snapshot_request_tests {
+    use super::{should_ask_snapshot, SectionCounts};
+
+    #[test]
+    fn a_section_is_asked_once_and_again_only_for_a_newer_post() {
+        assert!(should_ask_snapshot(None, 0), "first sight, no posts held");
+        assert!(!should_ask_snapshot(Some(0), 0), "refused: not asked again");
+        assert!(should_ask_snapshot(Some(0), 50), "its first post arrived");
+        assert!(!should_ask_snapshot(Some(50), 50));
+        assert!(!should_ask_snapshot(Some(50), 40), "older history loading");
+        assert!(should_ask_snapshot(Some(50), 51));
+    }
+
+    #[test]
+    fn a_section_s_count_is_known_only_with_every_channel_s_stats() {
+        let mut c = SectionCounts::default();
+        assert_eq!(c.known_unread_topics(), None, "no channels");
+        c.channels = 2;
+        c.with_stats = 1;
+        c.unread_topics = 3;
+        assert_eq!(c.known_unread_topics(), None, "one channel refused");
+        c.with_stats = 2;
+        assert_eq!(c.known_unread_topics(), Some(3));
     }
 }

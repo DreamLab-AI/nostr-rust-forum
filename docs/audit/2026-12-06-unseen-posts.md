@@ -27,3 +27,30 @@ flowchart LR
 A section visit can clear its activity count while individual thread titles stay bold. On the same browser origin the forum and retro UI share local topic marks. A separate browser profile has its own history. A never-opened topic opens on the last page under TP-6. Opening a page records progress through its newest post, including earlier pages. It does not measure scrolling or whether each post entered the viewport.
 
 Read marks have one-second resolution. A late-arriving post timestamped at or before the mark cannot be distinguished by that timestamp. The per-topic store retains 500 marks per account. Dropping an old mark makes its thread appear unseen again.
+
+## Amendment, 8 December 2026: floor, dot and unread-topic counts
+
+A member still could not tell read from unread. Three causes, each visible in the rules above: a topic with no mark counted as unseen whatever its age, so most titles were bold; the section chips counted only the messages a session had loaded and were cleared by a glance at the section; and bold ignored the followed-topic marker.
+
+```mermaid
+flowchart LR
+    stats[Relay section stats per section] --> latest[Latest activity per topic]
+    page[Thread page shown] --> mark[Topic mark]
+    followed[Followed topic marker, synced] --> later[Later of the two marks]
+    mark --> later
+    first[First load in this browser, less 14 days] --> floor[Account floor]
+    all[Mark all read] --> floor
+    latest --> unseen{Newer than mark and floor?}
+    later --> unseen
+    floor --> unseen
+    unseen --> dot[Dot and bold on the topic row]
+    unseen --> chip[N unread on section cards and index]
+```
+
+| Surface | Rule now |
+| --- | --- |
+| Topic row, forum and retro board | Unread when the latest activity is newer than both the later of the topic mark and the followed-topic marker, and the account's floor. The forum shows a dot before the title as well as bold. |
+| Forum index chip and zone section cards | "N unread": the number of topics in the section's relay statistics that are unread by the rule above. Asked one section at a time once the relay has accepted sign-in. Falls back to posts since the last section visit when the statistics are unavailable. |
+| Floor | One per account and browser, stored beside the marks. Set once to 14 days before the first load, never ahead of the device clock, moved to the present by "Mark all read". A signed-out reader's floor is the page load. |
+
+The section visit mark is still recorded and now only feeds the fallback. A mark dropped beyond the 500 kept no longer makes old history unseen: the floor covers it. The per-section statistics are a snapshot, refreshed when the index is opened and when a newer post for that section arrives, so a count can trail live activity by one request. Read state remains per browser, except the followed-topic marker.

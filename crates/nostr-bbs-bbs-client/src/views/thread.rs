@@ -714,11 +714,18 @@ fn TopicRow(
             .unwrap_or(false)
     });
     let topic_read = use_topic_read();
+    let row_subs = nostr_bbs_client_core::stores::thread_subs::try_use_thread_subs();
     let is_unread = Memo::new(move |_| {
         topic
             .try_with(|t| {
-                t.as_ref()
-                    .is_some_and(|t| topic_read.has_unseen(&t.id, t.last_activity))
+                t.as_ref().is_some_and(|t| {
+                    nostr_bbs_client_core::stores::topic_read::topic_unseen(
+                        row_subs.as_ref(),
+                        &topic_read,
+                        &t.id,
+                        t.last_activity,
+                    )
+                })
             })
             .unwrap_or(false)
     });

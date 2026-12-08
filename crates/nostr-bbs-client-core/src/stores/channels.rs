@@ -274,6 +274,14 @@ pub struct ChannelStore {
     /// Request generation per channel id, so an answer or timeout of an
     /// earlier request never settles a later one.
     section_stats_gen: StoredValue<HashMap<String, u64>>,
+    /// The newest section stats answered per channel id, kept across visits
+    /// (reactive): what an index page counts unread topics from. Fed by
+    /// every answer, a visit's or [`ChannelStore::request_section_snapshots`]'.
+    section_snapshots: RwSignal<HashMap<String, std::sync::Arc<SectionStats>>>,
+    /// Channels waiting for a snapshot, asked one at a time.
+    section_snapshot_queue: StoredValue<std::collections::VecDeque<String>>,
+    /// Whether the snapshot queue is being worked through.
+    section_snapshot_busy: StoredValue<bool>,
     /// The topics open as numbered pages ([`Self::open_topic_page`]): each
     /// one's request, shown page and live posts.
     topic_pages: topic_pages::TopicPages,
@@ -342,6 +350,9 @@ impl ChannelStore {
             inserted_hooks: StoredValue::new_local(Vec::new()),
             section_stats: RwSignal::new(HashMap::new()),
             section_stats_gen: StoredValue::new(HashMap::new()),
+            section_snapshots: RwSignal::new(HashMap::new()),
+            section_snapshot_queue: StoredValue::new(std::collections::VecDeque::new()),
+            section_snapshot_busy: StoredValue::new(false),
             topic_pages: topic_pages::TopicPages::new(),
         }
     }
@@ -1717,6 +1728,7 @@ impl ChannelStore {
             return;
         }
         if let Some(stats) = state.stats() {
+            self.keep_section_snapshot(stats.clone());
             let as_of = stats.as_of;
             let seeds = section_stats_totals(stats);
             let _ = self.totals.try_update(|m| {
@@ -1734,6 +1746,110 @@ impl ChannelStore {
             if let Some(slot) = m.get_mut(cid).filter(|s| !s.settled()) {
                 *slot = state;
             }
+        });
+    }
+
+    /// Keep `stats` as its channel's snapshot unless a newer answer is held.
+    fn keep_section_snapshot(&self, stats: std::sync::Arc<SectionStats>) {
+        let _ = self.section_snapshots.try_update(|m| {
+            if m.get(&stats.channel)
+                .is_none_or(|held| held.as_of <= stats.as_of)
+            {
+                m.insert(stats.channel.clone(), stats);
+            }
+        });
+    }
+
+    /// The newest section stats answered for channel `cid` this session,
+    /// from a visit to its list or from
+    /// [`Self::request_section_snapshots`]. Reactive.
+    pub fn section_snapshot(&self, cid: &str) -> Option<std::sync::Arc<SectionStats>> {
+        self.section_snapshots.with(|m| m.get(cid).cloned())
+    }
+
+    /// Ask the relay for a fresh section-stats snapshot of each of `cids`
+    /// (ADR-2038), one request at a time: the relay computes at most two
+    /// sections at once and refuses the rest, so an index page listing many
+    /// sections must not ask for them together. Channels already waiting
+    /// are not queued twice. Answers land in [`Self::section_snapshot`]; a
+    /// refusal, a timeout or a relay that does not advertise the request
+    /// leaves the snapshot held (if any) as it was. This is separate from a
+    /// visit's own request ([`Self::request_section_stats`]) and never
+    /// disturbs it. For sections in a gated zone call it once AUTH is
+    /// accepted.
+    pub fn request_section_snapshots(
+        &self,
+        relay: &RelayConnection,
+        cids: impl IntoIterator<Item = String>,
+    ) {
+        let queued = self
+            .section_snapshot_queue
+            .try_update_value(|q| {
+                for cid in cids {
+                    if !q.contains(&cid) {
+                        q.push_back(cid);
+                    }
+                }
+                !q.is_empty()
+            })
+            .unwrap_or(false);
+        if !queued || self.section_snapshot_busy.try_get_value().unwrap_or(true) {
+            return;
+        }
+        self.section_snapshot_busy.set_value(true);
+        let store = *self;
+        let relay = relay.clone();
+        leptos::task::spawn_local(async move {
+            let advertised = crate::relay::info::nip11()
+                .await
+                .is_ok_and(|doc| crate::topics::section_stats::advertised(&doc));
+            loop {
+                let next = store
+                    .section_snapshot_queue
+                    .try_update_value(|q| {
+                        // The channel being asked stays at the front
+                        // until it settles, so it is not queued again.
+                        if advertised {
+                            q.front().cloned()
+                        } else {
+                            q.clear();
+                            None
+                        }
+                    })
+                    .flatten();
+                let Some(cid) = next else { break };
+                let slot: Rc<RefCell<Option<Result<serde_json::Value, String>>>> =
+                    Rc::new(RefCell::new(None));
+                let answer = slot.clone();
+                let id = relay.section_stats(
+                    &cid,
+                    Rc::new(move |res| {
+                        *answer.borrow_mut() = Some(res);
+                    }),
+                );
+                let mut waited = 0;
+                while slot.borrow().is_none() && waited < SECTION_STATS_TIMEOUT_MS {
+                    snapshot_pause(SNAPSHOT_POLL_MS).await;
+                    waited += SNAPSHOT_POLL_MS;
+                }
+                let reply = slot.borrow_mut().take();
+                match reply {
+                    Some(res) => {
+                        if let SectionStatsState::Answered(stats) =
+                            SectionStatsState::from_answer(&cid, res)
+                        {
+                            store.keep_section_snapshot(stats);
+                        }
+                    }
+                    None => relay.cancel_section_stats(&id),
+                }
+                let _ = store.section_snapshot_queue.try_update_value(|q| {
+                    if q.front() == Some(&cid) {
+                        q.pop_front();
+                    }
+                });
+            }
+            let _ = store.section_snapshot_busy.try_set_value(false);
         });
     }
 
@@ -2838,6 +2954,19 @@ pub fn reply_topic(ev: &NostrEvent) -> Option<String> {
         return None;
     }
     nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase)
+}
+
+/// How often a queued snapshot request checks for its answer, milliseconds.
+const SNAPSHOT_POLL_MS: i32 = 40;
+
+/// Resolve after `ms` milliseconds.
+async fn snapshot_pause(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(win) = web_sys::window() {
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// The topic totals a section stats answer seeds (ADR-2038): for each topic

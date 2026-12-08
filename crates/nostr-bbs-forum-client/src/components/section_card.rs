@@ -51,7 +51,23 @@ pub fn SectionCard(
     // hours", which no amount of reading cleared.
     let last_read =
         crate::stores::read_position::use_read_positions().last_read_timestamp(channel_id.clone());
-    let is_recent = move || section_is_new(last_activity, last_read.get());
+    // With the relay's section stats known, the badge counts the topics
+    // holding activity the reader has not seen (by the same rule as a topic
+    // row's dot), so a glance at the section does not clear it and an
+    // unopened topic keeps it lit. Without them it falls back to the
+    // section's last visit.
+    let unread_topics = {
+        let store = crate::stores::channels::use_channel_store();
+        let topic_read = crate::stores::topic_read::use_topic_read();
+        let subs = crate::stores::thread_subs::try_use_thread_subs();
+        let cid = channel_id.clone();
+        Memo::new(move |_| {
+            store.section_snapshot(&cid).map(|stats| {
+                crate::stores::topic_read::unseen_topics(subs.as_ref(), &topic_read, &stats)
+            })
+        })
+    };
+    let badge = move || new_badge(unread_topics.get(), last_activity, last_read.get());
 
     let has_desc = !description.is_empty();
 
@@ -92,9 +108,9 @@ pub fn SectionCard(
                         <h3 class="font-semibold text-white za-group-hover-text truncate">
                             {name}
                         </h3>
-                        {move || is_recent().then(|| view! {
-                            <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded px-1.5 py-0.5">
-                                "New since last visit"
+                        {move || badge().map(|label| view! {
+                            <span data-unread-badge="" class="text-[10px] font-bold uppercase tracking-wider text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded px-1.5 py-0.5">
+                                {label}
                             </span>
                         })}
                     </div>
@@ -139,9 +155,28 @@ fn section_is_new(last_activity: u64, last_read: u64) -> bool {
     last_activity > 0 && last_activity > last_read
 }
 
+/// The card's badge text, if it shows one: "N unread" when the section's
+/// topic stats are known (`unread_topics`), else "New since last visit" by
+/// the section's read position.
+fn new_badge(unread_topics: Option<u32>, last_activity: u64, last_read: u64) -> Option<String> {
+    match unread_topics {
+        Some(0) => None,
+        Some(n) => Some(format!("{n} unread")),
+        None => section_is_new(last_activity, last_read).then(|| "New since last visit".into()),
+    }
+}
+
 #[cfg(test)]
 mod new_flag_tests {
-    use super::section_is_new;
+    use super::{new_badge, section_is_new};
+
+    #[test]
+    fn known_topic_stats_decide_the_badge_whatever_the_section_visit_says() {
+        assert_eq!(new_badge(Some(2), 100, 100), Some("2 unread".into()));
+        assert_eq!(new_badge(Some(0), 100, 0), None, "every topic read");
+        assert_eq!(new_badge(None, 100, 0), Some("New since last visit".into()));
+        assert_eq!(new_badge(None, 100, 100), None);
+    }
 
     #[test]
     fn new_clears_once_the_section_is_read() {
