@@ -182,6 +182,7 @@ pub fn ForumsPage() -> impl IntoView {
         let msgs = store.channel_messages.get();
         let read_ts = read_store.read_timestamps();
         let subs = crate::stores::thread_subs::try_use_thread_subs();
+        let read_floor = topic_read.floor();
         let zs = zones.get_value();
         let mut map = HashMap::<String, HashMap<String, SectionCounts>>::new();
         for ch in &chans {
@@ -198,7 +199,8 @@ pub fn ForumsPage() -> impl IntoView {
                 // A channel with no read position counts every message as unread
                 // (it has never been opened). Read timestamps are the kind-42
                 // `created_at` recorded by mark_read in the channel view.
-                let last_read = read_ts.get(&ch.id).copied().unwrap_or(0);
+                // "Mark all read" (the floor) clears these as well.
+                let last_read = read_ts.get(&ch.id).copied().unwrap_or(0).max(read_floor);
                 let unread_count = channel_msgs
                     .map(|v| crate::topics::unread_count(v, last_read))
                     .unwrap_or(0);
@@ -232,6 +234,16 @@ pub fn ForumsPage() -> impl IntoView {
                 .flat_map(|cats| cats.values())
                 .filter_map(|c| c.known_unread_topics())
                 .sum::<u32>()
+        })
+    });
+
+    // Whether any section card shows an unread chip of either kind.
+    let any_unread = Memo::new(move |_| {
+        zone_categories.with(|zones| {
+            zones
+                .values()
+                .flat_map(|cats| cats.values())
+                .any(|c| c.unread > 0 || c.known_unread_topics().is_some_and(|n| n > 0))
         })
     });
 
@@ -315,12 +327,16 @@ pub fn ForumsPage() -> impl IntoView {
             // "Mark all read": moves the reader's floor to now, so every
             // topic row and section chip clears at once. Shown only while
             // something is unread.
-            <Show when=move || is_authed.get() && unread_total.get() != 0>
+            <Show when=move || is_authed.get() && any_unread.get()>
                 <div class="flex items-center justify-end gap-3 mb-4 text-sm">
                     <span class="text-gray-400" data-unread-total="">
                         {move || {
                             let n = unread_total.get();
-                            format!("{n} unread topic{}", if n == 1 { "" } else { "s" })
+                            if n == 0 {
+                                "New posts since your last visit".to_string()
+                            } else {
+                                format!("{n} unread topic{}", if n == 1 { "" } else { "s" })
+                            }
                         }}
                     </span>
                     <button

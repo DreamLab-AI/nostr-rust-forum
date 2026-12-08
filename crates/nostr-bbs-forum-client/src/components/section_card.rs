@@ -67,7 +67,15 @@ pub fn SectionCard(
             })
         })
     };
-    let badge = move || new_badge(unread_topics.get(), last_activity, last_read.get());
+    // "Mark all read" (the floor) clears the last-visit signal too.
+    let floor_store = crate::stores::topic_read::use_topic_read();
+    let badge = move || {
+        new_badge(
+            unread_topics.get(),
+            last_activity,
+            last_read.get().max(floor_store.floor()),
+        )
+    };
 
     let has_desc = !description.is_empty();
 
@@ -156,13 +164,14 @@ fn section_is_new(last_activity: u64, last_read: u64) -> bool {
 }
 
 /// The card's badge text, if it shows one: "N unread" when the section's
-/// topic stats are known (`unread_topics`), else "New since last visit" by
-/// the section's read position.
+/// topic stats hold unread topics (`unread_topics`), else "New since last
+/// visit" by the section's read position.
 fn new_badge(unread_topics: Option<u32>, last_activity: u64, last_read: u64) -> Option<String> {
     match unread_topics {
-        Some(0) => None,
-        Some(n) => Some(format!("{n} unread")),
-        None => section_is_new(last_activity, last_read).then(|| "New since last visit".into()),
+        Some(n) if n > 0 => Some(format!("{n} unread")),
+        // No unread topic the relay lists (it lists only posts carrying the
+        // topic marker), or no stats: activity since the last visit shows.
+        _ => section_is_new(last_activity, last_read).then(|| "New since last visit".into()),
     }
 }
 
@@ -173,7 +182,12 @@ mod new_flag_tests {
     #[test]
     fn known_topic_stats_decide_the_badge_whatever_the_section_visit_says() {
         assert_eq!(new_badge(Some(2), 100, 100), Some("2 unread".into()));
-        assert_eq!(new_badge(Some(0), 100, 0), None, "every topic read");
+        assert_eq!(new_badge(Some(0), 100, 100), None, "every topic read");
+        assert_eq!(
+            new_badge(Some(0), 100, 0),
+            Some("New since last visit".into()),
+            "activity in a thread the relay does not list"
+        );
         assert_eq!(new_badge(None, 100, 0), Some("New since last visit".into()));
         assert_eq!(new_badge(None, 100, 100), None);
     }
