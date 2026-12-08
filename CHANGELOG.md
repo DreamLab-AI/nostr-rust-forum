@@ -18,6 +18,25 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Unread: a dot per topic, unread-topic counts per section, and a floor
+
+A member reported that unread state could not be trusted: the index chips missed sections not opened for days, and in a
+section the only signal was title weight, which marked nearly every topic. Four changes, all in the clients:
+
+- **A floor per account.** Everything at or before it counts as read in every topic. It is set once per browser to 14
+  days before the account's marks first load there, so a topic never opened in this browser is unread only for recent
+  activity, not for its whole history. "Mark all read" on the forum index moves it to the present.
+- **A dot on unread topic rows**, as well as the bold title, in the forum; the retro board's NEW follows the same rule.
+  Both now also honour a followed topic's read marker, so a followed topic read on another device no longer shows unread.
+- **Section chips count unread topics from the relay.** The forum index and a zone's section cards ask the relay's section
+  stats ([ADR-2038](docs/adr/ADR-2038-one-request-returns-a-section-s-topic-stats.md)) for each section, one request at a
+  time, and show "N unread": topics whose latest activity is newer than the reader's mark and floor. A section not loaded
+  this session is counted, a glance at a section no longer clears its chip, and reading a topic lowers the count. Where
+  the stats are unavailable (signed out, an older relay, a refusal) the chips fall back to posts since the last section visit.
+- Read state is still kept per browser. Carrying it between devices is the next change.
+
+The model is described in [`docs/audit/2026-12-06-unseen-posts.md`](docs/audit/2026-12-06-unseen-posts.md).
+
 ### Emoji picker: the full set, searchable, fetched on demand
 
 The composer and the reaction bar share one emoji picker: their quick row first, then recently used, the member's own

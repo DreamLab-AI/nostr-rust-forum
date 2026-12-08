@@ -29,12 +29,27 @@
 //! topic ids and times, never titles or content; they stay on the device at
 //! sign-out, as the channel read positions do.
 //!
+//! ## The floor
+//!
+//! Each account also has one **floor** (seconds): everything at or before
+//! it counts as read, in every topic. It is set once, the first time the
+//! account's marks load in this browser, to [`FLOOR_LOOKBACK_SECS`] before
+//! that moment, so a topic the reader never opened here is unseen only when
+//! it has activity from the last fortnight or later, not for its whole
+//! history. "Mark all read" ([`TopicReadStore::mark_all_read`]) moves it to
+//! the present. Like a mark it never moves backwards and never runs ahead
+//! of this device's clock. It is stored under
+//! `nostrbbs:topic_read_floor:v1:<pubkey>`; a signed-out reader's floor is
+//! the moment the page loaded, so nothing already posted shows as unseen
+//! to someone with no history to compare against.
+//!
 //! Provide once at the app root with [`provide_topic_read`], after the auth
 //! store, then read it anywhere with [`use_topic_read`].
 
 use leptos::prelude::*;
 
 use crate::stores::thread_subs::ThreadSubsStore;
+use crate::topics::section_stats::SectionStats;
 
 /// Prefix of the per-account localStorage key; the signed-in pubkey (hex) is
 /// appended.
@@ -44,6 +59,35 @@ pub const STORAGE_KEY_PREFIX: &str = "nostrbbs:topic_read:v1:";
 /// is dropped (that topic then reopens on its last page). About 80 bytes
 /// each, so the stored entry stays near 40 KiB at most.
 pub const MAX_MARKS: usize = 500;
+
+/// Prefix of the per-account localStorage key of the floor; the signed-in
+/// pubkey (hex) is appended.
+pub const FLOOR_KEY_PREFIX: &str = "nostrbbs:topic_read_floor:v1:";
+
+/// How far before its first load in a browser an account's floor is set:
+/// activity older than this in a topic never opened here counts as read.
+pub const FLOOR_LOOKBACK_SECS: u64 = 14 * 86_400;
+
+/// The localStorage key of `owner`'s floor.
+pub fn floor_key(owner: &str) -> String {
+    format!("{FLOOR_KEY_PREFIX}{owner}")
+}
+
+/// The floor to use given what is stored (`None`: first load in this
+/// browser) and this device's clock: the stored one, never ahead of `now`,
+/// else [`FLOOR_LOOKBACK_SECS`] before `now`.
+pub fn floor_from_stored(stored: Option<u64>, now: u64) -> u64 {
+    match stored {
+        Some(at) => at.min(now),
+        None => now.saturating_sub(FLOOR_LOOKBACK_SECS),
+    }
+}
+
+/// Whether activity at `latest` is unseen given the topic's read `mark` (if
+/// any) and the account's `floor`: it is newer than both.
+pub fn is_unseen(latest: u64, mark: Option<u64>, floor: u64) -> bool {
+    latest > mark.unwrap_or(0).max(floor)
+}
 
 /// The localStorage key of `owner`'s marks.
 pub fn storage_key(owner: &str) -> String {
@@ -155,6 +199,8 @@ impl TopicMarks {
 struct Owned {
     owner: Option<String>,
     marks: TopicMarks,
+    /// Everything at or before this counts as read (see the module docs).
+    floor: u64,
 }
 
 /// Reactive per-topic read marks, provided via context
@@ -169,7 +215,12 @@ impl TopicReadStore {
     /// an account is set ([`provide_topic_read`] does that).
     fn new() -> Self {
         Self {
-            owned: RwSignal::new(Owned::default()),
+            // Signed out until an account is set: the floor is the moment
+            // the store was made, so nothing already posted is unseen.
+            owned: RwSignal::new(Owned {
+                floor: now_secs(),
+                ..Owned::default()
+            }),
         }
     }
 
@@ -180,10 +231,37 @@ impl TopicReadStore {
         self.owned.with(|o| o.marks.read_at(root))
     }
 
-    /// Whether this account has seen the latest activity on this device.
-    /// Section visits and subscription markers from other devices do not advance it.
+    /// The account's floor (seconds): everything at or before it counts as
+    /// read. Reactive.
+    pub fn floor(&self) -> u64 {
+        self.owned.with(|o| o.floor)
+    }
+
+    /// Whether topic `root` has activity (`latest`, seconds) newer than both
+    /// its mark in this store and the floor. A followed topic's marker from
+    /// another device is not consulted here; a view that has the
+    /// subscriptions store calls [`topic_unseen`] instead. Reactive.
     pub fn has_unseen(&self, root: &str, latest: u64) -> bool {
-        self.read_at(root).is_none_or(|mark| latest > mark)
+        self.owned
+            .with(|o| is_unseen(latest, o.marks.read_at(root), o.floor))
+    }
+
+    /// Count everything posted up to now as read, in every topic: the floor
+    /// moves to this device's clock. Marks are kept (they still say where a
+    /// topic reopens).
+    pub fn mark_all_read(&self) {
+        let now = now_secs();
+        let mut moved = false;
+        self.owned.maybe_update(|o| {
+            moved = now > o.floor;
+            if moved {
+                o.floor = now;
+            }
+            moved
+        });
+        if moved {
+            self.persist_floor();
+        }
     }
 
     /// Record that the reader has been shown topic `root` up to `upto`
@@ -216,11 +294,55 @@ impl TopicReadStore {
         if self.owned.with_untracked(|o| o.owner == owner) {
             return;
         }
-        let marks = owner
-            .as_deref()
-            .map(|pk| load(pk, now_secs()))
-            .unwrap_or_default();
-        self.owned.set(Owned { owner, marks });
+        let now = now_secs();
+        let marks = owner.as_deref().map(|pk| load(pk, now)).unwrap_or_default();
+        // A signed-out reader has no history: nothing already posted is
+        // unseen. An account's first load here stores its floor.
+        let floor = match owner.as_deref() {
+            Some(pk) => {
+                let stored = load_floor(pk);
+                let floor = floor_from_stored(stored, now);
+                if stored.is_none() {
+                    store_floor(pk, floor);
+                }
+                floor
+            }
+            None => now,
+        };
+        self.owned.set(Owned {
+            owner,
+            marks,
+            floor,
+        });
+    }
+
+    /// Another tab moved the floor: take the later one.
+    fn reload_floor(&self) {
+        let Some(owner) = self.owned.with_untracked(|o| o.owner.clone()) else {
+            return;
+        };
+        let Some(stored) = load_floor(&owner) else {
+            return;
+        };
+        let stored = stored.min(now_secs());
+        self.owned.maybe_update(|o| {
+            let moved = stored > o.floor;
+            if moved {
+                o.floor = stored;
+            }
+            moved
+        });
+    }
+
+    /// Write the current account's floor, never below what another tab has
+    /// stored since.
+    fn persist_floor(&self) {
+        let Some(owner) = self.owned.with_untracked(|o| o.owner.clone()) else {
+            return;
+        };
+        self.reload_floor();
+        let floor = self.owned.with_untracked(|o| o.floor);
+        store_floor(&owner, floor);
     }
 
     /// Another tab wrote: take its later marks.
@@ -263,6 +385,50 @@ pub fn read_mark_for(
             .copied()
     });
     later_mark(followed, topic_read.read_at(root))
+}
+
+/// Whether topic `root` has activity (`latest`, seconds) the reader has not
+/// seen: newer than its read mark from either source ([`read_mark_for`], so
+/// a followed topic read on another device counts) and than the account's
+/// floor. This is what a topic row's unread marker shows. Reactive.
+pub fn topic_unseen(
+    subs: Option<&ThreadSubsStore>,
+    topic_read: &TopicReadStore,
+    root: &str,
+    latest: u64,
+) -> bool {
+    is_unseen(
+        latest,
+        read_mark_for(subs, topic_read, root),
+        topic_read.floor(),
+    )
+}
+
+/// How many topics of a section-stats answer have activity the reader has
+/// not seen, by the same rule as [`topic_unseen`]. A sealed root is looked
+/// up under both its stored id and its original, as rows may be listed
+/// under either. A topic whose last activity the relay could not determine
+/// is judged by its creation time. Reactive.
+pub fn unseen_topics(
+    subs: Option<&ThreadSubsStore>,
+    topic_read: &TopicReadStore,
+    stats: &SectionStats,
+) -> u32 {
+    let floor = topic_read.floor();
+    stats
+        .topics
+        .iter()
+        .filter(|t| {
+            let latest = t.last_at.unwrap_or(t.created_at);
+            let mark = later_mark(
+                read_mark_for(subs, topic_read, &t.id),
+                t.original
+                    .as_deref()
+                    .and_then(|o| read_mark_for(subs, topic_read, o)),
+            );
+            is_unseen(latest, mark, floor)
+        })
+        .count() as u32
 }
 
 /// The later of two optional marks.
@@ -329,6 +495,32 @@ fn store(owner: &str, marks: &TopicMarks) {
     let _ = (owner, marks);
 }
 
+/// `owner`'s stored floor; `None` when absent, unreadable, or when there is
+/// no storage to read.
+fn load_floor(owner: &str) -> Option<u64> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        local_storage()
+            .and_then(|s| s.get_item(&floor_key(owner)).ok().flatten())
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = owner;
+        None
+    }
+}
+
+/// Write `owner`'s floor; kept in memory only when there is no storage.
+fn store_floor(owner: &str, floor: u64) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(&floor_key(owner), &floor.to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (owner, floor);
+}
+
 // -- Context ------------------------------------------------------------------
 
 /// Provide the per-topic read marks and keep them on the signed-in
@@ -344,6 +536,9 @@ pub fn provide_topic_read() -> TopicReadStore {
     // current owner's).
     crate::utils::on_cross_tab_storage_prefix_write(STORAGE_KEY_PREFIX, move || {
         store.reload();
+    });
+    crate::utils::on_cross_tab_storage_prefix_write(FLOOR_KEY_PREFIX, move || {
+        store.reload_floor();
     });
     store
 }
@@ -368,17 +563,107 @@ mod tests {
     #[test]
     fn unseen_tracks_the_page_shown_to_this_account_and_browser() {
         Owner::new().with(|| {
+            // Recent activity: after the account's floor, before now.
+            let t = now_secs() - 3_600;
             let store = TopicReadStore::new();
             store.switch_owner(Some("alice".into()));
             let other_browser = TopicReadStore::new();
-            assert!(store.has_unseen("a", 100));
-            store.mark("a", 100);
-            assert!(!store.has_unseen("a", 100));
-            assert!(store.has_unseen("a", 101), "later page or new reply");
-            assert!(store.has_unseen("b", 99), "unopened sibling");
-            assert!(other_browser.has_unseen("a", 100));
+            other_browser.switch_owner(Some("alice".into()));
+            assert!(store.has_unseen("a", t));
+            store.mark("a", t);
+            assert!(!store.has_unseen("a", t));
+            assert!(store.has_unseen("a", t + 1), "later page or new reply");
+            assert!(store.has_unseen("b", t - 1), "unopened sibling");
+            assert!(other_browser.has_unseen("a", t));
             store.switch_owner(Some("bob".into()));
-            assert!(store.has_unseen("a", 100));
+            assert!(store.has_unseen("a", t));
+        });
+    }
+
+    #[test]
+    fn activity_at_or_before_the_floor_is_read_in_every_topic() {
+        assert!(
+            is_unseen(101, None, 100),
+            "never opened, newer than the floor"
+        );
+        assert!(!is_unseen(100, None, 100), "never opened, at the floor");
+        assert!(!is_unseen(50, None, 100), "old history is not unseen");
+        assert!(is_unseen(201, Some(200), 100), "a reply since the mark");
+        assert!(!is_unseen(200, Some(200), 100));
+        assert!(!is_unseen(150, Some(120), 160), "the floor passed the mark");
+    }
+
+    #[test]
+    fn a_first_load_sets_the_floor_a_fortnight_back_and_a_stored_one_is_kept() {
+        assert_eq!(floor_from_stored(None, NOW), NOW - FLOOR_LOOKBACK_SECS);
+        assert_eq!(floor_from_stored(None, 5), 0, "a clock near zero");
+        assert_eq!(floor_from_stored(Some(NOW - 9), NOW), NOW - 9);
+        assert_eq!(
+            floor_from_stored(Some(NOW + 99), NOW),
+            NOW,
+            "written by a fast clock: never ahead of this device"
+        );
+    }
+
+    #[test]
+    fn mark_all_read_moves_the_floor_to_now_and_never_back() {
+        Owner::new().with(|| {
+            let store = TopicReadStore::new();
+            store.switch_owner(Some("alice".into()));
+            let t = now_secs() - 3_600;
+            let before = store.floor();
+            assert!(before <= now_secs() - FLOOR_LOOKBACK_SECS);
+            assert!(store.has_unseen("a", t));
+            store.mark_all_read();
+            assert!(store.floor() > t && store.floor() <= now_secs());
+            assert!(!store.has_unseen("a", t), "everything so far is read");
+            assert!(!store.has_unseen("never-opened", t));
+            let moved = store.floor();
+            store.mark_all_read();
+            assert!(store.floor() >= moved);
+        });
+    }
+
+    #[test]
+    fn a_signed_out_reader_has_nothing_unseen_from_before_the_page_loaded() {
+        Owner::new().with(|| {
+            let never_signed_in = TopicReadStore::new();
+            never_signed_in.switch_owner(None);
+            assert!(!never_signed_in.has_unseen("a", now_secs() - 60));
+            let store = TopicReadStore::new();
+            store.switch_owner(Some("alice".into()));
+            store.switch_owner(None);
+            assert!(!store.has_unseen("a", now_secs() - 60));
+        });
+    }
+
+    #[test]
+    fn a_section_s_unseen_topics_follow_marks_from_either_id_and_the_floor() {
+        Owner::new().with(|| {
+            let t = now_secs() - 3_600;
+            let old = now_secs() - FLOOR_LOOKBACK_SECS - 86_400;
+            let payload = serde_json::json!({
+                "channel": "c", "as_of": t, "truncated": false,
+                "fields": ["id", "created_at", "last_at", "last_pubkey", "replies", "original"],
+                "topics": [
+                    ["read", t - 50, t, null, 3, null],
+                    ["behind", t - 50, t, null, 3, null],
+                    ["never", t - 50, t, null, 0, null],
+                    ["ancient", old - 5, old, null, 9, null],
+                    ["envelope", t - 50, t, null, 1, "original"],
+                    ["nolast", t - 50, null, null, null, null],
+                ],
+            });
+            let stats = SectionStats::parse(&payload).unwrap();
+            let store = TopicReadStore::new();
+            store.switch_owner(Some("alice".into()));
+            store.mark("read", t);
+            store.mark("behind", t - 10);
+            store.mark("original", t);
+            // behind, never and nolast; not read, ancient or the sealed one.
+            assert_eq!(unseen_topics(None, &store, &stats), 3);
+            store.mark_all_read();
+            assert_eq!(unseen_topics(None, &store, &stats), 0);
         });
     }
 
@@ -469,6 +754,8 @@ mod tests {
 
     #[test]
     fn storage_keys_are_per_account() {
+        assert_eq!(floor_key("ab"), "nostrbbs:topic_read_floor:v1:ab");
+        assert!(!floor_key("ab").starts_with(STORAGE_KEY_PREFIX));
         assert_eq!(storage_key("ab"), "nostrbbs:topic_read:v1:ab");
         assert_ne!(storage_key("ab"), storage_key("cd"));
     }

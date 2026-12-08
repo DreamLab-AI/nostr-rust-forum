@@ -183,6 +183,9 @@ const LAST_BY_PILL_CLASS: &str = "flex items-center gap-1 min-w-0 shrink-[100] o
 /// reverse, does not change the row's height.
 const TITLE_CLASS: &str = "text-white group-hover:text-amber-400 \
      transition-colors line-clamp-2 min-h-[3rem] sm:line-clamp-1 sm:min-h-0";
+/// The unread dot before a title: amber, level with the first line's text.
+const UNREAD_DOT_CLASS: &str =
+    "inline-block w-2 h-2 mr-2 rounded-full bg-amber-400 align-middle flex-shrink-0";
 /// `• {time} ago` inside the byline, on a phone only (from `sm` the time is
 /// in the right-hand column).
 const BYLINE_ACTIVITY_CLASS: &str = "flex-shrink-0 whitespace-nowrap sm:hidden";
@@ -250,11 +253,22 @@ fn TopicRow(
                 .unwrap_or_default()
         })
     };
+    // Unread: activity newer than the reader's mark for this topic (their
+    // own, or a followed topic's marker from another device) and than their
+    // floor. Shown as a dot before the title as well as its weight, so it
+    // does not rest on telling bold from regular.
     let read = crate::stores::topic_read::use_topic_read();
+    let subs = crate::stores::thread_subs::try_use_thread_subs();
     let unseen = Memo::new(move |_| {
         topic.with(|t| {
-            t.as_ref()
-                .is_some_and(|t| read.has_unseen(&t.id, t.last_activity))
+            t.as_ref().is_some_and(|t| {
+                crate::stores::topic_read::topic_unseen(
+                    subs.as_ref(),
+                    &read,
+                    &t.id,
+                    t.last_activity,
+                )
+            })
         })
     });
     let title = field(|t| topic_title(&t.content));
@@ -298,6 +312,12 @@ fn TopicRow(
                 <div class=LEFT_COLUMN_CLASS>
                     <h3 class=TITLE_CLASS class:font-bold=move || unseen.get() class:font-normal=move || !unseen.get()>
                         <A href=href attr:class="no-underline text-inherit after:absolute after:inset-0 after:rounded-lg">
+                            <span
+                                class=UNREAD_DOT_CLASS
+                                class:hidden=move || !unseen.get()
+                                data-unread-dot=""
+                                aria-hidden="true"
+                            ></span>
                             {move || title.try_get().unwrap_or_default()}
                             <span class="sr-only">{move || if unseen.get() { ", unseen posts" } else { "" }}</span>
                         </A>

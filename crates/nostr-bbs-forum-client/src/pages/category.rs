@@ -161,6 +161,18 @@ pub fn CategoryPage() -> impl IntoView {
         sections_for_zone(&chans, &category_slug(), &zones)
     });
 
+    // Section stats for this zone's sections, so each card can say whether
+    // it holds unread topics: asked one at a time, once AUTH is accepted.
+    // A signed-out reader has no read state, so nothing is asked.
+    Effect::new(move |_| {
+        let cids: Vec<String> =
+            zone_sections.with(|secs| secs.iter().map(|s| s.id.clone()).collect());
+        let authed = relay_for_totals.with_value(|r| r.authenticated().get());
+        if is_authed.get() && authed {
+            relay_for_totals.with_value(|r| store.request_section_snapshots(r, cids));
+        }
+    });
+
     // Loading until a section shows up, the relay's channel-list EOSE says
     // there are none, or the deadline passes. Not `store.loading`: that clears
     // on the first EOSE, which before NIP-42 AUTH is an anonymous answer
