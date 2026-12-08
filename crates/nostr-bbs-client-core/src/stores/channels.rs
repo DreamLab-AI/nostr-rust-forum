@@ -1803,6 +1803,8 @@ impl ChannelStore {
             let advertised = crate::relay::info::nip11()
                 .await
                 .is_ok_and(|doc| crate::topics::section_stats::advertised(&doc));
+            // Times each channel has been asked in this run.
+            let mut attempts: HashMap<String, u32> = HashMap::new();
             loop {
                 let next = store
                     .section_snapshot_queue
@@ -1833,21 +1835,36 @@ impl ChannelStore {
                     waited += SNAPSHOT_POLL_MS;
                 }
                 let reply = slot.borrow_mut().take();
-                match reply {
-                    Some(res) => {
-                        if let SectionStatsState::Answered(stats) =
-                            SectionStatsState::from_answer(&cid, res)
-                        {
-                            store.keep_section_snapshot(stats);
-                        }
+                let outcome = match reply {
+                    Some(res) => SectionStatsState::from_answer(&cid, res),
+                    None => {
+                        relay.cancel_section_stats(&id);
+                        SectionStatsState::Failed("timeout".into())
                     }
-                    None => relay.cancel_section_stats(&id),
+                };
+                let asked = attempts.entry(cid.clone()).or_insert(0);
+                *asked += 1;
+                // A timeout or a "busy"/rate refusal is worth another try
+                // (a page load is when the relay is busiest); "not readable"
+                // and the like are final.
+                let again = match &outcome {
+                    SectionStatsState::Failed(why) => snapshot_retry(why, *asked),
+                    _ => false,
+                };
+                if let SectionStatsState::Answered(stats) = outcome {
+                    store.keep_section_snapshot(stats);
                 }
                 let _ = store.section_snapshot_queue.try_update_value(|q| {
                     if q.front() == Some(&cid) {
                         q.pop_front();
                     }
+                    if again && !q.contains(&cid) {
+                        q.push_back(cid.clone());
+                    }
                 });
+                if again {
+                    snapshot_pause(SNAPSHOT_RETRY_PAUSE_MS).await;
+                }
             }
             let _ = store.section_snapshot_busy.try_set_value(false);
         });
@@ -2954,6 +2971,22 @@ pub fn reply_topic(ev: &NostrEvent) -> Option<String> {
         return None;
     }
     nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase)
+}
+
+/// How many times one run asks for a channel's snapshot before giving up.
+const SNAPSHOT_ATTEMPTS: u32 = 3;
+
+/// The pause before a refused or timed-out snapshot is asked again,
+/// milliseconds.
+const SNAPSHOT_RETRY_PAUSE_MS: i32 = 3_000;
+
+/// Whether a snapshot request that failed with `why` on its `asked`th try
+/// is asked again: a timeout, or the relay's "try again" and rate refusals,
+/// up to [`SNAPSHOT_ATTEMPTS`]. Any other refusal (not readable, sign-in
+/// needed, invalid, malformed) is final.
+fn snapshot_retry(why: &str, asked: u32) -> bool {
+    asked < SNAPSHOT_ATTEMPTS
+        && (why == "timeout" || why.starts_with("rate-limited") || why.starts_with("error:"))
 }
 
 /// How often a queued snapshot request checks for its answer, milliseconds.
@@ -4486,6 +4519,26 @@ mod tests {
         let json = serde_json::to_value(pinned.cache_form()).unwrap();
         assert_eq!(json["section"], "open-agents");
         assert_eq!(json["section_tag"], "open-agents");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_retry_tests {
+    use super::{snapshot_retry, SNAPSHOT_ATTEMPTS};
+
+    #[test]
+    fn a_busy_relay_or_a_timeout_is_asked_again_and_a_final_refusal_is_not() {
+        assert!(snapshot_retry("timeout", 1));
+        assert!(snapshot_retry("rate-limited: slow down", 1));
+        assert!(snapshot_retry(
+            "error: section stats unavailable, try again",
+            2
+        ));
+        assert!(!snapshot_retry("timeout", SNAPSHOT_ATTEMPTS), "gives up");
+        assert!(!snapshot_retry("restricted: section not readable", 1));
+        assert!(!snapshot_retry("auth-required: x", 1));
+        assert!(!snapshot_retry("malformed answer", 1));
+        assert!(!snapshot_retry("not advertised", 1));
     }
 }
 

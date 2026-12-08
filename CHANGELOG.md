@@ -33,6 +33,10 @@ section the only signal was title weight, which marked nearly every topic. Four 
   time, and show "N unread": topics whose latest activity is newer than the reader's mark and floor. A section not loaded
   this session is counted, a glance at a section no longer clears its chip, and reading a topic lowers the count. Where
   the stats are unavailable (signed out, an older relay, a refusal) the chips fall back to posts since the last section visit.
+- The relay's section stats list only posts carrying the topic marker, so a reply to an older, unmarked thread is not in
+  the count. A section card therefore still shows "N since last visit" (or "New since last visit") when no listed topic is
+  unread but posts have arrived since the reader's last visit; "Mark all read" clears that too. A stats request that times
+  out or is refused as busy or rate-limited is asked again, up to three times.
 - Read state is still kept per browser. Carrying it between devices is the next change.
 
 The model is described in [`docs/audit/2026-12-06-unseen-posts.md`](docs/audit/2026-12-06-unseen-posts.md).

@@ -287,19 +287,22 @@ fn WatermarkIcon(icon: &'static str) -> impl IntoView {
 }
 
 /// The unread chip's label and its accessible description, or `None` when
-/// there is nothing unread. With the section's topic stats known
-/// (`unread_topics`) it counts topics with unseen activity; otherwise it
-/// falls back to posts newer than the section's last visit.
+/// there is nothing unread. With unread topics in the section's stats
+/// (`unread_topics`) it counts them; otherwise it shows posts newer than
+/// the section's last visit, if any.
 fn unread_chip(unread_posts: u32, unread_topics: Option<u32>) -> Option<(String, String)> {
     let plural = |n: u32| if n == 1 { "" } else { "s" };
     match unread_topics {
-        Some(0) => None,
-        Some(n) => Some((
+        Some(n) if n > 0 => Some((
             format!("{n} unread"),
             format!("{n} topic{} with unread posts", plural(n)),
         )),
-        None if unread_posts == 0 => None,
-        None => Some((
+        // No unread topic the relay lists, or no stats: posts since the
+        // last visit still show. The relay lists only posts carrying the
+        // topic marker, so a reply to an older, unmarked thread is seen
+        // here and nowhere else.
+        _ if unread_posts == 0 => None,
+        _ => Some((
             format!("{unread_posts} since last visit"),
             format!(
                 "{unread_posts} new post{} since your last section visit",
@@ -315,7 +318,19 @@ mod unread_chip_tests {
 
     #[test]
     fn known_topic_stats_replace_the_post_count() {
-        assert_eq!(unread_chip(40, Some(0)), None, "all topics read");
+        assert_eq!(unread_chip(0, Some(0)), None, "all topics read");
+        assert_eq!(
+            unread_chip(2, Some(0)),
+            Some((
+                "2 since last visit".into(),
+                "2 new posts since your last section visit".into()
+            )),
+            "posts in threads the relay does not list"
+        );
+        assert_eq!(
+            unread_chip(40, Some(3)).map(|c| c.0),
+            Some("3 unread".into())
+        );
         assert_eq!(
             unread_chip(0, Some(1)),
             Some(("1 unread".into(), "1 topic with unread posts".into()))

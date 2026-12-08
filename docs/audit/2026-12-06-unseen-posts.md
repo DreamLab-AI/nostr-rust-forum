@@ -54,3 +54,5 @@ flowchart LR
 | Floor | One per account and browser, stored beside the marks. Set once to 14 days before the first load, never ahead of the device clock, moved to the present by "Mark all read". A signed-out reader's floor is the page load. |
 
 The section visit mark is still recorded and now only feeds the fallback. A mark dropped beyond the 500 kept no longer makes old history unseen: the floor covers it. The per-section statistics are a snapshot, refreshed when the index is opened and when a newer post for that section arrives, so a count can trail live activity by one request. Read state remains per browser, except the followed-topic marker.
+
+The relay's statistics list only posts that carry the topic marker. Older threads without it are topics on the board but are absent from the count, so a section card keeps the last-visit signal ("N since last visit") whenever no listed topic is unread and posts have arrived since the reader's last section visit or floor. A statistics request that times out or is refused as busy or rate-limited is repeated up to three times, three seconds apart; other refusals are final.
