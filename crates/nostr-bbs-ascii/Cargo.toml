@@ -1,10 +1,13 @@
 [package]
 name = "nostr-bbs-ascii"
-version = "1.0.0-beta.10"
+version = "1.0.0-beta.11"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
+documentation = "https://docs.rs/nostr-bbs-ascii"
+readme = "README.md"
 description = "On-theme ASCII-art image rendering for the nostr-bbs retro client (wasm-safe; phosphor-level HTML)"
 keywords = ["nostr", "bbs", "ascii", "ascii-art", "image"]
 categories = ["multimedia::images", "web-programming"]
@@ -18,3 +21,7 @@ decode = ["dep:image"]
 
 [dependencies]
 image = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+# Document the `decode` API (render_bytes, AsciiError, the budgets) as well.
+all-features = true

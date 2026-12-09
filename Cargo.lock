@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-ascii"
-version = "1.0.0-beta.10"
+version = "1.0.0-beta.11"
 dependencies = [
  "image",
 ]
