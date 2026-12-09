@@ -25,7 +25,7 @@ use crate::stratum::files::{
 };
 use crate::stratum::join::{JoinFlow, JoinStage, Next, Planned};
 use crate::stratum::membership::{
-    from_operation, from_operation_refusal, from_pod_probe, Membership,
+    from_operation, from_operation_refusal, from_pod_probe, Membership, Probe,
 };
 use crate::stratum::{
     admission, configured_node, fetch_notice, signed_fetch, sleep_ms, take_pending_invitation,
@@ -218,7 +218,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
         let node = node.get_value();
         state.set(CardState::Checking);
         spawn_local(async move {
-            let membership = if use_operation || has_marker(&node, &pk) {
+            let ask_operation = |node: StratumNode, signer: Rc<dyn Signer>| async move {
                 let url = admission::AdmissionRoute::Operation.url(&node);
                 match send(
                     &node,
@@ -243,6 +243,9 @@ pub fn PrivateStorageCard() -> impl IntoView {
                     Ok(reply) => from_operation_refusal(&reply),
                     Err(failure) => Membership::Trouble(failure.describe()),
                 }
+            };
+            let membership = if use_operation || has_marker(&node, &pk) {
+                ask_operation(node.clone(), signer.clone()).await
             } else {
                 let root = PodPath::pod_root(&me);
                 let url = StratumUrl::for_path(&node, &root);
@@ -253,7 +256,11 @@ pub fn PrivateStorageCard() -> impl IntoView {
                         listing.set(Some(listing_from_reply(node.origin(), &root, reply)));
                     }
                 }
-                from_pod_probe(&result)
+                match from_pod_probe(&result) {
+                    Probe::Decided(membership) => membership,
+                    // No membership, or redeemed and still reserved.
+                    Probe::AskOperation => ask_operation(node.clone(), signer.clone()).await,
+                }
             };
             if membership == Membership::Member && has_marker(&node, &pk) {
                 set_marker(&node, &pk, false);

@@ -27,10 +27,18 @@ use super::reply::{Failure, Reply};
 use super::{StratumRequest, StratumUrl, WritePrecondition};
 
 /// How many times the flow asks again by itself while the node provisions.
-pub const MAX_AUTO_POLLS: u32 = 5;
+pub const MAX_AUTO_POLLS: u32 = 10;
 
 /// The waits before each automatic asking, in milliseconds.
-pub const POLL_DELAYS_MS: [u32; MAX_AUTO_POLLS as usize] = [1000, 2000, 4000, 8000, 15_000];
+///
+/// The node's own client starts at 250 ms and doubles to 2 s; ten askings
+/// cover about sixteen seconds of provisioning before the member is asked.
+pub const POLL_DELAYS_MS: [u32; MAX_AUTO_POLLS as usize] =
+    [250, 500, 1000, 2000, 2000, 2000, 2000, 2000, 2000, 2000];
+
+/// The longest `Retry-After` honoured while polling, in seconds; a longer one
+/// stops the flow for the member to check again.
+pub const MAX_RETRY_AFTER_SECS: u64 = 30;
 
 /// How many times a profile-card read refused while the gate catches up
 /// with a new member is retried.
@@ -229,6 +237,18 @@ impl JoinFlow {
         let refusal = reply.refusal();
         if refusal.is("suspended") {
             return self.stop(JoinStage::Refused, refusal.describe());
+        }
+        // `operation` and `confirm` share one node-wide bucket: wait as told
+        // and ask again, within the same bound as the polling.
+        if reply.status == 429 {
+            let wait = refusal.retry_after.unwrap_or(2);
+            if wait <= MAX_RETRY_AFTER_SECS && self.polls < MAX_AUTO_POLLS {
+                self.polls += 1;
+                let planned = self.plan_operation();
+                let delay_ms = u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX);
+                return self.send_after(delay_ms, planned);
+            }
+            return self.stop(JoinStage::Stalled, refusal.describe());
         }
         if !matches!(reply.status, 403 | 404) {
             return self.stop(JoinStage::Stalled, refusal.describe());
@@ -667,7 +687,7 @@ mod tests {
 
         let next = flow.on_reply(Step::Redeem, membership(ME, "reserved"));
         assert!(
-            matches!(next, Next::SendAfter { delay_ms: 1000, .. }),
+            matches!(next, Next::SendAfter { delay_ms: 250, .. }),
             "{next:?}"
         );
         assert_eq!(step(&next), Step::Operation);
@@ -809,6 +829,27 @@ mod tests {
         let next = flow.check_again();
         let next2 = flow.on_reply(sent(&next).step, membership(ME, "provisioned"));
         assert_eq!(step(&next2), Step::ReadCard);
+    }
+
+    #[test]
+    fn a_busy_node_is_asked_again_after_its_retry_after() {
+        let (mut flow, _) = start(true);
+        let mut busy = refused(429, "too_many_requests");
+        if let Ok(r) = busy.as_mut() {
+            r.retry_after = Some("3".into());
+        }
+        let next = flow.on_reply(Step::Operation, busy.clone());
+        assert!(
+            matches!(next, Next::SendAfter { delay_ms: 3000, .. }),
+            "{next:?}"
+        );
+        assert_eq!(step(&next), Step::Operation);
+        // A wait longer than the bound stops for the member instead.
+        if let Ok(r) = busy.as_mut() {
+            r.retry_after = Some("120".into());
+        }
+        let next = flow.on_reply(Step::Operation, busy);
+        assert_eq!(stopped(&next).0, JoinStage::Stalled);
     }
 
     #[test]

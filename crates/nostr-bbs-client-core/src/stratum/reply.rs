@@ -161,6 +161,7 @@ impl Refusal {
             }
             "invitations_disabled" => "The node is not accepting invitations at the moment.",
             "capacity_exhausted" => "The node is full. Ask its operator to make room.",
+            "no_capacity" => "The node has no free membership slots left to invite into.",
             "pod_data_present" | "workspace_present" => {
                 "The node still holds data from an earlier membership of this key. Its operator \
                  must clear it first."
@@ -264,6 +265,8 @@ mod tests {
             (503, "pod_unavailable", "temporarily unavailable"),
             (403, "invitation_refused", "did not accept"),
             (403, "invitations_disabled", "not accepting invitations"),
+            (409, "no_capacity", "no free membership slots"),
+            (429, "too_many_requests", "busy"),
             (409, "capacity_exhausted", "full"),
             (409, "pod_data_present", "earlier membership"),
             (409, "workspace_present", "earlier membership"),

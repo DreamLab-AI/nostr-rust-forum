@@ -210,6 +210,16 @@ pub async fn authorization(
     Ok(format!("Nostr {token}"))
 }
 
+/// The response fields the transport reads. Each is CORS-safelisted or in
+/// the gate's `Access-Control-Expose-Headers`, so a page on another origin
+/// can read it (pinned by a test).
+pub const READ_RESPONSE_HEADERS: [&str; 4] = [CONTENT_TYPE, CONTENT_LENGTH, ETAG, RETRY_AFTER];
+
+const CONTENT_TYPE: &str = "Content-Type";
+const CONTENT_LENGTH: &str = "Content-Length";
+const ETAG: &str = "ETag";
+const RETRY_AFTER: &str = "Retry-After";
+
 /// The largest answer body read for a [`Budget::Quick`] request: 1 MiB.
 pub const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
@@ -440,9 +450,9 @@ mod browser {
     ) -> Result<Reply, JsValue> {
         let headers = resp.headers();
         let get = |name: &str| headers.get(name).ok().flatten();
-        let content_type = get("Content-Type");
-        let etag = get("ETag");
-        let retry_after = get("Retry-After");
+        let content_type = get(CONTENT_TYPE);
+        let etag = get(ETAG);
+        let retry_after = get(RETRY_AFTER);
         let mut reply = Reply {
             status: resp.status(),
             body: Vec::new(),
@@ -454,7 +464,7 @@ mod browser {
         let Some(stream) = resp.body() else {
             return Ok(reply);
         };
-        if transport::declared_too_large(get("Content-Length").as_deref(), max_body) {
+        if transport::declared_too_large(get(CONTENT_LENGTH).as_deref(), max_body) {
             reply.truncated = true;
             let _ = stream.cancel();
             controller.abort();
@@ -727,6 +737,88 @@ mod tests {
             StratumUrl::for_path(&node(), &file).as_str(),
             format!("https://stratum.example/pods/{OWNER}/notes/2026-12_v1.0~draft.txt")
         );
+    }
+
+    /// The gate's preflight `Access-Control-Allow-Headers` (Stratum
+    /// 0.1.0-alpha.14 forum tier, D2): a request header outside it fails
+    /// every preflight.
+    const GATE_ALLOWED_REQUEST_HEADERS: [&str; 6] = [
+        "Accept",
+        "Authorization",
+        "Content-Type",
+        "If-Match",
+        "If-None-Match",
+        "Range",
+    ];
+
+    /// What a cross-origin page can read: the CORS-safelisted response
+    /// headers plus the gate's `Access-Control-Expose-Headers`.
+    const READABLE_RESPONSE_HEADERS: [&str; 22] = [
+        "Cache-Control",
+        "Content-Language",
+        "Content-Length",
+        "Content-Type",
+        "Expires",
+        "Last-Modified",
+        "Pragma",
+        "ETag",
+        "Location",
+        "Link",
+        "WAC-Allow",
+        "Allow",
+        "Accept-Patch",
+        "Accept-Post",
+        "Accept-Put",
+        "Content-Range",
+        "Accept-Ranges",
+        "Retry-After",
+        "WWW-Authenticate",
+        "MS-Author-Via",
+        "Updates-Via",
+        "Vary",
+    ];
+
+    #[test]
+    fn every_request_header_sent_is_one_the_gate_allows() {
+        let requests = [
+            StratumRequest::Get {
+                accept: "*/*".into(),
+            },
+            StratumRequest::Head,
+            StratumRequest::Delete,
+            StratumRequest::Put {
+                body: Vec::new(),
+                content_type: "text/plain".into(),
+                precondition: WritePrecondition::CreateOnly,
+            },
+            StratumRequest::Put {
+                body: Vec::new(),
+                content_type: "text/plain".into(),
+                precondition: WritePrecondition::Replace("\"v\"".into()),
+            },
+            StratumRequest::PostJson { body: Vec::new() },
+        ];
+        for request in requests {
+            let mut names: Vec<&str> = request.headers().iter().map(|(n, _)| *n).collect();
+            names.push("Authorization");
+            for name in names {
+                assert!(
+                    GATE_ALLOWED_REQUEST_HEADERS.contains(&name),
+                    "{name} would fail the preflight"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_response_header_read_is_readable_cross_origin() {
+        // The fields `read_reply` reads, and nothing else (`Date` is not).
+        for name in READ_RESPONSE_HEADERS {
+            assert!(
+                READABLE_RESPONSE_HEADERS.contains(&name),
+                "{name} is not readable by a page on another origin"
+            );
+        }
     }
 
     #[test]

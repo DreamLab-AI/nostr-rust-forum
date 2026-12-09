@@ -3,10 +3,12 @@
 //! The routine check is a signed `GET` of the member's own pod root. It draws
 //! from the gate's per-member pod bucket, and the gate decides it on the
 //! directory before the signature is verified: 2xx for an `active` member or
-//! a `provisioned` owner on their own pod, 403 `suspended`, and 403 for
-//! anyone else. `GET /api/v1/admission/operation` is the only call that
-//! tells `provisioned` from `active`, but its rate bucket is node-wide, so it
-//! is used only while a join is in progress or when the member asks.
+//! a `provisioned` owner on their own pod, 403 `suspended`, and 403
+//! `forbidden` for anyone else. A redeemed but still `reserved` key is not in
+//! the gate's directory, so it gets the same 403 `forbidden` as a key with no
+//! membership; only `GET /api/v1/admission/operation` tells the two apart.
+//! That route's rate bucket is node-wide, so it is asked only after such a
+//! 403, during a join, or when the member asks.
 
 use stratum_node_core::MemberState;
 
@@ -29,23 +31,31 @@ pub enum Membership {
     Trouble(String),
 }
 
+/// What the pod-root probe settles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// The probe decides the state.
+    Decided(Membership),
+    /// 403 `forbidden`: no membership, or one redeemed but still `reserved`.
+    /// Ask `GET /api/v1/admission/operation` to tell them apart.
+    AskOperation,
+}
+
 /// Reads the answer to the signed `GET` of the member's own pod root.
-pub fn from_pod_probe(result: &Result<Reply, Failure>) -> Membership {
+pub fn from_pod_probe(result: &Result<Reply, Failure>) -> Probe {
     let reply = match result {
         Ok(reply) => reply,
-        Err(failure) => return Membership::Trouble(failure.describe()),
+        Err(failure) => return Probe::Decided(Membership::Trouble(failure.describe())),
     };
     if reply.is_success() {
-        return Membership::Member;
+        return Probe::Decided(Membership::Member);
     }
     let refusal = reply.refusal();
     match reply.status {
-        403 if refusal.is("suspended") => Membership::Suspended,
-        403 => Membership::NotMember,
-        // The gate admitted this key, but the pod server has no pod root:
-        // provisioning has not finished.
-        404 => Membership::Unfinished,
-        _ => Membership::Trouble(refusal.describe()),
+        403 if refusal.is("suspended") => Probe::Decided(Membership::Suspended),
+        403 => Probe::AskOperation,
+        // A member's own pod root never answers 404 at the gate.
+        _ => Probe::Decided(Membership::Trouble(refusal.describe())),
     }
 }
 
@@ -93,23 +103,33 @@ mod tests {
 
     #[test]
     fn the_pod_probe_maps_every_gate_answer() {
-        assert_eq!(from_pod_probe(&reply(200, None)), Membership::Member);
+        assert_eq!(
+            from_pod_probe(&reply(200, None)),
+            Probe::Decided(Membership::Member)
+        );
         assert_eq!(
             from_pod_probe(&reply(403, Some("suspended"))),
-            Membership::Suspended
+            Probe::Decided(Membership::Suspended)
         );
+        // No membership, or redeemed and still reserved: the gate answers
+        // both alike, so only the operation route can tell.
         assert_eq!(
             from_pod_probe(&reply(403, Some("forbidden"))),
-            Membership::NotMember
+            Probe::AskOperation
         );
-        assert_eq!(from_pod_probe(&reply(404, None)), Membership::Unfinished);
+        assert!(matches!(
+            from_pod_probe(&reply(404, Some("not_found"))),
+            Probe::Decided(Membership::Trouble(_))
+        ));
         for (status, code, needle) in [
             (401, "unauthorized", "clock"),
             (429, "rate_limited", "busy"),
             (503, "gate_unavailable", "temporarily unavailable"),
         ] {
             match from_pod_probe(&reply(status, Some(code))) {
-                Membership::Trouble(text) => assert!(text.contains(needle), "{code}: {text}"),
+                Probe::Decided(Membership::Trouble(text)) => {
+                    assert!(text.contains(needle), "{code}: {text}")
+                }
                 other => panic!("{code}: {other:?}"),
             }
         }
@@ -124,7 +144,7 @@ mod tests {
         ] {
             assert_eq!(
                 from_pod_probe(&Err(failure.clone())),
-                Membership::Trouble(failure.describe())
+                Probe::Decided(Membership::Trouble(failure.describe()))
             );
         }
     }
