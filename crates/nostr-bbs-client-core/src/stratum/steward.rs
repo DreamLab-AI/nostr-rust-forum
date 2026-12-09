@@ -132,9 +132,10 @@ struct IssueRequest<'a> {
     expires_in: Option<u64>,
 }
 
-/// The node's `IssueResponse`.
+/// The node's `IssueResponse`. Unknown fields are ignored, as Stratum's own
+/// CLI ignores them: a node upgraded apart from the forum may add one, and
+/// [`check_issued`] checks every field the forum relies on.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct IssueResponse {
     invitation: InvitationId,
     subject: DidNostr,
@@ -647,6 +648,26 @@ mod tests {
                 "{status} {code} clears the operation id"
             );
         }
+    }
+
+    #[test]
+    fn a_newer_nodes_extra_answer_fields_are_ignored() {
+        // The node is upgraded apart from the forum. A field it adds to the
+        // 201 must not turn an issued invitation into an unreadable answer;
+        // a retry would only return the same stored body. Stratum's own
+        // CLI reads the answer the same way.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&answer(MEMBER, NODE_HEX, ORIGIN, None)).expect("json");
+        value["issued_by"] = serde_json::json!("did:nostr:steward");
+        let body = serde_json::to_vec(&value).expect("json");
+        let issued = check_issued(&body, &node(), &did(MEMBER)).expect("read");
+        assert_eq!(issued.invitation.to_string(), INVITATION);
+        // The request carries only the node's fields: it refuses others.
+        let op = operation_id_for(&did(MEMBER), 1_765_000_000);
+        let request: serde_json::Value =
+            serde_json::from_slice(&issue_body(&did(NODE_HEX), &op, &did(MEMBER), None))
+                .expect("json");
+        assert_eq!(request.as_object().expect("object").len(), 3);
     }
 
     #[test]
