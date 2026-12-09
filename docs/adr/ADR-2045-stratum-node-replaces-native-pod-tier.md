@@ -86,7 +86,8 @@ on the base above:
 - `cargo test -p nostr-bbs-client-core --test stratum_verifier`: tokens from the forum's signer path verify
   under `stratum_node_core::verify_request` (published crate, `=0.1.0-alpha.13`) for GET, PUT, an empty PUT and
   POST; a payload on GET, a trailing-slash difference, a wrong method, a tampered body and a token 61 s old are
-  refused; two identical requests in one second have distinct event ids; every `pod_url` parses as a gate
+  refused; two identical requests in one second have distinct event ids; every URL production builds
+  (`StratumUrl::for_path` over a `PodPath`, covering every character the pod grammar admits) parses as a gate
   `PodPath` and is unchanged by a WHATWG URL parser. Removing the nonce tag fails two of these tests.
 - `cargo test -p nostr-bbs-config`: `[stratum]` absent or empty is off; both or neither; each non-canonical
   origin and DID is refused with the rule it breaks; unknown keys are refused; a leftover `[native_pod]` loads.
@@ -100,8 +101,11 @@ on the base above:
   mapped to member states; a sentence for each gate and controller refusal code; listings confined to direct
   children in the member's pod; previews of text and raster images only; files-only delete. The join tests were
   run red against a stub before the transitions were written.
+- `cargo test -p nostr-bbs-client-core --lib stratum::transport` and `-p nostr-bbs-config --test forum_env_cli`:
+  the transport's decisions (an answer is read only if it came, unredirected, from the signed URL; a streamed body
+  is cut and the request aborted at the limit) and the `forum-env` projection of `[stratum]`.
 - Not done: anything in a browser. The `URL.href` round trip (guarded at runtime in `signed_fetch`), NIP-07
-  signing, the `no-cors` reachability probe (which reports "answers but refused this site", covering both an
+  signing, redirect handling (`redirect: "manual"`), the streamed body reader, the `no-cors` reachability probe (which reports "answers but refused this site", covering both an
   unlisted origin and a gate still without a member directory, since neither answer carries CORS fields),
   preflights and the card itself have not run; a two-origin browser
   test against a local Stratum node needs the gate's cross-origin support (`node.browser_origins`).
