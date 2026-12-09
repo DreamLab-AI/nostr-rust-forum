@@ -53,6 +53,9 @@ pub struct ForumConfig {
     /// NIP-05 resolution policy (JSS Phase 1; ADR-086).
     #[serde(default)]
     pub nip05: Nip05,
+    /// Optional Stratum node providing private member storage (ADR-2045).
+    #[serde(default)]
+    pub stratum: Option<Stratum>,
     /// Pod creation / provisioning policy (JSS Phase 1).
     #[serde(default)]
     pub provision: Provision,
@@ -576,6 +579,59 @@ pub struct Nip05 {
     /// fetch is `${pod_base_url}/.well-known/nostr.json?name=<local>`.
     #[serde(default)]
     pub pod_base_url: Option<String>,
+}
+
+/// `[stratum]` — an optional Stratum node providing private member storage
+/// (ADR-2045).
+///
+/// When set, signed-in members can see and join their private pod on this
+/// node. The forum holds no credential for the node: every request is signed
+/// in the member's browser. Presence means enabled; the node itself decides
+/// membership, so there is no cohort list.
+///
+/// Both fields are set or neither is: an empty `[stratum]` table is the same
+/// as no table. [`node`](Self::node) applies the rules on
+/// [`StratumNode`](crate::stratum::StratumNode), and its result is projected
+/// to the forum client's `window.__ENV__` as `STRATUM_ORIGIN` and
+/// `STRATUM_NODE` with [`StratumNode::env_vars`](crate::stratum::StratumNode::env_vars).
+///
+/// # Example
+///
+/// ```
+/// use nostr_bbs_config::schema::Stratum;
+///
+/// let hex = "ab".repeat(32);
+/// let section: Stratum = toml::from_str(&format!(
+///     "origin = \"https://stratum.example\"\nnode = \"did:nostr:{hex}\"\n"
+/// ))?;
+/// let node = section.node()?.ok_or("both fields are set")?;
+/// assert_eq!(node.env_vars()[0], ("STRATUM_ORIGIN", "https://stratum.example"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stratum {
+    /// Canonical origin of the node's gate, e.g. `https://stratum.example`:
+    /// `https`, no path and no trailing slash.
+    #[serde(default)]
+    pub origin: String,
+    /// The node's `did:nostr:<64 lowercase hex>` identity.
+    #[serde(default)]
+    pub node: String,
+}
+
+impl Stratum {
+    /// The validated node, or `None` when neither field is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StratumError`](crate::stratum::StratumError) when exactly
+    /// one field is set or a set field breaks its rules.
+    pub fn node(
+        &self,
+    ) -> Result<Option<crate::stratum::StratumNode>, crate::stratum::StratumError> {
+        crate::stratum::StratumNode::from_parts(Some(&self.origin), Some(&self.node))
+    }
 }
 
 fn bool_true() -> bool {

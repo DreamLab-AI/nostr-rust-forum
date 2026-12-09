@@ -46,6 +46,7 @@ See [`src/schema.rs`](src/schema.rs) for the canonical schema. Major sections:
 | `[custody]`    | operator tier (tier-1 .. tier-4 per ADR-079)                   |
 | `[governance]` | Agent Control Surface settings: agent registry mode, default rate limit, governance API path |
 | `[nip05]`      | NIP-05 resolver mode, pod base URL, fallback timeout, CORS (ADR-086) |
+| `[stratum]`    | Optional Stratum node for private member storage: canonical `https` origin and `did:nostr` node identity, both or neither (ADR-2045) |
 
 ## Validation
 
@@ -59,6 +60,7 @@ See [`src/schema.rs`](src/schema.rs) for the canonical schema. Major sections:
 - `moderation.kinds_lo <= kinds_hi`
 - `mesh.mode` ∈ `{"standalone", "federated"}`
 - `custody.operator` ∈ `{"tier-1", ..., "tier-4"}`
+- `[stratum]`, when either key is set: both keys set; `origin` a canonical `https://` origin (lowercase host, optional non-default port, no path, query, fragment or trailing slash); `node` `did:nostr:` plus 64 lowercase hex; unknown keys refused
 
 ## License
 
