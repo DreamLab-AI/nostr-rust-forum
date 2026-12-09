@@ -902,6 +902,9 @@ fn UsersTab() -> impl IntoView {
                         on_delete_user=DeleteCb::new(on_delete_user.clone())
                     />
                 </Show>
+                // Stratum steward invitations (ADR-2045): renders nothing
+                // unless a node is configured and lists this key as a steward.
+                <crate::components::steward_invite::StewardInvitePanel />
             </div>
         </div>
     }

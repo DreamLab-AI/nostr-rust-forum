@@ -26,7 +26,7 @@
 
 pub use nostr_bbs_config::stratum::StratumNode;
 use nostr_bbs_config::stratum::{NODE_ENV_KEY, ORIGIN_ENV_KEY};
-pub use stratum_node_core::{InvitationId, PodPath};
+pub use stratum_node_core::{InvitationId, OperationId, PodPath};
 pub mod admission;
 pub mod files;
 pub mod join;

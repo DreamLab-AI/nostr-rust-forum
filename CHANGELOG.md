@@ -28,7 +28,7 @@ relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision f
 - **Auth worker:** `POST /api/native-pod/provision` and its handler are deleted; the route now falls through to 404. The
   `NATIVE_POD_URL` var and the `NATIVE_POD_ADMIN_KEY` secret are no longer read. Operators can delete both after
   deploying this worker.
-- **Forum client:** the native pod probe and card on `/pods` and the admin "Provision Native Pod" panel are deleted, as is
+- **Forum client:** the native pod probe and card on `/pod` and the admin "Provision Native Pod" panel are deleted, as is
   the `?tab=nativepods` alias. The Workers pod tier, its git probe and `GitPanel` are unchanged.
 - **`nostr-bbs-config` (breaking):** `ForumConfig::native_pod` and `schema::NativePod` are removed. A leftover
   `[native_pod]` table in `forum.toml` is still accepted and ignored, pinned by a test, so a deployment can repin before
@@ -42,7 +42,7 @@ relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision f
 ### Private storage card and in-app join on a Stratum node (ADR-2045, proposed)
 
 When `window.__ENV__` names a node (`STRATUM_ORIGIN`, `STRATUM_NODE`), signed-in members see a "Private storage" card
-on `/pods`. Without the pair nothing is shown. Requests go from the browser straight to the node, signed by the member's
+on `/pod`. Without the pair nothing is shown. Requests go from the browser straight to the node, signed by the member's
 own key; the node must list the forum's origin in its browser origins before any of this works.
 
 - **Membership:** a signed `GET` of the member's own pod root. Unreachable, origin not allowed, timed out, clock and

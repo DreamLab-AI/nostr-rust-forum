@@ -421,14 +421,14 @@ mod tests {
     #[test]
     fn the_forum_link_carries_the_invitation_in_the_fragment() {
         let id: InvitationId = INVITATION.parse().expect("valid");
-        let link = forum_join_link("https://forum.example/community/pods", &id);
+        let link = forum_join_link("https://forum.example/community/pod", &id);
         assert_eq!(
             link,
-            format!("https://forum.example/community/pods#stratum-join={INVITATION}")
+            format!("https://forum.example/community/pod#stratum-join={INVITATION}")
         );
         // Any fragment on the page URL is replaced, never kept beside it.
         assert_eq!(
-            forum_join_link("https://forum.example/community/pods#x", &id),
+            forum_join_link("https://forum.example/community/pod#x", &id),
             link
         );
         // The member's card finds it there.
