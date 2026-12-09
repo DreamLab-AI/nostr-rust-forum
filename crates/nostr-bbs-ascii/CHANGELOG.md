@@ -24,8 +24,10 @@ added documentation.
   SVG, empty input) now return `AsciiError::NotAnImage`. In 1.0.0-beta.10 they
   returned `AsciiError::Decode`, which now means a supported format whose
   bytes are corrupt or truncated.
-- All three `Display` messages changed: "not an image (or an unsupported
-  format)", "corrupt or truncated image" and "image too large to render".
+- The `Display` messages changed: `Decode` now reads "corrupt or truncated
+  image" (was "unsupported or corrupt image") and `TooLarge` reads "image too
+  large to render" (was "image exceeds maximum pixel budget"). The new
+  `NotAnImage` reads "not an image (or an unsupported format)".
 
 ### Changed
 
