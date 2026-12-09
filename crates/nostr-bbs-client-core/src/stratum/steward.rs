@@ -238,6 +238,30 @@ pub fn check_issued(
     })
 }
 
+/// Whether the next attempt at the same member keeps this attempt's
+/// operation id, after an issue that did not end with a usable invitation.
+///
+/// Keep it whenever the node may have issued: a retry with the same id gets
+/// the stored answer, while a new id would issue a second invitation, which
+/// holds a second capacity slot until it expires (the node does not refuse a
+/// second invitation for a subject). Clear it only after a refusal that
+/// wrote nothing.
+pub fn keep_operation_after(result: &Result<Reply, Failure>) -> bool {
+    match result {
+        Err(_) => true,
+        // The node refused before writing: every 4xx but a busy window
+        // (signature, steward, body, subject, capacity, an operation id that
+        // clashes), and a runner that is still starting.
+        Ok(reply) if reply.status == 429 => true,
+        Ok(reply) if (400..500).contains(&reply.status) => false,
+        Ok(reply) if reply.status == 503 && reply.refusal().is("runner_unavailable") => false,
+        // A success not used (it named something else), a gateway that lost
+        // the controller's answer (502, 504), a controller failure (500),
+        // any other 503, or anything unexpected: the outcome is unknown.
+        Ok(_) => true,
+    }
+}
+
 /// A sentence for a refused issue. Each refusal the node gives on this route
 /// has its own.
 ///
@@ -576,6 +600,53 @@ mod tests {
             check_issued(b"{}", &node(), &did(MEMBER)),
             Err(IssueProblem::Unreadable)
         );
+    }
+
+    #[test]
+    fn the_operation_id_is_kept_whenever_the_node_may_have_issued() {
+        // Unknown outcome: the node may have written the invitation.
+        for (status, code) in [
+            (502, Some("bad_gateway")),
+            (504, Some("gateway_timeout")),
+            (500, Some("internal_error")),
+            (429, Some("too_many_requests")),
+            (201, None),
+            (200, None),
+            (503, Some("gate_unavailable")),
+            (503, None),
+        ] {
+            assert!(
+                keep_operation_after(&Ok(reply(status, code, ""))),
+                "{status} {code:?} keeps the operation id"
+            );
+        }
+        for failure in [Failure::Unreachable, Failure::TimedOut] {
+            assert!(
+                keep_operation_after(&Err(failure)),
+                "a lost answer keeps it"
+            );
+        }
+        // Definite refusals, with nothing written: a new attempt.
+        for (status, code) in [
+            (400, "bad_request"),
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (403, "self_invitation"),
+            (403, "invitations_disabled"),
+            (403, "app_forbidden"),
+            (409, "subject_removed"),
+            (409, "subject_is_member"),
+            (409, "no_capacity"),
+            (409, "workspace_present"),
+            (409, "conflict"),
+            (413, "payload_too_large"),
+            (503, "runner_unavailable"),
+        ] {
+            assert!(
+                !keep_operation_after(&Ok(reply(status, Some(code), ""))),
+                "{status} {code} clears the operation id"
+            );
+        }
     }
 
     #[test]

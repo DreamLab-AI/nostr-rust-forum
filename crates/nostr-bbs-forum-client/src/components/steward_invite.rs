@@ -20,8 +20,9 @@ use crate::dm::{provide_dm_store, use_dm_store, DMStore};
 use crate::relay::RelayConnection;
 use crate::stratum::admission::{check_notice, member_did};
 use crate::stratum::steward::{
-    check_issued, forum_join_link, invitation_message, issue_body, issue_refusal, operation_id_for,
-    probe_body, probe_outcome, steward_url, Issued, StewardStatus,
+    check_issued, forum_join_link, invitation_message, issue_body, issue_refusal,
+    keep_operation_after, operation_id_for, probe_body, probe_outcome, steward_url, Issued,
+    StewardStatus,
 };
 use crate::stratum::{
     configured_node, fetch_notice, signed_fetch, Budget, OperationId, StratumNode, StratumRequest,
@@ -153,6 +154,13 @@ pub fn StewardInvitePanel() -> impl IntoView {
             let body = issue_body(&notice.node, &operation_id, &subject, None);
             let request = StratumRequest::PostJson { body };
             let result = send(&node, &signer, &request).await;
+            // Kept whenever the node may have issued (a lost answer, 500,
+            // 502, 504, most 503s, a 429), so trying again returns the same
+            // invitation instead of a second one holding another slot.
+            let keep = keep_operation_after(&result);
+            if !keep {
+                attempt.set(None);
+            }
             let next = match result {
                 Ok(reply) if reply.status == 201 || reply.is_success() => {
                     match check_issued(&reply.body, &node, &subject) {
@@ -168,18 +176,14 @@ pub fn StewardInvitePanel() -> impl IntoView {
                         Err(problem) => Panel::Refused(problem.to_string()),
                     }
                 }
-                // After a 429 the operation id is kept and the next click
-                // signs a new event for it (fresh time and nonce in
-                // `signed_fetch`), so identical bytes are never resent.
-                Ok(reply) => {
-                    if reply.status != 429 {
-                        attempt.set(None);
-                    }
-                    Panel::Refused(issue_refusal(&reply))
-                }
-                // The answer may be lost after the node issued: the same
-                // operation id is kept, so trying again returns the same
-                // invitation rather than a second one.
+                // With the operation id kept, the next click signs a new
+                // event for it (fresh time and nonce in `signed_fetch`), so
+                // identical bytes are never resent.
+                Ok(reply) if keep && reply.status >= 500 => Panel::Refused(format!(
+                    "{} Trying again returns the same invitation if one was issued.",
+                    issue_refusal(&reply)
+                )),
+                Ok(reply) => Panel::Refused(issue_refusal(&reply)),
                 Err(failure) => Panel::Refused(format!(
                     "{} Trying again returns the same invitation if one was issued.",
                     failure.describe()
