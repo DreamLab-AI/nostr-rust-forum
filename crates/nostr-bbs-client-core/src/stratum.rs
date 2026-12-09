@@ -12,8 +12,9 @@
 //! - [`node_from_env`] rebuilds the configured [`StratumNode`] from
 //!   `window.__ENV__` with the same rules `forum.toml` is validated with, so a
 //!   malformed value turns the feature off instead of failing every request.
-//! - [`pod_url`] builds a [`StratumUrl`] from characters that need no
-//!   percent-encoding, so the browser sends the exact string that was signed.
+//! - [`StratumUrl::for_path`] builds a URL from a `PodPath`, whose grammar
+//!   admits only characters that need no percent-encoding, so the browser
+//!   sends the exact string that was signed.
 //! - [`StratumRequest`] carries a body only on `PUT` and `POST`, so a bodiless
 //!   `POST` (which some browsers send with `Content-Length: 0`, and which the
 //!   gate then requires a `payload` for) cannot be expressed.
@@ -37,12 +38,6 @@ use nostr_bbs_core::signer::Signer;
 
 use crate::auth::nip98::{sign_nip98_token, Nip98ClientError};
 pub use reply::{Failure, Reply};
-
-/// The path prefix of every pod on a Stratum node.
-const PODS_PREFIX: &str = "/pods/";
-
-/// Length of a pod owner's x-only public key, in hex digits.
-const OWNER_HEX_LEN: usize = 64;
 
 /// Rebuilds the configured node from runtime config entries.
 ///
@@ -101,71 +96,6 @@ impl std::fmt::Display for StratumUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-/// Why [`pod_url`] refused its input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
-#[non_exhaustive]
-pub enum PodUrlError {
-    /// The owner is not 64 lowercase hexadecimal digits.
-    #[error("the pod owner must be 64 lowercase hex digits")]
-    Owner,
-    /// The path has an empty segment: a leading slash, or `//`.
-    #[error("the pod path must not start with '/' or contain '//'")]
-    EmptySegment,
-    /// The path has a `.` or `..` segment.
-    #[error("the pod path must not contain '.' or '..' segments")]
-    DotSegment,
-    /// The path has a character outside `A-Z a-z 0-9 - . _ ~ /`.
-    #[error("pod names may use only letters, digits, '-', '.', '_' and '~'")]
-    Character,
-}
-
-/// The URL of `path` inside the pod of `owner_hex` on `node`:
-/// `<origin>/pods/<owner_hex>/<path>`.
-///
-/// `owner_hex` is the member's x-only public key as 64 lowercase hex digits;
-/// uppercase is refused rather than folded, because the gate refuses it. `path`
-/// is relative to the pod root: empty for the root itself, a trailing `/` for a
-/// container. Each segment uses only `A-Z a-z 0-9 - . _ ~`, the gate's pod
-/// grammar, which no URL parser re-encodes.
-///
-/// # Errors
-///
-/// Returns the [`PodUrlError`] naming the first rule the input breaks.
-pub fn pod_url(node: &StratumNode, owner_hex: &str, path: &str) -> Result<StratumUrl, PodUrlError> {
-    let owner_ok = owner_hex.len() == OWNER_HEX_LEN
-        && owner_hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !owner_ok {
-        return Err(PodUrlError::Owner);
-    }
-    check_pod_path(path)?;
-    Ok(StratumUrl(format!(
-        "{}{PODS_PREFIX}{owner_hex}/{path}",
-        node.origin()
-    )))
-}
-
-fn check_pod_path(path: &str) -> Result<(), PodUrlError> {
-    if path.is_empty() {
-        return Ok(());
-    }
-    let segments = path.strip_suffix('/').unwrap_or(path);
-    for segment in segments.split('/') {
-        if segment.is_empty() {
-            return Err(PodUrlError::EmptySegment);
-        }
-        if segment == "." || segment == ".." {
-            return Err(PodUrlError::DotSegment);
-        }
-        let grammar = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
-        if !segment.bytes().all(grammar) {
-            return Err(PodUrlError::Character);
-        }
-    }
-    Ok(())
 }
 
 /// What a pod write requires of the resource's current state.
@@ -673,6 +603,8 @@ mod browser {
 
 #[cfg(test)]
 mod tests {
+    use stratum_node_core::DidNostr;
+
     use super::*;
 
     const OWNER: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -718,51 +650,19 @@ mod tests {
     }
 
     #[test]
-    fn pod_urls_are_built_under_the_canonical_origin() {
-        let n = node();
-        let root = pod_url(&n, OWNER, "").expect("root");
+    fn urls_are_the_canonical_origin_followed_by_the_pod_path() {
+        let owner = DidNostr::from_hex(OWNER).expect("valid");
+        let root = PodPath::pod_root(&owner);
         assert_eq!(
-            root.as_str(),
+            StratumUrl::for_path(&node(), &root).as_str(),
             format!("https://stratum.example/pods/{OWNER}/")
         );
-        let file = pod_url(&n, OWNER, "notes/2026-12_v1.0~draft.txt").expect("file");
+        let file =
+            PodPath::parse(&format!("/pods/{OWNER}/notes/2026-12_v1.0~draft.txt")).expect("valid");
         assert_eq!(
-            file.as_str(),
+            StratumUrl::for_path(&node(), &file).as_str(),
             format!("https://stratum.example/pods/{OWNER}/notes/2026-12_v1.0~draft.txt")
         );
-        let container = pod_url(&n, OWNER, "notes/").expect("container");
-        assert!(container.as_str().ends_with("/notes/"));
-    }
-
-    #[test]
-    fn pod_urls_refuse_what_the_gate_or_a_url_parser_would_change() {
-        let n = node();
-        assert_eq!(
-            pod_url(&n, &OWNER.to_uppercase(), ""),
-            Err(PodUrlError::Owner)
-        );
-        assert_eq!(pod_url(&n, &OWNER[..63], ""), Err(PodUrlError::Owner));
-        assert_eq!(
-            pod_url(&n, &format!("{OWNER}0"), ""),
-            Err(PodUrlError::Owner)
-        );
-        for (path, why) in [
-            ("/notes", PodUrlError::EmptySegment),
-            ("notes//a", PodUrlError::EmptySegment),
-            ("notes//", PodUrlError::EmptySegment),
-            ("./a", PodUrlError::DotSegment),
-            ("a/../b", PodUrlError::DotSegment),
-            ("..", PodUrlError::DotSegment),
-            ("my file.txt", PodUrlError::Character),
-            ("a%2Fb", PodUrlError::Character),
-            ("a?b", PodUrlError::Character),
-            ("a#b", PodUrlError::Character),
-            ("caf\u{e9}.txt", PodUrlError::Character),
-            ("a\\b", PodUrlError::Character),
-            ("a:b", PodUrlError::Character),
-        ] {
-            assert_eq!(pod_url(&n, OWNER, path), Err(why), "{path:?}");
-        }
     }
 
     #[test]

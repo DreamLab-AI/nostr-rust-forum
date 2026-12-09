@@ -8,7 +8,7 @@
 
 use futures::executor::block_on;
 use nostr_bbs_client_core::stratum::{
-    authorization, pod_url, StratumRequest, StratumUrl, WritePrecondition,
+    admission::AdmissionRoute, authorization, StratumRequest, StratumUrl, WritePrecondition,
 };
 use nostr_bbs_config::stratum::StratumNode;
 use nostr_bbs_core::keys::{Keypair, PublicKey, SecretKey};
@@ -35,9 +35,13 @@ fn node() -> StratumNode {
     .expect("valid node")
 }
 
+/// The URL of `path` in the signer's own pod, built the way production
+/// builds every pod URL: `StratumUrl::for_path` over a `PodPath`.
 fn own_pod(signer: &PrfSigner, path: &str) -> StratumUrl {
     use nostr_bbs_core::signer::Signer;
-    pod_url(&node(), signer.public_key(), path).expect("valid pod url")
+    let pod_path =
+        PodPath::parse(&format!("/pods/{}/{path}", signer.public_key())).expect("valid pod path");
+    StratumUrl::for_path(&node(), &pod_path)
 }
 
 fn sign(signer: &PrfSigner, url: &StratumUrl, request: &StratumRequest, nonce: &str) -> String {
@@ -132,9 +136,7 @@ fn an_empty_put_still_signs_a_payload() {
 #[test]
 fn an_admission_post_verifies_with_its_json_payload() {
     let s = signer();
-    // Admission URLs arrive with slice 4; a pod-shaped URL exercises the same
-    // signing path for a POST with a body.
-    let url = own_pod(&s, "");
+    let url = AdmissionRoute::Redeem.url(&node());
     let body = br#"{"purpose":"stratum.admission.v1"}"#.to_vec();
     let request = StratumRequest::PostJson { body: body.clone() };
     let header = sign(&s, &url, &request, "n-4");
@@ -230,7 +232,7 @@ fn tokens_outside_the_sixty_second_window_are_refused() {
 }
 
 #[test]
-fn every_pod_url_is_a_gate_pod_path_and_a_whatwg_fixed_point() {
+fn every_pod_url_production_builds_is_a_gate_pod_path_and_a_whatwg_fixed_point() {
     let s = signer();
     for path in [
         "",
@@ -241,6 +243,9 @@ fn every_pod_url_is_a_gate_pod_path_and_a_whatwg_fixed_point() {
         "profile/card",
         ".hidden",
         "...",
+        // Every character the pod grammar admits.
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~",
+        "x.txt.acl",
     ] {
         let url = own_pod(&s, path);
         let target = url
@@ -255,4 +260,11 @@ fn every_pod_url_is_a_gate_pod_path_and_a_whatwg_fixed_point() {
         let whatwg = url::Url::parse(url.as_str()).expect("absolute URL");
         assert_eq!(whatwg.as_str(), url.as_str(), "{path:?}");
     }
+    // The root ACL, which sits beside the pod.
+    let root = PodPath::pod_root(&signer_did(&s));
+    let acl = StratumUrl::for_path(&node(), &root.acl_path().expect("root acl"));
+    assert_eq!(
+        url::Url::parse(acl.as_str()).expect("url").as_str(),
+        acl.as_str()
+    );
 }
