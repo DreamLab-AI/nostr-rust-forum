@@ -39,6 +39,20 @@ relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision f
   native pod server that accepted it; remove the `NATIVE_POD_URL` variable from CI. Removing the binding from
   `wrangler.toml` deletes neither.
 
+### Stratum steward invitations from the admin Users tab (ADR-2045, proposed)
+
+A forum administrator whose key the Stratum node lists in `membership.stewards` sees "Invite to private storage" in
+the admin Users tab. Everyone else sees nothing: the panel appears only after a signed probe the node answers as a
+steward's. The steward picks a member; the node issues an invitation bound to that member's key, within its free
+capacity; the forum shows the link `<site>/pod#stratum-join=<invitation>` to copy, or sends it by encrypted direct
+message. Not a steward, no free slots, invitations off, earlier data present and other refusals each have their own
+message. The steward route is new in Stratum's unreleased 0.1.0-alpha.14; its request and answer types are local
+copies until a release publishes them.
+
+The membership probe now asks `GET /api/v1/admission/operation` after a 403 on the member's pod root, because a
+redeemed but still reserved key gets the same 403 as a key with no membership. Join polling follows the node's own
+client (250 ms doubling to 2 s) and honours `Retry-After`.
+
 ### Private storage card and in-app join on a Stratum node (ADR-2045, proposed)
 
 When `window.__ENV__` names a node (`STRATUM_ORIGIN`, `STRATUM_NODE`), signed-in members see a "Private storage" card
