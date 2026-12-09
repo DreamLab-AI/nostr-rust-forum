@@ -64,6 +64,11 @@ Browser (WASM)
 ACL editor) and probes `.git/HEAD` once on mount; on the Workers tier that probe
 answers 404 or 501 and the page says version history is unavailable.
 
+When `window.__ENV__` names a Stratum node (`STRATUM_ORIGIN`, `STRATUM_NODE`, from `[stratum]` in `forum.toml`),
+the page also shows a private storage card (`components/private_storage.rs`): the member's pod on that node,
+reached directly from the browser with member-signed requests, and an in-app join with an invitation. The logic
+lives in `nostr-bbs-client-core::stratum`; no Worker calls the node.
+
 The self-hosted "native" pod tier of ADR-093 (a solid-pod-rs server behind a
 Cloudflare Tunnel, provisioned through an auth-worker route holding a shared
 admin key) has been removed; see

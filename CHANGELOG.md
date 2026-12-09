@@ -35,6 +35,23 @@ relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision f
   deleting it.
 - `scripts/anti-drift-lint.sh` rule 4 refuses `NATIVE_POD`, `NativePod` and the provision route in `crates/`.
 
+### Private storage card and in-app join on a Stratum node (ADR-2045, proposed)
+
+When `window.__ENV__` names a node (`STRATUM_ORIGIN`, `STRATUM_NODE`), signed-in members see a "Private storage" card
+on `/pods`. Without the pair nothing is shown. Requests go from the browser straight to the node, signed by the member's
+own key; the node must list the forum's origin in its browser origins before any of this works.
+
+- **Membership:** a signed `GET` of the member's own pod root. Unreachable, origin not allowed, timed out, clock and
+  rate refusals are each a stated state with "Try again". The node-wide admission operation read is used only during a
+  join or on "Check membership".
+- **Files:** list folders, preview text and raster images, download, upload (create-only, with an offered replace on a
+  conflict) and delete files. `GET`, `HEAD`, `PUT` and `DELETE` only; no git on this tier.
+- **Join:** an invitation from `#stratum-join=<id>` (removed from the address bar at once) or pasted; the node's notice,
+  pinned to the configured node and origin, shown verbatim and accepted explicitly; then the node's own sequence
+  (redeem only if no membership, poll, profile card and access rules, confirm). A lost redemption is never resent.
+- `client-core` now depends on `stratum-node-core` `=0.1.0-alpha.13` at runtime (it is `publish = false`); no new
+  `getrandom` entry is needed for wasm32.
+
 ### Stratum node for private member storage: config and request primitives (ADR-2045, proposed)
 
 The first half of the replacement. Nothing is shown to members yet: the private storage card and the in-app join

@@ -42,7 +42,8 @@ NIP-98 and membership on every pod request, and it admits members by invitation.
    membership with a signed GET of the member's own pod root, using `GET /api/v1/admission/operation` only
    during a join because that route's rate bucket is node-wide. It browses the member's pod at `/pods/<hex>/`
    with GET, HEAD, PUT and DELETE only, and redeems an invitation in-app following Stratum's admission sequence
-   (notice pinned to the configured node and origin, claim, poll, profile card, confirm).
+   (notice pinned to the configured node and origin, claim, poll, profile card, confirm). A redemption whose
+   answer is lost is not resent: the client reads the membership instead, as the node's own clients do.
 4. No Worker calls Stratum and no Worker holds a Stratum credential. Every request is signed in the browser by
    the member's identity key through the nonce-carrying signer path (`client-core` `stratum` module over
    `sign_nip98_token`), never `nostr_bbs_core::nip98::create_token_at`. A request URL is built only from
@@ -73,8 +74,9 @@ On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier 
 
 ## Verification
 
-Implementation is partial: decisions 1, 2 and 4 (the request primitives) are built; the card (3) and the in-app
-join (5) are not. Checked on the base above:
+Implementation is partial: decisions 1 to 4 and the member half of 5 (redeeming an invitation in the forum
+client) are built; nothing issues invitations from the forum yet, and nothing has run against a live gate. Checked
+on the base above:
 
 - `cargo test -p nostr-bbs-client-core --test stratum_verifier`: tokens from the forum's signer path verify
   under `stratum_node_core::verify_request` (published crate, `=0.1.0-alpha.13`) for GET, PUT, an empty PUT and
@@ -84,5 +86,15 @@ join (5) are not. Checked on the base above:
 - `cargo test -p nostr-bbs-config`: `[stratum]` absent or empty is off; both or neither; each non-canonical
   origin and DID is refused with the rule it breaks; unknown keys are refused; a leftover `[native_pod]` loads.
 - `bash scripts/anti-drift-lint.sh`: rule 4 passes on this tree and fails on the pre-removal sources.
-- Not done: the browser `URL.href` round trip (guarded at runtime in `signed_fetch`), NIP-07 signing, and a
-  two-origin browser test against a local Stratum node, which needs the gate's cross-origin support.
+- `cargo test -p nostr-bbs-client-core --test stratum_join`: every request of a scripted join (operation, redeem,
+  poll, card and ACL reads and writes, confirm) is accepted by `verify_request`, and the redeem body by the
+  controller's `AdmissionClaim::parse(..).check(..)`.
+- `cargo test -p nostr-bbs-client-core --lib stratum::`: the join state machine (resume without redeeming, a lost
+  redemption never resent, bounded polling, 412 re-read, bounded retry while the gate lags, confirmation checked);
+  the notice pinned to the configured node, origin and compiled hash; the pod-root probe and the operation read
+  mapped to member states; a sentence for each gate and controller refusal code; listings confined to direct
+  children in the member's pod; previews of text and raster images only; files-only delete. The join tests were
+  run red against a stub before the transitions were written.
+- Not done: anything in a browser. The `URL.href` round trip (guarded at runtime in `signed_fetch`), NIP-07
+  signing, the `no-cors` reachability probe, preflights and the card itself have not run; a two-origin browser
+  test against a local Stratum node needs the gate's cross-origin support (`node.browser_origins`).
