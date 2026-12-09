@@ -268,3 +268,33 @@ fn every_pod_url_production_builds_is_a_gate_pod_path_and_a_whatwg_fixed_point()
         acl.as_str()
     );
 }
+
+#[test]
+fn steward_issue_and_probe_requests_verify_with_their_bodies() {
+    use nostr_bbs_client_core::stratum::steward::{
+        issue_body, operation_id_for, probe_body, steward_url,
+    };
+    let s = signer();
+    let url = steward_url(&node());
+    assert_eq!(
+        url.as_str(),
+        "https://stratum.example/api/v1/steward/invitations"
+    );
+    let node_did =
+        DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .expect("valid");
+    let member =
+        DidNostr::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
+            .expect("valid");
+    let op = operation_id_for(&member, SIGNED_AT);
+    for (nonce, body) in [
+        ("st-1", issue_body(&node_did, &op, &member, None)),
+        ("st-2", probe_body()),
+    ] {
+        let request = StratumRequest::PostJson { body: body.clone() };
+        let header = sign(&s, &url, &request, nonce);
+        let ok = verify(&header, "POST", url.as_str(), Some(&body)).expect("POST verifies");
+        assert_eq!(ok.signer(), signer_did(&s));
+        assert!(ok.payload().is_some());
+    }
+}

@@ -32,6 +32,7 @@ pub mod files;
 pub mod join;
 pub mod membership;
 pub mod reply;
+pub mod steward;
 pub mod transport;
 
 use nostr_bbs_core::signer::Signer;

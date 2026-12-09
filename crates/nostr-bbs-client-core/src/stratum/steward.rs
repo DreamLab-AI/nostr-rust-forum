@@ -1,0 +1,464 @@
+//! Issuing a Stratum invitation as a steward: a forum administrator whose key
+//! the node lists in `membership.stewards`.
+//!
+//! One public route, `POST /api/v1/steward/invitations`, signed by the
+//! steward's own key in the browser. The node issues a short-lived invitation
+//! bound to the member's key, within its free capacity, and the forum hands
+//! the member a join link that opens their private storage card
+//! (`#stratum-join=<invitation>`).
+//!
+//! The route is new in Stratum's forum tier (unreleased 0.1.0-alpha.14). The
+//! published `stratum-node-core` 0.1.0-alpha.13 has no types for it, so the
+//! request and answer shapes here are local copies of the node's
+//! (`stratum-controller/src/api/steward.rs`, `IssueRequest` and
+//! `IssueResponse`). Replace them with the node's own types once a release
+//! that publishes them is pinned.
+//!
+//! The node's checks run in this order: signature (401); signer not a
+//! steward (403 `forbidden`, before the body is read and with nothing
+//! written); stored answer for a retry; the body (400). So a signed request
+//! with an empty object as its body tells a steward (400) from anyone else
+//! (403) without issuing anything: that is [`probe_body`].
+
+use std::fmt;
+
+use nostr_bbs_config::stratum::StratumNode;
+use serde::{Deserialize, Serialize};
+use stratum_node_core::{DidNostr, InvitationId, OperationId};
+
+use super::admission::JOIN_FRAGMENT_KEY;
+use super::reply::{Failure, Reply};
+use super::StratumUrl;
+
+/// The steward route's path.
+pub const STEWARD_INVITATIONS_PATH: &str = "/api/v1/steward/invitations";
+
+/// The steward route on `node`.
+pub fn steward_url(node: &StratumNode) -> StratumUrl {
+    StratumUrl(format!("{}{STEWARD_INVITATIONS_PATH}", node.origin()))
+}
+
+/// The body of the steward probe: an empty object, which a steward's request
+/// fails at the body check (400) and anyone else's at the steward check
+/// (403), so nothing is ever issued by it.
+pub fn probe_body() -> Vec<u8> {
+    b"{}".to_vec()
+}
+
+/// What the probe found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StewardStatus {
+    /// This key is a steward of the node.
+    Steward,
+    /// This key is not a steward (or no steward is listed).
+    NotSteward,
+    /// The node could not be asked; the text says why.
+    Trouble(String),
+}
+
+/// Reads the answer to the probe.
+pub fn probe_outcome(result: &Result<Reply, Failure>) -> StewardStatus {
+    match result {
+        Err(failure) => StewardStatus::Trouble(failure.describe()),
+        Ok(reply) if reply.status == 400 => StewardStatus::Steward,
+        Ok(reply) if reply.status == 403 && reply.refusal().is("forbidden") => {
+            StewardStatus::NotSteward
+        }
+        // 404: a node without the steward route (alpha.13 and earlier).
+        Ok(reply) if reply.status == 404 => StewardStatus::NotSteward,
+        Ok(reply) => StewardStatus::Trouble(reply.refusal().describe()),
+    }
+}
+
+/// The node's `IssueRequest`.
+#[derive(Serialize)]
+struct IssueRequest<'a> {
+    node: &'a DidNostr,
+    operation_id: &'a OperationId,
+    subject: &'a DidNostr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_in: Option<u64>,
+}
+
+/// The node's `IssueResponse`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueResponse {
+    invitation: InvitationId,
+    subject: DidNostr,
+    expires_at: u64,
+    origin: String,
+    node: DidNostr,
+    join_url: String,
+}
+
+/// The operation id for one issue: `forum-<first 24 hex of the subject>-
+/// <unix seconds>`. Keep it for the attempt and reuse it for a retry; the
+/// node answers a retry with the same invitation.
+pub fn operation_id_for(subject: &DidNostr, now_secs: u64) -> OperationId {
+    let hex = subject.to_hex();
+    format!("forum-{}-{now_secs}", &hex[..24])
+        .parse()
+        .expect("forum-, 24 hex digits, - and decimal digits is a valid operation id")
+}
+
+/// The exact body of the issue request. The node DID is the configured one,
+/// which the notice check has already confirmed. With `expires_in` `None`
+/// the node gives the invitation its longest steward lifetime
+/// (`membership.steward_invitation_ttl_secs`, one day by default); a value
+/// must lie between 60 seconds and that.
+pub fn issue_body(
+    node: &DidNostr,
+    operation_id: &OperationId,
+    subject: &DidNostr,
+    expires_in: Option<u64>,
+) -> Vec<u8> {
+    serde_json::to_vec(&IssueRequest {
+        node,
+        operation_id,
+        subject,
+        expires_in,
+    })
+    .expect("serialising DIDs, an operation id and an integer cannot fail")
+}
+
+/// An invitation the node issued, checked against what was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issued {
+    /// The invitation.
+    pub invitation: InvitationId,
+    /// The member it is bound to.
+    pub subject: DidNostr,
+    /// When it expires, in Unix seconds.
+    pub expires_at: u64,
+    /// The node's own join page for it, the fallback for NIP-07 members.
+    pub node_join_url: String,
+}
+
+/// Why an issue answer is not trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueProblem {
+    /// Not the answer's shape.
+    Unreadable,
+    /// It names another member, node or origin, or a join link not built
+    /// from them.
+    Mismatch,
+}
+
+impl fmt::Display for IssueProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unreadable => "The node's answer is not an invitation.",
+            Self::Mismatch => {
+                "The node's answer names a different member, node or address, so it was not used."
+            }
+        })
+    }
+}
+
+impl std::error::Error for IssueProblem {}
+
+/// Checks a 201 answer as the node's own CLI does: it names `subject`, the
+/// configured node and origin, and a join link built from them.
+///
+/// # Errors
+///
+/// The [`IssueProblem`] naming the failed check.
+pub fn check_issued(
+    body: &[u8],
+    node: &StratumNode,
+    subject: &DidNostr,
+) -> Result<Issued, IssueProblem> {
+    let wire: IssueResponse = serde_json::from_slice(body).map_err(|_| IssueProblem::Unreadable)?;
+    let join_url = format!("{}/#/join/{}", node.origin(), wire.invitation);
+    if wire.subject != *subject
+        || wire.node.to_string() != node.node()
+        || wire.origin != node.origin()
+        || wire.join_url != join_url
+    {
+        return Err(IssueProblem::Mismatch);
+    }
+    Ok(Issued {
+        invitation: wire.invitation,
+        subject: wire.subject,
+        expires_at: wire.expires_at,
+        node_join_url: join_url,
+    })
+}
+
+/// A sentence for a refused issue. Each refusal the node gives on this route
+/// has its own.
+pub fn issue_refusal(reply: &Reply) -> String {
+    let refusal = reply.refusal();
+    match (reply.status, refusal.code.as_str()) {
+        (403, "forbidden") => {
+            "Your key is not a steward of the storage node, so it cannot issue invitations."
+                .to_owned()
+        }
+        (409, "no_capacity") => {
+            "The storage node has no free membership slots left (every slot is held or already \
+             promised to an unexpired invitation)."
+                .to_owned()
+        }
+        (403, "invitations_disabled") => {
+            "The storage node is not accepting new members at the moment.".to_owned()
+        }
+        (409, "pod_data_present") | (409, "workspace_present") => {
+            "The storage node still holds data from this member's earlier membership. Its \
+             operator must clear it first."
+                .to_owned()
+        }
+        (409, "conflict") => {
+            "That invitation attempt clashed with an earlier one. Start a new attempt.".to_owned()
+        }
+        (400, _) => format!(
+            "The storage node refused the request: {}.",
+            if refusal.message.is_empty() {
+                "bad request"
+            } else {
+                refusal.message.as_str()
+            }
+        ),
+        _ => refusal.describe(),
+    }
+}
+
+/// The forum link that delivers `invitation` to its member: the forum's
+/// private-storage page with `#stratum-join=<invitation>`. `pods_page` is the
+/// absolute URL of that page, with no fragment.
+pub fn forum_join_link(pods_page: &str, invitation: &InvitationId) -> String {
+    let page = pods_page.split('#').next().unwrap_or(pods_page);
+    format!("{page}#{JOIN_FRAGMENT_KEY}={invitation}")
+}
+
+/// The direct message carrying an invitation to its member, saying how long
+/// it lasts from `now_secs`.
+pub fn invitation_message(forum_link: &str, issued: &Issued, now_secs: u64) -> String {
+    format!(
+        "You are invited to private storage on this forum's storage node. Open this link while \
+         signed in with this account to join: {forum_link}\n\nIf you sign in with a browser \
+         extension instead, you can also join on the node's own page: {}\n\nThe invitation \
+         works only for your key and expires {}.",
+        issued.node_join_url,
+        lifetime_words(issued.expires_at, now_secs)
+    )
+}
+
+/// "in about N hours" (or minutes, or days), rounded up; "now" once past.
+pub fn lifetime_words(expires_at: u64, now_secs: u64) -> String {
+    let left = expires_at.saturating_sub(now_secs);
+    if left == 0 {
+        return "now".to_owned();
+    }
+    let (n, unit) = if left < 3600 {
+        (left.div_ceil(60), "minute")
+    } else if left < 2 * 86_400 {
+        (left.div_ceil(3600), "hour")
+    } else {
+        (left.div_ceil(86_400), "day")
+    };
+    let plural = if n == 1 { "" } else { "s" };
+    format!("in about {n} {unit}{plural}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NODE_HEX: &str = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    const MEMBER: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const OTHER: &str = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    const ORIGIN: &str = "https://stratum.example";
+    const INVITATION: &str = "00112233445566778899aabbccddeeff";
+
+    fn node() -> StratumNode {
+        StratumNode::new(ORIGIN, &format!("did:nostr:{NODE_HEX}")).expect("valid")
+    }
+
+    fn did(hex: &str) -> DidNostr {
+        DidNostr::from_hex(hex).expect("valid")
+    }
+
+    fn reply(status: u16, code: Option<&str>, message: &str) -> Reply {
+        Reply {
+            status,
+            body: code
+                .map(|c| serde_json::json!({"error": {"code": c, "message": message}}).to_string())
+                .unwrap_or_default()
+                .into_bytes(),
+            ..Reply::default()
+        }
+    }
+
+    fn answer(subject: &str, node_hex: &str, origin: &str, join_url: Option<String>) -> Vec<u8> {
+        serde_json::json!({
+            "invitation": INVITATION,
+            "subject": format!("did:nostr:{subject}"),
+            "expires_at": 1_765_086_400u64,
+            "origin": origin,
+            "node": format!("did:nostr:{node_hex}"),
+            "join_url": join_url.unwrap_or_else(|| format!("{origin}/#/join/{INVITATION}")),
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn the_route_is_on_the_configured_origin() {
+        assert_eq!(
+            steward_url(&node()).as_str(),
+            "https://stratum.example/api/v1/steward/invitations"
+        );
+    }
+
+    #[test]
+    fn the_probe_tells_a_steward_from_anyone_else_without_issuing() {
+        assert_eq!(probe_body(), b"{}");
+        assert_eq!(
+            probe_outcome(&Ok(reply(400, Some("bad_request"), "body"))),
+            StewardStatus::Steward
+        );
+        assert_eq!(
+            probe_outcome(&Ok(reply(
+                403,
+                Some("forbidden"),
+                "signer is not a steward"
+            ))),
+            StewardStatus::NotSteward
+        );
+        assert_eq!(
+            probe_outcome(&Ok(reply(404, Some("not_found"), ""))),
+            StewardStatus::NotSteward
+        );
+        assert!(matches!(
+            probe_outcome(&Ok(reply(401, Some("unauthorized"), ""))),
+            StewardStatus::Trouble(_)
+        ));
+        assert!(matches!(
+            probe_outcome(&Err(Failure::Unreachable)),
+            StewardStatus::Trouble(_)
+        ));
+    }
+
+    #[test]
+    fn the_issue_body_is_the_nodes_request_shape() {
+        let op = operation_id_for(&did(MEMBER), 1_765_000_000);
+        assert_eq!(op.as_str(), "forum-79be667ef9dcbbac55a06295-1765000000");
+        let body = issue_body(&did(NODE_HEX), &op, &did(MEMBER), Some(3600));
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let object = value.as_object().expect("object");
+        assert_eq!(object.len(), 4);
+        assert_eq!(object["node"], format!("did:nostr:{NODE_HEX}"));
+        assert_eq!(object["subject"], format!("did:nostr:{MEMBER}"));
+        assert_eq!(object["operation_id"], op.as_str());
+        assert_eq!(object["expires_in"], 3600);
+        // Without a lifetime the member is omitted, as the node's CLI sends.
+        let bare = issue_body(&did(NODE_HEX), &op, &did(MEMBER), None);
+        let value: serde_json::Value = serde_json::from_slice(&bare).expect("json");
+        assert_eq!(value.as_object().expect("object").len(), 3);
+    }
+
+    #[test]
+    fn an_issued_invitation_must_match_what_was_asked() {
+        let ok = check_issued(
+            &answer(MEMBER, NODE_HEX, ORIGIN, None),
+            &node(),
+            &did(MEMBER),
+        )
+        .expect("matches");
+        assert_eq!(ok.invitation.to_string(), INVITATION);
+        assert_eq!(ok.node_join_url, format!("{ORIGIN}/#/join/{INVITATION}"));
+        for body in [
+            answer(OTHER, NODE_HEX, ORIGIN, None),
+            answer(MEMBER, OTHER, ORIGIN, None),
+            answer(MEMBER, NODE_HEX, "https://elsewhere.example", None),
+            answer(
+                MEMBER,
+                NODE_HEX,
+                ORIGIN,
+                Some("https://evil.example/#/join/x".into()),
+            ),
+        ] {
+            assert_eq!(
+                check_issued(&body, &node(), &did(MEMBER)),
+                Err(IssueProblem::Mismatch)
+            );
+        }
+        assert_eq!(
+            check_issued(b"{}", &node(), &did(MEMBER)),
+            Err(IssueProblem::Unreadable)
+        );
+    }
+
+    #[test]
+    fn each_refusal_has_its_own_sentence() {
+        let cases = [
+            reply(403, Some("forbidden"), ""),
+            reply(409, Some("no_capacity"), ""),
+            reply(403, Some("invitations_disabled"), ""),
+            reply(409, Some("pod_data_present"), ""),
+            reply(409, Some("conflict"), ""),
+            reply(
+                400,
+                Some("bad_request"),
+                "expires_in must be between 60 and 86400 seconds",
+            ),
+            reply(429, Some("too_many_requests"), ""),
+        ];
+        let texts: Vec<String> = cases.iter().map(issue_refusal).collect();
+        for (i, a) in texts.iter().enumerate() {
+            for b in &texts[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert!(texts[0].contains("not a steward"));
+        assert!(texts[1].contains("no free membership slots"));
+        assert!(texts[2].contains("not accepting new members"));
+        assert!(texts[5].contains("expires_in must be between"));
+        assert!(texts[6].contains("busy"));
+    }
+
+    #[test]
+    fn the_forum_link_carries_the_invitation_in_the_fragment() {
+        let id: InvitationId = INVITATION.parse().expect("valid");
+        let link = forum_join_link("https://forum.example/community/pods", &id);
+        assert_eq!(
+            link,
+            format!("https://forum.example/community/pods#stratum-join={INVITATION}")
+        );
+        // Any fragment on the page URL is replaced, never kept beside it.
+        assert_eq!(
+            forum_join_link("https://forum.example/community/pods#x", &id),
+            link
+        );
+        // The member's card finds it there.
+        let fragment = link.split_once('#').expect("fragment").1;
+        assert_eq!(
+            crate::stratum::admission::invitation_from_fragment(fragment),
+            Some(id)
+        );
+        let issued = check_issued(
+            &answer(MEMBER, NODE_HEX, ORIGIN, None),
+            &node(),
+            &did(MEMBER),
+        )
+        .expect("matches");
+        let text = invitation_message(&link, &issued, issued.expires_at - 86_400);
+        assert!(text.contains(&link));
+        assert!(text.contains("in about 24 hours"), "{text}");
+        assert!(
+            !text.contains('?'),
+            "no query string carries the invitation"
+        );
+    }
+
+    #[test]
+    fn lifetimes_are_said_in_round_words() {
+        assert_eq!(lifetime_words(100, 100), "now");
+        assert_eq!(lifetime_words(100, 200), "now");
+        assert_eq!(lifetime_words(160, 100), "in about 1 minute");
+        assert_eq!(lifetime_words(100 + 3599, 100), "in about 60 minutes");
+        assert_eq!(lifetime_words(100 + 3601, 100), "in about 2 hours");
+        assert_eq!(lifetime_words(100 + 3 * 86_400, 100), "in about 3 days");
+    }
+}
