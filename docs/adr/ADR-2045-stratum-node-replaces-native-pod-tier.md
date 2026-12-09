@@ -9,7 +9,7 @@ supersedes: []
 superseded_by: []
 verified_commit: "11e7ba2c (the base this change was verified on)"
 owner: jjohare
-review_trigger: acceptance of this ADR (then record the supersession of ADR-093's native tier); the Stratum gate shipping cross-origin support; a stratum-node-core release past 0.1.0-alpha.13 (the client-core dev-dependency pin moves with it); Stratum gaining delegated invitation rights or device-key delegation; any proposal for a Worker to call a Stratum node
+review_trigger: acceptance of this ADR (then record the supersession of ADR-093's native tier); the Stratum gate shipping cross-origin support; a stratum-node-core release past 0.1.0-alpha.14 (the client-core dependency pin moves with it); a Stratum release that publishes the steward route's types (they replace the local copies); Stratum gaining delegated invitation rights or device-key delegation; any proposal for a Worker to call a Stratum node
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
 evidence_class:
@@ -81,6 +81,14 @@ On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier 
   whether a key is a member or was removed.
 - Each check for the steward panel (a signed probe on opening the admin Users tab) spends one request from that
   steward's own per-minute window at the node's gate; other callers cannot spend it.
+- The node's gate checks the signature before the steward list, so 403 `forbidden` means only "validly signed, not
+  a steward". A 401 is not an answer about stewardship: besides a signature the gate did not accept, it is what a
+  validly signed non-steward gets while the gate-wide signature budget is spent, which anyone sending junk can
+  keep spent. The panel stays hidden on a 401, the console reason names both causes, and the probe is not retried.
+- Anyone holding one captured steward request can keep the gate's resend window spent, so a resend gets 429 for
+  every steward. The client never resends: each attempt, a retry after 429 included, is a newly signed event with
+  the same `operation_id`, which the steward's own window counts and the node answers with the stored invitation
+  if the first attempt was issued.
 - Alternatives rejected: keeping the Worker forwarder re-pointed at Stratum's admin API (a node credential in a
   Worker); browser-signed calls to the node's administrator API (one Stratum administrator key, with full power,
   in a public-site browser session; the narrower steward role was adopted instead); a link to Stratum's own page only (passkey members have no NIP-07
@@ -89,11 +97,12 @@ On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier 
 ## Verification
 
 Implementation is partial: decisions 1 to 5 are built, including the steward half of 5, against the Stratum forum
-tier as built for its unreleased 0.1.0-alpha.14 (the steward route's types are local copies until a release
-publishes them). Nothing has run against a live gate. Checked on the base above:
+tier as released in 0.1.0-alpha.14 (release commit `3e180b6`; `stratum-node-core` `=0.1.0-alpha.14` from
+crates.io). The steward route's request and answer types are local copies: no published crate exposes them (the
+controller is unpublished, and the CLI's copies are private and it does not build for wasm32). Nothing has run against a live gate. Checked on the base above:
 
 - `cargo test -p nostr-bbs-client-core --test stratum_verifier`: tokens from the forum's signer path verify
-  under `stratum_node_core::verify_request` (published crate, `=0.1.0-alpha.13`) for GET, PUT, an empty PUT and
+  under `stratum_node_core::verify_request` (published crate, `=0.1.0-alpha.14`) for GET, PUT, an empty PUT and
   POST; a payload on GET, a trailing-slash difference, a wrong method, a tampered body and a token 61 s old are
   refused; two identical requests in one second have distinct event ids; every URL production builds
   (`StratumUrl::for_path` over a `PodPath`, covering every character the pod grammar admits) parses as a gate
@@ -115,8 +124,10 @@ publishes them). Nothing has run against a live gate. Checked on the base above:
   is cut and the request aborted at the limit) and the `forum-env` projection of `[stratum]`.
 - `cargo test -p nostr-bbs-client-core --lib stratum::steward` and `--test stratum_verifier`: the steward probe
   tells a steward (400, or the gate's 429 `too_many_requests`, which only a verified steward reaches) from anyone
-  else (403 `forbidden`, the gate's body and the controller's alike) without issuing, and treats the gate's 401 as
-  trouble; the issue body is the node's request shape; an answer naming another member, node, origin or join link
+  else (403 `forbidden`, the gate's body and the controller's alike) without issuing, and treats both of the gate's
+  401s as trouble whose reason names a refused signature and a spent signature budget; the issue body and the 201
+  answer match the alpha.14 controller's declared `IssueRequest` (unknown fields refused) and `IssueResponse`;
+  a retry of the same issue is a new event (new nonce, same body) under `verify_request`; an answer naming another member, node, origin or join link
   is refused; each refusal, `self_invitation`, `subject_removed` and `subject_is_member` included, has its own
   message; the issue and probe requests pass `verify_request`.
 - `cargo test -p nostr-bbs-client-core --lib stratum::tests` and `--test stratum_join`: every request to an

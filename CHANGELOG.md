@@ -47,8 +47,12 @@ steward's. The steward picks a member; the node issues an invitation bound to th
 capacity; the forum shows the link `<site>/pod#stratum-join=<invitation>` to copy, or sends it by encrypted direct
 message. Not a steward, the steward's own key, a key the node's administrator removed (only the administrator can
 re-admit it), a key that is already a member, no free slots, invitations off, an earlier workspace present and other
-refusals each have their own message. The steward route is new in Stratum's unreleased 0.1.0-alpha.14; its request
-and answer types are local copies until a release publishes them. Requests to the admission and steward routes send
+refusals each have their own message. The steward route is new in Stratum 0.1.0-alpha.14, now released; no
+published crate exposes its request and answer types, so they stay local copies, pinned by a test to the node's
+declared shapes. A 401 to the steward check is not read as "not a steward": the gate gives it both to a signature it
+did not accept and, while its gate-wide signature budget is spent, to a validly signed non-steward. The panel stays
+hidden, the console says both, and the check is not repeated. After a 429 the next attempt is newly signed with the
+same operation id, never resent. Requests to the admission and steward routes send
 only `Accept`, `Authorization` and `Content-Type`, the node's narrower preflight list there.
 
 The membership probe now asks `GET /api/v1/admission/operation` after a 403 on the member's pod root, because a
@@ -69,7 +73,7 @@ own key; the node must list the forum's origin in its browser origins before any
 - **Join:** an invitation from `#stratum-join=<id>` (removed from the address bar at once) or pasted; the node's notice,
   pinned to the configured node and origin, shown verbatim and accepted explicitly; then the node's own sequence
   (redeem only if no membership, poll, profile card and access rules, confirm). A lost redemption is never resent.
-- `client-core` now depends on `stratum-node-core` `=0.1.0-alpha.13` at runtime (it is `publish = false`); no new
+- `client-core` now depends on `stratum-node-core` `=0.1.0-alpha.14` at runtime (it is `publish = false`); no new
   `getrandom` entry is needed for wasm32.
 
 ### Stratum node for private member storage: config and request primitives (ADR-2045, proposed)
@@ -88,7 +92,7 @@ follow, and need the Stratum gate's cross-origin support.
   `window.__ENV__` with the config rules, builds pod URLs that need no percent-encoding, models requests so that a body
   travels exactly with PUT and POST, and signs immediately before `fetch` with a nonce.
 - A native test proves the forum's tokens verify under Stratum's own `verify_request` (`stratum-node-core`
-  `=0.1.0-alpha.13`, a client-core dev-dependency for native tests only).
+  `=0.1.0-alpha.14`, the same exact pin client-core depends on).
 
 ### Unread: a dot per topic, unread-topic counts per section, and a floor
 
