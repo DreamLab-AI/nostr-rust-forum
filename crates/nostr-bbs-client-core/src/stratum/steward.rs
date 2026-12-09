@@ -7,30 +7,48 @@
 //! the member a join link that opens their private storage card
 //! (`#stratum-join=<invitation>`).
 //!
-//! The route is new in Stratum's forum tier (unreleased 0.1.0-alpha.14). The
-//! published `stratum-node-core` 0.1.0-alpha.13 has no types for it, so the
-//! request and answer shapes here are local copies of the node's
-//! (`stratum-controller/src/api/steward.rs`, `IssueRequest` and
-//! `IssueResponse`, as of the forum-tier branch at `b71210b`). Replace them
-//! with the node's own types once a release that publishes them is pinned.
+//! The route is Stratum's forum tier, released in 0.1.0-alpha.14 (release
+//! commit `3e180b6`). No published crate exposes its request and answer
+//! types: they are private to `stratum-controller`, which is not published,
+//! and the published `stratum-node-cli` keeps its own copies private and
+//! does not build for wasm32 (a native TLS stack and terminal handling). So
+//! the shapes here are local copies of the controller's `IssueRequest` and
+//! `IssueResponse` (`stratum-controller/src/api/steward.rs` at `3e180b6`),
+//! with the published `stratum-node-core` 0.1.0-alpha.14 types for their
+//! fields, and a test pins them to the controller's declarations.
 //!
-//! The node's gate answers the route first, in this order: no NIP-98
-//! `Authorization`, or one that does not parse (401); a claimed author that
-//! is not a steward in force (403 `forbidden`, with no signature checked);
-//! a signature that does not verify over the node's URL (401); a `payload`
-//! tag that is not the body's digest (401); then the steward's own window
-//! (429 `too_many_requests`, counted only for a listed steward's verified
-//! request). The controller then checks again: signature (401); signer not
-//! a steward (403 `forbidden`, the same body as the gate's, with nothing
-//! written); stored answer for a retry; the body (400); and only then
-//! whether invitations are on, the lifetime, and the subject, capacity and
+//! The node's gate answers the route first, in this order (Stratum FT75):
+//! no NIP-98 `Authorization`, or one that does not parse (401
+//! `unauthorized`, `WWW-Authenticate: Nostr`); a claimed author that is a
+//! listed application key (403 `app_forbidden`); a signature that does not
+//! verify over the node's URL (401 `unauthorized`, one answer whatever key
+//! the request claims); a validly signed, fresh key that is not a steward in
+//! force (403 `forbidden`); a body over 64 KiB (413); a `payload` tag that
+//! is not the body's digest (401); then the steward's own window, counted
+//! once per new event, or a gate-wide resend window for the same event again
+//! or a stale one (429 `too_many_requests` with `Retry-After` from either).
+//! Signature checks draw on a gate-wide budget that every request spends;
+//! while it is spent, a validly signed key that is not a steward gets the
+//! same 401 as a bad signature, unchecked, and a steward is still checked.
+//! The controller then checks again: signature (401); signer not a steward
+//! (403 `forbidden`, the same body as the gate's, with nothing written);
+//! stored answer for a retry; the body (400); and only then whether
+//! invitations are on, the lifetime, and the subject, capacity and
 //! workspace (see [`issue_refusal`]).
 //!
-//! So a signed request with an empty object as its body tells a steward
-//! (400, or 429 when its window is spent) from anyone else (403) without
-//! issuing anything: that is [`probe_body`]. Each probe spends one request
-//! from the steward's own per-minute window
+//! So 403 `forbidden` only ever means "validly signed, fresh, not a
+//! steward", and a 401 means either that our signature was not accepted or
+//! that the gate's signature budget is spent; it is never an answer about
+//! stewardship. A signed request with an empty object as its body tells a
+//! steward (400, or 429 when a window is spent) from anyone else (403)
+//! without issuing anything: that is [`probe_body`]. Each probe spends one
+//! request from the steward's own per-minute window
 //! (`limits.admission_requests_per_minute`); no one else's requests touch it.
+//!
+//! After a 429, a retry signs a new event (a fresh `created_at` and nonce,
+//! as every [`super::signed_fetch`] does) with the same `operation_id`, so
+//! the node answers it from the steward's window, or with the stored answer
+//! if the first attempt was issued; identical bytes are never resent.
 
 use std::fmt;
 
@@ -68,13 +86,23 @@ pub enum StewardStatus {
     Trouble(String),
 }
 
-/// Reads the answer to the probe.
+/// The probe's reason for a 401: the node gives it both to a signature it
+/// did not accept and, while its gate-wide signature budget is spent, to a
+/// validly signed key that is not a steward.
+const PROBE_UNAUTHORIZED: &str = "the node answered 401: either it did not accept the \
+     signature (check this device's clock), or its signature-check budget is spent for now and \
+     it gave a non-steward key that answer. The steward panel stays hidden and the node is not \
+     asked again until the page is reloaded.";
+
+/// Reads the answer to the probe. A 401 is [`StewardStatus::Trouble`]: the
+/// caller asks once per page load and does not retry.
 pub fn probe_outcome(result: &Result<Reply, Failure>) -> StewardStatus {
     match result {
         Err(failure) => StewardStatus::Trouble(failure.describe()),
         Ok(reply) if reply.status == 400 => StewardStatus::Steward,
-        // The gate counts the steward window only after the steward check
-        // and the signature and payload checks, so only a steward sees it.
+        // The gate counts the steward window, and the resend window, only
+        // after the signature, steward and payload checks, so only a
+        // steward sees either.
         Ok(reply) if reply.status == 429 && reply.refusal().is("too_many_requests") => {
             StewardStatus::Steward
         }
@@ -86,6 +114,10 @@ pub fn probe_outcome(result: &Result<Reply, Failure>) -> StewardStatus {
         }
         // 404: a node without the steward route (alpha.13 and earlier).
         Ok(reply) if reply.status == 404 => StewardStatus::NotSteward,
+        // Either our signature was not accepted, or the gate's signature
+        // budget is spent and it answered a validly signed non-steward with
+        // the same 401. Neither says whether this key is a steward.
+        Ok(reply) if reply.status == 401 => StewardStatus::Trouble(PROBE_UNAUTHORIZED.to_owned()),
         Ok(reply) => StewardStatus::Trouble(reply.refusal().describe()),
     }
 }
@@ -380,6 +412,60 @@ mod tests {
         ));
     }
 
+    /// The node's own shapes for the steward route, as the alpha.14
+    /// controller declares them (`stratum-controller/src/api/steward.rs`,
+    /// release commit `3e180b6`): its `IssueRequest` refuses unknown fields.
+    /// No published crate exposes these types, so this mirrors them, field
+    /// for field, with the published `stratum-node-core` 0.1.0-alpha.14
+    /// field types. It pins the copies above to the node's declarations; it
+    /// is not a round trip through the node's own types.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NodeIssueRequest {
+        node: DidNostr,
+        operation_id: OperationId,
+        subject: DidNostr,
+        expires_in: Option<u64>,
+    }
+
+    /// The alpha.14 controller's `IssueResponse`, in its field order.
+    #[derive(Serialize)]
+    struct NodeIssueResponse {
+        invitation: InvitationId,
+        subject: DidNostr,
+        expires_at: u64,
+        origin: String,
+        node: DidNostr,
+        join_url: String,
+    }
+
+    #[test]
+    fn the_local_copies_match_the_alpha_14_controllers_shapes() {
+        let op = operation_id_for(&did(MEMBER), 1_765_000_000);
+        for expires_in in [None, Some(3600)] {
+            let body = issue_body(&did(NODE_HEX), &op, &did(MEMBER), expires_in);
+            let parsed: NodeIssueRequest =
+                serde_json::from_slice(&body).expect("the node's IssueRequest accepts the body");
+            assert_eq!(parsed.node, did(NODE_HEX));
+            assert_eq!(parsed.operation_id, op);
+            assert_eq!(parsed.subject, did(MEMBER));
+            assert_eq!(parsed.expires_in, expires_in);
+        }
+        let invitation: InvitationId = INVITATION.parse().expect("valid");
+        let answer = serde_json::to_vec(&NodeIssueResponse {
+            invitation: invitation.clone(),
+            subject: did(MEMBER),
+            expires_at: 1_765_086_400,
+            origin: ORIGIN.to_owned(),
+            node: did(NODE_HEX),
+            join_url: format!("{ORIGIN}/#/join/{invitation}"),
+        })
+        .expect("serialises");
+        let issued = check_issued(&answer, &node(), &did(MEMBER)).expect("the node's 201 is read");
+        assert_eq!(issued.invitation, invitation);
+        assert_eq!(issued.expires_at, 1_765_086_400);
+    }
+
     #[test]
     fn the_probe_reads_the_gates_own_answers() {
         // The gate's 403 to a key it does not list as a steward: the same
@@ -391,18 +477,29 @@ mod tests {
             ..Reply::default()
         };
         assert_eq!(probe_outcome(&Ok(gate_403)), StewardStatus::NotSteward);
-        // The gate's 401 to an unsigned, malformed or unverified request is
-        // the forum's own fault, never "not a steward".
-        let gate_401 = Reply {
-            status: 401,
-            body: br#"{"error":{"code":"unauthorized","message":"a signed request is required"}}"#
-                .to_vec(),
-            ..Reply::default()
-        };
-        assert!(matches!(
-            probe_outcome(&Ok(gate_401)),
-            StewardStatus::Trouble(_)
-        ));
+        // The gate's two 401s on this route (alpha.14, FT75): no or a
+        // malformed `Authorization`, and a signature that does not verify.
+        // The second is also what a validly signed non-steward gets while
+        // the gate-wide signature budget is spent, so a 401 no longer means
+        // our request was wrong. The panel stays hidden either way; the
+        // reason says both, and does not blame the clock alone.
+        for message in [
+            "a signed request is required",
+            "signed request is not valid",
+        ] {
+            let gate_401 = Reply {
+                status: 401,
+                body: format!(r#"{{"error":{{"code":"unauthorized","message":"{message}"}}}}"#)
+                    .into_bytes(),
+                ..Reply::default()
+            };
+            let StewardStatus::Trouble(why) = probe_outcome(&Ok(gate_401)) else {
+                panic!("a 401 is never an answer to the probe: {message}");
+            };
+            assert!(why.contains("signature"), "{why}");
+            assert!(why.contains("budget"), "{why}");
+            assert!(why.contains("not asked again"), "{why}");
+        }
         // The gate counts a steward's own window only after it has found the
         // key in its steward list and verified the signature and payload, so
         // its 429 answers the probe: a steward, just busy.

@@ -298,3 +298,31 @@ fn steward_issue_and_probe_requests_verify_with_their_bodies() {
         assert!(ok.payload().is_some());
     }
 }
+
+/// After a 429 the panel retries the same issue, same body and same
+/// `operation_id`, and `signed_fetch` signs it again with a fresh nonce. The
+/// gate counts steward events by event ID and sends the same event again to
+/// its gate-wide resend window (Stratum FT75), so the retry must be a new
+/// event even when it is signed in the same second.
+#[test]
+fn a_steward_retry_is_a_new_event_with_the_same_operation() {
+    use nostr_bbs_client_core::stratum::steward::{issue_body, operation_id_for, steward_url};
+    let s = signer();
+    let url = steward_url(&node());
+    let node_did =
+        DidNostr::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .expect("valid");
+    let member =
+        DidNostr::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
+            .expect("valid");
+    let op = operation_id_for(&member, SIGNED_AT);
+    let body = issue_body(&node_did, &op, &member, None);
+    let request = StratumRequest::PostJson { body: body.clone() };
+    let first = sign(&s, &url, &request, "1765000000000-1");
+    let retry = sign(&s, &url, &request, "1765000000000-2");
+    assert_ne!(first, retry, "the retry is never the same bytes");
+    let first = verify(&first, "POST", url.as_str(), Some(&body)).expect("verifies");
+    let retry = verify(&retry, "POST", url.as_str(), Some(&body)).expect("verifies");
+    assert_ne!(first.event_id(), retry.event_id(), "a new event");
+    assert_eq!(first.payload(), retry.payload(), "for the same body");
+}

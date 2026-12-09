@@ -82,6 +82,9 @@ pub fn StewardInvitePanel() -> impl IntoView {
     let dm = use_dm_store();
     let relay = StoredValue::new_local(use_context::<RelayConnection>());
 
+    // The steward check runs once per mount: the effect reads nothing it
+    // tracks (the signer is read untracked, the node is a stored value), so
+    // a refusal, a 401 included, is never retried in a loop.
     Effect::new(move |_| {
         let Some(signer) = untrack(|| auth.get_signer()) else {
             return;
@@ -164,6 +167,9 @@ pub fn StewardInvitePanel() -> impl IntoView {
                         Err(problem) => Panel::Refused(problem.to_string()),
                     }
                 }
+                // After a 429 the operation id is kept and the next click
+                // signs a new event for it (fresh time and nonce in
+                // `signed_fetch`), so identical bytes are never resent.
                 Ok(reply) => {
                     if reply.status != 429 {
                         attempt.set(None);
