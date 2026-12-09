@@ -36,7 +36,8 @@ NIP-98 and membership on every pod request, and it admits members by invitation.
 2. The kit adds an optional `[stratum]` section (`origin`, `node`), set together or not at all. `origin` is a
    canonical `https` origin under the node's own canonical-origin rules (lowercase host, optional non-default
    port, nothing after the authority); `node` is `did:nostr:` plus 64 lowercase hex. The pair is projected to
-   the client at runtime as `window.__ENV__.STRATUM_ORIGIN` and `STRATUM_NODE`, and the client re-checks it with
+   the client at runtime as `window.__ENV__.STRATUM_ORIGIN` and `STRATUM_NODE` (the `forum-env` command prints them
+   from the validated `forum.toml` for the deploy step to inject), and the client re-checks it with
    the same code (`nostr_bbs_config::stratum::StratumNode`); a malformed pair turns the feature off.
 3. When the pair is present, the forum client shows signed-in members a private storage card. It checks
    membership with a signed GET of the member's own pod root, using `GET /api/v1/admission/operation` only
@@ -59,6 +60,10 @@ On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier 
 ## Consequences
 
 - One fewer Worker secret and one fewer server-side forwarder; anti-drift rule 4 keeps both out of `crates/`.
+- Operators who ran the native tier must clean up by hand, because removing a binding does not remove a secret:
+  `wrangler secret delete NATIVE_POD_ADMIN_KEY` on the auth worker; revoke or rotate that key on, or decommission,
+  any native pod server that accepted it; remove the `NATIVE_POD_URL` build variable from CI (SETUP.md, "Removing
+  the old native pod tier").
 - Removing `ForumConfig::native_pod` and `schema::NativePod` is a breaking change to `nostr-bbs-config`, released
   with the next library version.
 - The private tier works only where the Stratum gate allows the forum's origin and answers CORS preflights and

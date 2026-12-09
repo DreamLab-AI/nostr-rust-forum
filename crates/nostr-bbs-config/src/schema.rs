@@ -591,9 +591,10 @@ pub struct Nip05 {
 ///
 /// Both fields are set or neither is: an empty `[stratum]` table is the same
 /// as no table. [`node`](Self::node) applies the rules on
-/// [`StratumNode`](crate::stratum::StratumNode), and its result is projected
-/// to the forum client's `window.__ENV__` as `STRATUM_ORIGIN` and
-/// `STRATUM_NODE` with [`StratumNode::env_vars`](crate::stratum::StratumNode::env_vars).
+/// [`StratumNode`](crate::stratum::StratumNode). The `forum-env` command
+/// ([`crate::client_env`]) prints the result as `STRATUM_ORIGIN` and
+/// `STRATUM_NODE` for the deploy pipeline to inject into the forum client's
+/// `window.__ENV__`.
 ///
 /// # Example
 ///

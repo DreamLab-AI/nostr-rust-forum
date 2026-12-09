@@ -34,6 +34,10 @@ relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision f
   `[native_pod]` table in `forum.toml` is still accepted and ignored, pinned by a test, so a deployment can repin before
   deleting it.
 - `scripts/anti-drift-lint.sh` rule 4 refuses `NATIVE_POD`, `NativePod` and the provision route in `crates/`.
+- **Operator action required** if you ran the native tier: `wrangler secret delete NATIVE_POD_ADMIN_KEY` (and
+  `NATIVE_POD_URL`, if set as a secret) on the auth worker; revoke or rotate that admin key on, or decommission, every
+  native pod server that accepted it; remove the `NATIVE_POD_URL` variable from CI. Removing the binding from
+  `wrangler.toml` deletes neither.
 
 ### Private storage card and in-app join on a Stratum node (ADR-2045, proposed)
 
@@ -60,8 +64,9 @@ follow, and need the Stratum gate's cross-origin support.
 - **`nostr-bbs-config`:** an optional `[stratum]` section with `origin` and `node`, both or neither. `origin` must be a
   canonical `https` origin under the node's own rules (lowercase host, optional non-default port, no path, query,
   fragment or trailing slash), because the node compares signed URLs byte for byte; `node` must be `did:nostr:` plus
-  64 lowercase hex. Unknown keys are refused. New `stratum` module: `StratumNode` and `StratumNode::env_vars`, the
-  `STRATUM_ORIGIN` / `STRATUM_NODE` pair the deploy pipeline injects into the forum client's `window.__ENV__`.
+  64 lowercase hex. Unknown keys are refused. New `stratum` module (`StratumNode`) and `client_env` module, and a
+  `forum-env` command that prints the `STRATUM_ORIGIN` / `STRATUM_NODE` pair from the validated `forum.toml` (JSON, or
+  with `--script` a `<script>` merging into `window.__ENV__`) for the deploy step to inject.
 - **`client-core`:** `auth::nip98::nip98_unsigned_event` and `sign_nip98_token` factor the signer-path builder out of
   `create_nip98_token_with_signer` (tags and their order unchanged). A new `stratum` module reads the node from
   `window.__ENV__` with the config rules, builds pod URLs that need no percent-encoding, models requests so that a body

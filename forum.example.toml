@@ -303,8 +303,9 @@ resolver_mode = "d1"
 # OPTIONAL (ADR-2045). When set, signed-in members see their private pod on
 # this node and can join it with an invitation from the node's operator. The
 # forum never holds a credential for the node: every request is signed by the
-# member's own key in the browser. Set both keys or neither. Projected to the
-# forum client's window.__ENV__ as STRATUM_ORIGIN and STRATUM_NODE.
+# member's own key in the browser. Set both keys or neither. `forum-env forum.toml
+# --script` (nostr-bbs-config) prints them as STRATUM_ORIGIN and STRATUM_NODE
+# for the deploy step to inject into the forum client's window.__ENV__.
 # [stratum]
 # origin = "https://stratum.example"   # the node's canonical origin: https, no path, no trailing slash
 # node   = "did:nostr:<64 lowercase hex>"  # the node's identity, as the node's operator reports it

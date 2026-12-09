@@ -241,26 +241,40 @@ stripped, and a blank value is treated as absent.
 
 ### Stratum node at runtime (optional, ADR-2045)
 
-When `forum.toml` has a `[stratum]` section, inject its two values into the
-forum client's `window.__ENV__` from the served `index.html`; they are public,
-so use repository variables, not secrets:
+When `forum.toml` has a `[stratum]` section, the forum client needs its two
+values in `window.__ENV__`. Do not type them a second time: let the deploy
+step print them from the validated file and inject the result into the served
+`index.html`, **after** your own `window.__ENV__` script (it merges into it):
 
-```html
-<script>
-window.__ENV__ = {
-  STRATUM_ORIGIN: "https://stratum.example",
-  STRATUM_NODE: "did:nostr:<64 lowercase hex>"
-};
-</script>
+```sh
+cargo run -p nostr-bbs-config --bin forum-env -- forum.toml --script
+# <script>window.__ENV__=Object.assign(window.__ENV__||{},{"STRATUM_NODE":"did:nostr:…","STRATUM_ORIGIN":"https://stratum.example"});</script>
 ```
 
-`nostr_bbs_config::stratum::StratumNode::env_vars` gives the exact pair. The
-client re-checks both with the rules `forum.toml` is validated with
+Without `--script` it prints the JSON object only. It exits 1 and prints
+nothing if `forum.toml` does not validate, and prints `{}` (or a script that
+adds nothing) when there is no `[stratum]`. The values are public.
+
+The client re-checks both with the same rules
 (`nostr_bbs_client_core::stratum::configured_node`): an unset pair means no
 private storage, and a malformed or half-set pair turns the feature off with a
 console warning. No Worker takes part: the browser calls the node directly with
-requests signed by the member's own key, so the node must allow the forum's
-origin (CORS). Never put a node credential in `__ENV__`, a Worker or a secret.
+requests signed by the member's own key, so the node must list the forum's
+origin in its browser origins (CORS). Never put a node credential in
+`__ENV__`, a Worker or a secret.
+
+### Removing the old native pod tier (ADR-2045)
+
+Deleting the binding from `wrangler.toml` does not delete a secret already set.
+If your deployment ever used the native pod tier:
+
+1. Delete the shared admin key from the auth worker:
+   `wrangler secret delete NATIVE_POD_ADMIN_KEY --name <your auth worker>`
+   (and `NATIVE_POD_URL`, if you set it as a secret).
+2. Revoke or rotate that admin key on every native pod server it was accepted
+   by (`/_admin/provision`), or decommission the server.
+3. Remove the `NATIVE_POD_URL` variable or secret from your CI and build
+   environment: the old client read it at build time.
 
 ### Search visibility: messages must be ingested as `public`
 

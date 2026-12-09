@@ -1,10 +1,11 @@
 //! The Stratum node a forum points its members at for private storage.
 //!
 //! A [`StratumNode`] is the validated pair of a node's canonical origin and its
-//! `did:nostr` identity. The deploy pipeline builds one from the `[stratum]`
-//! section of `forum.toml` ([`crate::schema::Stratum`]) and projects it into
+//! `did:nostr` identity. It is built from the `[stratum]` section of
+//! `forum.toml` ([`crate::schema::Stratum`]); the `forum-env` command
+//! ([`crate::client_env`]) prints it for the deploy pipeline to inject into
 //! the forum client's `window.__ENV__` under [`ORIGIN_ENV_KEY`] and
-//! [`NODE_ENV_KEY`]; the client rebuilds it from those two strings with the
+//! [`NODE_ENV_KEY`]. The client rebuilds it from those two strings with the
 //! same rules, so a value the config refuses is also refused at runtime.
 //!
 //! The origin rules are byte-exact because the node compares a signed
@@ -143,7 +144,7 @@ impl StratumNode {
         &self.node[DID_PREFIX.len()..]
     }
 
-    /// The `window.__ENV__` entries the deploy pipeline injects for the forum
+    /// The `window.__ENV__` entries `forum-env` prints for the forum
     /// client: `[(ORIGIN_ENV_KEY, origin), (NODE_ENV_KEY, node)]`.
     pub fn env_vars(&self) -> [(&'static str, &str); 2] {
         [(ORIGIN_ENV_KEY, self.origin()), (NODE_ENV_KEY, self.node())]
