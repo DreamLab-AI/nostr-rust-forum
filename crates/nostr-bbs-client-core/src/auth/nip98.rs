@@ -145,7 +145,9 @@ thread_local! {
 ///
 /// Mirrors `nostr_bbs_core::nip98::create_token_at` but routes the signing
 /// step through the Signer trait so non-PRF backends (NIP-07, hardware) can
-/// participate.
+/// participate, and adds a per-call `nonce` tag (see [`nip98_unsigned_event`]).
+/// The timestamp comes from `js_sys::Date::now()`, so call this immediately
+/// before sending the request.
 pub async fn create_nip98_token_with_signer(
     signer: &dyn Signer,
     url: &str,
@@ -153,40 +155,79 @@ pub async fn create_nip98_token_with_signer(
     body: Option<&[u8]>,
 ) -> Result<String, Nip98ClientError> {
     let now_secs = (Date::now() / 1000.0) as u64;
+    sign_nip98_token(signer, url, method, body, now_secs, &next_nonce()).await
+}
 
-    let mut tags = vec![
-        vec!["u".to_string(), url.to_string()],
-        vec!["method".to_string(), method.to_string()],
-    ];
-    // Uniqueness nonce. Two authed reads fired in the same second (e.g. the admin
-    // Overview card and the Pending tab both GET /api/admin/registrations on load)
-    // otherwise produce byte-identical NIP-98 events — same created_at seconds,
-    // same tags, empty content → identical event id → the worker's NIP-98 replay
-    // guard 401s the duplicate, blanking the data until a manual refresh. A
-    // per-call nonce makes each token's id unique; extra tags are ignored by
-    // NIP-98 validators (they only read `u`, `method`, and `payload`).
+/// A nonce no other NIP-98 token from this document shares: the current time
+/// in milliseconds and a per-document counter.
+pub(crate) fn next_nonce() -> String {
     let nonce = NIP98_NONCE.with(|c| {
         let v = c.get().wrapping_add(1);
         c.set(v);
         v
     });
-    tags.push(vec![
-        "nonce".to_string(),
-        format!("{}-{}", Date::now() as u64, nonce),
-    ]);
+    format!("{}-{}", Date::now() as u64, nonce)
+}
+
+/// The unsigned NIP-98 event behind [`create_nip98_token_with_signer`].
+///
+/// Tags, in order: `u`, `method`, `nonce`, then `payload` (the lowercase hex
+/// SHA-256 of `body`) exactly when `body` is `Some`, including an empty body.
+/// The event has kind 27235 and empty content.
+///
+/// The nonce exists because two authed reads fired in the same second (e.g.
+/// the admin Overview card and the Pending tab both GET
+/// /api/admin/registrations on load) otherwise produce byte-identical events:
+/// same `created_at` seconds, same tags, empty content, so an identical event
+/// id, and a replay guard refuses the second. Verifiers read only `u`,
+/// `method` and `payload` and ignore other tags.
+pub fn nip98_unsigned_event(
+    pubkey: &str,
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    created_at: u64,
+    nonce: &str,
+) -> UnsignedEvent {
+    let mut tags = vec![
+        vec!["u".to_string(), url.to_string()],
+        vec!["method".to_string(), method.to_string()],
+        vec!["nonce".to_string(), nonce.to_string()],
+    ];
     if let Some(body_bytes) = body {
         let hash = Sha256::digest(body_bytes);
         tags.push(vec!["payload".to_string(), hex::encode(hash)]);
     }
-
-    let unsigned = UnsignedEvent {
-        pubkey: signer.public_key().to_string(),
-        created_at: now_secs,
+    UnsignedEvent {
+        pubkey: pubkey.to_string(),
+        created_at,
         kind: HTTP_AUTH_KIND,
         tags,
         content: String::new(),
-    };
+    }
+}
 
+/// Sign [`nip98_unsigned_event`] through `signer` and base64-encode the
+/// signed event: the value that follows `Nostr ` in an `Authorization`
+/// header.
+///
+/// Target-independent: `created_at` and `nonce` come from the caller, so this
+/// runs in native tests as well as in the browser.
+///
+/// # Errors
+///
+/// [`Nip98ClientError::Signer`] when the signer refuses or fails, and
+/// [`Nip98ClientError::TokenCreation`] if the signed event cannot be
+/// serialised.
+pub async fn sign_nip98_token(
+    signer: &dyn Signer,
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    created_at: u64,
+    nonce: &str,
+) -> Result<String, Nip98ClientError> {
+    let unsigned = nip98_unsigned_event(signer.public_key(), url, method, body, created_at, nonce);
     let signed = signer
         .sign_event(unsigned)
         .await

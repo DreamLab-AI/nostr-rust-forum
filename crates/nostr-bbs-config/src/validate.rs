@@ -368,6 +368,10 @@ pub fn validate_config(cfg: &ForumConfig) -> Result<(), String> {
         }
     }
 
+    if let Some(stratum) = &cfg.stratum {
+        stratum.node().map_err(|e| e.to_string())?;
+    }
+
     for pk in &cfg.search_archivists {
         if pk.len() != 64
             || !pk
@@ -718,13 +722,7 @@ mod tests {
                 operator: "tier-2".into(),
             },
             nip05: Nip05::default(),
-            native_pod: NativePod {
-                enabled: false,
-                base_url: "https://pods-native.example.com".into(),
-                allowlist_cohorts: Vec::new(),
-                git_enabled: true,
-                admin_provision_url: String::new(),
-            },
+            stratum: None,
             provision: Provision::default(),
             export: Export::default(),
             git: Git::default(),
@@ -1831,6 +1829,119 @@ bot_profile = "tag"
             let raw = format!(r#"[{{"id":"open","section_order":{bad}}}]"#);
             let err = validate_zone_config_json(&raw).unwrap_err();
             assert!(err.contains("section_order"), "{bad}: {err}");
+        }
+    }
+
+    /// A deployment's `forum.toml` may still carry the removed `[native_pod]`
+    /// section until it is repinned. `ForumConfig` ignores unknown sections,
+    /// so the leftover table must keep loading rather than break the deploy.
+    #[test]
+    fn a_leftover_native_pod_section_is_ignored() {
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../forum.example.toml"),
+        )
+        .unwrap();
+        let toml = format!(
+            "{base}\n[native_pod]\nenabled = true\nbase_url = \"https://pods-native.example.com\"\n\
+             allowlist_cohorts = [\"members\"]\ngit_enabled = true\n\
+             admin_provision_url = \"https://pods-native.example.com/_admin/provision\"\n"
+        );
+        assert!(crate::load_from_str(&toml).is_ok());
+    }
+
+    fn example_with(extra: &str) -> Result<ForumConfig, crate::ConfigError> {
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../forum.example.toml"),
+        )
+        .unwrap();
+        crate::load_from_str(&format!("{base}\n{extra}"))
+    }
+
+    const NODE_DID: &str =
+        "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    #[test]
+    fn stratum_absent_or_empty_is_off() {
+        let absent = example_with("").expect("example loads");
+        assert!(absent.stratum.is_none());
+        let empty = example_with("[stratum]\n").expect("empty section loads");
+        assert!(empty
+            .stratum
+            .expect("section parsed")
+            .node()
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stratum_with_both_fields_loads_and_projects() {
+        let cfg = example_with(&format!(
+            "[stratum]\norigin = \"https://stratum.example\"\nnode = \"{NODE_DID}\"\n"
+        ))
+        .expect("valid section loads");
+        let node = cfg.stratum.unwrap().node().unwrap().expect("configured");
+        assert_eq!(
+            node.env_vars(),
+            [
+                ("STRATUM_ORIGIN", "https://stratum.example"),
+                ("STRATUM_NODE", NODE_DID)
+            ]
+        );
+    }
+
+    #[test]
+    fn stratum_one_field_without_the_other_is_refused() {
+        let err = example_with("[stratum]\norigin = \"https://stratum.example\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stratum.node is required"), "{err}");
+        let err = example_with(&format!("[stratum]\nnode = \"{NODE_DID}\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stratum.origin is required"), "{err}");
+    }
+
+    #[test]
+    fn stratum_non_canonical_values_are_refused_on_load() {
+        for (origin, node, needle) in [
+            ("http://stratum.example", NODE_DID, "https://"),
+            ("https://stratum.example/", NODE_DID, "trailing slash"),
+            ("https://stratum.example/pods", NODE_DID, "path"),
+            ("https://Stratum.example", NODE_DID, "lowercase"),
+            ("https://stratum.example:443", NODE_DID, "not 443"),
+            (
+                "https://stratum.example",
+                "did:nostr:79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798",
+                "64 lowercase hex",
+            ),
+            (
+                "https://stratum.example",
+                "did:nostr:abc",
+                "64 lowercase hex",
+            ),
+        ] {
+            let err = example_with(&format!(
+                "[stratum]\norigin = \"{origin}\"\nnode = \"{node}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(needle), "{origin} {node}: {err}");
+        }
+    }
+
+    #[test]
+    fn stratum_unknown_keys_are_refused() {
+        for key in [
+            "enabled = true",
+            "allowlist_cohorts = []",
+            "base_url = \"x\"",
+        ] {
+            let err = example_with(&format!(
+                "[stratum]\norigin = \"https://stratum.example\"\nnode = \"{NODE_DID}\"\n{key}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("unknown field"), "{key}: {err}");
         }
     }
 }

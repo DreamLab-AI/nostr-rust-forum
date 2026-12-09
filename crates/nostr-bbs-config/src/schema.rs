@@ -53,9 +53,9 @@ pub struct ForumConfig {
     /// NIP-05 resolution policy (JSS Phase 1; ADR-086).
     #[serde(default)]
     pub nip05: Nip05,
-    /// Native solid-pod-rs server (agentbox tier) configuration.
+    /// Optional Stratum node providing private member storage (ADR-2045).
     #[serde(default)]
-    pub native_pod: NativePod,
+    pub stratum: Option<Stratum>,
     /// Pod creation / provisioning policy (JSS Phase 1).
     #[serde(default)]
     pub provision: Provision,
@@ -581,40 +581,57 @@ pub struct Nip05 {
     pub pod_base_url: Option<String>,
 }
 
-/// Native solid-pod-rs server (agentbox tier) configuration.
-/// When enabled, users in `allowlist_cohorts` get a second pod on the
-/// native server with full git support.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct NativePod {
-    /// Whether the native (server-Tokio) pod tier is enabled.
+/// `[stratum]` — an optional Stratum node providing private member storage
+/// (ADR-2045).
+///
+/// When set, signed-in members can see and join their private pod on this
+/// node. The forum holds no credential for the node: every request is signed
+/// in the member's browser. Presence means enabled; the node itself decides
+/// membership, so there is no cohort list.
+///
+/// Both fields are set or neither is: an empty `[stratum]` table is the same
+/// as no table. [`node`](Self::node) applies the rules on
+/// [`StratumNode`](crate::stratum::StratumNode). The `forum-env` command
+/// ([`crate::client_env`]) prints the result as `STRATUM_ORIGIN` and
+/// `STRATUM_NODE` for the deploy pipeline to inject into the forum client's
+/// `window.__ENV__`.
+///
+/// # Example
+///
+/// ```
+/// use nostr_bbs_config::schema::Stratum;
+///
+/// let hex = "ab".repeat(32);
+/// let section: Stratum = toml::from_str(&format!(
+///     "origin = \"https://stratum.example\"\nnode = \"did:nostr:{hex}\"\n"
+/// ))?;
+/// let node = section.node()?.ok_or("both fields are set")?;
+/// assert_eq!(node.env_vars()[0], ("STRATUM_ORIGIN", "https://stratum.example"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stratum {
+    /// Canonical origin of the node's gate, e.g. `https://stratum.example`:
+    /// `https`, no path and no trailing slash.
     #[serde(default)]
-    pub enabled: bool,
-    /// Public base URL of the native server (e.g. `https://pods-native.example.com`)
+    pub origin: String,
+    /// The node's `did:nostr:<64 lowercase hex>` identity.
     #[serde(default)]
-    pub base_url: String,
-    /// Cohorts eligible for a native pod.  Empty = all authenticated users.
-    #[serde(default)]
-    pub allowlist_cohorts: Vec<String>,
-    /// Whether git features are enabled on this native server.
-    #[serde(default = "bool_true")]
-    pub git_enabled: bool,
-    /// URL the CF auth-worker POSTs to in order to provision a pod on the native server.
-    /// Set to "{native_base_url}/_admin/provision/{pubkey}" pattern — auth-worker
-    /// fills in the pubkey. Leave blank if admin provisioning is not needed.
-    #[serde(default)]
-    pub admin_provision_url: String,
+    pub node: String,
 }
 
-impl Default for NativePod {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: String::new(),
-            allowlist_cohorts: vec![],
-            git_enabled: true,
-            admin_provision_url: String::new(),
-        }
+impl Stratum {
+    /// The validated node, or `None` when neither field is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StratumError`](crate::stratum::StratumError) when exactly
+    /// one field is set or a set field breaks its rules.
+    pub fn node(
+        &self,
+    ) -> Result<Option<crate::stratum::StratumNode>, crate::stratum::StratumError> {
+        crate::stratum::StratumNode::from_parts(Some(&self.origin), Some(&self.node))
     }
 }
 

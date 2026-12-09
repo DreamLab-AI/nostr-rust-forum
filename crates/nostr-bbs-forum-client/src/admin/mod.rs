@@ -51,6 +51,24 @@ pub enum AdminTab {
     Encryption,
 }
 
+/// Opens `view` on a tab signal, notifying only when it changes. A click on
+/// the tab already showing leaves its content mounted, so it does not run
+/// again what a mount runs (the Users view's signed steward check, which
+/// spends a request from the steward's window at the storage node).
+/// Returns whether the view changed.
+pub fn select<T: PartialEq + Send + Sync + 'static>(signal: RwSignal<T>, view: T) -> bool {
+    signal
+        .try_maybe_update(|current| {
+            if *current == view {
+                (false, false)
+            } else {
+                *current = view;
+                (true, true)
+            }
+        })
+        .unwrap_or(false)
+}
+
 /// Sub-views within the consolidated Members tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MembersView {
@@ -959,5 +977,36 @@ fn parse_channel_content(content: &str) -> (String, String) {
             (name, description)
         }
         Err(_) => ("Unnamed Channel".to_string(), String::new()),
+    }
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_click_on_the_tab_already_showing_notifies_nothing() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let tab = RwSignal::new(MembersView::Active);
+            let renders = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&renders);
+            // Stands in for the `move || match sub_view.get()` that mounts
+            // the view: it reruns exactly when the signal notifies.
+            let shown = Memo::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tab.get()
+            });
+            assert_eq!(shown.get_untracked(), MembersView::Active);
+            assert_eq!(renders.load(Ordering::SeqCst), 1);
+            assert!(!select(tab, MembersView::Active), "unchanged");
+            assert_eq!(shown.get_untracked(), MembersView::Active);
+            assert_eq!(renders.load(Ordering::SeqCst), 1, "not rendered again");
+            assert!(select(tab, MembersView::Pending));
+            assert_eq!(shown.get_untracked(), MembersView::Pending);
+            assert_eq!(renders.load(Ordering::SeqCst), 2);
+        });
     }
 }

@@ -17,6 +17,11 @@ alloc-stats = []
 
 [dependencies]
 nostr-bbs-core = { workspace = true }
+nostr-bbs-config = { workspace = true }
+# Stratum's wire types (admission claim and notice, pod paths, profile card,
+# member states) and its signed-request verifier for tests (ADR-2045). Exact
+# pin: the crate is pre-1.0 and its admission bytes are a wire contract.
+stratum-node-core = "=0.1.0-alpha.14"
 nostr-bbs-sealed-search = { path = "../nostr-bbs-sealed-search", version = "0.1.0", default-features = false }
 nostr = { workspace = true }
 nostr-bbs-poker = { workspace = true }
@@ -67,6 +72,11 @@ web-sys = { workspace = true, features = [
     "RequestCache",
     "RequestMode",
     "RequestCredentials",
+    "AbortController",
+    "AbortSignal",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ResponseType",
     "RequestRedirect",
     "Request",
     "Response",
@@ -159,3 +169,5 @@ futures = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+# WHATWG URL parser, a native stand-in for the browser's, for URL round trips.
+url = "2.5"

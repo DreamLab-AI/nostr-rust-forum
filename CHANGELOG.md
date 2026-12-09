@@ -18,6 +18,86 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Native pod tier removed (ADR-2045)
+
+The self-hosted native pod tier of ADR-093 is gone. It was dead or broken in the kit: the `[native_pod]` section was
+parsed and never read, the client's native card appeared only when the build-time `NATIVE_POD_URL` was set, and the
+admin "Provision" button called an auth-worker route that forwarded a shared admin key to an external pod server and
+relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision forwarder and the unvalidated section).
+
+- **Auth worker:** `POST /api/native-pod/provision` and its handler are deleted; the route now falls through to 404. The
+  `NATIVE_POD_URL` var and the `NATIVE_POD_ADMIN_KEY` secret are no longer read. Operators can delete both after
+  deploying this worker.
+- **Forum client:** the native pod probe and card on `/pod` and the admin "Provision Native Pod" panel are deleted, as is
+  the `?tab=nativepods` alias. The Workers pod tier, its git probe and `GitPanel` are unchanged.
+- **`nostr-bbs-config` (breaking):** `ForumConfig::native_pod` and `schema::NativePod` are removed. A leftover
+  `[native_pod]` table in `forum.toml` is still accepted and ignored, pinned by a test, so a deployment can repin before
+  deleting it.
+- `scripts/anti-drift-lint.sh` rule 4 refuses `NATIVE_POD`, `NativePod` and the provision route in `crates/`.
+- **Operator action required** if you ran the native tier: `wrangler secret delete NATIVE_POD_ADMIN_KEY` (and
+  `NATIVE_POD_URL`, if set as a secret) on the auth worker; revoke or rotate that admin key on, or decommission, every
+  native pod server that accepted it; remove the `NATIVE_POD_URL` variable from CI. Removing the binding from
+  `wrangler.toml` deletes neither.
+
+### Stratum steward invitations from the admin Users tab (ADR-2045, proposed)
+
+A forum administrator whose key the Stratum node lists in `membership.stewards` sees "Invite to private storage" in the
+admin Users tab. Everyone else sees nothing: the panel appears only after a signed probe the node answers as a
+steward's. The steward picks a member; the node issues an invitation bound to that member's key, within its free
+capacity; the forum shows the link `<site>/pod#stratum-join=<invitation>` to copy, or sends it by encrypted direct
+message. Not a steward, the steward's own key, a key the node's administrator removed (only the administrator can
+re-admit it), a key that is already a member, no free slots, invitations off, an earlier workspace present and other
+refusals each have their own message. The steward route is new in Stratum 0.1.0-alpha.14, now released; no published
+crate exposes its request and answer types, so they stay local copies. A test compares them with a hand-written mirror
+of the alpha.14 controller's shapes, checked against the source by review; it would not detect a change on the node. A
+401 to the steward check is not read as "not a steward": the gate gives it both to a signature it did not accept and,
+while its gate-wide signature budget is spent, to a validly signed non-steward. The panel stays hidden, the console
+says both, and the check is not retried; it runs when the admin members list is opened from another view, and a click
+on the view already showing sends none. After a 429 the next attempt is newly signed with the same operation id, never
+resent. The operation id is also kept after a lost answer, 500, 502, 504 and any 503 but `runner_unavailable`, when the
+node may have issued, so trying again returns the same invitation instead of a second one holding another slot. The
+node's answer is read ignoring fields a newer node adds. Requests to the admission and steward routes send only
+`Accept`, `Authorization` and `Content-Type`, the node's narrower preflight list there.
+
+The membership probe now asks `GET /api/v1/admission/operation` after a 403 on the member's pod root, because a
+redeemed but still reserved key gets the same 403 as a key with no membership. Join polling follows the node's own
+client (250 ms doubling to 2 s) and honours `Retry-After`.
+
+### Private storage card and in-app join on a Stratum node (ADR-2045, proposed)
+
+When `window.__ENV__` names a node (`STRATUM_ORIGIN`, `STRATUM_NODE`), signed-in members see a "Private storage" card
+on `/pod`. Without the pair nothing is shown. Requests go from the browser straight to the node, signed by the member's
+own key; the node must list the forum's origin in its browser origins before any of this works.
+
+- **Membership:** a signed `GET` of the member's own pod root. Unreachable, origin not allowed, timed out, clock and
+  rate refusals are each a stated state with "Try again". The node-wide admission operation read is used only during a
+  join or on "Check membership".
+- **Files:** list folders, preview text and raster images, download, upload (create-only, with an offered replace on a
+  conflict) and delete files. `GET`, `HEAD`, `PUT` and `DELETE` only; no git on this tier.
+- **Join:** an invitation from `#stratum-join=<id>` (removed from the address bar at once) or pasted; the node's notice,
+  pinned to the configured node and origin, shown verbatim and accepted explicitly; then the node's own sequence
+  (redeem only if no membership, poll, profile card and access rules, confirm). A lost redemption is never resent.
+- `client-core` now depends on `stratum-node-core` `=0.1.0-alpha.14` at runtime (it is `publish = false`); no new
+  `getrandom` entry is needed for wasm32.
+
+### Stratum node for private member storage: config and request primitives (ADR-2045, proposed)
+
+The first half of the replacement. Nothing is shown to members yet: the private storage card and the in-app join
+follow, and need the Stratum gate's cross-origin support.
+
+- **`nostr-bbs-config`:** an optional `[stratum]` section with `origin` and `node`, both or neither. `origin` must be a
+  canonical `https` origin under the node's own rules (lowercase host, optional non-default port, no path, query,
+  fragment or trailing slash), because the node compares signed URLs byte for byte; `node` must be `did:nostr:` plus
+  64 lowercase hex. Unknown keys are refused. New `stratum` module (`StratumNode`) and `client_env` module, and a
+  `forum-env` command that prints the `STRATUM_ORIGIN` / `STRATUM_NODE` pair from the validated `forum.toml` (JSON, or
+  with `--script` a `<script>` merging into `window.__ENV__`) for the deploy step to inject.
+- **`client-core`:** `auth::nip98::nip98_unsigned_event` and `sign_nip98_token` factor the signer-path builder out of
+  `create_nip98_token_with_signer` (tags and their order unchanged). A new `stratum` module reads the node from
+  `window.__ENV__` with the config rules, builds pod URLs that need no percent-encoding, models requests so that a body
+  travels exactly with PUT and POST, and signs immediately before `fetch` with a nonce.
+- A native test proves the forum's tokens verify under Stratum's own `verify_request` (`stratum-node-core`
+  `=0.1.0-alpha.14`, the same exact pin client-core depends on).
+
 ### Unread: a dot per topic, unread-topic counts per section, and a floor
 
 A member reported that unread state could not be trusted: the index chips missed sections not opened for days, and in a

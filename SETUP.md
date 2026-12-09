@@ -144,7 +144,7 @@ wrangler r2 bucket create nostr-bbs-vectors
 
 Update each worker's `wrangler.toml` with the resource IDs from step 1:
 
-- `crates/nostr-bbs-auth-worker/wrangler.toml` -- D1 ID, KV IDs (SESSIONS, POD_META), R2 bucket, RP_ID, RP_NAME, EXPECTED_ORIGIN, POD_BASE_URL, NATIVE_POD_URL, NATIVE_POD_ADMIN_KEY (secret), WELCOME_MASTER_KEY (secret), DEVICE_KEYS_ENABLED
+- `crates/nostr-bbs-auth-worker/wrangler.toml` -- D1 ID, KV IDs (SESSIONS, POD_META), R2 bucket, RP_ID, RP_NAME, EXPECTED_ORIGIN, POD_BASE_URL, WELCOME_MASTER_KEY (secret), DEVICE_KEYS_ENABLED
 - `crates/nostr-bbs-pod-worker/wrangler.toml` -- KV ID (POD_META), EXPECTED_ORIGIN
 - `crates/nostr-bbs-preview-worker/wrangler.toml` -- KV ID (RATE_LIMIT), ALLOWED_ORIGIN, PREVIEW_ALLOWED_HOSTS (required: unset or blank fails closed and link previews answer 503; set it from `forum.toml` `[preview].allowed_hosts`, comma-separated)
 - `crates/nostr-bbs-relay-worker/wrangler.toml` -- D1 ID, RELAY_NAME, ALLOWED_ORIGIN(S), ZONE_CONFIG, DEVICE_KEYS_ENABLED, MESH_MODE, MESH_PEER_RELAYS, MESH_FEDERATED_KINDS, MESH_ALLOWED_REMOTE_DIDS
@@ -152,8 +152,8 @@ Update each worker's `wrangler.toml` with the resource IDs from step 1:
 
 Set your domain in all `RP_ID`, `EXPECTED_ORIGIN`, `ALLOWED_ORIGIN`, and `ALLOWED_ORIGINS` vars.
 
-Set the two secrets (`NATIVE_POD_ADMIN_KEY`, `WELCOME_MASTER_KEY`) with
-`wrangler secret put` -- never commit them to `wrangler.toml`.
+Set the secret `WELCOME_MASTER_KEY` with `wrangler secret put` -- never
+commit it to `wrangler.toml`.
 
 **`RELAY_URL` (relay-worker, REQUIRED in `nip42` mode).** The shipped
 `wrangler.toml` leaves it blank, and the relay fails closed on a blank value: it
@@ -238,6 +238,43 @@ retro BBS client's `config.rs` already reads, so one injection serves both
 clients). A runtime value beats the compile-time one; if neither is set the
 client falls back to the kit's deployed search worker. A trailing slash is
 stripped, and a blank value is treated as absent.
+
+### Stratum node at runtime (optional, ADR-2045)
+
+When `forum.toml` has a `[stratum]` section, the forum client needs its two
+values in `window.__ENV__`. Do not type them a second time: let the deploy
+step print them from the validated file and inject the result into the served
+`index.html`, **after** your own `window.__ENV__` script (it merges into it):
+
+```sh
+cargo run -p nostr-bbs-config --bin forum-env -- forum.toml --script
+# <script>window.__ENV__=Object.assign(window.__ENV__||{},{"STRATUM_NODE":"did:nostr:…","STRATUM_ORIGIN":"https://stratum.example"});</script>
+```
+
+Without `--script` it prints the JSON object only. It exits 1 and prints
+nothing if `forum.toml` does not validate, and prints `{}` (or a script that
+adds nothing) when there is no `[stratum]`. The values are public.
+
+The client re-checks both with the same rules
+(`nostr_bbs_client_core::stratum::configured_node`): an unset pair means no
+private storage, and a malformed or half-set pair turns the feature off with a
+console warning. No Worker takes part: the browser calls the node directly with
+requests signed by the member's own key, so the node must list the forum's
+origin in its browser origins (CORS). Never put a node credential in
+`__ENV__`, a Worker or a secret.
+
+### Removing the old native pod tier (ADR-2045)
+
+Deleting the binding from `wrangler.toml` does not delete a secret already set.
+If your deployment ever used the native pod tier:
+
+1. Delete the shared admin key from the auth worker:
+   `wrangler secret delete NATIVE_POD_ADMIN_KEY --name <your auth worker>`
+   (and `NATIVE_POD_URL`, if you set it as a secret).
+2. Revoke or rotate that admin key on every native pod server it was accepted
+   by (`/_admin/provision`), or decommission the server.
+3. Remove the `NATIVE_POD_URL` variable or secret from your CI and build
+   environment: the old client read it at build time.
 
 ### Search visibility: messages must be ingested as `public`
 
