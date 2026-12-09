@@ -45,9 +45,11 @@ A forum administrator whose key the Stratum node lists in `membership.stewards` 
 the admin Users tab. Everyone else sees nothing: the panel appears only after a signed probe the node answers as a
 steward's. The steward picks a member; the node issues an invitation bound to that member's key, within its free
 capacity; the forum shows the link `<site>/pod#stratum-join=<invitation>` to copy, or sends it by encrypted direct
-message. Not a steward, no free slots, invitations off, earlier data present and other refusals each have their own
-message. The steward route is new in Stratum's unreleased 0.1.0-alpha.14; its request and answer types are local
-copies until a release publishes them.
+message. Not a steward, the steward's own key, a key the node's administrator removed (only the administrator can
+re-admit it), a key that is already a member, no free slots, invitations off, an earlier workspace present and other
+refusals each have their own message. The steward route is new in Stratum's unreleased 0.1.0-alpha.14; its request
+and answer types are local copies until a release publishes them. Requests to the admission and steward routes send
+only `Accept`, `Authorization` and `Content-Type`, the node's narrower preflight list there.
 
 The membership probe now asks `GET /api/v1/admission/operation` after a 403 on the member's pod root, because a
 redeemed but still reserved key gets the same 403 as a key with no membership. Join polling follows the node's own

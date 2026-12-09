@@ -75,8 +75,12 @@ On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier 
 - Membership is decided by the node, not by forum cohorts; there is no cohort allow-list to configure.
 - Device-key sessions cannot use the private tier: a device subkey's DID is not the member's. A key change means
   a new membership.
-- A steward's invitation to a key that is already a member is issued, not refused (the node has no such refusal);
-  redeeming it changes nothing, but it holds a capacity slot until it expires.
+- A steward invites only keys new to the node. The node refuses, with nothing written, the steward's own key (403
+  `self_invitation`), a key whose membership its administrator ended (409 `subject_removed`; only the administrator
+  can re-admit it) and a key that is a member in any state (409 `subject_is_member`). These answers tell a steward
+  whether a key is a member or was removed.
+- Each check for the steward panel (a signed probe on opening the admin Users tab) spends one request from that
+  steward's own per-minute window at the node's gate; other callers cannot spend it.
 - Alternatives rejected: keeping the Worker forwarder re-pointed at Stratum's admin API (a node credential in a
   Worker); browser-signed calls to the node's administrator API (one Stratum administrator key, with full power,
   in a public-site browser session; the narrower steward role was adopted instead); a link to Stratum's own page only (passkey members have no NIP-07
@@ -110,9 +114,14 @@ publishes them). Nothing has run against a live gate. Checked on the base above:
   the transport's decisions (an answer is read only if it came, unredirected, from the signed URL; a streamed body
   is cut and the request aborted at the limit) and the `forum-env` projection of `[stratum]`.
 - `cargo test -p nostr-bbs-client-core --lib stratum::steward` and `--test stratum_verifier`: the steward probe
-  tells a steward (400) from anyone else (403) without issuing; the issue body is the node's request shape; an
-  answer naming another member, node, origin or join link is refused; each refusal has its own message; the issue
-  and probe requests pass `verify_request`.
+  tells a steward (400, or the gate's 429 `too_many_requests`, which only a verified steward reaches) from anyone
+  else (403 `forbidden`, the gate's body and the controller's alike) without issuing, and treats the gate's 401 as
+  trouble; the issue body is the node's request shape; an answer naming another member, node, origin or join link
+  is refused; each refusal, `self_invitation`, `subject_removed` and `subject_is_member` included, has its own
+  message; the issue and probe requests pass `verify_request`.
+- `cargo test -p nostr-bbs-client-core --lib stratum::tests` and `--test stratum_join`: every request to an
+  admission or steward route sends only `Accept`, `Authorization` and `Content-Type`, the gate's narrower preflight
+  list there; pod requests stay within the pod list.
 - Not done: anything in a browser. The `URL.href` round trip (guarded at runtime in `signed_fetch`), NIP-07
   signing, redirect handling (`redirect: "manual"`), the streamed body reader, the `no-cors` reachability probe (which reports "answers but refused this site", covering both an
   unlisted origin and a gate still without a member directory, since neither answer carries CORS fields),
