@@ -13,7 +13,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 1.0.0-beta.21, in lockstep. Core, config and rate-limit changed since 1.0.0-beta.20; mesh has no source change and moves
 with them so the four stay one version (it depends on config, whose public schema changed). Core's own changes are
 itemised in `crates/nostr-bbs-core/CHANGELOG.md`. The application crates (workers, forum and BBS clients, preview
-fetcher) are not published; deployments build them from source.
+fetcher) are not published; deployments build them from source. `nostr-bbs-setup-skill` (1.0.0-beta.10: no change
+since 1.0.0-beta.20, no use of the removed native-pod items, and its `^1.0.0-beta.10` dependencies accept beta.21) is
+not re-released. `nostr-bbs-ascii` (1.0.0-beta.10) changed in #127 but does not depend on the four and is not part of
+this release.
 
 - **`nostr-bbs-config` (breaking):** the `[stratum]` section replaces `[native_pod]` (ADR-2045, entries below);
   `ForumConfig::native_pod` and `schema::NativePod` are removed, while a leftover `[native_pod]` table is still accepted
@@ -22,8 +25,8 @@ fetcher) are not published; deployments build them from source.
   (ADR-2040, off by default), poker group no-limit settings (ADR-2041, ADR-2042), and `forum-env` projection of
   `[stratum]` into `window.__ENV__`.
 - **`nostr-bbs-core`:** precomputed-conversation-key NIP-44 and sealed-envelope helpers, `sealed::OriginalSealer`,
-  outer topic and reply tags on sealed envelopes, kanban approval-column checks, `BootProfile` bound to the baked
-  identity's pubkey, and the zone-rotation SQL used by ADR-2040.
+  outer topic and reply tags on sealed envelopes with a stricter outer-shape check on open, kanban approval-column
+  checks, `BootProfile` bound to the baked identity's pubkey, and the zone-rotation SQL used by ADR-2040.
 - **`nostr-bbs-rate-limit`:** `verify_nip98_at` and `verify_nip98_at_with_store` check a NIP-98 token against the
   request-arrival time for workers that read a large body first, capped at `MAX_TRANSFER_SECS`, with replay rows kept
   for `ARRIVAL_REPLAY_TTL_SECS` (pod worker attachment uploads, #162).
