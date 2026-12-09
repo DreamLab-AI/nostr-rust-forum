@@ -24,9 +24,17 @@
 //!   nonce.
 
 use nostr_bbs_config::stratum::{StratumNode, NODE_ENV_KEY, ORIGIN_ENV_KEY};
+use stratum_node_core::PodPath;
+pub mod admission;
+pub mod files;
+pub mod join;
+pub mod membership;
+pub mod reply;
+
 use nostr_bbs_core::signer::Signer;
 
 use crate::auth::nip98::{sign_nip98_token, Nip98ClientError};
+pub use reply::{Failure, Reply};
 
 /// The path prefix of every pod on a Stratum node.
 const PODS_PREFIX: &str = "/pods/";
@@ -75,6 +83,12 @@ fn warn(message: &str) {
 pub struct StratumUrl(String);
 
 impl StratumUrl {
+    /// The URL of `path` on `node`. A [`PodPath`] admits only characters no
+    /// URL parser re-encodes, so the result is sent exactly as signed.
+    pub fn for_path(node: &StratumNode, path: &PodPath) -> Self {
+        Self(format!("{}{}", node.origin(), path.as_str()))
+    }
+
     /// The URL as text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -264,80 +278,290 @@ pub async fn authorization(
     Ok(format!("Nostr {token}"))
 }
 
-/// Why [`signed_fetch`] could not obtain a response.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum StratumFetchError {
-    /// The browser would send a different URL from the one signed.
-    #[error("the browser would rewrite this URL, so its signature could not verify")]
-    UrlRewritten,
-    /// Signing failed or was refused.
-    #[error(transparent)]
-    Sign(#[from] Nip98ClientError),
-    /// The request could not be built or sent: no browser, or a network,
-    /// CORS or DNS failure. The node may be unreachable.
-    #[error("request failed: {0}")]
-    Network(String),
-}
+/// How long a request may take, body included, before it counts as
+/// unanswered: 30 seconds.
+pub const REQUEST_TIMEOUT_MS: u32 = 30_000;
 
-/// Signs `request` to `url` with `signer` and sends it at once.
+/// The largest answer body read for anything but a download: 1 MiB.
+pub const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// Signs `request` to `url` with `signer` and sends it at once, from the
+/// browser, to the node.
 ///
 /// The signature is made immediately before `fetch`, with the current time
 /// and a fresh nonce, because the gate accepts a signed request for only
-/// ±60 seconds. Before signing, the URL is passed through the browser's own
-/// parser and refused if the result differs, so the signed string is the
-/// string sent. The request carries no credentials (no cookies). Any HTTP
-/// status, including the gate's refusals, is returned as a response for the
-/// caller to interpret.
+/// ±60 seconds. Before signing, the URL goes through the browser's own parser
+/// and is refused if the result differs, so the signed string is the string
+/// sent. The request carries no cookies, and the whole exchange, body
+/// included, is abandoned after [`REQUEST_TIMEOUT_MS`]. At most `max_body`
+/// bytes of the answer are kept.
+///
+/// Every HTTP status, the gate's refusals included, is an `Ok` [`Reply`].
+/// When no answer can be read, a second, unsigned `no-cors` request to the
+/// node's notice route tells [`Failure::OriginNotAllowed`] (the node answers,
+/// but its CORS fields do not list this site) from [`Failure::Unreachable`].
 ///
 /// # Errors
 ///
-/// [`StratumFetchError::UrlRewritten`] if the browser would alter the URL,
-/// [`StratumFetchError::Sign`] if signing fails, and
-/// [`StratumFetchError::Network`] if no response arrives.
+/// The [`Failure`] saying why no answer was obtained.
 pub async fn signed_fetch(
+    node: &StratumNode,
     signer: &dyn Signer,
     url: &StratumUrl,
     request: &StratumRequest,
-) -> Result<web_sys::Response, StratumFetchError> {
-    use wasm_bindgen::JsCast;
+    max_body: usize,
+) -> Result<reply::Reply, reply::Failure> {
+    browser::signed_fetch(node, signer, url, request, max_body).await
+}
+
+/// Fetches the node's admission notice, unsigned.
+///
+/// # Errors
+///
+/// The [`Failure`](reply::Failure) saying why no answer was obtained.
+pub async fn fetch_notice(node: &StratumNode) -> Result<reply::Reply, reply::Failure> {
+    browser::fetch_notice(node).await
+}
+
+/// Resolves after `ms` milliseconds (browser only; native returns at once).
+pub async fn sleep_ms(ms: u32) {
+    browser::sleep_ms(ms).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+mod browser {
+    use super::reply::{Failure, Reply};
+    use super::*;
+    use wasm_bindgen::{closure::Closure, JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
-    let net = |e: wasm_bindgen::JsValue| StratumFetchError::Network(format!("{e:?}"));
+    /// How long the reachability check may take: 8 seconds.
+    const PROBE_TIMEOUT_MS: u32 = 8_000;
 
-    let parsed = web_sys::Url::new(url.as_str()).map_err(net)?;
-    if parsed.href() != url.as_str() {
-        return Err(StratumFetchError::UrlRewritten);
+    /// Clears the abort timer when dropped.
+    struct Deadline {
+        window: web_sys::Window,
+        handle: i32,
+        _closure: Closure<dyn FnMut()>,
     }
 
-    let created_at = (js_sys::Date::now() / 1000.0) as u64;
-    let nonce = crate::auth::nip98::next_nonce();
-    let auth = authorization(signer, url, request, created_at, &nonce).await?;
-
-    let headers = web_sys::Headers::new().map_err(net)?;
-    headers.set("Authorization", &auth).map_err(net)?;
-    for (name, value) in request.headers() {
-        headers.set(name, value).map_err(net)?;
+    impl Drop for Deadline {
+        fn drop(&mut self) {
+            self.window.clear_timeout_with_handle(self.handle);
+        }
     }
 
-    let init = web_sys::RequestInit::new();
-    init.set_method(request.method());
-    init.set_headers(&headers);
-    init.set_mode(web_sys::RequestMode::Cors);
-    init.set_credentials(web_sys::RequestCredentials::Omit);
-    if let Some(body) = request.body() {
-        let bytes = js_sys::Uint8Array::from(body);
-        init.set_body(&bytes.into());
+    fn deadline(
+        window: &web_sys::Window,
+        controller: &web_sys::AbortController,
+        ms: u32,
+    ) -> Option<Deadline> {
+        let controller = controller.clone();
+        let closure = Closure::<dyn FnMut()>::new(move || controller.abort());
+        let handle = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                closure.as_ref().unchecked_ref(),
+                i32::try_from(ms).unwrap_or(i32::MAX),
+            )
+            .ok()?;
+        Some(Deadline {
+            window: window.clone(),
+            handle,
+            _closure: closure,
+        })
     }
 
-    let window =
-        web_sys::window().ok_or_else(|| StratumFetchError::Network("no browser window".into()))?;
-    let req = web_sys::Request::new_with_str_and_init(url.as_str(), &init).map_err(net)?;
-    let resp = JsFuture::from(window.fetch_with_request(&req))
+    fn is_abort(error: &JsValue) -> bool {
+        error
+            .dyn_ref::<js_sys::Error>()
+            .is_some_and(|e| e.name() == "AbortError")
+    }
+
+    pub(super) async fn sleep_ms(ms: u32) {
+        let promise = js_sys::Promise::new(&mut |resolve, _| {
+            if let Some(window) = web_sys::window() {
+                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    &resolve,
+                    i32::try_from(ms).unwrap_or(i32::MAX),
+                );
+            }
+        });
+        let _ = JsFuture::from(promise).await;
+    }
+
+    async fn read_reply(resp: web_sys::Response, max_body: usize) -> Result<Reply, JsValue> {
+        let headers = resp.headers();
+        let get = |name: &str| headers.get(name).ok().flatten();
+        let content_type = get("Content-Type");
+        let etag = get("ETag");
+        let retry_after = get("Retry-After");
+        let buffer = JsFuture::from(resp.array_buffer()?).await?;
+        let array = js_sys::Uint8Array::new(&buffer);
+        let len = usize::try_from(array.length())
+            .unwrap_or(usize::MAX)
+            .min(max_body);
+        let mut body = vec![0u8; len];
+        array
+            .subarray(0, u32::try_from(len).unwrap_or(u32::MAX))
+            .copy_to(&mut body);
+        Ok(Reply {
+            status: resp.status(),
+            body,
+            content_type,
+            etag,
+            retry_after,
+        })
+    }
+
+    /// Sends `init` to `url` under a deadline and reads the answer.
+    async fn exchange(
+        window: &web_sys::Window,
+        url: &str,
+        init: &web_sys::RequestInit,
+        timeout_ms: u32,
+        max_body: usize,
+    ) -> Result<Reply, Result<(), ()>> {
+        // Err(Ok(())) is a timeout; Err(Err(())) is no answer at all.
+        let controller = web_sys::AbortController::new().map_err(|_| Err(()))?;
+        init.set_signal(Some(&controller.signal()));
+        let _deadline = deadline(window, &controller, timeout_ms);
+        let request = web_sys::Request::new_with_str_and_init(url, init).map_err(|_| Err(()))?;
+        let resp = match JsFuture::from(window.fetch_with_request(&request)).await {
+            Ok(resp) => resp,
+            Err(e) if is_abort(&e) => return Err(Ok(())),
+            Err(_) => return Err(Err(())),
+        };
+        let resp: web_sys::Response = resp.dyn_into().map_err(|_| Err(()))?;
+        match read_reply(resp, max_body).await {
+            Ok(reply) => Ok(reply),
+            Err(e) if is_abort(&e) => Err(Ok(())),
+            Err(_) => Err(Err(())),
+        }
+    }
+
+    /// Whether the node answers at all, asked without CORS: a `no-cors`
+    /// request yields an opaque answer from any server that answers, and
+    /// fails only when nothing does.
+    async fn node_answers(window: &web_sys::Window, node: &StratumNode) -> bool {
+        let init = web_sys::RequestInit::new();
+        init.set_method("GET");
+        init.set_mode(web_sys::RequestMode::NoCors);
+        init.set_credentials(web_sys::RequestCredentials::Omit);
+        let url = super::admission::AdmissionRoute::Notice.url(node);
+        let controller = match web_sys::AbortController::new() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        init.set_signal(Some(&controller.signal()));
+        let _deadline = deadline(window, &controller, PROBE_TIMEOUT_MS);
+        let Ok(request) = web_sys::Request::new_with_str_and_init(url.as_str(), &init) else {
+            return false;
+        };
+        JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .is_ok()
+    }
+
+    async fn classify(
+        window: &web_sys::Window,
+        node: &StratumNode,
+        outcome: Result<(), ()>,
+    ) -> Failure {
+        match outcome {
+            Ok(()) => Failure::TimedOut,
+            Err(()) if node_answers(window, node).await => Failure::OriginNotAllowed,
+            Err(()) => Failure::Unreachable,
+        }
+    }
+
+    pub(super) async fn signed_fetch(
+        node: &StratumNode,
+        signer: &dyn Signer,
+        url: &StratumUrl,
+        request: &StratumRequest,
+        max_body: usize,
+    ) -> Result<Reply, Failure> {
+        let window = web_sys::window().ok_or(Failure::Unreachable)?;
+        let parsed = web_sys::Url::new(url.as_str()).map_err(|_| Failure::UrlRewritten)?;
+        if parsed.href() != url.as_str() {
+            return Err(Failure::UrlRewritten);
+        }
+
+        let created_at = (js_sys::Date::now() / 1000.0) as u64;
+        let nonce = crate::auth::nip98::next_nonce();
+        let auth = authorization(signer, url, request, created_at, &nonce)
+            .await
+            .map_err(|e| Failure::Signer(e.to_string()))?;
+
+        let headers = web_sys::Headers::new().map_err(|_| Failure::Unreachable)?;
+        headers
+            .set("Authorization", &auth)
+            .map_err(|_| Failure::Unreachable)?;
+        for (name, value) in request.headers() {
+            headers.set(name, value).map_err(|_| Failure::Unreachable)?;
+        }
+        let init = web_sys::RequestInit::new();
+        init.set_method(request.method());
+        init.set_headers(&headers);
+        init.set_mode(web_sys::RequestMode::Cors);
+        init.set_credentials(web_sys::RequestCredentials::Omit);
+        init.set_cache(web_sys::RequestCache::NoStore);
+        if let Some(body) = request.body() {
+            let bytes = js_sys::Uint8Array::from(body);
+            init.set_body(&bytes.into());
+        }
+        match exchange(&window, url.as_str(), &init, REQUEST_TIMEOUT_MS, max_body).await {
+            Ok(reply) => Ok(reply),
+            Err(outcome) => Err(classify(&window, node, outcome).await),
+        }
+    }
+
+    pub(super) async fn fetch_notice(node: &StratumNode) -> Result<Reply, Failure> {
+        let window = web_sys::window().ok_or(Failure::Unreachable)?;
+        let init = web_sys::RequestInit::new();
+        init.set_method("GET");
+        init.set_mode(web_sys::RequestMode::Cors);
+        init.set_credentials(web_sys::RequestCredentials::Omit);
+        init.set_cache(web_sys::RequestCache::NoStore);
+        let url = super::admission::AdmissionRoute::Notice.url(node);
+        match exchange(
+            &window,
+            url.as_str(),
+            &init,
+            REQUEST_TIMEOUT_MS,
+            MAX_ANSWER_BYTES,
+        )
         .await
-        .map_err(net)?;
-    resp.dyn_into::<web_sys::Response>()
-        .map_err(|_| StratumFetchError::Network("fetch did not return a Response".into()))
+        {
+            Ok(reply) => Ok(reply),
+            Err(outcome) => Err(classify(&window, node, outcome).await),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod browser {
+    //! Off the browser there is no `fetch`: every request reports
+    //! [`Failure::Unreachable`](super::reply::Failure::Unreachable). Native
+    //! code drives the pure logic directly instead.
+    use super::reply::{Failure, Reply};
+    use super::*;
+
+    pub(super) async fn sleep_ms(_ms: u32) {}
+
+    pub(super) async fn signed_fetch(
+        _node: &StratumNode,
+        _signer: &dyn Signer,
+        _url: &StratumUrl,
+        _request: &StratumRequest,
+        _max_body: usize,
+    ) -> Result<Reply, Failure> {
+        Err(Failure::Unreachable)
+    }
+
+    pub(super) async fn fetch_notice(_node: &StratumNode) -> Result<Reply, Failure> {
+        Err(Failure::Unreachable)
+    }
 }
 
 #[cfg(test)]
