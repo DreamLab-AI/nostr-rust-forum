@@ -93,6 +93,7 @@
 - **Evidence:** crates/nostr-bbs-auth-worker/src/lib.rs:600-728 (handle_native_pod_provision → :703-724 forwards to /_admin/provision/{pubkey} and returns upstream status verbatim); depends on solid_pod_rs::provision::provision_pod owner-ACL behaviour (P1-d)
 - **Detail:** handle_native_pod_provision (admin NIP-98 gated) forwards to the native solid-pod-rs server at POST {NATIVE_POD_URL}/_admin/provision/{pubkey} and treats a 2xx as a successfully provisioned, usable pod. In the pinned solid-pod-rs 0.5.0-alpha.3 (no closeout fix), provision_pod leaves the owner root .acl unset, so deny-by-default locks the pod owner out of their own pod. The forum pins alpha.3, so e
 - **Decision:** FREEZE — track/require the solid-pod-rs closeout fix (owner root ACL seeded) before relying on this endpoint; until then document that provisioned pods need a manual owner-ACL write, or have the native server apply the P1-d fix.
+- **Closed 2026-12-09 by removal (ADR-2045):** the provision route, its handler and the `NATIVE_POD_*` bindings are deleted from the auth worker; nothing forwards to a native pod server.
 
 ### (clients-mesh) MediaEmbed YouTube detection indexes original URL with an offset found in the lowercased copy → panic on crafted post  — *✓ confirmed*
 - **Evidence:** crates/nostr-bbs-forum-client/src/components/media_embed.rs:41-44 (`let lower = url.to_lowercase(); ... lower.find("v=") ... &url[pos + 2..]`); reached via message_bubble.rs:79-80,219
@@ -113,6 +114,7 @@
 - **Evidence:** crates/nostr-bbs-config/src/validate.rs (no native_pod check, contrast git/governance URL checks at 149-175); schema.rs:330-362; consumption crates/nostr-bbs-auth-worker/src/lib.rs:682-712 (env-sourced, X-Pod-Admin-Key over unvalidated scheme)
 - **Detail:** validate_config has no branch for native_pod at all: base_url and admin_provision_url accept any string, including http:// / plaintext, and enabled=true with an empty base_url passes. admin_provision_url is the pod-provisioning control-plane. The auth-worker forwards a secret `X-Pod-Admin-Key` header to the native pod URL with no https enforcement, so a plaintext/typo'd endpoint leaks the admin ke
 - **Decision:** FIX — validate native_pod.base_url/admin_provision_url as https-only when enabled, and reconcile config-vs-env so the documented fields are actually consumed.
+- **Closed 2026-12-09 by removal (ADR-2045):** `[native_pod]` is removed from the schema (a leftover table is ignored). Its replacement, `[stratum]`, is validated: canonical `https` origin and `did:nostr` node, both or neither, unknown keys refused.
 
 ### (config-setup-canary) Large parts of the schema are aspirational/unwired (provision, export, git, governance routing)  — *✓ confirmed*
 - **Evidence:** grep counts across crates/ excluding config crate: keys_at_signup/privkey_filename/private_dir/payments.enabled/export.enabled/git.enabled/governance.route/clone_url_base = 0 each; schema.rs:368-475 (provision/export/git blocks)

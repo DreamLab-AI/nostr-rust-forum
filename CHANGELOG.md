@@ -35,6 +35,23 @@ relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision f
   deleting it.
 - `scripts/anti-drift-lint.sh` rule 4 refuses `NATIVE_POD`, `NativePod` and the provision route in `crates/`.
 
+### Stratum node for private member storage: config and request primitives (ADR-2045, proposed)
+
+The first half of the replacement. Nothing is shown to members yet: the private storage card and the in-app join
+follow, and need the Stratum gate's cross-origin support.
+
+- **`nostr-bbs-config`:** an optional `[stratum]` section with `origin` and `node`, both or neither. `origin` must be a
+  canonical `https` origin under the node's own rules (lowercase host, optional non-default port, no path, query,
+  fragment or trailing slash), because the node compares signed URLs byte for byte; `node` must be `did:nostr:` plus
+  64 lowercase hex. Unknown keys are refused. New `stratum` module: `StratumNode` and `StratumNode::env_vars`, the
+  `STRATUM_ORIGIN` / `STRATUM_NODE` pair the deploy pipeline injects into the forum client's `window.__ENV__`.
+- **`client-core`:** `auth::nip98::nip98_unsigned_event` and `sign_nip98_token` factor the signer-path builder out of
+  `create_nip98_token_with_signer` (tags and their order unchanged). A new `stratum` module reads the node from
+  `window.__ENV__` with the config rules, builds pod URLs that need no percent-encoding, models requests so that a body
+  travels exactly with PUT and POST, and signs immediately before `fetch` with a nonce.
+- A native test proves the forum's tokens verify under Stratum's own `verify_request` (`stratum-node-core`
+  `=0.1.0-alpha.13`, a client-core dev-dependency for native tests only).
+
 ### Unread: a dot per topic, unread-topic counts per section, and a floor
 
 A member reported that unread state could not be trusted: the index chips missed sections not opened for days, and in a

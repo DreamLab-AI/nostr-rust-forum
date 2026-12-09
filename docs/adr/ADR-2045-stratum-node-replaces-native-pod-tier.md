@@ -1,0 +1,88 @@
+---
+id: ADR-2045
+title: Private member storage on a Stratum node replaces the native pod tier
+date: 2026-12-09
+decision_status: proposed
+implementation_status: partial
+activation_status: inactive
+supersedes: []
+superseded_by: []
+verified_commit: "11e7ba2c (the base this change was verified on)"
+owner: jjohare
+review_trigger: acceptance of this ADR (then record the supersession of ADR-093's native tier); the Stratum gate shipping cross-origin support; a stratum-node-core release past 0.1.0-alpha.13 (the client-core dev-dependency pin moves with it); Stratum gaining delegated invitation rights or device-key delegation; any proposal for a Worker to call a Stratum node
+repo: nostr-rust-forum
+domain: BASELINE-architecture.md
+evidence_class:
+acceptance_boundary:
+---
+
+# ADR-2045 — Private member storage on a Stratum node replaces the native pod tier
+
+## Context
+
+ADR-093 (archive) added a self-hosted pod tier: a bare solid-pod-rs server behind a Cloudflare Tunnel,
+provisioned through `POST /api/native-pod/provision` on the auth worker with a pre-shared `X-Pod-Admin-Key`.
+In practice the `[native_pod]` section was never read, the card was switched on by the build-time
+`NATIVE_POD_URL`, the reference deployment's native host had no DNS record, and the forwarder kept a node
+credential in a Worker and relayed upstream answers verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision
+forwarder and the unvalidated section). A Stratum node now provides private member storage: its gate enforces
+NIP-98 and membership on every pod request, and it admits members by invitation.
+
+## Decision
+
+1. The kit removes the native tier: the `[native_pod]` schema, the auth-worker provision route and its
+   `NATIVE_POD_URL` / `NATIVE_POD_ADMIN_KEY` bindings, the client's native card and the admin provisioning tab.
+   A leftover `[native_pod]` table in `forum.toml` is ignored, not refused.
+2. The kit adds an optional `[stratum]` section (`origin`, `node`), set together or not at all. `origin` is a
+   canonical `https` origin under the node's own canonical-origin rules (lowercase host, optional non-default
+   port, nothing after the authority); `node` is `did:nostr:` plus 64 lowercase hex. The pair is projected to
+   the client at runtime as `window.__ENV__.STRATUM_ORIGIN` and `STRATUM_NODE`, and the client re-checks it with
+   the same code (`nostr_bbs_config::stratum::StratumNode`); a malformed pair turns the feature off.
+3. When the pair is present, the forum client shows signed-in members a private storage card. It checks
+   membership with a signed GET of the member's own pod root, using `GET /api/v1/admission/operation` only
+   during a join because that route's rate bucket is node-wide. It browses the member's pod at `/pods/<hex>/`
+   with GET, HEAD, PUT and DELETE only, and redeems an invitation in-app following Stratum's admission sequence
+   (notice pinned to the configured node and origin, claim, poll, profile card, confirm).
+4. No Worker calls Stratum and no Worker holds a Stratum credential. Every request is signed in the browser by
+   the member's identity key through the nonce-carrying signer path (`client-core` `stratum` module over
+   `sign_nip98_token`), never `nostr_bbs_core::nip98::create_token_at`. A request URL is built only from
+   characters no URL parser re-encodes, signed immediately before `fetch`, and sent as the exact signed string.
+   A body travels exactly with PUT and POST, so a bodiless POST cannot be sent.
+5. Invitations are issued by the node operator with the `stratum` CLI and delivered to the member by NIP-17 DM
+   or a fragment link (`#stratum-join=`), never a query string, log or clear relay event. The forum holds no
+   admission authority.
+6. The R2 pod worker remains the open public-media tier, unchanged.
+
+On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier stands.
+
+## Consequences
+
+- One fewer Worker secret and one fewer server-side forwarder; anti-drift rule 4 keeps both out of `crates/`.
+- Removing `ForumConfig::native_pod` and `schema::NativePod` is a breaking change to `nostr-bbs-config`, released
+  with the next library version.
+- The private tier works only where the Stratum gate allows the forum's origin and answers CORS preflights and
+  refusals. Until it does, a configured deployment's requests fail in the browser.
+- Git features are not offered on the private tier: the gate takes no POST on pod routes.
+- Membership is decided by the node, not by forum cohorts; there is no cohort allow-list to configure.
+- Device-key sessions cannot use the private tier: a device subkey's DID is not the member's. A key change means
+  a new membership.
+- Alternatives rejected: keeping the Worker forwarder re-pointed at Stratum's admin API (a node credential in a
+  Worker); browser-signed admin calls (one Stratum administrator key in a public-site browser session, and the
+  gate would have to expose admin routes); a link to Stratum's own page only (passkey members have no NIP-07
+  extension).
+
+## Verification
+
+Implementation is partial: decisions 1, 2 and 4 (the request primitives) are built; the card (3) and the in-app
+join (5) are not. Checked on the base above:
+
+- `cargo test -p nostr-bbs-client-core --test stratum_verifier`: tokens from the forum's signer path verify
+  under `stratum_node_core::verify_request` (published crate, `=0.1.0-alpha.13`) for GET, PUT, an empty PUT and
+  POST; a payload on GET, a trailing-slash difference, a wrong method, a tampered body and a token 61 s old are
+  refused; two identical requests in one second have distinct event ids; every `pod_url` parses as a gate
+  `PodPath` and is unchanged by a WHATWG URL parser. Removing the nonce tag fails two of these tests.
+- `cargo test -p nostr-bbs-config`: `[stratum]` absent or empty is off; both or neither; each non-canonical
+  origin and DID is refused with the rule it breaks; unknown keys are refused; a leftover `[native_pod]` loads.
+- `bash scripts/anti-drift-lint.sh`: rule 4 passes on this tree and fails on the pre-removal sources.
+- Not done: the browser `URL.href` round trip (guarded at runtime in `signed_fetch`), NIP-07 signing, and a
+  two-origin browser test against a local Stratum node, which needs the gate's cross-origin support.
