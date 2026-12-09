@@ -11,14 +11,26 @@
 //! published `stratum-node-core` 0.1.0-alpha.13 has no types for it, so the
 //! request and answer shapes here are local copies of the node's
 //! (`stratum-controller/src/api/steward.rs`, `IssueRequest` and
-//! `IssueResponse`). Replace them with the node's own types once a release
-//! that publishes them is pinned.
+//! `IssueResponse`, as of the forum-tier branch at `b71210b`). Replace them
+//! with the node's own types once a release that publishes them is pinned.
 //!
-//! The node's checks run in this order: signature (401); signer not a
-//! steward (403 `forbidden`, before the body is read and with nothing
-//! written); stored answer for a retry; the body (400). So a signed request
-//! with an empty object as its body tells a steward (400) from anyone else
-//! (403) without issuing anything: that is [`probe_body`].
+//! The node's gate answers the route first, in this order: no NIP-98
+//! `Authorization`, or one that does not parse (401); a claimed author that
+//! is not a steward in force (403 `forbidden`, with no signature checked);
+//! a signature that does not verify over the node's URL (401); a `payload`
+//! tag that is not the body's digest (401); then the steward's own window
+//! (429 `too_many_requests`, counted only for a listed steward's verified
+//! request). The controller then checks again: signature (401); signer not
+//! a steward (403 `forbidden`, the same body as the gate's, with nothing
+//! written); stored answer for a retry; the body (400); and only then
+//! whether invitations are on, the lifetime, and the subject, capacity and
+//! workspace (see [`issue_refusal`]).
+//!
+//! So a signed request with an empty object as its body tells a steward
+//! (400, or 429 when its window is spent) from anyone else (403) without
+//! issuing anything: that is [`probe_body`]. Each probe spends one request
+//! from the steward's own per-minute window
+//! (`limits.admission_requests_per_minute`); no one else's requests touch it.
 
 use std::fmt;
 
@@ -39,8 +51,8 @@ pub fn steward_url(node: &StratumNode) -> StratumUrl {
 }
 
 /// The body of the steward probe: an empty object, which a steward's request
-/// fails at the body check (400) and anyone else's at the steward check
-/// (403), so nothing is ever issued by it.
+/// fails at the controller's body check (400) and anyone else's at the
+/// gate's steward check (403), so nothing is ever issued by it.
 pub fn probe_body() -> Vec<u8> {
     b"{}".to_vec()
 }
@@ -61,6 +73,14 @@ pub fn probe_outcome(result: &Result<Reply, Failure>) -> StewardStatus {
     match result {
         Err(failure) => StewardStatus::Trouble(failure.describe()),
         Ok(reply) if reply.status == 400 => StewardStatus::Steward,
+        // The gate counts the steward window only after the steward check
+        // and the signature and payload checks, so only a steward sees it.
+        Ok(reply) if reply.status == 429 && reply.refusal().is("too_many_requests") => {
+            StewardStatus::Steward
+        }
+        // The gate's answer to a key it does not list, or the controller's
+        // when the steward was removed since the gate last read the list:
+        // one body for both.
         Ok(reply) if reply.status == 403 && reply.refusal().is("forbidden") => {
             StewardStatus::NotSteward
         }
@@ -188,12 +208,36 @@ pub fn check_issued(
 
 /// A sentence for a refused issue. Each refusal the node gives on this route
 /// has its own.
+///
+/// The node decides the subject in one step, with nothing written on a
+/// refusal: the steward's own key is 403 `self_invitation`; a key whose
+/// membership the node's administrator ended (removed or cancelled) is 409
+/// `subject_removed`, whatever data it left; a key that is a member in any
+/// other state is 409 `subject_is_member`. Earlier pod data never reaches a
+/// steward as a refusal of its own.
 pub fn issue_refusal(reply: &Reply) -> String {
     let refusal = reply.refusal();
     match (reply.status, refusal.code.as_str()) {
         (403, "forbidden") => {
             "Your key is not a steward of the storage node, so it cannot issue invitations."
                 .to_owned()
+        }
+        (403, "self_invitation") => {
+            "That is your own key. A steward cannot invite itself; ask the node's administrator."
+                .to_owned()
+        }
+        (409, "subject_removed") => {
+            "The node's administrator ended this key's membership, so only the node's \
+             administrator can invite it again."
+                .to_owned()
+        }
+        (409, "subject_is_member") => {
+            "This key is already a member of the storage node (possibly still joining, or \
+             suspended), so it needs no invitation."
+                .to_owned()
+        }
+        (503, "runner_unavailable") => {
+            "The storage node is still starting up and wrote nothing. Try again shortly.".to_owned()
         }
         (409, "no_capacity") => {
             "The storage node has no free membership slots left (every slot is held or already \
@@ -203,9 +247,9 @@ pub fn issue_refusal(reply: &Reply) -> String {
         (403, "invitations_disabled") => {
             "The storage node is not accepting new members at the moment.".to_owned()
         }
-        (409, "pod_data_present") | (409, "workspace_present") => {
-            "The storage node still holds data from this member's earlier membership. Its \
-             operator must clear it first."
+        (409, "workspace_present") => {
+            "The storage node still holds an earlier workspace for this key. Its operator must \
+             wipe it first."
                 .to_owned()
         }
         (409, "conflict") => {
@@ -334,6 +378,53 @@ mod tests {
             probe_outcome(&Ok(reply(401, Some("unauthorized"), ""))),
             StewardStatus::Trouble(_)
         ));
+    }
+
+    #[test]
+    fn the_probe_reads_the_gates_own_answers() {
+        // The gate's 403 to a key it does not list as a steward: the same
+        // bytes as the controller's (Stratum FT33, FT75).
+        let gate_403 = Reply {
+            status: 403,
+            body: br#"{"error":{"code":"forbidden","message":"signer is not a steward of this node"}}"#
+                .to_vec(),
+            ..Reply::default()
+        };
+        assert_eq!(probe_outcome(&Ok(gate_403)), StewardStatus::NotSteward);
+        // The gate's 401 to an unsigned, malformed or unverified request is
+        // the forum's own fault, never "not a steward".
+        let gate_401 = Reply {
+            status: 401,
+            body: br#"{"error":{"code":"unauthorized","message":"a signed request is required"}}"#
+                .to_vec(),
+            ..Reply::default()
+        };
+        assert!(matches!(
+            probe_outcome(&Ok(gate_401)),
+            StewardStatus::Trouble(_)
+        ));
+        // The gate counts a steward's own window only after it has found the
+        // key in its steward list and verified the signature and payload, so
+        // its 429 answers the probe: a steward, just busy.
+        let gate_429 = Reply {
+            status: 429,
+            body:
+                br#"{"error":{"code":"too_many_requests","message":"too many admission requests"}}"#
+                    .to_vec(),
+            retry_after: Some("30".into()),
+            ..Reply::default()
+        };
+        assert_eq!(probe_outcome(&Ok(gate_429)), StewardStatus::Steward);
+        // A pod route's 429 code is not the steward window's.
+        assert!(matches!(
+            probe_outcome(&Ok(reply(429, Some("rate_limited"), ""))),
+            StewardStatus::Trouble(_)
+        ));
+        // An application key is refused before the steward check: trouble.
+        assert!(matches!(
+            probe_outcome(&Ok(reply(403, Some("app_forbidden"), ""))),
+            StewardStatus::Trouble(_)
+        ));
         assert!(matches!(
             probe_outcome(&Err(Failure::Unreachable)),
             StewardStatus::Trouble(_)
@@ -396,7 +487,7 @@ mod tests {
             reply(403, Some("forbidden"), ""),
             reply(409, Some("no_capacity"), ""),
             reply(403, Some("invitations_disabled"), ""),
-            reply(409, Some("pod_data_present"), ""),
+            reply(409, Some("workspace_present"), ""),
             reply(409, Some("conflict"), ""),
             reply(
                 400,
@@ -404,6 +495,10 @@ mod tests {
                 "expires_in must be between 60 and 86400 seconds",
             ),
             reply(429, Some("too_many_requests"), ""),
+            reply(403, Some("self_invitation"), ""),
+            reply(409, Some("subject_removed"), ""),
+            reply(409, Some("subject_is_member"), ""),
+            reply(503, Some("runner_unavailable"), ""),
         ];
         let texts: Vec<String> = cases.iter().map(issue_refusal).collect();
         for (i, a) in texts.iter().enumerate() {
@@ -416,6 +511,37 @@ mod tests {
         assert!(texts[2].contains("not accepting new members"));
         assert!(texts[5].contains("expires_in must be between"));
         assert!(texts[6].contains("busy"));
+        assert!(texts[3].contains("earlier workspace"), "{}", texts[3]);
+        assert!(texts[7].contains("your own key"), "{}", texts[7]);
+        assert!(
+            texts[8].contains("only the node's administrator"),
+            "{}",
+            texts[8]
+        );
+        assert!(texts[9].contains("already a member"), "{}", texts[9]);
+        assert!(texts[10].contains("starting up"), "{}", texts[10]);
+    }
+
+    #[test]
+    fn the_nodes_own_messages_are_not_needed_for_the_new_refusals() {
+        // The node's bodies, byte for byte (Stratum FT72, FT73): the
+        // sentence comes from the code, so it reads the same with or
+        // without the node's message.
+        for (status, code, message) in [
+            (403, "self_invitation", "a steward cannot invite its own key"),
+            (
+                409,
+                "subject_removed",
+                "the administrator ended this key's membership; only the administrator can invite it again",
+            ),
+            (409, "subject_is_member", "the key is a member of this node already"),
+        ] {
+            assert_eq!(
+                issue_refusal(&reply(status, Some(code), message)),
+                issue_refusal(&reply(status, Some(code), "")),
+                "{code}"
+            );
+        }
     }
 
     #[test]
