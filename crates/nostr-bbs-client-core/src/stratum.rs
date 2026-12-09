@@ -31,6 +31,7 @@ pub mod files;
 pub mod join;
 pub mod membership;
 pub mod reply;
+pub mod transport;
 
 use nostr_bbs_core::signer::Signer;
 
@@ -330,9 +331,12 @@ impl Budget {
 /// ±60 seconds. Before signing, the URL goes through the browser's own parser
 /// and is refused if the result differs, so the signed string is the string
 /// sent. The request carries no cookies, and the whole exchange, body
-/// included, is abandoned after the [`Budget`]'s deadline. An answer whose
-/// `Content-Length` exceeds the budget's limit is not read, and one that runs
-/// past it is cut; either way [`Reply::truncated`] is set.
+/// included, is abandoned after the [`Budget`]'s deadline. A redirect is
+/// never followed, and an answer that is not from the signed URL is refused
+/// ([`Failure::Redirected`]). The body is read as a stream and the request
+/// aborted at the first chunk that would pass the budget's limit (or before
+/// reading, when `Content-Length` already does), so memory never holds more
+/// than the limit; either way [`Reply::truncated`] is set.
 ///
 /// Every HTTP status, the gate's refusals included, is an `Ok` [`Reply`].
 /// When no answer can be read, a second, unsigned `no-cors` request to the
@@ -428,69 +432,112 @@ mod browser {
         let _ = JsFuture::from(promise).await;
     }
 
-    async fn read_reply(resp: web_sys::Response, max_body: usize) -> Result<Reply, JsValue> {
+    /// Why an exchange produced no readable answer.
+    enum Outcome {
+        /// The deadline passed.
+        TimedOut,
+        /// Nothing readable came back: network, DNS, TLS or CORS.
+        NoAnswer,
+        /// A redirect, or an answer from another URL.
+        Redirected,
+    }
+
+    /// Reads at most `max_body` bytes of the body as a stream, aborting the
+    /// request at the first chunk that would cross the limit, so memory
+    /// never holds more than the limit whatever the length header said.
+    async fn read_reply(
+        resp: web_sys::Response,
+        controller: &web_sys::AbortController,
+        max_body: usize,
+    ) -> Result<Reply, JsValue> {
         let headers = resp.headers();
         let get = |name: &str| headers.get(name).ok().flatten();
         let content_type = get("Content-Type");
         let etag = get("ETag");
         let retry_after = get("Retry-After");
-        let declared = get("Content-Length").and_then(|v| v.trim().parse::<usize>().ok());
-        if declared.is_some_and(|len| len > max_body) {
-            // Too large to read: leave the body unread rather than pull it all
-            // into memory only to cut it.
-            if let Some(stream) = resp.body() {
-                let _ = stream.cancel();
-            }
-            return Ok(Reply {
-                status: resp.status(),
-                body: Vec::new(),
-                content_type,
-                etag,
-                retry_after,
-                truncated: true,
-            });
-        }
-        let buffer = JsFuture::from(resp.array_buffer()?).await?;
-        let array = js_sys::Uint8Array::new(&buffer);
-        let full = usize::try_from(array.length()).unwrap_or(usize::MAX);
-        let len = full.min(max_body);
-        let mut body = vec![0u8; len];
-        array
-            .subarray(0, u32::try_from(len).unwrap_or(u32::MAX))
-            .copy_to(&mut body);
-        Ok(Reply {
+        let mut reply = Reply {
             status: resp.status(),
-            body,
+            body: Vec::new(),
             content_type,
             etag,
             retry_after,
-            truncated: full > max_body,
-        })
+            truncated: false,
+        };
+        let Some(stream) = resp.body() else {
+            return Ok(reply);
+        };
+        if transport::declared_too_large(get("Content-Length").as_deref(), max_body) {
+            reply.truncated = true;
+            let _ = stream.cancel();
+            controller.abort();
+            return Ok(reply);
+        }
+        let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
+        let mut cap = transport::BodyCap::new(max_body);
+        loop {
+            let step = JsFuture::from(reader.read()).await?;
+            let done = js_sys::Reflect::get(&step, &JsValue::from_str("done"))?
+                .as_bool()
+                .unwrap_or(true);
+            if done {
+                break;
+            }
+            let chunk =
+                js_sys::Uint8Array::new(&js_sys::Reflect::get(&step, &JsValue::from_str("value"))?);
+            let len = usize::try_from(chunk.length()).unwrap_or(usize::MAX);
+            match cap.take(len) {
+                transport::Take::All => {
+                    let start = reply.body.len();
+                    reply.body.resize(start + len, 0);
+                    chunk.copy_to(&mut reply.body[start..]);
+                }
+                transport::Take::Stop(keep) => {
+                    let start = reply.body.len();
+                    reply.body.resize(start + keep, 0);
+                    chunk
+                        .subarray(0, u32::try_from(keep).unwrap_or(u32::MAX))
+                        .copy_to(&mut reply.body[start..]);
+                    reply.truncated = true;
+                    let _ = reader.cancel();
+                    controller.abort();
+                    break;
+                }
+            }
+        }
+        Ok(reply)
     }
 
-    /// Sends `init` to `url` under a deadline and reads the answer.
+    /// Sends `init` to `url` under a deadline, never following a redirect,
+    /// and reads the answer.
     async fn exchange(
         window: &web_sys::Window,
         url: &str,
         init: &web_sys::RequestInit,
         timeout_ms: u32,
         max_body: usize,
-    ) -> Result<Reply, Result<(), ()>> {
-        // Err(Ok(())) is a timeout; Err(Err(())) is no answer at all.
-        let controller = web_sys::AbortController::new().map_err(|_| Err(()))?;
+    ) -> Result<Reply, Outcome> {
+        let controller = web_sys::AbortController::new().map_err(|_| Outcome::NoAnswer)?;
         init.set_signal(Some(&controller.signal()));
+        init.set_redirect(web_sys::RequestRedirect::Manual);
         let _deadline = deadline(window, &controller, timeout_ms);
-        let request = web_sys::Request::new_with_str_and_init(url, init).map_err(|_| Err(()))?;
+        let request =
+            web_sys::Request::new_with_str_and_init(url, init).map_err(|_| Outcome::NoAnswer)?;
         let resp = match JsFuture::from(window.fetch_with_request(&request)).await {
             Ok(resp) => resp,
-            Err(e) if is_abort(&e) => return Err(Ok(())),
-            Err(_) => return Err(Err(())),
+            Err(e) if is_abort(&e) => return Err(Outcome::TimedOut),
+            Err(_) => return Err(Outcome::NoAnswer),
         };
-        let resp: web_sys::Response = resp.dyn_into().map_err(|_| Err(()))?;
-        match read_reply(resp, max_body).await {
+        let resp: web_sys::Response = resp.dyn_into().map_err(|_| Outcome::NoAnswer)?;
+        let opaque_redirect = resp.type_() == web_sys::ResponseType::Opaqueredirect;
+        if transport::check_final_url(url, &resp.url(), resp.redirected(), opaque_redirect).is_err()
+        {
+            controller.abort();
+            return Err(Outcome::Redirected);
+        }
+        match read_reply(resp, &controller, max_body).await {
             Ok(reply) => Ok(reply),
-            Err(e) if is_abort(&e) => Err(Ok(())),
-            Err(_) => Err(Err(())),
+            Err(e) if is_abort(&e) => Err(Outcome::TimedOut),
+            Err(_) => Err(Outcome::NoAnswer),
         }
     }
 
@@ -502,6 +549,8 @@ mod browser {
         init.set_method("GET");
         init.set_mode(web_sys::RequestMode::NoCors);
         init.set_credentials(web_sys::RequestCredentials::Omit);
+        // A redirect is an answer too; it is not followed.
+        init.set_redirect(web_sys::RequestRedirect::Manual);
         let url = super::admission::AdmissionRoute::Notice.url(node);
         let controller = match web_sys::AbortController::new() {
             Ok(c) => c,
@@ -517,15 +566,12 @@ mod browser {
             .is_ok()
     }
 
-    async fn classify(
-        window: &web_sys::Window,
-        node: &StratumNode,
-        outcome: Result<(), ()>,
-    ) -> Failure {
+    async fn classify(window: &web_sys::Window, node: &StratumNode, outcome: Outcome) -> Failure {
         match outcome {
-            Ok(()) => Failure::TimedOut,
-            Err(()) if node_answers(window, node).await => Failure::OriginNotAllowed,
-            Err(()) => Failure::Unreachable,
+            Outcome::TimedOut => Failure::TimedOut,
+            Outcome::Redirected => Failure::Redirected,
+            Outcome::NoAnswer if node_answers(window, node).await => Failure::OriginNotAllowed,
+            Outcome::NoAnswer => Failure::Unreachable,
         }
     }
 

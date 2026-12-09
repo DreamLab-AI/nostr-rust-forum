@@ -51,6 +51,9 @@ pub enum Failure {
     TimedOut,
     /// The browser would have sent a different URL from the one signed.
     UrlRewritten,
+    /// The node, or something in front of it, answered with a redirect, or
+    /// the answer did not come from the signed URL. Never followed.
+    Redirected,
     /// The signer refused or failed; the text says why.
     Signer(String),
 }
@@ -67,6 +70,10 @@ impl Failure {
                  persists, its operator must allow this site."
                 .to_owned(),
             Self::TimedOut => "The storage node did not answer in time. Try again.".to_owned(),
+            Self::Redirected => "The storage node answered with a redirect, which is never \
+                 followed for signed requests. Its operator must serve it at the configured \
+                 address."
+                .to_owned(),
             Self::UrlRewritten => {
                 "That address cannot be signed exactly as it would be sent.".to_owned()
             }
@@ -301,6 +308,7 @@ mod tests {
             Failure::OriginNotAllowed,
             Failure::TimedOut,
             Failure::UrlRewritten,
+            Failure::Redirected,
             Failure::Signer("locked".into()),
         ]
         .map(|f| f.describe());
