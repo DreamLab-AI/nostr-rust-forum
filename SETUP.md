@@ -144,7 +144,7 @@ wrangler r2 bucket create nostr-bbs-vectors
 
 Update each worker's `wrangler.toml` with the resource IDs from step 1:
 
-- `crates/nostr-bbs-auth-worker/wrangler.toml` -- D1 ID, KV IDs (SESSIONS, POD_META), R2 bucket, RP_ID, RP_NAME, EXPECTED_ORIGIN, POD_BASE_URL, NATIVE_POD_URL, NATIVE_POD_ADMIN_KEY (secret), WELCOME_MASTER_KEY (secret), DEVICE_KEYS_ENABLED
+- `crates/nostr-bbs-auth-worker/wrangler.toml` -- D1 ID, KV IDs (SESSIONS, POD_META), R2 bucket, RP_ID, RP_NAME, EXPECTED_ORIGIN, POD_BASE_URL, WELCOME_MASTER_KEY (secret), DEVICE_KEYS_ENABLED
 - `crates/nostr-bbs-pod-worker/wrangler.toml` -- KV ID (POD_META), EXPECTED_ORIGIN
 - `crates/nostr-bbs-preview-worker/wrangler.toml` -- KV ID (RATE_LIMIT), ALLOWED_ORIGIN, PREVIEW_ALLOWED_HOSTS (required: unset or blank fails closed and link previews answer 503; set it from `forum.toml` `[preview].allowed_hosts`, comma-separated)
 - `crates/nostr-bbs-relay-worker/wrangler.toml` -- D1 ID, RELAY_NAME, ALLOWED_ORIGIN(S), ZONE_CONFIG, DEVICE_KEYS_ENABLED, MESH_MODE, MESH_PEER_RELAYS, MESH_FEDERATED_KINDS, MESH_ALLOWED_REMOTE_DIDS
@@ -152,8 +152,8 @@ Update each worker's `wrangler.toml` with the resource IDs from step 1:
 
 Set your domain in all `RP_ID`, `EXPECTED_ORIGIN`, `ALLOWED_ORIGIN`, and `ALLOWED_ORIGINS` vars.
 
-Set the two secrets (`NATIVE_POD_ADMIN_KEY`, `WELCOME_MASTER_KEY`) with
-`wrangler secret put` -- never commit them to `wrangler.toml`.
+Set the secret `WELCOME_MASTER_KEY` with `wrangler secret put` -- never
+commit it to `wrangler.toml`.
 
 **`RELAY_URL` (relay-worker, REQUIRED in `nip42` mode).** The shipped
 `wrangler.toml` leaves it blank, and the relay fails closed on a blank value: it

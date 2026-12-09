@@ -18,6 +18,23 @@ Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-an
 > Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
 > encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
 
+### Native pod tier removed (ADR-2045)
+
+The self-hosted native pod tier of ADR-093 is gone. It was dead or broken in the kit: the `[native_pod]` section was
+parsed and never read, the client's native card appeared only when the build-time `NATIVE_POD_URL` was set, and the
+admin "Provision" button called an auth-worker route that forwarded a shared admin key to an external pod server and
+relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision forwarder and the unvalidated section).
+
+- **Auth worker:** `POST /api/native-pod/provision` and its handler are deleted; the route now falls through to 404. The
+  `NATIVE_POD_URL` var and the `NATIVE_POD_ADMIN_KEY` secret are no longer read. Operators can delete both after
+  deploying this worker.
+- **Forum client:** the native pod probe and card on `/pods` and the admin "Provision Native Pod" panel are deleted, as is
+  the `?tab=nativepods` alias. The Workers pod tier, its git probe and `GitPanel` are unchanged.
+- **`nostr-bbs-config` (breaking):** `ForumConfig::native_pod` and `schema::NativePod` are removed. A leftover
+  `[native_pod]` table in `forum.toml` is still accepted and ignored, pinned by a test, so a deployment can repin before
+  deleting it.
+- `scripts/anti-drift-lint.sh` rule 4 refuses `NATIVE_POD`, `NativePod` and the provision route in `crates/`.
+
 ### Unread: a dot per topic, unread-topic counts per section, and a floor
 
 A member reported that unread state could not be trusted: the index chips missed sections not opened for days, and in a

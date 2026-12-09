@@ -70,13 +70,10 @@ RP_NAME = "Nostr BBS"
 EXPECTED_ORIGIN = "https://example.com"
 # Solid pod base (NIP-05 federation / pod creation alias).
 POD_BASE_URL = "https://example.com"
-# Native pod tier endpoint (this kit's own pod service).
-NATIVE_POD_URL = "https://example.com"
 # Revocable device keys (ADR-099). Exact string "true" enables; default off.
 # Must be set the same on the relay-worker and the client window.__ENV__.
 DEVICE_KEYS_ENABLED = "false"
 RECIPIENT_KEYS_ENABLED = "false"
 
 # Secrets — set via `wrangler secret put`, never inline here:
-#   NATIVE_POD_ADMIN_KEY   admin key for the native pod tier
 #   WELCOME_MASTER_KEY     master key used to mint /connect welcome links

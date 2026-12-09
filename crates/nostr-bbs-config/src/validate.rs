@@ -718,13 +718,6 @@ mod tests {
                 operator: "tier-2".into(),
             },
             nip05: Nip05::default(),
-            native_pod: NativePod {
-                enabled: false,
-                base_url: "https://pods-native.example.com".into(),
-                allowlist_cohorts: Vec::new(),
-                git_enabled: true,
-                admin_provision_url: String::new(),
-            },
             provision: Provision::default(),
             export: Export::default(),
             git: Git::default(),
@@ -1832,5 +1825,22 @@ bot_profile = "tag"
             let err = validate_zone_config_json(&raw).unwrap_err();
             assert!(err.contains("section_order"), "{bad}: {err}");
         }
+    }
+
+    /// A deployment's `forum.toml` may still carry the removed `[native_pod]`
+    /// section until it is repinned. `ForumConfig` ignores unknown sections,
+    /// so the leftover table must keep loading rather than break the deploy.
+    #[test]
+    fn a_leftover_native_pod_section_is_ignored() {
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../forum.example.toml"),
+        )
+        .unwrap();
+        let toml = format!(
+            "{base}\n[native_pod]\nenabled = true\nbase_url = \"https://pods-native.example.com\"\n\
+             allowlist_cohorts = [\"members\"]\ngit_enabled = true\n\
+             admin_provision_url = \"https://pods-native.example.com/_admin/provision\"\n"
+        );
+        assert!(crate::load_from_str(&toml).is_ok());
     }
 }

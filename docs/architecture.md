@@ -38,99 +38,36 @@ sequenceDiagram
 
 | Worker | Bindings | Responsibilities |
 |--------|----------|-----------------|
-| `nostr-bbs-auth-worker` | D1, KV (SESSIONS, POD_META, ADMIN_KV), R2 | WebAuthn passkey registration and authentication, PRF-based Nostr key derivation, NIP-98 token issuance and verification, first-user-is-admin flow, pod provisioning, governance REST API (agent registry, broker cases/decisions, role management), rate limiting |
+| `nostr-bbs-auth-worker` | D1, KV (SESSIONS, POD_META, ADMIN_KV), R2 | WebAuthn passkey registration and authentication, PRF-based Nostr key derivation, NIP-98 token issuance and verification, first-user-is-admin flow, governance REST API (agent registry, broker cases/decisions, role management), rate limiting |
 | `nostr-bbs-relay-worker` | D1, Durable Objects | NIP-01 WebSocket relay, event persistence, subscription management, hibernation-safe sessions, NIP-42 AUTH gate, whitelist/cohort enforcement, NIP-29 group access, Agent Control Surface event routing (kinds 31400-31405), agent registry gate, action request projection to broker_cases |
 | `nostr-bbs-pod-worker` | KV (POD_META), R2 | Solid pod CRUD, LDP container management, WAC access control, JSON Patch, conditional requests (ETag/If-Match), per-user quotas, WebID profiles, HTTP 402 micropayments |
 | `nostr-bbs-search-worker` | R2, KV (SEARCH_CONFIG) | Vector indexing in RVF binary format, in-memory cosine k-NN search, NIP-50 search protocol, rate limiting |
 | `nostr-bbs-preview-worker` | KV (RATE_LIMIT) | URL metadata extraction, Open Graph and oEmbed parsing, SSRF protection (private IP rejection, redirect limits), response caching |
 
-## Pod Storage Tiers
+## Pod Storage
 
-NRF operates two independent pod storage tiers. Users are assigned to one tier
-at provisioning time; the pod browser auto-discovers which tiers are available
-on mount.
+Every member's pod lives on the Cloudflare Workers tier (`nostr-bbs-pod-worker`,
+R2 + KV), provisioned automatically at registration. The browser signs each pod
+request with NIP-98 over the member's own key; the pod worker verifies it.
 
 ```
 Browser (WASM)
     │
-    ├─── NIP-98 signed ──► CF Workers tier (pods.example.com)
-    │                        nostr-bbs-pod-worker
-    │                        Storage: R2 + KV
-    │                        Git: No (returns 501 on /_git/*)
-    │                        Provisioned: automatically at registration
-    │
-    └─── NIP-98 signed ──► Native tier (pods-native.example.com)
-                             solid-pod-rs-server --features git
-                             Storage: host filesystem
-                             Git: Yes (/_git/<pubkey>/ smart HTTP)
-                             /.well-known/apps: Yes (JSS #464)
-                             Provisioned: admin action via auth-worker PSK
-                             Transport: Cloudflare Tunnel (zero-config TLS)
+    └─── NIP-98 signed ──► CF Workers tier (pods.example.com)
+                             nostr-bbs-pod-worker
+                             Storage: R2 + KV
+                             Git: No (returns 501 on /_git/*)
+                             Provisioned: automatically at registration
 ```
 
-### Trust bridge
+`pages/pod_browser.rs` lists the pod root (LDP container listing, quota, WAC
+ACL editor) and probes `.git/HEAD` once on mount; on the Workers tier that probe
+answers 404 or 501 and the page says version history is unavailable.
 
-Both tiers verify requests using NIP-98 Schnorr signatures over the user's
-secp256k1 pubkey. The signature is self-contained — it covers the URL, HTTP
-method, and optional body hash — so each tier verifies independently from the
-same pubkey. No token exchange and no cross-tier session sharing is required.
-
-### WebID-based tier routing
-
-Each user's WebID document includes a `pod_base_url` field that encodes which
-tier they are on:
-
-| Tier | WebID URL | `pod_base_url` value |
-|------|-----------|---------------------|
-| CF Workers | `https://pods.example.com/{pubkey}/profile/card#me` | `https://pods.example.com` |
-| Native | `https://pods-native.example.com/{pubkey}/profile/card#me` | `https://pods-native.example.com` |
-
-Consumers that need to resolve a user's pod storage root (e.g. link-preview
-worker, external Solid clients) dereference the WebID and read `pod_base_url`
-rather than assuming a fixed hostname.
-
-### Pod browser auto-probe
-
-`pages/pod_browser.rs` mounts two independent `Effect::new` probes on
-component load:
-
-1. **CF probe** — always runs; calls `{CF_POD_URL}/{pubkey}/` and renders the
-   standard pod card (LDP container listing, quota, WAC ACL editor).
-2. **Native probe** — runs only when the `NATIVE_POD_URL` build-time env var
-   is set and the authenticated user's cohort is in `[native_pod].allowlist_cohorts`;
-   calls `{NATIVE_POD_URL}/{pubkey}/` and renders a second pod card with a git
-   badge, `git clone` URL, and `AppManifestPanel` (JSS #464 app index).
-
-Each probe fails independently; a network error or 404 on one does not suppress
-the other. On CF-only deployments where `NATIVE_POD_URL` is unset, the native
-probe is never scheduled.
-
-### Cloudflare Tunnel
-
-The native `solid-pod-rs-server` instance runs on a host you control and is
-exposed via a Cloudflare Tunnel at `pods-native.example.com`. The tunnel
-terminates TLS at the Cloudflare edge and forwards plaintext to the container on
-an internal port — no public inbound port is opened on the host, and no TLS
-certificate management is required on the operator side.
-
-### Admin provisioning
-
-Native pods are provisioned on demand by an administrator. The provisioning
-path is:
-
-```
-Admin UI  →  POST /api/native-pod/provision  →  auth-worker
-                                                  │ X-Pod-Admin-Key (PSK)
-                                                  ↓
-                                         POST /_admin/provision/{pubkey}
-                                              (native server)
-                                                  │
-                                         mkdir + .acl + git init -b main
-```
-
-The pre-shared key (`X-Pod-Admin-Key`) is stored in `ADMIN_KV` and never
-returned to clients. See ADR-093 for the full decision record and PSK
-rotation procedure.
+The self-hosted "native" pod tier of ADR-093 (a solid-pod-rs server behind a
+Cloudflare Tunnel, provisioned through an auth-worker route holding a shared
+admin key) has been removed; see
+[ADR-2045](adr/ADR-2045-stratum-node-replaces-native-pod-tier.md).
 
 ## Data Flow
 
