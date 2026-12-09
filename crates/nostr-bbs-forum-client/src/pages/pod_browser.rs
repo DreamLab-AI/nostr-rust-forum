@@ -941,6 +941,10 @@ pub fn PodBrowserPage() -> impl IntoView {
                 },
             }}
 
+            // Private storage on a Stratum node (ADR-2045): renders nothing
+            // unless window.__ENV__ names a node.
+            <crate::components::private_storage::PrivateStorageCard />
+
             // Quick-access cards
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
                 {QUICK_LINKS.iter().map(|link| {

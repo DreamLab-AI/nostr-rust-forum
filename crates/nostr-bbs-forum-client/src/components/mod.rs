@@ -125,3 +125,4 @@ pub mod onboarding_modal;
 
 // -- Git Source Control + App Manifest (JSS Phase 1 / ADR-089) -------------
 pub mod git_panel;
+pub mod private_storage;

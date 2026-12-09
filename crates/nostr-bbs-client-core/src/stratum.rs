@@ -23,8 +23,9 @@
 //!   use `nostr_bbs_core::nip98::create_token_at` for Stratum: it has no
 //!   nonce.
 
-use nostr_bbs_config::stratum::{StratumNode, NODE_ENV_KEY, ORIGIN_ENV_KEY};
-use stratum_node_core::PodPath;
+pub use nostr_bbs_config::stratum::StratumNode;
+use nostr_bbs_config::stratum::{NODE_ENV_KEY, ORIGIN_ENV_KEY};
+pub use stratum_node_core::{InvitationId, PodPath};
 pub mod admission;
 pub mod files;
 pub mod join;
