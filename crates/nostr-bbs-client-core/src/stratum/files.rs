@@ -162,6 +162,21 @@ pub fn may_delete(path: &PodPath) -> bool {
     !path.is_container() && !path.is_acl()
 }
 
+/// The type every download is saved under, whatever the node said, so a
+/// `blob:` URL on the forum's origin can never be rendered as HTML or SVG.
+pub const DOWNLOAD_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// How long a download's `blob:` URL is kept before it is revoked, in
+/// milliseconds: long enough for every browser to start the save.
+pub const DOWNLOAD_URL_LIFETIME_MS: u32 = 30_000;
+
+/// Whether a listing answer for `answered` may be shown: only if that folder
+/// is still the one on screen. A slower answer for a folder the member has
+/// left is dropped.
+pub fn answer_is_current(shown: Option<&PodPath>, answered: &PodPath) -> bool {
+    shown == Some(answered)
+}
+
 /// How a file is previewed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewKind {
@@ -591,6 +606,23 @@ mod tests {
         assert_eq!(
             parent_folder(&deep).map(|p| p.as_str().to_owned()),
             Some(format!("/pods/{A}/docs/a/"))
+        );
+    }
+
+    #[test]
+    fn a_late_listing_for_a_folder_already_left_is_dropped() {
+        let other = root().join("other/").expect("valid");
+        assert!(answer_is_current(Some(&docs()), &docs()));
+        assert!(!answer_is_current(Some(&other), &docs()));
+        assert!(!answer_is_current(None, &docs()));
+    }
+
+    #[test]
+    fn downloads_are_never_typed_as_renderable_content() {
+        assert_eq!(DOWNLOAD_CONTENT_TYPE, "application/octet-stream");
+        assert_eq!(
+            preview_for(Some(DOWNLOAD_CONTENT_TYPE), Some(1)),
+            PreviewKind::None
         );
     }
 

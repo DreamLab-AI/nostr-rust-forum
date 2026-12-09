@@ -21,6 +21,11 @@ fn main() {
 
     web_sys::console::log_1(&"[nostr-bbs] WASM main() started".into());
 
+    // Take any `#stratum-join=` invitation out of the address bar before
+    // routing can redirect to sign-in, so it survives the sign-in and is not
+    // left in history (ADR-2045).
+    stratum::capture_invitation_from_address();
+
     // Cached relay data from another relay is cleared before anything reads
     // it (see `stores::relay_scope`); the app mounts once that is done.
     wasm_bindgen_futures::spawn_local(async {

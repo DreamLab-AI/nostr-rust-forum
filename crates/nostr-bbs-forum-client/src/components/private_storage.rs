@@ -16,22 +16,20 @@ use nostr_bbs_core::signer::Signer;
 use wasm_bindgen::JsCast;
 
 use crate::auth::use_auth;
-use crate::stratum::admission::{
-    check_notice, fragment_without_invitation, invitation_from_fragment, member_did,
-    parse_invitation, Notice,
-};
+use crate::stratum::admission::{check_notice, member_did, parse_invitation, Notice};
 use crate::stratum::files::{
-    check_download, content_type_for, listing_from_reply, may_delete, parent_folder,
-    preview_for_reply, suggest_name, upload_target, Entry, EntryKind, Listing, PreviewKind,
-    ANY_ACCEPT, LISTING_ACCEPT, MAX_PREVIEW_TEXT_BYTES, MAX_UPLOAD_BYTES,
+    answer_is_current, check_download, content_type_for, listing_from_reply, may_delete,
+    parent_folder, preview_for_reply, suggest_name, upload_target, Entry, EntryKind, Listing,
+    PreviewKind, ANY_ACCEPT, DOWNLOAD_CONTENT_TYPE, DOWNLOAD_URL_LIFETIME_MS, LISTING_ACCEPT,
+    MAX_PREVIEW_TEXT_BYTES, MAX_UPLOAD_BYTES,
 };
 use crate::stratum::join::{JoinFlow, JoinStage, Next, Planned};
 use crate::stratum::membership::{
     from_operation, from_operation_refusal, from_pod_probe, Membership,
 };
 use crate::stratum::{
-    admission, configured_node, fetch_notice, signed_fetch, sleep_ms, Budget, Failure,
-    InvitationId, PodPath, Reply, StratumNode, StratumRequest, StratumUrl, WritePrecondition,
+    admission, configured_node, fetch_notice, signed_fetch, sleep_ms, take_pending_invitation,
+    Budget, Failure, PodPath, Reply, StratumNode, StratumRequest, StratumUrl, WritePrecondition,
 };
 
 /// What the card shows above everything else.
@@ -98,27 +96,6 @@ fn has_marker(node: &StratumNode, pubkey: &str) -> bool {
         .is_some()
 }
 
-/// Takes an invitation from `#stratum-join=` and removes it from the address
-/// bar before anything is sent.
-fn take_invitation_from_address() -> Option<InvitationId> {
-    let window = web_sys::window()?;
-    let location = window.location();
-    let hash = location.hash().ok()?;
-    let invitation = invitation_from_fragment(&hash)?;
-    let rest = fragment_without_invitation(&hash);
-    let path = location.pathname().unwrap_or_default();
-    let search = location.search().unwrap_or_default();
-    let url = if rest.is_empty() {
-        format!("{path}{search}")
-    } else {
-        format!("{path}{search}#{rest}")
-    };
-    if let Ok(history) = window.history() {
-        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
-    }
-    Some(invitation)
-}
-
 fn object_url(bytes: &[u8], mime: &str) -> Option<String> {
     let array = js_sys::Uint8Array::from(bytes);
     let parts = js_sys::Array::new();
@@ -133,8 +110,11 @@ fn revoke(url: &str) {
     let _ = web_sys::Url::revoke_object_url(url);
 }
 
-fn save_as(bytes: &[u8], mime: &str, name: &str) {
-    let Some(url) = object_url(bytes, mime) else {
+/// Saves `bytes` as `name`, typed as an opaque download whatever the node
+/// said, and revokes the `blob:` URL only once the browser has had time to
+/// start the save.
+fn save_as(bytes: &[u8], name: &str) {
+    let Some(url) = object_url(bytes, DOWNLOAD_CONTENT_TYPE) else {
         return;
     };
     let anchor = web_sys::window()
@@ -147,7 +127,13 @@ fn save_as(bytes: &[u8], mime: &str, name: &str) {
         let _ = anchor.set_attribute("rel", "noopener");
         anchor.click();
     }
-    revoke(&url);
+    let later = wasm_bindgen::closure::Closure::once_into_js(move || revoke(&url));
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            later.unchecked_ref(),
+            i32::try_from(DOWNLOAD_URL_LIFETIME_MS).unwrap_or(i32::MAX),
+        );
+    }
 }
 
 fn confirm(text: &str) -> bool {
@@ -194,6 +180,9 @@ pub fn PrivateStorageCard() -> impl IntoView {
     let notice_line = RwSignal::new(None::<String>);
     let replace_offer = RwSignal::new(None::<(PodPath, String)>);
     let file_input = NodeRef::<leptos::html::Input>::new();
+    // The chosen file (a handle to it on disk, not its bytes) while a
+    // "replace the existing file" offer is open.
+    let replace_file = StoredValue::new_local(None::<(web_sys::File, String)>);
 
     // The member's key as Stratum names it; `None` hides the card.
     let me = Memo::new(move |_| pubkey.get().as_deref().and_then(member_did));
@@ -208,6 +197,9 @@ pub fn PrivateStorageCard() -> impl IntoView {
         spawn_local(async move {
             let url = StratumUrl::for_path(&node, &path);
             let result = send(&node, &signer, &url, &get(LISTING_ACCEPT), Budget::Quick).await;
+            if !answer_is_current(container.get_untracked().as_ref(), &path) {
+                return;
+            }
             listing.set(Some(match result {
                 Ok(reply) => listing_from_reply(node.origin(), &path, &reply),
                 Err(failure) => Err(failure.describe()),
@@ -415,6 +407,9 @@ pub fn PrivateStorageCard() -> impl IntoView {
 
     let open_entry = move |entry: Entry| {
         if entry.kind == EntryKind::Folder {
+            if let Some(Preview::Image { url, .. }) = preview.get_untracked() {
+                revoke(&url);
+            }
             preview.set(None);
             load_listing(entry.path);
             return;
@@ -471,11 +466,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
             match send(&node, &signer, &url, &get(ANY_ACCEPT), Budget::Transfer).await {
                 Ok(reply) => match check_download(&reply) {
                     Ok(()) => {
-                        let mime = reply
-                            .content_type
-                            .clone()
-                            .unwrap_or_else(|| "application/octet-stream".to_owned());
-                        save_as(&reply.body, &mime, &entry.name);
+                        save_as(&reply.body, &entry.name);
                         notice_line.set(None);
                     }
                     Err(text) => notice_line.set(Some(text)),
@@ -512,7 +503,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
 
     // Writes `bytes` at `target`; on a create-only conflict offers to replace.
     let put = move |target: PodPath,
-                    bytes: Vec<u8>,
+                    file: web_sys::File,
                     content_type: String,
                     precondition: WritePrecondition| {
         let Some(signer) = auth.get_signer() else {
@@ -527,13 +518,20 @@ pub fn PrivateStorageCard() -> impl IntoView {
             .to_owned();
         notice_line.set(Some(format!("Uploading {name}\u{2026}")));
         spawn_local(async move {
+            // Read the chosen file only now, and hold its bytes only for this
+            // request; a later replace reads it again from disk.
+            let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await else {
+                notice_line.set(Some("The file could not be read.".to_owned()));
+                return;
+            };
             let url = StratumUrl::for_path(&node, &target);
             let create_only = precondition == WritePrecondition::CreateOnly;
             let request = StratumRequest::Put {
-                body: bytes.clone(),
+                body: js_sys::Uint8Array::new(&buffer).to_vec(),
                 content_type: content_type.clone(),
                 precondition,
             };
+            drop(buffer);
             match send(&node, &signer, &url, &request, Budget::Transfer).await {
                 Ok(reply) if reply.is_success() => {
                     notice_line.set(Some(format!("Uploaded {name}.")));
@@ -550,7 +548,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
                         Ok(h) if h.is_success() && h.etag.is_some() => {
                             let etag = h.etag.unwrap_or_default();
                             replace_offer.set(Some((target.clone(), etag)));
-                            REPLACE_BYTES.with(|b| *b.borrow_mut() = Some((bytes, content_type)));
+                            replace_file.set_value(Some((file, content_type)));
                             notice_line.set(Some(format!("A file named {name} already exists.")));
                         }
                         _ => notice_line.set(Some(format!("A file named {name} already exists."))),
@@ -590,30 +588,21 @@ pub fn PrivateStorageCard() -> impl IntoView {
         } else {
             file.type_()
         };
-        spawn_local(async move {
-            let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await else {
-                notice_line.set(Some("The file could not be read.".to_owned()));
-                return;
-            };
-            let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-            put(target, bytes, content_type, WritePrecondition::CreateOnly);
-        });
+        replace_offer.set(None);
+        replace_file.set_value(None);
+        put(target, file, content_type, WritePrecondition::CreateOnly);
     };
 
     let replace = move |_| {
         let Some((target, etag)) = replace_offer.get_untracked() else {
             return;
         };
-        let Some((bytes, content_type)) = REPLACE_BYTES.with(|b| b.borrow_mut().take()) else {
+        let Some((file, content_type)) = replace_file.get_value() else {
             return;
         };
+        replace_file.set_value(None);
         replace_offer.set(None);
-        put(
-            target,
-            bytes,
-            content_type,
-            WritePrecondition::Replace(etag),
-        );
+        put(target, file, content_type, WritePrecondition::Replace(etag));
     };
 
     // Runs once a valid key is known, and again only if it changes. The
@@ -623,13 +612,20 @@ pub fn PrivateStorageCard() -> impl IntoView {
             return;
         }
         untrack(|| {
-            if let Some(invitation) = take_invitation_from_address() {
+            if let Some(invitation) = take_pending_invitation() {
                 invitation_text.set(invitation.to_string());
             }
             if auth.get_signer().is_some() {
                 check(false);
             }
         });
+    });
+
+    // Revoke an image preview's blob URL when the card goes away.
+    on_cleanup(move || {
+        if let Some(Preview::Image { url, .. }) = preview.get_untracked() {
+            revoke(&url);
+        }
     });
 
     let npub = move || me.get().map(|d| d.to_npub()).unwrap_or_default();
@@ -732,13 +728,6 @@ pub fn PrivateStorageCard() -> impl IntoView {
         </Show>
     }
     .into_any()
-}
-
-thread_local! {
-    /// The bytes of an upload refused as already existing, kept only until
-    /// the member chooses to replace the file or uploads something else.
-    static REPLACE_BYTES: std::cell::RefCell<Option<(Vec<u8>, String)>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 #[component]

@@ -107,6 +107,25 @@ pub fn fragment_without_invitation(fragment: &str) -> String {
         .join("&")
 }
 
+/// What to do with the address bar's fragment at page start: the invitation
+/// to keep (if the `stratum-join` entry holds a valid one) and the fragment to
+/// leave behind, without any `stratum-join` entry, valid or not. `None` for
+/// the fragment means there was no `stratum-join` entry and the address need
+/// not change.
+pub fn split_join_fragment(fragment: &str) -> (Option<InvitationId>, Option<String>) {
+    let bare = fragment.strip_prefix('#').unwrap_or(fragment);
+    let present = bare
+        .split('&')
+        .any(|entry| entry.split_once('=').map_or(entry, |(key, _)| key) == JOIN_FRAGMENT_KEY);
+    if !present {
+        return (None, None);
+    }
+    (
+        invitation_from_fragment(bare),
+        Some(fragment_without_invitation(bare)),
+    )
+}
+
 /// The node's admission notice, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -411,6 +430,23 @@ mod tests {
             fragment_without_invitation(&format!("#a=1&stratum-join={id}&b=2")),
             "a=1&b=2"
         );
+    }
+
+    #[test]
+    fn the_join_fragment_is_always_stripped_and_kept_only_when_valid() {
+        let id = "00112233445566778899aabbccddeeff";
+        let (kept, rest) = split_join_fragment(&format!("#stratum-join={id}"));
+        assert_eq!(kept.map(|i| i.to_string()), Some(id.to_owned()));
+        assert_eq!(rest.as_deref(), Some(""));
+        // A malformed value is stripped too, and nothing is kept.
+        let (kept, rest) = split_join_fragment("#a=1&stratum-join=BAD");
+        assert_eq!(kept, None);
+        assert_eq!(rest.as_deref(), Some("a=1"));
+        let (kept, rest) = split_join_fragment("#stratum-join");
+        assert_eq!((kept, rest.as_deref()), (None, Some("")));
+        // No entry: leave the address alone.
+        assert_eq!(split_join_fragment("#top"), (None, None));
+        assert_eq!(split_join_fragment(""), (None, None));
     }
 
     #[test]

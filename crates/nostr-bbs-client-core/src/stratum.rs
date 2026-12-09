@@ -296,6 +296,22 @@ pub async fn fetch_notice(node: &StratumNode) -> Result<reply::Reply, reply::Fai
     browser::fetch_notice(node).await
 }
 
+/// Takes any `#stratum-join=` entry out of the address bar, replacing the
+/// current history entry so the invitation is not left in history, and keeps
+/// a valid invitation in this tab's `sessionStorage`.
+///
+/// Call it once at page start, before any routing or sign-in redirect, so an
+/// invitation link followed while signed out survives the sign-in.
+pub fn capture_invitation_from_address() {
+    browser::capture_invitation();
+}
+
+/// The invitation captured by [`capture_invitation_from_address`], removed
+/// from storage as it is returned.
+pub fn take_pending_invitation() -> Option<InvitationId> {
+    browser::take_pending_invitation()
+}
+
 /// Resolves after `ms` milliseconds (browser only; native returns at once).
 pub async fn sleep_ms(ms: u32) {
     browser::sleep_ms(ms).await;
@@ -348,6 +364,48 @@ mod browser {
         error
             .dyn_ref::<js_sys::Error>()
             .is_some_and(|e| e.name() == "AbortError")
+    }
+
+    /// The `sessionStorage` key holding an invitation taken from the address
+    /// bar until a signed-in member's card picks it up.
+    const PENDING_INVITATION_KEY: &str = "stratum-join-pending";
+
+    fn session_storage() -> Option<web_sys::Storage> {
+        web_sys::window()?.session_storage().ok().flatten()
+    }
+
+    pub(super) fn capture_invitation() {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let location = window.location();
+        let Ok(hash) = location.hash() else {
+            return;
+        };
+        let (kept, rest) = super::admission::split_join_fragment(&hash);
+        let Some(rest) = rest else {
+            return;
+        };
+        if let (Some(invitation), Some(storage)) = (kept, session_storage()) {
+            let _ = storage.set_item(PENDING_INVITATION_KEY, &invitation.to_string());
+        }
+        let path = location.pathname().unwrap_or_default();
+        let search = location.search().unwrap_or_default();
+        let url = if rest.is_empty() {
+            format!("{path}{search}")
+        } else {
+            format!("{path}{search}#{rest}")
+        };
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&url));
+        }
+    }
+
+    pub(super) fn take_pending_invitation() -> Option<InvitationId> {
+        let storage = session_storage()?;
+        let value = storage.get_item(PENDING_INVITATION_KEY).ok().flatten()?;
+        let _ = storage.remove_item(PENDING_INVITATION_KEY);
+        super::admission::parse_invitation(&value).ok()
     }
 
     pub(super) async fn sleep_ms(ms: u32) {
@@ -585,6 +643,12 @@ mod browser {
     use super::*;
 
     pub(super) async fn sleep_ms(_ms: u32) {}
+
+    pub(super) fn capture_invitation() {}
+
+    pub(super) fn take_pending_invitation() -> Option<InvitationId> {
+        None
+    }
 
     pub(super) async fn signed_fetch(
         _node: &StratumNode,
