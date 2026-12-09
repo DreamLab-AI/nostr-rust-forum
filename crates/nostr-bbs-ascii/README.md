@@ -17,9 +17,9 @@ dependencies, so the crate builds for any target, including
 
 ```toml
 [dependencies]
-nostr-bbs-ascii = "1.0.0-beta.11"
+nostr-bbs-ascii = "1.0.0-beta.12"
 # Server side, to decode PNG/JPEG/GIF/WebP/BMP bytes:
-# nostr-bbs-ascii = { version = "1.0.0-beta.11", features = ["decode"] }
+# nostr-bbs-ascii = { version = "1.0.0-beta.12", features = ["decode"] }
 ```
 
 ```rust
