@@ -133,7 +133,7 @@ pub enum StratumRequest {
         /// Create-only or replace-this-version.
         precondition: WritePrecondition,
     },
-    /// Post a JSON document (the admission routes).
+    /// Post a JSON document (the admission routes and the steward route).
     PostJson {
         /// The exact JSON bytes to send.
         body: Vec<u8>,
@@ -740,9 +740,9 @@ mod tests {
         );
     }
 
-    /// The gate's preflight `Access-Control-Allow-Headers` (Stratum
-    /// 0.1.0-alpha.14 forum tier, D2): a request header outside it fails
-    /// every preflight.
+    /// The gate's preflight `Access-Control-Allow-Headers` on pod routes
+    /// (Stratum 0.1.0-alpha.14 forum tier, D2): a request header outside
+    /// it fails the preflight to a pod path.
     const GATE_ALLOWED_REQUEST_HEADERS: [&str; 6] = [
         "Accept",
         "Authorization",
@@ -751,6 +751,12 @@ mod tests {
         "If-None-Match",
         "Range",
     ];
+
+    /// The gate's preflight `Access-Control-Allow-Headers` on the
+    /// admission routes and the steward route (Stratum review FT-1, L4,
+    /// FT76): narrower than a pod's, so `If-Match`, `If-None-Match` or
+    /// `Range` there fails the preflight.
+    const GATE_CONTROLLER_REQUEST_HEADERS: [&str; 3] = ["Accept", "Authorization", "Content-Type"];
 
     /// What a cross-origin page can read: the CORS-safelisted response
     /// headers plus the gate's `Access-Control-Expose-Headers`.
@@ -806,6 +812,32 @@ mod tests {
                 assert!(
                     GATE_ALLOWED_REQUEST_HEADERS.contains(&name),
                     "{name} would fail the preflight"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn requests_to_admission_and_steward_routes_send_only_their_headers() {
+        // Every request shape the forum sends to a controller route: the
+        // operation read (`GET`, JSON), and redeem, confirm, the steward
+        // probe and the steward issue (`POST`, JSON). The notice read is
+        // unsigned and sends no header at all.
+        let requests = [
+            StratumRequest::Get {
+                accept: "application/json".into(),
+            },
+            StratumRequest::PostJson {
+                body: steward::probe_body(),
+            },
+        ];
+        for request in requests {
+            let mut names: Vec<&str> = request.headers().iter().map(|(n, _)| *n).collect();
+            names.push("Authorization");
+            for name in names {
+                assert!(
+                    GATE_CONTROLLER_REQUEST_HEADERS.contains(&name),
+                    "{name} would fail the preflight to a controller route"
                 );
             }
         }

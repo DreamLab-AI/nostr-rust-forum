@@ -58,6 +58,38 @@ fn membership(me: &str, state: &str) -> Reply {
     reply(200, body.to_string().into_bytes(), Some("application/json"))
 }
 
+/// The request fields the gate's preflight allows (Stratum review FT-1, L4):
+/// six on pod paths, three on the admission and steward routes.
+const POD_PREFLIGHT_FIELDS: [&str; 6] = [
+    "Accept",
+    "Authorization",
+    "Content-Type",
+    "If-Match",
+    "If-None-Match",
+    "Range",
+];
+const CONTROLLER_PREFLIGHT_FIELDS: [&str; 3] = ["Accept", "Authorization", "Content-Type"];
+
+/// Every header the request sends to `url`, `Authorization` included, is
+/// one the gate's preflight to that route allows.
+fn assert_headers_pass_the_preflight(url: &str, request: &StratumRequest) {
+    let path = &url[ORIGIN.len()..];
+    let allowed: &[&str] = if path.starts_with("/api/v1/") {
+        &CONTROLLER_PREFLIGHT_FIELDS
+    } else {
+        assert!(path.starts_with("/pods/"), "{path} is neither route");
+        &POD_PREFLIGHT_FIELDS
+    };
+    let mut names: Vec<&str> = request.headers().iter().map(|(n, _)| *n).collect();
+    names.push("Authorization");
+    for name in names {
+        assert!(
+            allowed.contains(&name),
+            "{name} to {path} would fail the preflight"
+        );
+    }
+}
+
 #[test]
 fn every_request_of_a_join_is_one_the_node_accepts() {
     let s = signer();
@@ -103,6 +135,7 @@ fn every_request_of_a_join_is_one_the_node_accepts() {
         };
         assert_eq!(planned.step, expected_step);
         assert!(planned.url.as_str().starts_with(ORIGIN));
+        assert_headers_pass_the_preflight(planned.url.as_str(), &planned.request);
 
         nonce += 1;
         let header = block_on(authorization(
