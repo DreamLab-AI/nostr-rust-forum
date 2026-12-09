@@ -5518,9 +5518,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stratum-node-core"
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "746ecf1be4bf0a064aa6b3f6f5546227499b513790d6e93c73b01f773242d9e2"
+checksum = "953e8ec9a5c4d64f73bc4a1f6031ad005eda5febd6fda5f5a119c4b2c63c79a2"
 dependencies = [
  "base64 0.23.1",
  "bech32 0.12.0",
