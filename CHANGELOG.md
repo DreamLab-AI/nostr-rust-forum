@@ -48,12 +48,16 @@ capacity; the forum shows the link `<site>/pod#stratum-join=<invitation>` to cop
 message. Not a steward, the steward's own key, a key the node's administrator removed (only the administrator can
 re-admit it), a key that is already a member, no free slots, invitations off, an earlier workspace present and other
 refusals each have their own message. The steward route is new in Stratum 0.1.0-alpha.14, now released; no published
-crate exposes its request and answer types, so they stay local copies, pinned by a test to the node's declared shapes.
-A 401 to the steward check is not read as "not a steward": the gate gives it both to a signature it did not accept and,
+crate exposes its request and answer types, so they stay local copies. A test compares them with a hand-written mirror
+of the alpha.14 controller's shapes, checked against the source by review; it would not detect a change on the node. A
+401 to the steward check is not read as "not a steward": the gate gives it both to a signature it did not accept and,
 while its gate-wide signature budget is spent, to a validly signed non-steward. The panel stays hidden, the console
-says both, and the check is not retried (it runs again only when the Users tab is next opened). After a 429 the next
-attempt is newly signed with the same operation id, never resent. Requests to the admission and steward routes send
-only `Accept`, `Authorization` and `Content-Type`, the node's narrower preflight list there.
+says both, and the check is not retried; it runs when the admin members list is opened from another view, and a click
+on the view already showing sends none. After a 429 the next attempt is newly signed with the same operation id, never
+resent. The operation id is also kept after a lost answer, 500, 502, 504 and any 503 but `runner_unavailable`, when the
+node may have issued, so trying again returns the same invitation instead of a second one holding another slot. The
+node's answer is read ignoring fields a newer node adds. Requests to the admission and steward routes send only
+`Accept`, `Authorization` and `Content-Type`, the node's narrower preflight list there.
 
 The membership probe now asks `GET /api/v1/admission/operation` after a 403 on the member's pod root, because a
 redeemed but still reserved key gets the same 403 as a key with no membership. Join polling follows the node's own

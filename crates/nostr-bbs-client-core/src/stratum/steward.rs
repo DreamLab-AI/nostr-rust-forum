@@ -15,7 +15,9 @@
 //! the shapes here are local copies of the controller's `IssueRequest` and
 //! `IssueResponse` (`stratum-controller/src/api/steward.rs` at `3e180b6`),
 //! with the published `stratum-node-core` 0.1.0-alpha.14 types for their
-//! fields, and a test pins them to the controller's declarations.
+//! fields. A test compares them with a hand-written mirror of the
+//! controller's declarations, checked against its source by review; it
+//! catches drift in these copies, not a change on the node.
 //!
 //! The node's gate answers the route first, in this order (Stratum FT75):
 //! no NIP-98 `Authorization`, or one that does not parse (401

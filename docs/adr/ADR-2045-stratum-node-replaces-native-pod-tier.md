@@ -79,7 +79,8 @@ On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier 
   `self_invitation`), a key whose membership its administrator ended (409 `subject_removed`; only the administrator
   can re-admit it) and a key that is a member in any state (409 `subject_is_member`). These answers tell a steward
   whether a key is a member or was removed.
-- Each check for the steward panel (a signed probe on opening the admin Users tab) spends one request from that
+- Each check for the steward panel (a signed probe when the admin members list is opened from another view; a
+  click on the view already showing sends none) spends one request from that
   steward's own per-minute window at the node's gate; other callers cannot spend it.
 - The node's gate checks the signature before the steward list, so 403 `forbidden` means only "validly signed, not
   a steward". A 401 is not an answer about stewardship: besides a signature the gate did not accept, it is what a
@@ -89,6 +90,12 @@ On acceptance this supersedes ADR-093's native tier; ADR-093's Workers pod tier 
   every steward. The client never resends: each attempt, a retry after 429 included, is a newly signed event with
   the same `operation_id`, which the steward's own window counts and the node answers with the stored invitation
   if the first attempt was issued.
+- The operation id is kept whenever the node may have issued: a lost answer, 500, 502 and 504 (the gate lost the
+  controller's answer after handing the request on), any 503 but `runner_unavailable`, and a 429. It is cleared
+  only after a refusal that wrote nothing. The node does not refuse a second invitation for the same member, so a
+  new id after an unknown outcome could leave two, each holding a capacity slot until it expires.
+- The forum reads the node's issue answer ignoring unknown fields, as Stratum's CLI does: the node is upgraded
+  apart from the forum, and an added field must not turn an issued invitation into an unreadable answer.
 - Alternatives rejected: keeping the Worker forwarder re-pointed at Stratum's admin API (a node credential in a
   Worker); browser-signed calls to the node's administrator API (one Stratum administrator key, with full power,
   in a public-site browser session; the narrower steward role was adopted instead); a link to Stratum's own page only (passkey members have no NIP-07
@@ -125,10 +132,14 @@ controller is unpublished, and the CLI's copies are private and it does not buil
 - `cargo test -p nostr-bbs-client-core --lib stratum::steward` and `--test stratum_verifier`: the steward probe
   tells a steward (400, or the gate's 429 `too_many_requests`, which only a verified steward reaches) from anyone
   else (403 `forbidden`, the gate's body and the controller's alike) without issuing, and treats both of the gate's
-  401s as trouble whose reason names a refused signature and a spent signature budget; the issue body and the 201
-  answer match the alpha.14 controller's declared `IssueRequest` (unknown fields refused) and `IssueResponse`;
-  a retry of the same issue is a new event (new nonce, same body) under `verify_request`; an answer naming another member, node, origin or join link
-  is refused; each refusal, `self_invitation`, `subject_removed` and `subject_is_member` included, has its own
+  401s as trouble whose reason names a refused signature and a spent signature budget; the client's copies of the
+  route's types agree with a hand-written mirror of the alpha.14 controller's `IssueRequest` (unknown fields
+  refused) and `IssueResponse`. The mirror was checked against the controller source at `3e180b6` by review only:
+  the test catches drift in the client's copies, not a change on the node. Two signings of the same issue with two
+  nonces the test picks are two events with the same body under `verify_request` (the panel's own nonces come from
+  `next_nonce` on every `signed_fetch`, which the test does not call). The operation id is kept or cleared by
+  `keep_operation_after` as above; an answer with an unknown field is read; an answer naming another member, node,
+  origin or join link is refused; each refusal, `self_invitation`, `subject_removed` and `subject_is_member` included, has its own
   message; the issue and probe requests pass `verify_request`.
 - `cargo test -p nostr-bbs-client-core --lib stratum::tests` and `--test stratum_join`: every request to an
   admission or steward route sends only `Accept`, `Authorization` and `Content-Type`, the gate's narrower preflight
