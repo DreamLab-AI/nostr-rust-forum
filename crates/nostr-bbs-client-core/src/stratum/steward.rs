@@ -91,11 +91,11 @@ pub enum StewardStatus {
 /// validly signed key that is not a steward.
 const PROBE_UNAUTHORIZED: &str = "the node answered 401: either it did not accept the \
      signature (check this device's clock), or its signature-check budget is spent for now and \
-     it gave a non-steward key that answer. The steward panel stays hidden and the node is not \
-     asked again until the page is reloaded.";
+     it gave a non-steward key that answer. The steward panel stays hidden; the check is not \
+     retried, and the node is not asked again until the Users tab is next opened.";
 
 /// Reads the answer to the probe. A 401 is [`StewardStatus::Trouble`]: the
-/// caller asks once per page load and does not retry.
+/// caller asks once each time the panel is shown and does not retry.
 pub fn probe_outcome(result: &Result<Reply, Failure>) -> StewardStatus {
     match result {
         Err(failure) => StewardStatus::Trouble(failure.describe()),
@@ -453,7 +453,7 @@ mod tests {
         }
         let invitation: InvitationId = INVITATION.parse().expect("valid");
         let answer = serde_json::to_vec(&NodeIssueResponse {
-            invitation: invitation.clone(),
+            invitation,
             subject: did(MEMBER),
             expires_at: 1_765_086_400,
             origin: ORIGIN.to_owned(),

@@ -41,18 +41,18 @@ relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision f
 
 ### Stratum steward invitations from the admin Users tab (ADR-2045, proposed)
 
-A forum administrator whose key the Stratum node lists in `membership.stewards` sees "Invite to private storage" in
-the admin Users tab. Everyone else sees nothing: the panel appears only after a signed probe the node answers as a
+A forum administrator whose key the Stratum node lists in `membership.stewards` sees "Invite to private storage" in the
+admin Users tab. Everyone else sees nothing: the panel appears only after a signed probe the node answers as a
 steward's. The steward picks a member; the node issues an invitation bound to that member's key, within its free
 capacity; the forum shows the link `<site>/pod#stratum-join=<invitation>` to copy, or sends it by encrypted direct
 message. Not a steward, the steward's own key, a key the node's administrator removed (only the administrator can
 re-admit it), a key that is already a member, no free slots, invitations off, an earlier workspace present and other
-refusals each have their own message. The steward route is new in Stratum 0.1.0-alpha.14, now released; no
-published crate exposes its request and answer types, so they stay local copies, pinned by a test to the node's
-declared shapes. A 401 to the steward check is not read as "not a steward": the gate gives it both to a signature it
-did not accept and, while its gate-wide signature budget is spent, to a validly signed non-steward. The panel stays
-hidden, the console says both, and the check is not repeated. After a 429 the next attempt is newly signed with the
-same operation id, never resent. Requests to the admission and steward routes send
+refusals each have their own message. The steward route is new in Stratum 0.1.0-alpha.14, now released; no published
+crate exposes its request and answer types, so they stay local copies, pinned by a test to the node's declared shapes.
+A 401 to the steward check is not read as "not a steward": the gate gives it both to a signature it did not accept and,
+while its gate-wide signature budget is spent, to a validly signed non-steward. The panel stays hidden, the console
+says both, and the check is not retried (it runs again only when the Users tab is next opened). After a 429 the next
+attempt is newly signed with the same operation id, never resent. Requests to the admission and steward routes send
 only `Accept`, `Authorization` and `Content-Type`, the node's narrower preflight list there.
 
 The membership probe now asks `GET /api/v1/admission/operation` after a 403 on the member's pod root, because a
