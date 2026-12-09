@@ -13,8 +13,33 @@
 //! Image *decoding* lives behind the `decode` feature (the `image` crate),
 //! enabled only by the server-side preview/pod workers — clients fetch the
 //! rendered HTML fragment, they never pull a decoder into their bundle.
+//!
+//! # Example
+//!
+//! ```
+//! use nostr_bbs_ascii::{render_luma, RenderOptions};
+//!
+//! // A 4 × 2 luma grid, dark to light across each row.
+//! let luma = [0, 85, 170, 255, 0, 85, 170, 255];
+//! let art = render_luma(&luma, 4, 2, &RenderOptions::default());
+//!
+//! assert_eq!((art.cols, art.rows), (4, 1));
+//! assert_eq!(art.to_plain(), " -*@\n");
+//! assert!(art.to_html().contains("<span class=\"p7\">@</span>"));
+//! ```
+//!
+//! # Features
+//!
+//! * `decode` (off by default): `render_bytes`, `AsciiError`, `MAX_PIXELS`
+//!   and `MAX_DECODE_BYTES`, which sniff, bound and decode PNG, JPEG, GIF,
+//!   WebP and BMP with the `image` crate.
 
 #![forbid(unsafe_code)]
+
+// Compile and run the README's examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 use core::fmt::Write as _;
 
@@ -111,14 +136,18 @@ impl RenderOptions {
 /// One projected cell: a glyph plus its phosphor brightness level `0..LEVELS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
+    /// The glyph drawn in this cell, taken from the active [`GlyphRamp`].
     pub glyph: char,
+    /// Phosphor brightness level, `0..LEVELS`; emitted as the `pN` class.
     pub level: u8,
 }
 
 /// A rendered ASCII image: a `cols × rows` row-major grid of [`Cell`]s.
 #[derive(Clone, Debug)]
 pub struct AsciiArt {
+    /// Grid width in character cells (`0` for an empty render).
     pub cols: u32,
+    /// Grid height in character cells (`0` for an empty render).
     pub rows: u32,
     cells: Vec<Cell>,
 }

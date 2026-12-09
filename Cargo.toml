@@ -215,7 +215,7 @@ nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.21"
 nostr-bbs-mesh = { path = "crates/nostr-bbs-mesh", version = "1.0.0-beta.21" }
 nostr-bbs-rate-limit = { path = "crates/nostr-bbs-rate-limit", version = "1.0.0-beta.21" }
 nostr-bbs-jev = { path = "crates/nostr-bbs-jev", version = "1.0.0-beta.16" }
-nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.10" }
+nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.11" }
 nostr-bbs-poker = { path = "crates/nostr-bbs-poker", version = "1.0.0-beta.15" }
 nostr-bbs-client-core = { path = "crates/nostr-bbs-client-core", version = "1.0.0-beta.10" }
 

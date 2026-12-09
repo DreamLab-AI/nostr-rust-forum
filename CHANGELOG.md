@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## nostr-bbs-ascii 1.0.0-beta.11 — 2026-12-09
+
+`nostr-bbs-ascii` moves from 1.0.0-beta.10 to 1.0.0-beta.11 on its own. It was last released in lockstep with the kit at
+1.0.0-beta.10 and has not followed the kit line since. This heading is not the kit's `[1.0.0-beta.11]` of 2026-09-14,
+further down. The changes since 1.0.0-beta.10 come from #127 and are itemised in `crates/nostr-bbs-ascii/CHANGELOG.md`.
+**Breaking:** `AsciiError` is `#[non_exhaustive]` and gains `NotAnImage`, which is now returned for non-image bytes
+that used to return `Decode`. Also, `render_bytes` checks the header against `MAX_PIXELS` before decoding, bounds
+decodes with the new `MAX_DECODE_BYTES`, and downscales a JPEG during decode. The crate now has a README, a CHANGELOG
+and docs on every public item. No other crate is re-released: `nostr-bbs-setup-skill` 1.0.0-beta.10 differs from its
+published source by one `clippy::double_must_use` allow attribute only.
+
 ## [1.0.0-beta.21] — 2026-12-09
 
 `nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` are published together at
