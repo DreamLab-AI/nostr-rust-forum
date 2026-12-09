@@ -319,7 +319,7 @@ pub async fn signed_fetch(
 ///
 /// # Errors
 ///
-/// The [`Failure`](reply::Failure) saying why no answer was obtained.
+/// The [`Failure`] saying why no answer was obtained.
 pub async fn fetch_notice(node: &StratumNode) -> Result<reply::Reply, reply::Failure> {
     browser::fetch_notice(node).await
 }
