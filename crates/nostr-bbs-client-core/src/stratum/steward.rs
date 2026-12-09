@@ -92,7 +92,8 @@ pub enum StewardStatus {
 const PROBE_UNAUTHORIZED: &str = "the node answered 401: either it did not accept the \
      signature (check this device's clock), or its signature-check budget is spent for now and \
      it gave a non-steward key that answer. The steward panel stays hidden; the check is not \
-     retried, and the node is not asked again until the Users tab is next opened.";
+     retried, and the node is not asked again until the admin members list is next opened \
+     from another view.";
 
 /// Reads the answer to the probe. A 401 is [`StewardStatus::Trouble`]: the
 /// caller asks once each time the panel is shown and does not retry.

@@ -84,9 +84,11 @@ pub fn StewardInvitePanel() -> impl IntoView {
     let relay = StoredValue::new_local(use_context::<RelayConnection>());
 
     // The steward check runs once per mount, that is each time the admin
-    // Users tab is opened: the effect reads nothing it tracks (the signer is
-    // read untracked, the node is a stored value), so a refusal, a 401
-    // included, is never retried in a loop.
+    // members list (Members, Active Users) is opened from another view; a
+    // click on the view already showing changes nothing (`admin::select`).
+    // The effect reads nothing it tracks (the signer is read untracked, the
+    // node is a stored value), so a refusal, a 401 included, is never
+    // retried in a loop.
     Effect::new(move |_| {
         let Some(signer) = untrack(|| auth.get_signer()) else {
             return;

@@ -379,7 +379,7 @@ fn MembersTabButton(
     let count = move || pending.get().pending_approvals;
 
     view! {
-        <button on:click=move |_| active.set(tab) class=class>
+        <button on:click=move |_| { crate::admin::select(active, tab); } class=class>
             "Members"
             <Show when=move || { count() > 0 }>
                 <span class="bg-red-500/20 text-red-400 text-xs font-bold px-1.5 py-0.5 rounded-full border border-red-500/30 leading-none">
@@ -407,16 +407,16 @@ fn MembersTab() -> impl IntoView {
     view! {
         <div class="space-y-4">
             <div class="flex gap-2 flex-wrap">
-                <button on:click=move |_| sub_view.set(MembersView::Active) class=move || sub_btn_class(MembersView::Active)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Active); } class=move || sub_btn_class(MembersView::Active)>
                     "Active Users"
                 </button>
-                <button on:click=move |_| sub_view.set(MembersView::Pending) class=move || sub_btn_class(MembersView::Pending)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Pending); } class=move || sub_btn_class(MembersView::Pending)>
                     "Pending"
                 </button>
-                <button on:click=move |_| sub_view.set(MembersView::Invites) class=move || sub_btn_class(MembersView::Invites)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Invites); } class=move || sub_btn_class(MembersView::Invites)>
                     "Invites"
                 </button>
-                <button on:click=move |_| sub_view.set(MembersView::Access) class=move || sub_btn_class(MembersView::Access)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Access); } class=move || sub_btn_class(MembersView::Access)>
                     "Section Access"
                 </button>
             </div>
