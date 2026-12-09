@@ -6,6 +6,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.21] — 2026-12-09
+
 ### Added
 
 - `nip44::encrypt_with_conversation_key`: NIP-44 v2 encryption under a precomputed conversation
