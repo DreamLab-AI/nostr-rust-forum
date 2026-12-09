@@ -158,10 +158,19 @@ impl AsciiArt {
         &self.cells
     }
 
+    /// The cells split into rows. Sized from the cells, not from the public
+    /// `cols`/`rows` fields: an empty render has `cols == 0`, which
+    /// `chunks` would refuse.
+    fn grid_rows(&self) -> core::slice::Chunks<'_, Cell> {
+        let width = usize::try_from(self.cols).unwrap_or(usize::MAX).max(1);
+        self.cells.chunks(width)
+    }
+
     /// Plain text — glyphs joined by newlines. No colour.
     pub fn to_plain(&self) -> String {
-        let mut out = String::with_capacity((self.cols as usize + 1) * self.rows as usize);
-        for row in self.cells.chunks(self.cols as usize) {
+        let rows = self.grid_rows();
+        let mut out = String::with_capacity(self.cells.len() + rows.len());
+        for row in rows {
             for cell in row {
                 out.push(cell.glyph);
             }
@@ -177,7 +186,7 @@ impl AsciiArt {
     pub fn to_html(&self) -> String {
         let mut out = String::with_capacity(self.cells.len() * 2 + 64);
         out.push_str("<pre class=\"ascii-img\" aria-hidden=\"true\">");
-        for row in self.cells.chunks(self.cols as usize) {
+        for row in self.grid_rows() {
             let mut i = 0;
             while i < row.len() {
                 let level = row[i].level;
@@ -199,7 +208,7 @@ impl AsciiArt {
     /// CLI/log rendering; the web BBS uses [`AsciiArt::to_html`].
     pub fn to_ansi(&self, fg: (u8, u8, u8)) -> String {
         let mut out = String::with_capacity(self.cells.len() * 12);
-        for row in self.cells.chunks(self.cols as usize) {
+        for row in self.grid_rows() {
             for cell in row {
                 let f = cell.level as f32 / (LEVELS - 1) as f32;
                 let (r, g, b) = (
@@ -241,7 +250,10 @@ pub fn render_luma(src: &[u8], src_w: u32, src_h: u32, opts: &RenderOptions) -> 
     let opts = opts.sanitized();
     let glyphs = opts.ramp.glyphs();
 
-    if src_w == 0 || src_h == 0 || src.len() < (src_w * src_h) as usize {
+    // The area in u64: in u32 a 65 536 × 65 536 declaration wraps to 0. The
+    // slice length goes to u64 losslessly on every target, wasm32 included.
+    let area = u64::from(src_w) * u64::from(src_h);
+    if area == 0 || (src.len() as u64) < area {
         return AsciiArt {
             cols: 0,
             rows: 0,
@@ -249,22 +261,33 @@ pub fn render_luma(src: &[u8], src_w: u32, src_h: u32, opts: &RenderOptions) -> 
         };
     }
 
-    let cols = opts.cols.min(src_w.max(1));
+    let cols = opts.cols.min(src_w);
     // Preserve aspect: rows ∝ cols * (src_h/src_w) * cell-aspect, then cap.
     let rows = (((cols as f32) * (src_h as f32 / src_w as f32) * CELL_ASPECT).round() as u32)
         .clamp(1, opts.max_rows);
 
-    let mut cells = Vec::with_capacity((cols * rows) as usize);
+    // At most MAX_COLS × MAX_ROWS cells, whatever the source size.
+    let mut cells = Vec::with_capacity(cols as usize * rows as usize);
     for cy in 0..rows {
         // Nearest-sample the source row/column for this cell.
-        let sy = (cy * src_h / rows).min(src_h - 1);
+        let sy = nearest(cy, rows, src_h);
+        let row_start = sy * u64::from(src_w);
         for cx in 0..cols {
-            let sx = (cx * src_w / cols).min(src_w - 1);
-            let luma = src[(sy * src_w + sx) as usize];
+            let sx = nearest(cx, cols, src_w);
+            // `row_start + sx < area <= src.len()`, so it fits a usize.
+            let luma = src[(row_start + sx) as usize];
             cells.push(cell_for_luma(luma, glyphs, opts.invert));
         }
     }
     AsciiArt { cols, rows, cells }
+}
+
+/// The source index `0..len` that cell `i` of `cells` samples. In u64:
+/// `i * len` passes u32::MAX for a long source (a 10.8 M × 1 image at 400
+/// columns). `i < cells`, so the quotient is already below `len`.
+#[inline]
+fn nearest(i: u32, cells: u32, len: u32) -> u64 {
+    u64::from(i) * u64::from(len) / u64::from(cells)
 }
 
 /// Decode an encoded image (PNG/JPEG/GIF/WebP/BMP) and render it to ASCII.
@@ -573,6 +596,129 @@ mod tests {
         assert!(ansi.contains("\x1b[38;2;"));
         assert!(ansi.ends_with("\x1b[0m\n"));
     }
+
+    /// A `w × h` grid that is black on the first half of its long axis and
+    /// white on the second.
+    fn half_dark_half_light(len: usize) -> Vec<u8> {
+        let mut src = vec![0u8; len];
+        src[len / 2..].fill(255);
+        src
+    }
+
+    #[test]
+    fn a_very_wide_source_samples_every_column_correctly() {
+        // 10.8 M × 1: `cx * src_w` passes u32::MAX from column 398 at 400
+        // columns, and the wrapped columns then sample the dark left edge.
+        // The decode path admits this shape (it is under MAX_PIXELS).
+        const W: u32 = 10_800_000;
+        let src = half_dark_half_light(W as usize);
+        let art = render_luma(
+            &src,
+            W,
+            1,
+            &RenderOptions {
+                cols: MAX_COLS,
+                ..Default::default()
+            },
+        );
+        assert_eq!((art.cols, art.rows), (MAX_COLS, 1));
+        let cells = art.cells();
+        let (dark, light) = cells.split_at(cells.len() / 2);
+        assert!(dark.iter().all(|c| c.level == 0), "left half is dark");
+        assert!(
+            light.iter().all(|c| c.level == LEVELS - 1),
+            "right half is light"
+        );
+    }
+
+    #[test]
+    fn a_very_tall_source_samples_every_row_correctly() {
+        // 1 × 15 M: `cy * src_h` passes u32::MAX from row 287 at 300 rows,
+        // and the wrapped rows then sample the dark top of the image.
+        const H: u32 = 15_000_000;
+        let src = half_dark_half_light(H as usize);
+        let art = render_luma(
+            &src,
+            1,
+            H,
+            &RenderOptions {
+                max_rows: MAX_ROWS,
+                ..Default::default()
+            },
+        );
+        assert_eq!((art.cols, art.rows), (1, MAX_ROWS));
+        let cells = art.cells();
+        let (dark, light) = cells.split_at(cells.len() / 2);
+        assert!(dark.iter().all(|c| c.level == 0), "top half is dark");
+        assert!(
+            light.iter().all(|c| c.level == LEVELS - 1),
+            "bottom half is light"
+        );
+    }
+
+    #[test]
+    fn declared_dimensions_whose_area_passes_u32_are_rejected() {
+        // 65 536 × 65 536 is exactly 2^32: in u32 the area wraps to 0, which
+        // an empty slice used to satisfy.
+        for (w, h) in [(65_536, 65_536), (65_536, 65_537), (u32::MAX, u32::MAX)] {
+            let art = render_luma(&[], w, h, &RenderOptions::default());
+            assert_eq!((art.cols, art.rows, art.cells().len()), (0, 0, 0));
+            let art = render_luma(&[7; 65_536], w, h, &RenderOptions::default());
+            assert_eq!((art.cols, art.rows, art.cells().len()), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn an_empty_render_emits_without_panicking() {
+        let art = render_luma(&[], 0, 0, &RenderOptions::default());
+        assert_eq!(art.to_plain(), "");
+        assert_eq!(
+            art.to_html(),
+            "<pre class=\"ascii-img\" aria-hidden=\"true\"></pre>"
+        );
+        assert_eq!(art.to_ansi((255, 176, 0)), "");
+    }
+
+    #[test]
+    fn emitters_do_not_trust_the_public_dimension_fields() {
+        // `cols`/`rows` are public and writable; the emitters size their
+        // buffers from the cells, so a forged count neither aborts on
+        // allocation nor changes the output.
+        let mut art = render_luma(&[0, 255], 2, 1, &RenderOptions::default());
+        let plain = art.to_plain();
+        art.rows = u32::MAX;
+        assert_eq!(art.to_plain(), plain);
+        art.cols = u32::MAX;
+        assert_eq!(art.to_plain(), plain);
+    }
+
+    #[test]
+    fn zero_and_maximal_grid_requests_are_clamped() {
+        let src = vec![128u8; 1000 * 1000];
+        for (cols, max_rows, want) in [
+            (0, 0, (1, 1)),
+            (u32::MAX, u32::MAX, (MAX_COLS, MAX_COLS / 2)),
+            (0, u32::MAX, (1, 1)),
+            (u32::MAX, 0, (MAX_COLS, 1)),
+        ] {
+            let art = render_luma(
+                &src,
+                1000,
+                1000,
+                &RenderOptions {
+                    cols,
+                    max_rows,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                (art.cols, art.rows),
+                want,
+                "cols {cols}, max_rows {max_rows}"
+            );
+            assert_eq!(art.cells().len(), (want.0 * want.1) as usize);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "decode"))]
@@ -681,6 +827,22 @@ mod decode_tests {
         );
         assert!(check_pixels(4000, 3000).is_ok(), "12 MP is accepted");
         assert_eq!(check_pixels(6000, 5000), Err(AsciiError::TooLarge));
+    }
+
+    #[test]
+    fn a_very_wide_png_renders_at_the_column_ceiling() {
+        // The shape a worker caller can reach: an image within MAX_PIXELS that
+        // is wide enough for `cx * src_w` to pass u32::MAX, rendered at a
+        // caller-chosen `cols` of 400. Half black, half white.
+        const W: u32 = 10_800_000;
+        let strip =
+            image::GrayImage::from_fn(W, 1, |x, _| image::Luma([if x < W / 2 { 0 } else { 255 }]));
+        let png = encode(&DynamicImage::ImageLuma8(strip), ImageOutputFormat::Png);
+        let art = render_bytes(&png, &opts(400)).expect("renders");
+        assert_eq!((art.cols, art.rows), (400, 1));
+        let (dark, light) = art.cells().split_at(200);
+        assert!(dark.iter().all(|c| c.level == 0));
+        assert!(light.iter().all(|c| c.level == LEVELS - 1));
     }
 
     /// CRC-32 (IEEE), as PNG chunks use; bitwise, for a test fixture.

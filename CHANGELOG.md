@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## nostr-bbs-ascii 1.0.0-beta.12 — 2026-12-09
+
+`nostr-bbs-ascii` moves from 1.0.0-beta.11 to 1.0.0-beta.12 on its own; no other crate is re-released. **Not breaking:**
+the public API is unchanged, and the output is identical for every input that rendered correctly before. `render_luma`
+computed its sampling positions as `cy * src_h` and `cx * src_w` in `u32`, which passes `u32::MAX` for a very long image
+within `MAX_PIXELS` (a 10.8 M × 1 PNG at 400 columns, or 1 × 15 M at 300 rows): debug builds panicked and release builds
+sampled the wrong pixels. The sampling, the area guard and the source index are now computed in `u64`; the area guard
+used to wrap for declared dimensions such as 65 536 × 65 536 and accept an empty slice. `to_plain`, `to_html` and
+`to_ansi` no longer panic on an empty render, and `to_plain` sizes its buffer from the cells rather than the public
+`cols`/`rows` fields. Details are in `crates/nostr-bbs-ascii/CHANGELOG.md`.
+
 ## nostr-bbs-ascii 1.0.0-beta.11 — 2026-12-09
 
 `nostr-bbs-ascii` moves from 1.0.0-beta.10 to 1.0.0-beta.11 on its own. It was last released in lockstep with the kit at
