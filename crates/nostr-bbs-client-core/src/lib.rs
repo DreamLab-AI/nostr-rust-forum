@@ -14,6 +14,7 @@ pub mod name_cache;
 pub mod poker;
 pub mod relay;
 pub mod stores;
+pub mod stratum;
 pub mod toast;
 pub mod topics;
 pub mod types;

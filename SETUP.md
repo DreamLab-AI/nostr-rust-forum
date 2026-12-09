@@ -239,6 +239,29 @@ clients). A runtime value beats the compile-time one; if neither is set the
 client falls back to the kit's deployed search worker. A trailing slash is
 stripped, and a blank value is treated as absent.
 
+### Stratum node at runtime (optional, ADR-2045)
+
+When `forum.toml` has a `[stratum]` section, inject its two values into the
+forum client's `window.__ENV__` from the served `index.html`; they are public,
+so use repository variables, not secrets:
+
+```html
+<script>
+window.__ENV__ = {
+  STRATUM_ORIGIN: "https://stratum.example",
+  STRATUM_NODE: "did:nostr:<64 lowercase hex>"
+};
+</script>
+```
+
+`nostr_bbs_config::stratum::StratumNode::env_vars` gives the exact pair. The
+client re-checks both with the rules `forum.toml` is validated with
+(`nostr_bbs_client_core::stratum::configured_node`): an unset pair means no
+private storage, and a malformed or half-set pair turns the feature off with a
+console warning. No Worker takes part: the browser calls the node directly with
+requests signed by the member's own key, so the node must allow the forum's
+origin (CORS). Never put a node credential in `__ENV__`, a Worker or a secret.
+
 ### Search visibility: messages must be ingested as `public`
 
 The search worker fails **closed**. A vector ingested with `public: false` is

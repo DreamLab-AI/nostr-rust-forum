@@ -17,6 +17,7 @@ alloc-stats = []
 
 [dependencies]
 nostr-bbs-core = { workspace = true }
+nostr-bbs-config = { workspace = true }
 nostr-bbs-sealed-search = { path = "../nostr-bbs-sealed-search", version = "0.1.0", default-features = false }
 nostr = { workspace = true }
 nostr-bbs-poker = { workspace = true }
@@ -159,3 +160,8 @@ futures = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+# Stratum's own signed-request verifier, to prove the forum's NIP-98 tokens
+# pass it (ADR-2045). Exact pin: the profile is pre-1.0. Native tests only.
+stratum-node-core = "=0.1.0-alpha.13"
+# WHATWG URL parser, a native stand-in for the browser's, for URL round trips.
+url = "2.5"
