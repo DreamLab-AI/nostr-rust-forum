@@ -21,21 +21,18 @@ use crate::stratum::admission::{
     parse_invitation, Notice,
 };
 use crate::stratum::files::{
-    content_type_for, may_delete, preview_for, suggest_name, upload_target, Entry, EntryKind,
-    Listing, PreviewKind, ANY_ACCEPT, LISTING_ACCEPT, MAX_PREVIEW_IMAGE_BYTES,
-    MAX_PREVIEW_TEXT_BYTES, MAX_UPLOAD_BYTES,
+    check_download, content_type_for, listing_from_reply, may_delete, parent_folder,
+    preview_for_reply, suggest_name, upload_target, Entry, EntryKind, Listing, PreviewKind,
+    ANY_ACCEPT, LISTING_ACCEPT, MAX_PREVIEW_TEXT_BYTES, MAX_UPLOAD_BYTES,
 };
 use crate::stratum::join::{JoinFlow, JoinStage, Next, Planned};
 use crate::stratum::membership::{
     from_operation, from_operation_refusal, from_pod_probe, Membership,
 };
 use crate::stratum::{
-    admission, configured_node, fetch_notice, signed_fetch, sleep_ms, Failure, InvitationId,
-    PodPath, Reply, StratumNode, StratumRequest, StratumUrl, WritePrecondition, MAX_ANSWER_BYTES,
+    admission, configured_node, fetch_notice, signed_fetch, sleep_ms, Budget, Failure,
+    InvitationId, PodPath, Reply, StratumNode, StratumRequest, StratumUrl, WritePrecondition,
 };
-
-/// The largest file downloaded into memory: 256 MiB.
-const MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// What the card shows above everything else.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,9 +161,9 @@ async fn send(
     signer: &Rc<dyn Signer>,
     url: &StratumUrl,
     request: &StratumRequest,
-    max_body: usize,
+    budget: Budget,
 ) -> Result<Reply, Failure> {
-    signed_fetch(node, signer.as_ref(), url, request, max_body).await
+    signed_fetch(node, signer.as_ref(), url, request, budget).await
 }
 
 fn get(accept: &str) -> StratumRequest {
@@ -189,11 +186,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
     let state = RwSignal::new(CardState::Checking);
     let join = RwSignal::new(JoinPanel::Closed);
     let flow = RwSignal::new(None::<JoinFlow>);
-    let invitation_text = RwSignal::new(
-        take_invitation_from_address()
-            .map(|i| i.to_string())
-            .unwrap_or_default(),
-    );
+    let invitation_text = RwSignal::new(String::new());
 
     let container = RwSignal::new(None::<PodPath>);
     let listing = RwSignal::new(None::<Result<Listing, String>>);
@@ -214,13 +207,9 @@ pub fn PrivateStorageCard() -> impl IntoView {
         listing.set(None);
         spawn_local(async move {
             let url = StratumUrl::for_path(&node, &path);
-            let result = send(&node, &signer, &url, &get(LISTING_ACCEPT), MAX_ANSWER_BYTES).await;
+            let result = send(&node, &signer, &url, &get(LISTING_ACCEPT), Budget::Quick).await;
             listing.set(Some(match result {
-                Ok(reply) if reply.is_success() => {
-                    Listing::parse(node.origin(), &path, &reply.body)
-                        .ok_or_else(|| "The node's listing could not be read.".to_owned())
-                }
-                Ok(reply) => Err(reply.refusal().describe()),
+                Ok(reply) => listing_from_reply(node.origin(), &path, &reply),
                 Err(failure) => Err(failure.describe()),
             }));
         });
@@ -244,7 +233,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
                     &signer,
                     &url,
                     &get("application/json"),
-                    MAX_ANSWER_BYTES,
+                    Budget::Quick,
                 )
                 .await
                 {
@@ -265,15 +254,11 @@ pub fn PrivateStorageCard() -> impl IntoView {
             } else {
                 let root = PodPath::pod_root(&me);
                 let url = StratumUrl::for_path(&node, &root);
-                let result =
-                    send(&node, &signer, &url, &get(LISTING_ACCEPT), MAX_ANSWER_BYTES).await;
+                let result = send(&node, &signer, &url, &get(LISTING_ACCEPT), Budget::Quick).await;
                 if let Ok(reply) = &result {
                     if reply.is_success() {
                         container.set(Some(root.clone()));
-                        listing.set(Some(
-                            Listing::parse(node.origin(), &root, &reply.body)
-                                .ok_or_else(|| "The node's listing could not be read.".to_owned()),
-                        ));
+                        listing.set(Some(listing_from_reply(node.origin(), &root, reply)));
                     }
                 }
                 from_pod_probe(&result)
@@ -349,7 +334,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
                     &signer,
                     &planned.url,
                     &planned.request,
-                    MAX_ANSWER_BYTES,
+                    Budget::Quick,
                 )
                 .await;
                 let mut decided = Next::Ignore;
@@ -440,11 +425,9 @@ pub fn PrivateStorageCard() -> impl IntoView {
         let node = node.get_value();
         spawn_local(async move {
             let url = StratumUrl::for_path(&node, &entry.path);
-            let limit = usize::try_from(MAX_PREVIEW_IMAGE_BYTES).unwrap_or(usize::MAX);
-            match send(&node, &signer, &url, &get(ANY_ACCEPT), limit).await {
+            match send(&node, &signer, &url, &get(ANY_ACCEPT), Budget::Preview).await {
                 Ok(reply) if reply.is_success() => {
-                    let size = u64::try_from(reply.body.len()).ok();
-                    let shown = match preview_for(reply.content_type.as_deref(), size) {
+                    let shown = match preview_for_reply(&reply) {
                         PreviewKind::Text => {
                             let cap = usize::try_from(MAX_PREVIEW_TEXT_BYTES).unwrap_or(usize::MAX);
                             let cut = reply.body.len() > cap;
@@ -485,16 +468,18 @@ pub fn PrivateStorageCard() -> impl IntoView {
         notice_line.set(Some(format!("Downloading {}\u{2026}", entry.name)));
         spawn_local(async move {
             let url = StratumUrl::for_path(&node, &entry.path);
-            match send(&node, &signer, &url, &get(ANY_ACCEPT), MAX_DOWNLOAD_BYTES).await {
-                Ok(reply) if reply.is_success() => {
-                    let mime = reply
-                        .content_type
-                        .clone()
-                        .unwrap_or_else(|| "application/octet-stream".to_owned());
-                    save_as(&reply.body, &mime, &entry.name);
-                    notice_line.set(None);
-                }
-                Ok(reply) => notice_line.set(Some(reply.refusal().describe())),
+            match send(&node, &signer, &url, &get(ANY_ACCEPT), Budget::Transfer).await {
+                Ok(reply) => match check_download(&reply) {
+                    Ok(()) => {
+                        let mime = reply
+                            .content_type
+                            .clone()
+                            .unwrap_or_else(|| "application/octet-stream".to_owned());
+                        save_as(&reply.body, &mime, &entry.name);
+                        notice_line.set(None);
+                    }
+                    Err(text) => notice_line.set(Some(text)),
+                },
                 Err(failure) => notice_line.set(Some(failure.describe())),
             }
         });
@@ -512,15 +497,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
         let node = node.get_value();
         spawn_local(async move {
             let url = StratumUrl::for_path(&node, &entry.path);
-            match send(
-                &node,
-                &signer,
-                &url,
-                &StratumRequest::Delete,
-                MAX_ANSWER_BYTES,
-            )
-            .await
-            {
+            match send(&node, &signer, &url, &StratumRequest::Delete, Budget::Quick).await {
                 Ok(reply) if reply.is_success() => {
                     notice_line.set(Some(format!("Deleted {}.", entry.name)));
                     if let Some(c) = container.get_untracked() {
@@ -557,7 +534,7 @@ pub fn PrivateStorageCard() -> impl IntoView {
                 content_type: content_type.clone(),
                 precondition,
             };
-            match send(&node, &signer, &url, &request, MAX_ANSWER_BYTES).await {
+            match send(&node, &signer, &url, &request, Budget::Transfer).await {
                 Ok(reply) if reply.is_success() => {
                     notice_line.set(Some(format!("Uploaded {name}.")));
                     replace_offer.set(None);
@@ -567,14 +544,8 @@ pub fn PrivateStorageCard() -> impl IntoView {
                 }
                 Ok(reply) if reply.status == 412 && create_only => {
                     // Ask for the current version before offering to replace it.
-                    let head = send(
-                        &node,
-                        &signer,
-                        &url,
-                        &StratumRequest::Head,
-                        MAX_ANSWER_BYTES,
-                    )
-                    .await;
+                    let head =
+                        send(&node, &signer, &url, &StratumRequest::Head, Budget::Quick).await;
                     match head {
                         Ok(h) if h.is_success() && h.etag.is_some() => {
                             let etag = h.etag.unwrap_or_default();
@@ -645,10 +616,20 @@ pub fn PrivateStorageCard() -> impl IntoView {
         );
     };
 
+    // Runs once a valid key is known, and again only if it changes. The
+    // invitation leaves the address bar here, with a member to give it to.
     Effect::new(move |_| {
-        if me.get().is_some() && auth.get_signer().is_some() {
-            check(false);
+        if me.get().is_none() {
+            return;
         }
+        untrack(|| {
+            if let Some(invitation) = take_invitation_from_address() {
+                invitation_text.set(invitation.to_string());
+            }
+            if auth.get_signer().is_some() {
+                check(false);
+            }
+        });
     });
 
     let npub = move || me.get().map(|d| d.to_npub()).unwrap_or_default();
@@ -835,16 +816,7 @@ fn FileBrowser(
             })
             .unwrap_or_default()
     };
-    let parent = move || {
-        let c = container.get()?;
-        let root = PodPath::pod_root(&c.owner());
-        if c == root {
-            return None;
-        }
-        let trimmed = c.as_str().trim_end_matches('/');
-        let cut = trimmed.rfind('/')?;
-        PodPath::parse(&trimmed[..=cut]).ok()
-    };
+    let parent = move || container.get().as_ref().and_then(parent_folder);
     view! {
         <div class="text-xs">
             <div class="flex items-center justify-between gap-2 mb-2">

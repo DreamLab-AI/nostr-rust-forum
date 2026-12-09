@@ -279,12 +279,48 @@ pub async fn authorization(
     Ok(format!("Nostr {token}"))
 }
 
-/// How long a request may take, body included, before it counts as
-/// unanswered: 30 seconds.
-pub const REQUEST_TIMEOUT_MS: u32 = 30_000;
-
-/// The largest answer body read for anything but a download: 1 MiB.
+/// The largest answer body read for a [`Budget::Quick`] request: 1 MiB.
 pub const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// The largest body read for a [`Budget::Preview`]: 20 MiB.
+pub const MAX_PREVIEW_BYTES: usize = 20 * 1024 * 1024;
+
+/// The largest body read for a [`Budget::Transfer`]: 256 MiB.
+pub const MAX_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
+
+/// How long a request may take, body included, and how much of its answer
+/// is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Budget {
+    /// Membership checks, listings, admission calls and the small profile
+    /// writes: 12 seconds, 1 MiB.
+    Quick,
+    /// A file read for preview: 60 seconds, 20 MiB.
+    Preview,
+    /// An upload or a download: 10 minutes, 256 MiB. The gate enforces its
+    /// own body deadline on uploads.
+    Transfer,
+}
+
+impl Budget {
+    /// The deadline, in milliseconds.
+    pub fn timeout_ms(self) -> u32 {
+        match self {
+            Self::Quick => 12_000,
+            Self::Preview => 60_000,
+            Self::Transfer => 600_000,
+        }
+    }
+
+    /// The most answer bytes read.
+    pub fn max_body(self) -> usize {
+        match self {
+            Self::Quick => MAX_ANSWER_BYTES,
+            Self::Preview => MAX_PREVIEW_BYTES,
+            Self::Transfer => MAX_TRANSFER_BYTES,
+        }
+    }
+}
 
 /// Signs `request` to `url` with `signer` and sends it at once, from the
 /// browser, to the node.
@@ -294,13 +330,15 @@ pub const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// ±60 seconds. Before signing, the URL goes through the browser's own parser
 /// and is refused if the result differs, so the signed string is the string
 /// sent. The request carries no cookies, and the whole exchange, body
-/// included, is abandoned after [`REQUEST_TIMEOUT_MS`]. At most `max_body`
-/// bytes of the answer are kept.
+/// included, is abandoned after the [`Budget`]'s deadline. An answer whose
+/// `Content-Length` exceeds the budget's limit is not read, and one that runs
+/// past it is cut; either way [`Reply::truncated`] is set.
 ///
 /// Every HTTP status, the gate's refusals included, is an `Ok` [`Reply`].
 /// When no answer can be read, a second, unsigned `no-cors` request to the
 /// node's notice route tells [`Failure::OriginNotAllowed`] (the node answers,
-/// but its CORS fields do not list this site) from [`Failure::Unreachable`].
+/// but not with CORS fields for this site: not allowed, or its gate holds no
+/// member directory yet) from [`Failure::Unreachable`].
 ///
 /// # Errors
 ///
@@ -310,9 +348,9 @@ pub async fn signed_fetch(
     signer: &dyn Signer,
     url: &StratumUrl,
     request: &StratumRequest,
-    max_body: usize,
+    budget: Budget,
 ) -> Result<reply::Reply, reply::Failure> {
-    browser::signed_fetch(node, signer, url, request, max_body).await
+    browser::signed_fetch(node, signer, url, request, budget).await
 }
 
 /// Fetches the node's admission notice, unsigned.
@@ -336,8 +374,8 @@ mod browser {
     use wasm_bindgen::{closure::Closure, JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
-    /// How long the reachability check may take: 8 seconds.
-    const PROBE_TIMEOUT_MS: u32 = 8_000;
+    /// How long the reachability check may take: 6 seconds.
+    const PROBE_TIMEOUT_MS: u32 = 6_000;
 
     /// Clears the abort timer when dropped.
     struct Deadline {
@@ -396,11 +434,26 @@ mod browser {
         let content_type = get("Content-Type");
         let etag = get("ETag");
         let retry_after = get("Retry-After");
+        let declared = get("Content-Length").and_then(|v| v.trim().parse::<usize>().ok());
+        if declared.is_some_and(|len| len > max_body) {
+            // Too large to read: leave the body unread rather than pull it all
+            // into memory only to cut it.
+            if let Some(stream) = resp.body() {
+                let _ = stream.cancel();
+            }
+            return Ok(Reply {
+                status: resp.status(),
+                body: Vec::new(),
+                content_type,
+                etag,
+                retry_after,
+                truncated: true,
+            });
+        }
         let buffer = JsFuture::from(resp.array_buffer()?).await?;
         let array = js_sys::Uint8Array::new(&buffer);
-        let len = usize::try_from(array.length())
-            .unwrap_or(usize::MAX)
-            .min(max_body);
+        let full = usize::try_from(array.length()).unwrap_or(usize::MAX);
+        let len = full.min(max_body);
         let mut body = vec![0u8; len];
         array
             .subarray(0, u32::try_from(len).unwrap_or(u32::MAX))
@@ -411,6 +464,7 @@ mod browser {
             content_type,
             etag,
             retry_after,
+            truncated: full > max_body,
         })
     }
 
@@ -480,7 +534,7 @@ mod browser {
         signer: &dyn Signer,
         url: &StratumUrl,
         request: &StratumRequest,
-        max_body: usize,
+        budget: Budget,
     ) -> Result<Reply, Failure> {
         let window = web_sys::window().ok_or(Failure::Unreachable)?;
         let parsed = web_sys::Url::new(url.as_str()).map_err(|_| Failure::UrlRewritten)?;
@@ -506,12 +560,19 @@ mod browser {
         init.set_headers(&headers);
         init.set_mode(web_sys::RequestMode::Cors);
         init.set_credentials(web_sys::RequestCredentials::Omit);
-        init.set_cache(web_sys::RequestCache::NoStore);
         if let Some(body) = request.body() {
             let bytes = js_sys::Uint8Array::from(body);
             init.set_body(&bytes.into());
         }
-        match exchange(&window, url.as_str(), &init, REQUEST_TIMEOUT_MS, max_body).await {
+        match exchange(
+            &window,
+            url.as_str(),
+            &init,
+            budget.timeout_ms(),
+            budget.max_body(),
+        )
+        .await
+        {
             Ok(reply) => Ok(reply),
             Err(outcome) => Err(classify(&window, node, outcome).await),
         }
@@ -523,14 +584,13 @@ mod browser {
         init.set_method("GET");
         init.set_mode(web_sys::RequestMode::Cors);
         init.set_credentials(web_sys::RequestCredentials::Omit);
-        init.set_cache(web_sys::RequestCache::NoStore);
         let url = super::admission::AdmissionRoute::Notice.url(node);
         match exchange(
             &window,
             url.as_str(),
             &init,
-            REQUEST_TIMEOUT_MS,
-            MAX_ANSWER_BYTES,
+            Budget::Quick.timeout_ms(),
+            Budget::Quick.max_body(),
         )
         .await
         {
@@ -555,7 +615,7 @@ mod browser {
         _signer: &dyn Signer,
         _url: &StratumUrl,
         _request: &StratumRequest,
-        _max_body: usize,
+        _budget: Budget,
     ) -> Result<Reply, Failure> {
         Err(Failure::Unreachable)
     }

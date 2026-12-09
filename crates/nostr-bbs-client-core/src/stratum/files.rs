@@ -202,6 +202,66 @@ pub fn preview_for(content_type: Option<&str>, size: Option<u64>) -> PreviewKind
     }
 }
 
+/// The listing in the answer to a container read, or a sentence saying why
+/// there is none.
+///
+/// # Errors
+///
+/// The node refused, the listing was too large to read whole, or it is not
+/// JSON.
+pub fn listing_from_reply(
+    origin: &str,
+    container: &PodPath,
+    reply: &super::reply::Reply,
+) -> Result<Listing, String> {
+    if !reply.is_success() {
+        return Err(reply.refusal().describe());
+    }
+    if reply.truncated {
+        return Err("This folder's listing is too large to show here.".to_owned());
+    }
+    Listing::parse(origin, container, &reply.body)
+        .ok_or_else(|| "The node's listing could not be read.".to_owned())
+}
+
+/// How to preview the answer to a file read: as [`preview_for`] says, except
+/// that a body cut short by the reader's limit is never previewed.
+pub fn preview_for_reply(reply: &super::reply::Reply) -> PreviewKind {
+    if reply.truncated {
+        return PreviewKind::None;
+    }
+    preview_for(
+        reply.content_type.as_deref(),
+        u64::try_from(reply.body.len()).ok(),
+    )
+}
+
+/// Whether a download answer may be saved: a success whose body is whole.
+///
+/// # Errors
+///
+/// A sentence for the member when the node refused or the file is larger
+/// than the browser may hold.
+pub fn check_download(reply: &super::reply::Reply) -> Result<(), String> {
+    if !reply.is_success() {
+        return Err(reply.refusal().describe());
+    }
+    if reply.truncated {
+        return Err("That file is larger than 256 MiB, too large to download here.".to_owned());
+    }
+    Ok(())
+}
+
+/// The parent folder of `container`, or `None` at the pod root.
+pub fn parent_folder(container: &PodPath) -> Option<PodPath> {
+    if *container == PodPath::pod_root(&container.owner()) {
+        return None;
+    }
+    let trimmed = container.as_str().trim_end_matches('/');
+    let cut = trimmed.rfind('/')?;
+    PodPath::parse(&trimmed[..=cut]).ok()
+}
+
 /// Why a name cannot be used for an upload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameProblem {
@@ -461,6 +521,77 @@ mod tests {
             );
         }
         assert_eq!(suggest_name("My Photo (1).JPG"), "My-Photo--1-.JPG");
+    }
+
+    #[test]
+    fn a_listing_answer_is_read_only_when_whole_and_successful() {
+        use crate::stratum::reply::Reply;
+        let ok = Reply {
+            status: 200,
+            body: br#"{"ldp:contains":[{"@id":"x.txt"}]}"#.to_vec(),
+            ..Reply::default()
+        };
+        assert_eq!(
+            listing_from_reply(ORIGIN, &docs(), &ok)
+                .expect("listing")
+                .entries
+                .len(),
+            1
+        );
+        let cut = Reply {
+            truncated: true,
+            ..ok.clone()
+        };
+        assert!(listing_from_reply(ORIGIN, &docs(), &cut)
+            .unwrap_err()
+            .contains("too large"));
+        let html = Reply {
+            body: b"<html>".to_vec(),
+            ..ok.clone()
+        };
+        assert!(listing_from_reply(ORIGIN, &docs(), &html)
+            .unwrap_err()
+            .contains("could not be read"));
+        let refused = Reply {
+            status: 503,
+            ..Reply::default()
+        };
+        assert!(listing_from_reply(ORIGIN, &docs(), &refused).is_err());
+    }
+
+    #[test]
+    fn a_cut_answer_is_neither_previewed_nor_saved() {
+        use crate::stratum::reply::Reply;
+        let whole = Reply {
+            status: 200,
+            body: vec![0; 10],
+            content_type: Some("image/png".into()),
+            ..Reply::default()
+        };
+        assert_eq!(preview_for_reply(&whole), PreviewKind::Image("image/png"));
+        assert_eq!(check_download(&whole), Ok(()));
+        let cut = Reply {
+            truncated: true,
+            ..whole.clone()
+        };
+        assert_eq!(preview_for_reply(&cut), PreviewKind::None);
+        assert!(check_download(&cut).unwrap_err().contains("too large"));
+        let refused = Reply {
+            status: 403,
+            ..Reply::default()
+        };
+        assert!(check_download(&refused).is_err());
+    }
+
+    #[test]
+    fn the_parent_of_a_folder_is_one_level_up_and_the_root_has_none() {
+        assert_eq!(parent_folder(&root()), None);
+        assert_eq!(parent_folder(&docs()), Some(root()));
+        let deep = docs().join("a/").expect("valid").join("b/").expect("valid");
+        assert_eq!(
+            parent_folder(&deep).map(|p| p.as_str().to_owned()),
+            Some(format!("/pods/{A}/docs/a/"))
+        );
     }
 
     #[test]

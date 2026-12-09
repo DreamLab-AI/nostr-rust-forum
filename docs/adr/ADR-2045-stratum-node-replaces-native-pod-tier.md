@@ -96,5 +96,7 @@ on the base above:
   children in the member's pod; previews of text and raster images only; files-only delete. The join tests were
   run red against a stub before the transitions were written.
 - Not done: anything in a browser. The `URL.href` round trip (guarded at runtime in `signed_fetch`), NIP-07
-  signing, the `no-cors` reachability probe, preflights and the card itself have not run; a two-origin browser
+  signing, the `no-cors` reachability probe (which reports "answers but refused this site", covering both an
+  unlisted origin and a gate still without a member directory, since neither answer carries CORS fields),
+  preflights and the card itself have not run; a two-origin browser
   test against a local Stratum node needs the gate's cross-origin support (`node.browser_origins`).

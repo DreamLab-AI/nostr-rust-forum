@@ -22,6 +22,9 @@ pub struct Reply {
     pub etag: Option<String>,
     /// `Retry-After`, when present.
     pub retry_after: Option<String>,
+    /// The body was longer than the reader's limit and is cut short (or, when
+    /// `Content-Length` already said so, not read at all).
+    pub truncated: bool,
 }
 
 impl Reply {
@@ -59,8 +62,9 @@ impl Failure {
             Self::Unreachable => {
                 "The storage node cannot be reached right now. Try again later.".to_owned()
             }
-            Self::OriginNotAllowed => "The storage node is up but does not accept requests from \
-                 this forum yet. Its operator must allow this site."
+            Self::OriginNotAllowed => "The storage node answers but refused this site: either it \
+                 does not allow this forum yet, or it is starting up. Try again later; if this \
+                 persists, its operator must allow this site."
                 .to_owned(),
             Self::TimedOut => "The storage node did not answer in time. Try again.".to_owned(),
             Self::UrlRewritten => {
