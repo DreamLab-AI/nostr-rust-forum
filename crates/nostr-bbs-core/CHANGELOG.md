@@ -6,14 +6,39 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.21] — 2026-12-09
+
+### Changed
+
+- `sealed` check 7 (in `open_sealed` and `open_sealed_with_conversation_key`) now enforces the exact
+  outer tag shape `build_envelope` writes: `["e", channel, "", "root"]` once, the `zk` and `sealed`
+  tags, and at most one of `["e", <64-hex topic>, "", "reply"]` or `["t", "topic"]`, each `e` tag
+  with exactly four elements and an empty relay hint. Outer `t`, `q`, `a`, `E`/`P` or `subject`
+  tags, a relay hint, or extra elements are refused with `SealError::ChannelMismatch`. Envelopes
+  written by earlier versions have this shape and still open.
+
 ### Added
 
+- `sealed::reply_root_of` and `sealed::is_topic_root`, with `sealed::TOPIC_MARKER`: `seal_original`
+  copies a reply's topic onto the envelope as a last outer `["e", <topic>, "", "reply"]` tag and
+  marks a root-shaped original with `["t", "topic"]`, so a relay can page a section's topics and a
+  topic's replies without seeing inside. The sealed version marker stays 1.
+- `kanban` approval columns: `ApprovalFacts`, `DecisionFacts`, `ApprovedEntry`, `ApprovalRefusal`,
+  `check_approved_entry`, `entry_requires_approval` / `entry_requires_approval_at`,
+  `deletion_reveals_approval_entry`, `decision_request_link`, `PendingMoveState` /
+  `evaluate_pending_move` and `FUTURE_SKEW_SECS`, the pure checks behind the relay's kanban
+  approval gate.
+- `BootProfile::pubkey` (optional, omitted when absent) and `BootProfile::with_pubkey`: binds an
+  installed-app profile to the identity it was baked for. A malformed value fails validation.
+- `event::MAX_CREATED_AT_DRIFT_SECS` (seven days): how far an event's `created_at` may lie from the
+  relay's clock.
+- `zone_rotation_sql`: the `ZONE_ROTATION_ENABLED` switch and the demotion-queue SQL for key
+  rotation on removal from an encrypted zone (ADR-2040, off by default).
 - `nip44::encrypt_with_conversation_key`: NIP-44 v2 encryption under a precomputed conversation
   key (counterpart of `decrypt_with_conversation_key`); same length rules and output as `encrypt`.
 - `sealed::OriginalSealer`: bulk sealing into one zone key; validates the zone key and derives the
   conversation key once, then seals each original exactly as `seal_original` (same checks, tags,
   signer; fresh nonce). `Send + Sync`.
-
 - `nip44::decrypt_with_conversation_key`: NIP-44 v2 decryption with a conversation key the
   caller already derived, for readers decrypting many messages from one peer. Same payload
   checks as `nip44::decrypt` (size bound, base64, version `0x02`), then upstream
