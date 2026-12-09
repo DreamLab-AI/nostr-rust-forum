@@ -18,7 +18,7 @@
 //!   `POST` (which some browsers send with `Content-Length: 0`, and which the
 //!   gate then requires a `payload` for) cannot be expressed.
 //! - Every token is signed through
-//!   [`sign_nip98_token`](crate::auth::nip98::sign_nip98_token), which adds a
+//!   [`crate::auth::nip98::sign_nip98_token`], which adds a
 //!   nonce, so two identical requests in one second are not replays. Never
 //!   use `nostr_bbs_core::nip98::create_token_at` for Stratum: it has no
 //!   nonce.
