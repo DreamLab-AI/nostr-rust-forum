@@ -613,6 +613,11 @@ fn build_did_nostr_document(
     }
 }
 
+/// The one spelling a pod's key is stored under: lower-case hex.
+fn canonical_pod_key(key: &str) -> String {
+    key.to_ascii_lowercase()
+}
+
 /// The 503 answer when a pod's recorded layout cannot be read or is not a
 /// value this build knows. Never answered as Legacy: that would print the
 /// wrong WebID for a JSON-LD pod during an outage.
@@ -1490,6 +1495,12 @@ async fn fetch_inner(
         if !is_owner && !is_admin {
             return json_error(&env, "Only the pod owner or admin can provision", 403);
         }
+
+        // An admin types the key: a pod has ONE spelling, lower-case hex. An
+        // upper-case key would be a second R2 namespace, a second quota row and
+        // a `did:nostr:` identity no ACL, DID document or WebID elsewhere uses.
+        // (The authorisation above compared the key exactly as typed.)
+        let owner_pubkey = canonical_pod_key(&owner_pubkey);
 
         // Check if pod already exists
         if provision::pod_exists(&bucket, &owner_pubkey).await {
@@ -3861,6 +3872,23 @@ mod tests {
                 "application/octet-stream".to_string()
             ),
             "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn an_admin_typed_upper_case_key_is_provisioned_in_lower_case() {
+        let typed = "ABCDEF0123456789".repeat(4);
+        let canon = canonical_pod_key(&typed);
+        assert_eq!(canon, "abcdef0123456789".repeat(4));
+        assert_eq!(canonical_pod_key(&canon), canon);
+        // Every derived name uses the one spelling.
+        assert_eq!(
+            provision::webid_of(
+                "https://forum.example",
+                &canon,
+                solid_pod_rs::webid::Layout::JsonLd
+            ),
+            format!("https://forum.example/pods/{canon}/profile/card.jsonld#me")
         );
     }
 

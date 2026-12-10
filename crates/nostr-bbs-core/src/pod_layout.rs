@@ -199,4 +199,19 @@ mod tests {
     fn the_record_sql_never_overwrites_an_existing_row() {
         assert!(RECORD_PROFILE_LAYOUT_JSONLD_SQL.contains("ON CONFLICT(pubkey) DO NOTHING"));
     }
+
+    #[test]
+    fn the_auth_worker_migration_runs_the_same_statements() {
+        let sql = include_str!(
+            "../../nostr-bbs-auth-worker/migrations/0006_quota_usage_profile_layout.sql"
+        );
+        // Whitespace is the only thing the two spellings may differ in.
+        let norm = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let sql = norm(sql);
+        assert!(sql.contains(&norm(DDL_QUOTA_USAGE)), "CREATE differs");
+        assert!(
+            sql.contains(&format!("{};", norm(DDL_QUOTA_USAGE_PROFILE_LAYOUT))),
+            "ALTER differs"
+        );
+    }
 }

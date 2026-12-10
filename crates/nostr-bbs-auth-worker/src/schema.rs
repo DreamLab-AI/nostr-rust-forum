@@ -214,6 +214,22 @@ pub async fn ensure_schema(env: &Env) {
         .run()
         .await;
 
+    // --- Recorded WebID layout of a member's pod --------------------------
+    //
+    // `/api/profile` reads `quota_usage.profile_layout` (the pod worker owns the
+    // table; both workers share this D1 database). Create the table and the
+    // column here too, so a cold auth worker never meets a missing column
+    // before the pod worker has run. Same statements, same definitions
+    // (`nostr_bbs_core::pod_layout`); the ALTERs fail harmlessly when the
+    // column exists. `limit_explicit` belongs to the pod worker and is added
+    // by its own bootstrap.
+    for stmt in [
+        nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE,
+        nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE_PROFILE_LAYOUT,
+    ] {
+        let _ = db.prepare(stmt).run().await;
+    }
+
     // Agent Control Surface Protocol tables (agent_registry, broker_cases,
     // broker_decisions, broker_roles) live in the relay worker's D1
     // (nostr-bbs-relay, bound as RELAY_DB). They are NOT created here.
