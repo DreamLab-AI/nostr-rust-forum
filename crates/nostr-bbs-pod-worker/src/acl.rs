@@ -1557,4 +1557,87 @@ mod tests {
             PolicyStep::Settled(PolicyOutcome::Unavailable { .. })
         ));
     }
+
+    // ---- JSON-LD WebID card (`profile/card.jsonld`) ----------------------
+
+    /// The ACL a JSON-LD pod is actually provisioned with covers the new card:
+    /// the world can read it (WebID verification), only the owner can change it.
+    #[test]
+    fn provisioned_profile_acl_covers_the_json_ld_card() {
+        use solid_pod_rs::webid::Layout;
+        let pk = "ab".repeat(32);
+        let owner_did = format!("did:nostr:{pk}");
+        let objects = crate::provision::pod_objects(
+            Layout::JsonLd,
+            &pk,
+            &owner_did,
+            "https://forum.example",
+            None,
+        );
+        let mut store: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+        for o in &objects {
+            if let Some(rel) = o.key.strip_prefix(&format!("pods/{pk}")) {
+                store.insert(rel.to_string(), o.body.clone());
+            }
+        }
+        assert!(store.contains_key("/profile/card.jsonld"));
+
+        let resource = "/profile/card.jsonld";
+        let effective = resolve_effective_acl(r2_candidates_for(resource, &store), None)
+            .expect("an ACL resolves for the card");
+        assert!(!evaluate_access(None, None, resource, AccessMode::Read));
+        assert!(evaluate_access(
+            Some(&effective),
+            None,
+            resource,
+            AccessMode::Read
+        ));
+        assert!(!evaluate_access(
+            Some(&effective),
+            None,
+            resource,
+            AccessMode::Write
+        ));
+        assert!(evaluate_access(
+            Some(&effective),
+            Some(&owner_did),
+            resource,
+            AccessMode::Write
+        ));
+        assert!(evaluate_access(
+            Some(&effective),
+            Some(&owner_did),
+            resource,
+            AccessMode::Control
+        ));
+        assert!(!evaluate_access(
+            Some(&effective),
+            Some(&format!("did:nostr:{}", "cd".repeat(32))),
+            resource,
+            AccessMode::Write
+        ));
+    }
+
+    /// The card's own ACL sidecar needs Control for any access, like the
+    /// legacy card's.
+    #[test]
+    fn the_json_ld_cards_acl_sidecar_needs_control() {
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld.acl", "PUT"),
+            AccessMode::Control
+        );
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld.acl", "GET"),
+            AccessMode::Control
+        );
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld", "PUT"),
+            AccessMode::Write
+        );
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld", "GET"),
+            AccessMode::Read
+        );
+    }
 }
