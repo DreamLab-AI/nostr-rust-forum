@@ -13,6 +13,25 @@ const BASE: &str = "https://forum.example";
 const PK_A: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 const PK_B: &str = "abababababababababababababababababababababababababababababababab";
 
+/// Replace the JSON-LD data island in a card's HTML with its parsed value.
+///
+/// Whether `serde_json` keeps insertion order or sorts keys depends on the
+/// feature set of the whole build (`preserve_order` is switched on by feature
+/// unification when several packages are tested together), so the island's key
+/// order is not a property of the card. Everything outside the island stays
+/// byte-exact, and the island is compared as a value.
+fn normalise_card(html: &str) -> Value {
+    const OPEN: &str = "<script type=\"application/ld+json\">";
+    const CLOSE: &str = "</script>";
+    let start = html.find(OPEN).expect("card has a JSON-LD island") + OPEN.len();
+    let end = start + html[start..].find(CLOSE).expect("island is closed");
+    json!({
+        "before": &html[..start],
+        "island": serde_json::from_str::<Value>(&html[start..end]).expect("island is JSON"),
+        "after": &html[end..],
+    })
+}
+
 fn capture() -> Value {
     let mut out = serde_json::Map::new();
     for pk in [PK_A, PK_B] {
@@ -21,8 +40,8 @@ fn capture() -> Value {
             json!({
                 "did_document": crate::build_did_nostr_document(pk, BASE, Layout::Legacy),
                 "webfinger": crate::remote_storage::webfinger_response(pk, "forum.example", BASE, Layout::Legacy),
-                "card_html_anonymous": crate::webid::generate_webid_html(pk, None, BASE),
-                "card_html_named": crate::webid::generate_webid_html(pk, Some("Alice"), BASE),
+                "card_html_anonymous": normalise_card(&crate::webid::generate_webid_html(pk, None, BASE)),
+                "card_html_named": normalise_card(&crate::webid::generate_webid_html(pk, Some("Alice"), BASE)),
                 "webid_url": crate::webid::webid_url(BASE, pk),
                 "webid_document_url": crate::webid::webid_document_url(BASE, pk),
             }),
@@ -37,7 +56,14 @@ fn legacy_outputs_match_the_origin_main_capture() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/legacy-webid-golden.json"
     );
-    let expected: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut expected: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for pk in [PK_A, PK_B] {
+        for key in ["card_html_anonymous", "card_html_named"] {
+            let html = expected[pk][key].as_str().expect("fixture holds HTML");
+            expected[pk][key] = normalise_card(html);
+        }
+    }
     assert_eq!(capture(), expected);
 }
 
