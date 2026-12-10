@@ -7,6 +7,30 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.22] — 2026-12-10
+
+`nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` are published together at
+1.0.0-beta.22, in lockstep. Only `nostr-bbs-core` changed in source since 1.0.0-beta.21: a behaviour change in the
+NIP-98 verifier, a new public `is_canonical_pubkey`, and a new `pod_layout` module behind the `did` feature (details in
+`crates/nostr-bbs-core/CHANGELOG.md`). Config and mesh have no source change, and rate-limit's source is unchanged (its
+packaged manifest now requires `solid-pod-rs` 0.5.0-alpha.27, and it verifies tokens through core), so the four stay one
+version. No public item is removed or changed in signature, so the release is not breaking for the Rust API.
+
+- **`nostr-bbs-core` (behaviour change):** `nip98::verify_token_full`, and so every verifier built on it
+  (`verify_token`, `verify_nip98_with_replay`, and the `nostr-bbs-rate-limit` entry points), refuses a token whose
+  `pubkey` is not exactly 64 **lower-case** hex characters (`Nip98Error::InvalidPubkey`, whose message now says so). It
+  used to accept upper case, which verifies because the event id covers the pubkey as written, so one key could present
+  as two identities that string comparisons (pod names, ACL agents, quota rows) treat as different. A client that signs
+  with an upper-case pubkey field must lower-case it; every client of this kit already does. New helper
+  `nip98::is_canonical_pubkey`; new `pod_layout` module (feature `did`) with the recorded WebID layout of a pod.
+- **`solid-pod-rs` 0.5.0-alpha.27** (was alpha.24; still a caret requirement) for core's `did` feature and for
+  rate-limit.
+- Config and mesh: no change; they move with the others.
+- Unpublished application crates (workers, forum and BBS clients, bulk import, preview fetcher) keep their own
+  versions and build from source. `nostr-bbs-setup-skill` (1.0.0-beta.10) is unchanged since the last release and its
+  `^1.0.0-beta.10` dependencies accept beta.22; `nostr-bbs-ascii` was released on its own as 1.0.0-beta.11 and
+  1.0.0-beta.12 (sections below) and is not part of this release.
+
 ### Changed
 
 - **New member pods get a JSON-LD WebID card at `profile/card.jsonld`; existing pods keep `profile/card` and their
