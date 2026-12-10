@@ -14,7 +14,7 @@
 //! does not build for wasm32 (a native TLS stack and terminal handling). So
 //! the shapes here are local copies of the controller's `IssueRequest` and
 //! `IssueResponse` (`stratum-controller/src/api/steward.rs` at `3e180b6`),
-//! with the published `stratum-node-core` 0.1.0-alpha.14 types for their
+//! with the published `stratum-node-core` 0.1.0-alpha.16 types for their
 //! fields. A test compares them with a hand-written mirror of the
 //! controller's declarations, checked against its source by review; it
 //! catches drift in these copies, not a change on the node.
@@ -444,7 +444,7 @@ mod tests {
     /// controller declares them (`stratum-controller/src/api/steward.rs`,
     /// release commit `3e180b6`): its `IssueRequest` refuses unknown fields.
     /// No published crate exposes these types, so this mirrors them, field
-    /// for field, with the published `stratum-node-core` 0.1.0-alpha.14
+    /// for field, with the published `stratum-node-core` 0.1.0-alpha.16
     /// field types. It pins the copies above to the node's declarations; it
     /// is not a round trip through the node's own types.
     #[derive(Deserialize)]

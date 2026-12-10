@@ -7,6 +7,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Stratum client: `stratum-node-core` `=0.1.0-alpha.16` (profile card is JSON-LD).** `nostr-bbs-client-core` moves
+  its exact pin from alpha.14 and reads and writes the member's Stratum card at `profile/card.jsonld`
+  (`application/ld+json`, WebID `…/profile/card.jsonld#me`) with the ACL at `profile/card.jsonld.acl`, through the
+  crate's own `profile_card`, `profile_acl` and `profile_card_path`. The join flow now passes the card's absolute URL to
+  `card_names_owner`, and treats a card reply as published only when its `Content-Type` is exactly
+  `application/ld+json`: a `charset` parameter, `text/turtle` or no type leaves the card as "not ours", which the flow
+  never overwrites. A node still on alpha.14 or alpha.15 does not publish the new path, and an alpha.16 node does not
+  publish the old one, so deploy the client after the nodes upgrade; a member whose card is unpublished repairs it
+  with `stratum profile init`. Nothing changes in the forum's own pod worker, auth worker or their WebIDs. Crate
+  versions are not bumped.
+
 ## nostr-bbs-ascii 1.0.0-beta.12 — 2026-12-09
 
 `nostr-bbs-ascii` moves from 1.0.0-beta.11 to 1.0.0-beta.12 on its own; no other crate is re-released. **Not breaking:**

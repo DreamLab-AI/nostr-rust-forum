@@ -21,7 +21,7 @@ nostr-bbs-config = { workspace = true }
 # Stratum's wire types (admission claim and notice, pod paths, profile card,
 # member states) and its signed-request verifier for tests (ADR-2045). Exact
 # pin: the crate is pre-1.0 and its admission bytes are a wire contract.
-stratum-node-core = "=0.1.0-alpha.14"
+stratum-node-core = "=0.1.0-alpha.16"
 nostr-bbs-sealed-search = { path = "../nostr-bbs-sealed-search", version = "0.1.0", default-features = false }
 nostr = { workspace = true }
 nostr-bbs-poker = { workspace = true }

@@ -240,7 +240,7 @@ fn every_pod_url_production_builds_is_a_gate_pod_path_and_a_whatwg_fixed_point()
         "notes/hello.txt",
         "a/b/c/",
         "Mixed-Case_v1.0~x",
-        "profile/card",
+        "profile/card.jsonld",
         ".hidden",
         "...",
         // Every character the pod grammar admits.
