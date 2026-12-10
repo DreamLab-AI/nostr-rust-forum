@@ -1801,7 +1801,8 @@ mod tests {
              https://old.example/pods/{pk}/media/public/ \
              https://old.example/pods/{pk}/media/public/x.meta \
              https://old.example/pods/NOTHEX/media/public/y.webp \
-             https://old.example/pods/{pk}/profile/card"
+             https://old.example/pods/{pk}/profile/card \
+             https://old.example/pods/{pk}/profile/card.jsonld"
         );
         let keys: Vec<String> = pod_object_keys(&text).into_iter().collect();
         assert_eq!(

@@ -13,7 +13,7 @@ use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 
 use crate::ascii_img::{is_image_name, AsciiImg};
-use crate::components::{CopyKeyBtn, EmptyCard};
+use crate::components::{CopyKeyBtn, EmptyCard, WebIdRow};
 use crate::config::BbsConfig;
 use crate::identity::Identity;
 use crate::pod::{container_url, parse_container, PodResource};
@@ -173,10 +173,7 @@ pub fn PodView(path: String) -> impl IntoView {
                     view! {
                         {id.map(|i| view! {
                             <div class="tui-card bbs-id-block tui-stack">
-                                <div class="tui-row-between">
-                                    <span><strong>"WebID: "</strong>{i.webid.clone()}</span>
-                                    <CopyKeyBtn full=i.webid label="copy WebID" />
-                                </div>
+                                <WebIdRow pod_api=pod_api_view.clone() pubkey=i.pubkey_hex.clone() prefix="WebID: " />
                                 <div class="tui-row-between">
                                     <span class="tui-muted">"git clone " {i.git_clone.clone()}</span>
                                     <CopyKeyBtn full=format!("git clone {}", i.git_clone) label="copy git" />

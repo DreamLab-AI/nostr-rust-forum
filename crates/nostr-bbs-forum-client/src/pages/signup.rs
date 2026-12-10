@@ -25,7 +25,8 @@
 //!
 //! Uses the JSS-derived primitives shipped in solid-pod-rs 0.5: provision-keys
 //! (pod is provisioned on first authed request), JSON-LD WebID export
-//! (`<pod_url>/profile/card`), and git-auto-init (`git clone <pod_url>`).
+//! (`<pod_url>/profile/card.jsonld` for a new pod; a pod created before that
+//! keeps `profile/card`), and git-auto-init (`git clone <pod_url>`).
 
 use leptos::prelude::*;
 use leptos_router::components::A;
@@ -34,7 +35,7 @@ use leptos_router::NavigateOptions;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
-use solid_pod_rs::webid::{pod_git_clone_url, webid_url};
+use solid_pod_rs::webid::{pod_git_clone_url, webid_jsonld_url};
 
 use crate::app::{base_href, safe_return_to};
 use crate::auth::use_auth;
@@ -173,7 +174,12 @@ async fn claim_username(
 /// account gets its WebID/TypeIndex/inbox/media containers immediately. 201 =
 /// created, 409 = already exists; both are success. Fire-and-forget — a failure
 /// is non-fatal because the lazy first-access path still provisions later.
-async fn provision_pod(auth: crate::auth::AuthStore) -> Result<(), String> {
+///
+/// Returns the WebID the pod worker reports for the pod, which follows the
+/// layout it RECORDED for the pod: the 201 body names it, and after a 409 (a pod
+/// that already existed) the pod's DID document does. `None` when the worker
+/// named none; the page then shows the WebID a new pod gets.
+async fn provision_pod(auth: crate::auth::AuthStore) -> Result<Option<String>, String> {
     // The pod-worker provisions per-pod at POST /pods/{pubkey}/.provision (a bare
     // /.provision is 404, which left the pod unprovisioned → uploads 403'd).
     let pubkey = auth.pubkey().get_untracked().ok_or("no pubkey")?;
@@ -198,9 +204,62 @@ async fn provision_pod(auth: crate::auth::AuthStore) -> Result<(), String> {
         .dyn_into()
         .map_err(|_| "bad response".to_string())?;
     match resp.status() {
-        201 | 409 => Ok(()),
+        201 => {
+            let text = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
+                .await
+                .map_err(|e| format!("{e:?}"))?
+                .as_string()
+                .unwrap_or_default();
+            Ok(webid_from_provision_body(&text, &pubkey))
+        }
+        409 => Ok(resolve_webid_from_did_document(&pubkey).await),
         s => Err(format!("HTTP {s}")),
     }
+}
+
+/// The two WebIDs `pubkey`'s pod can have under the forum pod API: the legacy
+/// `…/profile/card#me` and the JSON-LD `…/profile/card.jsonld#me`.
+fn pod_webids(pubkey: &str) -> [String; 2] {
+    [
+        solid_pod_rs::webid::webid_url_for(POD_API, pubkey, solid_pod_rs::webid::Layout::Legacy),
+        solid_pod_rs::webid::webid_url_for(POD_API, pubkey, solid_pod_rs::webid::Layout::JsonLd),
+    ]
+}
+
+/// The `webId` of a `.provision` 201 body, accepted only if it is one of this
+/// pod's two possible WebIDs.
+fn webid_from_provision_body(body: &str, pubkey: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let webid = v.get("webId")?.as_str()?;
+    pod_webids(pubkey)
+        .iter()
+        .any(|w| w == webid)
+        .then(|| webid.to_string())
+}
+
+/// The WebID the pod's DID document names (the document carries the layout the
+/// pod worker recorded), accepted only if it is one of this pod's two possible
+/// WebIDs.
+async fn resolve_webid_from_did_document(pubkey: &str) -> Option<String> {
+    let url = format!("{}/.well-known/did/nostr/{}.json", POD_API, pubkey);
+    let win = web_sys::window()?;
+    let resp: web_sys::Response = JsFuture::from(win.fetch_with_str(&url))
+        .await
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let text = JsFuture::from(resp.text().ok()?).await.ok()?.as_string()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let webids = pod_webids(pubkey);
+    doc.get("alsoKnownAs")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|w| webids.iter().any(|a| a == w))
+        .map(str::to_string)
 }
 
 #[component]
@@ -212,6 +271,8 @@ pub fn SignupPage() -> impl IntoView {
     let error = auth.error();
     let navigate = StoredValue::new(use_navigate());
     let toasts = use_toasts();
+    // The WebID the pod worker reported once it provisioned (or found) the pod.
+    let confirmed_webid = RwSignal::new(Option::<String>::None);
 
     let display_name = RwSignal::new(String::new());
     let real_name = RwSignal::new(String::new());
@@ -289,7 +350,10 @@ pub fn SignupPage() -> impl IntoView {
                     // Eagerly provision the Solid pod (non-blocking; lazy path
                     // still covers any failure on first pod access).
                     match provision_pod(auth_for_pod).await {
-                        Ok(()) => web_sys::console::log_1(&"[signup] pod provisioned".into()),
+                        Ok(reported) => {
+                            confirmed_webid.set(reported);
+                            web_sys::console::log_1(&"[signup] pod provisioned".into());
+                        }
                         Err(e) => web_sys::console::warn_1(
                             &format!("[signup] pod provision deferred: {e}").into(),
                         ),
@@ -345,11 +409,18 @@ pub fn SignupPage() -> impl IntoView {
     // (solid-pod-rs::webid). The forum-client inherits these helpers via
     // the `solid-pod-rs` workspace dep so we never hand-roll
     // `format!("{base}/pods/{pk}/…")` in the UI.
+    //
+    // Signup generates a fresh key, so its pod is a NEW pod and gets the JSON-LD
+    // card: `webid_jsonld_url` is the WebID a new pod will have. Once the pod
+    // worker has answered, its own report (`confirmed_webid`, which follows the
+    // layout it recorded) replaces that expectation.
     let webid = Memo::new(move |_| {
-        pubkey
-            .get()
-            .map(|pk| webid_url(POD_API, &pk))
-            .unwrap_or_default()
+        confirmed_webid.get().unwrap_or_else(|| {
+            pubkey
+                .get()
+                .map(|pk| webid_jsonld_url(POD_API, &pk))
+                .unwrap_or_default()
+        })
     });
     let git_clone = Memo::new(move |_| {
         pubkey
@@ -752,5 +823,31 @@ mod tests {
         assert_eq!(finish_blocker(true, false), None);
         assert_eq!(finish_blocker(false, true), None, "the explicit skip");
         assert_eq!(finish_blocker(true, true), None);
+    }
+
+    const PK: &str = "00000000000000000000000000000000000000000000000000000000000000a1";
+
+    #[test]
+    fn a_new_pods_expected_webid_is_the_json_ld_card() {
+        assert_eq!(
+            webid_jsonld_url(POD_API, PK),
+            format!(
+                "{}/pods/{PK}/profile/card.jsonld#me",
+                POD_API.trim_end_matches('/')
+            )
+        );
+    }
+
+    #[test]
+    fn the_provision_answer_is_taken_only_if_it_names_this_pods_webid() {
+        let [legacy, jsonld] = pod_webids(PK);
+        for w in [&legacy, &jsonld] {
+            let body = serde_json::json!({"status": "provisioned", "webId": w}).to_string();
+            assert_eq!(webid_from_provision_body(&body, PK), Some(w.clone()));
+        }
+        let foreign = serde_json::json!({"webId": "https://evil.example/x#me"}).to_string();
+        assert_eq!(webid_from_provision_body(&foreign, PK), None);
+        assert_eq!(webid_from_provision_body("not json", PK), None);
+        assert_eq!(webid_from_provision_body("{}", PK), None);
     }
 }
