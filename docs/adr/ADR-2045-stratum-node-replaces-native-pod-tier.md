@@ -9,7 +9,7 @@ supersedes: []
 superseded_by: []
 verified_commit: "11e7ba2c (the base this change was verified on)"
 owner: jjohare
-review_trigger: acceptance of this ADR (then record the supersession of ADR-093's native tier); the Stratum gate shipping cross-origin support; a stratum-node-core release past 0.1.0-alpha.14 (the client-core dependency pin moves with it); a Stratum release that publishes the steward route's types (they replace the local copies); Stratum gaining delegated invitation rights or device-key delegation; any proposal for a Worker to call a Stratum node
+review_trigger: acceptance of this ADR (then record the supersession of ADR-093's native tier); the Stratum gate shipping cross-origin support; a stratum-node-core release past 0.1.0-alpha.16 (the client-core dependency pin moves with it); a Stratum release that publishes the steward route's types (they replace the local copies); Stratum gaining delegated invitation rights or device-key delegation; any proposal for a Worker to call a Stratum node
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
 evidence_class:
@@ -149,3 +149,27 @@ controller is unpublished, and the CLI's copies are private and it does not buil
   unlisted origin and a gate still without a member directory, since neither answer carries CORS fields),
   preflights and the card itself have not run; a two-origin browser
   test against a local Stratum node needs the gate's cross-origin support (`node.browser_origins`).
+
+## Amendment 2026-12-10
+
+No decision changes; the review trigger "a stratum-node-core release past 0.1.0-alpha.14" has fired, and the record's
+statements of the pin and of the member's card are brought up to date.
+
+- **Pin.** `nostr-bbs-client-core` pins `stratum-node-core = "=0.1.0-alpha.16"` (`crates/nostr-bbs-client-core/Cargo.toml`),
+  not `=0.1.0-alpha.14` as the Verification section says. The pin is still exact. The Verification section stands as the
+  record of what was checked on its own base; it was not re-run for this amendment.
+- **Card.** The member's Stratum profile card is JSON-LD at `profile/card.jsonld` (ACL `profile/card.jsonld.acl`), no
+  longer at `profile/card`. The join flow (Decision 3, "profile card") treats a card reply as published only when its
+  `Content-Type` is exactly `application/ld+json`; a `charset` parameter, `text/turtle` or no type leaves the card as
+  "not ours", which the flow never overwrites.
+- **Why.** alpha.16 moved the node's card and its ACL to the JSON-LD path, and the crate now provides `profile_card`,
+  `profile_acl` and `profile_card_path`, which the client uses instead of its own path strings (CHANGELOG, "Stratum
+  client: `stratum-node-core` `=0.1.0-alpha.16`", PR #188). The forum's own pod worker moved new pods to a JSON-LD card
+  in the same period (PR #189); that is the Workers tier and does not change this record.
+- **Consequence for operators.** A node on alpha.14 or alpha.15 does not publish the new path, and an alpha.16 node does
+  not publish the old one, so deploy the client after the nodes upgrade. A member whose card is unpublished repairs it
+  with `stratum profile init`.
+- **Unchanged.** The steward route's request and answer types are still local copies (`stratum/steward.rs`), so that
+  review trigger stands.
+- **Review trigger, restated.** A `stratum-node-core` release past 0.1.0-alpha.16 (the client-core pin moves with it);
+  the other triggers in the front matter stand.
