@@ -563,7 +563,7 @@ fn assess_card(reply: &Reply, owner: &DidNostr, card_url: &str) -> Card {
 
 #[cfg(test)]
 mod tests {
-    use stratum_node_core::{admission_notice_v1_sha256, ADMISSION_NOTICE_V1};
+    use stratum_node_core::{admission_notice_v1_sha256, profile_webid, ADMISSION_NOTICE_V1};
 
     use super::*;
 
@@ -948,6 +948,35 @@ mod tests {
         );
         assert_eq!(
             after_card_read(card_reply(200, other.as_bytes())),
+            Step::Confirm
+        );
+    }
+
+    fn card_with_subject(subject: &str) -> String {
+        format!(
+            "{{\"@context\":{{\"foaf\":\"http://xmlns.com/foaf/0.1/\",\"owl\":\"http://www.w3.org/2002/07/owl#\"}},\"@id\":\"{subject}\",\"@type\":\"foaf:Person\",\"owl:sameAs\":{{\"@id\":\"did:nostr:{ME}\"}}}}"
+        )
+    }
+
+    #[test]
+    fn an_absolute_subject_must_be_the_url_the_card_was_read_from() {
+        // The WebID of the card at the URL the flow read.
+        let webid = profile_webid(ORIGIN, &me());
+        assert_eq!(webid, format!("{}#me", card_path()));
+        assert_eq!(
+            after_card_read(card_reply(200, card_with_subject(&webid).as_bytes())),
+            Step::ReadAcl,
+            "the card's own WebID"
+        );
+        // The same card on another host, or another card on this one.
+        let elsewhere = card_with_subject("https://evil.example/profile/card.jsonld#me");
+        assert_eq!(
+            after_card_read(card_reply(200, elsewhere.as_bytes())),
+            Step::Confirm
+        );
+        let sibling = card_with_subject(&format!("{ORIGIN}/pods/{OTHER}/profile/card.jsonld#me"));
+        assert_eq!(
+            after_card_read(card_reply(200, sibling.as_bytes())),
             Step::Confirm
         );
     }
