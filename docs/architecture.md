@@ -60,6 +60,26 @@ Browser (WASM)
                              Provisioned: automatically at registration
 ```
 
+### WebID profile card layout
+
+A pod's WebID profile card has one of two layouts, **recorded per pod** and never inferred from which files exist:
+
+| Recorded layout | Card | WebID | Pods |
+|---|---|---|---|
+| none (`NULL`) = Legacy | `profile/card`, HTML with a JSON-LD island, `text/html` | `<pod>/pods/<pk>/profile/card#me` | every pod that existed before the JSON-LD card, for ever |
+| `jsonld` | `profile/card.jsonld`, plain JSON-LD, `application/ld+json` | `<pod>/pods/<pk>/profile/card.jsonld#me` | pods provisioned since |
+
+- The record is the nullable `quota_usage.profile_layout` column in the shared auth D1 database (the pod worker's
+  `REPLAY_DB`, the auth worker's `DB`). No row, or `NULL`, is Legacy. Exactly `jsonld` is JSON-LD. Any other value is
+  an error, and so is a failed read: neither is read as Legacy.
+- A new pod records `jsonld` **first**, writes every object create-only, and writes the root marker (which `pod_exists`
+  checks) **last**. An interrupted creation is therefore resumed under the same layout and never leaves a card in the
+  other layout. Re-provisioning a pod that exists, or whose key already has a `quota_usage` row, leaves it Legacy and
+  adds no `card.jsonld`.
+- The DID document, WebFinger answer, provision responses and `/api/profile` all follow the recorded layout. The
+  BBS client takes a member's WebID from that member's DID document.
+- A Legacy pod's `profile/card.jsonld` is an ordinary document; writing or deleting it never changes the WebID.
+
 `pages/pod_browser.rs` lists the pod root (LDP container listing, quota, WAC
 ACL editor) and probes `.git/HEAD` once on mount; on the Workers tier that probe
 answers 404 or 501 and the page says version history is unavailable.

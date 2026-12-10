@@ -9,6 +9,29 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ### Changed
 
+- **New member pods get a JSON-LD WebID card at `profile/card.jsonld`; existing pods keep `profile/card` and their
+  `…/profile/card#me` WebID for ever.** `solid-pod-rs` moves to `0.5.0-alpha.27` (its `Layout` helpers and
+  `generate_webid_jsonld`; the unsuffixed `webid_url` and `generate_webid_html` are byte-identical, and a golden test
+  captured from the previous release pins every Legacy output: DID document, WebFinger answer, card HTML, WebID URLs).
+  Each pod's layout is **recorded**, in the new nullable `quota_usage.profile_layout` column of the shared auth D1
+  database (`NULL` = Legacy, `jsonld` = JSON-LD, anything else an error; every existing row stays `NULL`), and is never
+  inferred from which files exist. The column is added at worker start-up like `limit_explicit`, and
+  `crates/nostr-bbs-auth-worker/migrations/0006_quota_usage_profile_layout.sql` mirrors it. Provisioning records the
+  layout first, writes every object create-only, and writes the root marker last, so an interrupted creation resumes
+  under the same layout; re-provisioning an existing pod, or a key that already has a `quota_usage` row, never rewrites
+  it, adds a card in the other layout or changes its WebID. The DID document, WebFinger `self` link, `.provision` and
+  `/.pods` answers, `/api/profile` and the BBS client's WebID all follow the recorded layout; a failed or unknown
+  recorded layout answers 503, never Legacy. `profile/card.jsonld` is served as `application/ld+json`, validated on PUT
+  and PATCH (422) for a JSON-LD pod, and 404 when absent (never generated); on a Legacy pod it is an ordinary document.
+  The pod browser lists both card paths and signup shows the WebID the pod worker reports.
+- **Fixed: `/api/profile` labelled the legacy HTML card `application/ld+json`.** It now answers with the stored
+  object's content type (`text/html` for a legacy card, with a sandboxing CSP and `nosniff`; `application/ld+json` for a
+  JSON-LD card). The body bytes are unchanged.
+- **Fixed: an admin-typed upper-case pod key in `POST /pods/<key>/.provision`** is lower-cased after authorisation, so
+  it cannot create a second R2 namespace, quota row and `did:nostr:` identity for the same member.
+- A pod's objects are written create-only during provisioning (an existing object is never replaced), and the root
+  container marker is written last.
+
 - **Stratum client: `stratum-node-core` `=0.1.0-alpha.16` (profile card is JSON-LD).** `nostr-bbs-client-core` moves
   its exact pin from alpha.14 and reads and writes the member's Stratum card at `profile/card.jsonld`
   (`application/ld+json`, WebID `…/profile/card.jsonld#me`) with the ACL at `profile/card.jsonld.acl`, through the
