@@ -106,59 +106,38 @@ pub(crate) trait PodStore {
     async fn stored_layout(&self, owner_pubkey: &str) -> Result<StoredLayout>;
     /// True when no R2 object exists under `pods/<owner>/`.
     async fn prefix_is_empty(&self, owner_pubkey: &str) -> Result<bool>;
-    /// Record `jsonld` for a pod with no row. Never changes an existing row.
-    async fn record_jsonld(&self, owner_pubkey: &str) -> Result<()>;
+    /// Propose a layout for a key with no row: insert `jsonld` or a `NULL`
+    /// (Legacy) row. Never changes an existing row, so when two requests race,
+    /// the first insert is the only one that counts.
+    async fn propose_layout(&self, owner_pubkey: &str, layout: Layout) -> Result<()>;
     /// Write `key` only if nothing is stored there; `Ok(false)` when something
     /// is, and then the existing bytes are left untouched.
     async fn put_if_absent(&self, obj: &PodObject) -> Result<bool>;
 }
 
-/// What a provisioning run is doing for this key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PodPlan {
-    /// Nothing is known about this key: create a JSON-LD pod and record it.
-    NewJsonLd,
-    /// The layout was recorded as `jsonld` earlier, and the run did not
-    /// finish (the root marker, written last, is absent): finish it.
-    ResumeJsonLd,
-    /// The pod exists (or its key has a row) with no recorded layout: it is a
-    /// Legacy pod. Only missing legacy files are written; no layout is
-    /// recorded and no `card.jsonld` is written.
-    Legacy,
-}
-
-impl PodPlan {
-    /// The layout every object this plan writes belongs to.
-    pub(crate) fn layout(self) -> Layout {
-        match self {
-            PodPlan::NewJsonLd | PodPlan::ResumeJsonLd => Layout::JsonLd,
-            PodPlan::Legacy => Layout::Legacy,
-        }
+/// The layout to PROPOSE for a key that has no row.
+///
+/// A JSON-LD pod always has its row before its first object (provisioning
+/// records it first), so a key with no row and objects under its prefix can only
+/// be a pod from before layouts were recorded: Legacy. Nothing stored means a
+/// new pod. This is only ever a proposal: the row decides, see
+/// [`provision_with`], and nothing acts on the prefix listing directly.
+pub(crate) fn propose(prefix_empty: bool) -> Layout {
+    if prefix_empty {
+        Layout::JsonLd
+    } else {
+        Layout::Legacy
     }
 }
 
-/// Decide the plan from the recorded row and the R2 prefix.
-///
-/// The recorded layout always beats file presence:
-/// * `jsonld` recorded: resume as JSON-LD, whatever files exist;
-/// * a row with `NULL`: the key is known to this server, so the pod is Legacy
-///   even when its R2 prefix is empty (a deprovisioned Legacy pod must not
-///   come back under a different WebID);
-/// * no row and a non-empty prefix: Legacy;
-/// * no row and an empty prefix: the only new pod.
-///
-/// An unknown stored value is an error, not Legacy.
-pub(crate) fn decide(
-    stored: StoredLayout,
-    prefix_empty: bool,
-) -> std::result::Result<PodPlan, nostr_bbs_core::pod_layout::UnknownLayout> {
-    let layout = parse_stored_layout(stored.clone())?;
-    Ok(match (layout, stored, prefix_empty) {
-        (Layout::JsonLd, _, _) => PodPlan::ResumeJsonLd,
-        (Layout::Legacy, Some(_), _) => PodPlan::Legacy,
-        (Layout::Legacy, None, false) => PodPlan::Legacy,
-        (Layout::Legacy, None, true) => PodPlan::NewJsonLd,
-    })
+/// The layout a row says: `jsonld` is JSON-LD, `NULL` is Legacy, anything else
+/// is an error. A missing row is an error too: it is read after the proposal was
+/// inserted, so "no row" means the write was lost, and guessing would be wrong.
+pub(crate) fn layout_of_row(stored: StoredLayout) -> std::result::Result<Layout, String> {
+    match stored {
+        None => Err("no profile_layout row after recording one".into()),
+        Some(value) => parse_stored_layout(Some(value)).map_err(|e| e.to_string()),
+    }
 }
 
 fn ld_json() -> &'static str {
@@ -319,26 +298,27 @@ pub(crate) fn pod_objects(
 
 /// Provisioning, against any [`PodStore`].
 ///
-/// # Order, and why an interruption cannot leave a pod whose recorded layout
-/// disagrees with its card
+/// # The D1 row is the only decider
 ///
-/// 1. Read the recorded layout and the R2 prefix and [`decide`].
-/// 2. **Record the layout first** (new JSON-LD pods only), and read it back.
-///    From here on the pod's layout is fixed, and every object the run writes
-///    belongs to that layout: a card of the other layout is never written.
-/// 3. Write every object create-only: an existing object is never replaced,
-///    so a repeat run cannot rewrite a card, an ACL or an owner's edit.
+/// 1. Read the row. If there is none, list the R2 prefix and **propose** a
+///    layout: Legacy (a `NULL` row) when anything is stored, `jsonld` when
+///    nothing is. Insert the proposal with `ON CONFLICT DO NOTHING`.
+/// 2. **Read the row back and follow it**, whatever this request proposed. If a
+///    concurrent request inserted first, its row wins and this request follows
+///    it, so two requests for one key can never write two layouts' cards.
+///    The listing only ever informs the proposal; nothing acts on it directly.
+/// 3. Write every object create-only: an existing object is never replaced, so
+///    a repeat run cannot rewrite a card, an ACL or an owner's edit.
 /// 4. Write the **root marker last**. `pod_exists` (the 409 guard) looks at it,
 ///    so a run interrupted anywhere before this step is not "a pod that exists":
-///    the next call resumes (step 1 finds `jsonld` recorded) instead of being
-///    refused, and finishes under the same layout.
+///    the next call resumes (step 1 finds the row) instead of being refused, and
+///    finishes under the same layout.
 ///
 /// Interrupted after step 2, before the card: the layout is recorded and the
 /// card is absent. Served as 404 (a JSON-LD pod's card is never generated) until
 /// the retry writes it. Interrupted before step 2: nothing is recorded and
 /// nothing but ordinary containers can exist; the retry decides afresh.
-/// Recording after the card would instead leave a card with no record, which
-/// the next run would adopt as a Legacy pod with a stray `card.jsonld`.
+/// Recording after the card would instead leave a card with no record.
 ///
 /// Returns the layout of the pod, which the caller prints as the WebID.
 pub(crate) async fn provision_with<S: PodStore>(
@@ -347,27 +327,13 @@ pub(crate) async fn provision_with<S: PodStore>(
     pod_base: &str,
     display_name: Option<&str>,
 ) -> Result<Layout> {
-    let stored = store.stored_layout(owner_pubkey).await?;
-    // A row, even a NULL one, decides Legacy without looking at R2.
-    let prefix_empty = if stored.is_some() {
-        false
-    } else {
-        store.prefix_is_empty(owner_pubkey).await?
-    };
-    let plan = decide(stored, prefix_empty).map_err(|e| Error::RustError(e.to_string()))?;
-    let layout = plan.layout();
-
-    if plan == PodPlan::NewJsonLd {
-        store.record_jsonld(owner_pubkey).await?;
-        // Whoever inserted the row first decides. Proceed only if it says jsonld.
-        let after = store.stored_layout(owner_pubkey).await?;
-        let confirmed = parse_stored_layout(after).map_err(|e| Error::RustError(e.to_string()))?;
-        if confirmed != Layout::JsonLd {
-            return Err(Error::RustError(
-                "pod layout was recorded by another request".into(),
-            ));
-        }
+    let mut stored = store.stored_layout(owner_pubkey).await?;
+    if stored.is_none() {
+        let proposal = propose(store.prefix_is_empty(owner_pubkey).await?);
+        store.propose_layout(owner_pubkey, proposal).await?;
+        stored = store.stored_layout(owner_pubkey).await?;
     }
+    let layout = layout_of_row(stored).map_err(Error::RustError)?;
 
     // Canonical owner DID, minted through the shared helper so the URI scheme
     // stays consistent with the rest of the ecosystem. Falls back to the literal
@@ -418,8 +384,8 @@ impl PodStore for CfStore<'_> {
         Ok(page.objects().is_empty())
     }
 
-    async fn record_jsonld(&self, owner_pubkey: &str) -> Result<()> {
-        crate::layout::record_jsonld(self.db, owner_pubkey, self.default_quota).await
+    async fn propose_layout(&self, owner_pubkey: &str, layout: Layout) -> Result<()> {
+        crate::layout::propose_layout(self.db, owner_pubkey, layout, self.default_quota).await
     }
 
     async fn put_if_absent(&self, obj: &PodObject) -> Result<bool> {
@@ -439,10 +405,10 @@ impl PodStore for CfStore<'_> {
 
 /// Provision a pod under its recorded layout and return that layout.
 ///
-/// A key nothing is known about gets a **JSON-LD** pod (`profile/card.jsonld`,
-/// layout recorded in D1). A key whose pod already exists, or that has a
-/// `quota_usage` row, is Legacy and is never moved: see [`decide`] and
-/// [`provision_with`] for the rules and the write order.
+/// A key nothing is known about (no row, nothing stored) gets a **JSON-LD** pod
+/// (`profile/card.jsonld`, layout recorded in D1). A key with a row follows the
+/// row; a key with no row but stored objects is recorded as Legacy and is never
+/// moved: see [`provision_with`] for the rules and the write order.
 ///
 /// **Divergence from upstream `solid_pod_rs::provision::provision_pod`
 /// (alpha.12):** this CF-Workers port intentionally does NOT perform
@@ -611,6 +577,9 @@ mod tests {
         }
     }
 
+    /// A hook run at a chosen point of a request, to interleave another one.
+    type Hook = Box<dyn FnOnce(&Mem)>;
+
     #[derive(Default)]
     struct Mem {
         row: RefCell<StoredLayout>,
@@ -618,8 +587,11 @@ mod tests {
         /// Fail the Nth `put_if_absent` (1-based) and every call after it.
         fail_from_put: Cell<Option<usize>>,
         puts: Cell<usize>,
-        records: Cell<usize>,
-        /// What a racing request writes into the row before `record_jsonld`.
+        /// Every layout a run proposed, in order.
+        proposals: RefCell<Vec<Layout>>,
+        /// Runs once, just before the R2 listing: another request's turn.
+        before_list: RefCell<Option<Hook>>,
+        /// What a racing request writes into the row before our insert.
         race_row: RefCell<Option<StoredLayout>>,
     }
 
@@ -628,16 +600,24 @@ mod tests {
             Ok(self.row.borrow().clone())
         }
         async fn prefix_is_empty(&self, _: &str) -> Result<bool> {
+            let hook = self.before_list.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
             Ok(self.objects.borrow().is_empty())
         }
-        async fn record_jsonld(&self, _: &str) -> Result<()> {
-            self.records.set(self.records.get() + 1);
+        async fn propose_layout(&self, _: &str, layout: Layout) -> Result<()> {
+            self.proposals.borrow_mut().push(layout);
             if let Some(r) = self.race_row.borrow_mut().take() {
                 *self.row.borrow_mut() = r;
             }
+            // INSERT … ON CONFLICT DO NOTHING
             let mut row = self.row.borrow_mut();
             if row.is_none() {
-                *row = Some(Some(PROFILE_LAYOUT_JSONLD.into()));
+                *row = Some(match layout {
+                    Layout::JsonLd => Some(PROFILE_LAYOUT_JSONLD.into()),
+                    Layout::Legacy => None,
+                });
             }
             Ok(())
         }
@@ -733,7 +713,11 @@ mod tests {
             // the same layout, the same single record and nothing replaced.
             mem.fail_from_put.set(None);
             assert_eq!(run(&mem).unwrap(), Layout::JsonLd);
-            assert_eq!(mem.records.get(), 1, "the layout is recorded once");
+            assert_eq!(
+                *mem.proposals.borrow(),
+                vec![Layout::JsonLd],
+                "the layout is proposed once"
+            );
             let objects = mem.objects.borrow();
             assert!(objects.contains_key(&key("profile/card.jsonld")));
             assert!(objects.contains_key(&format!("pods/{PK}/")));
@@ -767,8 +751,10 @@ mod tests {
             !objects.contains_key(&key("profile/card.jsonld")),
             "no card in the other layout is added"
         );
-        assert_eq!(mem.records.get(), 0, "no layout is recorded for it");
-        assert_eq!(*mem.row.borrow(), None);
+        // It is recorded as Legacy: a NULL row, so that emptying the pod later
+        // cannot turn it into "no row, nothing stored".
+        assert_eq!(*mem.proposals.borrow(), vec![Layout::Legacy]);
+        assert_eq!(*mem.row.borrow(), Some(None));
         assert_eq!(webid_of(BASE, PK, Layout::Legacy), before_webid);
         assert!(before_webid.ends_with("/profile/card#me"));
     }
@@ -786,7 +772,7 @@ mod tests {
             b"{}".to_vec(),
             "the member's own document is untouched"
         );
-        assert_eq!(mem.records.get(), 0);
+        assert_eq!(*mem.row.borrow(), Some(None));
     }
 
     #[test]
@@ -798,7 +784,7 @@ mod tests {
         let objects = mem.objects.borrow();
         assert!(objects.contains_key(&key("profile/card")));
         assert!(!objects.contains_key(&key("profile/card.jsonld")));
-        assert_eq!(mem.records.get(), 0);
+        assert!(mem.proposals.borrow().is_empty(), "the row was not touched");
     }
 
     #[test]
@@ -815,36 +801,124 @@ mod tests {
             assert_eq!(mem.puts.get(), 0);
         }
         assert_eq!(
-            decide(Some(Some("x".into())), true),
-            Err(UnknownLayout("x".into()))
+            layout_of_row(Some(Some("x".into()))),
+            Err(UnknownLayout("x".into()).to_string())
         );
     }
 
     #[test]
-    fn a_racing_request_that_made_the_row_first_decides() {
-        // Another request inserted a NULL row between our read and our insert:
-        // the record statement leaves it alone, the read-back is Legacy, and
-        // we stop before writing anything.
+    fn a_racing_row_that_was_inserted_first_decides() {
+        // Another request inserted a NULL row between our read and our insert.
+        // Our JSON-LD proposal loses, the read-back says Legacy, and we follow
+        // it: a Legacy pod, no `card.jsonld`, the existing row unchanged.
         let mem = Mem::default();
         *mem.race_row.borrow_mut() = Some(Some(None));
-        assert!(run(&mem).is_err());
-        assert!(mem.objects.borrow().is_empty());
+        assert_eq!(run(&mem).unwrap(), Layout::Legacy);
+        let objects = mem.objects.borrow();
+        assert!(objects.contains_key(&key("profile/card")));
+        assert!(!objects.contains_key(&key("profile/card.jsonld")));
+        assert_eq!(*mem.row.borrow(), Some(None));
+    }
+
+    /// F1. Request B reads "no row"; request A (same key) then runs to the end
+    /// and records `jsonld`; B lists the prefix, sees A's objects and proposes
+    /// Legacy. B's proposal must lose to A's row, and B must follow the row:
+    /// one pod, one card, one WebID, the same one for both callers.
+    #[test]
+    fn concurrent_first_provisions_agree_on_one_layout_and_one_card() {
+        let mem = Mem::default();
+        *mem.before_list.borrow_mut() = Some(Box::new(|m: &Mem| {
+            assert_eq!(run(m).unwrap(), Layout::JsonLd, "request A");
+        }));
         assert_eq!(
-            *mem.row.borrow(),
-            Some(None),
-            "the existing row is unchanged"
+            run(&mem).unwrap(),
+            Layout::JsonLd,
+            "request B follows the row"
+        );
+
+        assert_eq!(
+            *mem.proposals.borrow(),
+            vec![Layout::JsonLd, Layout::Legacy],
+            "B did propose Legacy (it saw A's objects) and lost"
+        );
+        assert_eq!(*mem.row.borrow(), Some(Some("jsonld".to_string())));
+        let objects = mem.objects.borrow();
+        assert!(objects.contains_key(&key("profile/card.jsonld")));
+        assert!(
+            !objects.contains_key(&key("profile/card")),
+            "one pod, one card"
         );
     }
 
+    /// The same interleaving the other way round: a Legacy row wins over a
+    /// JSON-LD proposal made by a request that saw an empty prefix.
     #[test]
-    fn decide_table() {
-        use PodPlan::*;
-        assert_eq!(decide(None, true), Ok(NewJsonLd));
-        assert_eq!(decide(None, false), Ok(Legacy));
-        assert_eq!(decide(Some(None), true), Ok(Legacy));
-        assert_eq!(decide(Some(None), false), Ok(Legacy));
-        assert_eq!(decide(Some(Some("jsonld".into())), true), Ok(ResumeJsonLd));
-        assert_eq!(decide(Some(Some("jsonld".into())), false), Ok(ResumeJsonLd));
+    fn a_legacy_row_inserted_first_beats_a_json_ld_proposal() {
+        let mem = Mem::default();
+        *mem.race_row.borrow_mut() = Some(Some(None));
+        assert_eq!(run(&mem).unwrap(), Layout::Legacy);
+        assert!(!mem
+            .objects
+            .borrow()
+            .contains_key(&key("profile/card.jsonld")));
+    }
+
+    /// F2(a): with no row, anything stored under the pod prefix is proposed
+    /// as Legacy, and the proposal is written as a row before any object.
+    #[test]
+    fn no_row_and_something_stored_is_recorded_as_legacy() {
+        let mem = Mem::default();
+        mem.objects
+            .borrow_mut()
+            .insert(key("media/a.png"), (b"x".to_vec(), "image/png".into()));
+        assert_eq!(run(&mem).unwrap(), Layout::Legacy);
+        assert_eq!(*mem.proposals.borrow(), vec![Layout::Legacy]);
+        assert_eq!(*mem.row.borrow(), Some(None));
+        assert!(mem.objects.borrow().contains_key(&key("profile/card")));
+    }
+
+    /// F2(a): no row and nothing stored is a new JSON-LD pod, and it too goes
+    /// through the insert-then-read-back.
+    #[test]
+    fn no_row_and_nothing_stored_is_a_new_json_ld_pod() {
+        let mem = Mem::default();
+        assert_eq!(run(&mem).unwrap(), Layout::JsonLd);
+        assert_eq!(*mem.proposals.borrow(), vec![Layout::JsonLd]);
+        assert_eq!(*mem.row.borrow(), Some(Some("jsonld".to_string())));
+    }
+
+    #[test]
+    fn a_proposal_that_left_no_row_is_an_error_not_a_guess() {
+        struct Lossy(Mem);
+        impl PodStore for Lossy {
+            async fn stored_layout(&self, o: &str) -> Result<StoredLayout> {
+                self.0.stored_layout(o).await
+            }
+            async fn prefix_is_empty(&self, o: &str) -> Result<bool> {
+                self.0.prefix_is_empty(o).await
+            }
+            async fn propose_layout(&self, _: &str, _: Layout) -> Result<()> {
+                Ok(()) // the insert silently did nothing
+            }
+            async fn put_if_absent(&self, obj: &PodObject) -> Result<bool> {
+                self.0.put_if_absent(obj).await
+            }
+        }
+        let lossy = Lossy(Mem::default());
+        assert!(block_on(provision_with(&lossy, PK, BASE, None)).is_err());
+        assert!(lossy.0.objects.borrow().is_empty(), "nothing is written");
+    }
+
+    #[test]
+    fn proposal_and_row_tables() {
+        assert_eq!(propose(true), Layout::JsonLd);
+        assert_eq!(propose(false), Layout::Legacy);
+        assert_eq!(layout_of_row(Some(None)), Ok(Layout::Legacy));
+        assert_eq!(
+            layout_of_row(Some(Some("jsonld".into()))),
+            Ok(Layout::JsonLd)
+        );
+        assert!(layout_of_row(None).is_err());
     }
 
     #[test]

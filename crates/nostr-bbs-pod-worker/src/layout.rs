@@ -51,10 +51,22 @@ pub(crate) async fn read_layout(db: &D1Database, pubkey: &str) -> Result<Layout>
         .map_err(|e| Error::RustError(e.to_string()))
 }
 
-/// Record `jsonld` for a pod that has no row. Never changes an existing row.
-pub(crate) async fn record_jsonld(db: &D1Database, pubkey: &str, default_quota: u64) -> Result<()> {
+/// Propose a layout for a key that has no row: `jsonld` for a new pod, `NULL`
+/// (Legacy) for a key that already holds objects. The statement is
+/// `INSERT … ON CONFLICT DO NOTHING`, so it never changes an existing row, and
+/// the caller reads the row back and follows whatever it says.
+pub(crate) async fn propose_layout(
+    db: &D1Database,
+    pubkey: &str,
+    layout: Layout,
+    default_quota: u64,
+) -> Result<()> {
+    let sql = match layout {
+        Layout::JsonLd => RECORD_PROFILE_LAYOUT_JSONLD_SQL,
+        Layout::Legacy => ENSURE_QUOTA_ROW_SQL,
+    };
     let now = (js_sys::Date::now() / 1000.0) as i64;
-    db.prepare(RECORD_PROFILE_LAYOUT_JSONLD_SQL)
+    db.prepare(sql)
         .bind(&[js_str(pubkey), js_i64(default_quota as i64), js_i64(now)])
         .map_err(|e| Error::RustError(format!("d1 bind record layout: {e:?}")))?
         .run()
@@ -63,10 +75,11 @@ pub(crate) async fn record_jsonld(db: &D1Database, pubkey: &str, default_quota: 
     Ok(())
 }
 
-/// Make sure the pod has a `quota_usage` row before it is deprovisioned, so a
-/// Legacy pod stays Legacy if the same key is provisioned again. Never changes
-/// an existing row. Fails (and the deprovision with it) rather than leaving the
-/// WebID free to move.
+/// Make sure the key has a `quota_usage` row before anything is written to or
+/// deleted from its pod, so a Legacy pod can never be emptied into the state
+/// "no row, nothing stored" that provisioning reads as a new pod. Never changes
+/// an existing row. Fails (and the write or delete with it) rather than leaving
+/// the WebID free to move.
 pub(crate) async fn ensure_row(db: &D1Database, pubkey: &str, default_quota: u64) -> Result<()> {
     let now = (js_sys::Date::now() / 1000.0) as i64;
     db.prepare(ENSURE_QUOTA_ROW_SQL)
@@ -244,8 +257,8 @@ mod tests {
         // even though its R2 prefix is empty after the teardown.
         assert_eq!(stored(&c, "legacy"), Some(None));
         assert_eq!(
-            crate::provision::decide(stored(&c, "legacy"), true),
-            Ok(crate::provision::PodPlan::Legacy)
+            crate::provision::layout_of_row(stored(&c, "legacy")),
+            Ok(Layout::Legacy)
         );
 
         // A JSON-LD pod's recorded layout and bytes are untouched.
