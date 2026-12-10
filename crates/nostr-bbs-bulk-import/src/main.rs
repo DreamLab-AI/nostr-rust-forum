@@ -256,6 +256,17 @@ mod cli {
             #[arg(long, default_value_t = 50)]
             pod_quota_mb: u64,
         },
+        /// Write SQL that records every existing pod as a NULL-layout member (the original
+        /// `profile/card`), from a listing of R2 object keys. Run its output ONCE, before the
+        /// worker that reads `profile_layout` is deployed. Never run by the tool.
+        PodLayoutBackfill {
+            /// Text file of R2 keys, one per line (`pods/<pubkey>/…`); other columns are ignored.
+            #[arg(long)]
+            listing: PathBuf,
+            /// Where to write the SQL.
+            #[arg(long)]
+            out: PathBuf,
+        },
         /// Apply WORK/upload's dump twice to a fresh booted D1 and compare with the source.
         UploadRehearse {
             #[command(flatten)]
@@ -503,6 +514,21 @@ mod cli {
                 let r =
                     pipeline::upload_plan(&work.work(), &d1, search_out.as_deref(), pod_quota_mb)?;
                 (json!({"report": r, "dir": work.work().upload()}), true)
+            }
+            Cmd::PodLayoutBackfill { listing, out } => {
+                let text = std::fs::read_to_string(&listing)
+                    .map_err(|e| ImportError::Refused(format!("cannot read {listing:?}: {e}")))?;
+                let found =
+                    nostr_bbs_bulk_import::pod_layout_backfill::pod_keys_from_listing(&text);
+                let sql = nostr_bbs_bulk_import::pod_layout_backfill::backfill_sql(
+                    &found.keys,
+                    nostr_bbs_bulk_import::fsutil::now(),
+                );
+                nostr_bbs_bulk_import::fsutil::write_private_atomic(&out, sql.as_bytes())?;
+                (
+                    json!({"pods": found.keys.len(), "skipped_not_lower_case": found.not_lower_case, "sql": out}),
+                    found.not_lower_case.is_empty(),
+                )
             }
             Cmd::UploadRehearse { work, d1, fresh_d1 } => rehearse(&work.work(), &d1, &fresh_d1)?,
         })
