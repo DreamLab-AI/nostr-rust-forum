@@ -1,0 +1,136 @@
+{
+  "0000000000000000000000000000000000000000000000000000000000000001": {
+    "card_html_anonymous": "<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>Solid Pod User</title>\n  <script type=\"application/ld+json\">\n{\n  \"@context\": {\n    \"JsonWebKey\": \"cid:JsonWebKey\",\n    \"Multikey\": \"cid:Multikey\",\n    \"assertionMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:assertionMethod\"\n    },\n    \"authentication\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:authentication\"\n    },\n    \"cid\": \"https://www.w3.org/ns/cid/v1#\",\n    \"controller\": {\n      \"@id\": \"cid:controller\",\n      \"@type\": \"@id\"\n    },\n    \"foaf\": \"http://xmlns.com/foaf/0.1/\",\n    \"isPrimaryTopicOf\": {\n      \"@id\": \"foaf:isPrimaryTopicOf\",\n      \"@type\": \"@id\"\n    },\n    \"lws\": \"https://www.w3.org/ns/lws#\",\n    \"mainEntityOfPage\": {\n      \"@id\": \"schema:mainEntityOfPage\",\n      \"@type\": \"@id\"\n    },\n    \"publicKeyJwk\": \"cid:publicKeyJwk\",\n    \"publicKeyMultibase\": \"cid:publicKeyMultibase\",\n    \"schema\": \"http://schema.org/\",\n    \"service\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:service\"\n    },\n    \"serviceEndpoint\": {\n      \"@id\": \"cid:serviceEndpoint\",\n      \"@type\": \"@id\"\n    },\n    \"solid\": \"http://www.w3.org/ns/solid/terms#\",\n    \"verificationMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:verificationMethod\"\n    }\n  },\n  \"@id\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\",\n  \"@type\": \"foaf:Person\",\n  \"assertionMethod\": [\n    \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#nostr-key\"\n  ],\n  \"authentication\": [\n    \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#nostr-key\"\n  ],\n  \"controller\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\",\n  \"foaf:isPrimaryTopicOf\": \"\",\n  \"foaf:name\": \"Solid Pod User\",\n  \"schema:identifier\": \"did:nostr:0000000000000000000000000000000000000000000000000000000000000001\",\n  \"schema:mainEntityOfPage\": \"\",\n  \"solid:account\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/\",\n  \"solid:privateTypeIndex\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/settings/privateTypeIndex\",\n  \"solid:publicTypeIndex\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/settings/publicTypeIndex\",\n  \"verificationMethod\": [\n    {\n      \"@id\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#nostr-key\",\n      \"@type\": \"Multikey\",\n      \"controller\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\",\n      \"publicKeyMultibase\": \"feb0000000000000000000000000000000000000000000000000000000000000001\"\n    }\n  ]\n}\n  </script>\n</head>\n<body>\n  <h1>Solid Pod User</h1>\n  <p>WebID: <a href=\"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\">https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me</a></p>\n  <p>Pod: <a href=\"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/\">https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/</a></p>\n</body>\n</html>",
+    "card_html_named": "<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>Alice</title>\n  <script type=\"application/ld+json\">\n{\n  \"@context\": {\n    \"JsonWebKey\": \"cid:JsonWebKey\",\n    \"Multikey\": \"cid:Multikey\",\n    \"assertionMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:assertionMethod\"\n    },\n    \"authentication\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:authentication\"\n    },\n    \"cid\": \"https://www.w3.org/ns/cid/v1#\",\n    \"controller\": {\n      \"@id\": \"cid:controller\",\n      \"@type\": \"@id\"\n    },\n    \"foaf\": \"http://xmlns.com/foaf/0.1/\",\n    \"isPrimaryTopicOf\": {\n      \"@id\": \"foaf:isPrimaryTopicOf\",\n      \"@type\": \"@id\"\n    },\n    \"lws\": \"https://www.w3.org/ns/lws#\",\n    \"mainEntityOfPage\": {\n      \"@id\": \"schema:mainEntityOfPage\",\n      \"@type\": \"@id\"\n    },\n    \"publicKeyJwk\": \"cid:publicKeyJwk\",\n    \"publicKeyMultibase\": \"cid:publicKeyMultibase\",\n    \"schema\": \"http://schema.org/\",\n    \"service\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:service\"\n    },\n    \"serviceEndpoint\": {\n      \"@id\": \"cid:serviceEndpoint\",\n      \"@type\": \"@id\"\n    },\n    \"solid\": \"http://www.w3.org/ns/solid/terms#\",\n    \"verificationMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:verificationMethod\"\n    }\n  },\n  \"@id\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\",\n  \"@type\": \"foaf:Person\",\n  \"assertionMethod\": [\n    \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#nostr-key\"\n  ],\n  \"authentication\": [\n    \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#nostr-key\"\n  ],\n  \"controller\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\",\n  \"foaf:isPrimaryTopicOf\": \"\",\n  \"foaf:name\": \"Alice\",\n  \"schema:identifier\": \"did:nostr:0000000000000000000000000000000000000000000000000000000000000001\",\n  \"schema:mainEntityOfPage\": \"\",\n  \"solid:account\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/\",\n  \"solid:privateTypeIndex\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/settings/privateTypeIndex\",\n  \"solid:publicTypeIndex\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/settings/publicTypeIndex\",\n  \"verificationMethod\": [\n    {\n      \"@id\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#nostr-key\",\n      \"@type\": \"Multikey\",\n      \"controller\": \"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\",\n      \"publicKeyMultibase\": \"feb0000000000000000000000000000000000000000000000000000000000000001\"\n    }\n  ]\n}\n  </script>\n</head>\n<body>\n  <h1>Alice</h1>\n  <p>WebID: <a href=\"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me\">https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me</a></p>\n  <p>Pod: <a href=\"https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/\">https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/</a></p>\n</body>\n</html>",
+    "did_document": {
+      "@context": [
+        "https://www.w3.org/ns/did/v1",
+        "https://www.w3.org/ns/cid/v1",
+        "https://w3id.org/nostr/context"
+      ],
+      "alsoKnownAs": [
+        "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me"
+      ],
+      "assertionMethod": [
+        "#key1"
+      ],
+      "authentication": [
+        "#key1"
+      ],
+      "id": "did:nostr:0000000000000000000000000000000000000000000000000000000000000001",
+      "service": [
+        {
+          "id": "did:nostr:0000000000000000000000000000000000000000000000000000000000000001#solid-pod",
+          "serviceEndpoint": "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/",
+          "type": "SolidStorage"
+        },
+        {
+          "id": "did:nostr:0000000000000000000000000000000000000000000000000000000000000001#webid",
+          "serviceEndpoint": "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me",
+          "type": "SolidWebID"
+        }
+      ],
+      "type": "DIDNostr",
+      "verificationMethod": [
+        {
+          "controller": "did:nostr:0000000000000000000000000000000000000000000000000000000000000001",
+          "id": "did:nostr:0000000000000000000000000000000000000000000000000000000000000001#key1",
+          "publicKeyMultibase": "fe701020000000000000000000000000000000000000000000000000000000000000001",
+          "type": "Multikey"
+        }
+      ]
+    },
+    "webfinger": {
+      "links": [
+        {
+          "href": "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/",
+          "properties": {
+            "http://remotestorage.io/spec/version": "draft-dejong-remotestorage-22",
+            "http://tools.ietf.org/html/rfc6749#section-4.2": "https://forum.example/oauth/0000000000000000000000000000000000000000000000000000000000000001"
+          },
+          "rel": "http://tools.ietf.org/id/draft-dejong-remotestorage",
+          "type": "https://www.w3.org/ns/solid/terms#storage"
+        },
+        {
+          "href": "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/",
+          "rel": "http://www.w3.org/ns/solid/terms#storage"
+        },
+        {
+          "href": "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card",
+          "rel": "self",
+          "type": "application/activity+json"
+        }
+      ],
+      "subject": "acct:0000000000000000000000000000000000000000000000000000000000000001@forum.example"
+    },
+    "webid_document_url": "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card",
+    "webid_url": "https://forum.example/pods/0000000000000000000000000000000000000000000000000000000000000001/profile/card#me"
+  },
+  "abababababababababababababababababababababababababababababababab": {
+    "card_html_anonymous": "<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>Solid Pod User</title>\n  <script type=\"application/ld+json\">\n{\n  \"@context\": {\n    \"JsonWebKey\": \"cid:JsonWebKey\",\n    \"Multikey\": \"cid:Multikey\",\n    \"assertionMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:assertionMethod\"\n    },\n    \"authentication\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:authentication\"\n    },\n    \"cid\": \"https://www.w3.org/ns/cid/v1#\",\n    \"controller\": {\n      \"@id\": \"cid:controller\",\n      \"@type\": \"@id\"\n    },\n    \"foaf\": \"http://xmlns.com/foaf/0.1/\",\n    \"isPrimaryTopicOf\": {\n      \"@id\": \"foaf:isPrimaryTopicOf\",\n      \"@type\": \"@id\"\n    },\n    \"lws\": \"https://www.w3.org/ns/lws#\",\n    \"mainEntityOfPage\": {\n      \"@id\": \"schema:mainEntityOfPage\",\n      \"@type\": \"@id\"\n    },\n    \"publicKeyJwk\": \"cid:publicKeyJwk\",\n    \"publicKeyMultibase\": \"cid:publicKeyMultibase\",\n    \"schema\": \"http://schema.org/\",\n    \"service\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:service\"\n    },\n    \"serviceEndpoint\": {\n      \"@id\": \"cid:serviceEndpoint\",\n      \"@type\": \"@id\"\n    },\n    \"solid\": \"http://www.w3.org/ns/solid/terms#\",\n    \"verificationMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:verificationMethod\"\n    }\n  },\n  \"@id\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\",\n  \"@type\": \"foaf:Person\",\n  \"assertionMethod\": [\n    \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key\"\n  ],\n  \"authentication\": [\n    \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key\"\n  ],\n  \"controller\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\",\n  \"foaf:isPrimaryTopicOf\": \"\",\n  \"foaf:name\": \"Solid Pod User\",\n  \"schema:identifier\": \"did:nostr:abababababababababababababababababababababababababababababababab\",\n  \"schema:mainEntityOfPage\": \"\",\n  \"solid:account\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/\",\n  \"solid:privateTypeIndex\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/settings/privateTypeIndex\",\n  \"solid:publicTypeIndex\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/settings/publicTypeIndex\",\n  \"verificationMethod\": [\n    {\n      \"@id\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key\",\n      \"@type\": \"Multikey\",\n      \"controller\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\",\n      \"publicKeyMultibase\": \"febabababababababababababababababababababababababababababababababab\"\n    }\n  ]\n}\n  </script>\n</head>\n<body>\n  <h1>Solid Pod User</h1>\n  <p>WebID: <a href=\"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\">https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me</a></p>\n  <p>Pod: <a href=\"https://forum.example/pods/abababababababababababababababababababababababababababababababab/\">https://forum.example/pods/abababababababababababababababababababababababababababababababab/</a></p>\n</body>\n</html>",
+    "card_html_named": "<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>Alice</title>\n  <script type=\"application/ld+json\">\n{\n  \"@context\": {\n    \"JsonWebKey\": \"cid:JsonWebKey\",\n    \"Multikey\": \"cid:Multikey\",\n    \"assertionMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:assertionMethod\"\n    },\n    \"authentication\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:authentication\"\n    },\n    \"cid\": \"https://www.w3.org/ns/cid/v1#\",\n    \"controller\": {\n      \"@id\": \"cid:controller\",\n      \"@type\": \"@id\"\n    },\n    \"foaf\": \"http://xmlns.com/foaf/0.1/\",\n    \"isPrimaryTopicOf\": {\n      \"@id\": \"foaf:isPrimaryTopicOf\",\n      \"@type\": \"@id\"\n    },\n    \"lws\": \"https://www.w3.org/ns/lws#\",\n    \"mainEntityOfPage\": {\n      \"@id\": \"schema:mainEntityOfPage\",\n      \"@type\": \"@id\"\n    },\n    \"publicKeyJwk\": \"cid:publicKeyJwk\",\n    \"publicKeyMultibase\": \"cid:publicKeyMultibase\",\n    \"schema\": \"http://schema.org/\",\n    \"service\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:service\"\n    },\n    \"serviceEndpoint\": {\n      \"@id\": \"cid:serviceEndpoint\",\n      \"@type\": \"@id\"\n    },\n    \"solid\": \"http://www.w3.org/ns/solid/terms#\",\n    \"verificationMethod\": {\n      \"@container\": \"@set\",\n      \"@id\": \"cid:verificationMethod\"\n    }\n  },\n  \"@id\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\",\n  \"@type\": \"foaf:Person\",\n  \"assertionMethod\": [\n    \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key\"\n  ],\n  \"authentication\": [\n    \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key\"\n  ],\n  \"controller\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\",\n  \"foaf:isPrimaryTopicOf\": \"\",\n  \"foaf:name\": \"Alice\",\n  \"schema:identifier\": \"did:nostr:abababababababababababababababababababababababababababababababab\",\n  \"schema:mainEntityOfPage\": \"\",\n  \"solid:account\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/\",\n  \"solid:privateTypeIndex\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/settings/privateTypeIndex\",\n  \"solid:publicTypeIndex\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/settings/publicTypeIndex\",\n  \"verificationMethod\": [\n    {\n      \"@id\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#nostr-key\",\n      \"@type\": \"Multikey\",\n      \"controller\": \"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\",\n      \"publicKeyMultibase\": \"febabababababababababababababababababababababababababababababababab\"\n    }\n  ]\n}\n  </script>\n</head>\n<body>\n  <h1>Alice</h1>\n  <p>WebID: <a href=\"https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me\">https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me</a></p>\n  <p>Pod: <a href=\"https://forum.example/pods/abababababababababababababababababababababababababababababababab/\">https://forum.example/pods/abababababababababababababababababababababababababababababababab/</a></p>\n</body>\n</html>",
+    "did_document": {
+      "@context": [
+        "https://www.w3.org/ns/did/v1",
+        "https://www.w3.org/ns/cid/v1",
+        "https://w3id.org/nostr/context"
+      ],
+      "alsoKnownAs": [
+        "https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me"
+      ],
+      "assertionMethod": [
+        "#key1"
+      ],
+      "authentication": [
+        "#key1"
+      ],
+      "id": "did:nostr:abababababababababababababababababababababababababababababababab",
+      "service": [
+        {
+          "id": "did:nostr:abababababababababababababababababababababababababababababababab#solid-pod",
+          "serviceEndpoint": "https://forum.example/pods/abababababababababababababababababababababababababababababababab/",
+          "type": "SolidStorage"
+        },
+        {
+          "id": "did:nostr:abababababababababababababababababababababababababababababababab#webid",
+          "serviceEndpoint": "https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me",
+          "type": "SolidWebID"
+        }
+      ],
+      "type": "DIDNostr",
+      "verificationMethod": [
+        {
+          "controller": "did:nostr:abababababababababababababababababababababababababababababababab",
+          "id": "did:nostr:abababababababababababababababababababababababababababababababab#key1",
+          "publicKeyMultibase": "fe70102abababababababababababababababababababababababababababababababab",
+          "type": "Multikey"
+        }
+      ]
+    },
+    "webfinger": {
+      "links": [
+        {
+          "href": "https://forum.example/pods/abababababababababababababababababababababababababababababababab/",
+          "properties": {
+            "http://remotestorage.io/spec/version": "draft-dejong-remotestorage-22",
+            "http://tools.ietf.org/html/rfc6749#section-4.2": "https://forum.example/oauth/abababababababababababababababababababababababababababababababab"
+          },
+          "rel": "http://tools.ietf.org/id/draft-dejong-remotestorage",
+          "type": "https://www.w3.org/ns/solid/terms#storage"
+        },
+        {
+          "href": "https://forum.example/pods/abababababababababababababababababababababababababababababababab/",
+          "rel": "http://www.w3.org/ns/solid/terms#storage"
+        },
+        {
+          "href": "https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card",
+          "rel": "self",
+          "type": "application/activity+json"
+        }
+      ],
+      "subject": "acct:abababababababababababababababababababababababababababababababab@forum.example"
+    },
+    "webid_document_url": "https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card",
+    "webid_url": "https://forum.example/pods/abababababababababababababababababababababababababababababababab/profile/card#me"
+  }
+}

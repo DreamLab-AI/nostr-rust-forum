@@ -33,6 +33,8 @@ mod remote_storage;
 mod ticket;
 mod webid;
 mod zone_media;
+#[cfg(test)]
+mod golden_tests;
 
 // JSS Phase 1 staging (ADR-086/087): inert re-export shim for the upstream
 // `export-jsonld` feature. Compiles to an empty surface today; activation is
