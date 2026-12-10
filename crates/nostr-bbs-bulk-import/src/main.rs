@@ -266,6 +266,9 @@ mod cli {
             /// Where to write the SQL.
             #[arg(long)]
             out: PathBuf,
+            /// The deployment's POD_QUOTA_MB, bound as each new row's limit.
+            #[arg(long, default_value_t = 50)]
+            pod_quota_mb: u64,
         },
         /// Apply WORK/upload's dump twice to a fresh booted D1 and compare with the source.
         UploadRehearse {
@@ -515,7 +518,11 @@ mod cli {
                     pipeline::upload_plan(&work.work(), &d1, search_out.as_deref(), pod_quota_mb)?;
                 (json!({"report": r, "dir": work.work().upload()}), true)
             }
-            Cmd::PodLayoutBackfill { listing, out } => {
+            Cmd::PodLayoutBackfill {
+                listing,
+                out,
+                pod_quota_mb,
+            } => {
                 let text = std::fs::read_to_string(&listing)
                     .map_err(|e| ImportError::Refused(format!("cannot read {listing:?}: {e}")))?;
                 let found =
@@ -523,6 +530,7 @@ mod cli {
                 let sql = nostr_bbs_bulk_import::pod_layout_backfill::backfill_sql(
                     &found.keys,
                     nostr_bbs_bulk_import::fsutil::now(),
+                    pod_quota_mb * 1_048_576,
                 );
                 nostr_bbs_bulk_import::fsutil::write_private_atomic(&out, sql.as_bytes())?;
                 (

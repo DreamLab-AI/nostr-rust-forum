@@ -61,7 +61,11 @@ pub fn pod_keys_from_listing(listing: &str) -> Found {
 }
 
 /// The SQL for the auth database (`REPLAY_DB`): one `NULL`-layout row per key.
-pub fn backfill_sql(keys: &BTreeSet<String>, now: u64) -> String {
+///
+/// `limit_bytes` is the deployment's default pod quota (`POD_QUOTA_MB`), bound
+/// into every row exactly as the pod worker binds it when it creates a row
+/// itself, so the backfill neither raises nor lowers any member's cap.
+pub fn backfill_sql(keys: &BTreeSet<String>, now: u64, limit_bytes: u64) -> String {
     let mut sql = String::from(
         "-- Auth database (REPLAY_DB). Run ONCE, BEFORE the worker that reads profile_layout is deployed.\n\
          -- Records every existing pod as a known key with a NULL layout (the original `profile/card`).\n\
@@ -71,7 +75,7 @@ pub fn backfill_sql(keys: &BTreeSet<String>, now: u64) -> String {
     for pk in keys {
         debug_assert!(pk.len() == 64 && pk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         sql.push_str(&format!(
-            "INSERT INTO quota_usage (pubkey, updated_at) VALUES ('{pk}', {now}) ON CONFLICT (pubkey) DO NOTHING;\n"
+            "INSERT INTO quota_usage (pubkey, limit_bytes, updated_at) VALUES ('{pk}', {limit_bytes}, {now}) ON CONFLICT (pubkey) DO NOTHING;\n"
         ));
     }
     sql
@@ -119,7 +123,7 @@ mod tests {
     #[test]
     fn the_sql_is_additive_idempotent_and_runs_against_sqlite() {
         let keys = BTreeSet::from([A.to_string(), B.to_string()]);
-        let sql = backfill_sql(&keys, 1_700_000_000);
+        let sql = backfill_sql(&keys, 1_700_000_000, 10_485_760);
         assert_eq!(sql.matches("ON CONFLICT (pubkey) DO NOTHING").count(), 2);
         assert!(!sql.contains("UPDATE") && !sql.contains("DELETE") && !sql.contains("DROP"));
 
@@ -153,6 +157,14 @@ mod tests {
         };
         assert_eq!(get(A), (77, 5, None), "an existing row is untouched");
         assert_eq!(get(B), (0, 1_700_000_000, None), "a new NULL row");
+        let limit: i64 = c
+            .query_row(
+                "SELECT limit_bytes FROM quota_usage WHERE pubkey=?1",
+                [B],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(limit, 10_485_760, "the deployment's default quota is bound");
         assert_eq!(get("cc").2.as_deref(), Some("jsonld"));
         let n: i64 = c
             .query_row("SELECT count(*) FROM quota_usage", [], |r| r.get(0))

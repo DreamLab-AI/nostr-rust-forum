@@ -1045,10 +1045,13 @@ async fn fetch_inner(
             .map(|(_, v)| v.to_string())
             .unwrap_or_default();
         if let Some(pk) = remote_storage::parse_webfinger_resource(&resource) {
+            // One spelling per identity: an upper-case lookup answers with the
+            // lower-case DID, WebID and links, never a second spelling.
+            let pk = canonical_pod_key(&pk);
             let host = url.host_str().unwrap_or("example.test");
             let pod_base = format!("https://{host}");
             let pod_layout = match env.d1("REPLAY_DB") {
-                Ok(db) => match layout::read_layout(&db, &pk.to_ascii_lowercase()).await {
+                Ok(db) => match layout::read_layout(&db, &pk).await {
                     Ok(l) => l,
                     Err(e) => return layout_unavailable(&env, &e),
                 },
@@ -1139,10 +1142,14 @@ async fn fetch_inner(
         if let Some(pk) = rest.strip_suffix(".json") {
             // Validate: must be exactly 64 lowercase hex chars
             if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // One spelling per identity: an upper-case lookup is answered
+                // with the lower-case DID and WebID, never a second spelling.
+                let pk = canonical_pod_key(pk);
+                let pk = pk.as_str();
                 let host = url.host_str().unwrap_or("example.test");
                 let pod_base = format!("https://{host}");
                 let pod_layout = match env.d1("REPLAY_DB") {
-                    Ok(db) => match layout::read_layout(&db, &pk.to_ascii_lowercase()).await {
+                    Ok(db) => match layout::read_layout(&db, pk).await {
                         Ok(l) => l,
                         Err(e) => return layout_unavailable(&env, &e),
                     },

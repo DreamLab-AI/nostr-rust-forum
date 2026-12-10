@@ -40,8 +40,11 @@ aws s3 ls --recursive "s3://<pod-bucket>/pods/" --endpoint-url "https://<account
 Then generate the SQL (this reads the listing and writes a file; it never connects to anything):
 
 ```sh
-nostr-bbs-import pod-layout-backfill --listing pods-listing.txt --out pod-layout-backfill.sql
+nostr-bbs-import pod-layout-backfill --listing pods-listing.txt --out pod-layout-backfill.sql --pod-quota-mb <POD_QUOTA_MB>
 ```
+
+`--pod-quota-mb` (default 50) must be the deployment's `POD_QUOTA_MB`: it is bound as each new row's limit, the same
+value the pod worker binds when it creates a row itself, so the backfill neither raises nor lowers anyone's cap.
 
 The command prints the number of pods found. Prefixes whose key is hex but **not lower-case** are listed under
 `skipped_not_lower_case` and the command exits non-zero: a pod has one spelling, so these are never rewritten, and they

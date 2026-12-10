@@ -30,7 +30,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   ensures the key's row exists first. On a pod recorded as JSON-LD, creating or changing `profile/card` is refused
   (409). Rollout needs a one-off backfill of `NULL` rows for existing pods, **before** this version is deployed:
   [`docs/runbooks/profile-layout-rollout.md`](docs/runbooks/profile-layout-rollout.md), with
-  `nostr-bbs-import pod-layout-backfill` to generate the SQL from an R2 listing. A bulk-import `quota.sql` now records
+  `nostr-bbs-import pod-layout-backfill --pod-quota-mb <POD_QUOTA_MB>` to generate the SQL from an R2 listing. A bulk-import `quota.sql` now records
   every imported member with a `NULL` layout.
 - **Behaviour change for existing members: `/api/profile` answers with the stored card's real content type.** It used
   to label the legacy HTML card `application/ld+json`; it now says `text/html`, with a sandboxing
@@ -39,12 +39,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **Behaviour change for existing members: the DID document and the WebFinger answer now read D1.** For a Legacy member
   they are byte-identical to the previous release, but during a D1 outage they answer 503 (`layout_unavailable`) where
   the previous release answered from the key alone. A failed or unknown layout read is never answered as Legacy.
+- **Behaviour change for existing members: writes, deletes and ACL edits ensure the pod's row first.** Every
+  authorised write, `DELETE` or owner ACL change on a pod now begins with a D1 `INSERT … ON CONFLICT DO NOTHING` of the
+  key's `quota_usage` row (never changing an existing one). During a D1 outage these requests answer 503
+  (`layout_unavailable`) where they used to work for a member whose row already exists. And an authorised write that
+  then fails (404, 413, 422) on a key that never had a row still leaves that row behind, which records the key as
+  Legacy.
 - **Known limit.** A key that is given a `quota_usage` row by another route before it has a pod (the admin `/.quota`
   call, a bulk-import `quota.sql`, a zone-media write, the owner's own first upload) is recorded as Legacy and
   provisions as Legacy. A Legacy pod deprovisioned before this release has no row and looks new.
 - **Fixed: a pod key has one spelling.** The NIP-98 verifier (`nostr-bbs-core`) refuses a token whose pubkey is not 64
   lower-case hex characters (it used to accept upper case, so one identity could sign for a second pod name), and the
-  pod worker lower-cases every pod key from a path or body, including `POST /.pods` and `…/.provision`, so a second R2
+  pod worker lower-cases every pod key from a path or body, including `POST /.pods`, `…/.provision`, and the public DID
+  document and WebFinger lookups (an upper-case lookup now answers with the lower-case DID and WebID), so a second R2
   namespace, quota row and `did:nostr:` identity cannot be created for the same member.
 - `POST /pods/<key>/.deprovision` keeps a `quota_usage` row for the pod (creating it, with no layout, if the pod never
   took a write) so a Legacy pod that is torn down and provisioned again stays Legacy and keeps its WebID.

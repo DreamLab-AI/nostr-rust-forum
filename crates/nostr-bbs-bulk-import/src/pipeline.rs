@@ -1274,9 +1274,16 @@ pub struct UploadReport {
 /// A row with a `NULL` `profile_layout` records the key as a member whose pod
 /// uses the original profile card (`profile/card`, WebID `…/profile/card#me`).
 /// The statement is `ON CONFLICT DO NOTHING`, so it never changes a row that
-/// already exists. Keys that are not 64 lower-case hex characters are skipped:
+/// already exists. `limit_bytes` (the deployment's `POD_QUOTA_MB`) is bound into
+/// each new row, as the pod worker does when it creates one. Keys that are not 64 lower-case hex characters are skipped:
 /// a pod key has one spelling.
-fn quota_sql(archivist_pk: &str, pod_bytes: u64, members: &BTreeSet<String>, now: u64) -> String {
+fn quota_sql(
+    archivist_pk: &str,
+    pod_bytes: u64,
+    members: &BTreeSet<String>,
+    now: u64,
+    limit_bytes: u64,
+) -> String {
     let mut sql = format!(
         "-- Auth database (REPLAY_DB): account the bulk-uploaded objects to the archivist's pod.\n\
          INSERT INTO quota_usage (pubkey, used_bytes, updated_at) VALUES ({pk}, {pod_bytes}, {now}) \
@@ -1293,7 +1300,7 @@ fn quota_sql(archivist_pk: &str, pod_bytes: u64, members: &BTreeSet<String>, now
             && pk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }) {
         sql.push_str(&format!(
-            "INSERT INTO quota_usage (pubkey, updated_at) VALUES ({pk}, {now}) ON CONFLICT (pubkey) DO NOTHING;\n",
+            "INSERT INTO quota_usage (pubkey, limit_bytes, updated_at) VALUES ({pk}, {limit_bytes}, {now}) ON CONFLICT (pubkey) DO NOTHING;\n",
             pk = sql_text(pk),
         ));
     }
@@ -1419,7 +1426,13 @@ pub fn upload_plan(
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<Result<BTreeSet<_>, _>>()?
     };
-    let quota = quota_sql(&archivist.pk, report.pod_bytes, &members, fsutil::now());
+    let quota = quota_sql(
+        &archivist.pk,
+        report.pod_bytes,
+        &members,
+        fsutil::now(),
+        pod_quota_mb * 1_048_576,
+    );
     fsutil::write_private_atomic(&dir.join("quota.sql"), quota.as_bytes())?;
     if report.pod_bytes > pod_quota_mb * 1_048_576 {
         report.warnings.push(format!(
@@ -1834,7 +1847,7 @@ mod tests {
         let m1 = "bb".repeat(32);
         let upper = "CC".repeat(32);
         let members = BTreeSet::from([arch.clone(), m1.clone(), upper.clone(), "short".into()]);
-        let sql = quota_sql(&arch, 123, &members, 9);
+        let sql = quota_sql(&arch, 123, &members, 9, 10_485_760);
 
         let c = rusqlite::Connection::open_in_memory().unwrap();
         c.execute_batch(
@@ -1853,6 +1866,14 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
+        let member_limit: i64 = c
+            .query_row(
+                "SELECT limit_bytes FROM quota_usage WHERE pubkey = ?1",
+                [&m1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(member_limit, 10_485_760, "the deployment default is bound");
         assert_eq!(
             rows,
             vec![
