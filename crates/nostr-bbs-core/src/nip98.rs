@@ -143,7 +143,7 @@ pub enum Nip98Error {
     #[error("wrong event kind: expected {HTTP_AUTH_KIND}, got {0}")]
     WrongKind(u64),
 
-    #[error("invalid pubkey: expected 64 hex chars")]
+    #[error("invalid pubkey: expected 64 lower-case hex chars")]
     InvalidPubkey,
 
     #[error(
@@ -445,8 +445,12 @@ pub fn verify_token_full(
         return Err(Nip98Error::WrongKind(event.kind));
     }
 
-    // 5. Check pubkey format
-    if event.pubkey.len() != 64 || hex::decode(&event.pubkey).is_err() {
+    // 5. Check pubkey format. NIP-01 fixes the spelling at 64 LOWER-case hex
+    // characters. `hex::decode` also accepts upper case, and the event id is
+    // recomputed over the pubkey string exactly as written, so an upper-case
+    // spelling of a real key would verify and then be compared, as a string,
+    // against lower-case pod names and ACL agents: one identity, two spellings.
+    if !is_canonical_pubkey(&event.pubkey) {
         return Err(Nip98Error::InvalidPubkey);
     }
 
@@ -594,6 +598,20 @@ pub async fn verify_nip98_with_replay(
 }
 
 /// Helper: extract the first value for a tag name from an event's tags.
+/// True when `pubkey` is exactly 64 LOWER-case hexadecimal characters, the
+/// only spelling NIP-01 allows for an x-only public key.
+///
+/// Every consumer compares verified pubkeys as strings (pod names, ACL agents,
+/// quota rows), so a second spelling of one key would be a second identity.
+/// Callers that take a pod or account key from a path or body can use this to
+/// refuse anything else.
+pub fn is_canonical_pubkey(pubkey: &str) -> bool {
+    pubkey.len() == 64
+        && pubkey
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn get_tag(event: &NostrEvent, name: &str) -> Option<String> {
     event
         .tags
@@ -682,6 +700,72 @@ mod tests {
         // Verify the payload hash matches SHA-256 of body
         let expected_hash = hex::encode(Sha256::digest(body));
         assert_eq!(result.payload_hash.unwrap(), expected_hash);
+    }
+
+    // ── Canonical pubkey spelling ──────────────────────────────────────
+
+    /// A genuinely signed NIP-98 event whose `pubkey` field is spelt as given.
+    /// The id and signature are computed over that spelling, exactly as an
+    /// attacker holding the key could produce them.
+    fn token_with_pubkey_spelt(f: impl Fn(&str) -> String, url: &str, method: &str) -> String {
+        let sk = test_signing_key();
+        let pubkey = f(&hex::encode(sk.verifying_key().to_bytes()));
+        let unsigned = UnsignedEvent {
+            pubkey: pubkey.clone(),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            kind: HTTP_AUTH_KIND,
+            tags: vec![
+                vec!["u".to_string(), url.to_string()],
+                vec!["method".to_string(), method.to_string()],
+            ],
+            content: String::new(),
+        };
+        let id = crate::event::compute_event_id(&unsigned);
+        let sig = sk.sign_raw(&id, &[7u8; 32]).unwrap();
+        let ev = NostrEvent {
+            id: hex::encode(id),
+            pubkey,
+            created_at: unsigned.created_at,
+            kind: unsigned.kind,
+            tags: unsigned.tags,
+            content: unsigned.content,
+            sig: hex::encode(sig.to_bytes()),
+        };
+        BASE64.encode(serde_json::to_string(&ev).unwrap().as_bytes())
+    }
+
+    #[test]
+    fn an_upper_case_pubkey_is_refused_even_though_it_is_signed_correctly() {
+        let url = "https://pods.example/.pods";
+        // Control: the same construction, lower-case, verifies. So the only
+        // thing that makes the next token fail is the spelling.
+        let ok = token_with_pubkey_spelt(|h| h.to_string(), url, "POST");
+        let verified = verify_token(&authorization_header(&ok), url, "POST", None).unwrap();
+        assert_eq!(verified.pubkey, verified.pubkey.to_ascii_lowercase());
+
+        for spelling in [
+            |h: &str| h.to_ascii_uppercase(),
+            // Mixed case: first half upper-case.
+            |h: &str| format!("{}{}", h[..32].to_ascii_uppercase(), &h[32..]),
+        ] {
+            let bad = token_with_pubkey_spelt(spelling, url, "POST");
+            let err = verify_token(&authorization_header(&bad), url, "POST", None).unwrap_err();
+            assert!(matches!(err, Nip98Error::InvalidPubkey), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_pubkey_is_exactly_64_lower_case_hex() {
+        let k = "e4dbb4350d84eabec1d67e40a398a78a8e6d719d86914393fca83b88dbe927af";
+        assert!(is_canonical_pubkey(k));
+        assert!(!is_canonical_pubkey(&k.to_ascii_uppercase()));
+        assert!(!is_canonical_pubkey(&k[..63]));
+        assert!(!is_canonical_pubkey(&format!("{k}0")));
+        assert!(!is_canonical_pubkey(&k.replace('e', "g")));
+        assert!(!is_canonical_pubkey(""));
     }
 
     // ── Rejection tests ────────────────────────────────────────────────
