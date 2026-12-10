@@ -24,11 +24,28 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   recorded layout answers 503, never Legacy. `profile/card.jsonld` is served as `application/ld+json`, validated on PUT
   and PATCH (422) for a JSON-LD pod, and 404 when absent (never generated); on a Legacy pod it is an ordinary document.
   The pod browser lists both card paths and signup shows the WebID the pod worker reports.
-- **Fixed: `/api/profile` labelled the legacy HTML card `application/ld+json`.** It now answers with the stored
-  object's content type (`text/html` for a legacy card, with a sandboxing CSP and `nosniff`; `application/ld+json` for a
-  JSON-LD card). The body bytes are unchanged.
-- **Fixed: an admin-typed upper-case pod key in `POST /pods/<key>/.provision`** is lower-cased after authorisation, so
-  it cannot create a second R2 namespace, quota row and `did:nostr:` identity for the same member.
+- **The D1 row is the only decider of a pod's layout.** Provisioning inserts a proposal (`NULL` when anything is stored
+  under the pod's prefix, `jsonld` when nothing is) with `ON CONFLICT DO NOTHING`, reads the row back and follows it, so
+  two concurrent first provisions can no longer leave one pod with both cards. Any authorised write or delete on a pod
+  ensures the key's row exists first. On a pod recorded as JSON-LD, creating or changing `profile/card` is refused
+  (409). Rollout needs a one-off backfill of `NULL` rows for existing pods, **before** this version is deployed:
+  [`docs/runbooks/profile-layout-rollout.md`](docs/runbooks/profile-layout-rollout.md), with
+  `nostr-bbs-import pod-layout-backfill` to generate the SQL from an R2 listing. A bulk-import `quota.sql` now records
+  every imported member with a `NULL` layout.
+- **Behaviour change for existing members: `/api/profile` answers with the stored card's real content type.** It used
+  to label the legacy HTML card `application/ld+json`; it now says `text/html`, with a sandboxing
+  `Content-Security-Policy` and `X-Content-Type-Options: nosniff` (the HTML is member-editable). The body bytes are
+  unchanged. A JSON-LD card is `application/ld+json`.
+- **Behaviour change for existing members: the DID document and the WebFinger answer now read D1.** For a Legacy member
+  they are byte-identical to the previous release, but during a D1 outage they answer 503 (`layout_unavailable`) where
+  the previous release answered from the key alone. A failed or unknown layout read is never answered as Legacy.
+- **Known limit.** A key that is given a `quota_usage` row by another route before it has a pod (the admin `/.quota`
+  call, a bulk-import `quota.sql`, a zone-media write, the owner's own first upload) is recorded as Legacy and
+  provisions as Legacy. A Legacy pod deprovisioned before this release has no row and looks new.
+- **Fixed: a pod key has one spelling.** The NIP-98 verifier (`nostr-bbs-core`) refuses a token whose pubkey is not 64
+  lower-case hex characters (it used to accept upper case, so one identity could sign for a second pod name), and the
+  pod worker lower-cases every pod key from a path or body, including `POST /.pods` and `…/.provision`, so a second R2
+  namespace, quota row and `did:nostr:` identity cannot be created for the same member.
 - `POST /pods/<key>/.deprovision` keeps a `quota_usage` row for the pod (creating it, with no layout, if the pod never
   took a write) so a Legacy pod that is torn down and provisioned again stays Legacy and keeps its WebID.
 - A pod's objects are written create-only during provisioning (an existing object is never replaced), and the root
