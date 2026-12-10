@@ -27,7 +27,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **The D1 row is the only decider of a pod's layout.** Provisioning inserts a proposal (`NULL` when anything is stored
   under the pod's prefix, `jsonld` when nothing is) with `ON CONFLICT DO NOTHING`, reads the row back and follows it, so
   two concurrent first provisions can no longer leave one pod with both cards. Any authorised write or delete on a pod
-  ensures the key's row exists first. On a pod recorded as JSON-LD, creating or changing `profile/card` is refused
+  ensures the key's row exists first, by the same rule provisioning uses (objects stored: `NULL`; nothing stored: `jsonld`), so a new member's first write does not fix them as Legacy. On a pod recorded as JSON-LD, creating or changing `profile/card` is refused
   (409). Rollout needs a one-off backfill of `NULL` rows for existing pods, **before** this version is deployed:
   [`docs/runbooks/profile-layout-rollout.md`](docs/runbooks/profile-layout-rollout.md), with
   `nostr-bbs-import pod-layout-backfill --pod-quota-mb <POD_QUOTA_MB>` to generate the SQL from an R2 listing. A bulk-import `quota.sql` now records

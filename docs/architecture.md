@@ -81,8 +81,8 @@ A pod's WebID profile card has one of two layouts, **recorded per pod** and neve
 - A new pod then writes every object create-only and writes the root marker (which `pod_exists` checks) **last**. An
   interrupted creation is resumed under the same layout and never leaves a card in the other layout. Re-provisioning a
   pod that exists, or whose key already has a row, leaves it as recorded and adds no `card.jsonld`.
-- Any authorised write or delete on a pod, and `.deprovision`, first ensures the key's row exists (never changing an
-  existing one), so a Legacy pod can never be emptied into "no row, nothing stored" and come back as a JSON-LD pod.
+- Any authorised write or delete on a pod, and `.deprovision`, first settles the key's row by the same rule (objects stored: `NULL`; nothing stored: `jsonld`; never changing an
+  existing row), so a Legacy pod can never be emptied into "no row, nothing stored" and come back as a JSON-LD pod.
 - A pod key has one spelling, lower-case hex. The NIP-98 verifier refuses a token whose pubkey is not lower-case, and
   the pod worker folds every pod key it takes from a path or body to lower case.
 - On a pod recorded as JSON-LD, creating or changing `profile/card` (PUT, PATCH, POST) is refused with 409: a second

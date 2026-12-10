@@ -75,22 +75,6 @@ pub(crate) async fn propose_layout(
     Ok(())
 }
 
-/// Make sure the key has a `quota_usage` row before anything is written to or
-/// deleted from its pod, so a Legacy pod can never be emptied into the state
-/// "no row, nothing stored" that provisioning reads as a new pod. Never changes
-/// an existing row. Fails (and the write or delete with it) rather than leaving
-/// the WebID free to move.
-pub(crate) async fn ensure_row(db: &D1Database, pubkey: &str, default_quota: u64) -> Result<()> {
-    let now = (js_sys::Date::now() / 1000.0) as i64;
-    db.prepare(ENSURE_QUOTA_ROW_SQL)
-        .bind(&[js_str(pubkey), js_i64(default_quota as i64), js_i64(now)])
-        .map_err(|e| Error::RustError(format!("d1 bind ensure row: {e:?}")))?
-        .run()
-        .await
-        .map_err(|e| Error::RustError(format!("d1 run ensure row: {e:?}")))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -667,16 +667,20 @@ fn changes_pod(method: &Method) -> bool {
 /// delete touches its pod. A Legacy pod that never took a write has no row; if
 /// its owner then deleted everything, "no row, nothing stored" is exactly what
 /// provisioning reads as a brand-new pod, and the key would come back with a
-/// JSON-LD card and a different WebID. With the row (layout `NULL`) it stays
-/// Legacy. Never changes an existing row. `Some` is the 503 to answer with:
+/// JSON-LD card and a different WebID. The row is settled by the rule
+/// provisioning uses ([`provision::settle_layout`]): objects stored means `NULL`
+/// (Legacy) while the pod still has them, nothing stored means `jsonld`, so a
+/// new member's first write does not fix them as Legacy. Never changes an
+/// existing row. `Some` is the 503 to answer with:
 /// the write does not happen if the row cannot be ensured.
 async fn ensure_row_before_change(
     env: &Env,
+    bucket: &Bucket,
     db: &D1Database,
     owner_pubkey: &str,
 ) -> Result<Option<Response>> {
-    match layout::ensure_row(db, owner_pubkey, quota::default_quota(env)).await {
-        Ok(()) => Ok(None),
+    match provision::settle_layout_cf(bucket, db, owner_pubkey, quota::default_quota(env)).await {
+        Ok(_) => Ok(None),
         Err(e) => layout_unavailable(env, &e).map(Some),
     }
 }
@@ -1644,8 +1648,13 @@ async fn fetch_inner(
         // JSON-LD card, and so a different WebID. The row (layout `NULL`) keeps it
         // Legacy; a JSON-LD pod already has its row. Nothing is deleted if this
         // fails.
-        if let Err(e) =
-            layout::ensure_row(&quota_db, &owner_pubkey, quota::default_quota(&env)).await
+        if let Err(e) = provision::settle_layout_cf(
+            &bucket,
+            &quota_db,
+            &owner_pubkey,
+            quota::default_quota(&env),
+        )
+        .await
         {
             return layout_unavailable(&env, &e);
         }
@@ -1728,11 +1737,8 @@ async fn fetch_inner(
     let zone_path = zone_media::classify(&resource_path);
     let mut zone_upload: Option<media_types::Upload> = None;
     if let Some(ref zp) = zone_path {
-        // One canonical spelling per zone object: lower-case owner hex (a
-        // mixed-case pubkey would otherwise be a separate R2 namespace).
-        if owner_pubkey.bytes().any(|b| b.is_ascii_uppercase()) {
-            return json_error(&env, "Not found", 404);
-        }
+        // `owner_pubkey` was folded to lower case at the route, so a zone
+        // object has one spelling.
         let gate = ZoneGateInput {
             method: &method,
             owner_pubkey: &owner_pubkey,
@@ -1763,7 +1769,9 @@ async fn fetch_inner(
         // (Authorisation of a non-owner is decided inside the handler, so only
         // the owner, who always passes, is recorded here.)
         if changes_pod(&method) && requester_pubkey.as_deref() == Some(owner_pubkey.as_str()) {
-            if let Some(resp) = ensure_row_before_change(&env, &quota_db, &owner_pubkey).await? {
+            if let Some(resp) =
+                ensure_row_before_change(&env, &bucket, &quota_db, &owner_pubkey).await?
+            {
                 return Ok(resp);
             }
         }
@@ -1821,7 +1829,9 @@ async fn fetch_inner(
     // server before anything is written or deleted (see
     // `ensure_row_before_change`).
     if changes_pod(&method) {
-        if let Some(resp) = ensure_row_before_change(&env, &quota_db, &owner_pubkey).await? {
+        if let Some(resp) =
+            ensure_row_before_change(&env, &bucket, &quota_db, &owner_pubkey).await?
+        {
             return Ok(resp);
         }
     }

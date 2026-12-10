@@ -31,6 +31,7 @@ on:
       - 'forum.toml'
       - 'scripts/validate-forum-config.sh'
       - 'scripts/anti-drift-lint.sh'
+      - 'scripts/check-worker-serde-order.sh'
       - 'scripts/identity-vector-parity.mjs'
       - 'crates/nostr-bbs-core/tests/vectors/**'
       - '.github/workflows/ci.yml'
@@ -47,6 +48,7 @@ on:
       - 'forum.toml'
       - 'scripts/validate-forum-config.sh'
       - 'scripts/anti-drift-lint.sh'
+      - 'scripts/check-worker-serde-order.sh'
       - 'scripts/identity-vector-parity.mjs'
       - 'crates/nostr-bbs-core/tests/vectors/**'
       - '.github/workflows/ci.yml'
@@ -185,6 +187,9 @@ jobs:
 
       - name: Check WebAssembly targets
         run: cargo check --workspace --exclude nostr-bbs-preview-fetcher --target wasm32-unknown-unknown
+
+      - name: Pod worker serde_json key order (legacy bytes must not move)
+        run: scripts/check-worker-serde-order.sh
 
   # ---------------------------------------------------------------------------
   # Doc — catch broken intra-doc links and missing docs

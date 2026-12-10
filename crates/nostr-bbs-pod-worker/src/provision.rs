@@ -296,6 +296,43 @@ pub(crate) fn pod_objects(
     out
 }
 
+/// Settle a key's layout: the one rule, shared by provisioning and by the
+/// ensure-row step that runs before a write or delete.
+///
+/// Read the row. With none, propose from the R2 prefix ([`propose`]), insert
+/// the proposal without overwriting, read the row back and follow it. Never
+/// changes an existing row, and the listing is never acted on directly.
+pub(crate) async fn settle_layout<S: PodStore>(store: &S, owner_pubkey: &str) -> Result<Layout> {
+    let mut stored = store.stored_layout(owner_pubkey).await?;
+    if stored.is_none() {
+        let proposal = propose(store.prefix_is_empty(owner_pubkey).await?);
+        store.propose_layout(owner_pubkey, proposal).await?;
+        stored = store.stored_layout(owner_pubkey).await?;
+    }
+    layout_of_row(stored).map_err(Error::RustError)
+}
+
+/// [`settle_layout`] against Cloudflare R2 and D1. Used before an authorised
+/// write, delete or ACL change, so that a Legacy pod (objects stored, no row) is
+/// recorded `NULL` while it still has objects, and a key with nothing stored is
+/// recorded `jsonld`, exactly as provisioning would.
+pub(crate) async fn settle_layout_cf(
+    bucket: &Bucket,
+    db: &D1Database,
+    owner_pubkey: &str,
+    default_quota: u64,
+) -> Result<Layout> {
+    settle_layout(
+        &CfStore {
+            bucket,
+            db,
+            default_quota,
+        },
+        owner_pubkey,
+    )
+    .await
+}
+
 /// Provisioning, against any [`PodStore`].
 ///
 /// # The D1 row is the only decider
@@ -327,13 +364,7 @@ pub(crate) async fn provision_with<S: PodStore>(
     pod_base: &str,
     display_name: Option<&str>,
 ) -> Result<Layout> {
-    let mut stored = store.stored_layout(owner_pubkey).await?;
-    if stored.is_none() {
-        let proposal = propose(store.prefix_is_empty(owner_pubkey).await?);
-        store.propose_layout(owner_pubkey, proposal).await?;
-        stored = store.stored_layout(owner_pubkey).await?;
-    }
-    let layout = layout_of_row(stored).map_err(Error::RustError)?;
+    let layout = settle_layout(store, owner_pubkey).await?;
 
     // Canonical owner DID, minted through the shared helper so the URI scheme
     // stays consistent with the rest of the ecosystem. Falls back to the literal
@@ -907,6 +938,36 @@ mod tests {
         let lossy = Lossy(Mem::default());
         assert!(block_on(provision_with(&lossy, PK, BASE, None)).is_err());
         assert!(lossy.0.objects.borrow().is_empty(), "nothing is written");
+    }
+
+    /// N1: the ensure-row step before a write uses the same rule. A new member
+    /// whose first action is a write (nothing stored yet) is recorded `jsonld`,
+    /// and provisioning afterwards creates the JSON-LD card: one WebID.
+    #[test]
+    fn settling_before_a_first_write_records_jsonld_and_provisioning_follows() {
+        let mem = Mem::default();
+        assert_eq!(block_on(settle_layout(&mem, PK)).unwrap(), Layout::JsonLd);
+        assert_eq!(*mem.row.borrow(), Some(Some("jsonld".to_string())));
+        assert_eq!(run(&mem).unwrap(), Layout::JsonLd);
+        let objects = mem.objects.borrow();
+        assert!(objects.contains_key(&key("profile/card.jsonld")));
+        assert!(!objects.contains_key(&key("profile/card")));
+    }
+
+    /// N1: the case ensure-row was added for. A Legacy pod (objects stored, no
+    /// row) is recorded NULL BEFORE it is emptied, so emptying it cannot turn
+    /// it into "no row, nothing stored".
+    #[test]
+    fn settling_before_a_delete_records_a_populated_legacy_pod_as_null() {
+        let mem = Mem::default();
+        mem.objects
+            .borrow_mut()
+            .insert(key("profile/card"), (b"x".to_vec(), "text/html".into()));
+        assert_eq!(block_on(settle_layout(&mem, PK)).unwrap(), Layout::Legacy);
+        assert_eq!(*mem.row.borrow(), Some(None));
+        mem.objects.borrow_mut().clear(); // the owner empties the pod
+        assert_eq!(run(&mem).unwrap(), Layout::Legacy);
+        assert!(mem.objects.borrow().contains_key(&key("profile/card")));
     }
 
     #[test]

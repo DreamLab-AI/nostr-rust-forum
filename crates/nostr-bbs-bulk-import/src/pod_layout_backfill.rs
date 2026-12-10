@@ -27,34 +27,37 @@ pub struct Found {
     pub not_lower_case: BTreeSet<String>,
 }
 
-/// Collect the pod keys named by `pods/<64 hex>/…` (or `pods/<64 hex>`) anywhere
-/// in a line of `listing`, whatever else the line carries (sizes, dates, an
-/// `s3://bucket/` or URL prefix). Anything else is ignored.
+/// Collect the pod key of each listed object: the `pods/<64 hex>` that STARTS the
+/// object key. The first `pods/` on a line that begins a path component is the
+/// object key's start (after any listing columns such as sizes and dates, or an
+/// `s3://bucket/` or URL prefix); a later `pods/` is part of the member's own
+/// path (`pods/<A>/public/pods/<B>/note` is a document of A, not a pod of B) and
+/// is never read.
 pub fn pod_keys_from_listing(listing: &str) -> Found {
     let mut found = Found::default();
     for line in listing.lines() {
         let bytes = line.as_bytes();
-        for (at, _) in line.match_indices("pods/") {
+        let Some(at) = line.match_indices("pods/").map(|(i, _)| i).find(|&i| {
             // `pods/` must start a path component: `mypods/<hex>` is not a pod.
-            if at > 0 && !matches!(bytes[at - 1], b'/' | b' ' | b'\t' | b'"' | b'\'') {
-                continue;
-            }
-            let start = at + "pods/".len();
-            let Some(pk) = line.get(start..start + 64) else {
-                continue;
-            };
-            if !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            // Exactly 64 characters: a `/` or the end of the line follows.
-            if !matches!(bytes.get(start + 64), None | Some(b'/')) {
-                continue;
-            }
-            if pk.bytes().any(|b| b.is_ascii_uppercase()) {
-                found.not_lower_case.insert(pk.to_string());
-            } else {
-                found.keys.insert(pk.to_string());
-            }
+            i == 0 || matches!(bytes[i - 1], b'/' | b' ' | b'\t' | b'"' | b'\'')
+        }) else {
+            continue;
+        };
+        let start = at + "pods/".len();
+        let Some(pk) = line.get(start..start + 64) else {
+            continue;
+        };
+        if !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        // Exactly 64 characters: a `/` or the end of the line follows.
+        if !matches!(bytes.get(start + 64), None | Some(b'/')) {
+            continue;
+        }
+        if pk.bytes().any(|b| b.is_ascii_uppercase()) {
+            found.not_lower_case.insert(pk.to_string());
+        } else {
+            found.keys.insert(pk.to_string());
         }
     }
     found
@@ -101,6 +104,14 @@ mod tests {
         let f = pod_keys_from_listing(&listing);
         assert_eq!(f.keys, BTreeSet::from([A.to_string(), B.to_string()]));
         assert!(f.not_lower_case.is_empty());
+    }
+
+    #[test]
+    fn a_nested_pods_path_is_a_document_of_the_outer_pod_only() {
+        let f = pod_keys_from_listing(&format!(
+            "pods/{A}/public/pods/{B}/note\n12 2026-01-01 pods/{A}/x/pods/{B}/\ns3://bkt/pods/{A}/pods/{B}/y\n"
+        ));
+        assert_eq!(f.keys, BTreeSet::from([A.to_string()]));
     }
 
     #[test]
