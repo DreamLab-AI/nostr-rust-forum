@@ -414,7 +414,8 @@ impl JoinFlow {
             let message = reply.refusal().describe();
             return self.stop(JoinStage::Lost, message);
         }
-        match assess_card(&reply, &self.me) {
+        let card_url = StratumUrl::for_path(&self.node, &self.card_path());
+        match assess_card(&reply, &self.me, card_url.as_str()) {
             Card::Missing => {
                 let planned = self.plan_write(Step::WriteCard);
                 self.send(planned)
@@ -534,23 +535,25 @@ enum Card {
     Missing,
     /// A card naming this key as owner.
     Ours,
-    /// Anything else: not text/turtle, too large, or naming someone else.
+    /// Anything else: not exactly `application/ld+json`, too large, or not
+    /// naming this key as its owner.
     NotOurs,
 }
 
-fn assess_card(reply: &Reply, owner: &DidNostr) -> Card {
+fn assess_card(reply: &Reply, owner: &DidNostr, card_url: &str) -> Card {
     if reply.status == 404 {
         return Card::Missing;
     }
-    let essence = reply
+    // The gate publishes a card only with exactly this type, so a reply with
+    // a parameter (`; charset=utf-8`) is "not published", not "ours".
+    let published = reply
         .content_type
         .as_deref()
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .unwrap_or_default();
-    let ours = essence.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE)
+        .is_some_and(|value| value.eq_ignore_ascii_case(PROFILE_CONTENT_TYPE));
+    let ours = published
         && reply.body.len() <= PROFILE_MAX_BYTES
-        && (reply.body == profile_card(owner).as_bytes() || card_names_owner(&reply.body, owner));
+        && (reply.body == profile_card(owner).as_bytes()
+            || card_names_owner(&reply.body, owner, Some(card_url)));
     if ours {
         Card::Ours
     } else {
@@ -604,11 +607,15 @@ mod tests {
         })
     }
 
-    fn turtle(status: u16, body: &[u8]) -> Result<Reply, Failure> {
+    fn card_reply(status: u16, body: &[u8]) -> Result<Reply, Failure> {
+        typed(status, body, PROFILE_CONTENT_TYPE)
+    }
+
+    fn typed(status: u16, body: &[u8], content_type: &str) -> Result<Reply, Failure> {
         Ok(Reply {
             status,
             body: body.to_vec(),
-            content_type: Some("text/turtle".into()),
+            content_type: Some(content_type.into()),
             ..Reply::default()
         })
     }
@@ -745,7 +752,10 @@ mod tests {
         let next = flow.on_reply(Step::Operation, membership(ME, "provisioned"));
         assert_eq!(step(&next), Step::ReadCard);
         // An existing standard card and rules go straight to confirmation.
-        let next = flow.on_reply(Step::ReadCard, turtle(200, profile_card(&me()).as_bytes()));
+        let next = flow.on_reply(
+            Step::ReadCard,
+            card_reply(200, profile_card(&me()).as_bytes()),
+        );
         assert_eq!(step(&next), Step::ReadAcl);
         let next = flow.on_reply(Step::ReadAcl, ok(200, profile_acl(&me()).as_bytes()));
         assert_eq!(step(&next), Step::Confirm);
@@ -859,7 +869,10 @@ mod tests {
         let _ = flow.on_reply(Step::ReadCard, ok(404, b""));
         let next = flow.on_reply(Step::WriteCard, ok(412, b""));
         assert_eq!(step(&next), Step::ReadCard);
-        let next = flow.on_reply(Step::ReadCard, turtle(200, profile_card(&me()).as_bytes()));
+        let next = flow.on_reply(
+            Step::ReadCard,
+            card_reply(200, profile_card(&me()).as_bytes()),
+        );
         assert_eq!(step(&next), Step::ReadAcl);
         let _ = flow.on_reply(Step::ReadAcl, ok(404, b""));
         let next = flow.on_reply(Step::WriteAcl, ok(412, b""));
@@ -893,11 +906,80 @@ mod tests {
         let other = DidNostr::from_hex(OTHER).expect("valid");
         let (mut flow, _) = start(true);
         let _ = flow.on_reply(Step::Operation, membership(ME, "provisioned"));
-        let next = flow.on_reply(Step::ReadCard, turtle(200, profile_card(&other).as_bytes()));
+        let next = flow.on_reply(
+            Step::ReadCard,
+            card_reply(200, profile_card(&other).as_bytes()),
+        );
         assert_eq!(
             step(&next),
             Step::Confirm,
             "no write over a card that is not ours"
+        );
+    }
+
+    /// Drives a join to the card read and returns what the flow does with
+    /// `reply`.
+    fn after_card_read(reply: Result<Reply, Failure>) -> Step {
+        let (mut flow, _) = start(true);
+        let _ = flow.on_reply(Step::Operation, membership(ME, "provisioned"));
+        step(&flow.on_reply(Step::ReadCard, reply))
+    }
+
+    #[test]
+    fn a_published_card_naming_the_owner_is_accepted() {
+        // The standard card, and a reformatted one the rule still accepts.
+        assert_eq!(
+            after_card_read(card_reply(200, profile_card(&me()).as_bytes())),
+            Step::ReadAcl
+        );
+        let reformatted = format!(
+            "{{\"@context\":{{\"foaf\":\"http://xmlns.com/foaf/0.1/\",\"owl\":\"http://www.w3.org/2002/07/owl#\"}},\"@id\":\"#me\",\"@type\":\"foaf:Person\",\"owl:sameAs\":{{\"@id\":\"did:nostr:{ME}\"}}}}"
+        );
+        assert_eq!(
+            after_card_read(card_reply(200, reformatted.as_bytes())),
+            Step::ReadAcl
+        );
+    }
+
+    #[test]
+    fn a_card_naming_someone_else_is_refused_even_if_reformatted() {
+        let other = format!(
+            "{{\"@context\":{{\"foaf\":\"http://xmlns.com/foaf/0.1/\",\"owl\":\"http://www.w3.org/2002/07/owl#\"}},\"@id\":\"#me\",\"@type\":\"foaf:Person\",\"owl:sameAs\":{{\"@id\":\"did:nostr:{OTHER}\"}}}}"
+        );
+        assert_eq!(
+            after_card_read(card_reply(200, other.as_bytes())),
+            Step::Confirm
+        );
+    }
+
+    #[test]
+    fn a_card_with_a_parameter_on_its_type_is_not_published() {
+        let body = profile_card(&me());
+        for content_type in [
+            "application/ld+json; charset=utf-8",
+            "application/ld+json;profile=x",
+            "text/turtle",
+            "application/json",
+        ] {
+            assert_eq!(
+                after_card_read(typed(200, body.as_bytes(), content_type)),
+                Step::Confirm,
+                "{content_type}"
+            );
+        }
+        // No type at all is not published either.
+        assert_eq!(after_card_read(ok(200, body.as_bytes())), Step::Confirm);
+    }
+
+    #[test]
+    fn the_card_type_is_matched_without_regard_to_case() {
+        assert_eq!(
+            after_card_read(typed(
+                200,
+                profile_card(&me()).as_bytes(),
+                "Application/LD+JSON"
+            )),
+            Step::ReadAcl
         );
     }
 
@@ -910,7 +992,10 @@ mod tests {
         ] {
             let (mut flow, _) = start(true);
             let _ = flow.on_reply(Step::Operation, membership(ME, "provisioned"));
-            let _ = flow.on_reply(Step::ReadCard, turtle(200, profile_card(&me()).as_bytes()));
+            let _ = flow.on_reply(
+                Step::ReadCard,
+                card_reply(200, profile_card(&me()).as_bytes()),
+            );
             let _ = flow.on_reply(Step::ReadAcl, ok(200, profile_acl(&me()).as_bytes()));
             let next = flow.on_reply(Step::Confirm, answer);
             assert_eq!(stopped(&next).0, JoinStage::Lost);
