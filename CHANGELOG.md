@@ -31,7 +31,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   it cannot create a second R2 namespace, quota row and `did:nostr:` identity for the same member.
 - A pod's objects are written create-only during provisioning (an existing object is never replaced), and the root
   container marker is written last.
-
 - **Stratum client: `stratum-node-core` `=0.1.0-alpha.16` (profile card is JSON-LD).** `nostr-bbs-client-core` moves
   its exact pin from alpha.14 and reads and writes the member's Stratum card at `profile/card.jsonld`
   (`application/ld+json`, WebID `…/profile/card.jsonld#me`) with the ACL at `profile/card.jsonld.acl`, through the

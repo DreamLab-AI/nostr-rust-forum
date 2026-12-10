@@ -8,8 +8,7 @@
 
 use nostr_bbs_core::d1_helpers::js_str;
 use nostr_bbs_core::pod_layout::{
-    card_document_url as _card_document_url, parse_stored_layout, Layout, StoredLayout,
-    SELECT_PROFILE_LAYOUT_SQL,
+    parse_stored_layout, Layout, StoredLayout, SELECT_PROFILE_LAYOUT_SQL,
 };
 use worker::*;
 
@@ -191,7 +190,11 @@ mod tests {
         );
         // The card URL helper agrees for both layouts.
         assert_eq!(
-            _card_document_url("https://pods.example.com/", &pubkey, Layout::Legacy),
+            nostr_bbs_core::pod_layout::card_document_url(
+                "https://pods.example.com/",
+                &pubkey,
+                Layout::Legacy
+            ),
             format!("https://pods.example.com/pods/{pubkey}/profile/card")
         );
     }
