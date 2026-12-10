@@ -6,6 +6,32 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.22] — 2026-12-10
+
+### Changed
+
+- **Behaviour change: the NIP-98 verifier refuses a pubkey that is not 64 lower-case hex characters.**
+  `nip98::verify_token_full`, and therefore `verify_token` and `verify_nip98_with_replay`, now return
+  `Nip98Error::InvalidPubkey` for an upper-case or mixed-case pubkey, even when the event id and signature are valid for
+  that spelling. NIP-01 fixes the spelling, and consumers compare verified pubkeys as strings (pod names, ACL agents,
+  quota rows), so a second spelling of one key was a second identity. The error message is now "invalid pubkey:
+  expected 64 lower-case hex chars". A signer that emits lower-case hex, as `NostrEvent` builders in this crate do, is
+  unaffected.
+
+### Added
+
+- `nip98::is_canonical_pubkey(&str) -> bool`: true for exactly 64 lower-case hex characters. Callers that take a pod or
+  account key from a path or body can use it to refuse any other spelling.
+- `pod_layout` (feature `did`): the pure parts of a pod's recorded WebID layout: `Layout` (re-exported from
+  `solid-pod-rs`), the stored-value parser `parse_stored_layout` with `UnknownLayout`, `webid_for` and
+  `card_document_url`, and the SQL text for the `quota_usage.profile_layout` column. `NULL` or no row is the legacy
+  `profile/card` layout, `jsonld` is `profile/card.jsonld`, and anything else is an error, never read as legacy.
+- A test that `render_did_document_tier3` names whichever WebID it is given for either layout (no code change).
+
+### Dependencies
+
+- `solid-pod-rs` 0.5.0-alpha.24 to 0.5.0-alpha.27 (caret requirement, optional, feature `did`).
+
 ## [1.0.0-beta.21] — 2026-12-09
 
 ### Changed

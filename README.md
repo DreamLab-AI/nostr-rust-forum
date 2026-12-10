@@ -137,17 +137,17 @@ The implemented `forum` profile uses the existing channel dialect. Consult [depl
 
 ## Working status
 
-**Checked 23 November 2026 against main `4a73a7a`; library versions updated 9 December 2026 for 1.0.0-beta.21.** The
-four published library crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) are at **1.0.0-beta.21** on
-crates.io, released together on 9 December. The newest kit tag is `v1.0.0-beta.21-rc.3` (`fd31193`); the workers and the
+**Checked 23 November 2026 against main `4a73a7a`; library versions updated 10 December 2026 for 1.0.0-beta.22.** The
+four published library crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) are at **1.0.0-beta.22** on
+crates.io, released together on 10 December. The newest kit tag is `v1.0.0-beta.21-rc.3` (`fd31193`); the workers and the
 forum and BBS clients are not published and are built from source at a kit commit, and the other crates keep their own
 manifest versions. The upgrade branch `feat/upgrade-phase-0-1` merged at `a80c572` (16 November); its NIP-17 overlay and
 NIP-171 zone key plane ship switched off (see below).
 
-Between 1.0.0-beta.20 and 1.0.0-beta.21, main added relay NIP-09 tombstones and a member deletion gate, incremental
+Between 1.0.0-beta.20 and 1.0.0-beta.22, main added relay NIP-09 tombstones and a member deletion gate, incremental
 deleter-scoped deletion sync in the client, per-identity zone keys, drafts and bookmarks, and cold deep links that
 report "not found" only after an authenticated relay answer and, in an encrypted zone, after the zone keys arrive. The
-[changelog](CHANGELOG.md) `[1.0.0-beta.21]` section lists them with the rest of that release; open follow-ups are in
+[changelog](CHANGELOG.md) `[1.0.0-beta.21]` and `[1.0.0-beta.22]` sections list them with the rest of those releases; open follow-ups are in
 [known findings](docs/security/known-findings.md). The operator has exercised the encrypted-zone cold link live on a
 deployment of `fd31193`; the rest of that work has not been re-verified live for this page. The [decision
 ledger](docs/adr/README.md) records decisions, implementation and activation on independent axes.

@@ -211,12 +211,12 @@ wasm-bindgen-test = "0.3"
 solid-pod-rs = { version = "0.5.0-alpha.27", default-features = false, features = ["core"] }
 
 # Internal crates (workspace path deps). core, config, mesh and rate-limit are
-# published to crates.io together at 1.0.0-beta.21; ascii is published too.
+# published to crates.io together at 1.0.0-beta.22; ascii is published too.
 # Each `version` is that crate's own manifest version.
-nostr-bbs-core = { path = "crates/nostr-bbs-core", version = "1.0.0-beta.21" }
-nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.21" }
-nostr-bbs-mesh = { path = "crates/nostr-bbs-mesh", version = "1.0.0-beta.21" }
-nostr-bbs-rate-limit = { path = "crates/nostr-bbs-rate-limit", version = "1.0.0-beta.21" }
+nostr-bbs-core = { path = "crates/nostr-bbs-core", version = "1.0.0-beta.22" }
+nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.22" }
+nostr-bbs-mesh = { path = "crates/nostr-bbs-mesh", version = "1.0.0-beta.22" }
+nostr-bbs-rate-limit = { path = "crates/nostr-bbs-rate-limit", version = "1.0.0-beta.22" }
 nostr-bbs-jev = { path = "crates/nostr-bbs-jev", version = "1.0.0-beta.16" }
 nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.12" }
 nostr-bbs-poker = { path = "crates/nostr-bbs-poker", version = "1.0.0-beta.15" }
