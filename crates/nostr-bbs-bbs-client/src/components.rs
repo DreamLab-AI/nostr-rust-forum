@@ -56,6 +56,53 @@ pub fn BbsToastBar() -> impl IntoView {
     }
 }
 
+/// A member's WebID, resolved from their pod's DID document so it follows the
+/// layout recorded for that pod (never guessed from the public key). Shows
+/// `…` while loading and `unavailable` if the pod cannot say.
+#[component]
+pub fn WebIdRow(
+    /// Pod API base URL.
+    #[prop(into)]
+    pod_api: String,
+    /// Member's hex public key.
+    #[prop(into)]
+    pubkey: String,
+    /// Text before the WebID.
+    #[prop(into)]
+    prefix: String,
+) -> impl IntoView {
+    let webid = RwSignal::new(Option::<Result<String, String>>::None);
+    // The fetch is wasm-only; a native build (tests) never resolves one.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (pod_api, pubkey) = (pod_api.clone(), pubkey.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = crate::pod::fetch_webid(&pod_api, &pubkey).await;
+            let _ = webid.try_set(Some(r));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (&pod_api, &pubkey);
+        webid.set(Some(Err("no fetch outside the browser".into())));
+    }
+    view! {
+        <div class="tui-row-between">
+            <span>
+                <strong>{prefix}</strong>
+                {move || match webid.get() {
+                    None => "…".to_string(),
+                    Some(Ok(w)) => w,
+                    Some(Err(_)) => "unavailable".to_string(),
+                }}
+            </span>
+            {move || webid.get().and_then(|r| r.ok()).map(|w| view! {
+                <CopyKeyBtn full=w label="copy WebID" />
+            })}
+        </div>
+    }
+}
+
 /// Click-to-copy button for a public key / npub / address.
 #[component]
 pub fn CopyKeyBtn(

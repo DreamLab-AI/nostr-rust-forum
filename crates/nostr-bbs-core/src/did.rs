@@ -414,6 +414,28 @@ mod tests {
         assert!(types.contains(&"NostrRelay"));
     }
 
+    /// The renderer takes the WebID as given: the caller passes the one that
+    /// matches the pod's recorded layout. Both layouts render, and neither is
+    /// rewritten into the other.
+    #[test]
+    fn tier3_names_the_webid_it_is_given_for_either_layout() {
+        let pk = NostrPubkey::from_hex(PK_HEX).unwrap();
+        let pod = "https://pods.example.com/pods/0000/";
+        for webid in [
+            "https://pods.example.com/pods/0000/profile/card#me",
+            "https://pods.example.com/pods/0000/profile/card.jsonld#me",
+        ] {
+            let doc = render_did_document_tier3(&pk, Some(webid), pod, None, None, None);
+            assert_eq!(doc["alsoKnownAs"][0], webid);
+            let svc = doc["service"].as_array().unwrap();
+            let webid_svc = svc
+                .iter()
+                .find(|s| s["type"] == "SolidWebID")
+                .expect("SolidWebID service");
+            assert_eq!(webid_svc["serviceEndpoint"], webid);
+        }
+    }
+
     #[test]
     fn tier3_without_relay_omits_it() {
         let pk = NostrPubkey::from_hex(PK_HEX).unwrap();

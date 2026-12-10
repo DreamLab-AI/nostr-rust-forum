@@ -53,6 +53,8 @@ pub mod did;
 pub mod feature_gate;
 pub mod governance;
 pub mod kanban;
+#[cfg(feature = "did")]
+pub mod pod_layout;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_bridge;
 pub mod whitelist_sql;

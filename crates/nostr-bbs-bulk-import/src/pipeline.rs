@@ -1268,6 +1268,45 @@ pub struct UploadReport {
     pub warnings: Vec<String>,
 }
 
+/// `quota.sql`: the archivist's pod accounting, then a `NULL`-layout
+/// `quota_usage` row for every imported member key.
+///
+/// A row with a `NULL` `profile_layout` records the key as a member whose pod
+/// uses the original profile card (`profile/card`, WebID `…/profile/card#me`).
+/// The statement is `ON CONFLICT DO NOTHING`, so it never changes a row that
+/// already exists. `limit_bytes` (the deployment's `POD_QUOTA_MB`) is bound into
+/// each new row, as the pod worker does when it creates one. Keys that are not 64 lower-case hex characters are skipped:
+/// a pod key has one spelling.
+fn quota_sql(
+    archivist_pk: &str,
+    pod_bytes: u64,
+    members: &BTreeSet<String>,
+    now: u64,
+    limit_bytes: u64,
+) -> String {
+    let mut sql = format!(
+        "-- Auth database (REPLAY_DB): account the bulk-uploaded objects to the archivist's pod.\n\
+         INSERT INTO quota_usage (pubkey, used_bytes, updated_at) VALUES ({pk}, {pod_bytes}, {now}) \
+         ON CONFLICT (pubkey) DO UPDATE SET used_bytes = MAX(quota_usage.used_bytes, excluded.used_bytes), updated_at = excluded.updated_at;\n",
+        pk = sql_text(archivist_pk),
+    );
+    sql.push_str(
+        "-- Every imported member is a known key whose profile card layout is NULL (the original\n\
+         -- `profile/card`). Existing rows are left exactly as they are.\n",
+    );
+    for pk in members.iter().filter(|pk| {
+        pk.as_str() != archivist_pk
+            && pk.len() == 64
+            && pk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        sql.push_str(&format!(
+            "INSERT INTO quota_usage (pubkey, limit_bytes, updated_at) VALUES ({pk}, {limit_bytes}, {now}) ON CONFLICT (pubkey) DO NOTHING;\n",
+            pk = sql_text(pk),
+        ));
+    }
+    sql
+}
+
 /// Write `upload/` (see `docs/bulk-import/DESIGN.md` §10).
 pub fn upload_plan(
     work: &Work,
@@ -1378,13 +1417,21 @@ pub fn upload_plan(
         report.r2_copy += 1;
     }
     fsutil::write_private_atomic(&dir.join("r2-copy.jsonl"), copy.as_bytes())?;
-    let quota = format!(
-        "-- Auth database (REPLAY_DB): account the bulk-uploaded objects to the archivist's pod.\n\
-         INSERT INTO quota_usage (pubkey, used_bytes, updated_at) VALUES ({pk}, {b}, {now}) \
-         ON CONFLICT (pubkey) DO UPDATE SET used_bytes = MAX(quota_usage.used_bytes, excluded.used_bytes), updated_at = excluded.updated_at;\n",
-        pk = sql_text(&archivist.pk),
-        b = report.pod_bytes,
-        now = fsutil::now()
+    // Every imported member key, so the new stack knows each of them as an
+    // existing member and a first provision never reads "no row, nothing
+    // stored" as a brand-new pod (which would give them the JSON-LD profile
+    // card and a different WebID from the one the old stack served).
+    let members: BTreeSet<String> = {
+        let mut stmt = c.prepare("SELECT pubkey FROM whitelist")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<BTreeSet<_>, _>>()?
+    };
+    let quota = quota_sql(
+        &archivist.pk,
+        report.pod_bytes,
+        &members,
+        fsutil::now(),
+        pod_quota_mb * 1_048_576,
     );
     fsutil::write_private_atomic(&dir.join("quota.sql"), quota.as_bytes())?;
     if report.pod_bytes > pod_quota_mb * 1_048_576 {
@@ -1472,8 +1519,12 @@ Nothing here has been run. The tool never runs a remote command.
    installs the v3 tag trigger, `channel_zones`, `admin_log` and the rest.
 3. `wrangler d1 execute <new db> --remote --file data-NNNN.sql` for every chunk, in order.
 4. Upload the objects and copy the old-bucket objects (`commands.sh` steps 3 and 3b), then run
-   `quota.sql` on the auth database. Sign in
-   once as the archivist on the new stack so its pod is provisioned.
+   `quota.sql` on the auth database: besides the archivist's accounting it records every imported
+   member as a known key with a `NULL` profile layout (the original `profile/card`), so that no
+   member's first provision on the new stack is read as a brand-new pod and given the JSON-LD
+   card. **Before any member signs in on the new stack, also run the pod-prefix backfill
+   (`docs/runbooks/profile-layout-rollout.md`) for the members of the OLD stack that this import does
+   not carry.** Sign in once as the archivist on the new stack so its pod is provisioned.
 5. Check: event and tag counts on the new D1 match `nostr-bbs-import upload-rehearse`; open a
    sealed topic as a member and read it.
 6. Cutover: one revertable website commit points the forum at the new stack. Freeze the old stack
@@ -1791,6 +1842,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quota_sql_records_every_member_as_a_null_layout_row_and_never_changes_one() {
+        let arch = "aa".repeat(32);
+        let m1 = "bb".repeat(32);
+        let upper = "CC".repeat(32);
+        let members = BTreeSet::from([arch.clone(), m1.clone(), upper.clone(), "short".into()]);
+        let sql = quota_sql(&arch, 123, &members, 9, 10_485_760);
+
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE quota_usage (pubkey TEXT PRIMARY KEY, \
+             limit_bytes INTEGER NOT NULL DEFAULT 52428800, used_bytes INTEGER NOT NULL DEFAULT 0, \
+             updated_at INTEGER NOT NULL, limit_explicit INTEGER NOT NULL DEFAULT 0, profile_layout TEXT);\
+             INSERT INTO quota_usage (pubkey, used_bytes, updated_at, profile_layout) VALUES ('dd', 5, 1, 'jsonld');",
+        )
+        .unwrap();
+        c.execute_batch(&sql).unwrap();
+        c.execute_batch(&sql).unwrap();
+        let rows: Vec<(String, i64, Option<String>)> = c
+            .prepare("SELECT pubkey, used_bytes, profile_layout FROM quota_usage ORDER BY pubkey")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let member_limit: i64 = c
+            .query_row(
+                "SELECT limit_bytes FROM quota_usage WHERE pubkey = ?1",
+                [&m1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(member_limit, 10_485_760, "the deployment default is bound");
+        assert_eq!(
+            rows,
+            vec![
+                (arch, 123, None),
+                (m1, 0, None),
+                ("dd".to_string(), 5, Some("jsonld".to_string())),
+            ],
+            "archivist accounted; each member a NULL-layout row; the upper-case and malformed keys skipped; an existing row untouched"
+        );
+    }
+
+    #[test]
     fn pod_object_keys_keep_only_safe_object_paths() {
         let pk = "ab".repeat(32);
         let text = format!(
@@ -1801,7 +1896,8 @@ mod tests {
              https://old.example/pods/{pk}/media/public/ \
              https://old.example/pods/{pk}/media/public/x.meta \
              https://old.example/pods/NOTHEX/media/public/y.webp \
-             https://old.example/pods/{pk}/profile/card"
+             https://old.example/pods/{pk}/profile/card \
+             https://old.example/pods/{pk}/profile/card.jsonld"
         );
         let keys: Vec<String> = pod_object_keys(&text).into_iter().collect();
         assert_eq!(

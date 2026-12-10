@@ -171,7 +171,7 @@ nostr-bbs-import upload-rehearse --work W --d1 D1 --fresh-d1 FRESH   # FRESH: mi
 the relay trigger rebuilds, and no `settings`), `r2-objects.jsonl` (the import's own objects),
 `r2-copy.jsonl` (objects in the OLD bucket that kept events link, such as existing threads and
 profile pictures, copied bucket to bucket at the identical key; found by scanning the plaintext,
-including the pre-purge scan `seal-prep` saved), `quota.sql` (auth database), `commands.sh` and
+including the pre-purge scan `seal-prep` saved), `quota.sql` (auth database: the archivist's accounting, and a `NULL` profile-layout row for every imported member), `commands.sh` and
 `RUNBOOK.md`. The rehearsal applies the dump twice to a fresh D1 and compares
 every table.
 
@@ -204,7 +204,7 @@ Figures from Cloudflare's published pricing as read on 2026-11-24
 | D1 limits | one `wrangler d1 execute --file` per chunk | chunks hold at most 2,000 statements; sealed events are capped at 40,000 bytes so every one fits |
 | R2 storage | optimised images + thumbnails + search shards | 10 GB-month included, then $0.015/GB-month; egress free |
 | R2 Class A | one PUT per object in `r2-objects.jsonl` | 1M/month included, then $4.50/M |
-| Pod quota | all imported images sit in the archivist's pod | `POD_QUOTA_MB` (default 50 MiB per pod). `upload-plan --pod-quota-mb` warns when the archivist pod needs more: raise the variable or set the archivist's limit with the admin `/.quota` call before uploading |
+| Pod quota | all imported images sit in the archivist's pod | `POD_QUOTA_MB` (default 50 MiB per pod). `upload-plan --pod-quota-mb` warns when the archivist pod needs more (and binds that limit into the member rows `quota.sql` records): raise the variable or set the archivist's limit with the admin `/.quota` call before uploading |
 
 ## Writing an adapter
 

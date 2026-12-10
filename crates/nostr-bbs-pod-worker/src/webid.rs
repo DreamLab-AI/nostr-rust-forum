@@ -15,7 +15,8 @@
 // URL builders from here rather than depending on solid-pod-rs directly.
 #[allow(unused_imports)]
 pub use solid_pod_rs::webid::{
-    generate_webid_html, pod_git_clone_url, pod_root_url, webid_document_url, webid_url,
+    generate_webid_html, generate_webid_jsonld_string, pod_git_clone_url, pod_root_url,
+    validate_webid_jsonld, webid_document_url, webid_url,
 };
 
 #[cfg(test)]

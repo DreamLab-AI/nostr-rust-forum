@@ -22,6 +22,9 @@ mod deposit_address;
 mod did;
 mod expiry;
 mod git;
+#[cfg(test)]
+mod golden_tests;
+mod layout;
 mod media_types;
 mod notifications;
 mod patch;
@@ -584,11 +587,19 @@ async fn rl_nostr_json(kv: &worker::kv::KvStore, ip: &str) -> bool {
 /// Delegates to `crate::did::render_did_document_tier3`, which calls through
 /// to the canonical `solid_pod_rs::did_nostr_types` module (upstream since
 /// v0.4.0-alpha.8).
-fn build_did_nostr_document(pubkey_hex: &str, pod_base: &str) -> serde_json::Value {
+///
+/// `layout` is the pod's RECORDED layout ([`layout::read_layout`]), never a
+/// guess from which files exist: a Legacy pod's WebID is `…/profile/card#me`
+/// for ever, a JSON-LD pod's is `…/profile/card.jsonld#me`.
+fn build_did_nostr_document(
+    pubkey_hex: &str,
+    pod_base: &str,
+    pod_layout: nostr_bbs_core::pod_layout::Layout,
+) -> serde_json::Value {
     match did::NostrPubkey::from_hex(pubkey_hex) {
         Ok(pk) => {
             let pod_url = format!("{pod_base}/pods/{pubkey_hex}/");
-            let webid_url = format!("{pod_url}profile/card#me");
+            let webid_url = nostr_bbs_core::pod_layout::webid_for(pod_base, pubkey_hex, pod_layout);
             did::render_did_document_tier3(
                 &pk,
                 Some(&webid_url),
@@ -599,6 +610,78 @@ fn build_did_nostr_document(pubkey_hex: &str, pod_base: &str) -> serde_json::Val
             )
         }
         Err(_) => serde_json::json!({ "error": "invalid pubkey" }),
+    }
+}
+
+/// The one spelling a pod's key is stored under: lower-case hex.
+fn canonical_pod_key(key: &str) -> String {
+    key.to_ascii_lowercase()
+}
+
+/// The 503 answer when a pod's recorded layout cannot be read or is not a
+/// value this build knows. Never answered as Legacy: that would print the
+/// wrong WebID for a JSON-LD pod during an outage.
+fn layout_unavailable(env: &Env, err: &Error) -> Result<Response> {
+    console_error!("[pod] profile layout unavailable: {err}");
+    json_error_with_reason(
+        env,
+        "pod profile layout unavailable, retry shortly",
+        503,
+        Some("layout_unavailable"),
+    )
+}
+
+/// A JSON-LD pod's WebID card is `profile/card.jsonld`; `profile/card` is the
+/// original layout's WebID document, and a second card in the other layout
+/// would be a second live WebID document for one pod. Refuse (409) to create
+/// or change it on a pod whose RECORDED layout is JSON-LD. A Legacy pod, and
+/// every other path, is untouched; a layout that cannot be read is a 503, never
+/// a guess. `Some` is the response to answer with.
+async fn refuse_legacy_card_on_jsonld_pod(
+    env: &Env,
+    db: &D1Database,
+    owner_pubkey: &str,
+    path: &str,
+) -> Result<Option<Response>> {
+    if path != "/profile/card" {
+        return Ok(None);
+    }
+    match layout::read_layout(db, owner_pubkey).await {
+        Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => Ok(None),
+        Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => json_error(
+            env,
+            "This pod's WebID card is profile/card.jsonld; profile/card cannot be created or changed",
+            409,
+        )
+        .map(Some),
+        Err(e) => layout_unavailable(env, &e).map(Some),
+    }
+}
+
+/// True for any method that can change a pod's contents.
+fn changes_pod(method: &Method) -> bool {
+    !matches!(method, Method::Get | Method::Head | Method::Options)
+}
+
+/// Make sure the key has a `quota_usage` row before an authorised write or
+/// delete touches its pod. A Legacy pod that never took a write has no row; if
+/// its owner then deleted everything, "no row, nothing stored" is exactly what
+/// provisioning reads as a brand-new pod, and the key would come back with a
+/// JSON-LD card and a different WebID. The row is settled by the rule
+/// provisioning uses ([`provision::settle_layout`]): objects stored means `NULL`
+/// (Legacy) while the pod still has them, nothing stored means `jsonld`, so a
+/// new member's first write does not fix them as Legacy. Never changes an
+/// existing row. `Some` is the 503 to answer with:
+/// the write does not happen if the row cannot be ensured.
+async fn ensure_row_before_change(
+    env: &Env,
+    bucket: &Bucket,
+    db: &D1Database,
+    owner_pubkey: &str,
+) -> Result<Option<Response>> {
+    match provision::settle_layout_cf(bucket, db, owner_pubkey, quota::default_quota(env)).await {
+        Ok(_) => Ok(None),
+        Err(e) => layout_unavailable(env, &e).map(Some),
     }
 }
 
@@ -966,9 +1049,19 @@ async fn fetch_inner(
             .map(|(_, v)| v.to_string())
             .unwrap_or_default();
         if let Some(pk) = remote_storage::parse_webfinger_resource(&resource) {
+            // One spelling per identity: an upper-case lookup answers with the
+            // lower-case DID, WebID and links, never a second spelling.
+            let pk = canonical_pod_key(&pk);
             let host = url.host_str().unwrap_or("example.test");
             let pod_base = format!("https://{host}");
-            let body = remote_storage::webfinger_response(&pk, host, &pod_base);
+            let pod_layout = match env.d1("REPLAY_DB") {
+                Ok(db) => match layout::read_layout(&db, &pk).await {
+                    Ok(l) => l,
+                    Err(e) => return layout_unavailable(&env, &e),
+                },
+                Err(e) => return layout_unavailable(&env, &Error::RustError(e.to_string())),
+            };
+            let body = remote_storage::webfinger_response(&pk, host, &pod_base, pod_layout);
             let json_str =
                 serde_json::to_string(&body).map_err(|e| Error::RustError(e.to_string()))?;
             let cors = cors_headers(&env);
@@ -1053,9 +1146,20 @@ async fn fetch_inner(
         if let Some(pk) = rest.strip_suffix(".json") {
             // Validate: must be exactly 64 lowercase hex chars
             if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // One spelling per identity: an upper-case lookup is answered
+                // with the lower-case DID and WebID, never a second spelling.
+                let pk = canonical_pod_key(pk);
+                let pk = pk.as_str();
                 let host = url.host_str().unwrap_or("example.test");
                 let pod_base = format!("https://{host}");
-                let did_doc = build_did_nostr_document(pk, &pod_base);
+                let pod_layout = match env.d1("REPLAY_DB") {
+                    Ok(db) => match layout::read_layout(&db, pk).await {
+                        Ok(l) => l,
+                        Err(e) => return layout_unavailable(&env, &e),
+                    },
+                    Err(e) => return layout_unavailable(&env, &Error::RustError(e.to_string())),
+                };
+                let did_doc = build_did_nostr_document(pk, &pod_base, pod_layout);
                 let json_str =
                     serde_json::to_string(&did_doc).map_err(|e| Error::RustError(e.to_string()))?;
                 let cors = cors_headers(&env);
@@ -1169,13 +1273,17 @@ async fn fetch_inner(
         let body = req.bytes().await.unwrap_or_default();
         let parsed: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|e| Error::RustError(format!("Invalid JSON body: {e}")))?;
-        let name = parsed
+        let typed_name = parsed
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        if !is_valid_worker_pod_name(name) {
+        if !is_valid_worker_pod_name(typed_name) {
             return json_error(&env, "Pod name must be a 64-character Nostr pubkey", 400);
         }
+        // One spelling per pod (see the `/pods/{pubkey}` route): the name is
+        // folded to lower case before it is compared, checked or stored.
+        let name_owned = canonical_pod_key(typed_name);
+        let name = name_owned.as_str();
 
         let auth_header = req.headers().get("Authorization").ok().flatten();
         let request_url = url.to_string();
@@ -1199,15 +1307,27 @@ async fn fetch_inner(
 
         let kv = env.kv("POD_META")?;
         let bucket = env.bucket("PODS")?;
+        let layout_db = env
+            .d1("REPLAY_DB")
+            .map_err(|e| Error::RustError(format!("REPLAY_DB D1 binding missing: {e}")))?;
         if provision::pod_exists(&bucket, name).await {
             return json_error(&env, "Pod already provisioned", 409);
         }
 
         let pod_base = public_pod_base_url(&env, &request_origin(&url));
-        provision::provision_pod(&bucket, &kv, name, &pod_base, None).await?;
+        let pod_layout = provision::provision_pod(
+            &bucket,
+            &layout_db,
+            &kv,
+            name,
+            &pod_base,
+            None,
+            quota::default_quota(&env),
+        )
+        .await?;
 
         let pod_uri = format!("{pod_base}/pods/{name}/");
-        let web_id = format!("{pod_uri}profile/card#me");
+        let web_id = provision::webid_of(&pod_base, name, pod_layout);
         let resp = json_ok(
             &env,
             &serde_json::json!({
@@ -1308,8 +1428,16 @@ async fn fetch_inner(
         return git::git_not_implemented();
     }
 
+    // A pod has ONE spelling, lower-case hex: an upper-case path would name a
+    // second R2 namespace and a second quota row for the same identity, and a
+    // `did:nostr:` agent no ACL, DID document or WebID elsewhere uses. Every
+    // later use of the key (authorisation, R2 keys, layout reads, provisioning,
+    // answers) sees this spelling. The NIP-98 verifier already refuses a token
+    // whose own pubkey is not lower-case, so the two compare equal only for the
+    // owner.
+    let owner_pubkey = canonical_pod_key(owner_pubkey);
+
     // We need owned copies before we borrow `req` mutably for the body
-    let owner_pubkey = owner_pubkey.to_string();
     let resource_path = resource_path.to_string();
     let method = req.method();
     let req_headers = req.headers().clone();
@@ -1457,17 +1585,19 @@ async fn fetch_inner(
             });
 
         let pod_base = public_pod_base_url(&env, &nip98_origin);
-        provision::provision_pod(
+        let pod_layout = provision::provision_pod(
             &bucket,
+            &quota_db,
             &kv,
             &owner_pubkey,
             &pod_base,
             display_name.as_deref(),
+            quota::default_quota(&env),
         )
         .await?;
 
         let pod_url = format!("{pod_base}/pods/{owner_pubkey}/");
-        let webid_url = format!("{pod_url}profile/card#me");
+        let webid_url = provision::webid_of(&pod_base, &owner_pubkey, pod_layout);
         return json_ok(
             &env,
             &serde_json::json!({
@@ -1510,6 +1640,23 @@ async fn fetch_inner(
         let is_owner = req_pk == owner_pubkey;
         if !is_owner && !is_admin_user(&env, &req_pk).await {
             return json_error(&env, "Only the pod owner or an admin can deprovision", 403);
+        }
+
+        // Keep the pod's identity record. A Legacy pod that never took a write
+        // has no `quota_usage` row; without one, the emptied prefix below would
+        // make this key look brand new and a later provision would give it a
+        // JSON-LD card, and so a different WebID. The row (layout `NULL`) keeps it
+        // Legacy; a JSON-LD pod already has its row. Nothing is deleted if this
+        // fails.
+        if let Err(e) = provision::settle_layout_cf(
+            &bucket,
+            &quota_db,
+            &owner_pubkey,
+            quota::default_quota(&env),
+        )
+        .await
+        {
+            return layout_unavailable(&env, &e);
         }
 
         // Prefix-delete every object under `pods/{owner_pubkey}`. Pubkeys are a
@@ -1590,11 +1737,8 @@ async fn fetch_inner(
     let zone_path = zone_media::classify(&resource_path);
     let mut zone_upload: Option<media_types::Upload> = None;
     if let Some(ref zp) = zone_path {
-        // One canonical spelling per zone object: lower-case owner hex (a
-        // mixed-case pubkey would otherwise be a separate R2 namespace).
-        if owner_pubkey.bytes().any(|b| b.is_ascii_uppercase()) {
-            return json_error(&env, "Not found", 404);
-        }
+        // `owner_pubkey` was folded to lower case at the route, so a zone
+        // object has one spelling.
         let gate = ZoneGateInput {
             method: &method,
             owner_pubkey: &owner_pubkey,
@@ -1621,6 +1765,16 @@ async fn fetch_inner(
     // ACL CRUD: paths ending with .acl
     // -----------------------------------------------------------------------
     if is_acl_path(&resource_path) {
+        // An owner's own change to an ACL sidecar ensures the row first too.
+        // (Authorisation of a non-owner is decided inside the handler, so only
+        // the owner, who always passes, is recorded here.)
+        if changes_pod(&method) && requester_pubkey.as_deref() == Some(owner_pubkey.as_str()) {
+            if let Some(resp) =
+                ensure_row_before_change(&env, &bucket, &quota_db, &owner_pubkey).await?
+            {
+                return Ok(resp);
+            }
+        }
         return handle_acl_request(
             &env,
             &bucket,
@@ -1671,6 +1825,17 @@ async fn fetch_inner(
         };
     }
 
+    // Authorised to change the pod: record that its key is known to this
+    // server before anything is written or deleted (see
+    // `ensure_row_before_change`).
+    if changes_pod(&method) {
+        if let Some(resp) =
+            ensure_row_before_change(&env, &bucket, &quota_db, &owner_pubkey).await?
+        {
+            return Ok(resp);
+        }
+    }
+
     // Detect container vs resource
     let is_container_path = container::is_container(&resource_path);
 
@@ -1701,8 +1866,48 @@ async fn fetch_inner(
                 return Ok(resp);
             }
 
+            // JSON-LD WebID card (`profile/card.jsonld`): only a pod whose
+            // RECORDED layout is JSON-LD treats it as the card. Stored bytes
+            // are served as `application/ld+json`; an absent card is 404 and
+            // is never generated. On a Legacy pod the same name is an ordinary
+            // document and falls through to the generic read below.
+            if resource_path == "/profile/card.jsonld" {
+                let pod_layout = match layout::read_layout(&quota_db, &owner_pubkey).await {
+                    Ok(l) => l,
+                    Err(e) => return layout_unavailable(&env, &e),
+                };
+                if pod_layout == nostr_bbs_core::pod_layout::Layout::JsonLd {
+                    let Some(obj) = bucket.get(&r2_key).execute().await? else {
+                        return json_error(&env, "Not found", 404);
+                    };
+                    let body = obj
+                        .body()
+                        .ok_or_else(|| Error::RustError("R2 object has no body".into()))?;
+                    let bytes = body.bytes().await?;
+                    let cors = cors_headers(&env);
+                    let resp = Response::from_bytes(bytes)?.with_headers(cors);
+                    resp.headers()
+                        .set(
+                            "Content-Type",
+                            nostr_bbs_core::pod_layout::Layout::JsonLd.card_content_type(),
+                        )
+                        .ok();
+                    add_ldp_headers(resp.headers(), false, &resource_path);
+                    add_wac_allow(
+                        resp.headers(),
+                        acl_doc.as_ref(),
+                        agent_uri.as_deref(),
+                        &resource_path,
+                    );
+                    add_cache_control(resp.headers(), &resource_path);
+                    return Ok(resp);
+                }
+            }
+
             // WebID profile document (special path): serve from R2 if stored,
-            // otherwise generate dynamically.
+            // otherwise generate dynamically. Generation is for Legacy pods
+            // only: on a JSON-LD pod `/profile/card` is an ordinary path and an
+            // absent object is 404.
             if resource_path == "/profile/card" {
                 let html = match bucket.get(&r2_key).execute().await? {
                     Some(obj) => {
@@ -1714,7 +1919,16 @@ async fn fetch_inner(
                             webid::generate_webid_html(&owner_pubkey, None, &expected_origin)
                         })
                     }
-                    None => webid::generate_webid_html(&owner_pubkey, None, &expected_origin),
+                    None => {
+                        match layout::read_layout(&quota_db, &owner_pubkey).await {
+                            Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => {}
+                            Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => {
+                                return json_error(&env, "Not found", 404)
+                            }
+                            Err(e) => return layout_unavailable(&env, &e),
+                        }
+                        webid::generate_webid_html(&owner_pubkey, None, &expected_origin)
+                    }
                 };
                 let cors = cors_headers(&env);
                 let resp = Response::ok(html)?.with_headers(cors);
@@ -2033,11 +2247,33 @@ async fn fetch_inner(
                 }
             }
 
+            if let Some(resp) =
+                refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &resource_path)
+                    .await?
+            {
+                return Ok(resp);
+            }
+
             // WebID profile: validate HTML with JSON-LD before storing (and
             // before reserving quota, so a 422 leaves no reservation behind).
             if resource_path == "/profile/card" {
                 if let Err(msg) = validate_webid_html(&data) {
                     return json_error(&env, &msg, 422);
+                }
+            }
+
+            // JSON-LD WebID card of a JSON-LD pod: must be a JSON object of
+            // bounded size (422 otherwise). On a Legacy pod this name is an
+            // ordinary document and is not validated.
+            if resource_path == "/profile/card.jsonld" {
+                match layout::read_layout(&quota_db, &owner_pubkey).await {
+                    Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => {
+                        if let Err(msg) = webid::validate_webid_jsonld(&data) {
+                            return json_error(&env, &msg, 422);
+                        }
+                    }
+                    Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => {}
+                    Err(e) => return layout_unavailable(&env, &e),
                 }
             }
 
@@ -2134,6 +2370,13 @@ async fn fetch_inner(
                         return json_error(&env, refusal.message(), refusal.status());
                     }
                 };
+
+                if let Some(resp) =
+                    refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &resource_path)
+                        .await?
+                {
+                    return Ok(resp);
+                }
 
                 let (quota_account, quota_limit) = quota::reservation_account(
                     &owner_pubkey,
@@ -2265,6 +2508,12 @@ async fn fetch_inner(
                     )
                 };
             }
+            if let Some(resp) =
+                refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &child_path)
+                    .await?
+            {
+                return Ok(resp);
+            }
             let child_r2_key = format!("pods/{owner_pubkey}{child_path}");
 
             let (quota_account, quota_limit) = quota::reservation_account(
@@ -2362,10 +2611,30 @@ async fn fetch_inner(
                 serde_json::to_vec(&document).map_err(|e| Error::RustError(e.to_string()))?;
             let updated_len = updated.len() as u64;
 
+            if let Some(resp) =
+                refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &resource_path)
+                    .await?
+            {
+                return Ok(resp);
+            }
+
             // WebID profile: validate after patching, before reserving quota.
             if resource_path == "/profile/card" {
                 if let Err(msg) = validate_webid_html(&updated) {
                     return json_error(&env, &msg, 422);
+                }
+            }
+
+            // JSON-LD WebID card of a JSON-LD pod: validate after patching.
+            if resource_path == "/profile/card.jsonld" {
+                match layout::read_layout(&quota_db, &owner_pubkey).await {
+                    Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => {
+                        if let Err(msg) = webid::validate_webid_jsonld(&updated) {
+                            return json_error(&env, &msg, 422);
+                        }
+                    }
+                    Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => {}
+                    Err(e) => return layout_unavailable(&env, &e),
                 }
             }
 
@@ -3732,6 +4001,32 @@ mod tests {
                 "application/octet-stream".to_string()
             ),
             "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn an_upper_case_pod_route_names_the_lower_case_pod() {
+        let typed = "ABCDEF0123456789".repeat(4);
+        let path = format!("/pods/{typed}/profile/card.jsonld");
+        let (pk, rp) = parse_pod_route(&path).unwrap();
+        assert_eq!(canonical_pod_key(pk), "abcdef0123456789".repeat(4));
+        assert_eq!(rp, "/profile/card.jsonld");
+    }
+
+    #[test]
+    fn an_admin_typed_upper_case_key_is_provisioned_in_lower_case() {
+        let typed = "ABCDEF0123456789".repeat(4);
+        let canon = canonical_pod_key(&typed);
+        assert_eq!(canon, "abcdef0123456789".repeat(4));
+        assert_eq!(canonical_pod_key(&canon), canon);
+        // Every derived name uses the one spelling.
+        assert_eq!(
+            provision::webid_of(
+                "https://forum.example",
+                &canon,
+                solid_pod_rs::webid::Layout::JsonLd
+            ),
+            format!("https://forum.example/pods/{canon}/profile/card.jsonld#me")
         );
     }
 

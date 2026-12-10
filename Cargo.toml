@@ -198,14 +198,17 @@ wasm-bindgen-test = "0.3"
 # `format_multibase_sec1`) and the full-point decoder (`parse_multibase_sec1`)
 # that nostr-bbs-core re-exports; `did-nostr-types` now pulls k256.
 # (alpha.7 introduced the three-context `@context` the tier1 tests assert.)
-# NOTE: requires solid-pod-rs 0.5.0-alpha.12 to be PUBLISHED to crates.io
-# (cargo publish from the solid-pod-rs workspace) before `cargo update` here
-# will resolve.
+# 0.5.0-alpha.27: the JSON-LD WebID card (`profile/card.jsonld`) and its
+# `Layout` helpers (`webid_url_for`, `generate_webid_jsonld`,
+# `validate_webid_jsonld`). The forum records each pod's layout itself (D1
+# `quota_usage.profile_layout`) and never infers it from file presence; the
+# unsuffixed `webid_url` / `generate_webid_html` stay byte-identical and are
+# the legacy layout's helpers.
 # Caret range, not an `=` pin (estate register ER-35, owner decision
 # 2026-10-18). An exact pin here turned every solid-pod-rs security release into
 # a republish of nostr-bbs-core for its consumers. Cargo.lock still fixes what a
 # build resolves, so moving to a newer alpha remains a reviewed `cargo update`.
-solid-pod-rs = { version = "0.5.0-alpha.24", default-features = false, features = ["core"] }
+solid-pod-rs = { version = "0.5.0-alpha.27", default-features = false, features = ["core"] }
 
 # Internal crates (workspace path deps). core, config, mesh and rate-limit are
 # published to crates.io together at 1.0.0-beta.21; ascii is published too.

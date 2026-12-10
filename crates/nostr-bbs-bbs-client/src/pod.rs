@@ -116,29 +116,20 @@ fn resource_from_ref(r: &str) -> Option<PodResource> {
     Some(PodResource { name, is_container })
 }
 
-/// Fetch + parse the owner's pod container. Wasm-only (uses the Fetch API).
+/// GET `url` with the given `Accept` and return the body. Wasm-only.
 #[cfg(target_arch = "wasm32")]
-pub async fn fetch_container(
-    pod_api: &str,
-    pubkey_hex: &str,
-    path: &str,
-) -> Result<Vec<PodResource>, String> {
+async fn get_text(url: &str, accept: &str) -> Result<String, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
-
-    if pod_api.is_empty() {
-        return Err("no pod configured".into());
-    }
-    let url = container_url(pod_api, pubkey_hex, path);
 
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
     init.set_mode(web_sys::RequestMode::Cors);
     if let Ok(headers) = web_sys::Headers::new() {
-        let _ = headers.set("Accept", "application/ld+json");
+        let _ = headers.set("Accept", accept);
         init.set_headers(&headers);
     }
-    let request = web_sys::Request::new_with_str_and_init(&url, &init)
+    let request = web_sys::Request::new_with_str_and_init(url, &init)
         .map_err(|e| format!("bad request: {e:?}"))?;
     let win = web_sys::window().ok_or("no window")?;
     let resp_val = JsFuture::from(win.fetch_with_request(&request))
@@ -153,8 +144,40 @@ pub async fn fetch_container(
     let text_val = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
         .await
         .map_err(|e| format!("read failed: {e:?}"))?;
-    let body = text_val.as_string().unwrap_or_default();
-    Ok(parse_container(&body))
+    Ok(text_val.as_string().unwrap_or_default())
+}
+
+/// Fetch + parse the owner's pod container. Wasm-only (uses the Fetch API).
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_container(
+    pod_api: &str,
+    pubkey_hex: &str,
+    path: &str,
+) -> Result<Vec<PodResource>, String> {
+    if pod_api.is_empty() {
+        return Err("no pod configured".into());
+    }
+    let url = container_url(pod_api, pubkey_hex, path);
+    Ok(parse_container(
+        &get_text(&url, "application/ld+json").await?,
+    ))
+}
+
+/// Fetch the WebID of `pubkey_hex`'s pod from the pod's DID document, which
+/// names the WebID of the layout recorded for that pod. Wasm-only.
+///
+/// Errors (rather than guessing) when the pod API is unset, the document is
+/// unavailable, or it names no WebID of this pod.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_webid(pod_api: &str, pubkey_hex: &str) -> Result<String, String> {
+    if pod_api.is_empty() {
+        return Err("no pod configured".into());
+    }
+    let url = crate::identity::did_document_url(pod_api, pubkey_hex);
+    let body = get_text(&url, "application/did+json, application/json").await?;
+    let doc: Value = serde_json::from_str(&body).map_err(|e| format!("bad DID document: {e}"))?;
+    crate::identity::webid_from_did_document(&doc, pubkey_hex)
+        .ok_or_else(|| "the DID document names no WebID for this pod".to_string())
 }
 
 #[cfg(test)]

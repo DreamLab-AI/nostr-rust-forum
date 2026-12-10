@@ -351,11 +351,20 @@ struct QuickLink {
 }
 
 const QUICK_LINKS: &[QuickLink] = &[
+    // A pod keeps its WebID card in one place, by the layout recorded when it
+    // was created: `profile/card` (every pod made before the JSON-LD card) or
+    // `profile/card.jsonld` (newer pods). The other link is simply empty.
     QuickLink {
         label: "Profile",
         path: "/profile/card",
         icon: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
         description: "WebID document",
+    },
+    QuickLink {
+        label: "Profile (JSON-LD)",
+        path: "/profile/card.jsonld",
+        icon: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
+        description: "WebID document (JSON-LD)",
     },
     QuickLink {
         label: "Inbox",
@@ -1165,6 +1174,7 @@ mod tests {
     fn non_media_extensions_stay_text() {
         for p in [
             "/profile/card",
+            "/profile/card.jsonld",
             "settings/publicTypeIndex.jsonld",
             "notes.txt",
             "data.ttl",

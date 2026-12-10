@@ -7,7 +7,16 @@ use serde_json::json;
 
 /// Generate a WebFinger response for remoteStorage discovery.
 /// Called when `GET /.well-known/webfinger?resource=acct:{pubkey}@{host}` is requested.
-pub fn webfinger_response(pubkey: &str, host: &str, pod_base: &str) -> serde_json::Value {
+///
+/// `layout` is the pod's recorded layout: the `self` link names the card
+/// document of that layout (`profile/card` for Legacy, byte-identical to what
+/// this returned before JSON-LD cards existed).
+pub fn webfinger_response(
+    pubkey: &str,
+    host: &str,
+    pod_base: &str,
+    layout: nostr_bbs_core::pod_layout::Layout,
+) -> serde_json::Value {
     json!({
         "subject": format!("acct:{pubkey}@{host}"),
         "links": [
@@ -27,7 +36,7 @@ pub fn webfinger_response(pubkey: &str, host: &str, pod_base: &str) -> serde_jso
             {
                 "rel": "self",
                 "type": "application/activity+json",
-                "href": format!("{pod_base}/pods/{pubkey}/profile/card")
+                "href": nostr_bbs_core::pod_layout::card_document_url(pod_base, pubkey, layout)
             }
         ]
     })
@@ -91,6 +100,7 @@ pub fn nostr_json(pubkey: &str, name: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr_bbs_core::pod_layout::Layout;
 
     #[test]
     fn parse_acct_resource() {
@@ -137,7 +147,12 @@ mod tests {
     #[test]
     fn webfinger_has_remote_storage_link() {
         let pk = "c".repeat(64);
-        let resp = webfinger_response(&pk, "example.test", "https://pods.example.com");
+        let resp = webfinger_response(
+            &pk,
+            "example.test",
+            "https://pods.example.com",
+            Layout::Legacy,
+        );
         let links = resp["links"].as_array().unwrap();
         assert!(links
             .iter()
@@ -147,7 +162,12 @@ mod tests {
     #[test]
     fn webfinger_has_solid_storage_link() {
         let pk = "d".repeat(64);
-        let resp = webfinger_response(&pk, "example.test", "https://pods.example.com");
+        let resp = webfinger_response(
+            &pk,
+            "example.test",
+            "https://pods.example.com",
+            Layout::Legacy,
+        );
         let links = resp["links"].as_array().unwrap();
         assert!(links
             .iter()
@@ -157,7 +177,12 @@ mod tests {
     #[test]
     fn webfinger_has_activity_json_link() {
         let pk = "d".repeat(64);
-        let resp = webfinger_response(&pk, "example.test", "https://pods.example.com");
+        let resp = webfinger_response(
+            &pk,
+            "example.test",
+            "https://pods.example.com",
+            Layout::Legacy,
+        );
         let links = resp["links"].as_array().unwrap();
         assert!(links
             .iter()
@@ -167,7 +192,12 @@ mod tests {
     #[test]
     fn webfinger_subject_format() {
         let pk = "f".repeat(64);
-        let resp = webfinger_response(&pk, "example.com", "https://pods.example.com");
+        let resp = webfinger_response(
+            &pk,
+            "example.com",
+            "https://pods.example.com",
+            Layout::Legacy,
+        );
         assert_eq!(resp["subject"], format!("acct:{pk}@example.com"));
     }
 

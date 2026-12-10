@@ -60,6 +60,41 @@ Browser (WASM)
                              Provisioned: automatically at registration
 ```
 
+### WebID profile card layout
+
+A pod's WebID profile card has one of two layouts, **recorded per pod** and never inferred from which files exist:
+
+| Recorded layout | Card | WebID | Pods |
+|---|---|---|---|
+| none (`NULL`) = Legacy | `profile/card`, HTML with a JSON-LD island, `text/html` | `<pod>/pods/<pk>/profile/card#me` | every pod that existed before the JSON-LD card, for ever |
+| `jsonld` | `profile/card.jsonld`, plain JSON-LD, `application/ld+json` | `<pod>/pods/<pk>/profile/card.jsonld#me` | pods provisioned since |
+
+- The record is the nullable `quota_usage.profile_layout` column in the shared auth D1 database (the pod worker's
+  `REPLAY_DB`, the auth worker's `DB`). No row, or `NULL`, is Legacy. Exactly `jsonld` is JSON-LD. Any other value is
+  an error, and so is a failed read: neither is read as Legacy.
+- **The D1 row is the only decider.** Provisioning reads the row; with no row it lists the pod's R2 prefix only to
+  *propose* a value (something stored: `NULL`, Legacy; nothing stored: `jsonld`), inserts the proposal with
+  `INSERT … ON CONFLICT DO NOTHING`, reads the row back and follows what the row says, whatever it proposed. Two
+  concurrent first provisions therefore agree on one layout, written by whichever insert came first. A JSON-LD pod
+  always has its row before its first object, so "something stored and no row" can only be a pod from before layouts
+  were recorded.
+- A new pod then writes every object create-only and writes the root marker (which `pod_exists` checks) **last**. An
+  interrupted creation is resumed under the same layout and never leaves a card in the other layout. Re-provisioning a
+  pod that exists, or whose key already has a row, leaves it as recorded and adds no `card.jsonld`.
+- Any authorised write or delete on a pod, and `.deprovision`, first settles the key's row by the same rule (objects stored: `NULL`; nothing stored: `jsonld`; never changing an
+  existing row), so a Legacy pod can never be emptied into "no row, nothing stored" and come back as a JSON-LD pod.
+- A pod key has one spelling, lower-case hex. The NIP-98 verifier refuses a token whose pubkey is not lower-case, and
+  the pod worker folds every pod key it takes from a path or body to lower case.
+- On a pod recorded as JSON-LD, creating or changing `profile/card` (PUT, PATCH, POST) is refused with 409: a second
+  card would be a second live WebID document for one pod.
+- The DID document, WebFinger answer, provision responses and `/api/profile` all follow the recorded layout. The
+  BBS client takes a member's WebID from that member's DID document.
+- A Legacy pod's `profile/card.jsonld` is an ordinary document; writing or deleting it never changes the WebID.
+- Known limits: a key that gets a row by another route before it has a pod (admin `/.quota`, bulk-import `quota.sql`, a
+  zone-media write, the owner's own first upload) is Legacy when provisioned; a Legacy pod deprovisioned before this
+  release has no row and looks new. The one-off backfill and the order of the rollout are in
+  [`runbooks/profile-layout-rollout.md`](runbooks/profile-layout-rollout.md).
+
 `pages/pod_browser.rs` lists the pod root (LDP container listing, quota, WAC
 ACL editor) and probes `.git/HEAD` once on mount; on the Workers tier that probe
 answers 404 or 501 and the page says version history is unavailable.

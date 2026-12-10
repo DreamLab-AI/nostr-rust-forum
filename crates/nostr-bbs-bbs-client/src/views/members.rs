@@ -15,7 +15,7 @@ use nostr_bbs_client_core::utils::{set_timeout_once, shorten_pubkey};
 use nostr_bbs_core::event::UnsignedEvent;
 use serde_json::{Map, Value};
 
-use crate::components::{CopyKeyBtn, EmptyCard};
+use crate::components::{CopyKeyBtn, EmptyCard, WebIdRow};
 use crate::config::BbsConfig;
 use crate::identity::Identity;
 use crate::router::{use_router, Route};
@@ -374,10 +374,7 @@ pub fn ProfileView(pubkey: String) -> impl IntoView {
                                     <span class="tui-muted">"did: " {i.did.clone()}</span>
                                     <CopyKeyBtn full=i.did label="copy DID" />
                                 </div>
-                                <div class="tui-row-between">
-                                    <span class="tui-muted">"webid: " {i.webid.clone()}</span>
-                                    <CopyKeyBtn full=i.webid label="copy WebID" />
-                                </div>
+                                <WebIdRow pod_api=pod_api.clone() pubkey=i.pubkey_hex.clone() prefix="webid: " />
                             })}
                         </div>
                     </div>
