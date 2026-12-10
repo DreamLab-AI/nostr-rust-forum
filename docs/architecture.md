@@ -79,6 +79,11 @@ A pod's WebID profile card has one of two layouts, **recorded per pod** and neve
 - The DID document, WebFinger answer, provision responses and `/api/profile` all follow the recorded layout. The
   BBS client takes a member's WebID from that member's DID document.
 - A Legacy pod's `profile/card.jsonld` is an ordinary document; writing or deleting it never changes the WebID.
+- `POST /pods/<pk>/.deprovision` first makes sure the pod's `quota_usage` row exists (it never changes an existing
+  one), so a Legacy pod that is torn down and provisioned again stays Legacy. A key with **no** row and an empty R2
+  prefix is a new member and gets a JSON-LD pod. Known limit: a Legacy pod deprovisioned before this change, and a
+  key that only ever took an admin quota (`/.quota`), a bulk-import `quota.sql` row or a zone-media write before its
+  pod existed, is read from its row: with a row and no layout it is Legacy; with no row it is new.
 
 `pages/pod_browser.rs` lists the pod root (LDP container listing, quota, WAC
 ACL editor) and probes `.git/HEAD` once on mount; on the Workers tier that probe

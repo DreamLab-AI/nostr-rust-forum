@@ -998,7 +998,7 @@ async fn fetch_inner(
             let host = url.host_str().unwrap_or("example.test");
             let pod_base = format!("https://{host}");
             let pod_layout = match env.d1("REPLAY_DB") {
-                Ok(db) => match layout::read_layout(&db, &pk).await {
+                Ok(db) => match layout::read_layout(&db, &pk.to_ascii_lowercase()).await {
                     Ok(l) => l,
                     Err(e) => return layout_unavailable(&env, &e),
                 },
@@ -1092,7 +1092,7 @@ async fn fetch_inner(
                 let host = url.host_str().unwrap_or("example.test");
                 let pod_base = format!("https://{host}");
                 let pod_layout = match env.d1("REPLAY_DB") {
-                    Ok(db) => match layout::read_layout(&db, pk).await {
+                    Ok(db) => match layout::read_layout(&db, &pk.to_ascii_lowercase()).await {
                         Ok(l) => l,
                         Err(e) => return layout_unavailable(&env, &e),
                     },
@@ -1573,6 +1573,18 @@ async fn fetch_inner(
         let is_owner = req_pk == owner_pubkey;
         if !is_owner && !is_admin_user(&env, &req_pk).await {
             return json_error(&env, "Only the pod owner or an admin can deprovision", 403);
+        }
+
+        // Keep the pod's identity record. A Legacy pod that never took a write
+        // has no `quota_usage` row; without one, the emptied prefix below would
+        // make this key look brand new and a later provision would give it a
+        // JSON-LD card, and so a different WebID. The row (layout `NULL`) keeps it
+        // Legacy; a JSON-LD pod already has its row. Nothing is deleted if this
+        // fails.
+        if let Err(e) =
+            layout::ensure_row(&quota_db, &owner_pubkey, quota::default_quota(&env)).await
+        {
+            return layout_unavailable(&env, &e);
         }
 
         // Prefix-delete every object under `pods/{owner_pubkey}`. Pubkeys are a

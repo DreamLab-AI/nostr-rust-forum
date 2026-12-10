@@ -176,7 +176,7 @@ pub async fn fetch_webid(pod_api: &str, pubkey_hex: &str) -> Result<String, Stri
     let url = crate::identity::did_document_url(pod_api, pubkey_hex);
     let body = get_text(&url, "application/did+json, application/json").await?;
     let doc: Value = serde_json::from_str(&body).map_err(|e| format!("bad DID document: {e}"))?;
-    crate::identity::webid_from_did_document(&doc, pubkey_hex, pod_api)
+    crate::identity::webid_from_did_document(&doc, pubkey_hex)
         .ok_or_else(|| "the DID document names no WebID for this pod".to_string())
 }
 

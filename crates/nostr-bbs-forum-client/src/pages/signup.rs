@@ -217,24 +217,34 @@ async fn provision_pod(auth: crate::auth::AuthStore) -> Result<Option<String>, S
     }
 }
 
-/// The two WebIDs `pubkey`'s pod can have under the forum pod API: the legacy
-/// `…/profile/card#me` and the JSON-LD `…/profile/card.jsonld#me`.
-fn pod_webids(pubkey: &str) -> [String; 2] {
+/// True when `webid` is an `http(s)` WebID of exactly this member's pod
+/// (`…/pods/<hex>/profile/card#me` or `…/profile/card.jsonld#me`). The host is
+/// not compared: the pod worker names itself by the request origin or its
+/// configured public base, which need not equal `POD_API` character for
+/// character; the member and the card are what must match.
+fn is_pod_webid(webid: &str, pubkey: &str) -> bool {
+    let Some(rest) = webid
+        .strip_prefix("https://")
+        .or_else(|| webid.strip_prefix("http://"))
+    else {
+        return false;
+    };
     [
-        solid_pod_rs::webid::webid_url_for(POD_API, pubkey, solid_pod_rs::webid::Layout::Legacy),
-        solid_pod_rs::webid::webid_url_for(POD_API, pubkey, solid_pod_rs::webid::Layout::JsonLd),
+        format!("/pods/{pubkey}/profile/card#me"),
+        format!("/pods/{pubkey}/profile/card.jsonld#me"),
     ]
+    .iter()
+    .any(|tail| {
+        rest.strip_suffix(tail.as_str())
+            .is_some_and(|host| !host.is_empty() && !host.contains(['#', '?', ' ']))
+    })
 }
 
-/// The `webId` of a `.provision` 201 body, accepted only if it is one of this
-/// pod's two possible WebIDs.
+/// The `webId` of a `.provision` 201 body, accepted only if it is this pod's.
 fn webid_from_provision_body(body: &str, pubkey: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let webid = v.get("webId")?.as_str()?;
-    pod_webids(pubkey)
-        .iter()
-        .any(|w| w == webid)
-        .then(|| webid.to_string())
+    is_pod_webid(webid, pubkey).then(|| webid.to_string())
 }
 
 /// The WebID the pod's DID document names (the document carries the layout the
@@ -253,12 +263,11 @@ async fn resolve_webid_from_did_document(pubkey: &str) -> Option<String> {
     }
     let text = JsFuture::from(resp.text().ok()?).await.ok()?.as_string()?;
     let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let webids = pod_webids(pubkey);
     doc.get("alsoKnownAs")?
         .as_array()?
         .iter()
         .filter_map(serde_json::Value::as_str)
-        .find(|w| webids.iter().any(|a| a == w))
+        .find(|w| is_pod_webid(w, pubkey))
         .map(str::to_string)
 }
 
@@ -840,13 +849,26 @@ mod tests {
 
     #[test]
     fn the_provision_answer_is_taken_only_if_it_names_this_pods_webid() {
-        let [legacy, jsonld] = pod_webids(PK);
-        for w in [&legacy, &jsonld] {
+        for w in [
+            format!("https://pods.example.com/pods/{PK}/profile/card#me"),
+            format!("https://pods.example.com/pods/{PK}/profile/card.jsonld#me"),
+            format!("http://localhost:8787/pods/{PK}/profile/card.jsonld#me"),
+        ] {
             let body = serde_json::json!({"status": "provisioned", "webId": w}).to_string();
-            assert_eq!(webid_from_provision_body(&body, PK), Some(w.clone()));
+            assert_eq!(webid_from_provision_body(&body, PK), Some(w));
         }
-        let foreign = serde_json::json!({"webId": "https://evil.example/x#me"}).to_string();
-        assert_eq!(webid_from_provision_body(&foreign, PK), None);
+        for foreign in [
+            "https://evil.example/x#me".to_string(),
+            format!(
+                "https://pods.example.com/pods/{}/profile/card#me",
+                "ab".repeat(32)
+            ),
+            format!("https://pods.example.com/pods/{PK}/profile/other#me"),
+            format!("ftp://pods.example.com/pods/{PK}/profile/card#me"),
+        ] {
+            let body = serde_json::json!({ "webId": foreign }).to_string();
+            assert_eq!(webid_from_provision_body(&body, PK), None, "{foreign}");
+        }
         assert_eq!(webid_from_provision_body("not json", PK), None);
         assert_eq!(webid_from_provision_body("{}", PK), None);
     }

@@ -9,22 +9,24 @@
 
 use nostr_bbs_core::d1_helpers::{js_i64, js_str};
 use nostr_bbs_core::pod_layout::{
-    parse_stored_layout, Layout, StoredLayout, RECORD_PROFILE_LAYOUT_JSONLD_SQL,
-    SELECT_PROFILE_LAYOUT_SQL,
+    parse_stored_layout, Layout, StoredLayout, ENSURE_QUOTA_ROW_SQL,
+    RECORD_PROFILE_LAYOUT_JSONLD_SQL, SELECT_PROFILE_LAYOUT_SQL,
 };
 use worker::*;
 
 /// Interpret the row D1 returned for [`SELECT_PROFILE_LAYOUT_SQL`].
 ///
 /// No row is `None`; a row whose `profile_layout` is JSON `null` is
-/// `Some(None)`; a string is `Some(Some(..))`. Any other shape (the key missing,
-/// a number) is an error rather than a guess.
+/// `Some(None)` (as is a row without the key, which can only mean a SQL NULL was
+/// left out); a string is `Some(Some(..))`. Any other type is an error.
 pub(crate) fn stored_layout_from_row(
     row: Option<&serde_json::Value>,
 ) -> std::result::Result<StoredLayout, String> {
     let Some(row) = row else { return Ok(None) };
     match row.get("profile_layout") {
-        Some(serde_json::Value::Null) => Ok(Some(None)),
+        // A present row always carries the selected column; if the serialiser
+        // leaves a SQL NULL out instead of writing `null`, absence is NULL.
+        None | Some(serde_json::Value::Null) => Ok(Some(None)),
         Some(serde_json::Value::String(s)) => Ok(Some(Some(s.clone()))),
         other => Err(format!("unexpected profile_layout column value: {other:?}")),
     }
@@ -61,6 +63,21 @@ pub(crate) async fn record_jsonld(db: &D1Database, pubkey: &str, default_quota: 
     Ok(())
 }
 
+/// Make sure the pod has a `quota_usage` row before it is deprovisioned, so a
+/// Legacy pod stays Legacy if the same key is provisioned again. Never changes
+/// an existing row. Fails (and the deprovision with it) rather than leaving the
+/// WebID free to move.
+pub(crate) async fn ensure_row(db: &D1Database, pubkey: &str, default_quota: u64) -> Result<()> {
+    let now = (js_sys::Date::now() / 1000.0) as i64;
+    db.prepare(ENSURE_QUOTA_ROW_SQL)
+        .bind(&[js_str(pubkey), js_i64(default_quota as i64), js_i64(now)])
+        .map_err(|e| Error::RustError(format!("d1 bind ensure row: {e:?}")))?
+        .run()
+        .await
+        .map_err(|e| Error::RustError(format!("d1 run ensure row: {e:?}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,7 +94,7 @@ mod tests {
             stored_layout_from_row(Some(&json!({"profile_layout": "jsonld"}))),
             Ok(Some(Some("jsonld".into())))
         );
-        assert!(stored_layout_from_row(Some(&json!({}))).is_err());
+        assert_eq!(stored_layout_from_row(Some(&json!({}))), Ok(Some(None)));
         assert!(stored_layout_from_row(Some(&json!({"profile_layout": 1}))).is_err());
     }
 
@@ -214,5 +231,44 @@ mod tests {
             parse_stored_layout(stored(&c, "x")),
             Err(UnknownLayout("JSONLD".into()))
         );
+    }
+
+    #[test]
+    fn ensuring_the_row_keeps_a_legacy_pod_legacy_and_never_changes_a_row() {
+        let c = db();
+        // A Legacy pod that never took a write: no row.
+        assert_eq!(stored(&c, "legacy"), None);
+        c.execute(ENSURE_QUOTA_ROW_SQL, params!["legacy", 7_i64, 1_i64])
+            .unwrap();
+        // Now it is "known": a NULL row, which provisioning reads as Legacy
+        // even though its R2 prefix is empty after the teardown.
+        assert_eq!(stored(&c, "legacy"), Some(None));
+        assert_eq!(
+            crate::provision::decide(stored(&c, "legacy"), true),
+            Ok(crate::provision::PodPlan::Legacy)
+        );
+
+        // A JSON-LD pod's recorded layout and bytes are untouched.
+        c.execute(
+            RECORD_PROFILE_LAYOUT_JSONLD_SQL,
+            params!["new", 52_428_800_i64, 1_i64],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE quota_usage SET used_bytes = 9 WHERE pubkey = 'new'",
+            [],
+        )
+        .unwrap();
+        c.execute(ENSURE_QUOTA_ROW_SQL, params!["new", 1_i64, 2_i64])
+            .unwrap();
+        assert_eq!(stored(&c, "new"), Some(Some("jsonld".into())));
+        let used: i64 = c
+            .query_row(
+                "SELECT used_bytes FROM quota_usage WHERE pubkey='new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(used, 9);
     }
 }

@@ -29,6 +29,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   JSON-LD card). The body bytes are unchanged.
 - **Fixed: an admin-typed upper-case pod key in `POST /pods/<key>/.provision`** is lower-cased after authorisation, so
   it cannot create a second R2 namespace, quota row and `did:nostr:` identity for the same member.
+- `POST /pods/<key>/.deprovision` keeps a `quota_usage` row for the pod (creating it, with no layout, if the pod never
+  took a write) so a Legacy pod that is torn down and provisioned again stays Legacy and keeps its WebID.
 - A pod's objects are written create-only during provisioning (an existing object is never replaced), and the root
   container marker is written last.
 - **Stratum client: `stratum-node-core` `=0.1.0-alpha.16` (profile card is JSON-LD).** `nostr-bbs-client-core` moves

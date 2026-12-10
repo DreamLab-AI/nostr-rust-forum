@@ -7,7 +7,7 @@
 
 use nostr_bbs_core::{did_nostr_uri, is_valid_hex_pubkey, well_known_path, NostrPubkey};
 use serde_json::Value;
-use solid_pod_rs::webid::{pod_git_clone_url, webid_url_for, Layout};
+use solid_pod_rs::webid::pod_git_clone_url;
 
 /// A resolved viewer identity and its Solid pod surface.
 ///
@@ -68,22 +68,42 @@ pub fn did_document_url(pod_api: &str, pubkey_hex: &str) -> String {
     )
 }
 
-/// The WebID a pod's DID document names, accepted only if it is exactly one of
-/// the two WebIDs this pod can have (`…/pods/<hex>/profile/card#me` or
-/// `…/pods/<hex>/profile/card.jsonld#me` under `pod_api`). Anything else,
-/// including a WebID of another pod or another host, is `None`: the client
-/// shows nothing rather than a WebID it cannot vouch for.
-pub fn webid_from_did_document(doc: &Value, pubkey_hex: &str, pod_api: &str) -> Option<String> {
+/// True when `webid` is an `http(s)` WebID of exactly this member's pod:
+/// `…/pods/<hex>/profile/card#me` or `…/pods/<hex>/profile/card.jsonld#me`.
+///
+/// The host is not compared: the DID document came from the pod API itself, and
+/// the pod worker names itself by the origin of the request (or its configured
+/// public base), which need not spell the client's `pod_api` the same way.
+/// What must match is the member and the card, so another member's WebID, a
+/// different card name or a non-URL is refused.
+pub fn is_webid_of_pod(webid: &str, pubkey_hex: &str) -> bool {
     let hex = pubkey_hex.to_ascii_lowercase();
-    let allowed = [
-        webid_url_for(pod_api, &hex, Layout::Legacy),
-        webid_url_for(pod_api, &hex, Layout::JsonLd),
-    ];
-    let named = doc.get("alsoKnownAs")?.as_array()?;
-    named
+    let Some(rest) = webid
+        .strip_prefix("https://")
+        .or_else(|| webid.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    [
+        format!("/pods/{hex}/profile/card#me"),
+        format!("/pods/{hex}/profile/card.jsonld#me"),
+    ]
+    .iter()
+    .any(|tail| {
+        rest.strip_suffix(tail.as_str())
+            .is_some_and(|host| !host.is_empty() && !host.contains(['#', '?', ' ']))
+    })
+}
+
+/// The WebID a pod's DID document names (`alsoKnownAs`), if it is one of this
+/// member's pod's two possible WebIDs ([`is_webid_of_pod`]). Anything else is
+/// `None`: the client shows nothing rather than a WebID it cannot vouch for.
+pub fn webid_from_did_document(doc: &Value, pubkey_hex: &str) -> Option<String> {
+    doc.get("alsoKnownAs")?
+        .as_array()?
         .iter()
         .filter_map(Value::as_str)
-        .find(|w| allowed.iter().any(|a| a == w))
+        .find(|w| is_webid_of_pod(w, pubkey_hex))
         .map(str::to_string)
 }
 
@@ -123,34 +143,49 @@ mod tests {
         let legacy = format!("{base}/pods/{PK}/profile/card#me");
         let jsonld = format!("{base}/pods/{PK}/profile/card.jsonld#me");
         assert_eq!(
-            webid_from_did_document(&doc_naming(&legacy), PK, base),
+            webid_from_did_document(&doc_naming(&legacy), PK),
             Some(legacy)
         );
         assert_eq!(
-            webid_from_did_document(&doc_naming(&jsonld), PK, "https://pods.example.com/"),
+            webid_from_did_document(&doc_naming(&jsonld), PK),
             Some(jsonld)
         );
+    }
+
+    #[test]
+    fn the_pod_workers_own_spelling_of_its_base_is_accepted() {
+        // The worker names itself by the request origin or its configured public
+        // base, which need not equal the client's `pod_api` string.
+        for webid in [
+            format!("http://localhost:8787/pods/{PK}/profile/card.jsonld#me"),
+            format!("https://pods.example.com/prefix/pods/{PK}/profile/card#me"),
+        ] {
+            assert_eq!(
+                webid_from_did_document(&doc_naming(&webid), PK),
+                Some(webid)
+            );
+        }
     }
 
     #[test]
     fn a_webid_that_is_not_this_pods_is_not_shown() {
         let base = "https://pods.example.com";
         for foreign in [
-            format!("https://evil.example/pods/{PK}/profile/card#me"),
+            format!("ftp://pods.example.com/pods/{PK}/profile/card#me"),
+            format!("/pods/{PK}/profile/card#me"),
+            format!("https://pods.example.com/x#/pods/{PK}/profile/card#me"),
+            format!("{base}/pods/{PK}/profile/card"),
             format!("{base}/pods/{}/profile/card#me", "ab".repeat(32)),
             format!("{base}/pods/{PK}/profile/other#me"),
             "not a url".to_string(),
         ] {
             assert_eq!(
-                webid_from_did_document(&doc_naming(&foreign), PK, base),
+                webid_from_did_document(&doc_naming(&foreign), PK),
                 None,
                 "{foreign}"
             );
         }
-        assert_eq!(
-            webid_from_did_document(&serde_json::json!({}), PK, base),
-            None
-        );
+        assert_eq!(webid_from_did_document(&serde_json::json!({}), PK), None);
     }
 
     #[test]
@@ -165,7 +200,7 @@ mod tests {
     /// the matching WebID: client and worker agree end to end.
     #[test]
     fn the_workers_did_document_round_trips_to_the_webid() {
-        use nostr_bbs_core::pod_layout::webid_for;
+        use nostr_bbs_core::pod_layout::{webid_for, Layout};
         let base = "https://pods.example.com";
         let pk = NostrPubkey::from_hex(PK).unwrap();
         for layout in [Layout::Legacy, Layout::JsonLd] {
@@ -178,7 +213,7 @@ mod tests {
                 None,
                 None,
             );
-            assert_eq!(webid_from_did_document(&doc, PK, base), Some(webid));
+            assert_eq!(webid_from_did_document(&doc, PK), Some(webid));
         }
     }
 }

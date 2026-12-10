@@ -35,13 +35,15 @@ pub(crate) fn profile_content_type(stored: Option<&str>, layout: Layout) -> &'st
 }
 
 /// Interpret D1's row for [`SELECT_PROFILE_LAYOUT_SQL`]: no row, a `NULL`, or a
-/// string. Any other shape is an error rather than a guess.
+/// string. Any other type is an error rather than a guess.
 pub(crate) fn stored_layout_from_row(
     row: Option<&serde_json::Value>,
 ) -> std::result::Result<StoredLayout, String> {
     let Some(row) = row else { return Ok(None) };
     match row.get("profile_layout") {
-        Some(serde_json::Value::Null) => Ok(Some(None)),
+        // A present row always carries the selected column; if the serialiser
+        // leaves a SQL NULL out instead of writing `null`, absence is NULL.
+        None | Some(serde_json::Value::Null) => Ok(Some(None)),
         Some(serde_json::Value::String(s)) => Ok(Some(Some(s.clone()))),
         other => Err(format!("unexpected profile_layout column value: {other:?}")),
     }
@@ -172,7 +174,7 @@ mod tests {
             ),
             Ok(Layout::JsonLd)
         );
-        assert!(stored_layout_from_row(Some(&json!({}))).is_err());
+        assert_eq!(stored_layout_from_row(Some(&json!({}))), Ok(Some(None)));
         assert!(parse_stored_layout(Some(Some("JSONLD".into()))).is_err());
     }
 

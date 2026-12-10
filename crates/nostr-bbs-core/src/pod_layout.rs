@@ -64,6 +64,17 @@ pub const RECORD_PROFILE_LAYOUT_JSONLD_SQL: &str =
      VALUES (?1, ?2, 0, ?3, 'jsonld') \
      ON CONFLICT(pubkey) DO NOTHING";
 
+/// Makes sure the pod's row exists, leaving an existing row exactly as it is.
+/// Binds `?1` pubkey, `?2` default limit in bytes, `?3` unix seconds. Run before
+/// a pod is deprovisioned: a Legacy pod that never took a write has no row,
+/// and without one its emptied R2 prefix would look like a brand-new key, which
+/// would be provisioned again as JSON-LD under a different WebID. The row's
+/// `NULL` layout keeps it Legacy.
+pub const ENSURE_QUOTA_ROW_SQL: &str =
+    "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at) \
+     VALUES (?1, ?2, 0, ?3) \
+     ON CONFLICT(pubkey) DO NOTHING";
+
 /// A stored `profile_layout` value this build does not know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownLayout(pub String);
