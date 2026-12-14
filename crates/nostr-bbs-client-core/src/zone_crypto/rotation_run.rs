@@ -55,6 +55,10 @@ fn api(path: &str) -> String {
 
 fn call_error(e: Nip98ClientError) -> CallError {
     match e {
+        Nip98ClientError::HttpStatus(status) => CallError {
+            status: Some(status),
+            body: String::new(),
+        },
         Nip98ClientError::ServerError(s) => CallError::from_server_text(&s),
         other => CallError {
             status: None,

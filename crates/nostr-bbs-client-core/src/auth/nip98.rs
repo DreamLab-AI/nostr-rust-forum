@@ -117,6 +117,10 @@ pub enum Nip98ClientError {
     #[error("Server error: {0}")]
     ServerError(String),
 
+    /// Status from a signed GET, kept typed for read retry policies.
+    #[error("HTTP {0}")]
+    HttpStatus(u16),
+
     /// The configured Signer rejected or failed to sign the event.
     #[error("Signer error: {0}")]
     Signer(String),
@@ -334,7 +338,7 @@ pub async fn fetch_with_nip98_get_signer(
 
     if !resp.ok() {
         let status = resp.status();
-        return Err(Nip98ClientError::ServerError(format!("HTTP {status}")));
+        return Err(Nip98ClientError::HttpStatus(status));
     }
 
     let text_promise = resp

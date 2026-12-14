@@ -7,7 +7,7 @@ use nostr_bbs_core::d1_helpers::{js_f64, js_str};
 use nostr_bbs_core::whitelist_sql::{WHITELIST_GRANT_COHORTS_SQL, WHITELIST_REVOKE_COHORTS_SQL};
 use serde::Deserialize;
 use serde_json::json;
-use wasm_bindgen::JsValue;
+
 use worker::{Env, Request, Response, Result};
 
 use crate::audit;
@@ -31,7 +31,7 @@ struct WhitelistRow {
     cohorts: String,
     added_at: f64,
     added_by: Option<String>,
-    profile_content: Option<String>,
+    display_name: Option<String>,
     is_admin: Option<i32>,
 }
 
@@ -199,10 +199,30 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
     )
 }
 
+// The kind-0 ingest path maintains profiles by primary key. Looking up the
+// latest event separately for every member scans the kind/time index repeatedly.
+const COUNT_MEMBERS: &str = "SELECT COUNT(*) AS count FROM whitelist w
+    WHERE (w.expires_at IS NULL OR w.expires_at > ?1)
+    AND (?2 IS NULL OR w.cohorts LIKE ?2 ESCAPE '\\')";
+const LIST_MEMBERS: &str = "SELECT w.pubkey, w.cohorts, w.added_at, w.added_by, w.is_admin,
+    COALESCE(NULLIF(p.display_name, ''), p.name) AS display_name
+    FROM whitelist w LEFT JOIN profiles p ON p.pubkey = w.pubkey
+    WHERE (w.expires_at IS NULL OR w.expires_at > ?1)
+    AND (?2 IS NULL OR w.cohorts LIKE ?2 ESCAPE '\\')
+    ORDER BY w.added_at DESC, w.pubkey ASC LIMIT ?3 OFFSET ?4";
+
+fn cohort_pattern(cohort: &str) -> String {
+    let quoted = serde_json::Value::String(cohort.into()).to_string();
+    let escaped = quoted
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 /// `GET /api/whitelist/list?limit=&offset=&cohort=`
 ///
-/// Paginated whitelist with optional cohort filter. Joins with the events table
-/// to extract `display_name` from the most recent kind-0 profile event.
+/// Read the total and page from the same database snapshot.
 pub async fn handle_whitelist_list(req: &Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let request_url = url.to_string();
@@ -228,88 +248,55 @@ pub async fn handle_whitelist_list(req: &Request, env: &Env) -> Result<Response>
         .get("offset")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let cohort = params.get("cohort").cloned();
-
+    let cohort = params.get("cohort").map(|c| cohort_pattern(c));
     let db = env.d1("DB")?;
-    let now = auth::js_now_secs();
-
-    // Build count query
-    let (count_sql, list_sql, bind_values) = if let Some(ref cohort_val) = cohort {
-        // Escape LIKE wildcards and strip quotes to prevent pattern injection
-        let escaped = cohort_val
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-            .replace('"', "");
-        let like_pattern = format!("%\"{escaped}\"%");
-
-        let count =
-            "SELECT COUNT(*) as count FROM whitelist WHERE (expires_at IS NULL OR expires_at > ?1) AND cohorts LIKE ?2 ESCAPE '\\'".to_string();
-        let list =
-            "SELECT w.pubkey, w.cohorts, w.added_at, w.added_by, w.is_admin, \
-             (SELECT e.content FROM events e WHERE e.pubkey = w.pubkey AND e.kind = 0 ORDER BY e.created_at DESC LIMIT 1) as profile_content \
-             FROM whitelist w WHERE (w.expires_at IS NULL OR w.expires_at > ?1) AND w.cohorts LIKE ?2 ESCAPE '\\' \
-             ORDER BY w.added_at DESC LIMIT ?3 OFFSET ?4".to_string();
-        (
-            count,
-            list,
-            vec![
-                js_f64(now as f64),
-                js_str(&like_pattern),
-                js_f64(limit as f64),
-                js_f64(offset as f64),
-            ],
-        )
-    } else {
-        let count =
-            "SELECT COUNT(*) as count FROM whitelist WHERE (expires_at IS NULL OR expires_at > ?1)"
-                .to_string();
-        let list = "SELECT w.pubkey, w.cohorts, w.added_at, w.added_by, w.is_admin, \
-             (SELECT e.content FROM events e WHERE e.pubkey = w.pubkey AND e.kind = 0 ORDER BY e.created_at DESC LIMIT 1) as profile_content \
-             FROM whitelist w WHERE (w.expires_at IS NULL OR w.expires_at > ?1) \
-             ORDER BY w.added_at DESC LIMIT ?2 OFFSET ?3".to_string();
-        (
-            count,
-            list,
-            vec![
-                js_f64(now as f64),
-                js_f64(limit as f64),
-                js_f64(offset as f64),
-            ],
-        )
+    let args = [
+        js_f64(auth::js_now_secs() as f64),
+        cohort
+            .as_deref()
+            .map(js_str)
+            .unwrap_or(wasm_bindgen::JsValue::NULL),
+        js_f64(limit as f64),
+        js_f64(offset as f64),
+    ];
+    let read = || async {
+        db.batch(vec![
+            db.prepare(COUNT_MEMBERS).bind(&args[..2])?,
+            db.prepare(LIST_MEMBERS).bind(&args)?,
+        ])
+        .await
     };
-
-    // Execute count query
-    let count_binds: Vec<JsValue> = if cohort.is_some() {
-        bind_values[..2].to_vec()
-    } else {
-        bind_values[..1].to_vec()
+    // Retry only the read, after verifying the one-use signature.
+    let mut result = read().await;
+    if result.is_err() {
+        worker::Delay::from(std::time::Duration::from_millis(150)).await;
+        result = read().await;
+    }
+    let batch = match result {
+        Ok(batch) => batch,
+        Err(e) => {
+            worker::console_error!("whitelist list failed after retry (offset {offset}): {e}");
+            return json_response(
+                env,
+                &json!({"error":"Whitelist temporarily unavailable"}),
+                503,
+            );
+        }
     };
-    let count_result = db
-        .prepare(&count_sql)
-        .bind(&count_binds)?
-        .first::<CountRow>(None)
-        .await?;
-    let total = count_result.map(|r| r.count as u64).unwrap_or(0);
-
-    // Execute list query
-    let list_result = db.prepare(&list_sql).bind(&bind_values)?.all().await?;
-
-    let rows: Vec<WhitelistRow> = list_result.results()?;
+    let [count, page] = batch.as_slice() else {
+        return Err(worker::Error::RustError(
+            "Incomplete whitelist batch".into(),
+        ));
+    };
+    let total = count
+        .results::<CountRow>()?
+        .first()
+        .ok_or_else(|| worker::Error::RustError("Missing whitelist count".into()))?
+        .count as u64;
+    let rows = page.results::<WhitelistRow>()?;
     let users: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|row| {
-            let display_name = row.profile_content.as_ref().and_then(|content| {
-                serde_json::from_str::<serde_json::Value>(content)
-                    .ok()
-                    .and_then(|profile| {
-                        profile
-                            .get("display_name")
-                            .or_else(|| profile.get("name"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                    })
-            });
-
             let cohorts: Vec<String> = serde_json::from_str(&row.cohorts).unwrap_or_default();
 
             json!({
@@ -317,7 +304,7 @@ pub async fn handle_whitelist_list(req: &Request, env: &Env) -> Result<Response>
                 "cohorts": cohorts,
                 "addedAt": row.added_at as u64,
                 "addedBy": row.added_by,
-                "displayName": display_name,
+                "displayName": row.display_name,
                 "isAdmin": row.is_admin.unwrap_or(0) == 1,
             })
         })
@@ -729,6 +716,35 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_filters_expires_and_pages_tied_members_without_requiring_profiles() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE whitelist(pubkey TEXT PRIMARY KEY, cohorts TEXT,
+            added_at INTEGER, added_by TEXT, is_admin INTEGER, expires_at INTEGER);
+            CREATE TABLE profiles(pubkey TEXT PRIMARY KEY, display_name TEXT, name TEXT);
+            INSERT INTO whitelist VALUES
+              ('b','["ab"]',5,NULL,0,NULL), ('a','["a_%"]',5,NULL,0,11),
+              ('c','["a_%"]',7,NULL,1,10);
+            INSERT INTO profiles VALUES ('a','','Ada');"#,
+        )
+        .unwrap();
+        let count = |filter: Option<String>| {
+            db.query_row(COUNT_MEMBERS, (10, filter), |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count(None), 2);
+        assert_eq!(count(Some(cohort_pattern("a_%"))), 1);
+        let page = |offset| {
+            db.query_row(LIST_MEMBERS, (10, None::<String>, 1, offset), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(5)?))
+            })
+            .unwrap()
+        };
+        assert_eq!(page(0), ("a".into(), Some("Ada".into())));
+        assert_eq!(page(1), ("b".into(), None));
+    }
 
     fn v(items: &[&str]) -> Option<Vec<String>> {
         Some(items.iter().map(|s| s.to_string()).collect())

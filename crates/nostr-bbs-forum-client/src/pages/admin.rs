@@ -22,7 +22,7 @@ use crate::admin::settings::SettingsTab;
 use crate::admin::user_table::{AdminToggleCb, DeleteCb};
 use crate::admin::user_table::{UpdateCohortsCb, UserTable};
 use crate::admin::zone_encryption::ZoneEncryptionTab;
-use crate::admin::{provide_admin, use_admin, AdminTab, MembersView};
+use crate::admin::{provide_admin, use_admin, AdminTab, MemberLoad, MembersView};
 use crate::auth::use_auth;
 use crate::components::admin_checklist::AdminChecklist;
 use crate::components::copy_key::KeyedTextView;
@@ -108,6 +108,18 @@ pub fn AdminPage() -> impl IntoView {
     }
 }
 
+fn refresh_members(admin: crate::admin::AdminStore, auth: crate::auth::AuthStore) {
+    if let Some(signer) = auth.get_signer() {
+        spawn_local(async move {
+            let _ = admin.fetch_whitelist_signer(&*signer).await;
+        });
+    } else {
+        admin.state.member_load.set(MemberLoad::Failed(
+            "Please sign in again to load members.".into(),
+        ));
+    }
+}
+
 /// Inner admin panel rendered only for authenticated admins.
 #[component]
 fn AdminPanelInner() -> impl IntoView {
@@ -126,25 +138,16 @@ fn AdminPanelInner() -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let conn_state = relay.connection_state();
 
-    // Fetch initial data when relay is connected
-    let admin_for_init = admin.clone();
-    let auth_for_init = auth;
+    // Channel statistics require the socket. Membership uses signed HTTP and
+    // must work even when the socket never connects or repeatedly reconnects.
+    let stats = admin.clone();
     Effect::new(move |_| {
-        let state = conn_state.get();
-        if state != ConnectionState::Connected {
-            return;
-        }
-
-        admin_for_init.fetch_stats();
-
-        if let Some(signer) = auth_for_init.get_signer() {
-            let admin_clone = admin_for_init.clone();
-            spawn_local(async move {
-                // The whitelist refresh also loads registrations for name enrichment.
-                let _ = admin_clone.fetch_whitelist_signer(&*signer).await;
-            });
+        if conn_state.get() == ConnectionState::Connected {
+            stats.fetch_stats();
         }
     });
+
+    refresh_members(admin.clone(), auth);
 
     // Refresh registrations whenever the admin returns to a tab that surfaces
     // the pending count (Overview stat, Pending list). Keeps the count and the
@@ -784,15 +787,10 @@ fn UsersTab() -> impl IntoView {
         }
     };
 
+    let member_load = admin.state.member_load;
     let admin_for_refresh = admin.clone();
-    let on_refresh = move |_| {
-        if let Some(signer) = auth.get_signer() {
-            let admin_clone = admin_for_refresh.clone();
-            spawn_local(async move {
-                let _ = admin_clone.fetch_whitelist_signer(&*signer).await;
-            });
-        }
-    };
+    let on_refresh = move |_| refresh_members(admin_for_refresh.clone(), auth);
+    let refreshing = Signal::derive(move || member_load.get() == MemberLoad::Loading);
 
     let users_signal = Signal::derive(move || users.get());
 
@@ -882,17 +880,27 @@ fn UsersTab() -> impl IntoView {
             <div>
                 <div class="flex items-center justify-between mb-3">
                     <h3 class="text-lg font-semibold text-white">"Whitelisted Users"</h3>
-                    <button on:click=on_refresh disabled=move || is_loading.get()
+                    <button on:click=on_refresh disabled=move || refreshing.get()
                         class="text-sm text-amber-400 hover:text-amber-300 border border-amber-500/30 hover:border-amber-400 rounded px-3 py-1 transition-colors disabled:opacity-50">
-                        {move || if is_loading.get() { "Refreshing..." } else { "Refresh" }}
+                        {move || if refreshing.get() { "Refreshing..." } else { "Refresh" }}
                     </button>
                 </div>
+                {move || match member_load.get() {
+                    MemberLoad::Failed(message) => Some(view! {
+                        <p role="alert" class="text-amber-300 py-3">
+                            {message}
+                            {if users.with(Vec::is_empty) { " " } else { " Showing the last successful list. " }}
+                            "Select Refresh to try again."
+                        </p>
+                    }),
+                    _ => None,
+                }}
                 <Show
-                    when=move || !is_loading.get()
-                    fallback=|| view! {
-                        <div class="bg-gray-800 border border-gray-700 rounded-lg p-8 text-center animate-pulse">
-                            <p class="text-gray-500">"Loading whitelist..."</p>
-                        </div>
+                    when=move || member_load.get() == MemberLoad::Ready || !users.with(Vec::is_empty)
+                    fallback=move || view! {
+                        <Show when=move || refreshing.get()>
+                            <p role="status" class="text-gray-400 p-8 text-center">"Loading whitelist..."</p>
+                        </Show>
                     }
                 >
                     <UserTable

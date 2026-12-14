@@ -48,6 +48,7 @@ pub fn RegistrationsPanel() -> impl IntoView {
 
     let registrations = admin.state.registrations;
     let users = admin.state.users;
+    let member_load = admin.state.member_load;
     let is_loading = admin.state.is_loading;
     let action_msg: RwSignal<Option<(KeyedText, bool)>> = RwSignal::new(None);
     let loaded = RwSignal::new(false);
@@ -74,6 +75,9 @@ pub fn RegistrationsPanel() -> impl IntoView {
     // One derivation shared with the Overview stat, so the badge and the list
     // cannot disagree.
     let pending = Signal::derive(move || {
+        if member_load.get() != super::MemberLoad::Ready {
+            return Vec::new();
+        }
         super::membership::pending_registrations(&registrations.get(), &users.get())
     });
 
@@ -273,10 +277,13 @@ pub fn RegistrationsPanel() -> impl IntoView {
 
             // List
             <Show
-                when=move || loaded.get()
-                fallback=|| view! {
+                when=move || loaded.get() && member_load.get() == super::MemberLoad::Ready
+                fallback=move || view! {
                     <div class="bg-gray-800 border border-gray-700 rounded-lg p-8 text-center animate-pulse">
-                        <p class="text-gray-500">"Loading registrations…"</p>
+                        <p class="text-gray-400">{move || match member_load.get() {
+                            super::MemberLoad::Failed(_) => "Pending registrations unavailable. Refresh the member list first.",
+                            _ => "Loading registrations…",
+                        }}</p>
                     </div>
                 }
             >
