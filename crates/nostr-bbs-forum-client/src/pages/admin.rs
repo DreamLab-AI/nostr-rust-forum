@@ -140,13 +140,8 @@ fn AdminPanelInner() -> impl IntoView {
         if let Some(signer) = auth_for_init.get_signer() {
             let admin_clone = admin_for_init.clone();
             spawn_local(async move {
-                // Whitelist first, then registrations: the pending count is
-                // registrations − whitelist, so we want the whitelist loaded
-                // before recomputing. Both end with `recompute_pending`, so the
-                // Overview "Pending" stat is populated on first load (fixing the
-                // frozen-0 count) regardless of which finishes last.
+                // The whitelist refresh also loads registrations for name enrichment.
                 let _ = admin_clone.fetch_whitelist_signer(&*signer).await;
-                let _ = admin_clone.fetch_registrations_signer(&*signer).await;
             });
         }
     });
@@ -157,8 +152,13 @@ fn AdminPanelInner() -> impl IntoView {
     let admin_for_focus = admin.clone();
     let auth_for_focus = auth;
     let active_tab_for_focus = admin.state.active_tab;
+    let mut last_tab = active_tab_for_focus.get_untracked();
     Effect::new(move |_| {
         let tab = active_tab_for_focus.get();
+        if tab == last_tab {
+            return;
+        }
+        last_tab = tab;
         if matches!(tab, AdminTab::Overview | AdminTab::Members) {
             if let Some(signer) = auth_for_focus.get_signer() {
                 let admin_clone = admin_for_focus.clone();

@@ -67,6 +67,8 @@ Source ownership is divided across the [workspace manifests](Cargo.toml), [archi
 
 ### Zones and identity
 
+See [member access and private sign-in](docs/forum-access.md) for invite delivery, grouped keys and recovery links.
+
 Zones group channels by cohort policy. `public`, `locked` and `hidden` visibility control listing and reading; write permissions are configured separately. The relay enforces access, while clients render the corresponding tiles. TOML, worker bindings and injected browser configuration must agree; duplicated projections are a contract to check, not an automatic guarantee of consistency.
 
 Passkeys, extension signers and configured keys offer different custody paths. NIP-42 authenticates a relay connection and NIP-98 binds an HTTP request. DID document helpers and pod integration have their own feature/licence boundaries. A portable public key does not grant cross-service permissions.

@@ -1034,7 +1034,7 @@ mod tests {
     use nostr_bbs_core::keys::generate_keypair;
     use nostr_bbs_core::signer::PrfSigner;
 
-    fn signer() -> PrfSigner {
+    pub(super) fn signer() -> PrfSigner {
         PrfSigner::new(generate_keypair().unwrap())
     }
 
@@ -1050,7 +1050,7 @@ mod tests {
         }
     }
 
-    fn msg(author: &PrfSigner, content: &str, tags: Vec<Vec<String>>) -> NostrEvent {
+    pub(super) fn msg(author: &PrfSigner, content: &str, tags: Vec<Vec<String>>) -> NostrEvent {
         NostrEvent {
             id: "id".into(),
             pubkey: author.public_key().to_string(),
@@ -1062,7 +1062,7 @@ mod tests {
         }
     }
 
-    fn unsigned42(author: &PrfSigner, content: &str) -> UnsignedEvent {
+    pub(super) fn unsigned42(author: &PrfSigner, content: &str) -> UnsignedEvent {
         UnsignedEvent {
             pubkey: author.public_key().to_string(),
             created_at: 1,

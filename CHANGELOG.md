@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- [Member access](docs/forum-access.md) now includes private sign-in links, expandable admin groups, retryable zone invites and issuer-side encrypted grants. Auth setup runs once per warm isolate.
+
 ## [1.0.0-beta.22] — 2026-12-10
 
 `nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` are published together at

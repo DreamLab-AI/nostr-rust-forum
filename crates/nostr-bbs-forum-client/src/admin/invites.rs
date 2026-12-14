@@ -91,6 +91,27 @@ pub fn InvitesPanel() -> impl IntoView {
     let loaded = RwSignal::new(false);
     let msg: RwSignal<Option<(String, bool)>> = RwSignal::new(None);
 
+    let sending = RwSignal::new(false);
+    let grants = crate::zone_crypto::auto_grant::AutoGrant::capture();
+    let can_send = grants.is_some();
+    let send = move |_| {
+        let Some(grants) = grants.clone() else {
+            return;
+        };
+        if sending.get_untracked() {
+            return;
+        }
+        sending.set(true);
+        spawn_local(async move {
+            let outcome = match grants.send_invited().await {
+                Ok(note) => (note, true),
+                Err(note) => (note, false),
+            };
+            msg.try_set(Some(outcome));
+            sending.try_set(false);
+        });
+    };
+
     // Load the caller's existing invites on mount.
     let load_mine = move || {
         let Some(signer) = auth.get_signer() else {
@@ -281,6 +302,15 @@ pub fn InvitesPanel() -> impl IntoView {
                     }
                 })}
             </div>
+
+            {can_send.then(||view!{
+                <div class="p-4 rounded-lg border border-gray-700 text-sm text-gray-300">
+                    <p>"For encrypted zones, keep this browser signed in with the zone key. If you use a signing extension, send keys here after the invitation is accepted."</p>
+                    <button class="mt-2 text-amber-300 underline" disabled=move ||sending.get() on:click=send>
+                        {move ||if sending.get() {"Checking invitations…"}else{"Send keys to invitees"}}
+                    </button>
+                </div>
+            })}
 
             // Existing invites
             <div>

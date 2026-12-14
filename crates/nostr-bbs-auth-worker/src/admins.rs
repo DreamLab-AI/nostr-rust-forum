@@ -334,16 +334,18 @@ pub async fn handle_delete_member(
         Err(_) => return error_json(env, "DB unavailable", 500),
     };
 
-    let _ = db
-        .prepare("DELETE FROM members WHERE pubkey = ?1")
-        .bind(&[JsValue::from_str(&body.pubkey)])?
-        .run()
-        .await;
-    let _ = db
-        .prepare("DELETE FROM username_reservations WHERE pubkey = ?1")
-        .bind(&[JsValue::from_str(&body.pubkey)])?
-        .run()
-        .await;
+    let key = [JsValue::from_str(&body.pubkey)];
+    db.batch(vec![
+        db.prepare("DELETE FROM members WHERE pubkey = ?1")
+            .bind(&key)?,
+        db.prepare("DELETE FROM username_reservations WHERE pubkey = ?1")
+            .bind(&key)?,
+        db.prepare("DELETE FROM admin_user_groups WHERE member=?1 OR leader=?1")
+            .bind(&key)?,
+        db.prepare("DELETE FROM invite_fulfilment WHERE pubkey=?1")
+            .bind(&key)?,
+    ])
+    .await?;
 
     // Bust the admin-list cache in case the deleted member held admin.
     bust_cache(env).await;

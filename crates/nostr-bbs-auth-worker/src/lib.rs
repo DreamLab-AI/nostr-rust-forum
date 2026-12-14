@@ -17,6 +17,7 @@ mod crypto;
 mod devices;
 mod did;
 mod governance_api;
+mod groups;
 mod http;
 mod invites;
 mod moderation;
@@ -157,19 +158,14 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
 /// Inner request handler. All errors are caught by the outer `fetch` wrapper.
 async fn handle_request(mut req: Request, env: &Env) -> Result<Response> {
-    // Apply the idempotent schema bootstrap on every cold start so newly
-    // added tables (moderation_actions, mod_reports, wot_entries, members,
-    // invitations, invitation_redemptions, instance_settings) exist before
-    // any handler tries to use them. Failures are swallowed inside.
-    schema::ensure_schema(env).await;
-    nostr_bbs_rate_limit::ensure_replay_schema(env, "DB").await;
-
     // CORS preflight
     if req.method() == Method::Options {
         return Ok(Response::empty()?
             .with_status(204)
             .with_headers(cors_headers(env)));
     }
+
+    schema::ensure_schema(env).await;
 
     // Rate limit: 20 requests per 60 seconds per IP
     let ip = nostr_bbs_rate_limit::client_ip(&req);
@@ -436,6 +432,11 @@ async fn route_sprint_api(
         let resp = invites::handle_create(body_bytes, auth_header, env, origin).await?;
         return Ok(Some(resp));
     }
+    if path == "/api/invites/receipts" && *method == Method::Get {
+        return Ok(Some(
+            invites::handle_receipts(auth_header, env, origin).await?,
+        ));
+    }
     if path == "/api/invites/mine" && *method == Method::Get {
         let resp = invites::handle_list_mine(auth_header, env, origin).await?;
         return Ok(Some(resp));
@@ -663,6 +664,11 @@ async fn route_sprint_api(
         return Ok(Some(resp));
     }
     // Admin-gated read of all reservations (handle + real name) for provisioning.
+    if path == "/api/admin/user-groups" && *method == Method::Post {
+        return Ok(Some(
+            groups::change(body_bytes, auth_header, env, origin).await?,
+        ));
+    }
     if path == "/api/admin/registrations" && *method == Method::Get {
         let resp = username::handle_admin_registrations(auth_header, env, origin).await?;
         return Ok(Some(resp));

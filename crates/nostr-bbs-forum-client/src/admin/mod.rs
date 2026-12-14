@@ -111,6 +111,7 @@ pub struct AdminStats {
 #[derive(Clone)]
 pub struct AdminState {
     pub users: RwSignal<Vec<WhitelistUser>>,
+    pub groups: RwSignal<std::collections::HashMap<String, String>>,
     /// Every username reservation from the auth-worker. The pending set (rows
     /// not yet on the relay whitelist) is derived reactively, never stored.
     pub registrations: RwSignal<Vec<Registration>>,
@@ -158,6 +159,7 @@ impl AdminStore {
         Self {
             state: AdminState {
                 users: RwSignal::new(Vec::new()),
+                groups: RwSignal::new(Default::default()),
                 registrations: RwSignal::new(Vec::new()),
                 channels: RwSignal::new(Vec::new()),
                 stats: RwSignal::new(AdminStats::default()),
@@ -195,7 +197,17 @@ impl AdminStore {
                 }
                 // Enrich with admin-only real names from the auth-worker. The
                 // relay never sees real names, so they are joined here by pubkey.
-                Self::enrich_real_names(&mut users, signer).await;
+                let _ = self.fetch_registrations_signer(signer).await;
+                self.state.registrations.with_untracked(|regs| {
+                    let by_key: std::collections::HashMap<_, _> =
+                        regs.iter().map(|r| (&r.pubkey, r)).collect();
+                    for user in &mut users {
+                        if let Some(reg) = by_key.get(&user.pubkey) {
+                            user.real_name = reg.real_name.clone();
+                            user.handle = reg.handle.clone();
+                        }
+                    }
+                });
                 self.state.users.set(users);
                 self.state.stats.update(|s| {
                     s.total_users = self.state.users.get_untracked().len() as u32;
@@ -213,48 +225,6 @@ impl AdminStore {
                 self.state.error.set(Some(msg.clone()));
                 self.state.is_loading.set(false);
                 Err(msg)
-            }
-        }
-    }
-
-    /// Fetch the admin-only registrations map (pubkey → real_name) from the
-    /// auth-worker and splice the real names onto the whitelist users by
-    /// pubkey. Best-effort: a failure leaves `real_name = None` and the table
-    /// still renders. NEVER surfaces real names on any non-admin path.
-    async fn enrich_real_names(users: &mut [WhitelistUser], signer: &dyn Signer) {
-        let url = format!(
-            "{}/api/admin/registrations",
-            crate::utils::relay_url::auth_api_base()
-        );
-        let Ok(body) = fetch_with_nip98_get_signer(&url, signer).await else {
-            return;
-        };
-        let Ok(resp) = serde_json::from_str::<serde_json::Value>(&body) else {
-            return;
-        };
-        let Some(items) = resp.get("registrations").and_then(|v| v.as_array()) else {
-            return;
-        };
-        for user in users.iter_mut() {
-            if let Some(item) = items
-                .iter()
-                .find(|it| it.get("pubkey").and_then(|v| v.as_str()) == Some(user.pubkey.as_str()))
-            {
-                user.real_name = item
-                    .get("real_name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                // Task #7: also capture the PUBLIC claimed handle. This is the
-                // fallback display name for users whose kind-0 profile has no
-                // name field (the bulk of the live "hex pubkey" rows): the
-                // relay's profiles projection has nothing for them, but the
-                // auth-worker holds the handle they claimed at onboarding.
-                user.handle = item
-                    .get("handle")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
             }
         }
     }
@@ -309,6 +279,19 @@ impl AdminStore {
                         })
                     })
                     .collect();
+                let groups = resp
+                    .get("groups")
+                    .and_then(|g| g.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| {
+                        Some((
+                            g.get("member")?.as_str()?.to_owned(),
+                            g.get("leader")?.as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect();
+                self.state.groups.set(groups);
                 self.state.registrations.set(regs);
                 self.recompute_pending();
                 Ok(())
