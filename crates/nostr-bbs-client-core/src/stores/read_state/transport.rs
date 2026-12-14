@@ -66,9 +66,31 @@ struct Session {
     stopped: bool,
     verify: bool,
     last: Option<(String, State)>,
+    // Receipt time and version timestamp of an uncontested, verified read.
+    // An outstanding write or a change hint invalidates this shortcut.
+    fresh: Option<(u64, u64)>,
     next_prompt: u64,
     retry: u64,
     failures: u32,
+}
+
+impl Session {
+    fn fresh_for_hide(&self, now: u64) -> bool {
+        !self.verify
+            && self.fresh.is_some_and(|(at, stamp)| {
+                stamp < now
+                    && now
+                        .checked_sub(at)
+                        .is_some_and(|age| age < sync::FRESH_FETCH_MS / 1000)
+            })
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Trigger {
+    Resume,
+    Scheduled,
+    Hide,
 }
 
 struct Driver {
@@ -90,7 +112,7 @@ async fn open(signer: &dyn Signer, content: &str) -> Result<State, Error> {
 }
 
 impl Driver {
-    fn start(self: &Rc<Self>, force: bool) {
+    fn start(self: &Rc<Self>, trigger: Trigger) {
         let Some(pk) = self.reads.current.get_untracked() else {
             return;
         };
@@ -102,6 +124,7 @@ impl Driver {
         if s.stopped || s.busy || s.retry > now || s.next_prompt > now {
             return;
         }
+        let force = trigger == Trigger::Resume;
         if !force && !s.verify && !self.reads.dirty.get_untracked() {
             return;
         }
@@ -118,12 +141,14 @@ impl Driver {
                 10_000,
             );
         }
+        let reuse = trigger == Trigger::Hide && s.fresh_for_hide(now);
+        s.fresh = None;
         s.busy = true;
         s.verify = false;
         drop(s);
         let driver = self.clone();
         leptos::task::spawn_local(async move {
-            let result = driver.run(&pk).await;
+            let result = driver.run(&pk, reuse).await;
             if !driver.reads.active(&pk) {
                 return;
             }
@@ -147,7 +172,7 @@ impl Driver {
         });
     }
 
-    async fn run(&self, pk: &str) -> Result<(), Error> {
+    async fn run(&self, pk: &str, reuse: bool) -> Result<(), Error> {
         let extension = self.auth.state().with_untracked(|s| s.is_nip07);
         if extension && !crate::auth::nip07::nip07_has_nip44() {
             return Err(Error::NoNip44);
@@ -157,7 +182,21 @@ impl Driver {
             .get_signer()
             .filter(|s| s.public_key() == pk)
             .ok_or(Error::NoSigner)?;
+        if reuse {
+            // The page can be frozen before another relay round trip. Only
+            // local signers reach this path. Retain the dirty bit until verified.
+            let now = now_secs();
+            let next = self.reads.state.with_untracked(|s| s.snapshot(now));
+            let plain = next.encode()?;
+            let event = sync::seal_app(&*signer, TAG, &plain, now).await?;
+            if self.reads.active(pk) && !self.session.borrow().verify {
+                self.relay.publish(&event);
+            }
+            self.session.borrow_mut().verify = true;
+            return Ok(());
+        }
         let latest = sync::fetch_app(&self.relay, pk, TAG).await?;
+        let fetched = now_secs();
         if !self.reads.active(pk) {
             return Err(Error::NoSigner);
         }
@@ -194,6 +233,7 @@ impl Driver {
         let now = now_secs();
         let next = self.reads.state.with_untracked(|s| s.snapshot(now));
         if remote.snapshot(now) == next {
+            self.session.borrow_mut().fresh = Some((fetched, stamp));
             self.reads.dirty.set(false);
             return Ok(());
         }
@@ -264,18 +304,18 @@ pub(super) fn start(reads: ReadStateStore, auth: AuthStore, relay: RelayConnecti
     Effect::new(move |_| {
         let pk = reads.current.get();
         if connected.get() && pk.is_some() {
-            d.start(true);
+            d.start(Trigger::Resume);
         }
     });
     let d = driver.clone();
-    Interval::new(45_000, move || d.start(false)).forget();
+    Interval::new(45_000, move || d.start(Trigger::Scheduled)).forget();
     let d = driver.clone();
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
         let hide = d.clone();
         if let Some(win) = web_sys::window() {
             EventListener::new(&win, "pagehide", move |_| {
                 if !auth.state().with_untracked(|s| s.is_nip07) {
-                    hide.start(false);
+                    hide.start(Trigger::Hide);
                 }
             })
             .forget();
@@ -283,10 +323,10 @@ pub(super) fn start(reads: ReadStateStore, auth: AuthStore, relay: RelayConnecti
         EventListener::new(&doc.clone(), "visibilitychange", move |_| {
             if doc.hidden() {
                 if !auth.state().with_untracked(|s| s.is_nip07) {
-                    d.start(false);
+                    d.start(Trigger::Hide);
                 }
             } else {
-                d.start(true);
+                d.start(Trigger::Resume);
             }
         })
         .forget();
@@ -321,7 +361,7 @@ pub(super) fn start(reads: ReadStateStore, auth: AuthStore, relay: RelayConnecti
                     }
                     d.session.borrow_mut().verify = true;
                     let d = d.clone();
-                    crate::utils::set_timeout_once(move || d.start(false), 500);
+                    crate::utils::set_timeout_once(move || d.start(Trigger::Scheduled), 500);
                 }),
                 None,
             ));
@@ -347,4 +387,17 @@ fn private_copy_has_only_application_tag_and_needs_the_same_identity() {
         assert_eq!(open(&me, &ev.content).await.unwrap(), data);
         assert_eq!(open(&other, &ev.content).await, Err(Error::Unreadable));
     });
+}
+
+#[test]
+fn leaving_only_reuses_a_fresh_uncontested_fetch() {
+    let mut s = Session::default();
+    assert!(!s.fresh_for_hide(100));
+    s.fresh = Some((100, 100));
+    assert!(!s.fresh_for_hide(100));
+    assert!(s.fresh_for_hide(101));
+    assert!(!s.fresh_for_hide(105));
+    assert!(!s.fresh_for_hide(99));
+    s.verify = true;
+    assert!(!s.fresh_for_hide(101));
 }
