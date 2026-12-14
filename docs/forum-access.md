@@ -15,11 +15,22 @@ to the invitation. The browser retains its existing sign-in preference.
 
 In **Admin → Members → Active Users**, expand **Linked keys** to see earlier
 keys that still have whitelist entries. Public aliases come from the relay.
-**Merge into user group** groups two entries for administrators only. Pick the
-current account by its key and press **Merge**. Use **Remove from group** to
-undo a manual grouping. Grouping leaves authorship, permissions, and every key
-unchanged. Review access on each key separately. An identical name alone
-never links two keys.
+Tick two or more accounts, choose the **Primary account** that should stay
+visible and press **Merge selected**. Only the selected keys are grouped.
+When adding accounts to an existing group, tick its primary account too.
+That group keeps its primary account. Select at most one existing group at a
+time. Expand **Linked keys** and use **Remove from group** to undo a private
+link. Public aliases remain separate from these admin-only links.
+
+Grouping leaves authorship, permissions and decryption keys unchanged.
+Review access on each key separately. An identical name alone never links
+two keys. The server applies the whole selection together. If another admin
+has already grouped a selected key, refresh the list and review your choices.
+
+The member list loads over signed HTTP even when the chat socket is offline.
+A transient failure retries the affected page once with a fresh signature.
+If loading still fails, the panel shows an error beside **Refresh** and keeps
+any previously loaded rows. Pending approvals require a complete list.
 
 ## Deliver encrypted access
 

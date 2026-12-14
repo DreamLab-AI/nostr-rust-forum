@@ -107,10 +107,19 @@ pub struct AdminStats {
     pub pending_approvals: u32,
 }
 
+/// Membership reads have their own lifecycle, independent of channel subscriptions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberLoad {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
 /// Reactive admin state held in signals.
 #[derive(Clone)]
 pub struct AdminState {
     pub users: RwSignal<Vec<WhitelistUser>>,
+    pub member_load: RwSignal<MemberLoad>,
     pub groups: RwSignal<std::collections::HashMap<String, String>>,
     /// Every username reservation from the auth-worker. The pending set (rows
     /// not yet on the relay whitelist) is derived reactively, never stored.
@@ -159,6 +168,7 @@ impl AdminStore {
         Self {
             state: AdminState {
                 users: RwSignal::new(Vec::new()),
+                member_load: RwSignal::new(MemberLoad::Loading),
                 groups: RwSignal::new(Default::default()),
                 registrations: RwSignal::new(Vec::new()),
                 channels: RwSignal::new(Vec::new()),
@@ -185,16 +195,9 @@ impl AdminStore {
     // -- Signer-based variants (NIP-07 / extension wallets) ------------------
 
     pub async fn fetch_whitelist_signer(&self, signer: &dyn Signer) -> Result<(), String> {
-        self.state.is_loading.set(true);
-        self.state.error.set(None);
-
+        self.state.member_load.set(MemberLoad::Loading);
         match fetch_whitelist_rows(signer).await {
             Ok(mut users) => {
-                if users.is_empty() {
-                    self.state.error.set(Some(
-                        "Whitelist is empty. No users have been approved yet.".to_string(),
-                    ));
-                }
                 // Enrich with admin-only real names from the auth-worker. The
                 // relay never sees real names, so they are joined here by pubkey.
                 let _ = self.fetch_registrations_signer(signer).await;
@@ -209,6 +212,7 @@ impl AdminStore {
                     }
                 });
                 self.state.users.set(users);
+                self.state.member_load.set(MemberLoad::Ready);
                 self.state.stats.update(|s| {
                     s.total_users = self.state.users.get_untracked().len() as u32;
                 });
@@ -217,14 +221,11 @@ impl AdminStore {
                 // out of "pending"). Safe even before registrations are loaded:
                 // it simply yields 0 until the first registrations fetch.
                 self.recompute_pending();
-                self.state.is_loading.set(false);
                 Ok(())
             }
             Err(e) => {
-                let msg = format!("Failed to fetch whitelist: {e}");
-                self.state.error.set(Some(msg.clone()));
-                self.state.is_loading.set(false);
-                Err(msg)
+                self.state.member_load.set(MemberLoad::Failed(e.clone()));
+                Err(e)
             }
         }
     }
@@ -312,6 +313,9 @@ impl AdminStore {
     /// Derived from the two stored lists so it always reflects the live state
     /// after an approval. Sorted newest-first by reservation time.
     pub fn pending_registrations(&self) -> Vec<Registration> {
+        if self.state.member_load.get_untracked() != MemberLoad::Ready {
+            return Vec::new();
+        }
         membership::pending_registrations(
             &self.state.registrations.get_untracked(),
             &self.state.users.get_untracked(),

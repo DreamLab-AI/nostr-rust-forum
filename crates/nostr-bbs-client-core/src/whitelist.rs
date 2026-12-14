@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::nip98::fetch_with_nip98_get_signer;
+use crate::auth::nip98::{fetch_with_nip98_get_signer, Nip98ClientError};
 use nostr_bbs_core::signer::Signer;
 
 /// A whitelisted user returned from the relay API.
@@ -98,6 +98,13 @@ impl WhitelistPager {
         let page: WhitelistPage =
             serde_json::from_str(body).map_err(|e| format!("Failed to parse whitelist: {e}"))?;
         let returned = page.users.len() as u32;
+        if returned == 0
+            && page
+                .total
+                .is_some_and(|total| total > u64::from(self.offset))
+        {
+            return Err("The relay returned an incomplete member list.".into());
+        }
         for user in page.users {
             if self.seen.insert(user.pubkey.to_ascii_lowercase()) {
                 self.users.push(user);
@@ -156,12 +163,97 @@ pub async fn fetch_whitelist_rows(signer: &dyn Signer) -> Result<Vec<WhitelistUs
         "{}/api/whitelist/list",
         crate::utils::relay_url::relay_api_base()
     );
+    read_pages(
+        |query| async move { fetch_with_nip98_get_signer(&query, signer).await },
+        &base,
+    )
+    .await
+}
+
+async fn read_pages<F: std::future::Future<Output = Result<String, Nip98ClientError>>>(
+    mut fetch: impl FnMut(String) -> F,
+    base: &str,
+) -> Result<Vec<WhitelistUser>, String> {
     let mut pager = WhitelistPager::new();
     while let Some(query) = pager.next_query() {
-        let body = fetch_with_nip98_get_signer(&format!("{base}{query}"), signer)
-            .await
-            .map_err(|e| format!("Failed to fetch whitelist: {e}"))?;
+        let url = format!("{base}{query}");
+        let mut response = fetch(url.clone()).await;
+        // Sign again for this page only. Never repeat a refused signature or
+        // an authentication/authorisation failure.
+        if matches!(
+            response,
+            Err(Nip98ClientError::HttpStatus(500 | 502..=504) | Nip98ClientError::Fetch(_))
+        ) {
+            crate::stratum::sleep_ms(400).await;
+            response = fetch(url).await;
+        }
+        let body = response.map_err(|e| {
+            format!(
+                "Could not load member list (page {}, {e}).",
+                pager.pages + 1
+            )
+        })?;
         pager.absorb(&body)?;
     }
     Ok(pager.into_users())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+    use std::future::ready;
+
+    #[test]
+    fn transient_failure_retries_only_the_missing_page() {
+        let users: Vec<_> = (0..100)
+            .map(|i| serde_json::json!({"pubkey":format!("{i:064x}")}))
+            .collect();
+        let mut calls = Vec::new();
+        let rows = block_on(read_pages(
+            |url| {
+                calls.push(url);
+                ready(match calls.len() {
+                    1 => Ok(serde_json::json!({"users":users,"total":101}).to_string()),
+                    2 => Err(Nip98ClientError::HttpStatus(500)),
+                    3 => Ok(r#"{"users":[{"pubkey":"last"}],"total":101}"#.into()),
+                    _ => panic!("unexpected retry"),
+                })
+            },
+            "",
+        ))
+        .unwrap();
+        assert_eq!(rows.len(), 101);
+        assert_eq!(
+            calls,
+            [
+                "?limit=100&offset=0",
+                "?limit=100&offset=100",
+                "?limit=100&offset=100"
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_are_bounded_and_never_mean_empty() {
+        for (status, expected) in [(401, 1), (403, 1), (503, 2)] {
+            let mut calls = 0;
+            let err = block_on(read_pages(
+                |_| {
+                    calls += 1;
+                    ready(Err(Nip98ClientError::HttpStatus(status)))
+                },
+                "",
+            ))
+            .unwrap_err();
+            assert_eq!(calls, expected);
+            assert_eq!(
+                err,
+                format!("Could not load member list (page 1, HTTP {status}).")
+            );
+        }
+        assert!(WhitelistPager::new()
+            .absorb(r#"{"users":[],"total":1}"#)
+            .is_err());
+    }
 }

@@ -139,50 +139,129 @@ pub fn UserTable(
     let groups = admin.state.groups;
     let cache = crate::stores::profile_cache::try_use_profile_cache();
     let auth = use_auth();
-    let source = RwSignal::new(String::new());
-    let target = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
-    let save = Callback::new(move |(member, leader, remove): (String, String, bool)| {
-        if member.is_empty() || leader.is_empty() || busy.get_untracked() {
-            return;
+    let checked = RwSignal::new(std::collections::HashSet::<String>::new());
+    let links = Memo::new(move |_| {
+        let mut links = groups.get();
+        if let Some(cache) = cache {
+            links.extend(cache.successors.get());
         }
-        let Some(signer) = auth.get_signer() else {
-            admin.state.error.set(Some("Please sign in again.".into()));
-            return;
-        };
-        let state = admin.state.clone();
-        busy.set(true);
-        let url = format!(
-            "{}/api/admin/user-groups",
-            crate::utils::relay_url::auth_api_base()
-        );
-        let body = serde_json::json!({"member":member,"leader":leader,"remove":remove}).to_string();
-        spawn_local(async move {
-            match fetch_with_nip98_post_signer(&url, &body, &*signer).await {
-                Ok(_) => {
-                    state.error.try_set(None);
-                    groups.try_update(|m| {
-                        if remove {
-                            m.remove(&member);
-                        } else {
-                            m.insert(member, leader);
-                        }
-                    });
-                    source.try_set(String::new());
-                }
-                Err(e) => {
-                    state
-                        .error
-                        .try_set(Some(format!("Could not update group: {e}")));
-                }
-            }
-            busy.try_set(false);
-        });
+        links
     });
+    // Derive choices from current rows so a refresh cannot submit hidden keys.
+    let selected = Memo::new(move |_| {
+        let keys = checked.get();
+        let links = links.get();
+        users.with(|rows| {
+            rows.iter()
+                .filter(|u| keys.contains(&u.pubkey) && !links.contains_key(&u.pubkey))
+                .map(|u| {
+                    (
+                        u.pubkey.clone(),
+                        member_label(u),
+                        links.values().any(|k| k == &u.pubkey),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let target = RwSignal::new(String::new());
+    let primary = Memo::new(move |_| {
+        let rows = selected.get();
+        let mut parents = rows.iter().filter(|(_, _, parent)| *parent);
+        if let Some((key, _, _)) = parents.next() {
+            return parents.next().is_none().then(|| key.clone());
+        }
+        let choice = target.get();
+        rows.iter().any(|(k, _, _)| *k == choice).then_some(choice)
+    });
+    let busy = RwSignal::new(false);
+    let save = Callback::new(
+        move |(members, leader, remove): (Vec<String>, String, bool)| {
+            if members.is_empty() || leader.is_empty() || busy.get_untracked() {
+                return;
+            }
+            let Some(signer) = auth.get_signer() else {
+                admin.state.error.set(Some("Please sign in again.".into()));
+                return;
+            };
+            let state = admin.state.clone();
+            busy.set(true);
+            let url = format!(
+                "{}/api/admin/user-groups",
+                crate::utils::relay_url::auth_api_base()
+            );
+            let body =
+                serde_json::json!({"members":members,"leader":leader,"remove":remove}).to_string();
+            spawn_local(async move {
+                match fetch_with_nip98_post_signer(&url, &body, &*signer).await {
+                    Ok(_) => {
+                        state.error.try_set(None);
+                        groups.try_update(|m| {
+                            for member in members {
+                                if remove {
+                                    m.remove(&member);
+                                } else {
+                                    m.insert(member, leader.clone());
+                                }
+                            }
+                        });
+                        checked.try_update(|keys| keys.clear());
+                        target.try_set(String::new());
+                    }
+                    Err(e) => {
+                        state
+                            .error
+                            .try_set(Some(format!("Could not update group: {e}")));
+                    }
+                }
+                busy.try_set(false);
+            });
+        },
+    );
+    let merge = move |_| {
+        if let Some(key) = primary.get_untracked() {
+            let members = selected
+                .get_untracked()
+                .into_iter()
+                .map(|(k, _, _)| k)
+                .filter(|k| k != &key)
+                .collect();
+            save.run((members, key, false));
+        }
+    };
     view! {
-        <div class="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden">
+        <div class="bg-gray-800 border border-gray-700 rounded-lg">
+            <div class="sticky top-0 z-10 rounded-t-lg bg-gray-900 p-3 text-sm space-y-2">
+                <p class="text-gray-300">"Select accounts to group under one primary account in Admin. Posts, permissions and decryption keys stay separate."</p>
+                <div class="flex items-center gap-3 flex-wrap">
+                    <span aria-live="polite">{move || format!("{} selected",selected.with(Vec::len))}</span>
+                    {move || {
+                        let rows=selected.get();
+                        if rows.len()<2 {return ().into_any();}
+                        let parents:Vec<_>=rows.iter().filter(|(_,_,parent)|*parent).collect();
+                        match parents.as_slice() {
+                            [] => view!{
+                                <select aria-label="Primary account" class="bg-gray-800 rounded p-2 max-w-full"
+                                    disabled=move ||busy.get() on:change=move |ev|target.set(event_target_value(&ev))>
+                                    <option value="">"Choose primary account…"</option>
+                                    {rows.into_iter().map(|(key,label,_)|view!{<option selected={target.get_untracked()==key} value=key>{label}</option>}).collect_view()}
+                                </select>
+                            }.into_any(),
+                            [(_,label,_)] => view!{<span>{format!("Primary account · {label}")}</span>}.into_any(),
+                            _ => view!{<span class="text-amber-300">"Select only one existing group."</span>}.into_any(),
+                        }
+                    }}
+                    <button class="bg-amber-500 text-gray-900 rounded px-3 py-2 font-semibold disabled:opacity-40"
+                        disabled=move || { busy.get() || selected.with(Vec::len) < 2 || primary.get().is_none() }
+                        on:click=merge>"Merge selected"</button>
+                    <Show when=move || !selected.with(Vec::is_empty)>
+                        <button class="text-gray-300 underline" disabled=move ||busy.get()
+                            on:click=move |_|{checked.update(|keys|keys.clear());target.set(String::new());}>"Clear selection"</button>
+                    </Show>
+                </div>
+            </div>
             // Table header
-            <div class="grid grid-cols-12 gap-2 px-4 py-3 bg-gray-750 border-b border-gray-700 text-xs font-semibold text-gray-400 uppercase tracking-wider">
+            <div class="grid grid-cols-12 gap-2 pl-12 pr-4 py-3 bg-gray-750 border-b border-gray-700 text-xs font-semibold text-gray-400 uppercase tracking-wider">
                 <div class="col-span-3">"User"</div>
                 <div class="col-span-3">"Cohorts"</div>
                 <div class="col-span-3">"Status"</div>
@@ -201,15 +280,8 @@ pub fn UserTable(
                         }.into_any()
                     } else {
                         let aliases = cache.map(|c| c.successors.get()).unwrap_or_default();
-                        let mut links = groups.get();
-                        links.extend(aliases.clone());
+                        let links = links.get();
                         let grouped = group_users(user_list, &links);
-                        let mut options: Vec<_> = grouped.iter()
-                            .filter(|(u, _)| !links.contains_key(&u.pubkey))
-                            .map(|(u, _)| (member_label(u), u.pubkey.clone()))
-                            .collect();
-                        options.sort();
-                        let options=std::sync::Arc::new(options);
                         let row=|user|view! {
                             <UserRow user=user editing_pubkey=editing_pubkey editing_cohorts=editing_cohorts
                                 on_save=UpdateCohortsCb(callback.clone()) on_toggle_admin=AdminToggleCb(admin_callback.clone())
@@ -217,34 +289,30 @@ pub fn UserTable(
                         };
                         grouped.into_iter().map(|(user,children)|{
                             let pk=user.pubkey.clone();
-                            let can_merge = children.is_empty() && !links.contains_key(&pk) && options.len() > 1;
                             let count=children.len();
                             let parent=pk.clone();
-                            let options=options.clone();
+                            let label=format!("Select {}",member_label(&user));
+                            let key=pk.clone();
+                            let selectable=!links.contains_key(&pk);
                             view!{
                                 <div>
-                                    {row(user)}
-                                    {can_merge.then(||{
-                                        let key=pk.clone();
-                                        let selected=pk.clone();
-                                        view!{
-                                            <button class="block ml-auto mr-4 mb-2 text-xs text-amber-300 underline" on:click=move |_|{
-                                                target.set(String::new());source.set(key.clone());
-                                            }>"Merge into user group"</button>
-                                            <Show when=move ||source.get()==selected>
-                                                <div class="p-4 bg-gray-900 text-sm space-y-2">
-                                                    <p>"Group this key under another member in Admin only. Posts, permissions and keys stay separate."</p>
-                                                    <select aria-label="Choose group owner" class="w-full bg-gray-800 p-2" on:change=move |ev|target.set(event_target_value(&ev))>
-                                                        <option value="">"Choose a member…"</option>
-                                                        {options.iter().filter(|(_,k)|k!=&pk).map(|(label,k)|view!{<option value=k.clone()>{label.clone()}</option>}).collect_view()}
-                                                    </select>
-                                                    <button class="text-amber-300 mr-4 disabled:opacity-40" disabled=move ||busy.get()||target.get().is_empty()
-                                                        on:click=move |_|save.run((source.get_untracked(),target.get_untracked(),false))>"Merge"</button>
-                                                    <button on:click=move |_|source.set(String::new())>"Cancel"</button>
-                                                </div>
-                                            </Show>
-                                        }
-                                    })}
+                                    <div class="flex items-center pl-4">
+                                        <div class="w-4 shrink-0">
+                                            {selectable.then(||view!{
+                                                <input type="checkbox" class="accent-amber-500 cursor-pointer"
+                                                    aria-label=label disabled=move ||busy.get()
+                                                    prop:checked=move ||checked.with(|keys|keys.contains(&key))
+                                                    on:change=move |ev|{
+                                                        target.set(String::new());
+                                                        checked.update(|keys|{
+                                                            if event_target_checked(&ev) {keys.insert(pk.clone());}
+                                                            else {keys.remove(&pk);}
+                                                        });
+                                                    }/>
+                                            })}
+                                        </div>
+                                        <div class="min-w-0 flex-1">{row(user)}</div>
+                                    </div>
                                     {(count>0).then(||view!{
                                         <details class="pl-4 pb-2 border-l-2 border-amber-500/40">
                                             <summary class="cursor-pointer text-sm text-amber-300">{format!("Linked keys ({count})")}</summary>
@@ -255,7 +323,7 @@ pub fn UserTable(
                                                 view!{<div class="bg-gray-900 py-2">
                                                     {if alias {view!{<span class="ml-4 text-xs text-gray-400">"Previous key · public alias"</span>}.into_any()}
                                                     else {view!{<button class="block ml-auto mr-4 text-xs text-amber-300 underline" disabled=move ||busy.get()
-                                                        on:click=move |_|save.run((member.clone(),leader.clone(),true))>"Remove from group"</button>}.into_any()}}
+                                                        on:click=move |_|save.run((vec![member.clone()],leader.clone(),true))>"Remove from group"</button>}.into_any()}}
                                                     {row(child)}
                                                 </div>}
                                             }).collect_view()}
