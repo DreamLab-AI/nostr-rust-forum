@@ -513,6 +513,7 @@ pub fn App() -> impl IntoView {
     // Per-topic read marks: where a topic opens when its URL names no page
     // (the first unread post's page). Follows the signed-in account.
     crate::stores::topic_read::provide_topic_read();
+    nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     crate::stores::subs_panel::provide_subs_panel();
     // Encrypted-zone search loads at sign-in, not at the first search, and

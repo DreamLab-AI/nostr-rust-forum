@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- The forum and BBS sync encrypted read positions and recent post acknowledgements across sessions using the same key. Opening a section no longer clears its replies. See [read progress](docs/forum-access.md#read-progress-across-sessions).
+
 - Admins can tick multiple accounts and group them in one reversible operation. The whitelist uses indexed profiles, retries transient reads and distinguishes failed loads from empty lists.
 
 - [Member access](docs/forum-access.md) now includes private sign-in links, expandable admin groups, retryable zone invites and issuer-side encrypted grants. Auth setup runs once per warm isolate.

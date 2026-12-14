@@ -213,6 +213,7 @@ pub fn ChannelPage() -> impl IntoView {
 
     // Read-position store for mark-as-read
     let read_store = use_read_positions();
+    let reads = crate::stores::read_state::use_read_state();
 
     // State
     let messages = RwSignal::new(Vec::<MessageData>::new());
@@ -841,6 +842,17 @@ pub fn ChannelPage() -> impl IntoView {
             if let Some((id, created_at)) = last {
                 let cid = channel_id();
                 read_store.mark_read(&cid, &id, created_at);
+                messages.with(|rows| {
+                    reads.record(
+                        rows.iter()
+                            .filter(|e| {
+                                !e.is_hidden
+                                    && e.content != crate::zone_crypto::PLACEHOLDER_MISSING_KEY
+                                    && e.content != crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE
+                            })
+                            .map(|e| (e.id.clone(), e.created_at)),
+                    )
+                });
             }
         }
     });

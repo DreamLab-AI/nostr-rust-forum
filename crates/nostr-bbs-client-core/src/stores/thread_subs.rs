@@ -52,6 +52,7 @@
 //! connection, the channel store and the zone-key store are provided, then
 //! read it anywhere with [`use_thread_subs`].
 
+use super::app_data::timed;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -2896,22 +2897,6 @@ fn accept_root(deps: &Deps, wanted: &HashSet<String>, ev: NostrEvent) {
 }
 
 // -- Sign-out -----------------------------------------------------------------
-
-/// Run `fut`, giving up with [`LocalOnlyReason::RelayError`] after `ms`
-/// milliseconds (a NIP-07 prompt left open never answers).
-async fn timed<T>(
-    fut: impl Future<Output = Result<T, LocalOnlyReason>>,
-    ms: u32,
-) -> Result<T, LocalOnlyReason> {
-    let slot: Rc<crate::relay::OneShot<()>> = crate::relay::OneShot::new();
-    let late = slot.clone();
-    let _timer = gloo::timers::callback::Timeout::new(ms, move || late.fill(()));
-    let timeout = Box::pin(async move { slot.wait().await });
-    match futures_util::future::select(Box::pin(fut), timeout).await {
-        futures_util::future::Either::Left((r, _)) => r,
-        futures_util::future::Either::Right(_) => Err(LocalOnlyReason::RelayError),
-    }
-}
 
 /// The sign-out publish: fetch, merge in memory, publish if the relay copy
 /// lacks something. Uses only what it was given; touches no store or

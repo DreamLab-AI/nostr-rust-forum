@@ -1579,7 +1579,7 @@ fn adopt(
 
 /// Whether the reader cannot read `ev` for now: a sealed envelope not
 /// opened, or a zone-encrypted post showing a placeholder.
-fn is_locked(ev: &NostrEvent) -> bool {
+pub(crate) fn is_locked(ev: &NostrEvent) -> bool {
     sealed::has_sealed_tag(&ev.tags)
         || (crate::zone_crypto::is_zone_message(ev)
             && (ev.content == crate::zone_crypto::PLACEHOLDER_MISSING_KEY

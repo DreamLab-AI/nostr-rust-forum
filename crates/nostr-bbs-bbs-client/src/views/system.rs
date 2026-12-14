@@ -98,6 +98,7 @@ pub fn LandingView() -> impl IntoView {
 #[component]
 pub fn NotificationsView() -> impl IntoView {
     let notifs = use_notification_store();
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     let router = use_router();
     let channels = use_channel_store();
 
@@ -114,7 +115,7 @@ pub fn NotificationsView() -> impl IntoView {
                     <button
                         type="button"
                         class="bbs-btn bbs-btn-sm"
-                        on:click=move |_| notifs.mark_all_read()
+                        on:click=move |_| reads.mark_all_read()
                     >
                         "MARK ALL READ"
                     </button>

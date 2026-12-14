@@ -70,7 +70,6 @@ use crate::relay::RelayConnection;
 use crate::stores::channels::{
     roots_key, topic_key, use_channel_store, ChannelMeta, FallbackReason, OwnReply,
 };
-use crate::stores::read_position::use_read_positions;
 use crate::stores::subs_panel::{toggle_label, SubscribeToggle};
 use crate::stores::topic_read::{read_mark_for, use_topic_read};
 use crate::stores::zone_access::use_zone_access;
@@ -396,7 +395,6 @@ pub fn ThreadPage() -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let auth = use_auth();
     let store = use_channel_store();
-    let read_store = use_read_positions();
     let topic_read = use_topic_read();
     let subs = crate::stores::thread_subs::try_use_thread_subs();
     let zone_access = use_zone_access();
@@ -493,33 +491,6 @@ pub fn ThreadPage() -> impl IntoView {
         }
         events
     });
-
-    // Mark the channel read when a topic in it is opened (BBS reading flow).
-    //
-    // Deep-linking straight into a thread (without passing through the section
-    // topic list) must also clear the index "N new" chip, so this mirrors the
-    // section page: record the LATEST kind-42 message's id + created_at via
-    // ReadPositionStore::mark_read. The index Memo subscribes to
-    // `read_timestamps()` and re-runs to clear the chip on return.
-    //
-    // Gated on the latest message id so it only re-fires when a newer message
-    // actually arrives — never on every render.
-    {
-        let last_marked = RwSignal::new(String::new());
-        Effect::new(move |_| {
-            let cid = match resolved_channel.get() {
-                Some(ch) => ch.id,
-                None => return,
-            };
-            let latest = held_events.with(|events| crate::topics::latest_post(events));
-            if let Some((last_id, last_ts)) = latest {
-                if last_marked.get_untracked() != last_id {
-                    read_store.mark_read(&cid, &last_id, last_ts);
-                    last_marked.set(last_id);
-                }
-            }
-        });
-    }
 
     // The topic root event whose id maps to the :topic slug.
     // The root, once seen, is kept: the bounded channel window can evict it.
@@ -1075,6 +1046,15 @@ pub fn ThreadPage() -> impl IntoView {
             }
             if !ids.is_empty() {
                 scroll_to_post(&ids, flash);
+            }
+        });
+    });
+
+    let reads = crate::stores::read_state::use_read_state();
+    Effect::new(move |_| {
+        shown.with(|page| {
+            if let Some(page) = page {
+                topic_root.with(|root| reads.record_page(root.as_ref(), &page.cards));
             }
         });
     });

@@ -57,3 +57,48 @@ creates two additive tables, `invite_fulfilment` and `admin_user_groups`.
 It batches setup and retries unsuccessful bootstraps. CORS preflight skips
 database setup. No zone secret is stored by the worker. For rollback restore
 the previous client and worker, leaving the additional tables in place.
+
+## Read progress across sessions
+
+Sign in with the same Nostr key on each browser. The forum and retro BBS share
+topic progress, channel positions and recent post acknowledgements. Opening a
+section list leaves replies unread. Opening a topic records readable posts on
+the displayed page, including the replies shown beneath them. The forum index
+and both notification centres share **Mark all read**. The subscriptions
+panel still limits its action to followed topics.
+
+The bell distinguishes a delivered alert from a read post. A second device
+can keep an unread indicator without interrupting you again. A read on one
+device dismisses matching post alerts on the others after sync. This covers
+in-app post alerts and mentions. Separate Web Push delivery, DMs and
+administrative notices retain their own handling. Two sessions that see a
+new event simultaneously can both alert before either copy reaches the relay.
+
+### Storage and recovery
+
+- Each browser imports its existing account-specific topic and channel marks
+  and post notices. It keeps the local copy for offline use. Clearing browser
+  data removes that device's cache only. An unrelated key or a private admin
+  grouping cannot read another identity's progress.
+- Both clients publish a signed NIP-78 event of kind 30078 with the sole tag
+  `d=nostr-bbs/read-state/v1`. NIP-44 encrypts the document to the signer.
+  The payload contains identifiers, timestamps and read flags. It omits
+  titles, post bodies, usernames and private keys. The relay can see the
+  account, application tag, update time and approximate size. As with
+  follows, access requests themselves can reveal reading activity.
+- Exact receipts expire from the active set after seven days. The local
+  cache holds up to 2,000 receipts, 500 topic positions and 500 channel
+  positions. A relay snapshot fits 460 entries within 40 KiB of plaintext.
+  It reserves up to 32 channel positions and 280 recent receipts, gives
+  remaining space to topics and uses spare capacity for receipts. Older
+  progress beyond those bounds can remain specific to a device. Expiry
+  is logical, with the ciphertext replaced on a subsequent write.
+- Local signers batch dirty updates every 45 seconds and attempt to flush
+  on hide and sign-out. Extension signers can prompt and use a longer
+  interval. Without NIP-44, or when the signer declines, local reading
+  continues. Keep both devices online for a sync cycle when testing.
+- A client fetches before writing and merges per-key progress by maximum
+  timestamp. A read wins over an alert. The client checks the winning event
+  again after publishing and merges concurrent updates on reconnect. A
+  timeout or an unreadable document cannot authorise an overwrite. Offline
+  startup releases the notification queue after a bounded wait.

@@ -5,6 +5,7 @@
 //! larger data sets (messages, profiles, outbox queue).
 
 pub mod admin_alerts;
+mod app_data;
 pub mod badges;
 pub mod case_projection;
 pub mod channels;
@@ -19,6 +20,7 @@ pub mod preferences;
 pub mod profile_cache;
 pub mod reactions;
 pub mod read_position;
+pub mod read_state;
 pub mod receipts;
 pub mod recent_emoji;
 pub mod relay_scope;
