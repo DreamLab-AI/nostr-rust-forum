@@ -920,7 +920,7 @@ pub fn App() -> impl IntoView {
             // ADR-2040: with the client flag on, the sweep makes the first
             // registry probe itself and waits for it before planning (see
             // `AutoGrant::sweep`). Off (the default) changes nothing.
-            sweep_grant.sweep();
+            sweep_grant.sweep(is_admin);
         });
 
         // Automatic discharge of an owed rotation (ADR-2040 decision 8): once

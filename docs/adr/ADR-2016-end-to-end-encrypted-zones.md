@@ -256,3 +256,14 @@ retro BBS client draws no link cards.
 **This closes an earlier leak.** Before this change the gate looked only at the post. A plaintext post in an encrypted zone,
 such as one imported before the zone was sealed, therefore had its link sent to the worker whatever its site: a member's
 console on 2026-11-30 shows a theverge.com request from Minimoonoir. A staged run of the post-only gate reproduced it.
+
+### 2026-12-14 — Issuer approval through zone invites
+
+For new redemptions the issuing admin may also recognise a first recipient
+through the auth worker's signed-request endpoint `GET /api/invites/receipts`.
+The response contains only completed, unrevoked zone and recipient pairs for
+that issuer. This trusts the configured auth service for the binding between
+the issuer's invitation and its redeemer. A relay roster entry alone remains
+insufficient. Receipt checks fail closed and do not modify the device's
+approval list. Accepted deliveries enter the existing grant ledger. See
+[member access](../forum-access.md) for operation and recovery.

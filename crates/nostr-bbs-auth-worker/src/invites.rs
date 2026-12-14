@@ -13,6 +13,7 @@
 //! | Method | Path                        | Auth   | Purpose                                |
 //! |--------|-----------------------------|--------|----------------------------------------|
 //! | POST   | /api/invites/create         | authed | Mint a new invite (tenure-gated)       |
+//! | GET    | /api/invites/receipts       | admin  | Completed zone invites by this issuer  |
 //! | GET    | /api/invites/mine           | authed | List caller's invites                  |
 //! | GET    | /api/invites/:code          | open   | Preview an invite (public landing)     |
 //! | POST   | /api/invites/:code/redeem   | authed | Redeem an invite, become a member      |
@@ -205,35 +206,16 @@ fn merge_cohorts_json(existing: &str, add: &[String]) -> String {
 
 /// Grant `zone_cohorts` to `pubkey` on the relay's shared whitelist (RELAY_DB).
 ///
-/// **Ensure-then-merge** (race-safe). The redeemer is frequently a brand-new
-/// signup whose whitelist row is being created *concurrently* by the auth-worker
-/// username-claim (`username.rs`). A naive SELECT-then-branch loses the grant:
-/// if the SELECT sees no row but the claim's `INSERT ... members` lands before
-/// this function's `INSERT ... members+zone ON CONFLICT DO NOTHING`, the conflict
-/// silently drops the zone cohort. To close that window we:
-///   1. INSERT a row seeded with `members` + the zone cohorts, `ON CONFLICT DO
-///      NOTHING` — guarantees a row exists afterwards (ours, or the claim's).
-///   2. Re-read the (now-guaranteed) row and UPDATE it with the zone cohorts
-///      merged into whatever is there. The UPDATE is idempotent and correct
-///      whether we or the claim won step 1, so a concurrent bare-`members`
-///      insert can no longer clobber the grant.
-///
-/// Best-effort: any D1 error is a non-fatal no-op (the redeem still succeeds; an
-/// admin can re-grant).
-async fn grant_zone_cohorts(env: &Env, pubkey: &str, zone_cohorts: &[String]) {
+async fn grant_zone_cohorts(env: &Env, pubkey: &str, zone_cohorts: &[String]) -> Result<()> {
     if zone_cohorts.is_empty() {
-        return;
+        return Ok(());
     }
-    let Ok(db) = env.d1("RELAY_DB") else {
-        return;
-    };
-
+    let db = env.d1("RELAY_DB")?;
     let now = now_secs() as i64;
-
     // 1. Ensure a row exists. If we win the insert it already carries the zone
     //    cohorts; if the username-claim wins, DO NOTHING and step 2 merges.
     let seeded = merge_cohorts_json(r#"["members"]"#, zone_cohorts);
-    if let Ok(stmt) = db
+    let insert = db
         .prepare(
             "INSERT INTO whitelist (pubkey, cohorts, added_at, added_by, is_admin) \
              VALUES (?1, ?2, ?3, ?4, 0) ON CONFLICT (pubkey) DO NOTHING",
@@ -243,21 +225,12 @@ async fn grant_zone_cohorts(env: &Env, pubkey: &str, zone_cohorts: &[String]) {
             js_str(&seeded),
             js_i64(now),
             js_str("invite-zone-grant"),
-        ])
-    {
-        let _ = stmt.run().await;
-    }
-
-    // 2. Merge the zone cohorts into whatever row now exists. Covers the case
-    //    where a concurrent claim-insert of ["members"] won step 1.
-    if let Ok(stmt) = db
+        ])?;
+    let merge = db
         .prepare(SQL_MERGE_COHORTS)
-        .bind(&[js_str(&seeded), js_str(pubkey)])
-    {
-        if let Err(e) = stmt.run().await {
-            worker::console_error!("invite cohort merge failed: {e}");
-        }
-    }
+        .bind(&[js_str(&seeded), js_str(pubkey)])?;
+    db.batch(vec![insert, merge]).await?;
+    Ok(())
 }
 
 const SQL_MERGE_COHORTS: &str = "UPDATE whitelist SET cohorts = (SELECT json_group_array(value) FROM (SELECT value FROM json_each(CASE WHEN json_valid(whitelist.cohorts) THEN whitelist.cohorts ELSE '[]' END) UNION SELECT value FROM json_each(?1))) WHERE pubkey = ?2";
@@ -452,6 +425,8 @@ pub async fn handle_list_mine(
             let state = classify(&r, now);
             json!({
                 "id": r.id,
+                "zone_id": r.zone_id,
+                "revoked": r.revoked_at.is_some(),
                 "code": r.code,
                 "max_uses": r.max_uses,
                 "uses": r.uses,
@@ -580,127 +555,134 @@ pub async fn handle_redeem(
         Err((body, status)) => return json_response(env, &body, status),
     };
 
-    let db = match env.d1("DB") {
-        Ok(d) => d,
-        Err(_) => return error_json(env, "Database unavailable", 500),
-    };
+    match redeem(code, &redeemer, env).await {
+        Ok(body) => json_response(env, &body, 200),
+        Err((reason, status)) => error_json(env, reason, status),
+    }
+}
 
+// A unique attempt owns both writes in the same D1 transaction. Concurrent
+// retries see the original reservation and cannot increment uses again.
+const RESERVE: &str = "INSERT OR IGNORE INTO invite_fulfilment(invitation_id,pubkey,attempt)
+    SELECT id,?2,?3 FROM invitations WHERE id=?1 AND uses<max_uses
+    AND revoked_at IS NULL AND expires_at>?4 AND issued_by<>?2
+    AND NOT EXISTS (SELECT 1 FROM invitation_redemptions WHERE invitation_id=?1 AND pubkey=?2)";
+const INCREMENT: &str = "UPDATE invitations SET uses=uses+1 WHERE id=?1 AND EXISTS
+    (SELECT 1 FROM invite_fulfilment WHERE invitation_id=?1 AND pubkey=?2 AND attempt=?3)";
+const RECORD: &str = "INSERT INTO invitation_redemptions(invitation_id,pubkey,redeemed_at)
+    SELECT invitation_id,pubkey,?4 FROM invite_fulfilment WHERE invitation_id=?1 AND pubkey=?2 AND attempt=?3";
+const MEMBER: &str = "INSERT INTO members(pubkey,is_admin,joined_via_invite_id,first_seen_at,created_at)
+    SELECT pubkey,0,invitation_id,?4,?4 FROM invite_fulfilment WHERE invitation_id=?1 AND pubkey=?2 AND attempt=?3
+    ON CONFLICT(pubkey) DO UPDATE SET joined_via_invite_id=excluded.joined_via_invite_id";
+const STATUS: &str = "SELECT coalesce(f.complete,1) AS complete, r.redeemed_at FROM invitation_redemptions r
+    LEFT JOIN invite_fulfilment f USING(invitation_id,pubkey) WHERE r.invitation_id=?1 AND r.pubkey=?2";
+const RECEIPTS: &str = "SELECT DISTINCT i.zone_id, f.pubkey FROM invite_fulfilment f
+    JOIN invitations i ON i.id=f.invitation_id JOIN invitation_redemptions r USING(invitation_id,pubkey)
+    WHERE i.issued_by=?1 AND i.zone_id IS NOT NULL AND i.revoked_at IS NULL AND f.complete=1";
+
+#[derive(Deserialize)]
+struct Status {
+    complete: i64,
+    redeemed_at: i64,
+}
+
+/// Only the issuer may read their own completed zone redemptions. No codes
+/// or key material leave this endpoint. Legacy invites retain manual review.
+pub async fn handle_receipts(
+    auth_header: Option<&str>,
+    env: &Env,
+    origin: &str,
+) -> Result<Response> {
+    let url = canonical_url(origin, "/api/invites/receipts");
+    let issuer = match require_authed(auth_header, &url, "GET", None, env).await {
+        Ok(pk) => pk,
+        Err((body, status)) => return json_response(env, &body, status),
+    };
+    if !is_admin(&issuer, env).await {
+        return error_json(env, "Admin required", 403);
+    }
+    let rows = env
+        .d1("DB")?
+        .prepare(RECEIPTS)
+        .bind(&[js_str(&issuer)])?
+        .all()
+        .await?
+        .results::<serde_json::Value>()?;
+    json_response(env, &json!(rows), 200)
+}
+
+async fn redeem(
+    code: &str,
+    pk: &str,
+    env: &Env,
+) -> std::result::Result<serde_json::Value, (&'static str, u16)> {
+    let failed = |_| ("Invite unavailable, please retry", 503);
+    let db = env.d1("DB").map_err(failed)?;
     let row = db
-        .prepare(
-            "SELECT id, code, issued_by, max_uses, uses, expires_at, revoked_at, revoked_by, created_at, zone_id \
-             FROM invitations WHERE code = ?1",
-        )
-        .bind(&[js_str(code)])?
+        .prepare("SELECT * FROM invitations WHERE code=?1")
+        .bind(&[js_str(code)])
+        .map_err(failed)?
         .first::<InviteRow>(None)
         .await
-        .ok()
-        .flatten();
-
-    let row = match row {
-        Some(r) => r,
-        None => return error_json(env, "Invite not found", 404),
-    };
-
+        .map_err(failed)?
+        .ok_or(("Invite not found", 404))?;
     let now = now_secs() as i64;
     match classify(&row, now) {
-        "revoked" => return error_json(env, "Invite has been revoked", 410),
-        "expired" => return error_json(env, "Invite expired", 410),
-        "used" => return error_json(env, "Invite is fully used", 409),
+        "revoked" => return Err(("Invite has been revoked", 410)),
+        "expired" => return Err(("Invite expired", 410)),
         _ => {}
     }
-
-    if row.issued_by == redeemer {
-        return error_json(env, "Cannot redeem your own invite", 400);
+    if row.issued_by == pk {
+        return Err(("Cannot redeem your own invite", 400));
     }
-
-    // Idempotent: if this pubkey has already redeemed this invite, succeed.
-    let already = db
-        .prepare("SELECT COUNT(*) AS c FROM invitation_redemptions WHERE invitation_id = ?1 AND pubkey = ?2")
-        .bind(&[js_str(&row.id), js_str(&redeemer)])?
-        .first::<CountRow>(None)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.c)
-        .unwrap_or(0);
-
-    if already > 0 {
-        return json_response(
-            env,
-            &json!({ "ok": true, "idempotent": true, "invitation_id": row.id }),
-            200,
-        );
-    }
-
-    // Atomic uses increment (filter by WHERE uses < max_uses so concurrent
-    // redemptions don't over-increment).
-    let update = db
-        .prepare(
-            "UPDATE invitations SET uses = uses + 1 \
-             WHERE id = ?1 AND uses < max_uses AND revoked_at IS NULL AND expires_at > ?2",
-        )
-        .bind(&[js_str(&row.id), js_i64(now)])?
-        .run()
-        .await;
-    let update = match update {
-        Ok(result) => result,
-        Err(e) => return error_json(env, &format!("Increment failed: {e}"), 500),
-    };
-    let changed = update
-        .meta()
-        .ok()
-        .flatten()
-        .and_then(|m| m.changes.or(m.rows_written))
-        .unwrap_or(0);
-    if changed != 1 {
-        return error_json(env, "Invite is fully used", 409);
-    }
-
-    // Record redemption
-    let _ = db
-        .prepare(
-            "INSERT INTO invitation_redemptions (invitation_id, pubkey, redeemed_at) \
-             VALUES (?1, ?2, ?3)",
-        )
-        .bind(&[js_str(&row.id), js_str(&redeemer), js_i64(now)])?
-        .run()
-        .await;
-
-    // Upsert member (first_seen_at set to now on first redemption)
-    let _ = db
-        .prepare(
-            "INSERT INTO members (pubkey, is_admin, joined_via_invite_id, first_seen_at, created_at) \
-             VALUES (?1, 0, ?2, ?3, ?3) \
-             ON CONFLICT (pubkey) DO UPDATE SET joined_via_invite_id = excluded.joined_via_invite_id",
-        )
-        .bind(&[js_str(&redeemer), js_str(&row.id), js_i64(now)])?
-        .run()
-        .await;
-
-    // Zone-bound invite: additionally grant the zone's required_cohorts to the
-    // redeemer's whitelist row (cohorts resolved from ZONE_CONFIG at redeem
-    // time, never frozen into the invite). Best-effort — a grant failure does
-    // not fail the redemption.
-    let mut granted_cohorts: Vec<String> = Vec::new();
-    if let Some(zid) = row.zone_id.as_deref() {
-        let zone_config = env.var("ZONE_CONFIG").ok().map(|v| v.to_string());
-        if let Some(zone) = resolve_zone(zone_config.as_deref(), zid) {
-            grant_zone_cohorts(env, &redeemer, &zone.required_cohorts).await;
-            granted_cohorts = zone.required_cohorts;
+    let cohorts = match &row.zone_id {
+        None => Vec::new(),
+        Some(zone) => {
+            resolve_zone(
+                env.var("ZONE_CONFIG")
+                    .ok()
+                    .map(|v| v.to_string())
+                    .as_deref(),
+                zone,
+            )
+            .ok_or(("Invite zone unavailable", 503))?
+            .required_cohorts
         }
+    };
+    let attempt = generate_code(24).map_err(|e| (e, 503))?;
+    let args = [js_str(&row.id), js_str(pk), js_str(&attempt), js_i64(now)];
+    let batch = db
+        .batch(vec![
+            db.prepare(RESERVE).bind(&args).map_err(failed)?,
+            db.prepare(INCREMENT).bind(&args[..3]).map_err(failed)?,
+            db.prepare(RECORD).bind(&args).map_err(failed)?,
+            db.prepare(MEMBER).bind(&args).map_err(failed)?,
+            db.prepare(STATUS).bind(&args[..2]).map_err(failed)?,
+        ])
+        .await
+        .map_err(failed)?;
+    let status = batch[4]
+        .results::<Status>()
+        .map_err(failed)?
+        .into_iter()
+        .next()
+        .ok_or(("Invite is fully used", 409))?;
+    // Cross-database writes can fail independently. Retry only unfinished
+    // grants. A completed or legacy redemption must never undo a removal.
+    if status.complete == 0 {
+        grant_zone_cohorts(env, pk, &cohorts)
+            .await
+            .map_err(failed)?;
+        db.prepare("UPDATE invite_fulfilment SET complete=1 WHERE invitation_id=?1 AND pubkey=?2")
+            .bind(&args[..2])
+            .map_err(failed)?
+            .run()
+            .await
+            .map_err(failed)?;
     }
-
-    json_response(
-        env,
-        &json!({
-            "ok": true,
-            "invitation_id": row.id,
-            "issuer": row.issued_by,
-            "joined_at": now,
-            "zone_id": row.zone_id,
-            "granted_cohorts": granted_cohorts,
-        }),
-        200,
+    Ok(
+        json!({"ok":true,"idempotent":status.complete!=0,"invitation_id":row.id,"issuer":row.issued_by,
+        "joined_at":status.redeemed_at,"zone_id":row.zone_id,"granted_cohorts":cohorts}),
     )
 }
 
@@ -814,111 +796,10 @@ pub async fn consume_for_registration(
     if !is_valid_code(code) {
         return Err("Invalid invite code");
     }
-    let db = env.d1("DB").map_err(|_| "Database unavailable")?;
-
-    let Ok(stmt) = db
-        .prepare(
-            "SELECT id, code, issued_by, max_uses, uses, expires_at, revoked_at, revoked_by, created_at, zone_id \
-             FROM invitations WHERE code = ?1",
-        )
-        .bind(&[js_str(code)])
-    else {
-        return Err("Database error");
-    };
-    let row = stmt
-        .first::<InviteRow>(None)
+    redeem(code, redeemer, env)
         .await
-        .ok()
-        .flatten()
-        .ok_or("Invite not found")?;
-
-    let now = now_secs() as i64;
-    match classify(&row, now) {
-        "revoked" => return Err("Invite has been revoked"),
-        "expired" => return Err("Invite expired"),
-        "used" => return Err("Invite is fully used"),
-        _ => {}
-    }
-    if row.issued_by == redeemer {
-        return Err("Cannot redeem your own invite");
-    }
-
-    // Idempotent: same pubkey redeeming the same code twice succeeds.
-    let Ok(dup_stmt) = db
-        .prepare(
-            "SELECT COUNT(*) AS c FROM invitation_redemptions \
-             WHERE invitation_id = ?1 AND pubkey = ?2",
-        )
-        .bind(&[js_str(&row.id), js_str(redeemer)])
-    else {
-        return Err("Database error");
-    };
-    let already = dup_stmt
-        .first::<CountRow>(None)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.c)
-        .unwrap_or(0);
-    if already > 0 {
-        return Ok(());
-    }
-
-    // Atomic use bump with WHERE gate to prevent over-redemption.
-    let Ok(inc_stmt) = db
-        .prepare(
-            "UPDATE invitations SET uses = uses + 1 \
-             WHERE id = ?1 AND uses < max_uses AND revoked_at IS NULL AND expires_at > ?2",
-        )
-        .bind(&[js_str(&row.id), js_i64(now)])
-    else {
-        return Err("Database error");
-    };
-    let inc = inc_stmt.run().await.map_err(|_| "Increment failed")?;
-    let changed = inc
-        .meta()
-        .ok()
-        .flatten()
-        .and_then(|m| m.changes.or(m.rows_written))
-        .unwrap_or(0);
-    if changed != 1 {
-        return Err("Invite is fully used");
-    }
-
-    let Ok(rec_stmt) = db
-        .prepare(
-            "INSERT INTO invitation_redemptions (invitation_id, pubkey, redeemed_at) \
-             VALUES (?1, ?2, ?3)",
-        )
-        .bind(&[js_str(&row.id), js_str(redeemer), js_i64(now)])
-    else {
-        return Err("Database error");
-    };
-    let _ = rec_stmt.run().await;
-
-    let Ok(mem_stmt) = db
-        .prepare(
-            "INSERT INTO members (pubkey, is_admin, joined_via_invite_id, first_seen_at, created_at) \
-             VALUES (?1, 0, ?2, ?3, ?3) \
-             ON CONFLICT (pubkey) DO UPDATE SET joined_via_invite_id = excluded.joined_via_invite_id",
-        )
-        .bind(&[js_str(redeemer), js_str(&row.id), js_i64(now)])
-    else {
-        return Err("Database error");
-    };
-    let _ = mem_stmt.run().await;
-
-    // Zone-bound invite consumed at WebAuthn registration: grant the zone's
-    // required_cohorts (resolved from ZONE_CONFIG) on the whitelist, mirroring
-    // the /redeem path so both invite-consumption routes are consistent.
-    if let Some(zid) = row.zone_id.as_deref() {
-        let zone_config = env.var("ZONE_CONFIG").ok().map(|v| v.to_string());
-        if let Some(zone) = resolve_zone(zone_config.as_deref(), zid) {
-            grant_zone_cohorts(env, redeemer, &zone.required_cohorts).await;
-        }
-    }
-
-    Ok(())
+        .map(|_| ())
+        .map_err(|(reason, _)| reason)
 }
 
 // ---------------------------------------------------------------------------
@@ -928,6 +809,55 @@ pub async fn consume_for_registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reserved_slot_can_be_retried_but_not_claimed_twice() {
+        use rusqlite::{params, OptionalExtension};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE invitations(id TEXT PRIMARY KEY, issued_by TEXT, zone_id TEXT, uses INTEGER, max_uses INTEGER, expires_at INTEGER, revoked_at INTEGER);
+            INSERT INTO invitations VALUES('i','issuer','zone3',0,1,100,NULL);
+            CREATE TABLE invitation_redemptions(invitation_id TEXT,pubkey TEXT,redeemed_at INTEGER,PRIMARY KEY(invitation_id,pubkey));
+            CREATE TABLE members(pubkey TEXT PRIMARY KEY,is_admin INTEGER,joined_via_invite_id TEXT,first_seen_at INTEGER,created_at INTEGER);").unwrap();
+        db.execute_batch(crate::schema::FULFILMENT).unwrap();
+        let claim = |pk: &str, attempt: &str| {
+            let tx = db.unchecked_transaction().unwrap();
+            tx.execute(RESERVE, params!["i", pk, attempt, 50]).unwrap();
+            tx.execute(INCREMENT, params!["i", pk, attempt]).unwrap();
+            tx.execute(RECORD, params!["i", pk, attempt, 50]).unwrap();
+            tx.execute(MEMBER, params!["i", pk, attempt, 50]).unwrap();
+            let complete = tx
+                .query_row(STATUS, ["i", pk], |r| r.get::<_, i64>(0))
+                .optional()
+                .unwrap();
+            tx.commit().unwrap();
+            complete
+        };
+        let receipt = |issuer: &str| {
+            db.query_row(RECEIPTS, [issuer], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(claim("issuer", "self"), None);
+        assert_eq!(claim("a", "first"), Some(0));
+        assert_eq!(claim("b", "racing"), None);
+        assert_eq!(claim("a", "retry"), Some(0));
+        assert_eq!(receipt("issuer"), None);
+        db.execute("UPDATE invite_fulfilment SET complete=1", [])
+            .unwrap();
+        assert_eq!(claim("a", "again"), Some(1));
+        assert_eq!(receipt("other"), None);
+        assert_eq!(receipt("issuer"), Some(("zone3".into(), "a".into())));
+        assert_eq!(
+            db.query_row("SELECT uses FROM invitations", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute("UPDATE invitations SET revoked_at=60", [])
+            .unwrap();
+        assert_eq!(receipt("issuer"), None);
+    }
 
     // -- revoke (NF-25.4) ----------------------------------------------------
 

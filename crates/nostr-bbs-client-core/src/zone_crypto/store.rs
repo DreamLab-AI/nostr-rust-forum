@@ -2262,7 +2262,7 @@ fn latest_in(m: &HashMap<String, ZoneKey>, zone: &str) -> Option<ZoneKey> {
 }
 
 /// Resolve after `ms` milliseconds.
-async fn sleep_ms(ms: i32) {
+pub(super) async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(win) = web_sys::window() {
             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
@@ -2273,7 +2273,7 @@ async fn sleep_ms(ms: i32) {
 
 /// `fut`'s output, or `None` if `ms` milliseconds pass first. The future is
 /// dropped on timeout; a fetch it started runs on and is ignored.
-async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
+pub(super) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let mut timer = std::pin::pin!(sleep_ms(ms));
     std::future::poll_fn(|cx| {

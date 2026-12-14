@@ -24,6 +24,8 @@
 //! The relay's roster is not trusted to widen who holds a key (deepsec #1): the
 //! sweep wraps a key only to `me` or to a pubkey that is "known" for the zone
 //! (this device's ledger has granted it a held epoch, or an admin approved it).
+//! A completed invitation from this admin, verified separately against the
+//! auth worker, approves exactly the redeemed zone and key.
 //! Any other target is held pending for a one-time approval in Admin →
 //! Encryption. An explicit allocation approves the member only in the zones
 //! the cohorts it gave open ([`allocation_opened`]), then grants. The
@@ -852,6 +854,39 @@ pub struct AutoGrant {
     channels: Option<ChannelStore>,
 }
 
+#[derive(serde::Deserialize, Eq, PartialEq, Hash)]
+struct Receipt {
+    zone_id: String,
+    pubkey: String,
+}
+
+/// The issuer's signed request goes directly to auth. A relay roster entry
+/// alone remains insufficient. Never accept a receipt for another zone.
+async fn receipts(signer: &dyn Signer) -> Option<HashSet<Receipt>> {
+    let url = format!(
+        "{}/api/invites/receipts",
+        crate::utils::relay_url::auth_api_base()
+    );
+    let body = super::store::with_timeout(
+        crate::auth::nip98::fetch_with_nip98_get_signer(&url, signer),
+        8000,
+    )
+    .await?
+    .ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+fn apply_receipts(gate: &mut GateRecords, receipts: &HashSet<Receipt>) {
+    for r in receipts {
+        if !gate.unverified.contains(&r.zone_id) {
+            gate.known
+                .entry(r.zone_id.clone())
+                .or_default()
+                .insert(r.pubkey.clone());
+        }
+    }
+}
+
 impl AutoGrant {
     /// Capture the handles, or `None` when this deployment has no encrypted
     /// zone or no zone-key store.
@@ -884,6 +919,7 @@ impl AutoGrant {
         &self,
         signer: &dyn Signer,
         only: Option<&HashSet<String>>,
+        invited: &HashSet<Receipt>,
     ) -> Result<MissingPlan, String> {
         let zones = encrypted_zone_rules();
         let mut floor_blocked = Vec::new();
@@ -950,7 +986,8 @@ impl AutoGrant {
             .rotation
             .map(|r| r.removed_snapshot())
             .unwrap_or_default();
-        let gate = gate_records(&held, known, &unread).with_excluded(excluded);
+        let mut gate = gate_records(&held, known, &unread).with_excluded(excluded);
+        apply_receipts(&mut gate, invited);
         let mut plan = plan_missing(&zones, &members, &me, &held, &sent, &gate, only);
         plan.repair = repair;
         plan.floor_blocked = floor_blocked;
@@ -976,7 +1013,7 @@ impl AutoGrant {
                 return Err(REGISTRY_UNREACHABLE.to_string());
             }
         }
-        let plan = self.plan(&*signer, only).await?;
+        let plan = self.plan(&*signer, only, &HashSet::new()).await?;
         if plan.grants.is_empty() {
             return Ok((GrantReport::default(), plan.floor_blocked));
         }
@@ -1047,140 +1084,232 @@ impl AutoGrant {
         });
     }
 
-    /// The sign-in sweep: grant every held key to each eligible member this
-    /// device has no record of granting, EXCEPT a pubkey never granted this
-    /// zone before. A never-granted target is held for a one-time admin
-    /// confirmation (the first-grant gate, deepsec #1) and surfaced here, not
-    /// wrapped — so a hostile relay injecting an attacker pubkey into a cohort
-    /// cannot make the sweep silently exfiltrate the zone key. A zone whose
-    /// record could not be read is reported, and only its known members are
-    /// granted. With a NIP-07 signer, only report.
-    pub fn sweep(&self) {
+    /// Local admins check their own redemptions while signed in. Repeat
+    /// expensive roster and ledger work only after a change or a failed send.
+    /// Extension signers keep the existing one-shot, report-only behaviour.
+    pub fn sweep(&self, is_admin: RwSignal<bool>) {
         let this = self.clone();
+        let owner = self.auth.pubkey().get_untracked();
         spawn_local(async move {
-            let Some(signer) = this.auth.get_signer() else {
-                return;
-            };
-            let extension = this.auth.state.with_untracked(|s| s.is_nip07);
-            // ADR-2040, with the feature on: the registry's answer, and so the
-            // removed members to leave out, must be known before the plan is
-            // read. One attempt is awaited here; a failure is retried in the
-            // background (a signer that does not prompt). A NIP-07 sweep never
-            // sends, so it makes no probe: the Encryption tab does, on an
-            // explicit admin action.
-            let gate = this.sweep_gate(&signer, extension).await;
-            let plan = match this.plan(&*signer, None).await {
-                Ok(p) => p,
-                Err(e) => {
-                    web_sys::console::warn_1(&format!("[zone-key] sweep skipped: {e}").into());
+            let mut previous = None;
+            let mut previous_keys = Vec::new();
+            let mut first = true;
+            loop {
+                if owner.is_none()
+                    || this.auth.pubkey().get_untracked() != owner
+                    || !is_admin.get_untracked()
+                {
                     return;
                 }
-            };
-            for block in &plan.floor_blocked {
-                this.toast(block.explain(), ToastVariant::Warning);
+                let Some(signer) = this.auth.get_signer() else {
+                    return;
+                };
+                let extension = this.auth.state.with_untracked(|s| s.is_nip07);
+                if extension {
+                    this.sweep_once(signer, true, &HashSet::new()).await;
+                    return;
+                }
+                if this.relay.authenticated().get_untracked() {
+                    let current = receipts(&*signer).await;
+                    // A new device can recover its own keys after sign-in.
+                    let available: Vec<_> = encrypted_zone_rules()
+                        .into_iter()
+                        .flat_map(|zone| this.store.all_for_zone(&zone.id))
+                        .map(|k| (k.zone, k.epoch, k.pubkey))
+                        .collect();
+                    if (first
+                        || (current.is_some()
+                            && (current != previous || available != previous_keys)))
+                        && this.auth.pubkey().get_untracked() == owner
+                        && is_admin.get_untracked()
+                    {
+                        let done = this
+                            .sweep_once(signer, false, current.as_ref().unwrap_or(&HashSet::new()))
+                            .await;
+                        if done {
+                            previous = current;
+                            previous_keys = available;
+                        }
+                        first = false;
+                    }
+                }
+                super::store::sleep_ms(60000).await;
             }
-            // Never-granted targets are held back: tell the admin to confirm
-            // them in Admin → Encryption, and never wrap a key to them here.
-            if !plan.pending.is_empty() {
-                let new_pubkeys: HashSet<&String> = plan.pending.iter().map(|(_, pk)| pk).collect();
-                this.toast(
-                    format!(
-                        "{} new member(s) are awaiting approval before a zone key is sent. \
+        });
+    }
+
+    /// User-initiated delivery for prompt-based signers. Only recipients
+    /// and zones on the issuer's verified receipts can receive a wrap here.
+    pub async fn send_invited(&self) -> Result<String, String> {
+        let signer = self.auth.get_signer().ok_or("Please sign in again.")?;
+        let invited = receipts(&*signer)
+            .await
+            .ok_or("Could not check accepted invitations. Try again.")?;
+        if invited.is_empty() {
+            return Ok("No accepted zone invitations to process.".into());
+        }
+        if self.sweep_gate(&signer, false).await == Gate::Unresolved {
+            return Err(REGISTRY_UNREACHABLE.into());
+        }
+        let only = invited.iter().map(|r| r.pubkey.clone()).collect();
+        let mut plan = self.plan(&*signer, Some(&only), &invited).await?;
+        for (key, recipients) in &mut plan.grants {
+            recipients.retain(|pk| {
+                invited.contains(&Receipt {
+                    zone_id: key.zone.clone(),
+                    pubkey: pk.clone(),
+                })
+            });
+        }
+        plan.grants.retain(|(_, p)| !p.is_empty());
+        if plan.grants.is_empty() {
+            return Ok("No matching keys to send. Check key availability and delivery in Admin → Encryption.".into());
+        }
+        if self.auth.pubkey().get_untracked().as_deref() != Some(signer.public_key()) {
+            return Err("Account changed. Please retry.".into());
+        }
+        let report = send_grants(
+            self.store,
+            &self.relay,
+            &*signer,
+            plan.grants,
+            Rc::new(|_, _| ()),
+        )
+        .await;
+        if report.failed + report.rejected + report.unconfirmed > 0 {
+            return Err("Some keys were not delivered. Check Admin → Encryption and retry.".into());
+        }
+        Ok(format!("{} key grants delivered.", report.accepted))
+    }
+
+    async fn sweep_once(
+        &self,
+        signer: Rc<dyn Signer>,
+        extension: bool,
+        invited: &HashSet<Receipt>,
+    ) -> bool {
+        // ADR-2040, with the feature on: the registry's answer, and so the
+        // removed members to leave out, must be known before the plan is
+        // read. One attempt is awaited here; a failure is retried in the
+        // background (a signer that does not prompt). A NIP-07 sweep never
+        // sends, so it makes no probe: the Encryption tab does, on an
+        // explicit admin action.
+        let gate = self.sweep_gate(&signer, extension).await;
+        let plan = match self.plan(&*signer, None, invited).await {
+            Ok(p) => p,
+            Err(e) => {
+                web_sys::console::warn_1(&format!("[zone-key] sweep skipped: {e}").into());
+                return false;
+            }
+        };
+        for block in &plan.floor_blocked {
+            self.toast(block.explain(), ToastVariant::Warning);
+        }
+        // Never-granted targets are held back: tell the admin to confirm
+        // them in Admin → Encryption, and never wrap a key to them here.
+        if !plan.pending.is_empty() {
+            let new_pubkeys: HashSet<&String> = plan.pending.iter().map(|(_, pk)| pk).collect();
+            self.toast(
+                format!(
+                    "{} new member(s) are awaiting approval before a zone key is sent. \
                          Confirm them in Admin → Encryption.",
-                        new_pubkeys.len()
-                    ),
-                    ToastVariant::Info,
-                );
-            }
-            if !plan.unverified.is_empty() {
-                let zones: HashSet<&String> = plan.unverified.iter().map(|(z, _)| z).collect();
-                let pubkeys: HashSet<&String> = plan.unverified.iter().map(|(_, pk)| pk).collect();
-                this.toast(
-                    format!(
-                        "Could not read the grant record for {} zone(s) from the relay, so {} \
+                    new_pubkeys.len()
+                ),
+                ToastVariant::Info,
+            );
+        }
+        if !plan.unverified.is_empty() {
+            let zones: HashSet<&String> = plan.unverified.iter().map(|(z, _)| z).collect();
+            let pubkeys: HashSet<&String> = plan.unverified.iter().map(|(_, pk)| pk).collect();
+            self.toast(
+                format!(
+                    "Could not read the grant record for {} zone(s) from the relay, so {} \
                          member(s) not on this device's record were left alone. Check again \
                          from Admin → Encryption.",
-                        zones.len(),
-                        pubkeys.len()
-                    ),
-                    ToastVariant::Warning,
-                );
-            }
-            // Backups the relay is missing although this device holds the
-            // ledger: publish them unless this batch is about to (it pushes
-            // what it touches). An extension admin is not prompted here.
-            let touched: HashSet<(String, u32)> = plan
-                .grants
-                .iter()
-                .filter(|(_, r)| !r.is_empty())
-                .map(|(k, _)| (k.zone.clone(), k.epoch))
+                    zones.len(),
+                    pubkeys.len()
+                ),
+                ToastVariant::Warning,
+            );
+        }
+        // Backups the relay is missing although this device holds the
+        // ledger: publish them unless this batch is about to (it pushes
+        // what it touches). An extension admin is not prompted here.
+        let touched: HashSet<(String, u32)> = plan
+            .grants
+            .iter()
+            .filter(|(_, r)| !r.is_empty())
+            .map(|(k, _)| (k.zone.clone(), k.epoch))
+            .collect();
+        let repair: Vec<(String, u32)> = plan
+            .repair
+            .iter()
+            .filter(|z| !touched.contains(*z))
+            .cloned()
+            .collect();
+        if !extension && !repair.is_empty() {
+            // Detached: a slow or refusing relay must not hold up the
+            // grants below. One attempt per key per session.
+            let owner = signer.public_key().to_string();
+            let repair: Vec<(String, u32)> = repair
+                .into_iter()
+                .filter(|(z, e)| super::grant_backup::claim_repair(&owner, z, *e))
                 .collect();
-            let repair: Vec<(String, u32)> = plan
-                .repair
-                .iter()
-                .filter(|z| !touched.contains(*z))
-                .cloned()
-                .collect();
-            if !extension && !repair.is_empty() {
-                // Detached: a slow or refusing relay must not hold up the
-                // grants below. One attempt per key per session.
-                let owner = signer.public_key().to_string();
-                let repair: Vec<(String, u32)> = repair
-                    .into_iter()
-                    .filter(|(z, e)| super::grant_backup::claim_repair(&owner, z, *e))
-                    .collect();
-                if !repair.is_empty() {
-                    let (relay, store, signer) = (this.relay.clone(), this.store, signer.clone());
-                    spawn_local(async move {
-                        push_backups(&relay, &*signer, store, &repair).await;
-                    });
-                }
+            if !repair.is_empty() {
+                let (relay, store, signer) = (self.relay.clone(), self.store, signer.clone());
+                spawn_local(async move {
+                    push_backups(&relay, &*signer, store, &repair).await;
+                });
             }
-            let waiting = grant_count(&plan.grants);
-            if waiting == 0 {
-                return;
-            }
-            if extension {
-                let members: HashSet<&String> =
-                    plan.grants.iter().flat_map(|(_, r)| r.iter()).collect();
-                this.toast(
-                    format!(
-                        "{} member(s) are missing a zone key. Grant them from Admin → Encryption.",
-                        members.len()
-                    ),
-                    ToastVariant::Info,
-                );
-                return;
-            }
-            if gate == Gate::Unresolved {
-                // Granting now could reach members the registry would have
-                // left out. Nothing is sent until a probe settles.
-                this.toast(
+        }
+        let waiting = grant_count(&plan.grants);
+        if waiting == 0 {
+            return plan.unverified.is_empty();
+        }
+        if extension {
+            let members: HashSet<&String> =
+                plan.grants.iter().flat_map(|(_, r)| r.iter()).collect();
+            self.toast(
+                format!(
+                    "{} member(s) are missing a zone key. Grant them from Admin → Encryption.",
+                    members.len()
+                ),
+                ToastVariant::Info,
+            );
+            return false;
+        }
+        if gate == Gate::Unresolved {
+            // Granting now could reach members the registry would have
+            // left out. Nothing is sent until a probe settles.
+            self.toast(
                     format!(
                         "{waiting} grant(s) of zone keys were held back because the rotation \
                          registry could not be reached. Open Admin \u{2192} Encryption to try again."
                     ),
                     ToastVariant::Warning,
                 );
-                return;
-            }
-            let r = send_grants(
-                this.store,
-                &this.relay,
-                &*signer,
-                plan.grants,
-                Rc::new(|_, _| ()),
-            )
-            .await;
-            if let Some(s) = report_summary(&r) {
-                let variant = if s.problem {
-                    ToastVariant::Error
-                } else {
-                    ToastVariant::Success
-                };
-                this.toast(s.text, variant);
-            }
-        });
+            return false;
+        }
+        if self.auth.pubkey().get_untracked().as_deref() != Some(signer.public_key()) {
+            return false;
+        }
+        let r = send_grants(
+            self.store,
+            &self.relay,
+            &*signer,
+            plan.grants,
+            Rc::new(|_, _| ()),
+        )
+        .await;
+        if let Some(s) = report_summary(&r) {
+            let variant = if s.problem {
+                ToastVariant::Error
+            } else {
+                ToastVariant::Success
+            };
+            self.toast(s.text, variant);
+        }
+        r.failed == 0 && r.rejected == 0 && r.unconfirmed == 0 && plan.unverified.is_empty()
     }
 
     /// The registry gate for the sign-in sweep (see [`Gate`]). Legacy with the
@@ -1421,7 +1550,7 @@ impl AutoGrant {
             .auth
             .get_signer()
             .ok_or_else(|| "Sign in again to check for members awaiting a key.".to_string())?;
-        let p = self.plan(&*signer, None).await?;
+        let p = self.plan(&*signer, None, &HashSet::new()).await?;
         Ok(PendingReview {
             pending: p.pending,
             unverified: p.unverified,
@@ -1675,6 +1804,86 @@ mod tests {
         );
         assert!(plan.grants.iter().all(|(k, _)| k.zone == "zone3"));
         assert_eq!(grant_count(&plan.grants), 2); // me and b
+    }
+
+    #[test]
+    fn club_invitee_can_read_the_encrypted_post() {
+        use super::super::tests::{msg, signer, unsigned42};
+        use super::super::{apply_write_plan, decrypt_with, unwrap_any, validate_grant, WritePlan};
+        use futures::executor::block_on;
+        let admin = signer();
+        let member = signer();
+        let target = member.public_key().to_string();
+        let mut gate = GateRecords::default();
+        apply_receipts(
+            &mut gate,
+            &HashSet::from([Receipt {
+                zone_id: "zone2".into(),
+                pubkey: target.clone(),
+            }]),
+        );
+        let key = generate_zone_key("zone2", 5, admin.public_key(), 0).unwrap();
+        let mut zone = rule("zone2", "club", false);
+        zone.required_cohorts.push("zone2".into());
+        let plan = plan_missing(
+            &[zone],
+            &[(target.clone(), vec!["zone2".into(), "club".into()])],
+            admin.public_key(),
+            &HashMap::from([("zone2".into(), vec![key.clone()])]),
+            &HashMap::new(),
+            &gate,
+            Some(&HashSet::from([target.clone()])),
+        );
+        assert_eq!(plan.grants.len(), 1);
+        assert_eq!(plan.grants[0].1, vec![target.clone()]);
+        let wrap = block_on(build_grant_wrap(&admin, &target, &plan.grants[0].0, 100)).unwrap();
+        assert!(block_on(unwrap_any(&wrap, &signer())).is_err());
+        let (sealer, rumor) = block_on(unwrap_any(&wrap, &member)).unwrap();
+        let received = validate_grant(&rumor, &sealer, true, 1).unwrap();
+        let out = block_on(apply_write_plan(
+            &WritePlan::Encrypt(key),
+            &admin,
+            unsigned42(&admin, "private test"),
+        ))
+        .unwrap();
+        assert_eq!(
+            decrypt_with(&msg(&admin, &out.content, out.tags), &received).unwrap(),
+            "private test"
+        );
+    }
+
+    #[test]
+    fn receipt_only_approves_the_invited_zone_and_still_requires_membership() {
+        let mut gate = GateRecords::default();
+        let receipts = serde_json::from_value(serde_json::json!([
+            {"zone_id":"zone3","pubkey":pk('b')},{"zone_id":"zone3","pubkey":pk('c')},
+            {"zone_id":"zone3","pubkey":pk('d')}
+        ]))
+        .unwrap();
+        apply_receipts(&mut gate, &receipts);
+        let mut keys = held("zone3", &[1]);
+        keys.extend(held("other", &[1]));
+        let plan = plan_missing(
+            &[
+                rule("zone3", "family", false),
+                rule("other", "family", false),
+            ],
+            &members(),
+            ME,
+            &keys,
+            &HashMap::new(),
+            &gate,
+            None,
+        );
+        assert_eq!(plan.pending, vec![("other".to_string(), pk('b'))]);
+        let recipients = &plan
+            .grants
+            .iter()
+            .find(|(k, _)| k.zone == "zone3")
+            .unwrap()
+            .1;
+        assert!(recipients.contains(&pk('b')));
+        assert!(!recipients.contains(&pk('c')) && !recipients.contains(&pk('d')));
     }
 
     #[test]

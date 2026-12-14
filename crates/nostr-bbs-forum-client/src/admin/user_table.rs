@@ -5,6 +5,7 @@
 
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
+use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen_futures::spawn_local;
 
@@ -79,6 +80,44 @@ type AdminToggleCallback = Rc<dyn Fn(String, bool)>;
 /// Callback type for user deletion: (pubkey, also_delete_events).
 type DeleteCallback = Rc<dyn Fn(String, bool)>;
 
+/// Only group explicit links to a listed parent. Keep missing or
+/// malformed links visible and never infer a link from a name.
+fn group_users(
+    users: Vec<WhitelistUser>,
+    links: &HashMap<String, String>,
+) -> Vec<(WhitelistUser, Vec<WhitelistUser>)> {
+    let mut roots = Vec::new();
+    let mut children: HashMap<String, Vec<WhitelistUser>> = HashMap::new();
+    let present: std::collections::HashSet<_> = users.iter().map(|u| u.pubkey.clone()).collect();
+    for u in users {
+        if let Some(parent) = links
+            .get(&u.pubkey)
+            .filter(|p| present.contains(*p) && !links.contains_key(*p))
+        {
+            children.entry(parent.clone()).or_default().push(u);
+        } else {
+            roots.push(u);
+        }
+    }
+    roots
+        .into_iter()
+        .map(|u| {
+            let previous = children.remove(&u.pubkey).unwrap_or_default();
+            (u, previous)
+        })
+        .collect()
+}
+
+fn member_label(u: &WhitelistUser) -> String {
+    let name = u
+        .display_name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .or(u.handle.as_deref())
+        .unwrap_or("Member");
+    format!("{name} · {}", Abbrev::Long.apply(&u.pubkey))
+}
+
 /// Whitelist user table. Shows username, cohorts, and an edit button for each user.
 /// Calls `on_update_cohorts` with the cohorts added and removed when a user's
 /// cohorts are changed.
@@ -96,6 +135,50 @@ pub fn UserTable(
     let admin_callback = on_toggle_admin.0;
     let delete_callback = on_delete_user.0;
 
+    let admin = super::use_admin();
+    let groups = admin.state.groups;
+    let cache = crate::stores::profile_cache::try_use_profile_cache();
+    let auth = use_auth();
+    let source = RwSignal::new(String::new());
+    let target = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let save = Callback::new(move |(member, leader, remove): (String, String, bool)| {
+        if member.is_empty() || leader.is_empty() || busy.get_untracked() {
+            return;
+        }
+        let Some(signer) = auth.get_signer() else {
+            admin.state.error.set(Some("Please sign in again.".into()));
+            return;
+        };
+        let state = admin.state.clone();
+        busy.set(true);
+        let url = format!(
+            "{}/api/admin/user-groups",
+            crate::utils::relay_url::auth_api_base()
+        );
+        let body = serde_json::json!({"member":member,"leader":leader,"remove":remove}).to_string();
+        spawn_local(async move {
+            match fetch_with_nip98_post_signer(&url, &body, &*signer).await {
+                Ok(_) => {
+                    state.error.try_set(None);
+                    groups.try_update(|m| {
+                        if remove {
+                            m.remove(&member);
+                        } else {
+                            m.insert(member, leader);
+                        }
+                    });
+                    source.try_set(String::new());
+                }
+                Err(e) => {
+                    state
+                        .error
+                        .try_set(Some(format!("Could not update group: {e}")));
+                }
+            }
+            busy.try_set(false);
+        });
+    });
     view! {
         <div class="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden">
             // Table header
@@ -117,22 +200,68 @@ pub fn UserTable(
                             </div>
                         }.into_any()
                     } else {
-                        let cb = callback.clone();
-                        let acb = admin_callback.clone();
-                        let dcb = delete_callback.clone();
-                        user_list.into_iter().map(move |user| {
-                            let cb_for_row = cb.clone();
-                            let acb_for_row = acb.clone();
-                            let dcb_for_row = dcb.clone();
-                            view! {
-                                <UserRow
-                                    user=user
-                                    editing_pubkey=editing_pubkey
-                                    editing_cohorts=editing_cohorts
-                                    on_save=UpdateCohortsCb(cb_for_row)
-                                    on_toggle_admin=AdminToggleCb(acb_for_row)
-                                    on_delete_user=DeleteCb(dcb_for_row)
-                                />
+                        let aliases = cache.map(|c| c.successors.get()).unwrap_or_default();
+                        let mut links = groups.get();
+                        links.extend(aliases.clone());
+                        let grouped = group_users(user_list, &links);
+                        let mut options: Vec<_> = grouped.iter()
+                            .filter(|(u, _)| !links.contains_key(&u.pubkey))
+                            .map(|(u, _)| (member_label(u), u.pubkey.clone()))
+                            .collect();
+                        options.sort();
+                        let options=std::sync::Arc::new(options);
+                        let row=|user|view! {
+                            <UserRow user=user editing_pubkey=editing_pubkey editing_cohorts=editing_cohorts
+                                on_save=UpdateCohortsCb(callback.clone()) on_toggle_admin=AdminToggleCb(admin_callback.clone())
+                                on_delete_user=DeleteCb(delete_callback.clone()) />
+                        };
+                        grouped.into_iter().map(|(user,children)|{
+                            let pk=user.pubkey.clone();
+                            let can_merge = children.is_empty() && !links.contains_key(&pk) && options.len() > 1;
+                            let count=children.len();
+                            let parent=pk.clone();
+                            let options=options.clone();
+                            view!{
+                                <div>
+                                    {row(user)}
+                                    {can_merge.then(||{
+                                        let key=pk.clone();
+                                        let selected=pk.clone();
+                                        view!{
+                                            <button class="block ml-auto mr-4 mb-2 text-xs text-amber-300 underline" on:click=move |_|{
+                                                target.set(String::new());source.set(key.clone());
+                                            }>"Merge into user group"</button>
+                                            <Show when=move ||source.get()==selected>
+                                                <div class="p-4 bg-gray-900 text-sm space-y-2">
+                                                    <p>"Group this key under another member in Admin only. Posts, permissions and keys stay separate."</p>
+                                                    <select aria-label="Choose group owner" class="w-full bg-gray-800 p-2" on:change=move |ev|target.set(event_target_value(&ev))>
+                                                        <option value="">"Choose a member…"</option>
+                                                        {options.iter().filter(|(_,k)|k!=&pk).map(|(label,k)|view!{<option value=k.clone()>{label.clone()}</option>}).collect_view()}
+                                                    </select>
+                                                    <button class="text-amber-300 mr-4 disabled:opacity-40" disabled=move ||busy.get()||target.get().is_empty()
+                                                        on:click=move |_|save.run((source.get_untracked(),target.get_untracked(),false))>"Merge"</button>
+                                                    <button on:click=move |_|source.set(String::new())>"Cancel"</button>
+                                                </div>
+                                            </Show>
+                                        }
+                                    })}
+                                    {(count>0).then(||view!{
+                                        <details class="pl-4 pb-2 border-l-2 border-amber-500/40">
+                                            <summary class="cursor-pointer text-sm text-amber-300">{format!("Linked keys ({count})")}</summary>
+                                            {children.into_iter().map(|child|{
+                                                let member=child.pubkey.clone();
+                                                let leader=parent.clone();
+                                                let alias=aliases.contains_key(&member);
+                                                view!{<div class="bg-gray-900 py-2">
+                                                    {if alias {view!{<span class="ml-4 text-xs text-gray-400">"Previous key · public alias"</span>}.into_any()}
+                                                    else {view!{<button class="block ml-auto mr-4 text-xs text-amber-300 underline" disabled=move ||busy.get()
+                                                        on:click=move |_|save.run((member.clone(),leader.clone(),true))>"Remove from group"</button>}.into_any()}}
+                                                    {row(child)}
+                                                </div>}
+                                            }).collect_view()}
+                                        </details>
+                                    })}
+                                </div>
                             }
                         }).collect_view().into_any()
                     }
@@ -1118,6 +1247,22 @@ mod tests {
 
     /// The live shape: Welcome widened its `write_cohorts` so migrated members
     /// can post in Support; Minimoonoir is gated by its dual-accept cohorts.
+    #[test]
+    fn only_explicit_links_with_a_parent_are_collapsed() {
+        let user = |pk: &str| {
+            serde_json::from_value(serde_json::json!({"pubkey":pk,"displayName":"same"})).unwrap()
+        };
+        let users = vec![user("old"), user("new"), user("other"), user("orphan")];
+        let links = HashMap::from([
+            ("old".into(), "new".into()),
+            ("orphan".into(), "missing".into()),
+        ]);
+        let grouped = group_users(users, &links);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].0.pubkey, "new");
+        assert_eq!(grouped[0].1[0].pubkey, "old");
+    }
+
     fn live_zones() -> Vec<crate::stores::zones::Zone> {
         serde_json::from_str(
             r#"[

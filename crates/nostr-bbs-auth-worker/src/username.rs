@@ -703,7 +703,11 @@ pub async fn handle_admin_registrations(
                     })
                 })
                 .collect();
-            json_response(env, &json!({ "ok": true, "registrations": items }), 200)
+            json_response(
+                env,
+                &json!({ "ok": true, "registrations": items, "groups": crate::groups::list(env).await? }),
+                200,
+            )
         }
         Err(e) => error_json(env, &e.message(), e.http_status()),
     }

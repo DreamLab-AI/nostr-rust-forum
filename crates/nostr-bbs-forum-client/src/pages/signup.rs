@@ -1,32 +1,5 @@
-//! Signup wizard — 3 phases:
-//!
-//! 1. **Identity**: display name (the public screen name, required) + an
-//!    OPTIONAL, admin-only real name (stored server-side in D1 via
-//!    `POST /api/profile/real-name`, never published). No NIP-05 handle is
-//!    claimed here — the federated `@host` handle is an advanced opt-in that
-//!    users can claim later from Settings, so onboarding stays to the two
-//!    fields a newcomer actually needs.
-//! 2. **Profile**: a short, reassuring confirmation that the account exists and
-//!    lives on the user's device. The raw technical identifiers (public key,
-//!    Solid WebID, git-pod clone command — per ADR-089) are kept behind an
-//!    "Advanced details" disclosure so they stay AVAILABLE without dominating
-//!    the page; the real safety net is the key backup in the next step. The
-//!    keypair is still generated on-device and the pod is still provisioned
-//!    eagerly (`POST {POD_API}/.provision`) — only the copy/layout changed.
-//! 3. **Backup**: a single printable recovery sheet that folds in the recovery
-//!    key, sign-in QR and plain-English notes — one download keeps access.
-//!    Required before exit (ADR-095).
-//!
-//! UX note (operator guidance): users don't care about Nostr, relays, pods,
-//! keypairs or NIP-XX — but "private" is good. The primary reading path leads
-//! with plain-English benefits; protocol terms are de-emphasised behind
-//! disclosures or wrapped in `InfoTerm` explainers. No functionality is
-//! removed — only the cognitive load.
-//!
-//! Uses the JSS-derived primitives shipped in solid-pod-rs 0.5: provision-keys
-//! (pod is provisioned on first authed request), JSON-LD WebID export
-//! (`<pod_url>/profile/card.jsonld` for a new pod; a pod created before that
-//! keeps `profile/card`), and git-auto-init (`git clone <pod_url>`).
+//! Create a local account and offer a private sign-in link on the forum root.
+//! The existing connect handler consumes and scrubs the fragment.
 
 use leptos::prelude::*;
 use leptos_router::components::A;
@@ -41,9 +14,7 @@ use crate::app::{base_href, safe_return_to};
 use crate::auth::use_auth;
 use crate::components::copy_key::CopyKey;
 use crate::components::info_term::InfoTerm;
-use crate::components::recovery_sheet::RecoverySheet;
 use crate::components::toast::{use_toasts, ToastVariant};
-use crate::utils::relay_url::relay_url;
 use crate::utils::shorten_pubkey;
 
 const POD_API: &str = match option_env!("VITE_POD_API_URL") {
@@ -72,7 +43,6 @@ fn clipboard_copy(text: &str, what: &str, toasts: crate::components::toast::Toas
 enum Phase {
     Identity,
     Profile,
-    Backup,
 }
 
 /// Slugify a display name into a candidate NIP-05 handle, with a short pubkey
@@ -288,15 +258,6 @@ pub fn SignupPage() -> impl IntoView {
     let phase = RwSignal::new(Phase::Identity);
     let privkey_hex = RwSignal::new(String::new());
     let is_busy = RwSignal::new(false);
-    // ADR-095 gate: the finish/exit control in the Backup phase stays disabled
-    // until the recovery sheet has been printed AND confirmed (`sheet_ready`),
-    // unless the user takes the explicit advanced override.
-    let sheet_ready = RwSignal::new(false);
-    let advanced_override = RwSignal::new(false);
-    // At the finish step: store the generated key in this browser and stay
-    // signed in. On by default (operator decision 2026-11-28); untick on a
-    // shared device.
-    let remember = RwSignal::new(true);
     // Phase 2: the raw technical identifiers (public key / WebID / git clone)
     // are collapsed by default — they are informational, not the safety net.
     let show_advanced = RwSignal::new(false);
@@ -309,6 +270,9 @@ pub fn SignupPage() -> impl IntoView {
     // Phase 1 → 2: create identity (generate key, publish kind-0, store the
     // optional admin-only real name, provision the pod).
     let do_create = move || {
+        if is_busy.get_untracked() || is_authed.get_untracked() {
+            return;
+        }
         let display = display_name.get_untracked().trim().to_string();
         if display.is_empty() || display.len() < 2 {
             auth.set_error("Display name must be at least 2 characters");
@@ -330,6 +294,8 @@ pub fn SignupPage() -> impl IntoView {
         match auth.register_with_generated_key(&display) {
             Ok(hex) => {
                 privkey_hex.set(hex);
+                phase.set(Phase::Profile);
+                is_busy.set(false);
                 let auth_for_pod = auth;
                 let display_for_handle = display.clone();
                 spawn_local(async move {
@@ -360,15 +326,13 @@ pub fn SignupPage() -> impl IntoView {
                     // still covers any failure on first pod access).
                     match provision_pod(auth_for_pod).await {
                         Ok(reported) => {
-                            confirmed_webid.set(reported);
+                            confirmed_webid.try_set(reported);
                             web_sys::console::log_1(&"[signup] pod provisioned".into());
                         }
                         Err(e) => web_sys::console::warn_1(
                             &format!("[signup] pod provision deferred: {e}").into(),
                         ),
                     }
-                    is_busy.set(false);
-                    phase.set(Phase::Profile);
                 });
             }
             Err(e) => {
@@ -378,22 +342,13 @@ pub fn SignupPage() -> impl IntoView {
         }
     };
 
-    // The real exit: confirm backup + navigate away. Performs no gating itself
-    // so it can be reused by both the gated finish button and the override.
+    // Preserve the device's existing sign-in preference. Continuing does
+    // not assert that the member has saved a backup.
     let finish_signup = Callback::new(move |()| {
-        // Honour the "keep me signed in" opt-in: on = move the generated key to
-        // durable localStorage; off (default) = leave it session-scoped.
-        auth.set_remember_me(remember.get_untracked());
-        auth.confirm_nsec_backup();
         let dest = return_to();
         navigate.with_value(|nav| nav(&dest, NavigateOptions::default()));
     });
 
-    // Redirect if already authenticated AND not in the middle of the new
-    // wizard. Crucially we hold the user inside Phases 2 and 3 (profile +
-    // backup) — they only flow to `/forums` via the explicit finish control.
-    // Pre-existing returning users (no signup in flight, is_busy never set)
-    // still get the redirect.
     Effect::new(move |_| {
         if is_authed.get() && phase.get() == Phase::Identity && !is_busy.get() {
             let dest = return_to();
@@ -445,7 +400,7 @@ pub fn SignupPage() -> impl IntoView {
 
                     // Step indicator
                     <div class="flex items-center justify-center gap-2 text-xs" data-testid="signup-stepper">
-                        {[("Your name", Phase::Identity), ("Your account", Phase::Profile), ("Save access", Phase::Backup)]
+                        {[("Your name", Phase::Identity), ("Save access", Phase::Profile)]
                             .iter().enumerate().map(|(i, &(label, p))| {
                                 view! {
                                     <span class=move || {
@@ -551,54 +506,25 @@ pub fn SignupPage() -> impl IntoView {
                         </div>
                     </Show>
 
-                    // ── Phase 2: account confirmation ─────────────────
-                    // Reassuring, plain-English confirmation. The raw technical
-                    // identifiers are kept AVAILABLE behind an "Advanced details"
-                    // disclosure — they are informational; the real safety net is
-                    // the recovery sheet in the next step.
                     <Show when=move || phase.get() == Phase::Profile>
-                        <div class="text-center">
-                            <div class="mx-auto w-12 h-12 rounded-full bg-green-500/15 flex items-center justify-center mb-1">
-                                <svg class="w-6 h-6 text-green-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                    <polyline points="20 6 9 17 4 12" stroke-linecap="round" stroke-linejoin="round"/>
-                                </svg>
-                            </div>
-                            <h1 class="text-3xl font-bold text-white">"You\u{2019}re all set"</h1>
-                            <p class="mt-2 text-gray-400 text-sm">
-                                {move || {
-                                    let name = display_name.get_untracked();
-                                    if name.trim().is_empty() {
-                                        "Your account is ready and lives on this device. Next, let\u{2019}s save a backup so you never lose access.".to_string()
-                                    } else {
-                                        format!("Your account is ready, {}. It lives on this device — next, let\u{2019}s save a backup so you never lose access.", name.trim())
-                                    }
-                                }}
-                            </p>
-                        </div>
-
-                        <div class="bg-gray-900/50 border border-gray-700/40 rounded-xl p-4 text-sm text-gray-300 space-y-2" data-testid="signup-account-summary">
-                            <p class="flex items-start gap-2">
-                                <span class="text-green-400 mt-0.5">"\u{2713}"</span>
-                                <span>"Created privately on your device — no email or password to remember."</span>
-                            </p>
-                            <p class="flex items-start gap-2">
-                                <span class="text-green-400 mt-0.5">"\u{2713}"</span>
-                                <span>"Your own private space for posts and files is ready to use."</span>
-                            </p>
-                            <p class="flex items-start gap-2">
-                                <span class="text-amber-400 mt-0.5">"!"</span>
-                                <span>"There\u{2019}s no \u{201c}forgot password\u{201d} — the next step saves your way back in. Don\u{2019}t skip it."</span>
-                            </p>
-                        </div>
-
-                        <button
-                            data-testid="signup-continue-backup"
-                            on:click=move |_: web_sys::MouseEvent| phase.set(Phase::Backup)
-                            class="w-full bg-amber-500 hover:bg-amber-400 text-gray-900 font-semibold py-3 px-4 rounded-xl transition-colors"
-                        >
-                            "Continue \u{2192} save my access"
-                        </button>
-
+                        <div class="space-y-4">
+                            <h1 class="text-2xl font-bold text-white">"Save your private sign-in link"</h1>
+                            <p class="text-sm text-gray-300">"Save it in your password manager to sign in on another device. Anyone with this link can use your account. Never share it."</p>
+                            {move || {
+                                let hex=privkey_hex.get();
+                                let link=web_sys::window().and_then(|w|w.location().origin().ok())
+                                    .and_then(|origin| private_link(&origin,&base_href(""),&hex));
+                                let value=link.clone().unwrap_or(hex);
+                                let label=if link.is_some() {"Copy sign-in link"} else {"Copy private key"};
+                                view! {
+                                    <input readonly type="text" autocomplete="off" spellcheck="false" aria-label="Private sign-in credential" data-testid="signup-private-link"
+                                        class="w-full rounded-lg bg-gray-900 p-3 text-xs font-mono text-gray-200" prop:value=value.clone() />
+                                    <button class="w-full rounded-xl bg-amber-500 hover:bg-amber-400 text-gray-900 font-semibold py-3"
+                                        on:click=move |_| clipboard_copy(&value,"Private sign-in details",toasts)>{label}</button>
+                                }
+                            }}
+                            <button data-testid="signup-finish" class="w-full py-3 text-amber-300 border border-amber-400/50 rounded-xl"
+                                on:click=move |_| finish_signup.run(())>"Continue"</button>
                         // Advanced: the raw technical identifiers, collapsed by
                         // default. Functionality (Copy) is unchanged — only the
                         // emphasis. Toggled via a plain disclosure button.
@@ -700,90 +626,6 @@ pub fn SignupPage() -> impl IntoView {
                                 </div>
                             </Show>
                         </div>
-                    </Show>
-
-                    // ── Phase 3: save access (one recovery sheet, ADR-095) ──
-                    // One download is the whole story: the printable sheet folds
-                    // in the recovery key, the phone sign-in QR and plain-English
-                    // notes. We no longer also render a separate key card — that
-                    // was the "preview of everything" that overwhelmed people.
-                    // Client-side only: the recovery key never leaves the browser.
-                    <Show when=move || phase.get() == Phase::Backup>
-                        <div class="space-y-6">
-                            <div class="text-center">
-                                <h1 class="text-3xl font-bold text-white">"Save your way back in"</h1>
-                                <p class="mt-2 text-gray-400 text-sm">
-                                    "There\u{2019}s no password to reset, so this one sheet is how you get back into your account — on a new phone, a new computer, or if this browser is cleared. Save it as a PDF and keep it somewhere safe."
-                                </p>
-                            </div>
-
-                            // Printable recovery & device-onboarding sheet — the
-                            // single download. Keep your private details on it.
-                            <RecoverySheet
-                                privkey_hex=privkey_hex.get_untracked()
-                                pubkey_hex=pubkey.get_untracked().unwrap_or_default()
-                                relay_url=relay_url()
-                                display_name=display_name.get_untracked()
-                                nip05=None
-                                on_ready=Callback::new(move |()| sheet_ready.set(true))
-                            />
-
-                            // Gated finish control + advanced override.
-                            <div class="rs-screen-controls space-y-3">
-                                // Store the key locally and stay signed in.
-                                // Default ON, with an explicit caveat that this
-                                // is a personal-use convenience, not an org / agent
-                                // collaboration flow (those want managed keys).
-                                <label class="flex items-start gap-2 cursor-pointer select-none rounded-xl border border-gray-700/60 bg-gray-800/40 p-3">
-                                    <input
-                                        type="checkbox"
-                                        data-testid="signup-remember"
-                                        prop:checked=move || remember.get()
-                                        on:change=move |ev| remember.set(event_target_checked(&ev))
-                                        class="mt-0.5 h-4 w-4 shrink-0 rounded border-gray-600 bg-gray-900 text-amber-500 focus:ring-amber-500 focus:ring-offset-0"
-                                    />
-                                    <span class="text-xs text-gray-400 leading-snug">
-                                        <span class="text-gray-300 font-medium">"Keep me signed in on this device"</span>
-                                        " — stores your key in this browser so you won\u{2019}t need your recovery sheet next time. "
-                                        "Convenient for personal use on your own device. "
-                                        <span class="text-amber-400/90">"Not suitable for organisation or agent collaboration"</span>
-                                        " — those should use a passkey or managed keys, not a browser-stored key. Untick this on a shared or public computer."
-                                    </span>
-                                </label>
-                                <button
-                                    data-testid="signup-finish"
-                                    prop:disabled=move || {
-                                        finish_blocker(sheet_ready.get(), advanced_override.get()).is_some()
-                                    }
-                                    aria-describedby="signup-finish-hint"
-                                    on:click=move |_: web_sys::MouseEvent| finish_signup.run(())
-                                    class="w-full bg-amber-500 hover:bg-amber-400 disabled:opacity-40 \
-                                           disabled:cursor-not-allowed text-gray-900 font-semibold \
-                                           py-3 px-4 rounded-xl transition-colors"
-                                >
-                                    "Done — take me to the forum"
-                                </button>
-                                // Say what the disabled button is waiting for.
-                                {move || finish_blocker(sheet_ready.get(), advanced_override.get()).map(|why| view! {
-                                    <p id="signup-finish-hint" class="text-xs text-gray-400 text-center" data-testid="signup-finish-hint">
-                                        {why}
-                                    </p>
-                                })}
-                                <Show
-                                    when=move || !(sheet_ready.get() || advanced_override.get())
-                                >
-                                    <button
-                                        data-testid="signup-advanced-override"
-                                        on:click=move |_: web_sys::MouseEvent| {
-                                            advanced_override.set(true);
-                                        }
-                                        class="block w-full text-center text-xs text-gray-500 \
-                                               hover:text-gray-300 underline"
-                                    >
-                                        "I\u{2019}ve already saved it elsewhere (skip)"
-                                    </button>
-                                </Show>
-                            </div>
                         </div>
                     </Show>
 
@@ -800,23 +642,9 @@ pub fn SignupPage() -> impl IntoView {
     }
 }
 
-/// Read a checkbox's `checked` state from a DOM `change` event.
-fn event_target_checked(ev: &leptos::ev::Event) -> bool {
-    use wasm_bindgen::JsCast;
-    ev.target()
-        .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|el| el.checked())
-        .unwrap_or(false)
-}
-
-/// Why the Backup phase's finish button is still disabled, or `None` once it
-/// may be used: a copy of the recovery sheet made (downloaded or printed) and
-/// the "saved" box ticked (`sheet_ready`, ADR-095), or the explicit skip.
-fn finish_blocker(sheet_ready: bool, advanced_override: bool) -> Option<&'static str> {
-    (!(sheet_ready || advanced_override)).then_some(
-        "To finish, use \u{201c}Download recovery file\u{201d} or \u{201c}Print a paper copy \
-         instead\u{201d}, and tick \u{201c}I\u{2019}ve saved this somewhere safe\u{201d}.",
-    )
+fn private_link(origin: &str, base: &str, hex: &str) -> Option<String> {
+    let nsec = nostr_bbs_core::encode_nsec(hex).ok()?;
+    Some(crate::utils::connect_link::connect_url(origin, base, &nsec))
 }
 
 #[cfg(test)]
@@ -824,14 +652,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finish_is_blocked_with_a_reason_until_a_copy_is_made_and_ticked() {
-        let why = finish_blocker(false, false).expect("blocked");
-        assert!(why.contains("Download recovery file"), "{why}");
-        assert!(why.contains("Print a paper copy"), "{why}");
-        assert!(why.contains("saved this somewhere safe"), "{why}");
-        assert_eq!(finish_blocker(true, false), None);
-        assert_eq!(finish_blocker(false, true), None, "the explicit skip");
-        assert_eq!(finish_blocker(true, true), None);
+    fn sign_in_key_only_appears_in_the_root_fragment() {
+        let link = private_link("https://example.org", "/community", PK).unwrap();
+        assert_eq!(
+            link.split_once('#').unwrap().0,
+            "https://example.org/community/"
+        );
+        assert!(link.ends_with(&format!("#k={}", nostr_bbs_core::encode_nsec(PK).unwrap())));
     }
 
     const PK: &str = "00000000000000000000000000000000000000000000000000000000000000a1";
