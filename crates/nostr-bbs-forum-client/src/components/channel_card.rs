@@ -60,6 +60,7 @@ pub fn ChannelCard(channel: ChannelInfo) -> impl IntoView {
     // reported 0 and channel cards never flagged unread; H1 / board #24.)
     let channel_store = use_channel_store();
     let read_store = use_read_positions();
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     let messages_sig = channel_store.channel_messages;
     let last_read = read_store.last_read_timestamp(channel.id.clone());
     let unread_cid = channel.id.clone();
@@ -67,7 +68,7 @@ pub fn ChannelCard(channel: ChannelInfo) -> impl IntoView {
         let last_read = last_read.get();
         messages_sig.with(|m| {
             m.get(&unread_cid)
-                .map(|events| crate::topics::unread_count(events, last_read))
+                .map(|events| reads.unread_count(events, last_read))
                 .unwrap_or(0)
         })
     });

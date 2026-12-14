@@ -110,6 +110,7 @@ pub fn App() -> impl IntoView {
     nostr_bbs_client_core::stores::thread_subs::provide_thread_subs();
     // Per-topic read marks: where a thread opens (its first unread post).
     nostr_bbs_client_core::stores::topic_read::provide_topic_read();
+    nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     nostr_bbs_client_core::stores::subs_panel::provide_subs_panel();
     // Encrypted-zone search loads at sign-in, not at the first search.

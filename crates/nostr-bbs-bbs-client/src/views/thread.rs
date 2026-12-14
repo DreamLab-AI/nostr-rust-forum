@@ -32,7 +32,6 @@ use nostr_bbs_client_core::stores::custom_emoji::use_custom_emoji_store;
 use nostr_bbs_client_core::stores::mute::use_mute_store;
 use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
 use nostr_bbs_client_core::stores::reactions::use_reaction_store;
-use nostr_bbs_client_core::stores::read_position::use_read_positions;
 use nostr_bbs_client_core::stores::thread_subs::use_thread_subs;
 use nostr_bbs_client_core::stores::topic_read::{read_mark_for, use_topic_read};
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
@@ -181,7 +180,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let channels = use_channel_store();
     let auth = use_auth();
-    let read_pos = use_read_positions();
     let zk_store = try_use_zone_key_store();
     let enc_gate = encryption_enabled();
 
@@ -277,16 +275,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
             channels.request_topic_stats(&relay, &cid, &ids, gated);
         });
     }
-
-    Effect::new(move |_| {
-        let cid = cid.get_value();
-        let latest = channels
-            .channel_messages
-            .with(|m| m.get(&cid).and_then(|evs| latest_post(evs)));
-        if let Some((id, ts)) = latest {
-            read_pos.mark_read(&cid, &id, ts);
-        }
-    });
 
     let settled = Memo::new(move |_| {
         let cid = cid.get_value();
@@ -897,7 +885,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
     let relay = expect_context::<RelayConnection>();
     let channels = use_channel_store();
     let mute = use_mute_store();
-    let read_pos = use_read_positions();
     let auth = use_auth();
     let toasts = use_toasts();
     let topic_read = use_topic_read();
@@ -1302,6 +1289,12 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         });
     }
 
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
+    Effect::new(move |_| {
+        if ready.get() {
+            topic_root.with(|root| cards.with(|cards| reads.record_page(root.as_ref(), cards)));
+        }
+    });
     // Reading a page marks the topic read up to the newest post on it, never
     // further: the per-topic mark (where the topic next opens) and, for a
     // followed topic, the subscriptions panel's count.
@@ -1321,17 +1314,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         };
         for id in read_ids() {
             topic_read.mark(&id, upto);
-        }
-    });
-
-    // Reading the topic marks its channel read at the newest post held.
-    Effect::new(move |_| {
-        let cid = cid.get_value();
-        let latest = channels
-            .channel_messages
-            .with(|m| m.get(&cid).and_then(|evs| latest_post(evs)));
-        if let Some((id, ts)) = latest {
-            read_pos.mark_read(&cid, &id, ts);
         }
     });
 

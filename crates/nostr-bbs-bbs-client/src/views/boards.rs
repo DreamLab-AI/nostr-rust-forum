@@ -147,6 +147,7 @@ pub fn ZoneView(slug: String) -> impl IntoView {
     let router = use_router();
     let channels = use_channel_store();
     let read_pos = use_read_positions();
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     let relay = expect_context::<RelayConnection>();
     let zk_store = try_use_zone_key_store();
     let enc_gate = encryption_enabled();
@@ -277,7 +278,7 @@ pub fn ZoneView(slug: String) -> impl IntoView {
                             let count = channels.count_for(&cid);
                             let unread = channels.channel_messages.with(|m| {
                                 m.get(&cid).map_or(0, |evs| {
-                                    nostr_bbs_client_core::topics::unread_count(
+                                    reads.unread_count(
                                         evs,
                                         read_ts.get(&cid).copied().unwrap_or(0),
                                     )

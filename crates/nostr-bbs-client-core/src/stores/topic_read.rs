@@ -288,6 +288,54 @@ impl TopicReadStore {
         }
     }
 
+    pub(super) fn export(self, owner: &str) -> std::collections::BTreeMap<String, u64> {
+        self.owned.with(|o| {
+            if o.owner.as_deref() == Some(owner) {
+                o.marks.marks.iter().cloned().collect()
+            } else {
+                Default::default()
+            }
+        })
+    }
+
+    pub(super) fn apply(
+        self,
+        owner: &str,
+        marks: &std::collections::BTreeMap<String, u64>,
+        floor: u64,
+    ) {
+        if self
+            .owned
+            .with_untracked(|o| o.owner.as_deref() != Some(owner))
+        {
+            return;
+        }
+        let now = now_secs();
+        let mut changed = false;
+        let mut moved = false;
+        self.owned.maybe_update(|o| {
+            if floor > o.floor {
+                o.floor = floor.min(now);
+                moved = true;
+            }
+            let mut next = o.marks.clone();
+            for (id, ts) in marks {
+                next.mark(id, *ts, now);
+            }
+            if o.marks != next {
+                o.marks = next;
+                changed = true;
+            }
+            moved || changed
+        });
+        if changed {
+            self.persist();
+        }
+        if moved {
+            self.persist_floor();
+        }
+    }
+
     /// Switch to `owner`'s marks (the signed-in pubkey, or `None`), loading
     /// what is stored for them. The previous account's marks leave memory.
     fn switch_owner(&self, owner: Option<String>) {

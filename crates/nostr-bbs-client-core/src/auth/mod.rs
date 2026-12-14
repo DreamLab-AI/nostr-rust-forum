@@ -833,7 +833,15 @@ impl AuthStore {
         );
         // Captured before anything is cleared: the signer, the list and the
         // last relay copy seen, held only by the job.
-        let job = crate::stores::thread_subs::sign_out_flush();
+        let mut job = crate::stores::thread_subs::sign_out_flush();
+        if let Some(flush) = crate::stores::read_state::sign_out_flush() {
+            job = Some(match job {
+                Some(subs) => Box::pin(async move {
+                    futures_util::future::join(subs, flush).await;
+                }),
+                None => flush,
+            });
+        }
         // Terminal for this document, on every path and before any await: a
         // cancelled load (Esc, Stop) leaves a page that refuses sign-in.
         SIGNED_OUT.with(|f| f.set(true));

@@ -24,6 +24,7 @@ use crate::utils::lookup::SyncReceipt;
 use crate::zone_crypto::store::{is_restored_original, ZoneKeyStore};
 
 mod topic_pages;
+pub(crate) use topic_pages::is_locked;
 
 pub use topic_pages::{FallbackReason, OwnReply, TopicPageView};
 

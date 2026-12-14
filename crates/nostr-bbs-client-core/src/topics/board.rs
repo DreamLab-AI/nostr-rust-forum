@@ -696,7 +696,7 @@ pub fn unread_count(events: &[NostrEvent], last_read: u64) -> u32 {
         .count() as u32
 }
 
-fn is_board_post(event: &NostrEvent) -> bool {
+pub(crate) fn is_board_post(event: &NostrEvent) -> bool {
     matches!(event.kind, 42 | 1111) && edit_target_of(event).is_none()
 }
 

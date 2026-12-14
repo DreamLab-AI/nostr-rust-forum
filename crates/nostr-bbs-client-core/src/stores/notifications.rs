@@ -258,7 +258,7 @@ pub struct NotificationStoreV2 {
     /// until the resolver's first pass. Appended to [`SYNC_STATE_KEY`] so state
     /// is scoped per account; a change here (login / account switch) reloads the
     /// baseline and resets the dedup sets.
-    owner: RwSignal<Option<String>>,
+    pub(super) owner: RwSignal<Option<String>>,
     /// Channel ids already turned into a "new topic" notification (in-memory;
     /// channel creations are rare and the persisted `notified_ids` covers reload
     /// dedup for posts, which is where flooding matters).
@@ -701,12 +701,16 @@ impl NotificationStoreV2 {
         });
 
         // -- New posts (kind-42 messages) -------------------------------------
+        let reads = use_context::<super::read_state::ReadStateStore>();
         let messages_sig = channels_store.channel_messages;
         let channels_for_msgs = channels_store.channels;
         Effect::new(move |_| {
             // Tracked read: re-run once the per-pubkey baseline resolves.
             let baseline = store.baseline.get();
             let me = my_pubkey.get();
+            if reads.is_some_and(|r| r.waiting(me.as_deref())) {
+                return;
+            }
             let msgs = messages_sig.get();
             // Channel id -> display name for the notification body.
             let names: std::collections::HashMap<String, String> = channels_for_msgs
@@ -738,6 +742,11 @@ impl NotificationStoreV2 {
                     .unwrap_or_else(|| "a section".to_string());
 
                 for event in events.iter() {
+                    if me.is_some()
+                        && reads.is_some_and(|r| r.suppress(&event.id, event.created_at))
+                    {
+                        continue;
+                    }
                     if store
                         .seen_messages
                         .with_untracked(|s| s.contains(&event.id))

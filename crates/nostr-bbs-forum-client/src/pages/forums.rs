@@ -88,6 +88,7 @@ fn dismiss_welcome() {
 pub fn ForumsPage() -> impl IntoView {
     let store = use_channel_store();
     let read_store = use_read_positions();
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     let topic_read = crate::stores::topic_read::use_topic_read();
     let loading = store.loading;
     let auth = use_auth();
@@ -202,7 +203,7 @@ pub fn ForumsPage() -> impl IntoView {
                 // "Mark all read" (the floor) clears these as well.
                 let last_read = read_ts.get(&ch.id).copied().unwrap_or(0).max(read_floor);
                 let unread_count = channel_msgs
-                    .map(|v| crate::topics::unread_count(v, last_read))
+                    .map(|v| reads.unread_count(v, last_read))
                     .unwrap_or(0);
                 // Ensure the section entry exists even if post_count == 0 so
                 // the category card still renders (section is known to exist).
@@ -342,7 +343,7 @@ pub fn ForumsPage() -> impl IntoView {
                     <button
                         type="button"
                         class="px-3 py-1 rounded-lg border border-gray-600 text-gray-200 hover:text-white hover:border-amber-400/70 transition-colors"
-                        on:click=move |_| topic_read.mark_all_read()
+                        on:click=move |_| reads.mark_all_read()
                     >
                         "Mark all read"
                     </button>
