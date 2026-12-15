@@ -533,3 +533,21 @@ fn inject_prefs_style(document: &web_sys::Document, prefs: &Preferences, dark: b
     };
     style_el.set_text_content(Some(&css));
 }
+
+#[cfg(test)]
+mod visitor_tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_do_not_share_activity_and_consent_is_per_identity() {
+        let mut old = serde_json::to_value(Preferences::default()).unwrap();
+        old.as_object_mut().unwrap().remove("share_visits");
+        let mut prefs: Preferences = serde_json::from_value(old).unwrap();
+        assert!(prefs.share_visits.is_empty());
+        prefs.share_visits.insert("alice".into());
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&saved).unwrap();
+        assert!(restored.share_visits.contains("alice"));
+        assert!(!restored.share_visits.contains("bob"));
+    }
+}

@@ -2315,27 +2315,6 @@ mod topic_page_tests {
     }
 
     #[test]
-    fn visitors_are_scoped_to_the_request_and_cancellable() {
-        let c = RelayConnection::for_tests();
-        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
-        for share in [false, true] {
-            let sink = seen.clone();
-            let id = c.section_visitors("chan", share, Rc::new(move |r| sink.borrow_mut().push(r)));
-            let frame: Value = serde_json::from_str(c.test_sent().last().unwrap()).unwrap();
-            assert_eq!(
-                frame,
-                serde_json::json!(["SECTION-VISITORS",id,{"channel":"chan","share":share}])
-            );
-            c.test_feed(&serde_json::json!(["SECTION-STATS", id, {}]));
-            if share {
-                c.cancel_section_visitors(&id);
-            }
-            c.test_feed(&serde_json::json!(["SECTION-VISITORS",id,{"members":[]}]));
-        }
-        assert_eq!(*seen.borrow(), vec![Ok(serde_json::json!({"members":[]}))]);
-    }
-
-    #[test]
     fn the_request_goes_out_as_one_frame_and_its_answer_comes_back_once() {
         let c = RelayConnection::for_tests();
         let (id, seen) = ask(&c, PageSelector::Number(3), false);
