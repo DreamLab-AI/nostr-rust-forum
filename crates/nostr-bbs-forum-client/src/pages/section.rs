@@ -499,6 +499,18 @@ pub fn SectionPage() -> impl IntoView {
             )
         })
     });
+    let visits = crate::components::section_visitors::observe(
+        Memo::new(move |_| {
+            if has_zone_access.get()
+                && matches!(topics_lookup.get(), Lookup::Found | Lookup::NotFound)
+            {
+                channel_id.get()
+            } else {
+                None
+            }
+        }),
+        true,
+    );
     let section_loading = Memo::new(move |_| section_lookup.get().is_loading());
 
     // First paint (cause: a list painted on its first topic, then filled in
@@ -886,6 +898,7 @@ pub fn SectionPage() -> impl IntoView {
                             Some(view! { <p class="text-sm text-gray-400 mt-1">{d}</p> })
                         }
                     })}
+                    <crate::components::section_visitors::SectionVisitors members=visits />
                     <span class="inline-block mt-2 text-xs text-gray-500 border border-gray-600 rounded px-1.5 py-0.5">
                         // `try_*` in this page's nested closures: Leptos 0.7
                         // drops them a task hop after the route disposed the

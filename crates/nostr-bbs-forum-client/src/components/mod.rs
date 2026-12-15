@@ -69,6 +69,7 @@ pub mod swipe_actions;
 pub mod category_card;
 pub mod channel_edit_modal;
 pub mod section_card;
+pub mod section_visitors;
 pub mod topic_list;
 
 // -- Calendar/Events (Stream 6) ----------------------------------------------

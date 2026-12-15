@@ -102,3 +102,29 @@ new event simultaneously can both alert before either copy reaches the relay.
   again after publishing and merges concurrent updates on reconnect. A
   timeout or an unreadable document cannot authorise an overwrite. Offline
   startup releases the notification queue after a bounded wait.
+
+### Recent section visitors
+
+Under **Settings → Section privacy**, members can opt in to sharing their
+nickname from this browser for the current account. A visible section or
+topic visit reports only its parent section. The forum refreshes a visible
+section once a minute. Only a new visit, returning to a visible tab or
+interaction renews arrival time. Disabling sharing stops future updates.
+Visits already reported age out after 30 minutes. The list excludes the
+viewer, hides unresolved names and expands after five names.
+
+The relay advertises `nostr_bbs.section_visitors` in NIP-11. A signed-in
+forum member sends `["SECTION-VISITORS",id,{"channel":hex,"share":true}]`
+on the authenticated socket. Omit sharing or send false for a list only.
+The relay checks membership, a known zone binding and the section's normal
+read permission before returning up to 64 other member public keys. The
+client resolves nicknames from profiles. The relay sees the section and
+account on every query, including list-only requests. Other authorised
+members can associate a shared visit with a public key. The response has
+no topic IDs, post IDs or visit times. Encrypted reading progress stays
+separate.
+
+The relay keeps at most 4,096 recent section and member pairs in memory.
+Expired pairs are pruned on access. A restart or eviction can clear visits
+early. There is no database migration or published presence event. Clients
+skip this feature when the relay does not advertise it.

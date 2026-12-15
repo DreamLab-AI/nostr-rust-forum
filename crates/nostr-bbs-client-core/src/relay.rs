@@ -893,6 +893,17 @@ impl RelayConnection {
         id
     }
 
+    /// Request recent visitors after AUTH. Only an explicit share records a visit.
+    pub fn section_visitors(&self, channel: &str, share: bool, answer: VerbCallback) -> String {
+        self.one_shot("SECTION-VISITORS", "visitors", Gate::None, answer, |id| {
+            serde_json::json!(["SECTION-VISITORS",id,{"channel":channel,"share":share}]).to_string()
+        })
+    }
+    /// Drop the callback when the page changes or a request times out.
+    pub fn cancel_section_visitors(&self, id: &str) {
+        self.cancel_one_shot(id);
+    }
+
     /// Ask for one section's topic stats (ADR-2038): `["SECTION-STATS", id,
     /// {"channel": channel}]`. `on_answer` runs once, with the payload or the
     /// refusal; the caller owns the timeout ([`Self::cancel_section_stats`]).
@@ -1892,6 +1903,7 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
             }
         }
         crate::topics::section_stats::SECTION_STATS_VERB
+        | "SECTION-VISITORS"
         | crate::topics::pages::TOPIC_PAGE_VERB => {
             // ["SECTION-STATS", <id>, {payload}] (ADR-2038) or
             // ["TOPIC-PAGE", <id>, {payload}]: the answer to the request
@@ -2186,6 +2198,27 @@ mod section_stats_tests {
 
     fn feed(c: &RelayConnection, frame: Value) {
         handle_relay_message(&c.inner, &frame.to_string());
+    }
+
+    #[test]
+    fn visitors_are_scoped_to_the_request_and_cancellable() {
+        let c = RelayConnection::for_tests();
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        for share in [false, true] {
+            let sink = seen.clone();
+            let id = c.section_visitors("chan", share, Rc::new(move |r| sink.borrow_mut().push(r)));
+            let frame: Value = serde_json::from_str(c.test_sent().last().unwrap()).unwrap();
+            assert_eq!(
+                frame,
+                serde_json::json!(["SECTION-VISITORS",id,{"channel":"chan","share":share}])
+            );
+            c.test_feed(&serde_json::json!(["SECTION-STATS", id, {}]));
+            if share {
+                c.cancel_section_visitors(&id);
+            }
+            c.test_feed(&serde_json::json!(["SECTION-VISITORS",id,{"members":[]}]));
+        }
+        assert_eq!(*seen.borrow(), vec![Ok(serde_json::json!({"members":[]}))]);
     }
 
     #[test]
