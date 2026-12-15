@@ -150,9 +150,9 @@ pub struct Preferences {
     pub theme: Theme,
     pub notification_level: NotificationLevel,
     pub show_link_previews: bool,
-    /// Identities sharing section activity in this browser.
+    /// Identities that opted out of section activity in this browser.
     #[serde(default)]
-    pub share_visits: std::collections::BTreeSet<String>,
+    pub hidden_visits: std::collections::BTreeSet<String>,
     pub reduced_motion: bool,
     /// When true, show Nostr protocol names (NIP-07, nsec, pubkey hex, relay URLs).
     /// When false (default), use friendly labels.
@@ -313,13 +313,29 @@ impl NotificationLevel {
     }
 }
 
+impl Preferences {
+    /// Signed-in members appear by default unless they opted out here.
+    pub fn shares_visits(&self, pubkey: &str) -> bool {
+        !pubkey.is_empty() && !self.hidden_visits.contains(pubkey)
+    }
+
+    /// Change only the current identity's visitor preference.
+    pub fn set_visit_sharing(&mut self, pubkey: String, enabled: bool) {
+        if enabled {
+            self.hidden_visits.remove(&pubkey);
+        } else if !pubkey.is_empty() {
+            self.hidden_visits.insert(pubkey);
+        }
+    }
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: Theme::Dark,
             notification_level: NotificationLevel::All,
             show_link_previews: true,
-            share_visits: Default::default(),
+            hidden_visits: Default::default(),
             reduced_motion: false,
             show_technical_details: false,
             font_size: FontSize::Medium,
@@ -539,15 +555,35 @@ mod visitor_tests {
     use super::*;
 
     #[test]
-    fn old_settings_do_not_share_activity_and_consent_is_per_identity() {
-        let mut old = serde_json::to_value(Preferences::default()).unwrap();
-        old.as_object_mut().unwrap().remove("share_visits");
-        let mut prefs: Preferences = serde_json::from_value(old).unwrap();
-        assert!(prefs.share_visits.is_empty());
-        prefs.share_visits.insert("alice".into());
+    fn default_and_legacy_settings_share_for_signed_in_members() {
+        let defaults = Preferences::default();
+        assert!(!defaults.shares_visits(""));
+        assert!(defaults.shares_visits("alice"));
+        let mut old = serde_json::to_value(defaults).unwrap();
+        old.as_object_mut().unwrap().remove("hidden_visits");
+        for previous in [
+            None,
+            Some(serde_json::json!([])),
+            Some(serde_json::json!(["alice"])),
+        ] {
+            if let Some(keys) = previous {
+                old["share_visits"] = keys;
+            }
+            let prefs: Preferences = serde_json::from_value(old.clone()).unwrap();
+            assert!(prefs.shares_visits("alice"));
+            assert!(prefs.shares_visits("bob"));
+        }
+    }
+
+    #[test]
+    fn visitor_opt_out_persists_per_identity_and_is_reversible() {
+        let mut prefs = Preferences::default();
+        prefs.set_visit_sharing("alice".into(), false);
         let saved = serde_json::to_string(&prefs).unwrap();
-        let restored: Preferences = serde_json::from_str(&saved).unwrap();
-        assert!(restored.share_visits.contains("alice"));
-        assert!(!restored.share_visits.contains("bob"));
+        let mut restored: Preferences = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.shares_visits("alice"));
+        assert!(restored.shares_visits("bob"));
+        restored.set_visit_sharing("alice".into(), true);
+        assert!(restored.shares_visits("alice"));
     }
 }
