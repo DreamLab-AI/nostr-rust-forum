@@ -150,6 +150,9 @@ pub struct Preferences {
     pub theme: Theme,
     pub notification_level: NotificationLevel,
     pub show_link_previews: bool,
+    /// Identities sharing section activity in this browser.
+    #[serde(default)]
+    pub share_visits: std::collections::BTreeSet<String>,
     pub reduced_motion: bool,
     /// When true, show Nostr protocol names (NIP-07, nsec, pubkey hex, relay URLs).
     /// When false (default), use friendly labels.
@@ -316,6 +319,7 @@ impl Default for Preferences {
             theme: Theme::Dark,
             notification_level: NotificationLevel::All,
             show_link_previews: true,
+            share_visits: Default::default(),
             reduced_motion: false,
             show_technical_details: false,
             font_size: FontSize::Medium,

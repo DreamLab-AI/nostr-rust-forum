@@ -638,6 +638,16 @@ pub fn ThreadPage() -> impl IntoView {
         })
     });
     let loading = Memo::new(move |_| lookup.get().is_loading());
+    crate::components::section_visitors::observe(
+        Memo::new(move |_| {
+            if has_zone_access.get() && lookup.get() == Lookup::Found {
+                resolved_channel.get().map(|c| c.id)
+            } else {
+                None
+            }
+        }),
+        false,
+    );
 
     // A missing root: a topic slug is a prefix of the root's id, which the
     // relay cannot match, but any loaded reply names the full root id in its

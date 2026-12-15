@@ -39,6 +39,7 @@ mod session;
 mod single_flight;
 mod storage;
 mod topic_page;
+mod visitors;
 mod writes_closed;
 
 use crate::auth::AdminCache;
@@ -179,6 +180,7 @@ pub struct NostrRelayDO {
     /// ADR-2038: computed `SECTION-STATS` payloads per channel, reused for
     /// `section_stats::MEMO_TTL_SECS`. Read only after admission.
     pub(crate) section_stats_cache: TtlCache<serde_json::Value>,
+    visitors: std::cell::RefCell<visitors::Visitors>,
     /// ADR-2038: one computation per channel, a few at once.
     pub(crate) section_stats_flight: section_stats::SingleFlight,
     /// ADR-2038: until when (seconds) to skip migration 0017's roots index
@@ -220,6 +222,7 @@ impl DurableObject for NostrRelayDO {
             zone_rotation_failopen: TtlCache::new(crate::zone_rotation::MEMO_FAILOPEN_TTL_SECS),
             activity: ActivityLedger::new(),
             section_stats_cache: TtlCache::new(section_stats::MEMO_TTL_SECS),
+            visitors: Default::default(),
             section_stats_flight: section_stats::SingleFlight::default(),
             section_stats_index_retry: std::cell::Cell::new(0),
             topic_pages: topic_page::TopicPages::default(),
@@ -457,6 +460,20 @@ impl DurableObject for NostrRelayDO {
                 }
                 self.handle_count(session_id, &ip, &ws, &sub_id, filters)
                     .await;
+            }
+            "SECTION-VISITORS" => {
+                let Some(id) = arr.get(1).and_then(|v| v.as_str()).filter(|s| sub_id_ok(s)) else {
+                    Self::send_notice(&ws, "Invalid subscription ID");
+                    return Ok(());
+                };
+                self.handle_visitors(
+                    session_id,
+                    &ip,
+                    &ws,
+                    id,
+                    arr.get(2).unwrap_or(&serde_json::Value::Null),
+                )
+                .await;
             }
             section_stats::VERB => {
                 // ADR-2038: ["SECTION-STATS", <id>, {"channel": <id>}]. A
