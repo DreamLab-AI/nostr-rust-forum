@@ -15,7 +15,7 @@ pub fn observe(channel: Memo<Option<String>>, display: bool) -> RwSignal<Vec<Str
     let prefs = use_preferences();
     let share = Memo::new(move |_| {
         me.get()
-            .is_some_and(|pk| prefs.with(|p| p.share_visits.contains(&pk)))
+            .is_some_and(|pk| prefs.with(|p| p.shares_visits(&pk)))
     });
     let members = RwSignal::new(Vec::new());
     let supported = RwSignal::new(false);

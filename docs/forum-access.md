@@ -105,8 +105,14 @@ new event simultaneously can both alert before either copy reaches the relay.
 
 ### Recent section visitors
 
-Under **Settings → Section privacy**, members can opt in to sharing their
-nickname from this browser for the current account. A visible section or
+Sharing is on by default for new and existing signed-in members. To opt out,
+untick **Settings → Section privacy → Show my nickname in recent visitors**.
+This choice applies to the current account in this browser, including its
+other tabs. Repeat on each device. Clearing site data resets the choice.
+The earlier opt-in list had no record of explicit refusals, so anyone who
+previously turned sharing off needs to untick the new setting.
+
+A visible section or
 topic visit reports only its parent section. The forum refreshes a visible
 section once a minute. Only a new visit, returning to a visible tab or
 interaction renews arrival time. Disabling sharing stops future updates.

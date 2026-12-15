@@ -1299,15 +1299,15 @@ pub fn SettingsPage() -> impl IntoView {
                     <h2 class="text-lg font-semibold text-white">"Section privacy"</h2>
                     <label class="flex items-center justify-between gap-3 cursor-pointer">
                         <span class="text-sm text-gray-300">"Show my nickname in recent visitors"</span>
-                        <input type="checkbox" prop:checked=move || prefs.with(|p|p.share_visits.contains(&pubkey_full.get()))
+                        <input type="checkbox" prop:checked=move || prefs.with(|p| p.shares_visits(&pubkey_full.get()))
                             on:change=move |ev| {
-                                let pk=pubkey_full.get_untracked();
-                                if pk.is_empty(){return;}
-                                prefs.update(|p|{if event_target_checked(&ev){p.share_visits.insert(pk);}else{p.share_visits.remove(&pk);}});
+                                let pk = pubkey_full.get_untracked();
+                                let enabled = event_target_checked(&ev);
+                                prefs.update(|p| p.set_visit_sharing(pk, enabled));
                                 save_preferences(&prefs.get_untracked());
                             } />
                     </label>
-                    <p class="text-xs text-gray-400">"Members with access can see that you visited a section in the last 30 minutes. Topic names stay private. This setting applies to this account in this browser. Turning it off stops new visits from being shared. Previous visits expire within 30 minutes."</p>
+                    <p class="text-xs text-gray-400">"On by default. Members with access can see your nickname for 30 minutes after you visit a section. They cannot see which topics you opened. Untick to stop sharing new visits for this account in this browser."</p>
                 </div>
 
                 // -- Section 4c: Content --
