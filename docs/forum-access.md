@@ -134,3 +134,28 @@ The relay keeps at most 4,096 recent section and member pairs in memory.
 Expired pairs are pruned on access. A restart or eviction can clear visits
 early. There is no database migration or published presence event. Clients
 skip this feature when the relay does not advertise it.
+
+## Merge topics
+
+In a forum section, administrators can open **Merge topics** and tick two to
+eight topics. **Suggest duplicates** compares titles locally. Choosing a
+suggestion fills the selection for review. Check the discussions, choose which
+opening post and URL to keep, optionally enter a new heading, then use
+**Merge selected threads**.
+
+The chosen opening post stays first. Other opening posts and replies appear in
+date order. Old links lead to the combined discussion. Each signed post retains
+its own author, attachments and original thread. Read progress stays tied to
+the originals. Members following a source can receive new main-topic replies.
+
+**Undo merge** followed by **Confirm undo** restores the original listings.
+Replies made on the main topic stay there. To change a group, undo it first.
+If another admin changed the list, refresh and review the selection again.
+
+Deploy the relay before the forum. The relay advertises `TOPIC-GROUPS` in
+NIP-11 and stores one revisioned index per section in Durable Object storage
+(up to 32 groups or 48 KiB). Reads require section access. Writes require a
+current administrator authenticated via NIP-42. The client encrypts replacement
+headings in encrypted zones. The relay sees the group membership, administrator
+and timestamp. Clients that omit the `groups` option on `TOPIC-PAGE` still
+receive the original pages. No database migration or new secret is needed.

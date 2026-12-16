@@ -1117,6 +1117,7 @@ enum Outcome {
 /// method is reactive.
 #[derive(Clone, Copy)]
 pub struct ThreadSubsStore {
+    groups: RwSignal<HashMap<String, crate::topics::groups::Groups>>,
     owned: RwSignal<Owned>,
     unseen: RwSignal<Unseen>,
     /// Bumped when a followed topic's root is inserted, so titles are
@@ -1237,6 +1238,7 @@ impl ThreadSubsStore {
             owned,
             unseen,
             titles_rev,
+            groups: RwSignal::new(HashMap::new()),
             aliases: StoredValue::new(HashMap::new()),
             aliases_rev: RwSignal::new(0),
             pubkey,
@@ -1269,12 +1271,94 @@ impl ThreadSubsStore {
         })
     }
 
+    /// Project follows onto a merged topic while leaving the original
+    /// subscription document intact, so undo restores the original follows.
+    pub fn install_groups(&self, state: crate::topics::groups::Groups) {
+        let changed = self.groups.try_update(|m| {
+            if m.get(&state.channel)
+                .is_some_and(|g| g.revision >= state.revision)
+            {
+                return false;
+            }
+            m.insert(state.channel.clone(), state);
+            true
+        });
+        if changed == Some(true) {
+            let extra = self.owned.with_untracked(|o| {
+                o.subs
+                    .active()
+                    .filter_map(|e| {
+                        let g = self.group(&e.r)?;
+                        Some(g.primary().to_string())
+                    })
+                    .collect()
+            });
+            self.enqueue_backlog(extra);
+        }
+    }
+
+    fn group(&self, root: &str) -> Option<crate::topics::groups::Group> {
+        self.groups
+            .try_with_untracked(|m| m.values().find_map(|s| s.find(root)).cloned())
+            .flatten()
+    }
+
+    // Replies to the destination after a merge belong to the existing
+    // follow. Never replay the destination's pre-merge backlog as new.
+    fn followed_destination(&self, subs: &Subs, root: &str) -> Option<(String, u64)> {
+        if let Some(t) = subs.read_at(root) {
+            return Some((root.to_string(), t));
+        }
+        let group = self.group(root)?;
+        if !group.roots[0].iter().any(|id| id == root) {
+            return None;
+        }
+        group
+            .roots
+            .iter()
+            .flatten()
+            .find_map(|id| subs.read_at(id).map(|t| (id.clone(), t.max(group.since))))
+    }
+
+    /// Advance only the follow that receives replies to this visible root.
+    pub fn mark_group_page_read(&self, root: &str, upto: u64) {
+        let dest = self
+            .owned
+            .with_untracked(|o| self.followed_destination(&o.subs, root));
+        if let Some((id, since)) = dest {
+            if id == root || upto > since {
+                self.mark_read(&id, upto);
+            }
+        } else {
+            self.mark_read(root, upto);
+        }
+    }
+
+    fn count_for(&self, msg: &InsertedMessage, subs: &Subs, me: Option<&str>) -> Option<String> {
+        if let Some(id) = unseen_root(msg, subs, me) {
+            return Some(id.to_string());
+        }
+        if msg.edit
+            || msg.sealed_inner.is_some()
+            || me.is_some_and(|m| m.eq_ignore_ascii_case(&msg.pubkey))
+        {
+            return None;
+        }
+        let (id, since) = self.followed_destination(subs, msg.reply_root.as_deref()?)?;
+        (msg.created_at > since).then_some(id)
+    }
+
     /// Whether the member follows topic `root`. Reactive. A sealed root's
     /// envelope id and its original's id answer alike.
     pub fn is_subscribed(&self, root: &str) -> bool {
         self.aliases_rev.track();
         let canonical = self.canonical_root(root);
-        self.with_current(|s| s.is_active(&canonical) || s.is_active(root))
+        self.groups.track();
+        self.with_current(|s| {
+            s.is_active(&canonical)
+                || s.is_active(root)
+                || self.followed_destination(s, &canonical).is_some()
+        })
     }
 
     /// The id a topic is followed under: a still-locked sealed root's
@@ -1424,7 +1508,16 @@ impl ThreadSubsStore {
             // goes too.
             let a = o.subs.unsubscribe(&canonical, now);
             let b = given != canonical && o.subs.unsubscribe(&given, now);
-            a || b
+            let mut changed = a || b;
+            if let Some(group) = self
+                .group(&canonical)
+                .filter(|g| g.roots[0].contains(&canonical))
+            {
+                for id in group.roots.iter().flatten() {
+                    changed |= o.subs.unsubscribe(id, now);
+                }
+            }
+            changed
         });
         if changed {
             self.lift_refusal();
@@ -1437,9 +1530,9 @@ impl ThreadSubsStore {
     pub fn toggle(&self, root: &str, channel: &str) -> Result<bool, SubscribeError> {
         self.ensure_owner();
         let canonical = self.canonical_root(root);
-        let on = self
-            .owned
-            .with_untracked(|o| o.subs.is_active(&canonical) || o.subs.is_active(root));
+        let on = self.owned.with_untracked(|o| {
+            self.followed_destination(&o.subs, &canonical).is_some() || o.subs.is_active(root)
+        });
         if on {
             self.unsubscribe(root);
             Ok(false)
@@ -1734,7 +1827,10 @@ impl ThreadSubsStore {
                     root_arrived = true;
                 }
                 if let (Some(inner), Some(root)) = (&m.sealed_inner, &m.reply_root) {
-                    if o.subs.read_at(root).is_some_and(|r| m.created_at > r) {
+                    if self
+                        .followed_destination(&o.subs, root)
+                        .is_some_and(|(_, r)| m.created_at > r)
+                    {
                         locked.push((
                             m.id.clone(),
                             PendingLocked {
@@ -1745,7 +1841,7 @@ impl ThreadSubsStore {
                             },
                         ));
                     }
-                } else if let Some(root) = unseen_root(m, &o.subs, o.owner.as_deref()) {
+                } else if let Some(root) = self.count_for(m, &o.subs, o.owner.as_deref()) {
                     fresh.push((root.to_string(), m.clone()));
                 }
             }
@@ -1809,9 +1905,8 @@ impl ThreadSubsStore {
         let mut counted: Vec<(String, InsertedMessage)> = Vec::new();
         for (env, item) in items {
             let still = self.owned.with_untracked(|o| {
-                o.subs
-                    .read_at(&item.root)
-                    .is_some_and(|r| item.created_at > r)
+                self.followed_destination(&o.subs, &item.root)
+                    .is_some_and(|(_, r)| item.created_at > r)
             });
             if !still {
                 done.push(env);
@@ -1830,9 +1925,9 @@ impl ThreadSubsStore {
             };
             if let Some((list, ev)) = opened {
                 let msg = InsertedMessage::of(&list, &ev);
-                let root = self.owned.with_untracked(|o| {
-                    unseen_root(&msg, &o.subs, me.as_deref()).map(str::to_string)
-                });
+                let root = self
+                    .owned
+                    .with_untracked(|o| self.count_for(&msg, &o.subs, me.as_deref()));
                 if let Some(root) = root {
                     counted.push((root, msg));
                 }
@@ -1980,7 +2075,10 @@ impl ThreadSubsStore {
         let items: Vec<(String, u64)> = self.owned.with_untracked(|o| {
             items
                 .into_iter()
-                .filter_map(|(r, high)| o.subs.read_at(&r).map(|t| (r, backlog_since(t, high))))
+                .filter_map(|(r, high)| {
+                    self.followed_destination(&o.subs, &r)
+                        .map(|(_, t)| (r, backlog_since(t, high)))
+                })
                 .collect()
         });
         if items.is_empty() {
@@ -2138,9 +2236,11 @@ impl ThreadSubsStore {
             }
             let me = self.me();
             let (counted, still_locked) = self.owned.with_untracked(|o| {
-                let counted = unseen_root(&msg, &o.subs, me.as_deref()).map(str::to_string);
+                let counted = self.count_for(&msg, &o.subs, me.as_deref());
                 let locked = msg.sealed_inner.is_some()
-                    && o.subs.read_at(root).is_some_and(|r| msg.created_at > r);
+                    && self
+                        .followed_destination(&o.subs, root)
+                        .is_some_and(|(_, r)| msg.created_at > r);
                 (counted, locked)
             });
             if let Some(root) = counted {
@@ -2784,6 +2884,54 @@ impl ThreadSubsStore {
         Effect::new(move |_| {
             let _ = pubkey.get();
             store.ensure_owner();
+        });
+
+        // Refresh group mappings for followed sections even when the
+        // member enters via the home page. Reconnect and account scoped.
+        let sections = Memo::new(move |_| {
+            owned.with(|o| {
+                o.subs
+                    .active()
+                    .filter(|e| !e.c.is_empty())
+                    .map(|e| e.c.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+        });
+        let group_relay = relay.clone();
+        let supported = RwSignal::new(false);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(doc) = crate::relay::info::nip11().await {
+                supported.try_set(doc["nostr_bbs"]["topic_groups"]["verb"] == "TOPIC-GROUPS");
+            }
+        });
+        Effect::new(move |_| {
+            let owner = pubkey.get();
+            if !authed.get() || owner.is_none() || !supported.get() {
+                store.groups.update(|m| m.clear());
+                return;
+            }
+            for channel in sections.get() {
+                if store.groups.with_untracked(|m| m.contains_key(&channel)) {
+                    continue;
+                }
+                let who = owner.clone();
+                let id = group_relay.topic_groups(
+                    serde_json::json!({"op":"list","channel":channel}),
+                    Rc::new(move |res| {
+                        if pubkey.try_get_untracked() != Some(who.clone()) {
+                            return;
+                        }
+                        if let Some(state) = res
+                            .ok()
+                            .and_then(|v| crate::topics::groups::Groups::parse(&channel, v))
+                        {
+                            store.install_groups(state);
+                        }
+                    }),
+                );
+                let r = group_relay.clone();
+                crate::utils::set_timeout_once(move || r.cancel_topic_groups(&id), 20_000);
+            }
         });
 
         // Live counts from the channel store's inserted-message hook.

@@ -259,9 +259,30 @@ fn TopicRow(
     // does not rest on telling bold from regular.
     let read = crate::stores::topic_read::use_topic_read();
     let subs = crate::stores::thread_subs::try_use_thread_subs();
+    let board = use_context::<crate::components::topic_groups::Board>();
     let unseen = Memo::new(move |_| {
         topic.with(|t| {
             t.as_ref().is_some_and(|t| {
+                if let Some(board) = board {
+                    if let Some(result) = board.groups.with(|s| {
+                        s.find(&t.id).map(|g| {
+                            board.raw.with(|raw| {
+                                g.roots.iter().any(|ids| {
+                                    ids.iter().find_map(|k| raw.get(k)).is_some_and(|row| {
+                                        crate::stores::topic_read::topic_unseen(
+                                            subs.as_ref(),
+                                            &read,
+                                            &row.id,
+                                            row.last_activity,
+                                        )
+                                    })
+                                })
+                            })
+                        })
+                    }) {
+                        return result;
+                    }
+                }
                 crate::stores::topic_read::topic_unseen(
                     subs.as_ref(),
                     &read,

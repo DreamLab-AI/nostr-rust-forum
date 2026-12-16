@@ -38,6 +38,7 @@ mod section_stats;
 mod session;
 mod single_flight;
 mod storage;
+mod topic_groups;
 mod topic_page;
 mod visitors;
 mod writes_closed;
@@ -181,6 +182,7 @@ pub struct NostrRelayDO {
     /// `section_stats::MEMO_TTL_SECS`. Read only after admission.
     pub(crate) section_stats_cache: TtlCache<serde_json::Value>,
     visitors: std::cell::RefCell<visitors::Visitors>,
+    group_write: std::cell::Cell<bool>,
     /// ADR-2038: one computation per channel, a few at once.
     pub(crate) section_stats_flight: section_stats::SingleFlight,
     /// ADR-2038: until when (seconds) to skip migration 0017's roots index
@@ -223,6 +225,7 @@ impl DurableObject for NostrRelayDO {
             activity: ActivityLedger::new(),
             section_stats_cache: TtlCache::new(section_stats::MEMO_TTL_SECS),
             visitors: Default::default(),
+            group_write: Default::default(),
             section_stats_flight: section_stats::SingleFlight::default(),
             section_stats_index_retry: std::cell::Cell::new(0),
             topic_pages: topic_page::TopicPages::default(),
@@ -460,6 +463,20 @@ impl DurableObject for NostrRelayDO {
                 }
                 self.handle_count(session_id, &ip, &ws, &sub_id, filters)
                     .await;
+            }
+            "TOPIC-GROUPS" => {
+                let Some(id) = arr.get(1).and_then(|v| v.as_str()).filter(|s| sub_id_ok(s)) else {
+                    Self::send_notice(&ws, "Invalid request ID");
+                    return Ok(());
+                };
+                self.handle_groups(
+                    session_id,
+                    &ip,
+                    &ws,
+                    id,
+                    arr.get(2).unwrap_or(&serde_json::Value::Null),
+                )
+                .await;
             }
             "SECTION-VISITORS" => {
                 let Some(id) = arr.get(1).and_then(|v| v.as_str()).filter(|s| sub_id_ok(s)) else {

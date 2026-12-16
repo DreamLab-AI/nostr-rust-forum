@@ -12,6 +12,7 @@
 //!   (ADR-2038) and how a board folds them in.
 
 pub mod board;
+pub mod groups;
 pub mod jump;
 pub mod pages;
 pub mod section_stats;

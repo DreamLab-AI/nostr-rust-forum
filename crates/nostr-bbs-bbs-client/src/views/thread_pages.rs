@@ -815,6 +815,7 @@ mod tests {
 
     fn answered() -> TopicPageState {
         TopicPageState::Answered(Arc::new(TopicPage {
+            merged: vec![],
             channel: "c".into(),
             root: "r".into(),
             keys: vec!["r".into()],

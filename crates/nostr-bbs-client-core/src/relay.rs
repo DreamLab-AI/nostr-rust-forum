@@ -893,6 +893,17 @@ impl RelayConnection {
         id
     }
 
+    /// Read or update a section's moderator-owned topic groups.
+    pub fn topic_groups(&self, body: Value, answer: VerbCallback) -> String {
+        self.one_shot("TOPIC-GROUPS", "groups", Gate::None, answer, |id| {
+            serde_json::json!(["TOPIC-GROUPS", id, body]).to_string()
+        })
+    }
+    /// Forget a timed out topic group request.
+    pub fn cancel_topic_groups(&self, id: &str) {
+        self.cancel_one_shot(id);
+    }
+
     /// Request recent visitors after AUTH. Only an explicit share records a visit.
     pub fn section_visitors(&self, channel: &str, share: bool, answer: VerbCallback) -> String {
         self.one_shot("SECTION-VISITORS", "visitors", Gate::None, answer, |id| {
@@ -1903,6 +1914,7 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
             }
         }
         crate::topics::section_stats::SECTION_STATS_VERB
+        | "TOPIC-GROUPS"
         | "SECTION-VISITORS"
         | crate::topics::pages::TOPIC_PAGE_VERB => {
             // ["SECTION-STATS", <id>, {payload}] (ADR-2038) or
@@ -2322,7 +2334,7 @@ mod topic_page_tests {
         assert_eq!(sent.len(), 1, "one frame");
         assert_eq!(
             serde_json::from_str::<Value>(&sent[0]).unwrap(),
-            serde_json::json!(["TOPIC-PAGE", id, {"channel": "chan", "root": "root", "page": 3}])
+            serde_json::json!(["TOPIC-PAGE", id, {"channel": "chan", "root": "root", "groups":true, "page": 3}])
         );
         c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 3}]));
         c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 4}]));

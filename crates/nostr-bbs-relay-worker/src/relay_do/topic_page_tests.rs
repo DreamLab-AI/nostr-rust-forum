@@ -2832,3 +2832,41 @@ fn emit_local_d1_check() {
         .unwrap();
     }
 }
+
+#[test]
+fn merged_pages_keep_originals_sort_replies_and_preserve_focus() {
+    let c = db();
+    let ids = plain_topic(&c, 26);
+    store(
+        &c,
+        &[
+            root(&hex(2), C, 800),
+            reply(&hex(3), C, &hex(2), 1004),
+            edit(&hex(4), C, &hex(2), &hex(3), 1040),
+        ],
+    );
+    let make = |selector| {
+        combined(
+            vec![index(&c, C, &hex(1)), index(&c, C, &hex(2))],
+            &Request {
+                channel: C.into(),
+                root: hex(1),
+                selector,
+            },
+        )
+        .unwrap()
+    };
+    let first = make(Selector::Page(1));
+    assert_eq!(first["total"], 28);
+    assert_eq!(page_ids(&first)[..2], [hex(1), hex(2)]);
+    assert_eq!(first["merged"][1][1], 1004);
+    assert_eq!(first["edits"][0][0], hex(4));
+    let last = make(Selector::Focus(Id::parse(&ids[25])));
+    assert_eq!(last["page"], 2);
+    assert_eq!(last["merged"][1][1], serde_json::Value::Null);
+    assert_eq!(page_ids(&last), ids[23..]);
+    assert_eq!(
+        page_ids(&index(&c, C, &hex(1)).answer(&hex(1), &Selector::Page(1))),
+        ids[..25]
+    );
+}
