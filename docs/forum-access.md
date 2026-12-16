@@ -139,12 +139,14 @@ skip this feature when the relay does not advertise it.
 
 In a forum section, administrators can open **Merge topics** and tick two to
 eight topics. **Suggest duplicates** compares titles locally. Choosing a
-suggestion fills the selection for review. Check the discussions, choose which
-opening post and URL to keep, optionally enter a new heading, then use
+suggestion fills the selection for review. Check the discussions, choose the
+main topic, optionally enter a new heading, then use
 **Merge selected threads**.
 
-The chosen opening post stays first. Other opening posts and replies appear in
-date order. Old links lead to the combined discussion. Each signed post retains
+The main topic supplies the URL, default title and destination for new replies.
+All posts, including opening posts, appear in date order. Posts from the same
+second sort by stored event ID. This also applies to existing merges.
+Old links lead to the combined discussion. Each signed post retains
 its own author, attachments and original thread. Read progress stays tied to
 the originals. Members following a source can receive new main-topic replies.
 
@@ -152,7 +154,10 @@ the originals. Members following a source can receive new main-topic replies.
 Replies made on the main topic stay there. To change a group, undo it first.
 If another admin changed the list, refresh and review the selection again.
 
-Deploy the relay before the forum. The relay advertises `TOPIC-GROUPS` in
+Deploy the relay before the forum. Clients request `groups: true` and
+`chronological: true` on `TOPIC-PAGE` to include the main post in date order.
+Older clients with group support still receive the main post first.
+The relay advertises `TOPIC-GROUPS` in
 NIP-11 and stores one revisioned index per section in Durable Object storage
 (up to 32 groups or 48 KiB). Reads require section access. Writes require a
 current administrator authenticated via NIP-42. The client encrypts replacement

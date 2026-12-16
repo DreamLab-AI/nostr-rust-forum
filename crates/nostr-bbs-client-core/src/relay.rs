@@ -2334,7 +2334,7 @@ mod topic_page_tests {
         assert_eq!(sent.len(), 1, "one frame");
         assert_eq!(
             serde_json::from_str::<Value>(&sent[0]).unwrap(),
-            serde_json::json!(["TOPIC-PAGE", id, {"channel": "chan", "root": "root", "groups":true, "page": 3}])
+            serde_json::json!(["TOPIC-PAGE", id, {"channel": "chan", "root": "root", "groups":true, "chronological":true, "page": 3}])
         );
         c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 3}]));
         c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 4}]));

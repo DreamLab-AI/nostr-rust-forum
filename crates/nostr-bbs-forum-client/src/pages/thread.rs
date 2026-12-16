@@ -1130,7 +1130,11 @@ pub fn ThreadPage() -> impl IntoView {
     Effect::new(move |_| {
         shown.with(|page| {
             if let Some(page) = page {
-                topic_root.with(|root| reads.record_page(root.as_ref(), &page.cards));
+                if page.page.merged.is_empty() {
+                    topic_root.with(|root| reads.record_page(root.as_ref(), &page.cards));
+                } else {
+                    reads.record_page(None, &page.cards);
+                }
             }
         });
     });
@@ -1586,11 +1590,30 @@ pub fn ThreadPage() -> impl IntoView {
         })
     };
 
+    let render_root = move |root: ReplyView| {
+        view! {
+            <RootPost
+                post=root
+                media_target=thread_media_target
+                my_pubkey=my_pubkey
+                editing_id=editing_id
+                on_save_edit=publish_edit
+                on_reply=on_reply
+                can_reply=is_authed.into()
+                is_admin=is_admin
+                on_delete=publish_delete
+            />
+        }
+    };
+
     // One card of the page: a post (with the posts answering it), a deleted
     // post's fixed line, or an encrypted post's placeholder.
     let render_card = move |card: PageCard| {
         match card {
         PageCard::Post { reply, children } => {
+            if root_view.try_with(|r| r.as_ref().is_some_and(|r| r.id == reply.id)).unwrap_or(false) {
+                return render_root(reply).into_any();
+            }
             let children = (!children.is_empty()).then(|| {
                 view! {
                     <div class="ml-6 sm:ml-10 mt-2 space-y-2 border-l border-gray-700/60 pl-3">
@@ -1727,22 +1750,11 @@ pub fn ThreadPage() -> impl IntoView {
             }}
             {pager("Pages", "thread-pager-top")}
             {move || {
-                (position.try_get().flatten().map(|(page, _, _)| page) == Some(1))
+                shown.try_with(|s| s.as_ref().is_some_and(|s| s.page.page == 1 && s.page.merged.is_empty()))
+                    .unwrap_or(false)
                     .then(|| root_view.try_get().flatten())
                     .flatten()
-                    .map(|root| view! {
-                        <RootPost
-                            post=root
-                            media_target=thread_media_target
-                            my_pubkey=my_pubkey
-                            editing_id=editing_id
-                            on_save_edit=publish_edit
-                            on_reply=on_reply
-                            can_reply=is_authed.into()
-                            is_admin=is_admin
-                            on_delete=publish_delete
-                        />
-                    })
+                    .map(render_root)
             }}
             <div class="space-y-3 mt-4">
                 <For

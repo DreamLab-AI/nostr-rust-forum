@@ -2853,6 +2853,7 @@ fn merged_pages_keep_originals_sort_replies_and_preserve_focus() {
                 root: hex(1),
                 selector,
             },
+            false,
         )
         .unwrap()
     };
@@ -2868,5 +2869,47 @@ fn merged_pages_keep_originals_sort_replies_and_preserve_focus() {
     assert_eq!(
         page_ids(&index(&c, C, &hex(1)).answer(&hex(1), &Selector::Page(1))),
         ids[..25]
+    );
+}
+
+#[test]
+fn chronological_groups_keep_order_across_primaries_pages_and_edits() {
+    let c = db();
+    let ids = plain_topic(&c, 26);
+    store(
+        &c,
+        &[
+            root(&hex(2), C, 1024),
+            reply(&hex(3), C, &hex(2), 1026),
+            edit_by(&hex(4), C, &hex(2), &hex(2), &hex(7), 1040),
+        ],
+    );
+    let make = |a, b, selector| {
+        combined(
+            vec![index(&c, C, &hex(a)), index(&c, C, &hex(b))],
+            &Request {
+                channel: C.into(),
+                root: hex(a),
+                selector,
+            },
+            true,
+        )
+        .unwrap()
+    };
+    let first = make(2, 1, Selector::Page(1));
+    assert_eq!(first["total"], 28);
+    assert_eq!(first["merged"][0][1], 1024);
+    assert_eq!(first["merged"][1][1], 1023);
+    assert_eq!(first["posts"], make(1, 2, Selector::Page(1))["posts"]);
+    assert_eq!(page_ids(&first)[..24], ids[..24]);
+    assert_eq!(page_ids(&first)[24], hex(2));
+    let last = make(2, 1, Selector::After(1024));
+    assert_eq!(last["page"], 2);
+    assert_eq!(last["edits"][0][0], hex(4));
+    assert_eq!(page_ids(&last), [ids[24].clone(), ids[25].clone(), hex(3)]);
+    assert_eq!(last["posts"], make(1, 2, Selector::Page(2))["posts"]);
+    assert_eq!(
+        make(2, 1, Selector::Focus(Id::parse(&hex(4))))["focus"],
+        hex(2)
     );
 }

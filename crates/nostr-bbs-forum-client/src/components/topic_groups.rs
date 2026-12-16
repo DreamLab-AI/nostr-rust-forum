@@ -242,7 +242,7 @@ pub fn MergeTools(session: Session, topics: Memo<Vec<TopicSummary>>) -> impl Int
             <button class="text-amber-400 underline" on:click=move |_|open.update(|v|*v = !*v)>{move ||if open.get(){"Close merge tools"}else{"Merge topics"}}</button>
             <Show when=move ||open.get()>
                 <div class="mt-2 p-4 rounded-lg bg-gray-900 border border-gray-700 space-y-3">
-                <p>"Choose 2–8 topics in this section. The main post stays first. All other posts follow in date order."</p>
+                <p>"Choose 2–8 topics in this section. All posts appear in date order, including opening posts. The main topic supplies the link, default title and destination for new replies."</p>
                 <button class="text-amber-400 underline" disabled=move ||pending.get() on:click=move |_|{
                     clear();message.set(String::new());
                     matches.set(Some(topics.with_untracked(|ts|snapshot.with_untracked(|g|suggestions(ts,g)))));
