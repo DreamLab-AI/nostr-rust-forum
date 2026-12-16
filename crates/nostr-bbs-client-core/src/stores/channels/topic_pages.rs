@@ -1853,7 +1853,7 @@ mod tests {
             assert_eq!(
                 r.verb_frames(),
                 vec![
-                    json!(["TOPIC-PAGE", r.verb_id(), {"channel": CHAN, "root": ROOT, "groups":true, "page": 2}])
+                    json!(["TOPIC-PAGE", r.verb_id(), {"channel": CHAN, "root": ROOT, "groups":true, "chronological":true, "page": 2}])
                 ]
             );
             assert_eq!(r.state(), TopicPageState::Pending);
@@ -2767,7 +2767,7 @@ mod tests {
             assert_eq!(frames.len(), 2);
             assert_eq!(
                 frames[1][2],
-                json!({"channel": CHAN, "root": ROOT, "groups":true, "focus": "own"})
+                json!({"channel": CHAN, "root": ROOT, "groups":true, "chronological":true, "focus": "own"})
             );
             assert_eq!(r.state(), TopicPageState::Pending);
 

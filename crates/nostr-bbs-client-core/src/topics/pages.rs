@@ -1,9 +1,9 @@
 //! Numbered pages of one topic: the relay's `TOPIC-PAGE` answer, the page
 //! arithmetic, and how one page's events become the cards a reader sees.
 //!
-//! A topic reads as pages of [`POSTS_PER_PAGE`] posts. Post #1 (ordinal 0)
-//! is the topic root and counts toward page 1; after it come the replies to
-//! the root in the relay's order, creation time then id. An edit is never a
+//! A topic reads as pages of [`POSTS_PER_PAGE`] posts. Ordinary topics
+//! start with their opening post. Merged topics sort all posts, including
+//! every opening post, by creation time then stored ID. An edit is never a
 //! post. [`counts_as_post`] is the client's copy of that rule.
 //!
 //! The wire contract (see the relay's `relay_do/topic_page.rs`):
@@ -42,7 +42,7 @@ pub const TOPIC_PAGE_VERB: &str = "TOPIC-PAGE";
 /// The wire version this client speaks.
 pub const TOPIC_PAGE_VERSION: u64 = 1;
 
-/// Posts on one page, the topic root included on page 1. The relay's
+/// Posts on one page, including opening posts. The relay's
 /// `PER_PAGE`; the two must change together, as every ordinal and page
 /// number is derived from it on both sides.
 pub const POSTS_PER_PAGE: u32 = 25;
@@ -130,6 +130,7 @@ pub fn topic_page_frame(id: &str, channel: &str, root: &str, sel: &PageSelector)
     let mut body = serde_json::Map::new();
     body.insert("channel".into(), channel.into());
     body.insert("groups".into(), true.into());
+    body.insert("chronological".into(), true.into());
     body.insert("root".into(), root.into());
     let (key, value): (&str, serde_json::Value) = match sel {
         PageSelector::Number(number) => ("page", (*number).into()),
@@ -147,7 +148,7 @@ pub fn page_count(total: u32) -> u32 {
     total.div_ceil(POSTS_PER_PAGE).max(1)
 }
 
-/// The page holding the post at `ordinal` (the root is ordinal 0).
+/// The page holding the post at `ordinal`.
 pub fn page_of_ordinal(ordinal: u32) -> u32 {
     ordinal / POSTS_PER_PAGE + 1
 }
@@ -220,7 +221,7 @@ pub struct TopicPage {
     /// This page's number, from 1.
     pub page: u32,
     /// This page's posts in the relay's order, at most [`POSTS_PER_PAGE`].
-    /// On page 1 the first is the root.
+    /// Merged topics include the primary opening post at its chronological position.
     pub posts: Vec<PagePost>,
     /// Edits of this page's posts and of the root, as `(edit id, target id)`.
     pub edits: Vec<(String, String)>,
@@ -351,7 +352,7 @@ impl TopicPage {
     /// 2. the deletions, reactions and answering posts and comments that
     ///    name a post on the page other than the root, at most 1,000 in
     ///    all;
-    /// 3. on a page that shows the root (page 1): the root's own deletions
+    /// 3. on a page that shows the root: the root's own deletions
     ///    and reactions, at most 200.
     ///
     /// Empty when the page lists no post. There is then no REQ to wait for,
@@ -654,8 +655,8 @@ impl PageCard {
 /// re-sort by creation time: posts made in the same second stay as the
 /// relay lists them.
 ///
-/// The topic `root` is not a card. The page renders it itself, above the
-/// cards of page 1, so page 1 has one card fewer than it has posts.
+/// Ordinary topics render the opening post separately. Merged topics
+/// include it in the card list at its position in the relay answer.
 ///
 /// Each post shows its author's latest edit and, when it quotes a readable
 /// post other than the root, that post's author and first line. A post
@@ -782,6 +783,12 @@ pub fn page_cards(
     for (stored, original) in &slots {
         let names = [Some(stored.as_str()), original.as_deref()];
         if names.iter().flatten().any(|id| is_root(id)) {
+            if !page.merged.is_empty() {
+                cards.push(PageCard::Post {
+                    reply: view(root),
+                    children: Vec::new(),
+                });
+            }
             continue;
         }
         let named = |set: &HashSet<String>| names.iter().flatten().any(|id| set.contains(*id));
@@ -835,7 +842,7 @@ pub fn page_cards(
 /// counts, so an undecided envelope of another topic, or a reply to this
 /// topic that sits on another page, never keeps the page from painting.
 /// The root is left out of that second rule because every reply in the
-/// topic names it; the root itself still counts as one of page 1's posts.
+/// topic names it; the root itself counts on whichever page lists it.
 ///
 /// When [`TopicPage::body_filters`] is empty there is no body REQ, and the
 /// caller passes `body_settled` as `true` at once.
@@ -1196,10 +1203,11 @@ mod tests {
             let body = frame[2].as_object().unwrap();
             assert_eq!(
                 body.len(),
-                4,
-                "{sel:?}: channel, root, groups and one selector"
+                5,
+                "{sel:?}: channel, root, grouping, ordering and one selector"
             );
             assert_eq!(body["groups"], true);
+            assert_eq!(body["chronological"], true);
             assert_eq!(body["channel"], "c1");
             assert_eq!(body["root"], "r1");
             assert_eq!(body[key], value, "{sel:?}");
@@ -1843,6 +1851,30 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no post card {id}"))
+    }
+
+    #[test]
+    fn merged_root_appears_once_at_its_slot_even_on_a_later_page() {
+        let mut f = fixture();
+        f.page.merged = vec![(vec![ROOT.into()], None), (vec!["a".into()], Some(200))];
+        let mut opener = f.page.posts.remove(0);
+        let cards = |page: &TopicPage| {
+            page_cards(
+                &f.root,
+                page,
+                &f.events,
+                &[],
+                &HashSet::new(),
+                &HashSet::new(),
+            )
+        };
+        assert!(!cards(&f.page).iter().any(|c| c.id() == ROOT));
+        f.page.page = 2;
+        opener.created_at = 200;
+        f.page.posts.insert(1, opener);
+        let shown = cards(&f.page);
+        assert_eq!(card_ids(&shown)[..3], ["a", ROOT, "b"]);
+        assert_eq!(shown.iter().filter(|c| c.id() == ROOT).count(), 1);
     }
 
     #[test]

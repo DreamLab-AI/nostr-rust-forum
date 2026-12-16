@@ -104,7 +104,7 @@ pub(crate) const VERB: &str = "TOPIC-PAGE";
 /// Wire contract version, advertised in NIP-11 (`nostr_bbs.topic_page`).
 pub(crate) const VERSION: u32 = 1;
 
-/// Posts on one page; the topic root is the first post of page 1. Clients
+/// Posts per page, including any opening posts on that page. Clients
 /// read it from NIP-11 and from each answer's `per_page`.
 pub(crate) const PER_PAGE: usize = 25;
 
@@ -889,7 +889,9 @@ impl TopicIndex {
         if self.listed.is_empty() {
             return Vec::new();
         }
-        let root = self.posts.first().map(|p| p.id);
+        // A merged opening post can occur on any page. Its stored ID
+        // is among the primary keys even when the request used a sealed alias.
+        let root = self.key_ids().find(|id| self.listed.contains_key(id));
         let mut edits: Vec<Edit> = root
             .into_iter()
             .chain(page.iter().map(|p| p.id).filter(|id| Some(*id) != root))
@@ -1963,7 +1965,8 @@ impl super::NostrRelayDO {
 
         let now = crate::auth::js_now_secs();
         let result = if body["groups"] == true {
-            self.grouped_page(&request, now).await
+            self.grouped_page(&request, now, body["chronological"] == true)
+                .await
         } else {
             self.serve_topic_page(&request, now).await
         };
@@ -2001,7 +2004,7 @@ impl super::NostrRelayDO {
 
 /// Combine already authorised indices for one response. Never put the
 /// combination in the per-topic memo. Each member keeps its own edit chains.
-fn combined(mut indices: Vec<TopicIndex>, request: &Request) -> Reply {
+fn combined(mut indices: Vec<TopicIndex>, request: &Request, chronological: bool) -> Reply {
     let mut all = indices.remove(0);
     let mut owner: HashMap<Id, usize> = all.posts.iter().map(|p| (p.id, 0)).collect();
     let mut marks = vec![(all.keys.clone(), None::<u64>)];
@@ -2022,7 +2025,9 @@ fn combined(mut indices: Vec<TopicIndex>, request: &Request) -> Reply {
         all.listed.extend(index.listed);
         all.edit_posts.extend(index.edit_posts);
     }
-    all.posts[1..].sort_by_key(Entry::key);
+    // Older clients render the primary separately at the top of page one.
+    let start = usize::from(!chronological);
+    all.posts[start..].sort_by_key(Entry::key);
     all.edit_posts.sort_unstable();
     let mut payload = all.answer(&request.root, &request.selector);
     let page = payload["page"].as_u64().unwrap_or(1) as usize;
@@ -2057,7 +2062,7 @@ impl super::NostrRelayDO {
         serde_json::from_value(answer["keys"].clone()).map_err(|_| REFUSE_BUSY)
     }
 
-    async fn grouped_page(&self, request: &Request, now: u64) -> Reply {
+    async fn grouped_page(&self, request: &Request, now: u64, chronological: bool) -> Reply {
         let groups = self
             .groups_for(&request.channel)
             .await
@@ -2092,7 +2097,7 @@ impl super::NostrRelayDO {
             }
             indices.push(index);
         }
-        combined(indices, request)
+        combined(indices, request, chronological)
     }
 }
 

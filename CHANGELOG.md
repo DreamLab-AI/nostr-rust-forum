@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- Merged topics show every post in date order, regardless of the chosen main topic.
+
 - Forum admins can [merge topics](docs/forum-access.md#merge-topics), review similar titles and undo a merge within a section.
 
 - Added recent visitors with per-account browser opt-out below the forum section description. See [section privacy](docs/forum-access.md#recent-section-visitors).

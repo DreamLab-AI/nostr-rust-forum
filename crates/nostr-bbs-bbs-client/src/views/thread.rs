@@ -1292,7 +1292,11 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
     let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     Effect::new(move |_| {
         if ready.get() {
-            topic_root.with(|root| cards.with(|cards| reads.record_page(root.as_ref(), cards)));
+            if answered.with(|p| p.as_ref().is_some_and(|p| !p.merged.is_empty())) {
+                cards.with(|cards| reads.record_page(None, cards));
+            } else {
+                topic_root.with(|root| cards.with(|cards| reads.record_page(root.as_ref(), cards)));
+            }
         }
     });
     // Reading a page marks the topic read up to the newest post on it, never
@@ -1443,7 +1447,10 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
             <div class="bbs-card-slot" node_ref=slot_ref>
                 {move || match card.try_get().flatten() {
                     Some(PageCard::Post { reply, children }) => view! {
-                        {post_card(reply, false)}
+                        {{
+                            let primary = root_view.try_with(|r| r.as_ref().is_some_and(|r| r.id == reply.id)).unwrap_or(false);
+                            post_card(reply, primary)
+                        }}
                         {(!children.is_empty()).then(|| view! {
                             <div class="bbs-post-children">
                                 {children.into_iter().map(|c| post_card(c, false)).collect_view()}
@@ -1543,7 +1550,7 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                         {new_marker(false)}
                     })}
                     {move || {
-                        let first = answered.try_with(|p| p.as_ref().is_some_and(|p| p.page == 1)).unwrap_or(false);
+                        let first = answered.try_with(|p| p.as_ref().is_some_and(|p| p.page == 1 && p.merged.is_empty())).unwrap_or(false);
                         first.then(|| root_view.try_get().flatten().map(|r| post_card(r, true)))
                     }}
                     <For
