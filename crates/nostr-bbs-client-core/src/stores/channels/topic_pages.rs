@@ -1255,6 +1255,7 @@ impl ChannelStore {
             channel: channel.to_string(),
             root: root.to_string(),
             keys,
+            merged: Vec::new(),
             as_of: now,
             total: u32::try_from(counted.saturating_add(1)).unwrap_or(u32::MAX),
             pages: 1,
@@ -1852,7 +1853,7 @@ mod tests {
             assert_eq!(
                 r.verb_frames(),
                 vec![
-                    json!(["TOPIC-PAGE", r.verb_id(), {"channel": CHAN, "root": ROOT, "page": 2}])
+                    json!(["TOPIC-PAGE", r.verb_id(), {"channel": CHAN, "root": ROOT, "groups":true, "page": 2}])
                 ]
             );
             assert_eq!(r.state(), TopicPageState::Pending);
@@ -2766,7 +2767,7 @@ mod tests {
             assert_eq!(frames.len(), 2);
             assert_eq!(
                 frames[1][2],
-                json!({"channel": CHAN, "root": ROOT, "focus": "own"})
+                json!({"channel": CHAN, "root": ROOT, "groups":true, "focus": "own"})
             );
             assert_eq!(r.state(), TopicPageState::Pending);
 

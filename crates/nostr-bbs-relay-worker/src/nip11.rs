@@ -278,6 +278,7 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
             // with last activity and reply counts). Clients send it only to a
             // relay that advertises it here, so an old relay never sees an
             // unknown verb.
+            "topic_groups": {"verb":"TOPIC-GROUPS","version":1,"max_roots":8},
             "section_visitors": {"verb":"SECTION-VISITORS","version":1,"window_secs":1800},
             "section_stats": crate::relay_do::section_stats_advert(),
             // ADR-2039: the `TOPIC-PAGE` request (one numbered page of one

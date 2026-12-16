@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- Forum admins can [merge topics](docs/forum-access.md#merge-topics), review similar titles and undo a merge within a section.
+
 - Added recent visitors with per-account browser opt-out below the forum section description. See [section privacy](docs/forum-access.md#recent-section-visitors).
 
 - The forum and BBS sync encrypted read positions and recent post acknowledgements across sessions using the same key. Opening a section no longer clears its replies. See [read progress](docs/forum-access.md#read-progress-across-sessions).

@@ -129,6 +129,7 @@ pub fn advertised(nip11: &serde_json::Value) -> bool {
 pub fn topic_page_frame(id: &str, channel: &str, root: &str, sel: &PageSelector) -> String {
     let mut body = serde_json::Map::new();
     body.insert("channel".into(), channel.into());
+    body.insert("groups".into(), true.into());
     body.insert("root".into(), root.into());
     let (key, value): (&str, serde_json::Value) = match sel {
         PageSelector::Number(number) => ("page", (*number).into()),
@@ -207,6 +208,9 @@ pub struct TopicPage {
     /// envelope or original). A reply names one of them. Always holds
     /// [`TopicPage::root`].
     pub keys: Vec<String>,
+    /// For merged pages only, each original topic's aliases and the newest
+    /// timestamp of its posts actually included in this page.
+    pub merged: Vec<(Vec<String>, Option<u64>)>,
     /// The relay's clock when it computed the answer.
     pub as_of: u64,
     /// Posts in the topic, the root included.
@@ -299,6 +303,7 @@ impl TopicPage {
             channel: lower(&payload["channel"])?,
             root,
             keys,
+            merged: serde_json::from_value(payload["merged"].clone()).unwrap_or_default(),
             as_of: payload["as_of"].as_u64().unwrap_or(0),
             total: count(&payload["total"])?,
             pages,
@@ -332,7 +337,10 @@ impl TopicPage {
 
     /// Whether `id` is one of the ids the topic root is known by.
     fn is_root_key(&self, id: &str) -> bool {
-        self.keys.iter().any(|k| k.eq_ignore_ascii_case(id))
+        self.keys
+            .iter()
+            .chain(self.merged.iter().flat_map(|(ids, _)| ids))
+            .any(|k| k.eq_ignore_ascii_case(id))
     }
 
     /// The filters of the one REQ that fetches this page's body, up to
@@ -412,7 +420,11 @@ impl TopicPage {
         if shows_root {
             filters.push(Filter {
                 kinds: Some(ROOT_TAG_KINDS.to_vec()),
-                e_tags: Some(unique(self.keys.iter())),
+                e_tags: Some(unique(
+                    self.keys
+                        .iter()
+                        .chain(self.merged.iter().flat_map(|(ids, _)| ids)),
+                )),
                 limit: Some(ROOT_TAG_LIMIT),
                 ..Filter::default()
             });
@@ -561,7 +573,12 @@ pub enum LivePlacement {
 /// tail (it arrived late but still after [`TopicPage::last`]); it is
 /// inserted at its place in that order, not at the end.
 pub fn place_live(ev: &NostrEvent, page: &TopicPage, appended: usize, now: u64) -> LivePlacement {
-    if !counts_as_post(ev, &page.channel, &page.keys, now) {
+    if !counts_as_post(ev, &page.channel, &page.keys, now)
+        && !page
+            .merged
+            .iter()
+            .any(|(ids, _)| counts_as_post(ev, &page.channel, ids, now))
+    {
         return LivePlacement::Ignore;
     }
     let id = ev.id.to_lowercase();
@@ -755,7 +772,7 @@ pub fn page_cards(
             continue;
         }
         if let Some(parent) = parent_of(ev, &page.channel).map(|p| p.to_lowercase()) {
-            if listed.contains(&parent) && !is_root(&parent) {
+            if listed.contains(&parent) && !page.is_root_key(&parent) {
                 children_of.entry(parent).or_default().push(ev);
             }
         }
@@ -1047,6 +1064,7 @@ mod tests {
             channel: CHAN.to_string(),
             root: ROOT.to_string(),
             keys: vec![ROOT.to_string()],
+            merged: Vec::new(),
             as_of: 1_000,
             total: (pages - 1) * POSTS_PER_PAGE + posts.len() as u32,
             pages,
@@ -1176,7 +1194,12 @@ mod tests {
             assert_eq!(frame[0], "TOPIC-PAGE");
             assert_eq!(frame[1], "tp1");
             let body = frame[2].as_object().unwrap();
-            assert_eq!(body.len(), 3, "{sel:?}: channel, root and one selector");
+            assert_eq!(
+                body.len(),
+                4,
+                "{sel:?}: channel, root, groups and one selector"
+            );
+            assert_eq!(body["groups"], true);
             assert_eq!(body["channel"], "c1");
             assert_eq!(body["root"], "r1");
             assert_eq!(body[key], value, "{sel:?}");

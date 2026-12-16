@@ -447,6 +447,9 @@ pub fn ThreadPage() -> impl IntoView {
     // Whether the missing-root walk has restarted the channel's history
     // window from the newest page (see the walk below). Absence is only
     // concluded after the walk covered the newest messages too.
+    let groups = crate::components::topic_groups::Session::new(Memo::new(move |_| {
+        resolved_channel.get().map(|c| c.id)
+    }));
     let restarted = StoredValue::new(false);
 
     // Pod container for images attached in this thread: the channel's zone.
@@ -729,9 +732,54 @@ pub fn ThreadPage() -> impl IntoView {
             ThreadAddress::parse(q.get("page").as_deref(), q.get("focus").as_deref(), &hash)
         })
     });
+    // Keep linked post focus across old URLs, including a sealed root's
+    // original ID. A failed lookup leaves the original topic accessible.
+    let redirect = Memo::new(move |_| {
+        let ch = resolved_channel.get()?;
+        let param = topic_param();
+        groups.snapshot.with(|s| {
+            if s.channel != ch.id {
+                return None;
+            }
+            let group = s.groups.iter().find(|g| {
+                g.roots[1..]
+                    .iter()
+                    .flatten()
+                    .any(|id| matches_topic_slug(id, &param))
+            })?;
+            let path = canonical_topic_path(
+                &ch,
+                &crate::utils::slug_hash::topic_slug(group.primary()),
+                Some(group.primary()),
+                &load_zones(),
+            )?;
+            let focus = address
+                .get()
+                .focus
+                .or_else(|| topic_root.get().map(|r| r.id));
+            Some(focus.map_or_else(|| path.clone(), |id| focus_href(&path, &id)))
+        })
+    });
+    Effect::new(move |_| {
+        if let Some(path) = redirect.get() {
+            navigate.with_value(|nav| {
+                nav(
+                    &path,
+                    NavigateOptions {
+                        replace: true,
+                        scroll: false,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+    });
     let retry = RwSignal::new(0u32);
     let is_authed = auth.is_authenticated();
     let open_key = Memo::new(move |_| {
+        if redirect.get().is_some() {
+            return None;
+        }
         if !has_zone_access.get() {
             return None;
         }
@@ -822,7 +870,25 @@ pub fn ThreadPage() -> impl IntoView {
                 store.close_topic_page(cur);
                 focus_retried.set_value(false);
             }
-            let mark = untrack(|| read_mark_for(subs.as_ref(), &topic_read, &key.root));
+            let mark = untrack(|| {
+                groups.snapshot.with(|state| {
+                    let mark_for = |id: &str| read_mark_for(subs.as_ref(), &topic_read, id);
+                    match state.find(&key.root) {
+                        Some(g) => g
+                            .roots
+                            .iter()
+                            .map(|keys| {
+                                keys.iter()
+                                    .filter_map(|k| mark_for(k))
+                                    .max()
+                                    .unwrap_or_default()
+                            })
+                            .min()
+                            .filter(|m| *m > 0),
+                        None => mark_for(&key.root),
+                    }
+                })
+            });
             let selector = key.address.selector(mark);
             note_open(selector.clone(), mark);
             last_opened.set_value(Some(key.clone()));
@@ -1073,8 +1139,11 @@ pub fn ThreadPage() -> impl IntoView {
     // shown, never further (a later page stays unread).
     Effect::new(move |_| {
         let Some((keys, upto)) = shown.with(|s| {
-            s.as_ref()
-                .and_then(|s| s.read_upto.map(|upto| (s.page.keys.clone(), upto)))
+            s.as_ref().and_then(|s| {
+                s.read_upto
+                    .filter(|_| s.page.merged.is_empty())
+                    .map(|upto| (s.page.keys.clone(), upto))
+            })
         }) else {
             return;
         };
@@ -1087,10 +1156,38 @@ pub fn ThreadPage() -> impl IntoView {
     if let Some(subs) = subs {
         subs.mark_read_while_viewing_ids(
             move || shown.with(|s| s.as_ref().map(|s| s.page.keys.clone()).unwrap_or_default()),
-            move || shown.with(|s| s.as_ref().and_then(|s| s.read_upto)),
+            move || {
+                shown.with(|s| {
+                    s.as_ref()
+                        .filter(|s| s.page.merged.is_empty())
+                        .and_then(|s| s.read_upto)
+                })
+            },
         );
     }
 
+    Effect::new(move |_| {
+        shown.with(|s| {
+            let Some(page) = s.as_ref().filter(|s| !s.page.merged.is_empty()) else {
+                return;
+            };
+            for (i, (ids, until)) in page.page.merged.iter().enumerate() {
+                let upto = if i == 0 && page.appended > 0 {
+                    page.read_upto
+                } else {
+                    *until
+                };
+                if let Some(t) = upto {
+                    for id in ids {
+                        topic_read.mark(id, t);
+                        if let Some(follows) = subs {
+                            follows.mark_group_page_read(id, t);
+                        }
+                    }
+                }
+            }
+        });
+    });
     // Section href (hashed) for breadcrumb back-link — REAL section name shown.
     let section_href = move || {
         match resolved_channel.get() {
@@ -1107,6 +1204,15 @@ pub fn ThreadPage() -> impl IntoView {
             .unwrap_or_else(|| "Section".to_string())
     };
     let topic_title = move || {
+        if let Some(name) = topic_root.with(|r| {
+            r.as_ref().and_then(|root| {
+                groups
+                    .snapshot
+                    .with(|s| s.find(&root.id).and_then(|g| groups.title(g)))
+            })
+        }) {
+            return name;
+        }
         root_view
             .get()
             .map(|r| first_line(&r.content))

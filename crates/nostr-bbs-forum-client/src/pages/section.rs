@@ -417,6 +417,7 @@ pub fn SectionPage() -> impl IntoView {
             store.request_topic_stats(&relay_for_stats, &cid, &ids, gated);
         });
     }
+    let groups = crate::components::topic_groups::Session::new(channel_id);
     let topics: Signal<Vec<TopicSummary>> = topics_memo.into();
 
     // Fetch the section's topic roots once (decision ii: sealed roots carry
@@ -590,7 +591,7 @@ pub fn SectionPage() -> impl IntoView {
     // this visit are rendered (a section switch shows nothing of the last
     // section's rows while the board catches up).
     let order = RwSignal::new((Option::<Visit>::None, Vec::<String>::new()));
-    let shown_order = Memo::new(move |_| {
+    let board_order_ids = Memo::new(move |_| {
         visit.with(|v| {
             order.with(|(for_visit, ids)| {
                 if for_visit.as_ref() == Some(v) {
@@ -610,7 +611,7 @@ pub fn SectionPage() -> impl IntoView {
                 .collect::<HashMap<_, _>>()
         });
         if let Some(prev) = prev {
-            shown_order.with(|shown| {
+            board_order_ids.with(|shown| {
                 for id in shown {
                     if !map.contains_key(id) {
                         if let Some(t) = prev.get(id) {
@@ -621,6 +622,26 @@ pub fn SectionPage() -> impl IntoView {
             });
         }
         map
+    });
+    let raw_by_id = by_id;
+    let by_id = Memo::new(move |_| {
+        let mut map = raw_by_id.get();
+        groups.fold(&mut map);
+        map
+    });
+    let shown_order = Memo::new(move |_| {
+        board_order_ids.with(|ids| {
+            by_id.with(|map| {
+                ids.iter()
+                    .filter(|id| map.contains_key(*id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    provide_context(crate::components::topic_groups::Board {
+        raw: raw_by_id,
+        groups: groups.snapshot,
     });
     // Sealed envelopes and their originals in this channel's lists.
     let sealed_pairs = Memo::new(move |_| {
@@ -1087,6 +1108,9 @@ pub fn SectionPage() -> impl IntoView {
                                 direction=crate::components::history_loader::HistoryDirection::Newer
                                 exhausted=topics_complete
                             />
+                            <Show when=move ||zone_access.is_admin.get() && (groups.ready.get()||!groups.error.get().is_empty())>
+                                <crate::components::topic_groups::MergeTools session=groups topics=topics_memo />
+                            </Show>
                             <TopicList
                                 channel_id=cid
                                 category=category_for_topics.get_untracked()
