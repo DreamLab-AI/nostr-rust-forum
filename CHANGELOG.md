@@ -7,17 +7,33 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- Merged topics show every post in date order, regardless of the chosen main topic.
+## [1.0.0-beta.23] — 2026-12-19
 
-- Forum admins can [merge topics](docs/forum-access.md#merge-topics), review similar titles and undo a merge within a section.
+`nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` move together from `1.0.0-beta.22` to
+`1.0.0-beta.23` in lockstep.
 
-- Added recent visitors with per-account browser opt-out below the forum section description. See [section privacy](docs/forum-access.md#recent-section-visitors).
-
-- The forum and BBS sync encrypted read positions and recent post acknowledgements across sessions using the same key. Opening a section no longer clears its replies. See [read progress](docs/forum-access.md#read-progress-across-sessions).
-
-- Admins can tick multiple accounts and group them in one reversible operation. The whitelist uses indexed profiles, retries transient reads and distinguishes failed loads from empty lists.
-
-- [Member access](docs/forum-access.md) now includes private sign-in links, expandable admin groups, retryable zone invites and issuer-side encrypted grants. Auth setup runs once per warm isolate.
+- **`nostr-bbs-config`:** extends `[stratum]` with `[[stratum.mesh_nodes]]` (federated Stratum nodes with alias,
+  canonical origin, `did:nostr`, BBS phosphor theme, and tmux session name) and `default_delegated_pubkeys` (operator
+  pubkeys enabled by default for the cross-federation Stratum interface), projected by `forum-env` into
+  `STRATUM_MESH_NODES` and `STRATUM_DELEGATED_PUBKEYS` (ADR-2046). Adds `STRATUM_MESH_COHORT` (`"stratum-mesh"`).
+- **`nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`:** adds the gated cross-federation
+  Stratum Mesh workspace (`/stratum` and `#/stratum`) with three BBS-styled tabs — `[1] BBS TEXT` (pure-Rust VT100/ANSI
+  emulator with geometric 2×4 Braille `<canvas>` rendering, mobile accessory keybar, and tmux window switchers),
+  `[2] CAPYBARA VOICE` (`stratum-animation` `0.1.0-alpha.30` animated capybara with client-side Web Speech STT/TTS,
+  explicit browser vendor privacy consent, editable sanitised draft confirmation, and Layer 1 server speech fallback
+  hook), and `[3] TELEMETRY` (`stratum-animation` federation globe & terrain with live CORS node reachability probes).
+  Upgrades `stratum-node-core` to `=0.1.0-alpha.30` and adds `stratum-animation = "=0.1.0-alpha.30"`.
+- **Admin delegation controls:** adds the global **Cross-Federation Stratum Interface (Delegated Users)** checkbox in
+  Admin → Settings (`stratum_federation_enabled`, default `true`) and per-user **Stratum Mesh** delegation checkboxes in
+  Admin → Users (backed by the existing whitelist cohorts API with zero D1 migration), enabled by default for
+  configured `default_delegated_pubkeys`.
+- **Previously unreleased on `main`:**
+  - Merged topics show every post in date order, regardless of the chosen main topic.
+  - Forum admins can [merge topics](docs/forum-access.md#merge-topics), review similar titles and undo a merge within a section.
+  - Added recent visitors with per-account browser opt-out below the forum section description. See [section privacy](docs/forum-access.md#recent-section-visitors).
+  - The forum and BBS sync encrypted read positions and recent post acknowledgements across sessions using the same key. Opening a section no longer clears its replies. See [read progress](docs/forum-access.md#read-progress-across-sessions).
+  - Admins can tick multiple accounts and group them in one reversible operation. The whitelist uses indexed profiles, retries transient reads and distinguishes failed loads from empty lists.
+  - [Member access](docs/forum-access.md) now includes private sign-in links, expandable admin groups, retryable zone invites and issuer-side encrypted grants. Auth setup runs once per warm isolate.
 
 ## [1.0.0-beta.22] — 2026-12-10
 

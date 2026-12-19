@@ -52,6 +52,9 @@ pub struct ZoneAccess {
     /// check-whitelist response). Drives config-driven zone membership so the
     /// tile renderer is no longer coupled to the legacy 3-flag model.
     pub cohorts: RwSignal<Vec<String>>,
+    /// Master toggle for the cross-federation Stratum interface (defaults to
+    /// `true`; admins can toggle `stratum_federation_enabled` in Settings).
+    pub stratum_federation_enabled: RwSignal<bool>,
     /// Bumped to force a re-fetch of the whitelist. Signup grants the user's
     /// cohorts server-side AFTER the client's initial fetch (username-claim
     /// creates the whitelist row), so a brand-new joiner would otherwise be
@@ -168,6 +171,59 @@ impl ZoneAccess {
             _ => false,
         }
     }
+
+    /// Reactively checks whether `pubkey` is delegated access to the
+    /// cross-federation Stratum terminal, voice and graphical telemetry
+    /// interface (D28 / ADR-2046).
+    ///
+    /// Enabled by default for pubkeys in `STRATUM_DELEGATED_PUBKEYS` (the
+    /// operator's pubkey) and for any member granted the `stratum-mesh` cohort
+    /// via the Admin Users checkbox, unless disabled via the global
+    /// `stratum_federation_enabled` checkbox or explicitly revoked.
+    pub fn can_access_stratum_mesh(&self, pubkey: Option<&str>) -> bool {
+        let master = self.stratum_federation_enabled.get();
+        let cohorts = self.cohorts.get();
+        let Some(pk) = pubkey else {
+            return false;
+        };
+        let defaults = crate::stratum::mesh::configured_default_delegated_pubkeys();
+        crate::stratum::mesh::is_stratum_mesh_delegated(pk, &cohorts, &defaults, master)
+    }
+
+    /// Update the master Stratum federation toggle and mirror it into
+    /// `localStorage` so reloads and the sibling BBS PWA stay consistent.
+    pub fn set_stratum_federation_enabled(&self, enabled: bool) {
+        self.stratum_federation_enabled.set(enabled);
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(storage) = web_sys::window()
+                .and_then(|w| w.local_storage().ok())
+                .flatten()
+            {
+                let _ = storage.set_item(
+                    crate::stratum::mesh::STRATUM_FEDERATION_SETTING_KEY,
+                    if enabled { "true" } else { "false" },
+                );
+            }
+        }
+    }
+}
+
+fn initial_stratum_federation_enabled() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(storage) = web_sys::window()
+            .and_then(|w| w.local_storage().ok())
+            .flatten()
+        {
+            if let Ok(Some(val)) =
+                storage.get_item(crate::stratum::mesh::STRATUM_FEDERATION_SETTING_KEY)
+            {
+                return val.trim() != "false";
+            }
+        }
+    }
+    true
 }
 
 /// Create and provide the zone access store into Leptos context.
@@ -182,6 +238,7 @@ pub fn provide_zone_access() {
     let is_admin_sig = RwSignal::new(false);
     let loaded = RwSignal::new(false);
     let cohorts_sig = RwSignal::new(Vec::<String>::new());
+    let stratum_federation_enabled = RwSignal::new(initial_stratum_federation_enabled());
     let refresh_trigger = RwSignal::new(0u32);
 
     let home = Memo::new(move |_| flags.get().0);
@@ -201,6 +258,7 @@ pub fn provide_zone_access() {
         loaded,
         flags,
         cohorts: cohorts_sig,
+        stratum_federation_enabled,
         refresh_trigger,
     };
     provide_context(access);

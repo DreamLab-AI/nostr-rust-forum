@@ -1,0 +1,37 @@
+---
+id: ADR-2046
+title: Gated cross-federation Stratum BBS terminal, client-side voice, and graphical telemetry in the forum PWA
+date: 2026-12-19
+decision_status: accepted
+implementation_status: complete
+activation_status: staged
+supersedes: []
+superseded_by: []
+verified_commit: "7eb97c3a (origin/main base)"
+owner: jjohare
+review_trigger: any change to Stratum node.session_browser_origins, OSC 7701 verbs, or client-core stratum auth/session transport
+repo: nostr-rust-forum
+domain: BASELINE-architecture.md
+evidence_class:
+acceptance_boundary:
+---
+
+# ADR-2046 — Gated cross-federation Stratum BBS terminal, client-side voice, and graphical telemetry in the forum PWA
+
+## Context
+
+Stratum D28 defines browser-origin interactive workspace sessions (`node.session_browser_origins`, CORS on `POST /api/v1/sessions/attach`, and single-use origin-bound WebSocket tickets via `Sec-WebSocket-Protocol: stratum.attach.v1, stratum.ticket.<64-hex>`), client-side speech across the federated mesh, and untrusted display-only `OSC 7701` events (`pose`, `say`, `telemetry`). The forum PWA (`nostr-bbs-forum-client`) and retro BBS PWA (`nostr-bbs-bbs-client`) already hold member WebAuthn PRF / NIP-07 / NIP-98 signing and Stratum gate transport (`nostr-bbs-client-core::stratum`).
+
+## Decision
+
+1. **Mount one shared BBS-styled Stratum workspace in both clients, gated by admin delegation.** `nostr-bbs-client-core::stratum::ui::StratumMeshWorkspace` is exposed at `/stratum` in `nostr-bbs-forum-client` and `#/stratum` in `nostr-bbs-bbs-client` only for delegated members.
+2. **Admin checkbox delegation with owner pubkeys enabled by default.** Admins control access via a per-user **Stratum Mesh** checkbox in Admin → Users (toggling the `stratum-mesh` whitelist cohort via the existing `POST /api/whitelist/update-cohorts` API, with `stratum-mesh:revoked` allowing explicit revocation of default-delegated accounts) and a master **Cross-Federation Stratum Interface** checkbox (`stratum_federation_enabled`) in Admin → Settings. Operator pubkeys listed in `[stratum].default_delegated_pubkeys` are enabled by default and projected via `forum-env` into `STRATUM_DELEGATED_PUBKEYS`.
+3. **Direct-to-node cross-federation mesh switcher.** `[stratum]` accepts `[[stratum.mesh_nodes]]` (projected via `forum-env` into `STRATUM_MESH_NODES`). Every attach request and WebSocket stream connects directly from the browser to the chosen Stratum node's gate; no forum worker proxies PTY bytes or transcripts. Switching nodes closes any open stream and clears unsent voice drafts.
+4. **Pure-Rust `<canvas>` terminal with geometric Braille + `stratum-animation`.** `nostr-bbs-client-core::stratum::terminal` implements a pure-Rust VT/ANSI/CSI/OSC/DCS parser, cell grid, tmux passthrough unwrapper, `OSC 7701` extractor, and geometric 2×4 Braille dot renderer on `<canvas>`, paired with `stratum-animation` (`Scene::Voice`, `Scene::Federation`, `Scene::Terrain`) compiled directly to `wasm32-unknown-unknown`. Zero `inner_html`, zero inline scripts, no `xterm.js`.
+5. **Client-side voice loop with explicit confirmation and Layer 1 fallback hook.** Speech recognition and synthesis run on the client device behind explicit vendor-privacy opt-in, editable sanitised drafts (control chars and line breaks stripped), separate Send and Enter actions, and an optional Layer 1 server speech endpoint hook.
+
+## Consequences
+
+- Every Stratum node in the federated mesh (including slim VPS nodes without GPU speech sidecars) becomes voice-controllable and inspectable from one mobile PWA once the operator lists the forum origin in `node.session_browser_origins`.
+- Pod-only `node.browser_origins` and FT78 stay intact on Stratum nodes that do not opt into browser sessions.
+- No D1 migration or relay-worker redeploy is required for per-user admin checkbox delegation.

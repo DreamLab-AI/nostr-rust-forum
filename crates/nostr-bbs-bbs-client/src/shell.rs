@@ -549,6 +549,17 @@ fn Sidebar() -> impl IntoView {
                     <span class="tui-side-glyph">"▤"</span>
                     <span class="tui-side-label">"Solid Pod & Git"</span>
                 </button>
+                <Show when=move || zone_access.can_access_stratum_mesh(auth.pubkey().get().as_deref())>
+                    <button
+                        type="button"
+                        class="tui-side-item"
+                        class:active=move || router.route.get() == Route::Stratum
+                        on:click=move |_| nav(Route::Stratum)
+                    >
+                        <span class="tui-side-glyph">">_"</span>
+                        <span class="tui-side-label">"Stratum Mesh"</span>
+                    </button>
+                </Show>
                 <button
                     type="button"
                     class="tui-side-item"

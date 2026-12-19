@@ -45,6 +45,18 @@ pub const ORIGIN_ENV_KEY: &str = "STRATUM_ORIGIN";
 /// The `window.__ENV__` key the forum client reads the node's DID from.
 pub const NODE_ENV_KEY: &str = "STRATUM_NODE";
 
+/// The `window.__ENV__` key holding the JSON array of federated Stratum mesh
+/// nodes configured under `[[stratum.mesh_nodes]]`.
+pub const MESH_NODES_ENV_KEY: &str = "STRATUM_MESH_NODES";
+
+/// The `window.__ENV__` key holding the JSON array of 64-char lowercase hex
+/// pubkeys enabled by default for the cross-federation Stratum interface.
+pub const DELEGATED_PUBKEYS_ENV_KEY: &str = "STRATUM_DELEGATED_PUBKEYS";
+
+/// Whitelist cohort toggled by admins to delegate cross-federation Stratum
+/// interface access to a member.
+pub const STRATUM_MESH_COHORT: &str = "stratum-mesh";
+
 /// The scheme prefix every origin carries. Only `https` is accepted: the
 /// forum is served over HTTPS and a browser blocks mixed-content requests.
 const HTTPS_PREFIX: &str = "https://";
@@ -174,6 +186,14 @@ pub enum StratumError {
     OriginPort,
     /// The node is not `did:nostr:` followed by 64 lowercase hex digits.
     Node,
+    /// A `stratum.mesh_nodes` entry has an empty or oversized alias.
+    MeshAlias,
+    /// A `stratum.mesh_nodes` entry names an unknown BBS theme.
+    MeshTheme,
+    /// A `stratum.mesh_nodes` entry names an invalid tmux session name.
+    MeshSession,
+    /// A `stratum.default_delegated_pubkeys` entry is not 64 lowercase hex digits.
+    DelegatedPubkey,
 }
 
 impl fmt::Display for StratumError {
@@ -193,7 +213,68 @@ impl fmt::Display for StratumError {
                 "stratum.origin port must be 1 to 65535, without leading zeros, and not 443"
             }
             Self::Node => "stratum.node must be did:nostr: followed by 64 lowercase hex digits",
+            Self::MeshAlias => "stratum.mesh_nodes alias must be 1 to 48 printable characters",
+            Self::MeshTheme => "stratum.mesh_nodes theme must be amber, green, purple or sky",
+            Self::MeshSession => {
+                "stratum.mesh_nodes session must be 1 to 32 lowercase ASCII letters, digits, '-' or '_'"
+            }
+            Self::DelegatedPubkey => {
+                "stratum.default_delegated_pubkeys entries must be 64 lowercase hex digits"
+            }
         })
+    }
+}
+
+/// Validates a 64-char lowercase hex pubkey for `default_delegated_pubkeys`.
+pub fn check_delegated_pubkey(pk: &str) -> Result<(), StratumError> {
+    if pk.len() == KEY_HEX_LEN
+        && pk
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(StratumError::DelegatedPubkey)
+    }
+}
+
+/// Validates an optional BBS theme name (`amber`, `green`, `purple`, `sky`).
+pub fn check_mesh_theme(theme: &str) -> Result<(), StratumError> {
+    if matches!(theme, "amber" | "green" | "purple" | "sky") {
+        Ok(())
+    } else {
+        Err(StratumError::MeshTheme)
+    }
+}
+
+/// Validates a human-readable mesh node alias (1..=48 non-control chars).
+pub fn check_mesh_alias(alias: &str) -> Result<(), StratumError> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 48 || trimmed.chars().any(|c| c.is_control())
+    {
+        Err(StratumError::MeshAlias)
+    } else {
+        Ok(())
+    }
+}
+
+/// Validates an optional tmux session name (matches `stratum-node-core`).
+pub fn check_mesh_session(session: &str) -> Result<(), StratumError> {
+    let bytes = session.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err(StratumError::MeshSession);
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(StratumError::MeshSession);
+    }
+    if bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(StratumError::MeshSession)
     }
 }
 

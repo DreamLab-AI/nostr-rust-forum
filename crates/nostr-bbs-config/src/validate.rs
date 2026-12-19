@@ -369,7 +369,7 @@ pub fn validate_config(cfg: &ForumConfig) -> Result<(), String> {
     }
 
     if let Some(stratum) = &cfg.stratum {
-        stratum.node().map_err(|e| e.to_string())?;
+        stratum.validate().map_err(|e| e.to_string())?;
     }
 
     for pk in &cfg.search_archivists {

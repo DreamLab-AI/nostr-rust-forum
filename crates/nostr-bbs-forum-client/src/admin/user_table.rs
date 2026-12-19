@@ -866,8 +866,36 @@ fn UserRow(
     };
 
     let save_cb = on_save.0;
+    let save_cb_mesh = save_cb.clone();
     let pk_save = pk_for_save.clone();
+    let pk_mesh = pk.clone();
     let cohorts_before_edit = cohorts.clone();
+    let cohorts_for_mesh = cohorts.clone();
+    let default_delegated =
+        nostr_bbs_client_core::stratum::mesh::configured_default_delegated_pubkeys();
+    let mesh_is_default =
+        nostr_bbs_client_core::stratum::mesh::is_default_delegated(&pk_mesh, &default_delegated);
+    let mesh_enabled = RwSignal::new(
+        nostr_bbs_client_core::stratum::mesh::is_stratum_mesh_delegated(
+            &pk_mesh,
+            &cohorts_for_mesh,
+            &default_delegated,
+            true,
+        ),
+    );
+    let on_mesh_toggle = move |ev: leptos::ev::Event| {
+        let want = event_target_checked(&ev);
+        let (add, remove) = nostr_bbs_client_core::stratum::mesh::delegation_cohort_delta(
+            &pk_mesh,
+            &cohorts_for_mesh,
+            &default_delegated,
+            want,
+        );
+        mesh_enabled.set(want);
+        if !add.is_empty() || !remove.is_empty() {
+            save_cb_mesh(pk_mesh.clone(), add, remove);
+        }
+    };
     let on_save_click = move |_| {
         let updated = editing_cohorts.get_untracked();
         // Send what changed, not the final set: a grant made elsewhere since
@@ -980,13 +1008,28 @@ fn UserRow(
                 </Show>
             </div>
 
-            // Status column -- trust level, silenced indicator
+            // Status column -- trust level, silenced indicator, cross-federation Stratum delegation checkbox
             <div class="col-span-3">
-                <div class="flex flex-wrap gap-1 items-center">
+                <div class="flex flex-wrap gap-2 items-center">
                     // Trust level badge (default TL0 since we don't have trust_level on WhitelistUser yet)
                     <span class="inline-block text-xs rounded px-1.5 py-0.5 bg-gray-500/20 text-gray-300 border border-gray-500/30">
                         "TL0"
                     </span>
+                    <label
+                        class="inline-flex items-center gap-1.5 text-xs text-amber-300 cursor-pointer select-none"
+                        title="Enable cross-federation Stratum terminal, voice & graphical telemetry interface for this user"
+                    >
+                        <input
+                            type="checkbox"
+                            class="accent-amber-500 cursor-pointer rounded border-gray-600 bg-gray-900"
+                            prop:checked=move || mesh_enabled.get()
+                            on:change=on_mesh_toggle
+                        />
+                        <span>"Stratum Mesh"</span>
+                        {mesh_is_default.then(|| view! {
+                            <span class="text-[10px] text-emerald-300/90">"(default)"</span>
+                        })}
+                    </label>
                     {move || is_silenced.get().then(|| view! {
                         <span class="inline-block text-xs rounded px-1.5 py-0.5 bg-yellow-500/20 text-yellow-300 border border-yellow-500/30">
                             "Silenced"

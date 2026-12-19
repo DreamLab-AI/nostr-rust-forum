@@ -380,6 +380,22 @@ pub fn App() -> impl IntoView {
                     Route::Poker { chain } => view! { <PokerView chain=chain/> }.into_any(),
                     Route::Wallet => view! { <WalletView/> }.into_any(),
                     Route::Pod { path } => view! { <PodView path=path/> }.into_any(),
+                    Route::Stratum => view! {
+                        <Show
+                            when=move || {
+                                let za = nostr_bbs_client_core::stores::zone_access::use_zone_access();
+                                let auth = nostr_bbs_client_core::auth::use_auth();
+                                za.can_access_stratum_mesh(auth.pubkey().get().as_deref())
+                            }
+                            fallback=|| view! {
+                                <div class="bbs-card">
+                                    <p>"Cross-Federation Stratum access requires admin delegation (Admin → Users → Stratum Mesh)."</p>
+                                </div>
+                            }
+                        >
+                            <nostr_bbs_client_core::stratum::ui::StratumMeshWorkspace />
+                        </Show>
+                    }.into_any(),
                     Route::Members => view! { <MembersView/> }.into_any(),
                     Route::Profile { pubkey } => view! { <ProfileView pubkey=pubkey/> }.into_any(),
                     Route::Bookmarks => view! { <BookmarksView/> }.into_any(),
