@@ -31,9 +31,14 @@ pub mod admission;
 pub mod files;
 pub mod join;
 pub mod membership;
+pub mod mesh;
 pub mod reply;
+pub mod session;
 pub mod steward;
+pub mod terminal;
 pub mod transport;
+pub mod ui;
+pub mod voice;
 
 use nostr_bbs_core::signer::Signer;
 
@@ -85,6 +90,11 @@ impl StratumUrl {
     /// URL parser re-encodes, so the result is sent exactly as signed.
     pub fn for_path(node: &StratumNode, path: &PodPath) -> Self {
         Self(format!("{}{}", node.origin(), path.as_str()))
+    }
+
+    /// Internal constructor for fixed validated API paths (e.g. `/api/v1/sessions/attach`).
+    pub(crate) fn from_trusted_raw(url: String) -> Self {
+        Self(url)
     }
 
     /// The URL as text.

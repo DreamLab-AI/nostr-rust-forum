@@ -609,6 +609,27 @@ pub struct Nip05 {
 /// assert_eq!(node.env_vars()[0], ("STRATUM_ORIGIN", "https://stratum.example"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+/// One federated Stratum node offered in the cross-federation terminal, voice
+/// and graphical telemetry switcher (D28 / ADR-2046).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StratumMeshNode {
+    /// Human-readable label shown in the node picker and voice HUD.
+    pub alias: String,
+    /// Canonical `https://` origin of the node's gate.
+    pub origin: String,
+    /// The node's `did:nostr:<64 lowercase hex>` identity.
+    pub node: String,
+    /// Optional BBS phosphor palette (`amber`, `green`, `purple`, `sky`).
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// Optional default tmux session name (defaults to `"main"`).
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// `[stratum]` — Stratum node and federated mesh workspace configuration
+/// (ADR-2045, ADR-2046, Stratum D28).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stratum {
@@ -619,6 +640,14 @@ pub struct Stratum {
     /// The node's `did:nostr:<64 lowercase hex>` identity.
     #[serde(default)]
     pub node: String,
+    /// Additional federated Stratum nodes offered in the gated cross-federation
+    /// workspace/voice/telemetry interface.
+    #[serde(default)]
+    pub mesh_nodes: Vec<StratumMeshNode>,
+    /// 64-char lowercase hex pubkeys for which the cross-federation Stratum
+    /// interface is enabled by default.
+    #[serde(default)]
+    pub default_delegated_pubkeys: Vec<String>,
 }
 
 impl Stratum {
@@ -632,6 +661,25 @@ impl Stratum {
         &self,
     ) -> Result<Option<crate::stratum::StratumNode>, crate::stratum::StratumError> {
         crate::stratum::StratumNode::from_parts(Some(&self.origin), Some(&self.node))
+    }
+
+    /// Validates `[stratum]`, including `mesh_nodes` and `default_delegated_pubkeys`.
+    pub fn validate(&self) -> Result<(), crate::stratum::StratumError> {
+        self.node()?;
+        for entry in &self.mesh_nodes {
+            crate::stratum::check_mesh_alias(&entry.alias)?;
+            crate::stratum::StratumNode::new(&entry.origin, &entry.node)?;
+            if let Some(theme) = entry.theme.as_deref() {
+                crate::stratum::check_mesh_theme(theme)?;
+            }
+            if let Some(session) = entry.session.as_deref() {
+                crate::stratum::check_mesh_session(session)?;
+            }
+        }
+        for pk in &self.default_delegated_pubkeys {
+            crate::stratum::check_delegated_pubkey(pk)?;
+        }
+        Ok(())
     }
 }
 

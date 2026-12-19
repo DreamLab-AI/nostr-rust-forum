@@ -24,7 +24,7 @@ use crate::pages::{
     AdminPage, BoardPage, CategoryPage, ChannelPage, ConnectPage, DmChatPage, DmListPage,
     EventsPage, ForumsPage, GlossaryPage, GovernancePage, HomePage, JoinPage, KnowledgePage,
     LoginPage, MessageJumpPage, NoteViewPage, PodBrowserPage, ProfilePage, SectionPage,
-    SettingsPage, SetupPage, SignupPage, TablePage, ThreadPage, WalletPage,
+    SettingsPage, SetupPage, SignupPage, StratumPage, TablePage, ThreadPage, WalletPage,
 };
 use crate::relay::{ConnectionState, RelayConnection};
 use crate::stores::case_projection::provide_case_projection_store;
@@ -1110,6 +1110,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/governance") view=MemberGatedGovernance />
                     <Route path=path!("/governance/admin") view=AdminGatedGovernance />
                     <Route path=path!("/pod") view=AuthGatedPod />
+                    <Route path=path!("/stratum") view=AuthGatedStratum />
                     <Route path=path!("/wallet") view=AuthGatedWallet />
                     // Practice poker table: renders a notice unless POKER, the
                     // wallet and the member's own preference are all on.
@@ -1350,6 +1351,12 @@ fn Layout(children: Children) -> impl IntoView {
                                 {pod_icon()}
                                 <span class=NAV_LABEL_CLASS>"Pod"</span>
                             </A>
+                            <Show when=move || zone_access.can_access_stratum_mesh(auth.pubkey().get().as_deref())>
+                                <A href=base_href("/stratum") attr:class=nav_link_class("/stratum")>
+                                    <span class="font-mono text-xs font-bold">">_"</span>
+                                    <span class=NAV_LABEL_CLASS>"Stratum"</span>
+                                </A>
+                            </Show>
                             // Member wallet (ADR-2015): only where the deployment
                             // switched it on, so other instances' nav is unchanged.
                             {crate::wallet::enabled().then(|| view! {
@@ -1475,6 +1482,12 @@ fn Layout(children: Children) -> impl IntoView {
                                 {pod_icon()}
                                 "Pod"
                             </A>
+                            <Show when=move || zone_access.can_access_stratum_mesh(auth.pubkey().get().as_deref())>
+                                <A href=base_href("/stratum") attr:class=mobile_link_class("/stratum") on:click=close_mobile>
+                                    <span class="font-mono text-xs font-bold">">_"</span>
+                                    "Stratum Mesh"
+                                </A>
+                            </Show>
                             {crate::wallet::enabled().then(|| view! {
                                 <A href=base_href("/wallet") attr:class=mobile_link_class("/wallet") on:click=close_mobile>
                                     {wallet_icon()}
@@ -1745,6 +1758,7 @@ auth_gated!(AuthGatedEvents, EventsPage);
 auth_gated!(AuthGatedProfile, ProfilePage);
 auth_gated!(AuthGatedSettings, SettingsPage);
 auth_gated!(AuthGatedPod, PodBrowserPage);
+auth_gated!(AuthGatedStratum, StratumPage);
 auth_gated!(AuthGatedWallet, WalletPage);
 auth_gated!(AuthGatedTable, TablePage);
 

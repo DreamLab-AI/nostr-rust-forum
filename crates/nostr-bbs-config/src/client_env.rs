@@ -36,15 +36,21 @@ use crate::stratum::StratumError;
 /// [`load_from_path`](crate::load_from_path) has already passed them.
 pub fn entries(cfg: &ForumConfig) -> Result<BTreeMap<&'static str, String>, StratumError> {
     let mut out = BTreeMap::new();
-    if let Some(node) = cfg
-        .stratum
-        .as_ref()
-        .map(|s| s.node())
-        .transpose()?
-        .flatten()
-    {
-        for (key, value) in node.env_vars() {
-            out.insert(key, value.to_owned());
+    if let Some(stratum) = cfg.stratum.as_ref() {
+        stratum.validate()?;
+        if let Some(node) = stratum.node()? {
+            for (key, value) in node.env_vars() {
+                out.insert(key, value.to_owned());
+            }
+        }
+        if !stratum.mesh_nodes.is_empty() {
+            let json = serde_json::to_string(&stratum.mesh_nodes).unwrap_or_else(|_| "[]".into());
+            out.insert(crate::stratum::MESH_NODES_ENV_KEY, json);
+        }
+        if !stratum.default_delegated_pubkeys.is_empty() {
+            let json = serde_json::to_string(&stratum.default_delegated_pubkeys)
+                .unwrap_or_else(|_| "[]".into());
+            out.insert(crate::stratum::DELEGATED_PUBKEYS_ENV_KEY, json);
         }
     }
     Ok(out)
@@ -125,6 +131,8 @@ mod tests {
         c.stratum = Some(crate::schema::Stratum {
             origin: "https://stratum.example/</script>".into(),
             node: NODE.into(),
+            mesh_nodes: Vec::new(),
+            default_delegated_pubkeys: Vec::new(),
         });
         assert!(to_script(&c).is_err());
     }

@@ -126,8 +126,8 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current in-tree version is **`1.0.0-beta.22`** (`crates/nostr-bbs-core/Cargo.toml:3`;
-workspace path deps are pinned to `1.0.0-beta.22` in `Cargo.toml:216-219`, re-derived 2026-12-10 at the 1.0.0-beta.22 release).
+current in-tree version is **`1.0.0-beta.23`** (`crates/nostr-bbs-core/Cargo.toml:3`;
+workspace path deps are pinned to `1.0.0-beta.23` in `Cargo.toml:216-219`, re-derived 2026-12-19 at the 1.0.0-beta.23 release).
 `solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.24` with `default-features =
 false` and `features = ["core"]` (`Cargo.toml:188`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
@@ -164,6 +164,11 @@ build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
   achieves member feature parity with `nostr-bbs-forum-client` across encrypted
   zones, governance, DMs, Kanban, Calendar, Colloquy Knowledge, Door Games
   (UA 571-C Sentry + Hold'em Poker), Sidestr wallets, and Solid pods.
+  Under [ADR-2046](adr/ADR-2046-share-the-terminal-look-and-browser-auth-with-stratum.md),
+  both `nostr-bbs-forum-client` (`/stratum`) and `nostr-bbs-bbs-client` (`#/stratum`)
+  also expose the gated cross-federation Stratum BBS-style text terminal, capybara
+  client-side voice cockpit, and `stratum-animation` graphical telemetry interface
+  for admin-delegated members (enabled by default for `stratum.default_delegated_pubkeys`).
 
 ### Relay admission
 

@@ -109,6 +109,13 @@ fn setting_defs() -> Vec<SettingDef> {
             setting_type: SettingType::Bool,
             default: "false",
         },
+        SettingDef {
+            key: "stratum_federation_enabled",
+            label: "Cross-Federation Stratum Interface (Delegated Users)",
+            category: "Access",
+            setting_type: SettingType::Bool,
+            default: "true",
+        },
         // Moderation
         SettingDef {
             key: "auto_hide_threshold",
@@ -252,9 +259,16 @@ pub fn SettingsTab() -> impl IntoView {
 
     // Load settings on mount
     let auth_for_load = auth;
+    let zone_access = crate::stores::zone_access::use_zone_access();
     Effect::new(move |_| {
         // Try cache first
         if let Some(cached) = load_cached_settings() {
+            if let Some(entry) = cached
+                .iter()
+                .find(|s| s.key == "stratum_federation_enabled")
+            {
+                zone_access.set_stratum_federation_enabled(entry.value != "false");
+            }
             settings.set(cached);
             is_loading.set(false);
             return;
@@ -266,6 +280,13 @@ pub fn SettingsTab() -> impl IntoView {
                 match fetch_with_nip98_get_signer(&url, &*signer).await {
                     Ok(body) => {
                         if let Ok(resp) = serde_json::from_str::<SettingsResponse>(&body) {
+                            if let Some(entry) = resp
+                                .settings
+                                .iter()
+                                .find(|s| s.key == "stratum_federation_enabled")
+                            {
+                                zone_access.set_stratum_federation_enabled(entry.value != "false");
+                            }
                             save_cached_settings(&resp.settings);
                             settings.set(resp.settings);
                         } else {
@@ -303,8 +324,8 @@ pub fn SettingsTab() -> impl IntoView {
         }
     });
 
-    // Get current value for a setting (edited value takes precedence)
-    let get_value = move |key: &str| -> String {
+    // Get current value for a setting (edited value takes precedence, then stored, then default)
+    let get_value = move |key: &str, default_val: &str| -> String {
         let ed = edited.get();
         if let Some(v) = ed.get(key) {
             return v.clone();
@@ -314,7 +335,7 @@ pub fn SettingsTab() -> impl IntoView {
             .iter()
             .find(|s| s.key == key)
             .map(|s| s.value.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|| default_val.to_string())
     };
 
     // Save handler
@@ -328,11 +349,24 @@ pub fn SettingsTab() -> impl IntoView {
             save_error.set(None);
             save_success.set(None);
 
-            // Merge edited values into settings
+            // Merge edited values into settings (inserting any new setting keys)
+            let defs = setting_defs();
             let mut current = settings.get_untracked();
             for (key, val) in &ed {
                 if let Some(entry) = current.iter_mut().find(|s| s.key == *key) {
                     entry.value = val.clone();
+                } else {
+                    let category = defs
+                        .iter()
+                        .find(|d| d.key == key)
+                        .map(|d| d.category.to_string())
+                        .unwrap_or_else(|| "Access".to_string());
+                    current.push(SettingEntry {
+                        key: key.clone(),
+                        value: val.clone(),
+                        category,
+                        description: String::new(),
+                    });
                 }
             }
 
@@ -340,10 +374,18 @@ pub fn SettingsTab() -> impl IntoView {
             let body_json = serde_json::to_string(&body).unwrap_or_default();
 
             let settings_for_save = current.clone();
+            let zone_access_for_save = zone_access;
             spawn_local(async move {
                 let url = format!("{}/api/settings", crate::utils::relay_url::relay_api_base());
                 match fetch_with_nip98_post_signer(&url, &body_json, &*signer).await {
                     Ok(_) => {
+                        if let Some(entry) = settings_for_save
+                            .iter()
+                            .find(|s| s.key == "stratum_federation_enabled")
+                        {
+                            zone_access_for_save
+                                .set_stratum_federation_enabled(entry.value != "false");
+                        }
                         save_cached_settings(&settings_for_save);
                         settings.set(settings_for_save);
                         edited.set(std::collections::HashMap::new());
@@ -426,7 +468,8 @@ pub fn SettingsTab() -> impl IntoView {
 
                                     let current_value = {
                                         let k = key.clone();
-                                        Signal::derive(move || get_value(&k))
+                                        let d = default_val.clone();
+                                        Signal::derive(move || get_value(&k, &d))
                                     };
 
                                     view! {

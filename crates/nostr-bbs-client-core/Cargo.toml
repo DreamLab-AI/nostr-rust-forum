@@ -19,9 +19,11 @@ alloc-stats = []
 nostr-bbs-core = { workspace = true }
 nostr-bbs-config = { workspace = true }
 # Stratum's wire types (admission claim and notice, pod paths, profile card,
-# member states) and its signed-request verifier for tests (ADR-2045). Exact
-# pin: the crate is pre-1.0 and its admission bytes are a wire contract.
-stratum-node-core = "=0.1.0-alpha.16"
+# member states, browser session attach constants) and its signed-request
+# verifier for tests (ADR-2045 / ADR-2046). Exact pins: pre-1.0 wire & render
+# contracts.
+stratum-node-core = "=0.1.0-alpha.30"
+stratum-animation = "=0.1.0-alpha.30"
 nostr-bbs-sealed-search = { path = "../nostr-bbs-sealed-search", version = "0.1.0", default-features = false }
 nostr = { workspace = true }
 nostr-bbs-poker = { workspace = true }

@@ -116,6 +116,14 @@ pub(crate) fn MobileBottomNav() -> impl IntoView {
                     }</span>
                 </A>
 
+                // Gated Cross-Federation Stratum Mesh tab (for delegated users & owner)
+                <Show when=move || zone_access.can_access_stratum_mesh(auth.pubkey().get().as_deref())>
+                    <A href=base_href("/stratum") attr:class=item_class("/stratum")>
+                        <span class="font-mono text-sm font-bold leading-5">">_"</span>
+                        <span>"Stratum"</span>
+                    </A>
+                </Show>
+
                 // Profile
                 <A href={
                     let auth = use_auth();
