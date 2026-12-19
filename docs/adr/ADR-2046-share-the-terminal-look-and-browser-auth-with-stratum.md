@@ -12,8 +12,8 @@ owner: jjohare
 review_trigger: any change to Stratum node.session_browser_origins, OSC 7701 verbs, or client-core stratum auth/session transport
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class:
-acceptance_boundary:
+evidence_class: source+test
+acceptance_boundary: Native unit and integration tests across nostr-bbs-config, nostr-bbs-client-core, nostr-bbs-forum-client, and nostr-bbs-bbs-client establish config validation, forum-env projection, delegation gating (default_delegated_pubkeys, stratum-mesh cohort, revocation, and global toggle), VT100/Braille/OSC 7701 parsing, voice draft sanitisation and confirmation, and route round-trips; wasm32 builds establish both browser clients compile against stratum-node-core and stratum-animation 0.1.0-alpha.30. They do not establish live end-to-end WebSocket attach against upgraded physical Stratum hosts or real-device iOS/Android Web Speech behaviour; activation_status stays staged until physical Stratum nodes run alpha.30 with node.session_browser_origins enabled and a live mobile session is verified.
 ---
 
 # ADR-2046 — Gated cross-federation Stratum BBS terminal, client-side voice, and graphical telemetry in the forum PWA

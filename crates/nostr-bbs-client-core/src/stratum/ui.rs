@@ -443,7 +443,7 @@ pub fn StratumMeshWorkspace() -> impl IntoView {
 
     let telemetry_hosts = RwSignal::new(vec![
         TelemetryHost {
-            name: "dreamlab-forum".to_owned(),
+            name: "primary-node".to_owned(),
             age_secs: 4,
             cpu_pct: 18,
             ram_pct: 36,
@@ -698,7 +698,7 @@ pub fn StratumMeshWorkspace() -> impl IntoView {
         let alias = active_node
             .get_untracked()
             .map(|n| n.alias)
-            .unwrap_or_else(|| "dreamlab-mesh".to_owned());
+            .unwrap_or_else(|| "stratum-mesh".to_owned());
         ingest_pty.run(demo_session_bytes(&alias));
         status_line.set(format!("DEMO :: {alias} (recorded OSC 7701 + Braille)"));
     });
@@ -808,7 +808,7 @@ pub fn StratumMeshWorkspace() -> impl IntoView {
         let initial_alias = active_node
             .get_untracked()
             .map(|n| n.alias)
-            .unwrap_or_else(|| "dreamlab-mesh".to_owned());
+            .unwrap_or_else(|| "stratum-mesh".to_owned());
         ingest_pty.run(demo_session_bytes(&initial_alias));
     }
 

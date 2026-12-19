@@ -2,7 +2,7 @@
 //!
 //! Two-step handshake against any federated Stratum node:
 //! 1. `POST https://<node>/api/v1/sessions/attach` (NIP-98 signed,
-//!    redirect-refused) -> single-use 30-second [`AttachTicketResponse`].
+//!    redirect-refused) -> single-use 30-second [`SessionAttachTicket`].
 //! 2. `wss://<node>/api/v1/sessions/stream` with `Sec-WebSocket-Protocol`:
 //!    `["stratum.attach.v1", "stratum.ticket.<64-hex>"]`.
 
