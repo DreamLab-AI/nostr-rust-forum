@@ -311,6 +311,16 @@ resolver_mode = "d1"
 # node   = "did:nostr:<64 lowercase hex>"  # the node's identity, as the node's operator reports it
 
 
+# Interactive sessions (ADR-2046) require an explicit entry even when the
+# same node serves storage. Omit all mesh entries for storage only. For
+# sessions only, leave the storage pair above commented out.
+# [[stratum.mesh_nodes]]
+# alias   = "workspaces"
+# origin  = "https://stratum.example"
+# node    = "did:nostr:<64 lowercase hex>"
+# theme   = "amber"
+# session = "main"
+
 # ─── Pod creation / provisioning ─────────────────────────────────────────────
 # OPTIONAL. Authenticated pod creation at signup. Leave `keys_at_signup = false`
 # if your client generates keys on-device and the backend must never store

@@ -3,10 +3,10 @@
 //!
 //! Pure Rust — runs identically on native (`cargo test`) and `wasm32`.
 
-use nostr_bbs_config::schema::StratumMeshNode;
+use nostr_bbs_config::schema::{Stratum, StratumMeshNode};
 use nostr_bbs_config::stratum::{
-    check_delegated_pubkey, check_mesh_alias, check_mesh_session, check_mesh_theme, StratumNode,
-    DELEGATED_PUBKEYS_ENV_KEY, MESH_NODES_ENV_KEY, STRATUM_MESH_COHORT,
+    check_delegated_pubkey, StratumNode, DELEGATED_PUBKEYS_ENV_KEY, MESH_NODES_ENV_KEY,
+    NODE_ENV_KEY, ORIGIN_ENV_KEY, STRATUM_MESH_COHORT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,50 +34,20 @@ pub struct MeshNode {
 }
 
 impl MeshNode {
-    /// Builds a [`MeshNode`] from a validated [`StratumNode`] with defaults.
-    pub fn from_primary(node: &StratumNode) -> Self {
-        let alias = node
-            .origin()
-            .strip_prefix("https://")
-            .unwrap_or(node.origin())
-            .split('.')
-            .next()
-            .unwrap_or("stratum")
-            .to_owned();
-        Self {
-            alias,
-            origin: node.origin().to_owned(),
-            node: node.node().to_owned(),
-            theme: "amber".to_owned(),
-            session: "main".to_owned(),
-        }
+    /// Validates one entry. Use [`mesh_nodes_from_env`] to resolve a list.
+    pub fn from_config(entry: &StratumMeshNode) -> Option<Self> {
+        entry.validate().ok()?;
+        Some(Self::from_validated(entry))
     }
 
-    /// Validates a [`StratumMeshNode`] config entry into a [`MeshNode`].
-    pub fn from_config(entry: &StratumMeshNode) -> Option<Self> {
-        check_mesh_alias(&entry.alias).ok()?;
-        let validated = StratumNode::new(&entry.origin, &entry.node).ok()?;
-        let theme = match entry.theme.as_deref() {
-            Some(t) => {
-                check_mesh_theme(t).ok()?;
-                t.to_owned()
-            }
-            None => "amber".to_owned(),
-        };
-        let session = match entry.session.as_deref() {
-            Some(s) => {
-                check_mesh_session(s).ok()?;
-                s.to_owned()
-            }
-            None => "main".to_owned(),
-        };
-        Some(Self {
+    fn from_validated(entry: &StratumMeshNode) -> Self {
+        Self {
             alias: entry.alias.trim().to_owned(),
-            origin: validated.origin().to_owned(),
-            node: validated.node().to_owned(),
-            theme,
-            session,
-        })
+            origin: entry.origin.clone(),
+            node: entry.node.clone(),
+            theme: entry.theme.as_deref().unwrap_or("amber").to_owned(),
+            session: entry.session.as_deref().unwrap_or("main").to_owned(),
+        }
     }
 
     /// Returns the validated [`StratumNode`] pair for signing requests.
@@ -102,33 +72,53 @@ impl MeshNode {
     }
 }
 
-/// Resolves the ordered list of federated Stratum mesh nodes from runtime env.
-///
-/// Includes `STRATUM_MESH_NODES` entries first (preserving configured aliases and
-/// themes) and ensures the primary `[stratum]` node (`STRATUM_ORIGIN`/`STRATUM_NODE`)
-/// is always included without duplicating origins.
-pub fn mesh_nodes_from_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<MeshNode> {
-    let mut nodes: Vec<MeshNode> = Vec::new();
-    if let Some(raw) = lookup(MESH_NODES_ENV_KEY) {
-        if let Ok(parsed) = serde_json::from_str::<Vec<StratumMeshNode>>(&raw) {
-            for entry in &parsed {
-                if let Some(node) = MeshNode::from_config(entry) {
-                    if !nodes.iter().any(|existing| existing.origin == node.origin) {
-                        nodes.push(node);
-                    }
-                }
+// Serde also decodes structs from positional arrays. Require named fields
+// for session grants and retain duplicate-field detection during decoding.
+struct SessionRecord(StratumMeshNode);
+
+impl<'de> Deserialize<'de> for SessionRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+            type Value = SessionRecord;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a session target object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                StratumMeshNode::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(SessionRecord)
             }
         }
+        deserializer.deserialize_map(RecordVisitor)
     }
-    if let Some(primary) = super::node_from_env(&lookup) {
-        if !nodes
-            .iter()
-            .any(|existing| existing.origin == primary.origin())
-        {
-            nodes.insert(0, MeshNode::from_primary(&primary));
-        }
-    }
-    nodes
+}
+
+/// Only explicit session targets are selectable. Never salvage part of
+/// an invalid list or infer a session from the private storage pair.
+pub fn mesh_nodes_from_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<MeshNode> {
+    let Some(raw) = lookup(MESH_NODES_ENV_KEY) else {
+        return Vec::new();
+    };
+    let Ok(records) = serde_json::from_str::<Vec<SessionRecord>>(&raw) else {
+        return Vec::new();
+    };
+    let config = Stratum {
+        origin: lookup(ORIGIN_ENV_KEY).unwrap_or_default(),
+        node: lookup(NODE_ENV_KEY).unwrap_or_default(),
+        mesh_nodes: records.into_iter().map(|record| record.0).collect(),
+        ..Default::default()
+    };
+    config
+        .session_targets()
+        .unwrap_or_default()
+        .into_iter()
+        .map(MeshNode::from_validated)
+        .collect()
 }
 
 /// Resolves the list of federated Stratum mesh nodes from `window.__ENV__`.
@@ -272,6 +262,125 @@ mod tests {
         assert!(add2.is_empty());
         assert_eq!(remove2, vec![STRATUM_MESH_COHORT]);
         assert!(!is_stratum_mesh_delegated(MEMBER_PK, &[], &defaults, true));
+    }
+
+    const STORAGE: &str = "https://stratum.dreamlab-ai.com";
+
+    fn with_storage(raw: Option<&str>) -> impl Fn(&str) -> Option<String> + '_ {
+        move |key| match key {
+            ORIGIN_ENV_KEY => Some(STORAGE.into()),
+            NODE_ENV_KEY => Some(NODE_A.into()),
+            MESH_NODES_ENV_KEY => raw.map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn missing_or_malformed_sessions_leave_private_storage_alone() {
+        assert!(mesh_nodes_from_env(|_| None).is_empty());
+        let positional =
+            serde_json::json!([["West", STORAGE, NODE_A, "amber", "main"]]).to_string();
+        let duplicate = format!(
+            r#"[{{"alias":"West","origin":"{STORAGE}","node":"{NODE_A}","node":"{NODE_A}"}}]"#
+        );
+        for raw in [
+            Some(positional.as_str()),
+            Some(duplicate.as_str()),
+            None,
+            Some(""),
+            Some("[]"),
+            Some("null"),
+            Some("{"),
+            Some("[{}]"),
+        ] {
+            let lookup = with_storage(raw);
+            assert!(mesh_nodes_from_env(&lookup).is_empty());
+            assert_eq!(
+                crate::stratum::node_from_env(lookup),
+                StratumNode::new(STORAGE, NODE_A).ok()
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_work_alone_or_with_unrelated_storage() {
+        let entry =
+            serde_json::json!({"alias":"West","origin":"https://west.example:8443","node":NODE_B});
+        let raw = serde_json::json!([entry, entry]).to_string();
+        let nodes = mesh_nodes_from_env(|k| (k == MESH_NODES_ENV_KEY).then(|| raw.clone()));
+        assert_eq!(nodes, mesh_nodes_from_env(with_storage(Some(&raw))));
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].origin, "https://west.example:8443");
+        assert_eq!(nodes[0].session, "main");
+        assert_eq!(nodes[0].theme, "amber");
+    }
+
+    #[test]
+    fn invalid_or_conflicting_entries_disable_the_whole_list_in_either_order() {
+        let good =
+            serde_json::json!({"alias":"West","origin":"https://west.example","node":NODE_B});
+        for (field, value) in [
+            ("alias", " "),
+            ("origin", "https://west.example/"),
+            ("node", "bad"),
+            ("theme", "bad"),
+            ("session", "bad name"),
+            ("extra", "unsupported"),
+        ] {
+            let mut bad =
+                serde_json::json!({"alias":"East","origin":"https://east.example","node":NODE_A});
+            bad[field] = value.into();
+            let raw = serde_json::json!([good, bad]).to_string();
+            assert!(
+                mesh_nodes_from_env(with_storage(Some(&raw))).is_empty(),
+                "{field}"
+            );
+        }
+        for other in [
+            serde_json::json!({"alias":"East","origin":"https://west.example","node":NODE_A}),
+            serde_json::json!({"alias":"West","origin":"https://west.example","node":NODE_B,"session":"ops"}),
+            serde_json::json!({"alias":" WEST ","origin":"https://east.example","node":NODE_A}),
+            serde_json::json!({"alias":"East","origin":STORAGE,"node":NODE_B}),
+        ] {
+            for list in [
+                serde_json::json!([good, other]),
+                serde_json::json!([other, good]),
+            ] {
+                assert!(mesh_nodes_from_env(with_storage(Some(&list.to_string()))).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dreamlab_explicit_session_survives_forum_env_projection() {
+        let base = include_str!("../../../../forum.example.toml");
+        let config = nostr_bbs_config::load_from_str(&format!(
+            r#"{base}
+[stratum]
+origin = "{STORAGE}"
+node = "{NODE_A}"
+[[stratum.mesh_nodes]]
+alias = "dreamlab-primary"
+origin = "{STORAGE}"
+node = "{NODE_A}"
+theme = "amber"
+session = "main"
+"#
+        ))
+        .unwrap();
+        let env = nostr_bbs_config::client_env::entries(&config).unwrap();
+        let lookup = |key: &str| env.get(key).cloned();
+        let nodes = mesh_nodes_from_env(lookup);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].alias, "dreamlab-primary");
+        assert_eq!(
+            nodes[0].stratum_node(),
+            crate::stratum::node_from_env(lookup)
+        );
+        assert_eq!(
+            nodes[0].session_attach_url(),
+            format!("{STORAGE}/api/v1/sessions/attach")
+        );
     }
 
     #[test]
