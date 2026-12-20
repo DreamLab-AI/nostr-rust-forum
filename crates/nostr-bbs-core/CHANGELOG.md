@@ -6,6 +6,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.24] — prepared 2026-12-20, not published
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
 ### Removed
 
 - **Breaking: the sealed-original envelope is no longer part of this crate's public API** (owner ruling
@@ -15,6 +19,30 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   private to the project rather than published as a reusable format. The wire format (ADR-2017) and every
   function's behaviour are unchanged. No crate outside this workspace used the module; a consumer that did must
   depend on the private crate by path or stop using the format.
+
+### Changed
+
+- **Wire bytes: `gift_wrap` serialises the sealed rumor in a fixed key order** (`id, pubkey, created_at, kind, tags,
+  content`, rust-nostr's `UnsignedEvent` order). The position of `id` in the seal plaintext used to depend on whether
+  `serde_json`'s `preserve_order` feature was unified into the build. The rumor id (NIP-01 array-form hash) is
+  unchanged; the plaintext bytes, and so the seal ciphertext, differ from builds that put `id` first.
+- **Wire bytes: a kanban approval decision (kind 31403) carries its request's `d`** instead of a random one, the
+  binding the governance contract's 31403 uses (KF-37), so it joins the request's case. `create_card_approval_response_signer`
+  refuses a request with no `d` with the new `KanbanError::RequestWithoutCase` (a new variant of a public enum).
+- `ontology_governance::parse_rfc3339_utc` returns `None` instead of panicking when a multibyte character falls inside
+  the date-time part.
+
+### Added
+
+- `governance::effective_tier_bound`, `governance::PanelAddress` and `governance::parse_panel_address` (ADR-2024
+  operator-bound escalation panels). `effective_tier` is unchanged.
+- `contracts/nip98/v1/`: a vendorable NIP-98 conformance corpus (17 signed presentations with expected outcomes and a
+  `MANIFEST.sha256`), generated and checked by `tests/nip98_conformance.rs`. The upstream fixture loader now fails
+  on a missing fixture instead of skipping.
+
+### Fixed
+
+- The rustdoc of `nip98::is_canonical_pubkey` no longer begins with the description of the private `get_tag`.
 
 ## [1.0.0-beta.22] — 2026-12-10
 

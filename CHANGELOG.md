@@ -7,10 +7,28 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
+
+`nostr-bbs-core` and `nostr-bbs-config` changed public API since `1.0.0-beta.23` (`config` gained
+`Stratum::session_targets` in `5dcdc6fd`); `nostr-bbs-mesh` and `nostr-bbs-rate-limit` move with them in
+lockstep as the workspace pins them. See `crates/nostr-bbs-core/CHANGELOG.md` for the core detail.
+
 - **Breaking for `nostr-bbs-core` users:** the sealed-original envelope (`nostr_bbs_core::sealed`, ADR-2017) moved
   out of the published crate into the private workspace crate `nostr-bbs-sealed-original` (`publish = false`), by
   owner ruling 2026-12-20. The relay worker, both clients, `client-core`, `zone-migrate` and `search-build` depend on
   it by path. Wire format and behaviour are unchanged.
+- **`nostr-bbs-core`:** gift-wrap rumor serialised in a fixed key order (plaintext bytes change, rumor id does not);
+  kanban 31403 decisions carry the request's `d` and so join its case (KF-37); ADR-2024 `effective_tier_bound` and
+  panel addresses; `contracts/nip98/v1/` conformance corpus; the ontology deadline parser no longer panics on
+  multibyte input.
+- **`nostr-bbs-relay-worker`:** the schema gate's stored stamp now includes `PUSH_ENABLED`, `RECIPIENT_KEYS_ENABLED`
+  and `ZONE_GROUPS_ENABLED`, so switching a flag on at deploy time creates its tables; the wrangler template declares
+  `RECIPIENT_KEYS_ENABLED` and `ZONE_GROUPS_ENABLED` (`"false"`). Panel binding behind `GOVERNANCE_PANEL_BINDING`
+  (`warn`); zone epoch claims checked against the owner's epoch registry.
+- **`nostr-bbs-client-core`:** a restored local-key session whose stored secret does not derive its stored pubkey is
+  refused and cleared; an event returned by a NIP-07 extension is verified (id, signature, session key, and the kind,
+  tags and content asked for) before use.
+- **`nostr-bbs-bbs-client`:** the app rebind shows a failed bake as a failure instead of "Rebind complete!".
 
 - The delegated Stratum terminal, voice and telemetry now live only in the retro BBS at `#/stratum`. The terminal opens first, follows the BBS palette and displays live output. Switching accounts or nodes clears the session. The main forum retains administration, invitations and private storage.
 

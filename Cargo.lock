@@ -3378,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-config"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "proptest",
  "schemars",
@@ -3391,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-core"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "aes",
  "async-trait",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-mesh"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "async-trait",
  "hex",
@@ -3624,7 +3624,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-rate-limit"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "async-trait",
  "hex",
