@@ -67,6 +67,7 @@ struct Controller {
     issue: RwSignal<String>,
     follow: RwSignal<bool>,
     windows: RwSignal<windows::Windows>,
+    voice_node: RwSignal<Option<MeshNode>>,
 }
 
 impl Controller {
@@ -81,6 +82,7 @@ impl Controller {
 
     fn reset(self, node: usize, reason: &str) {
         self.panel.update(|p| p.reset(node));
+        self.voice_node.set(None);
         self.windows.set(windows::Windows::default());
         self.deadline.set_value(None);
         self.stream.set_value(None);
@@ -151,6 +153,7 @@ impl Controller {
             let Ok(socket) = open_session_websocket(&node, &ticket.ticket) else {
                 return self.stop("Could not open the workspace connection.");
             };
+            self.voice_node.set(ticket.voice.then_some(node));
             self.listen(socket, epoch);
         });
     }
@@ -262,6 +265,7 @@ fn watch_size(
 #[component]
 fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl IntoView {
     let auth = use_auth();
+    let pose = RwSignal::new(crate::stratum::terminal::VoicePose::Idle);
     let panel = RwSignal::new(Panel::new());
     let c = Controller {
         owner: StoredValue::new(owner),
@@ -271,6 +275,7 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
         deadline: StoredValue::new_local(None),
         issue: RwSignal::new(String::new()),
         follow: RwSignal::new(true),
+        voice_node: RwSignal::new(None),
         windows: RwSignal::new(windows::Windows::default()),
     };
     let options = nodes
@@ -375,13 +380,13 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
                 </button>
             </header>
             <aside aria-label="Workspace avatar">
-                <avatar::Avatar live=Signal::derive(move || phase.get()==Phase::Live) />
+                <avatar::Avatar pose live=Signal::derive(move || phase.get()==Phase::Live) />
             </aside>
             <div class="workspace-view">
                 <WindowStrip c/>
                 <div class="workspace-screen">
                 <span node_ref=sample aria-hidden="true">"M"</span>
-                <pre node_ref=output tabindex="0" role="region" aria-label="Terminal output and scrollback"
+                <pre data-session-output="" node_ref=output tabindex="0" role="region" aria-label="Terminal output and scrollback"
                     on:scroll=scroll>{move || transcript.get()}</pre>
                 <Show when=idle>
                     <p>"Connect to the selected node with your signed-in key. Workspace access is checked separately from storage."</p>
@@ -389,6 +394,13 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
                 <button type="button" hidden=move || c.follow.get() on:click=move |_| c.follow.set(true)>
                     "Return to live output"
                 </button>
+            </div>
+            <div class="workspace-voice">
+                <crate::stratum::speech::Dock node=Signal::derive(move||c.voice_node.get()) owner=Signal::derive(move||match c.access.get(){Access::Granted(key)=>Some(key),_=>None}) windows=c.windows pose
+                  pin=Callback::new(move|()|{
+                    if c.authorized(){if let Some(frame)=c.windows.try_update(|w|w.pin()).flatten(){c.switch_frame(frame);}}
+                  })
+                  send=Callback::new(move|line:String|c.send(|socket|socket.send_with_u8_array(line.as_bytes()))) />
             </div>
             </div>
             <p role="alert">{move || c.issue.get()}</p>
@@ -445,6 +457,9 @@ impl Controller {
         let Some(frame) = self.windows.try_update(|w| w.select(target)).flatten() else {
             return;
         };
+        self.switch_frame(frame);
+    }
+    fn switch_frame(self, frame: String) {
         let epoch = self.panel.with_untracked(|p| p.epoch);
         self.panel.update(|p| p.edit(String::new()));
         self.issue.set(String::new());
