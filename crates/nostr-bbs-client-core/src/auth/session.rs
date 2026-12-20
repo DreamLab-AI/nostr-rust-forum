@@ -218,6 +218,25 @@ pub(super) fn is_other_key(stored_hex: &str, pubkey: &str) -> bool {
     nostr_bbs_core::keys::pubkey_hex(&arr).map_or(true, |pk| !pk.eq_ignore_ascii_case(pubkey))
 }
 
+/// The keypair a restored local-key session may install: only when `secret`
+/// is a valid 32-byte secret key whose derived public key IS the session's
+/// stored `pubkey` (compared case-insensitively, as stored metadata may be
+/// upper case). Anything else is `None` and the session must be refused:
+/// otherwise the UI would show one identity while every event, NIP-98 header
+/// and DM was signed by another.
+pub(super) fn restored_keypair(
+    secret: &[u8],
+    pubkey: &str,
+) -> Option<nostr_bbs_core::keys::Keypair> {
+    let bytes = zeroize::Zeroizing::new(<[u8; 32]>::try_from(secret).ok()?);
+    let secret = nostr_bbs_core::keys::SecretKey::from_bytes(*bytes).ok()?;
+    let public = secret.public_key();
+    if !public.to_hex().eq_ignore_ascii_case(pubkey) {
+        return None;
+    }
+    Some(nostr_bbs_core::keys::Keypair { secret, public })
+}
+
 /// Store (or deliberately not store) the private key `hex` of `pubkey`
 /// according to `persistence` and the remember-me flag; see [`privkey_plan`].
 ///
@@ -457,23 +476,34 @@ impl AuthStore {
                             *b = 0;
                         }
                     }
-                    if let Ok(bytes) = decoded {
-                        if bytes.len() == 32 {
+                    if let Ok(mut bytes) = decoded {
+                        // The stored secret must derive the stored pubkey.
+                        // A mismatch (tampered storage, or one account's key
+                        // left under another's session) would show one
+                        // identity while signing as another: refuse the
+                        // session and clear it, so the member signs in again.
+                        let Some(keypair) = restored_keypair(&bytes, pubkey) else {
+                            bytes.iter_mut().for_each(|b| *b = 0);
+                            web_sys::console::warn_1(
+                                &"[auth] stored key does not match the stored session; signed out"
+                                    .into(),
+                            );
+                            clear_privkey_session();
+                            LocalStorage::delete(STORAGE_KEY);
+                            self.state.set(AuthState {
+                                is_ready: true,
+                                ..AuthState::default()
+                            });
+                            return;
+                        };
+                        {
                             // Register a Signer for downstream features
                             // (pod, search, NIP-98). Without this, the signer
                             // was None after restore for local-key users and
                             // every authed request silently no-op'd.
-                            let mut sk_bytes = [0u8; 32];
-                            sk_bytes.copy_from_slice(&bytes);
-                            if let Ok(secret) =
-                                nostr_bbs_core::keys::SecretKey::from_bytes(sk_bytes)
-                            {
-                                let public = secret.public_key();
-                                let keypair = nostr_bbs_core::keys::Keypair { secret, public };
-                                let signer: Rc<dyn Signer> =
-                                    Rc::new(nostr_bbs_core::signer::PrfSigner::new(keypair));
-                                self.signer.set_value(Some(SendWrapper::new(signer)));
-                            }
+                            let signer: Rc<dyn Signer> =
+                                Rc::new(nostr_bbs_core::signer::PrfSigner::new(keypair));
+                            self.signer.set_value(Some(SendWrapper::new(signer)));
                             self.privkey.set_value(Some(bytes));
                             self.state.set(AuthState {
                                 state: AuthPhase::Authenticated,
@@ -743,5 +773,32 @@ mod tests {
         assert!(is_other_key("not hex", &pk));
         assert!(is_other_key(&hex::encode([0u8; 31]), &pk));
         assert!(is_other_key(&hex::encode([0u8; 32]), &pk));
+    }
+
+    #[test]
+    fn restore_accepts_a_stored_key_that_derives_the_stored_pubkey() {
+        let mut sk = [0u8; 32];
+        sk[31] = 1;
+        let pk = nostr_bbs_core::keys::pubkey_hex(&sk).expect("valid key");
+        let kp = restored_keypair(&sk, &pk).expect("matching key restores");
+        assert_eq!(kp.public.to_hex(), pk);
+        // Stored metadata may carry the pubkey in upper case.
+        assert!(restored_keypair(&sk, &pk.to_uppercase()).is_some());
+    }
+
+    #[test]
+    fn restore_refuses_a_stored_key_that_derives_another_pubkey() {
+        let mut sk = [0u8; 32];
+        sk[31] = 1;
+        let mut other = [0u8; 32];
+        other[31] = 2;
+        let other_pk = nostr_bbs_core::keys::pubkey_hex(&other).expect("valid key");
+        // A secret for one account under another account's session.
+        assert!(restored_keypair(&sk, &other_pk).is_none());
+        // Not a valid secret key at all, or the wrong length.
+        assert!(restored_keypair(&[0u8; 32], &other_pk).is_none());
+        assert!(restored_keypair(&sk[..31], &other_pk).is_none());
+        // A stored pubkey that is not a key.
+        assert!(restored_keypair(&sk, "").is_none());
     }
 }
