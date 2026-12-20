@@ -2,7 +2,7 @@
 id: ADR-2051
 title: Zone-key grants follow the issuing admin's invite receipts, and admins group a member's keys privately
 date: 2026-12-20
-decision_status: proposed
+decision_status: accepted
 implementation_status: complete
 activation_status: staged
 supersedes: []
@@ -73,3 +73,7 @@ Read at `3537801d` on 20 December 2026; nothing was built or run. `git grep` fin
 the client call at the lines cited. Not verified: tests for these paths, any deployment, and whether the "first recipient"
 rule in the ADR-2016 amendment (which says the issuer "may also recognise a first recipient") is the only use of receipts
 (`apply_receipts` is called from several places in `auto_grant.rs`, for example `:990`, `:1818` and `:1863`).
+
+## Owner ruling (2026-12-20)
+
+Ratified as accepted by the owner on 2026-12-20, on the coordinator's recommendation: this record was written retrospectively on 2026-12-20 to describe work already on `main`, and `decision_status` moves from `proposed` to `accepted`. Implementation and activation fields, `verified_commit` and the acceptance boundary are unchanged; nothing was built, run or deployed by this ruling.

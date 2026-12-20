@@ -2,7 +2,7 @@
 id: ADR-2050
 title: A retired relay refuses every write with a clear reason and stays readable
 date: 2026-12-20
-decision_status: proposed
+decision_status: accepted
 implementation_status: partial
 activation_status: staged
 supersedes: []
@@ -55,3 +55,7 @@ Read at `3537801d` on 20 December 2026; nothing was built or run. Three unit tes
 (`writes_closed.rs:35-end`: blank leaves writes open, the NIP-01 prefix, control characters and the cap); they were not
 run for this record. The commit also deleted two unreferenced end-to-end smoke scripts. Not verified: any deployment, or
 any client's display of the reason.
+
+## Owner ruling (2026-12-20)
+
+Ratified as accepted by the owner on 2026-12-20, on the coordinator's recommendation: this record was written retrospectively on 2026-12-20 to describe work already on `main`, and `decision_status` moves from `proposed` to `accepted`. Implementation and activation fields, `verified_commit` and the acceptance boundary are unchanged; nothing was built, run or deployed by this ruling.

@@ -2,7 +2,7 @@
 id: ADR-2049
 title: Link previews for unlisted sites come from an isolated VPS fetcher reached over NIP-59
 date: 2026-12-20
-decision_status: proposed
+decision_status: accepted
 implementation_status: complete
 activation_status: staged
 supersedes: []
@@ -66,3 +66,7 @@ Read at `3537801d` on 20 December 2026; nothing was built or run. The fetcher ha
 (`crates/nostr-bbs-preview-fetcher/src/*.rs`), not run for this record. The commit message of `fef9b3ca` describes the
 address blocks and wire in more detail than the code comments. Not verified: any deployment, the Worker's binding and
 variables, or the IPv6 allow-list's exact prefixes.
+
+## Owner ruling (2026-12-20)
+
+Ratified as accepted by the owner on 2026-12-20, on the coordinator's recommendation: this record was written retrospectively on 2026-12-20 to describe work already on `main`, and `decision_status` moves from `proposed` to `accepted`. Implementation and activation fields, `verified_commit` and the acceptance boundary are unchanged; nothing was built, run or deployed by this ruling.

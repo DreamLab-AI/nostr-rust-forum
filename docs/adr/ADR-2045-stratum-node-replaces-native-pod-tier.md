@@ -2,7 +2,7 @@
 id: ADR-2045
 title: Private member storage on a Stratum node replaces the native pod tier
 date: 2026-12-09
-decision_status: proposed
+decision_status: accepted
 implementation_status: complete
 activation_status: staged
 supersedes: []
@@ -212,3 +212,7 @@ record. **Acceptance is the owner's ruling and is still awaited:** `decision_sta
   provision route) replaced here, and its Cloudflare R2 tier retained. ADR-093's own header already says
   "native tier superseded by ADR-2045 (proposed)".
 - **Still true.** Nothing has run against a live gate or in a browser.
+
+## Owner ruling (2026-12-20)
+
+Accepted by the owner on 2026-12-20, on the coordinator's recommendation; `decision_status` moves from `proposed` to `accepted`. Implementation and activation fields are unchanged (`complete`, `staged`). As the Decision section states, acceptance supersedes ADR-093's native pod tier only; ADR-093's Workers pod tier stands. ADR-093 is a frozen archive record (`docs/archive/adr/ADR-093-native-pod-mesh.md`) and is not edited: this note is the section-level mapping (ADR-093 native tier -> this record; ADR-093 Workers tier -> unchanged). Nothing was deployed by this ruling.

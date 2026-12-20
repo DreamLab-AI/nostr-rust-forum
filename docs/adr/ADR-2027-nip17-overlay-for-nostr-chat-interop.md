@@ -135,3 +135,7 @@ the settings page renders them verbatim.
 - `nostr-bbs-core` 1.0.0-beta.20 adds `gift_wrap_rumor_with_signer` and its pair form so
   reactions, deletions, replies and `imeta` travel through the ADR-2025 envelope; the forum client
   restricts a rumor's `p` tags to the recipient and self.
+
+## Owner ruling (2026-12-20)
+
+Upgrade phases 0 to 4 (merged into `main` at `a80c572`; deployment steps in `docs/runbooks/deploy-phase-0-4.md`) stay switched off by decision of the owner on 2026-12-20. The flags that carry them remain off in every template: `RECIPIENT_KEYS_ENABLED` (Phase 2 inbox keys and the Phase 3 NIP-17 overlay, ADR-2027) and `ZONE_GROUPS_ENABLED` (the Phase 4 NIP-171 zone key plane, ADR-2028), both `"false"` in the relay worker's `wrangler.toml` and `RECIPIENT_KEYS_ENABLED` also in the auth worker's. Applying migrations `0012` to `0014` to the live databases, and any deployment that switches a phase on, are not decided and await the owner. This note changes no status field.

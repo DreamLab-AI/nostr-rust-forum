@@ -2,7 +2,7 @@
 id: ADR-2047
 title: Sealed per-zone search on the member's device replaces server search on encrypted zones
 date: 2026-12-20
-decision_status: proposed
+decision_status: accepted
 implementation_status: partial
 activation_status: staged
 supersedes: []
@@ -81,3 +81,7 @@ Read at `3537801d` on 20 December 2026; nothing was built or run. The design doc
 `utils/sealed_search.rs` are what the repository carries. Commits: `d3bef5be` (search worker closed), `c03d7364` (client),
 `6ce21726` (worker), `fcd508e0` (crate), `2e10861f` (builder), `fcf7f189` (pod objects), `4234dd88` (nightly update). Not verified: any
 deployment, the `/admin/purge` run, and the tests for these crates.
+
+## Owner ruling (2026-12-20)
+
+Ratified as accepted by the owner on 2026-12-20, on the coordinator's recommendation: this record was written retrospectively on 2026-12-20 to describe work already on `main`, and `decision_status` moves from `proposed` to `accepted`. Implementation and activation fields, `verified_commit` and the acceptance boundary are unchanged; nothing was built, run or deployed by this ruling.

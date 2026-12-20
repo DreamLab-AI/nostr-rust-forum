@@ -2,7 +2,7 @@
 id: ADR-2024
 title: Escalation panels are bound to agents by the operator, never selected by the request
 date: 2026-10-19
-decision_status: proposed
+decision_status: accepted
 implementation_status: partial
 activation_status: inactive
 supersedes: []
@@ -51,3 +51,7 @@ At 4a9b4ff:
 - Existing test whose rows Decision 3 flips: `effective_tier_table_holds_for_every_triple_and_tier` (`governance.rs:3301`).
 - Planned tests, not yet written: `governance.rs` task_property_tests `declared_low_without_panel_folds_up_to_advertised_default`; `nip_handlers.rs` augmentation_boundary_tests `request_a_tag_cannot_select_a_looser_panel_than_the_binding` and `unbound_agent_cannot_tier_below_advertised_default`; auth-worker `self_authored_panel_binding_is_refused`.
 - Before `enforce`: a `warn`-phase deployment log showing zero divergence on DreamLab's live cases.
+
+## Owner ruling (2026-12-20)
+
+Accepted by the owner on 2026-12-20, as written in PR #104 (`docs/adr-2024-panel-binding-reverify`, `ba64478e`); `decision_status` moves from `proposed` to `accepted`. The text above is that branch's, unchanged. Implementation since the record was written: Decisions 1 to 4 were built on branch `fix/estate-audit-2026-12-20` (`70a40569`: `effective_tier_bound`, `PanelAddress`, `agent_registry.panel_address` in migration `0019`, the auth worker's binding, `GOVERNANCE_PANEL_BINDING` with `warn` as default), and KF-37 was fixed on the same branch; neither is merged or deployed, so `implementation_status` (`partial`) and `activation_status` (`inactive`) are left as they were, and `verified_commit` still names what this record's text was verified at. Not decided by this ruling and left to the owner: switching `GOVERNANCE_PANEL_BINDING` from `warn` to `enforce`, applying migration `0019` to the live database, and any deployment.
