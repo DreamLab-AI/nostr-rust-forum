@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** tests now pin the migration contract (the numbered files are
+  apply-once; `ensure_schema` and the auth bootstrap are the idempotent path; no repeated number beyond the two `0015`
+  files; no unlisted destructive statement from `0012` on). Three fixes found by them: `0012` no longer creates
+  `recipient_keys.proof` (so `0013` applies after it), `ensure_schema` adds `agent_registry.panel_address` after it creates
+  `agent_registry`, and creates `idx_broker_cases_stale_after`. Operator procedure:
+  [`docs/runbooks/applying-pending-relay-schema-changes.md`](docs/runbooks/applying-pending-relay-schema-changes.md).
+
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 
 `nostr-bbs-core` and `nostr-bbs-config` changed public API since `1.0.0-beta.23` (`config` gained
