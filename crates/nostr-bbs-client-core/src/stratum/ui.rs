@@ -764,8 +764,8 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     let speech = move || {
         view! {
-            <crate::stratum::speech::Dock windows pin pose
-                node=Signal::derive(move||if connected.get() && advertised.get() && active_tab.get()==StratumTab::Voice{active_node.get()}else{None})
+            <crate::stratum::speech::bbs::Choice windows pin pose advertised
+                node=Signal::derive(move||if connected.get() && active_tab.get()==StratumTab::Voice{active_node.get()}else{None})
                 owner=Signal::derive(move||owner.get().filter(|o|principal.get().as_ref()==Some(o))) send=Callback::new(move|line:String|send_pty_bytes(line.as_bytes()))/>
         }
     };
@@ -887,12 +887,12 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                         let p = active_palette.get();
                         format!("border-color:{}; color:{};", p.dim, p.fg)
                     }
-                    disabled=move|| !advertised.get() || !connected.get() || windows.with(|w|w.entries.is_empty())
-                    title="Requires a voice-enabled attachment with verified windows"
+                    disabled=move|| !connected.get()
+                    title="Attach first. Browser speech requires separate consent."
                     aria-pressed=move || (active_tab.get() == StratumTab::Voice).to_string()
                     on:click=move |_| active_tab.set(StratumTab::Voice)
                 >
-                    {move||if advertised.get() {"VOICE"}else{"VOICE OFF"}}
+                    "VOICE"
                 </button>
                 <button
                     type="button"
@@ -1018,7 +1018,10 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                         if !connected.get(){return "Attach a workspace to use voice.".to_owned();}
                         windows.with(|w|{
                             if w.pending.is_some(){return "Confirming window…".to_owned();}
-                            w.entries.iter().find(|t|t.active).map(|t|format!("{} / {} / {} ({})",active_node.get().map(|n|n.alias).unwrap_or_default(),active_node.get().map(|n|n.session).unwrap_or_default(),t.name,t.id)).unwrap_or_else(||"Waiting for a verified tmux window. Voice needs a window-capable node.".into())
+                            let Some(node)=active_node.get() else{return String::new();};
+                            let target=w.entries.iter().find(|t|t.active && w.pinned.as_ref()==Some(&t.id))
+                                .map(|t|format!("{} ({})",t.name,t.id)).unwrap_or_else(||"Shared session · active window can change".into());
+                            format!("{} / {} / {target}",node.alias,node.session)
                         })
                     }}</p>
                     <pre data-session-output="" tabindex="0" aria-label="Window output for selection" style="max-height:9rem;overflow:auto;user-select:text">{move||{

@@ -29,7 +29,7 @@ extern "C" {
     #[wasm_bindgen(catch)]
     async fn play(m: &JsValue, wav: js_sys::Uint8Array) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name=selectedReply)]
-    fn selected_reply() -> String;
+    pub(super) fn selected_reply() -> String;
 }
 
 struct Job {
@@ -276,7 +276,7 @@ impl Desk {
     }
 }
 
-fn confirm(message: &str) -> bool {
+pub(super) fn confirm(message: &str) -> bool {
     web_sys::window()
         .and_then(|w| w.confirm_with_message(message).ok())
         .unwrap_or(false)

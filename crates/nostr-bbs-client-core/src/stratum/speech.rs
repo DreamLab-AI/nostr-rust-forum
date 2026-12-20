@@ -1,5 +1,7 @@
 //! Short, user-initiated speech on one attached origin. No automatic PTY dispatch.
 #[cfg(target_arch = "wasm32")]
+pub(crate) mod bbs;
+#[cfg(target_arch = "wasm32")]
 mod controls;
 #[cfg(target_arch = "wasm32")]
 pub use controls::Dock;
