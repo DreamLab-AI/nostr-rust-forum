@@ -249,10 +249,12 @@ bounds them (`nip_handlers.rs:71-77`).
    author must never be used for the admission decision.
 6. **`solid-pod-rs` stays an exact (`=`) pin** — a caret range would let a resolve
    pull a newer published alpha.
-   > Note 2026-11-22: this invariant does not hold at `fd31193`. `Cargo.toml:211` declares a
-   > caret requirement at `0.5.0-alpha.27`, changed under ER-35 (owner decision 2026-10-18,
-   > `Cargo.toml:207-210`); `Cargo.lock` fixes the resolved version. The invariant and ADR-2007
+   > Note 2026-11-22: this invariant does not hold at `fd31193`. `Cargo.toml:188` declares a
+   > caret requirement at `0.5.0-alpha.24`, changed under ER-35 (owner decision 2026-10-18,
+   > `Cargo.toml:184-187`); `Cargo.lock` fixes the resolved version. The invariant and ADR-2007
    > need a ledger record of that decision before the text is changed.
+   > Note 2026-12-20: still not holding. `Cargo.toml:211` now declares a caret requirement at
+   > `0.5.0-alpha.27` (comment `Cargo.toml:207-210`), and `Cargo.lock` resolves `0.5.0-alpha.27`.
 7. **A member's kind-5 is accepted only when the relay can vouch for every `e` target**
    (`member_deletion_gate`); a target with no stored row never counts as the signer's own, and a
    sealed original is never a member's to delete (ADR-2033). Every client folds every `e` tag of a
