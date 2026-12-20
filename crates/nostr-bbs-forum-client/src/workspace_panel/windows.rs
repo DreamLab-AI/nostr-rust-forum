@@ -134,6 +134,33 @@ mod tests {
         assert_eq!(w.reply(TWO), Action::Close);
     }
     #[test]
+    fn legacy_or_empty_list_keeps_controls_absent() {
+        assert_eq!(LIST, r#"{"type":"window_list"}"#);
+        let mut w = Windows::default();
+        assert!(w.probe());
+        assert_eq!(w.reply("regular PTY data"), Action::Ignore);
+        assert!(w.entries.is_empty() && w.pending.is_none());
+        assert_eq!(
+            w.reply(r#"{"type":"window_list","windows":[]}"#),
+            Action::Updated
+        );
+        assert!(w.entries.is_empty() && w.pending.is_none());
+    }
+
+    #[test]
+    fn rejects_old_labels_and_current_window() {
+        let mut w = Windows::default();
+        assert!(w.probe());
+        assert_eq!(w.reply(TWO), Action::Updated);
+        let current = w.entries[0].clone();
+        let mut stale = w.entries[1].clone();
+        stale.name.push('!');
+        assert!(w.select(&stale).is_none());
+        assert!(w.select(&current).is_none());
+        assert!(w.pending.is_none());
+    }
+
+    #[test]
     fn invalid_snapshot_never_authorizes_switch() {
         for s in [
             TWO.replace("@9", "@2"),
