@@ -205,9 +205,83 @@ const SCHEMA_FINGERPRINT: &str = env!("RELAY_SCHEMA_FINGERPRINT");
 /// `settings` key holding the fingerprint of the last completed schema pass.
 const SCHEMA_FINGERPRINT_KEY: &str = "schema_fingerprint";
 
-/// Whether a stored fingerprint means this build's schema is already in place.
-fn schema_is_current(stored: Option<&str>) -> bool {
-    stored == Some(SCHEMA_FINGERPRINT)
+/// Whether a stored stamp means this build's schema is already in place.
+fn schema_is_current(stored: Option<&str>, expected: &str) -> bool {
+    stored == Some(expected)
+}
+
+/// The worker vars that decide which feature tables `ensure_schema` creates.
+///
+/// They are read at run time, not at build time, so the build fingerprint
+/// alone cannot see them: switching one on at deploy time with unchanged code
+/// used to leave its tables uncreated. [`schema_stamp`] folds them into what
+/// the gate compares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SchemaFlags {
+    /// `PUSH_ENABLED` (ADR-2023): `push_subscriptions`, `push_prefs`.
+    pub(crate) push: bool,
+    /// `RECIPIENT_KEYS_ENABLED`: `recipient_keys`.
+    pub(crate) recipient_keys: bool,
+    /// `ZONE_GROUPS_ENABLED`: `recipient_keys` (it holds the `epoch` rows)
+    /// and `zone_epoch_keys`.
+    pub(crate) zone_groups: bool,
+}
+
+impl SchemaFlags {
+    /// The flags as this deployment has them. Each is on only for the exact
+    /// string `"true"`, as everywhere else they are read.
+    fn from_env(env: &Env) -> Self {
+        let var = |name: &str| env.var(name).ok().map(|v| v.to_string());
+        Self {
+            push: push::enabled(env),
+            recipient_keys: recipient_keys::recipient_keys_enabled_var(
+                var(recipient_keys::RECIPIENT_KEYS_ENABLED_VAR).as_deref(),
+            ),
+            zone_groups: zone_groups::zone_groups_enabled_var(
+                var(zone_groups::ZONE_GROUPS_ENABLED_VAR).as_deref(),
+            ),
+        }
+    }
+}
+
+/// What the gate stores and compares: the build fingerprint plus the
+/// effective flag set, so a flag switched on (or off) at deploy time re-runs
+/// the idempotent schema pass once, exactly as a code change does.
+fn schema_stamp(fingerprint: &str, flags: SchemaFlags) -> String {
+    format!(
+        "{fingerprint}+push={}+recipient_keys={}+zone_groups={}",
+        u8::from(flags.push),
+        u8::from(flags.recipient_keys),
+        u8::from(flags.zone_groups)
+    )
+}
+
+/// The `CREATE ... IF NOT EXISTS` statements for the feature tables `flags`
+/// switch on, labelled for the log. A failure among these counts against the
+/// pass, so its stamp is not recorded and the next request retries.
+fn flag_gated_schema(flags: SchemaFlags) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    if flags.push {
+        out.extend(push::PUSH_SCHEMA_SQL.iter().map(|sql| ("push table", *sql)));
+    }
+    // ZONE_GROUPS_ENABLED also needs `recipient_keys`: it holds the `epoch` rows.
+    if flags.recipient_keys || flags.zone_groups {
+        out.push((
+            "recipient_keys create",
+            recipient_keys::RECIPIENT_KEYS_CREATE_SQL,
+        ));
+        out.push((
+            "recipient_keys index",
+            recipient_keys::RECIPIENT_KEYS_INDEX_SQL,
+        ));
+    }
+    if flags.zone_groups {
+        out.push((
+            "zone_epoch_keys create",
+            zone_groups::ZONE_EPOCH_KEYS_CREATE_SQL,
+        ));
+    }
+    out
 }
 
 /// Bring the schema up to date at most once per deploy, not once per isolate.
@@ -229,11 +303,13 @@ async fn schema_gate(env: &Env) {
         },
         Err(_) => None,
     };
-    if schema_is_current(stored.as_deref()) {
+    let flags = SchemaFlags::from_env(env);
+    let stamp = schema_stamp(SCHEMA_FINGERPRINT, flags);
+    if schema_is_current(stored.as_deref(), &stamp) {
         record_schema_pass(true);
         return;
     }
-    let ok = ensure_schema(env).await;
+    let ok = ensure_schema(env, flags).await;
     nostr_bbs_rate_limit::ensure_replay_schema(env, "REPLAY_DB").await;
     if ok {
         if let Ok(db) = env.d1("DB") {
@@ -244,7 +320,7 @@ async fn schema_gate(env: &Env) {
                 )
                 .bind(&[
                     wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT_KEY),
-                    wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT),
+                    wasm_bindgen::JsValue::from_str(&stamp),
                 ]);
             if let Ok(stmt) = write {
                 if let Err(e) = stmt.run().await {
@@ -1205,7 +1281,7 @@ pub const GOVERNANCE_RECEIPTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS gov
 /// All statements use `IF NOT EXISTS` for tables or silently ignore errors
 /// for `ALTER TABLE ADD COLUMN` (D1/SQLite raises an error if the column
 /// already exists, which we swallow).
-async fn ensure_schema(env: &Env) -> bool {
+async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     let mut ok = true;
     let db = match env.d1("DB") {
         Ok(db) => db,
@@ -1251,47 +1327,24 @@ async fn ensure_schema(env: &Env) -> bool {
         ok = false;
     }
 
-    // --- Web Push tables (ADR-2023, migration 0010) ---
-    // Only when the feature is on, so a default deploy pays nothing per request.
-    if push::enabled(env) {
-        for stmt in push::PUSH_SCHEMA_SQL {
-            if let Err(e) = db.prepare(stmt).run().await {
-                console_error!("ensure_schema: push table failed: {e}");
-                ok = false;
-            }
+    // --- Flag-gated feature tables ---
+    // Web Push (ADR-2023, migration 0010), recipient keys (Phase 2, migration
+    // 0012) and zone epoch keys (Phase 4b, migration 0014). Only when their
+    // flag is on, so a default deploy pays nothing; the flag set is part of
+    // the gate's stamp, so switching one on re-runs this pass.
+    for (what, sql) in flag_gated_schema(flags) {
+        if let Err(e) = db.prepare(sql).run().await {
+            console_error!("ensure_schema: {what} failed: {e}");
+            ok = false;
         }
+    }
+    if flags.push {
         // A deployment that created the table before the DM budget columns.
         for stmt in push::PUSH_ALTER_SQL {
             let _ = db.prepare(stmt).run().await;
         }
     }
-
-    // --- Recipient keys (Phase 2, migration 0012) ---
-    // Only when the feature is on, so a default deploy pays nothing per request.
-    let zone_groups_on = zone_groups::zone_groups_enabled_var(
-        env.var(zone_groups::ZONE_GROUPS_ENABLED_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    );
-    // ZONE_GROUPS_ENABLED also needs the table: it holds the `epoch` rows.
-    if zone_groups_on
-        || recipient_keys::recipient_keys_enabled_var(
-            env.var(recipient_keys::RECIPIENT_KEYS_ENABLED_VAR)
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-        )
-    {
-        for stmt in [
-            recipient_keys::RECIPIENT_KEYS_CREATE_SQL,
-            recipient_keys::RECIPIENT_KEYS_INDEX_SQL,
-        ] {
-            if let Err(e) = db.prepare(stmt).run().await {
-                console_error!("ensure_schema: recipient_keys create failed: {e}");
-                ok = false;
-            }
-        }
+    if flags.recipient_keys || flags.zone_groups {
         // Migration 0013: a database created before the `proof` column existed.
         // A duplicate-column error is the expected outcome everywhere else and
         // does not count against `ok`, like the other ALTERs in this function.
@@ -1299,18 +1352,6 @@ async fn ensure_schema(env: &Env) -> bool {
             .prepare(recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL)
             .run()
             .await;
-    }
-
-    // --- Zone epoch keys (Phase 4b, migration 0014) ---
-    if zone_groups_on {
-        if let Err(e) = db
-            .prepare(zone_groups::ZONE_EPOCH_KEYS_CREATE_SQL)
-            .run()
-            .await
-        {
-            console_error!("ensure_schema: zone_epoch_keys create failed: {e}");
-            ok = false;
-        }
     }
 
     // --- Zone rotation tables (ADR-2040, migration 0018) ---
@@ -1978,14 +2019,75 @@ mod schema_order_tests {
 
     #[test]
     fn the_schema_pass_runs_only_for_a_new_fingerprint() {
-        use super::{schema_is_current, SCHEMA_FINGERPRINT};
+        use super::{schema_is_current, schema_stamp, SchemaFlags, SCHEMA_FINGERPRINT};
         assert_eq!(SCHEMA_FINGERPRINT.len(), 16);
         assert!(SCHEMA_FINGERPRINT.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(schema_is_current(Some(SCHEMA_FINGERPRINT)));
-        // Fresh database, unreadable settings, or an older build: run the pass.
-        assert!(!schema_is_current(None));
-        assert!(!schema_is_current(Some("0000000000000000")));
-        assert!(!schema_is_current(Some("")));
+        let stamp = schema_stamp(SCHEMA_FINGERPRINT, SchemaFlags::default());
+        assert!(schema_is_current(Some(&stamp), &stamp));
+        // Fresh database, unreadable settings, an older build, or a stamp
+        // written before the flag set was part of it: run the pass.
+        assert!(!schema_is_current(None, &stamp));
+        assert!(!schema_is_current(Some("0000000000000000"), &stamp));
+        assert!(!schema_is_current(Some(SCHEMA_FINGERPRINT), &stamp));
+        assert!(!schema_is_current(Some(""), &stamp));
+    }
+
+    /// A flag switched on at deploy time with the code unchanged must still
+    /// get its tables: the stamp the gate compares carries the flag set.
+    #[test]
+    fn a_flag_newly_on_reruns_the_schema_pass_and_creates_its_tables() {
+        use super::{flag_gated_schema, schema_stamp, SchemaFlags, SCHEMA_FINGERPRINT};
+        let off = SchemaFlags::default();
+        let stored = schema_stamp(SCHEMA_FINGERPRINT, off);
+        assert_eq!(stored, schema_stamp(SCHEMA_FINGERPRINT, off));
+
+        let table_exists = |c: &rusqlite::Connection, name: &str| -> bool {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        };
+
+        for (flags, tables) in [
+            (
+                SchemaFlags { push: true, ..off },
+                &["push_subscriptions", "push_prefs"][..],
+            ),
+            (
+                SchemaFlags {
+                    recipient_keys: true,
+                    ..off
+                },
+                &["recipient_keys"][..],
+            ),
+            (
+                SchemaFlags {
+                    zone_groups: true,
+                    ..off
+                },
+                &["recipient_keys", "zone_epoch_keys"][..],
+            ),
+        ] {
+            // Same build, flag newly on: the stored stamp no longer matches.
+            let expected = schema_stamp(SCHEMA_FINGERPRINT, flags);
+            assert_ne!(stored, expected, "{flags:?} would skip the schema pass");
+
+            // The pass then creates the flag's tables (and is idempotent).
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            for _ in 0..2 {
+                for (_, sql) in flag_gated_schema(flags) {
+                    conn.execute(sql, []).unwrap();
+                }
+            }
+            for t in tables {
+                assert!(table_exists(&conn, t), "{flags:?}: {t} missing");
+            }
+        }
+        // Nothing switched on: nothing flag-gated is created.
+        assert!(flag_gated_schema(off).is_empty());
     }
 
     #[test]
