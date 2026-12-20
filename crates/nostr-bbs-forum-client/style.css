@@ -1639,19 +1639,3 @@ button.post-media-state {
 .swipe-zoomed [data-swipe] {
   touch-action: auto !important;
 }
-
-/* Cross-federation Stratum BBS-style terminal CRT scanline overlay (ADR-2046). */
-.stratum-mesh-shell.stratum-crt-scanlines {
-  background-image: repeating-linear-gradient(
-    to bottom,
-    rgba(255, 255, 255, 0.03) 0px,
-    rgba(255, 255, 255, 0.03) 1px,
-    transparent 1px,
-    transparent 3px
-  );
-}
-@media (prefers-reduced-motion: reduce) {
-  .stratum-mesh-shell.stratum-crt-scanlines {
-    background-image: none;
-  }
-}

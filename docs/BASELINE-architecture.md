@@ -165,10 +165,10 @@ build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
   zones, governance, DMs, Kanban, Calendar, Colloquy Knowledge, Door Games
   (UA 571-C Sentry + Hold'em Poker), Sidestr wallets, and Solid pods.
   Under [ADR-2046](adr/ADR-2046-share-the-terminal-look-and-browser-auth-with-stratum.md),
-  both `nostr-bbs-forum-client` (`/stratum`) and `nostr-bbs-bbs-client` (`#/stratum`)
-  also expose the gated cross-federation Stratum BBS-style text terminal, capybara
-  client-side voice cockpit, and `stratum-animation` graphical telemetry interface
-  for admin-delegated members (enabled by default for `stratum.default_delegated_pubkeys`).
+  the retro BBS alone mounts the delegated Stratum workspace at `#/stratum`.
+  Terminal, voice and telemetry inherit the BBS palette. The main web client
+  retains private storage, invitations and administration. Its separate
+  [workspace design](stratum-web-design.md) remains under review.
 
 ### Relay admission
 

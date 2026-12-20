@@ -942,6 +942,7 @@ fn generate_key(auth: AuthStore, label: &str, stay_signed_in: bool) -> Result<St
 /// Interactive Help, Slash Commands, and Keybindings reference (`#/help`).
 #[component]
 pub fn HelpView() -> impl IntoView {
+    let mesh_access = crate::app::use_mesh_access();
     view! {
         <div class="bbs-view">
             <div class="bbs-view-head">
@@ -992,6 +993,9 @@ pub fn HelpView() -> impl IntoView {
                         <div class="bbs-kv-row"><code>"/games"</code><span>"Door Games hub"</span></div>
                         <div class="bbs-kv-row"><code>"/poker"</code><span>"Practice Hold'em poker table"</span></div>
                         <div class="bbs-kv-row"><code>"/wallet"</code><span>"Sidestr multi-chain wallet"</span></div>
+                        <Show when=move || mesh_access.get().granted()>
+                            <div class="bbs-kv-row"><code>"/stratum"</code><span>"Stratum terminal, voice and telemetry · also under More → System"</span></div>
+                        </Show>
                         <div class="bbs-kv-row"><code>"/pod"</code><span>"Authenticated Solid Pod & Git"</span></div>
                         <div class="bbs-kv-row"><code>"/members"</code><span>"Member directory & badges"</span></div>
                         <div class="bbs-kv-row"><code>"/bookmarks"</code><span>"Saved posts"</span></div>
