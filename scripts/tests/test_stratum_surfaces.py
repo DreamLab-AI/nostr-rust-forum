@@ -20,6 +20,8 @@ class StratumSurfaces(unittest.TestCase):
         self.assertEqual(app.count('href=base_href("/stratum")'), 2)
         self.assertEqual(app.count('mesh_visible.get().then(|| view!'), 2)
         self.assertIn("zone_access.can_access_stratum_mesh(", app)
+        self.assertIn("current_app_path(&location.pathname.get())", app)
+        self.assertIn("""<Show when=move || pathname().trim_end_matches('/') != "/stratum"> <crate::components::subscriptions_panel::SubscriptionsPanel />""", app)
         self.assertIn("!crate::stratum::mesh::configured_mesh_nodes().is_empty()", app)
         ui = source(FORUM / "workspace_panel/browser.rs")
         self.assertIn("zones.can_access_stratum_mesh(", ui)
