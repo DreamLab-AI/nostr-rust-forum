@@ -188,6 +188,8 @@ pub enum StratumError {
     Node,
     /// A `stratum.mesh_nodes` entry has an empty or oversized alias.
     MeshAlias,
+    /// Conflicting session aliases, origins or node identities.
+    MeshConflict,
     /// A `stratum.mesh_nodes` entry names an unknown BBS theme.
     MeshTheme,
     /// A `stratum.mesh_nodes` entry names an invalid tmux session name.
@@ -214,6 +216,7 @@ impl fmt::Display for StratumError {
             }
             Self::Node => "stratum.node must be did:nostr: followed by 64 lowercase hex digits",
             Self::MeshAlias => "stratum.mesh_nodes alias must be 1 to 48 printable characters",
+            Self::MeshConflict => "stratum.mesh_nodes requires unique aliases and origins, with the storage DID when sharing its origin",
             Self::MeshTheme => "stratum.mesh_nodes theme must be amber, green, purple or sky",
             Self::MeshSession => {
                 "stratum.mesh_nodes session must be 1 to 32 lowercase ASCII letters, digits, '-' or '_'"

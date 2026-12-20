@@ -62,6 +62,30 @@ See [`src/schema.rs`](src/schema.rs) for the canonical schema. Major sections:
 - `custody.operator` ∈ `{"tier-1", ..., "tier-4"}`
 - `[stratum]`, when either key is set: both keys set; `origin` a canonical `https://` origin (lowercase host, optional non-default port, no path, query, fragment or trailing slash); `node` `did:nostr:` plus 64 lowercase hex; unknown keys refused
 
+## Migrating interactive Stratum sessions
+
+Older clients automatically offered the private storage node for interactive
+sessions. The storage pair alone now enables only private storage. Keep it
+unchanged for storage and remove any stale hand-written `STRATUM_MESH_NODES`
+from the page environment when withdrawing all sessions.
+
+To keep offering sessions on that node, add the `[[stratum.mesh_nodes]]`
+example from [forum.example.toml](../../forum.example.toml) with its exact
+canonical origin and DID. For a separate workspace, use that workspace's
+origin and DID instead. Sessions also work without a storage pair. Regenerate
+the client environment with `forum-env forum.toml --script`.
+
+Use distinct aliases after trimming and lowercasing. Identical records appear
+once. Different records for one origin, a DID mismatch at the storage origin,
+or any invalid entry fail configuration validation. At runtime a missing,
+empty, malformed or conflicting list offers no session targets. Private
+storage still reads its own pair.
+
+Listing a target does not grant access. The node must separately approve the
+forum's browser origin for sessions. Forum delegation controls visibility.
+The node checks the signed request, membership and workspace assignment.
+A successful storage request does not establish session readiness.
+
 ## License
 
 AGPL-3.0-only.

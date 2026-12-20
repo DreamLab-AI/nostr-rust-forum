@@ -628,6 +628,26 @@ pub struct StratumMeshNode {
     pub session: Option<String>,
 }
 
+impl StratumMeshNode {
+    /// Checks the fields of a single session target.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first invalid field. Use [`Stratum::session_targets`] for list validation.
+    pub fn validate(&self) -> Result<(), crate::stratum::StratumError> {
+        use crate::stratum::{check_mesh_alias, check_mesh_session, check_mesh_theme, StratumNode};
+        check_mesh_alias(&self.alias)?;
+        StratumNode::new(&self.origin, &self.node)?;
+        if let Some(theme) = self.theme.as_deref() {
+            check_mesh_theme(theme)?;
+        }
+        if let Some(session) = self.session.as_deref() {
+            check_mesh_session(session)?;
+        }
+        Ok(())
+    }
+}
+
 /// `[stratum]` — Stratum node and federated mesh workspace configuration
 /// (ADR-2045, ADR-2046, Stratum D28).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -640,8 +660,7 @@ pub struct Stratum {
     /// The node's `did:nostr:<64 lowercase hex>` identity.
     #[serde(default)]
     pub node: String,
-    /// Additional federated Stratum nodes offered in the gated cross-federation
-    /// workspace/voice/telemetry interface.
+    /// Explicit interactive targets. Storage alone never enables sessions.
     #[serde(default)]
     pub mesh_nodes: Vec<StratumMeshNode>,
     /// 64-char lowercase hex pubkeys for which the cross-federation Stratum
@@ -663,19 +682,41 @@ impl Stratum {
         crate::stratum::StratumNode::from_parts(Some(&self.origin), Some(&self.node))
     }
 
+    /// Explicit session targets in declaration order, collapsing identical repeats.
+    ///
+    /// # Errors
+    ///
+    /// Reject the entire list on invalid entries or ambiguous selection. Storage
+    /// pins the identity at its origin but never adds a session target.
+    pub fn session_targets(&self) -> Result<Vec<&StratumMeshNode>, crate::stratum::StratumError> {
+        use crate::stratum::StratumError;
+        let storage = self.node()?;
+        let mut origins = BTreeMap::new();
+        let mut aliases = std::collections::BTreeSet::new();
+        let mut targets = Vec::new();
+        for entry in &self.mesh_nodes {
+            entry.validate()?;
+            if let Some(previous) = origins.insert(&entry.origin, entry) {
+                if previous == entry {
+                    continue;
+                }
+                return Err(StratumError::MeshConflict);
+            }
+            if !aliases.insert(entry.alias.trim().to_lowercase())
+                || storage
+                    .as_ref()
+                    .is_some_and(|node| node.origin() == entry.origin && node.node() != entry.node)
+            {
+                return Err(StratumError::MeshConflict);
+            }
+            targets.push(entry);
+        }
+        Ok(targets)
+    }
+
     /// Validates `[stratum]`, including `mesh_nodes` and `default_delegated_pubkeys`.
     pub fn validate(&self) -> Result<(), crate::stratum::StratumError> {
-        self.node()?;
-        for entry in &self.mesh_nodes {
-            crate::stratum::check_mesh_alias(&entry.alias)?;
-            crate::stratum::StratumNode::new(&entry.origin, &entry.node)?;
-            if let Some(theme) = entry.theme.as_deref() {
-                crate::stratum::check_mesh_theme(theme)?;
-            }
-            if let Some(session) = entry.session.as_deref() {
-                crate::stratum::check_mesh_session(session)?;
-            }
-        }
+        self.session_targets()?;
         for pk in &self.default_delegated_pubkeys {
             crate::stratum::check_delegated_pubkey(pk)?;
         }

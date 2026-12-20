@@ -5,8 +5,8 @@
 //! `forum.toml` and injects its output into the served `index.html`, after
 //! the operator's own `window.__ENV__` script, so the values the client reads
 //! are the values `forum.toml` was validated with and nobody types them
-//! twice. Today the projection carries the `[stratum]` pair
-//! (`STRATUM_ORIGIN`, `STRATUM_NODE`); with no `[stratum]` it is empty.
+//! twice. Storage, explicit session targets and default delegation are
+//! projected separately. With no `[stratum]` the projection is empty.
 //!
 //! # Examples
 //!
@@ -100,6 +100,25 @@ mod tests {
         )
         .expect("example config");
         crate::load_from_str(&format!("{base}\n{extra}")).expect("valid config")
+    }
+
+    #[test]
+    fn conflicting_pins_prevent_projection_even_for_manually_built_configs() {
+        let mut config = cfg(&format!(
+            r#"
+[[stratum.mesh_nodes]]
+alias = "west"
+origin = "https://west.example"
+node = "{NODE}"
+"#
+        ));
+        let env = entries(&config).unwrap();
+        assert_eq!(env.len(), 1);
+        assert!(env.contains_key(crate::stratum::MESH_NODES_ENV_KEY));
+        let section = config.stratum.as_mut().unwrap();
+        section.origin = "https://west.example".into();
+        section.node = format!("did:nostr:{}", "ab".repeat(32));
+        assert_eq!(entries(&config), Err(StratumError::MeshConflict));
     }
 
     #[test]
