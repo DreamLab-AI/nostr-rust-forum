@@ -25,6 +25,8 @@ mod pod;
 mod rationale_check;
 mod recipient_keys;
 mod schema;
+#[cfg(test)]
+mod schema_tests;
 mod username;
 mod webauthn;
 mod welcome;

@@ -27,11 +27,12 @@ pub async fn ensure_schema(env: &Env) {
     READY.with(|ready| ready.set(true));
 }
 
-async fn bootstrap(env: &Env) -> worker::Result<()> {
-    let db = env.d1("DB")?;
-    let mut batch = Vec::new();
+/// Every statement of the one-batch bootstrap, in the order `bootstrap` issues them. Each is
+/// idempotent (`IF NOT EXISTS`, `INSERT OR IGNORE`); the column additions that follow the batch
+/// are [`COLUMN_ADDITIONS`].
+pub(crate) fn bootstrap_statements() -> Vec<&'static str> {
+    let mut batch: Vec<&'static str> = Vec::new();
 
-    // --- Base tables that webauthn.rs depends on (existed pre-sprint) ----
     let base_stmts = [
         "CREATE TABLE IF NOT EXISTS registration_salts (challenge TEXT PRIMARY KEY, prf_salt TEXT NOT NULL, created_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS challenges (\
@@ -48,7 +49,7 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
             created_at INTEGER NOT NULL\
         )",
     ];
-    batch.extend(base_stmts.into_iter().map(|stmt| db.prepare(stmt)));
+    batch.extend(base_stmts);
 
     // The dead `nip1984_reports` table (never written) was dropped; kind-1984
     // reports live in the relay's `reports` table (see migration 0005).
@@ -82,7 +83,7 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_mod_reports_status ON mod_reports(status)",
         "CREATE INDEX IF NOT EXISTS idx_mod_reports_target ON mod_reports(target_pubkey)",
     ];
-    batch.extend(mod_stmts.into_iter().map(|stmt| db.prepare(stmt)));
+    batch.extend(mod_stmts);
 
     // --- WI-3: WoT table + instance_settings extensions -----------------
     let wot_stmts = [
@@ -93,7 +94,7 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
         )",
         "CREATE INDEX IF NOT EXISTS idx_wot_source ON wot_entries(source)",
     ];
-    batch.extend(wot_stmts.into_iter().map(|stmt| db.prepare(stmt)));
+    batch.extend(wot_stmts);
 
     // --- WI-4: members + invitations tables -----------------------------
     let invite_stmts = [
@@ -125,7 +126,7 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
             FOREIGN KEY (invitation_id) REFERENCES invitations(id)\
         )",
     ];
-    batch.extend(invite_stmts.into_iter().map(|stmt| db.prepare(stmt)));
+    batch.extend(invite_stmts);
 
     // --- WI-5: welcome-bot outbox --------------------------------------
     let welcome_stmts = [
@@ -140,10 +141,10 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_welcome_messages_pending \
          ON welcome_messages(sent_at) WHERE sent_at IS NULL",
     ];
-    batch.extend(welcome_stmts.into_iter().map(|stmt| db.prepare(stmt)));
+    batch.extend(welcome_stmts);
 
     // --- Shared: instance_settings (single-row config) ------------------
-    batch.push(db.prepare(
+    batch.push(
         "CREATE TABLE IF NOT EXISTS instance_settings (\
                 id INTEGER PRIMARY KEY CHECK (id = 1), \
                 wot_enabled INTEGER NOT NULL DEFAULT 0, \
@@ -160,8 +161,8 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
                 welcome_bot_pubkey TEXT, \
                 welcome_bot_nsec_encrypted TEXT\
             )",
-    ));
-    batch.push(db.prepare("INSERT OR IGNORE INTO instance_settings (id) VALUES (1)"));
+    );
+    batch.push("INSERT OR IGNORE INTO instance_settings (id) VALUES (1)");
 
     // --- Sprint v10: username reservations (idempotent) -----------------
     let username_stmts = [
@@ -175,28 +176,42 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_username_reservations_pubkey \
          ON username_reservations(pubkey)",
     ];
-    batch.extend(username_stmts.into_iter().map(|stmt| db.prepare(stmt)));
+    batch.extend(username_stmts);
 
-    batch.push(db.prepare(nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE));
-    batch.push(db.prepare(FULFILMENT));
-    batch.push(db.prepare(crate::groups::CREATE));
+    batch.push(nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE);
+    batch.push(FULFILMENT);
+    batch.push(crate::groups::CREATE);
+    batch
+}
+
+/// Columns added after the tables exist: `(probe, ddl)`. The probe is a `SELECT` of the column;
+/// the `ALTER TABLE ... ADD COLUMN` runs only when the probe fails, so a database that has the
+/// column is never sent the failing statement.
+pub(crate) const COLUMN_ADDITIONS: [(&str, &str); 3] = [
+    (
+        "SELECT zone_id FROM invitations LIMIT 0",
+        "ALTER TABLE invitations ADD COLUMN zone_id TEXT",
+    ),
+    (
+        "SELECT real_name FROM username_reservations LIMIT 0",
+        "ALTER TABLE username_reservations ADD COLUMN real_name TEXT",
+    ),
+    (
+        "SELECT profile_layout FROM quota_usage LIMIT 0",
+        nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE_PROFILE_LAYOUT,
+    ),
+];
+
+async fn bootstrap(env: &Env) -> worker::Result<()> {
+    let db = env.d1("DB")?;
+    let batch: Vec<_> = bootstrap_statements()
+        .into_iter()
+        .map(|stmt| db.prepare(stmt))
+        .collect();
     db.batch(batch).await?;
 
     // Existing databases may already have some or all of these columns.
-    for (probe, ddl) in [
-        (
-            "SELECT zone_id FROM invitations LIMIT 0",
-            "ALTER TABLE invitations ADD COLUMN zone_id TEXT",
-        ),
-        (
-            "SELECT real_name FROM username_reservations LIMIT 0",
-            "ALTER TABLE username_reservations ADD COLUMN real_name TEXT",
-        ),
-        (
-            "SELECT profile_layout FROM quota_usage LIMIT 0",
-            nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE_PROFILE_LAYOUT,
-        ),
-    ] {
+    for (probe, ddl) in COLUMN_ADDITIONS {
         if db.prepare(probe).all().await.is_err() {
             // Another cold isolate may have migrated concurrently.
             if db.prepare(ddl).run().await.is_err() {

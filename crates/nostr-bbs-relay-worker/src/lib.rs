@@ -1312,10 +1312,7 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
             console_error!("ensure_schema: {what} failed: {e}");
         }
     }
-    for stmt in [
-        "ALTER TABLE events ADD COLUMN d_tag TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE events ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0",
-    ] {
+    for &stmt in ENSURE_EVENTS_ALTER_STMTS {
         let _ = db.prepare(stmt).run().await;
     }
 
@@ -1345,7 +1342,8 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
         }
     }
     if flags.recipient_keys || flags.zone_groups {
-        // Migration 0013: a database created before the `proof` column existed.
+        // Migration 0013, which follows 0012 as in the files: it adds `proof` to
+        // the table just created, or to one created before the column existed.
         // A duplicate-column error is the expected outcome everywhere else and
         // does not count against `ok`, like the other ALTERs in this function.
         let _ = db
@@ -1394,202 +1392,28 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
         }
     }
 
-    // --- ADR-2024 panel binding column (migration 0019; error ignored if it
-    // exists). Read only to compute the bound boundary, which `warn` logs.
-    let _ = db
-        .prepare(relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL)
-        .run()
-        .await;
-
     // --- Whitelist columns (idempotent: errors ignored if column exists) ---
-    let alter_stmts = [
-        "ALTER TABLE whitelist ADD COLUMN is_admin INTEGER DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN trust_level INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN days_active INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN posts_read INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN posts_created INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN mod_actions_against INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN last_active_at INTEGER",
-        "ALTER TABLE whitelist ADD COLUMN trust_level_updated_at INTEGER",
-        "ALTER TABLE whitelist ADD COLUMN suspended_until INTEGER",
-        "ALTER TABLE whitelist ADD COLUMN silenced INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN user_notes TEXT",
-        // Read by admission (`expires_at IS NULL OR expires_at > now`) but, until
-        // ADR-2014 phase 1, created by no DDL in the repository.
-        "ALTER TABLE whitelist ADD COLUMN expires_at INTEGER",
-        // F6 (DDD §7a): supersession marker on the append-only decision trail.
-        // Idempotent for already-deployed DBs whose broker_decisions predates F6.
-        "ALTER TABLE broker_decisions ADD COLUMN superseded_by TEXT",
-        // ADR-2011 (migration 0006): the effective escalation boundary and the
-        // operator-declared triple it derives from, the calibration mark, the
-        // seeded-probe digest and the panel's ageing deadline. Mirrored here
-        // because THIS function is the live schema path — a deployed DB is
-        // provisioned from here, not from `wrangler d1 migrations apply`, so a
-        // column that exists only in migrations/ would never exist in
-        // production. SQLite has no `ADD COLUMN IF NOT EXISTS`; the error on a
-        // duplicate column is discarded below, which is how every ALTER above
-        // is already idempotent.
-        "ALTER TABLE broker_cases ADD COLUMN declared_tier TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN effective_tier TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN tp_verifiability TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN tp_reversibility TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN tp_stakes TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
-        // ADR-2013 (migration 0007): the ontology proposal's own expiry, copied
-        // off the `PatchProposal` body at projection time so the expiry sweep
-        // is an indexed scan rather than a JSON parse per pending row.
-        "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
-        // FR4.1: provenance of an application-stage advance — who claimed it,
-        // when, and in whose words.
-        "ALTER TABLE governance_receipts ADD COLUMN applied_at INTEGER",
-        "ALTER TABLE governance_receipts ADD COLUMN applied_by TEXT",
-        "ALTER TABLE governance_receipts ADD COLUMN acknowledgement TEXT",
-    ];
-    for stmt in alter_stmts {
+    for &stmt in ENSURE_ALTER_STMTS {
         let _ = db.prepare(stmt).run().await;
     }
 
     // --- New tables (idempotent via IF NOT EXISTS) ---
-    let create_stmts = [
-        "CREATE TABLE IF NOT EXISTS channel_zones (\
-            channel_id TEXT PRIMARY KEY, \
-            zone TEXT NOT NULL DEFAULT 'home', \
-            archived INTEGER NOT NULL DEFAULT 0\
-        )",
-        "CREATE TABLE IF NOT EXISTS admin_log (\
-            id INTEGER PRIMARY KEY AUTOINCREMENT, \
-            actor_pubkey TEXT NOT NULL, \
-            action TEXT NOT NULL, \
-            target_pubkey TEXT, \
-            target_id TEXT, \
-            previous_value TEXT, \
-            new_value TEXT, \
-            reason TEXT, \
-            created_at INTEGER NOT NULL\
-        )",
-        "CREATE TABLE IF NOT EXISTS settings (\
-            key TEXT PRIMARY KEY, \
-            value TEXT NOT NULL, \
-            type TEXT NOT NULL DEFAULT 'string', \
-            category TEXT NOT NULL DEFAULT 'general'\
-        )",
-        "CREATE TABLE IF NOT EXISTS reports (\
-            id INTEGER PRIMARY KEY AUTOINCREMENT, \
-            report_event_id TEXT NOT NULL UNIQUE, \
-            reporter_pubkey TEXT NOT NULL, \
-            reporter_trust_level INTEGER NOT NULL DEFAULT 0, \
-            reported_event_id TEXT NOT NULL, \
-            reported_pubkey TEXT NOT NULL, \
-            reason TEXT NOT NULL, \
-            reason_text TEXT, \
-            status TEXT NOT NULL DEFAULT 'pending', \
-            resolved_by TEXT, \
-            resolution TEXT, \
-            created_at INTEGER NOT NULL, \
-            resolved_at INTEGER\
-        )",
-        "CREATE TABLE IF NOT EXISTS hidden_events (\
-            event_id TEXT PRIMARY KEY, \
-            hidden_by TEXT NOT NULL, \
-            reason TEXT, \
-            created_at INTEGER NOT NULL\
-        )",
-        // WI-2: mirror of auth-worker's moderation_actions. Populated when
-        // kind-30910/30911 Nostr events signed by an admin are saved here.
-        // Consumed by the relay's ingress gate to block muted/banned authors.
-        "CREATE TABLE IF NOT EXISTS moderation_actions (\
-            id TEXT PRIMARY KEY, \
-            action TEXT NOT NULL, \
-            target_pubkey TEXT NOT NULL, \
-            performed_by TEXT NOT NULL, \
-            reason TEXT, \
-            expires_at INTEGER, \
-            event_id TEXT NOT NULL, \
-            created_at INTEGER NOT NULL\
-        )",
-        // Sprint v10: projection of the most-recent kind-0 per pubkey, with
-        // the JSON content fields parsed into typed columns. Maintained by
-        // the kind-0 ingest hook in `relay_do::storage::save_event`.
-        "CREATE TABLE IF NOT EXISTS profiles (\
-            pubkey TEXT PRIMARY KEY NOT NULL, \
-            name TEXT, \
-            display_name TEXT, \
-            picture TEXT, \
-            banner TEXT, \
-            about TEXT, \
-            nip05 TEXT, \
-            lud16 TEXT, \
-            last_kind0_at INTEGER NOT NULL, \
-            raw_event TEXT NOT NULL\
-        )",
-        // Agent Control Surface Protocol: registry of agents allowed to publish
-        // governance events (kinds 31400-31405).
-        "CREATE TABLE IF NOT EXISTS agent_registry (\
-            pubkey TEXT PRIMARY KEY NOT NULL, \
-            name TEXT NOT NULL, \
-            description TEXT NOT NULL DEFAULT '', \
-            registered_by TEXT NOT NULL, \
-            registered_at INTEGER NOT NULL, \
-            rate_limit_per_min INTEGER NOT NULL DEFAULT 60, \
-            active INTEGER NOT NULL DEFAULT 1\
-        )",
-        "CREATE TABLE IF NOT EXISTS broker_roles (\
-            pubkey TEXT NOT NULL, \
-            role TEXT NOT NULL, \
-            granted_by TEXT NOT NULL, \
-            granted_at INTEGER NOT NULL, \
-            PRIMARY KEY (pubkey, role)\
-        )",
-        // Task #7: pubkey alias map (old_pubkey -> new_pubkey). Nostr events are
-        // bound to the signing key and can never be re-signed, so identity
-        // inheritance is modelled as an alias: a newly-joining `new_pubkey` is
-        // linked to a prior `old_pubkey` so the DISPLAY layer attributes the new
-        // key's posts under the prior handle and cohorts can be inherited.
-        // `old_pubkey` is the PK: a replaced key has exactly one successor, a
-        // successor may replace several keys (see PUBKEY_ALIASES_UPGRADE_STMTS
-        // for deployments created with the earlier new_pubkey PK).
-        "CREATE TABLE IF NOT EXISTS pubkey_aliases (\
-            old_pubkey TEXT PRIMARY KEY NOT NULL CHECK (old_pubkey = lower(old_pubkey)), \
-            new_pubkey TEXT NOT NULL CHECK (new_pubkey = lower(new_pubkey)), \
-            created_by TEXT NOT NULL, \
-            created_at INTEGER NOT NULL, \
-            reason TEXT\
-        )",
-        // FR4.3 / FR4.5 (migration 0006): `escalated-on-age` and `expired` are
-        // receipts about a CASE, not about a signed decision event, so they
-        // cannot live in `governance_receipts` — every row there is keyed by a
-        // full 64-hex signed event id. The (case_id, stage) primary key is what
-        // makes the ageing cron idempotent: "exactly once per case" is a
-        // constraint, not a code path that has to remember.
-        "CREATE TABLE IF NOT EXISTS case_side_receipts (\
-            case_id TEXT NOT NULL, \
-            stage TEXT NOT NULL, \
-            recorded_at INTEGER NOT NULL, \
-            detail TEXT, \
-            PRIMARY KEY (case_id, stage)\
-        )",
-        // FR6.2 (migration 0006): an admin's Delegate{to} projects one row
-        // here and the 31403 admission gate consults it. A `reviewer`-role
-        // pubkey is otherwise read-only; a row here admits it for EXACTLY the
-        // named case, and `delegated_by` keeps the delegation attributable to
-        // the admin who granted it.
-        "CREATE TABLE IF NOT EXISTS case_delegations (\
-            case_id TEXT NOT NULL, \
-            delegate_pubkey TEXT NOT NULL, \
-            delegated_by TEXT NOT NULL, \
-            decision_id TEXT, \
-            delegated_at INTEGER NOT NULL, \
-            PRIMARY KEY (case_id, delegate_pubkey)\
-        )",
-    ];
-    for stmt in create_stmts {
+    for &stmt in ENSURE_CREATE_STMTS {
         if let Err(e) = db.prepare(stmt).run().await {
             console_error!("ensure_schema: create failed: {e}");
             ok = false;
         }
     }
+
+    // --- ADR-2024 panel binding column (migration 0019; error ignored if it
+    // exists). Read only to compute the bound boundary, which `warn` logs. After
+    // `create_stmts`, which creates `agent_registry`: on a database without the
+    // table the ALTER used to run first, fail, and be ignored, and the pass then
+    // recorded its stamp, so the column was never added.
+    let _ = db
+        .prepare(relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL)
+        .run()
+        .await;
 
     // DDD §6 invariant 7 — probe blinding, and the tag writer that keeps
     // `event_tags.created_at` for paged reads. Ordered, so run as its own
@@ -1635,56 +1459,252 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     }
 
     // --- Indexes (idempotent via IF NOT EXISTS) ---
-    let index_stmts = [
-        "CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status)",
-        "CREATE INDEX IF NOT EXISTS idx_reports_reported_event ON reports(reported_event_id)",
-        "CREATE INDEX IF NOT EXISTS idx_reports_reported_pubkey ON reports(reported_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_action ON admin_log(action)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_actor ON admin_log(actor_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_target ON admin_log(target_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_created ON admin_log(created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_mod_actions_target ON moderation_actions(target_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_mod_actions_active ON moderation_actions(action, expires_at)",
-        // NIP-59 (Sealed DMs, kind-1059): index on kind for efficient recipient delivery.
-        // p-tag recipient filtering is applied via the tags LIKE pattern at query time;
-        // this index narrows the scan to kind-1059 rows first.
-        "CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind)",
-        "CREATE INDEX IF NOT EXISTS idx_events_pubkey ON events(pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_events_replaceable ON events(kind, pubkey, d_tag)",
-        // Sprint v10: profiles indexes for batch lookup and prefix typeahead.
-        "CREATE INDEX IF NOT EXISTS idx_profiles_name ON profiles(name)",
-        "CREATE INDEX IF NOT EXISTS idx_profiles_display_name ON profiles(display_name)",
-        "CREATE INDEX IF NOT EXISTS idx_profiles_last_kind0 ON profiles(last_kind0_at DESC)",
-        // Agent Control Surface Protocol indexes.
-        "CREATE INDEX IF NOT EXISTS idx_agent_registry_active ON agent_registry(active)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_state ON broker_cases(state)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_category ON broker_cases(category)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_assigned ON broker_cases(assigned_to)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_decisions_case ON broker_decisions(case_id)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_roles_pubkey ON broker_roles(pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_case ON governance_receipts(case_id)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_stage ON governance_receipts(stage)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_request ON governance_receipts(request_event_id)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_signer ON governance_receipts(signer_pubkey)",
-        // Task #7: a successor's predecessors (old_pubkey is the PK).
-        "CREATE INDEX IF NOT EXISTS idx_pubkey_aliases_new ON pubkey_aliases(new_pubkey)",
-        // ADR-2011 (migration 0006). `idx_broker_cases_pending_age` serves the
-        // ageing sweep's state filter; the sweep orders by a computed deadline
-        // expression, which SQLite cannot index, so this narrows rather than
-        // satisfies the ORDER BY.
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_effective_tier ON broker_cases(effective_tier)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_pending_age ON broker_cases(state, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_case_side_receipts_stage ON case_side_receipts(stage)",
-        "CREATE INDEX IF NOT EXISTS idx_case_delegations_delegate ON case_delegations(delegate_pubkey)",
-    ];
-    for stmt in index_stmts {
+    for &stmt in ENSURE_INDEX_STMTS {
         let _ = db.prepare(stmt).run().await;
     }
     backfill_tombstones_once(&db).await;
     rekey_plain_addresses_once(&db).await;
     ok
 }
+
+/// The columns a table created from the older SETUP.md lacks on `events`; a duplicate-column
+/// error is ignored.
+pub(crate) const ENSURE_EVENTS_ALTER_STMTS: &[&str] = &[
+    "ALTER TABLE events ADD COLUMN d_tag TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE events ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0",
+];
+
+/// The `ALTER TABLE ... ADD COLUMN` statements `ensure_schema` runs after the tables exist.
+/// A duplicate-column error is the expected outcome on a database that has them, and is ignored.
+pub(crate) const ENSURE_ALTER_STMTS: &[&str] = &[
+    "ALTER TABLE whitelist ADD COLUMN is_admin INTEGER DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN trust_level INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN days_active INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN posts_read INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN posts_created INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN mod_actions_against INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN last_active_at INTEGER",
+    "ALTER TABLE whitelist ADD COLUMN trust_level_updated_at INTEGER",
+    "ALTER TABLE whitelist ADD COLUMN suspended_until INTEGER",
+    "ALTER TABLE whitelist ADD COLUMN silenced INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN user_notes TEXT",
+    // Read by admission (`expires_at IS NULL OR expires_at > now`) but, until
+    // ADR-2014 phase 1, created by no DDL in the repository.
+    "ALTER TABLE whitelist ADD COLUMN expires_at INTEGER",
+    // F6 (DDD §7a): supersession marker on the append-only decision trail.
+    // Idempotent for already-deployed DBs whose broker_decisions predates F6.
+    "ALTER TABLE broker_decisions ADD COLUMN superseded_by TEXT",
+    // ADR-2011 (migration 0006): the effective escalation boundary and the
+    // operator-declared triple it derives from, the calibration mark, the
+    // seeded-probe digest and the panel's ageing deadline. Mirrored here
+    // because THIS function is the live schema path — a deployed DB is
+    // provisioned from here, not from `wrangler d1 migrations apply`, so a
+    // column that exists only in migrations/ would never exist in
+    // production. SQLite has no `ADD COLUMN IF NOT EXISTS`; the error on a
+    // duplicate column is discarded below, which is how every ALTER above
+    // is already idempotent.
+    "ALTER TABLE broker_cases ADD COLUMN declared_tier TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN effective_tier TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN tp_verifiability TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN tp_reversibility TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN tp_stakes TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
+    // ADR-2013 (migration 0007): the ontology proposal's own expiry, copied
+    // off the `PatchProposal` body at projection time so the expiry sweep
+    // is an indexed scan rather than a JSON parse per pending row.
+    "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
+    // FR4.1: provenance of an application-stage advance — who claimed it,
+    // when, and in whose words.
+    "ALTER TABLE governance_receipts ADD COLUMN applied_at INTEGER",
+    "ALTER TABLE governance_receipts ADD COLUMN applied_by TEXT",
+    "ALTER TABLE governance_receipts ADD COLUMN acknowledgement TEXT",
+];
+
+/// The unordered `CREATE TABLE IF NOT EXISTS` statements `ensure_schema` runs; a failure counts
+/// against the pass.
+pub(crate) const ENSURE_CREATE_STMTS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS channel_zones (\
+        channel_id TEXT PRIMARY KEY, \
+        zone TEXT NOT NULL DEFAULT 'home', \
+        archived INTEGER NOT NULL DEFAULT 0\
+    )",
+    "CREATE TABLE IF NOT EXISTS admin_log (\
+        id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        actor_pubkey TEXT NOT NULL, \
+        action TEXT NOT NULL, \
+        target_pubkey TEXT, \
+        target_id TEXT, \
+        previous_value TEXT, \
+        new_value TEXT, \
+        reason TEXT, \
+        created_at INTEGER NOT NULL\
+    )",
+    "CREATE TABLE IF NOT EXISTS settings (\
+        key TEXT PRIMARY KEY, \
+        value TEXT NOT NULL, \
+        type TEXT NOT NULL DEFAULT 'string', \
+        category TEXT NOT NULL DEFAULT 'general'\
+    )",
+    "CREATE TABLE IF NOT EXISTS reports (\
+        id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        report_event_id TEXT NOT NULL UNIQUE, \
+        reporter_pubkey TEXT NOT NULL, \
+        reporter_trust_level INTEGER NOT NULL DEFAULT 0, \
+        reported_event_id TEXT NOT NULL, \
+        reported_pubkey TEXT NOT NULL, \
+        reason TEXT NOT NULL, \
+        reason_text TEXT, \
+        status TEXT NOT NULL DEFAULT 'pending', \
+        resolved_by TEXT, \
+        resolution TEXT, \
+        created_at INTEGER NOT NULL, \
+        resolved_at INTEGER\
+    )",
+    "CREATE TABLE IF NOT EXISTS hidden_events (\
+        event_id TEXT PRIMARY KEY, \
+        hidden_by TEXT NOT NULL, \
+        reason TEXT, \
+        created_at INTEGER NOT NULL\
+    )",
+    // WI-2: mirror of auth-worker's moderation_actions. Populated when
+    // kind-30910/30911 Nostr events signed by an admin are saved here.
+    // Consumed by the relay's ingress gate to block muted/banned authors.
+    "CREATE TABLE IF NOT EXISTS moderation_actions (\
+        id TEXT PRIMARY KEY, \
+        action TEXT NOT NULL, \
+        target_pubkey TEXT NOT NULL, \
+        performed_by TEXT NOT NULL, \
+        reason TEXT, \
+        expires_at INTEGER, \
+        event_id TEXT NOT NULL, \
+        created_at INTEGER NOT NULL\
+    )",
+    // Sprint v10: projection of the most-recent kind-0 per pubkey, with
+    // the JSON content fields parsed into typed columns. Maintained by
+    // the kind-0 ingest hook in `relay_do::storage::save_event`.
+    "CREATE TABLE IF NOT EXISTS profiles (\
+        pubkey TEXT PRIMARY KEY NOT NULL, \
+        name TEXT, \
+        display_name TEXT, \
+        picture TEXT, \
+        banner TEXT, \
+        about TEXT, \
+        nip05 TEXT, \
+        lud16 TEXT, \
+        last_kind0_at INTEGER NOT NULL, \
+        raw_event TEXT NOT NULL\
+    )",
+    // Agent Control Surface Protocol: registry of agents allowed to publish
+    // governance events (kinds 31400-31405).
+    "CREATE TABLE IF NOT EXISTS agent_registry (\
+        pubkey TEXT PRIMARY KEY NOT NULL, \
+        name TEXT NOT NULL, \
+        description TEXT NOT NULL DEFAULT '', \
+        registered_by TEXT NOT NULL, \
+        registered_at INTEGER NOT NULL, \
+        rate_limit_per_min INTEGER NOT NULL DEFAULT 60, \
+        active INTEGER NOT NULL DEFAULT 1\
+    )",
+    "CREATE TABLE IF NOT EXISTS broker_roles (\
+        pubkey TEXT NOT NULL, \
+        role TEXT NOT NULL, \
+        granted_by TEXT NOT NULL, \
+        granted_at INTEGER NOT NULL, \
+        PRIMARY KEY (pubkey, role)\
+    )",
+    // Task #7: pubkey alias map (old_pubkey -> new_pubkey). Nostr events are
+    // bound to the signing key and can never be re-signed, so identity
+    // inheritance is modelled as an alias: a newly-joining `new_pubkey` is
+    // linked to a prior `old_pubkey` so the DISPLAY layer attributes the new
+    // key's posts under the prior handle and cohorts can be inherited.
+    // `old_pubkey` is the PK: a replaced key has exactly one successor, a
+    // successor may replace several keys (see PUBKEY_ALIASES_UPGRADE_STMTS
+    // for deployments created with the earlier new_pubkey PK).
+    "CREATE TABLE IF NOT EXISTS pubkey_aliases (\
+        old_pubkey TEXT PRIMARY KEY NOT NULL CHECK (old_pubkey = lower(old_pubkey)), \
+        new_pubkey TEXT NOT NULL CHECK (new_pubkey = lower(new_pubkey)), \
+        created_by TEXT NOT NULL, \
+        created_at INTEGER NOT NULL, \
+        reason TEXT\
+    )",
+    // FR4.3 / FR4.5 (migration 0006): `escalated-on-age` and `expired` are
+    // receipts about a CASE, not about a signed decision event, so they
+    // cannot live in `governance_receipts` — every row there is keyed by a
+    // full 64-hex signed event id. The (case_id, stage) primary key is what
+    // makes the ageing cron idempotent: "exactly once per case" is a
+    // constraint, not a code path that has to remember.
+    "CREATE TABLE IF NOT EXISTS case_side_receipts (\
+        case_id TEXT NOT NULL, \
+        stage TEXT NOT NULL, \
+        recorded_at INTEGER NOT NULL, \
+        detail TEXT, \
+        PRIMARY KEY (case_id, stage)\
+    )",
+    // FR6.2 (migration 0006): an admin's Delegate{to} projects one row
+    // here and the 31403 admission gate consults it. A `reviewer`-role
+    // pubkey is otherwise read-only; a row here admits it for EXACTLY the
+    // named case, and `delegated_by` keeps the delegation attributable to
+    // the admin who granted it.
+    "CREATE TABLE IF NOT EXISTS case_delegations (\
+        case_id TEXT NOT NULL, \
+        delegate_pubkey TEXT NOT NULL, \
+        delegated_by TEXT NOT NULL, \
+        decision_id TEXT, \
+        delegated_at INTEGER NOT NULL, \
+        PRIMARY KEY (case_id, delegate_pubkey)\
+    )",
+];
+
+/// The `CREATE INDEX IF NOT EXISTS` statements `ensure_schema` runs last; errors are ignored.
+pub(crate) const ENSURE_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status)",
+    "CREATE INDEX IF NOT EXISTS idx_reports_reported_event ON reports(reported_event_id)",
+    "CREATE INDEX IF NOT EXISTS idx_reports_reported_pubkey ON reports(reported_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_action ON admin_log(action)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_actor ON admin_log(actor_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_target ON admin_log(target_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_created ON admin_log(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mod_actions_target ON moderation_actions(target_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_mod_actions_active ON moderation_actions(action, expires_at)",
+    // NIP-59 (Sealed DMs, kind-1059): index on kind for efficient recipient delivery.
+    // p-tag recipient filtering is applied via the tags LIKE pattern at query time;
+    // this index narrows the scan to kind-1059 rows first.
+    "CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind)",
+    "CREATE INDEX IF NOT EXISTS idx_events_pubkey ON events(pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_events_replaceable ON events(kind, pubkey, d_tag)",
+    // Sprint v10: profiles indexes for batch lookup and prefix typeahead.
+    "CREATE INDEX IF NOT EXISTS idx_profiles_name ON profiles(name)",
+    "CREATE INDEX IF NOT EXISTS idx_profiles_display_name ON profiles(display_name)",
+    "CREATE INDEX IF NOT EXISTS idx_profiles_last_kind0 ON profiles(last_kind0_at DESC)",
+    // Agent Control Surface Protocol indexes.
+    "CREATE INDEX IF NOT EXISTS idx_agent_registry_active ON agent_registry(active)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_state ON broker_cases(state)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_category ON broker_cases(category)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_assigned ON broker_cases(assigned_to)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_decisions_case ON broker_decisions(case_id)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_roles_pubkey ON broker_roles(pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_case ON governance_receipts(case_id)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_stage ON governance_receipts(stage)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_request ON governance_receipts(request_event_id)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_signer ON governance_receipts(signer_pubkey)",
+    // Task #7: a successor's predecessors (old_pubkey is the PK).
+    "CREATE INDEX IF NOT EXISTS idx_pubkey_aliases_new ON pubkey_aliases(new_pubkey)",
+    // ADR-2011 (migration 0006). `idx_broker_cases_pending_age` serves the
+    // ageing sweep's state filter; the sweep orders by a computed deadline
+    // expression, which SQLite cannot index, so this narrows rather than
+    // satisfies the ORDER BY.
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_effective_tier ON broker_cases(effective_tier)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_pending_age ON broker_cases(state, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_case_side_receipts_stage ON case_side_receipts(stage)",
+    "CREATE INDEX IF NOT EXISTS idx_case_delegations_delegate ON case_delegations(delegate_pubkey)",
+    // ADR-2013 (migration 0007): the expiry sweep's access path. The file creates it and
+    // `ensure_schema` did not, so a database the worker provisioned lacked it.
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_stale_after \
+     ON broker_cases(stale_after) WHERE stale_after IS NOT NULL",
+];
 
 /// Whether the one-off `settings` marker `key` is already set. A failed read
 /// answers `true`, so a migration is skipped rather than run blind.
@@ -1983,6 +2003,9 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     // is off. Fail-open: it can never break the tick.
     triage::run_sweep(&env).await;
 }
+
+#[cfg(test)]
+mod schema_replay_tests;
 
 #[cfg(test)]
 mod cors_tests {
