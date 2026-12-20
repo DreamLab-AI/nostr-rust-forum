@@ -231,7 +231,7 @@ fn watch_size(
             }
         };
         measure();
-        let callback = Closure::<dyn FnMut()>::new(move || measure());
+        let callback = Closure::<dyn FnMut()>::new(measure);
         let observer = ResizeObserver::new(callback.as_ref().unchecked_ref()).ok();
         if let Some(o) = &observer {
             o.observe(&terminal);

@@ -36,7 +36,9 @@
 .workspace-panel :disabled {opacity:.65}
 .workspace-input button,.workspace-panel header button {background:#8ce4dc;color:#092138;font-weight:650}
 .workspace-panel aside {grid-column:2;grid-row:2/-1;overflow:auto;padding:.9rem .5rem}
-.workspace-panel .stratum-avatar > div + div > span:first-child {display:none}
+.workspace-avatar-options {text-align:center;color:#bdd1e8;width:100%}
+.workspace-avatar-options summary {cursor:pointer;line-height:44px}
+.workspace-avatar-options button {display:block;margin:.4rem auto}
 .workspace-screen {position:relative;min-width:0;padding:.65rem;background:#07111e}
 .workspace-screen pre,.workspace-screen > span {
   font:14px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace;
@@ -53,7 +55,7 @@
   .workspace-panel {grid-template-columns:minmax(0,1fr);height:calc(var(--viewport) - 10rem);min-height:18rem}
   .workspace-panel aside {grid-area:1/1;justify-self:start;align-self:center;padding:0;margin-left:.45rem}
   .workspace-panel .stratum-avatar > div:first-child {width:36px!important}
-  .workspace-panel .stratum-avatar > div + div {display:none!important}
+  .workspace-avatar-options {display:none}
   .workspace-panel header {grid-area:1/1;padding:.4rem .45rem .4rem 3.15rem;gap:.3rem}
   .workspace-panel h1 {font-size:1rem}
   .workspace-target {font-size:.8rem}

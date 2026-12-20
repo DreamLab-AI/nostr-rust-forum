@@ -67,8 +67,8 @@ pub(super) fn Avatar(live: Signal<bool>) -> impl IntoView {
                 </svg>
                 <canvas node_ref=canvas style="position:absolute;inset:0;width:100%;height:100%;visibility:hidden"></canvas>
             </div>
-            <div style="display:grid;justify-items:center;gap:.4rem">
-                <span>{move || if live.get() { "Connected" } else { "Disconnected" }}</span>
+            <details class="workspace-avatar-options">
+                <summary>"Avatar"</summary>
                 <button type="button" style=button on:click=move |_| { capybara.update(|v| *v = !*v); replay.set(0); }>
                     {move || if capybara.get() { "Show orbit core" } else { "Show capybara" }}
                 </button>
@@ -80,7 +80,7 @@ pub(super) fn Avatar(live: Signal<bool>) -> impl IntoView {
                         {move || if replay.get() % 2 == 1 { "Thrilled!" } else if replay.get() != 0 { "Celebrating!" } else { "" }}
                     </span>
                 </Show>
-            </div>
+            </details>
         </div>
     }
 }
