@@ -498,7 +498,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
         };
         let Some(account) = principal
             .get_untracked()
-            .filter(|key| key == &signer.public_key())
+            .filter(|key| key == signer.public_key())
         else {
             return;
         };
