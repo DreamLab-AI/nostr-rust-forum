@@ -133,7 +133,7 @@ fn verified_hits(
 ) -> Vec<SealedHit> {
     let mut out: HashMap<String, SealedHit> = HashMap::new();
     for ev in events {
-        let sealed = nostr_bbs_core::sealed::parse_sealed(&ev.tags);
+        let sealed = nostr_bbs_sealed_original::parse_sealed(&ev.tags);
         let hit_id = match &sealed {
             Some(r) => r.inner_id.clone(),
             None => ev.id.to_lowercase(),
@@ -1564,8 +1564,8 @@ mod tests {
     use crate::zone_crypto::zk_tag;
     use k256::schnorr::SigningKey;
     use nostr_bbs_core::keys::SecretKey;
-    use nostr_bbs_core::sealed::seal_original;
     use nostr_bbs_core::{sign_event_deterministic, UnsignedEvent};
+    use nostr_bbs_sealed_original::seal_original;
 
     const ALICE: [u8; 32] = [0x11; 32];
     const MIGRATOR: [u8; 32] = [0x22; 32];

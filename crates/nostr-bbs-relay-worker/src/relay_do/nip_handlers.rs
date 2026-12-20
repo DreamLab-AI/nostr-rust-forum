@@ -1562,7 +1562,7 @@ impl NostrRelayDO {
         // A `sealed` tag belongs only on a kind-42 envelope (finding 1: any
         // other kind carrying one could steer sealed-target resolution), and
         // the topic marker only on a topic root, never beside a reply tag.
-        if event.kind != 42 && nostr_bbs_core::sealed::has_sealed_tag(&event.tags) {
+        if event.kind != 42 && nostr_bbs_sealed_original::has_sealed_tag(&event.tags) {
             Self::send_ok(
                 ws,
                 &event.id,
@@ -1572,9 +1572,9 @@ impl NostrRelayDO {
             return;
         }
         if event.kind == 42
-            && nostr_bbs_core::sealed::reply_root_of(&event).is_some()
+            && nostr_bbs_sealed_original::reply_root_of(&event).is_some()
             && event.tags.iter().any(|t| {
-                t.len() >= 2 && t[0] == "t" && t[1] == nostr_bbs_core::sealed::TOPIC_MARKER
+                t.len() >= 2 && t[0] == "t" && t[1] == nostr_bbs_sealed_original::TOPIC_MARKER
             })
         {
             Self::send_ok(ws, &event.id, false, "invalid: topic marker on a reply");
@@ -1644,7 +1644,7 @@ impl NostrRelayDO {
             // zones. They are exempt from the drift check in `validate_event`,
             // so this gate must reject every other shape, including a sealed
             // envelope into an unscoped channel from an admin.
-            let sealed = nostr_bbs_core::sealed::has_sealed_tag(&event.tags);
+            let sealed = nostr_bbs_sealed_original::has_sealed_tag(&event.tags);
             if sealed {
                 let zone_encrypted = zone
                     .as_deref()
@@ -1689,7 +1689,7 @@ impl NostrRelayDO {
                 }
             }
             // F2: a reply's topic must be a stored message in this channel.
-            if let Some(root) = nostr_bbs_core::sealed::reply_root_of(&event) {
+            if let Some(root) = nostr_bbs_sealed_original::reply_root_of(&event) {
                 let reply_target = self.reply_topic_channels(root).await;
                 if let Some(reason) =
                     channel_write_rejection(&channel_id, &channel_known, Some(&reply_target))
@@ -2190,11 +2190,11 @@ pub(crate) const SEALED_ENCRYPTED_ZONES_ONLY: &str =
 /// author is an admin writing into an encrypted zone.
 ///
 /// The exemption needs a **well-formed** marker
-/// ([`nostr_bbs_core::sealed::parse_sealed`]) while the write gate fires on
-/// **any** `sealed` tag ([`nostr_bbs_core::sealed::has_sealed_tag`]), so a
+/// ([`nostr_bbs_sealed_original::parse_sealed`]) while the write gate fires on
+/// **any** `sealed` tag ([`nostr_bbs_sealed_original::has_sealed_tag`]), so a
 /// malformed marker can never buy the exemption without also hitting the gate.
 pub(crate) fn sealed_drift_exempt(event: &NostrEvent) -> bool {
-    event.kind == 42 && nostr_bbs_core::sealed::parse_sealed(&event.tags).is_some()
+    event.kind == 42 && nostr_bbs_sealed_original::parse_sealed(&event.tags).is_some()
 }
 
 /// The `created_at` bound of `validate_event`, at wall-clock time `now`.
@@ -2214,7 +2214,7 @@ pub(crate) fn timestamp_drift_ok(event: &NostrEvent, now: u64) -> bool {
 /// through to the ordinary zone gate.
 ///
 /// - `sealed`: the event carries any `sealed` tag, well formed or not
-///   ([`nostr_bbs_core::sealed::has_sealed_tag`]).
+///   ([`nostr_bbs_sealed_original::has_sealed_tag`]).
 /// - `is_admin`: the author is a relay admin.
 /// - `zone_encrypted`: `None` when the channel is unscoped (no
 ///   `channel_zones` row), else whether its zone is encrypted.
@@ -8516,7 +8516,7 @@ mod sealed_original_tests {
             assert!(!sealed_drift_exempt(&ev), "{bad:?}");
             assert!(!timestamp_drift_ok(&ev, NOW), "{bad:?}");
             // ...but the write gate still sees it and refuses a non-admin.
-            assert!(nostr_bbs_core::sealed::has_sealed_tag(&ev.tags));
+            assert!(nostr_bbs_sealed_original::has_sealed_tag(&ev.tags));
             assert_eq!(
                 sealed_write_rejection(true, false, Some(true)),
                 Some(SEALED_ADMIN_ONLY)
@@ -8590,8 +8590,8 @@ mod sealed_original_tests {
     #[test]
     fn real_envelope_passes_the_ciphertext_rule() {
         use nostr_bbs_core::keys::SecretKey;
-        use nostr_bbs_core::sealed::seal_original;
         use nostr_bbs_core::{sign_event, UnsignedEvent};
+        use nostr_bbs_sealed_original::seal_original;
 
         let author = SecretKey::from_bytes([0x11; 32]).unwrap();
         let migrator = SecretKey::from_bytes([0x22; 32]).unwrap();
@@ -9385,8 +9385,8 @@ mod topic_tag_gate_tests {
     use super::*;
     use crate::zone_config::ZoneConfig;
     use nostr_bbs_core::keys::SecretKey;
-    use nostr_bbs_core::sealed::{reply_root_of, seal_original};
     use nostr_bbs_core::{sign_event, UnsignedEvent};
+    use nostr_bbs_sealed_original::{reply_root_of, seal_original};
 
     fn tag(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

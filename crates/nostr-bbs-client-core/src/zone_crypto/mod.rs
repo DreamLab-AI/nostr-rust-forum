@@ -42,7 +42,7 @@
 //! each ciphertext by event id ([`read_cache::ReadCache`]) so a key that
 //! arrives later re-decrypts what is already on screen.
 //!
-//! A **sealed original** (ADR-2017, `nostr_bbs_core::sealed`) is a kind-42
+//! A **sealed original** (ADR-2017, `nostr_bbs_sealed_original`) is a kind-42
 //! envelope, authored by an admin migrator, that carries a complete older
 //! plaintext message encrypted to the zone key. It is recognised by its
 //! `sealed` tag alone, never by the shape of its plaintext. When it opens and
@@ -94,9 +94,9 @@ pub mod store;
 pub mod tickets;
 pub mod wrap_queue;
 
-use nostr_bbs_core::sealed::{has_sealed_tag, open_sealed_with_conversation_key};
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::{verify_event_strict, NostrEvent, UnsignedEvent};
+use nostr_bbs_sealed_original::{has_sealed_tag, open_sealed_with_conversation_key};
 use serde::{Deserialize, Serialize};
 
 /// NIP-59 rumor kind carrying a zone-key grant. Lives in the ephemeral range:
@@ -568,7 +568,7 @@ pub enum ReadOutcome {
     /// Decrypted text.
     Decrypted(String),
     /// A sealed original (ADR-2017) that opened and passed every
-    /// `nostr_bbs_core::sealed::open_sealed` check: the complete original
+    /// `nostr_bbs_sealed_original::open_sealed` check: the complete original
     /// signed event, with its own id, author, timestamp and reply tags.
     /// Readers substitute the whole event for the envelope
     /// ([`resolve_event`]); its text alone must never be shown under the

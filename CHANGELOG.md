@@ -7,6 +7,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Breaking for `nostr-bbs-core` users:** the sealed-original envelope (`nostr_bbs_core::sealed`, ADR-2017) moved
+  out of the published crate into the private workspace crate `nostr-bbs-sealed-original` (`publish = false`), by
+  owner ruling 2026-12-20. The relay worker, both clients, `client-core`, `zone-migrate` and `search-build` depend on
+  it by path. Wire format and behaviour are unchanged.
+
 - The delegated Stratum terminal, voice and telemetry now live only in the retro BBS at `#/stratum`. The terminal opens first, follows the BBS palette and displays live output. Switching accounts or nodes clears the session. The main forum retains administration, invitations and private storage.
 
 ## [1.0.0-beta.23] — 2026-12-19

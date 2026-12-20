@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
-use nostr_bbs_core::sealed::{channel_of, has_sealed_tag, parse_sealed};
 use nostr_bbs_core::{verify_event, NostrEvent};
+use nostr_bbs_sealed_original::{channel_of, has_sealed_tag, parse_sealed};
 use serde::Serialize;
 
 use crate::channels::ChannelSpec;

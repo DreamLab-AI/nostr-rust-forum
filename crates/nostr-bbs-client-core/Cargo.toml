@@ -17,6 +17,7 @@ alloc-stats = []
 
 [dependencies]
 nostr-bbs-core = { workspace = true }
+nostr-bbs-sealed-original = { workspace = true }
 nostr-bbs-config = { workspace = true }
 # Stratum's wire types (admission claim and notice, pod paths, profile card,
 # member states, browser session attach constants) and its signed-request

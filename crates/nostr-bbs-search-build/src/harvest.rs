@@ -47,8 +47,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nostr_bbs_core::event::verify_event_strict;
-use nostr_bbs_core::sealed::{open_sealed_with_conversation_key, parse_sealed};
 use nostr_bbs_core::NostrEvent;
+use nostr_bbs_sealed_original::{open_sealed_with_conversation_key, parse_sealed};
 use nostr_bbs_zone_migrate::keys::{KeyRing, ZoneKey};
 use nostr_bbs_zone_migrate::relay::{
     fetch_all, fetch_by_ids, Filter, Relay, RelayError, MAX_IDS_PER_REQ, MAX_REQ_LIMIT,

@@ -36,9 +36,9 @@ pub fn post_link(ev: &NostrEvent, list_key: &str) -> String {
 }
 
 /// Channel id of a kind-42: the `root`-marked `e` tag, else the first `e`
-/// (an owned [`nostr_bbs_core::sealed::channel_of`]).
+/// (an owned [`nostr_bbs_sealed_original::channel_of`]).
 pub fn channel_of(ev: &NostrEvent) -> Option<String> {
-    nostr_bbs_core::sealed::channel_of(ev).map(str::to_string)
+    nostr_bbs_sealed_original::channel_of(ev).map(str::to_string)
 }
 
 #[cfg(test)]

@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use nostr_bbs_core::sealed::seal_original;
 use nostr_bbs_core::NostrEvent;
+use nostr_bbs_sealed_original::seal_original;
 use nostr_bbs_zone_migrate::channels::ChannelSpec;
 use nostr_bbs_zone_migrate::engine;
 use nostr_bbs_zone_migrate::keys::KeyRing;

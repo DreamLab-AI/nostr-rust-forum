@@ -57,6 +57,9 @@ members = [
     # sealed-original envelopes, verify, then purge the plaintext (ADR-2017).
     # Pure library + native-only binary, so it still passes the wasm32 check.
     "crates/nostr-bbs-zone-migrate",
+    # Sealed originals (ADR-2017): the zone-encrypted envelope format, kept
+    # private (publish = false) by owner ruling 2026-12-20. Pure, wasm32.
+    "crates/nostr-bbs-sealed-original",
     # Operator CLI: offline bulk import of external chat archives (adapters,
     # identity plan, ingest-parity D1 build, sealing glue, upload plan).
     # Pure planning library + native-only binary (wasm32 check covers the lib).
@@ -221,6 +224,8 @@ nostr-bbs-jev = { path = "crates/nostr-bbs-jev", version = "1.0.0-beta.16" }
 nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.12" }
 nostr-bbs-poker = { path = "crates/nostr-bbs-poker", version = "1.0.0-beta.15" }
 nostr-bbs-client-core = { path = "crates/nostr-bbs-client-core", version = "1.0.0-beta.10" }
+# Private (publish = false): path only, never a crates.io dependency.
+nostr-bbs-sealed-original = { path = "crates/nostr-bbs-sealed-original" }
 
 # Image decoders for server-side ASCII rendering (nostr-bbs-ascii `decode`
 # feature, enabled by the preview/pod workers). default-features off so no

@@ -270,7 +270,7 @@ const MIGRATOR: &str = "99999999999999999999999999999999999999999999999999999999
 fn oracle(channel: &str, all: &[NostrEvent]) -> Vec<nostr_bbs_client_core::topics::TopicSummary> {
     let filed: Vec<NostrEvent> = all
         .iter()
-        .filter(|e| nostr_bbs_core::sealed::channel_of(e) == Some(channel))
+        .filter(|e| nostr_bbs_sealed_original::channel_of(e) == Some(channel))
         .filter(|e| {
             !super::super::filter::tag_value(e, "expiration")
                 .and_then(|x| x.parse::<u64>().ok())
@@ -469,7 +469,7 @@ fn seeded(c: &Connection, seed: u64) -> Vec<NostrEvent> {
         all.iter()
             .filter(|e| {
                 e.kind == 42
-                    && nostr_bbs_core::sealed::reply_root_of(e) == Some(r)
+                    && nostr_bbs_sealed_original::reply_root_of(e) == Some(r)
                     && nostr_bbs_client_core::topics::edit_target_of(e).is_none()
             })
             .map(|e| e.id.clone())

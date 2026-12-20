@@ -510,7 +510,7 @@ impl Tagged {
     /// `e` tag) that has not expired at `now` (as the REQ path decides,
     /// `storage::query_events_checked`).
     fn from_event(ev: &NostrEvent, channel: &str, now: u64) -> Option<Self> {
-        if ev.kind != 42 || nostr_bbs_core::sealed::channel_of(ev) != Some(channel) {
+        if ev.kind != 42 || nostr_bbs_sealed_original::channel_of(ev) != Some(channel) {
             return None;
         }
         let expired = super::filter::tag_value(ev, "expiration")
@@ -526,7 +526,7 @@ impl Tagged {
                 .map(|t| t[1].clone())
         };
         let original =
-            nostr_bbs_core::sealed::parse_sealed(&ev.tags).and_then(|s| Id::parse(&s.inner_id));
+            nostr_bbs_sealed_original::parse_sealed(&ev.tags).and_then(|s| Id::parse(&s.inner_id));
         Some(Self {
             id: Id::parse(&ev.id)?,
             created_at: ev.created_at,
@@ -1624,11 +1624,11 @@ impl TopicIndexMemo {
         if ev.kind != 42 {
             return;
         }
-        let Some(channel) = nostr_bbs_core::sealed::channel_of(ev) else {
+        let Some(channel) = nostr_bbs_sealed_original::channel_of(ev) else {
             return;
         };
         let mut inner = self.inner.borrow_mut();
-        let sealed_original = nostr_bbs_core::sealed::parse_sealed(&ev.tags).map(|s| s.inner_id);
+        let sealed_original = nostr_bbs_sealed_original::parse_sealed(&ev.tags).map(|s| s.inner_id);
         let names: Vec<&str> = ev
             .tags
             .iter()

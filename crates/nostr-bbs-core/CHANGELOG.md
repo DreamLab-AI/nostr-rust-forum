@@ -6,6 +6,16 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking: the sealed-original envelope is no longer part of this crate's public API** (owner ruling
+  2026-12-20). The `sealed` module and its root re-exports (`channel_of`, `has_sealed_tag`, `open_sealed`,
+  `parse_sealed`, `seal_original`, `SealError`, `SealedRef`, `SEALED_TAG`, `SEALED_VERSION`) moved unchanged to the
+  workspace crate `nostr-bbs-sealed-original`, which is `publish = false`: a bespoke encryption envelope is kept
+  private to the project rather than published as a reusable format. The wire format (ADR-2017) and every
+  function's behaviour are unchanged. No crate outside this workspace used the module; a consumer that did must
+  depend on the private crate by path or stop using the format.
+
 ## [1.0.0-beta.22] — 2026-12-10
 
 ### Changed

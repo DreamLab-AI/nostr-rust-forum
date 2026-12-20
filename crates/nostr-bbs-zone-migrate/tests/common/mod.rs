@@ -6,8 +6,8 @@
 use std::collections::HashSet;
 
 use nostr_bbs_core::keys::{signing_key_from_bytes, SecretKey};
-use nostr_bbs_core::sealed::has_sealed_tag;
 use nostr_bbs_core::{sign_event, NostrEvent, UnsignedEvent};
+use nostr_bbs_sealed_original::has_sealed_tag;
 use nostr_bbs_zone_migrate::engine::Hooks;
 use nostr_bbs_zone_migrate::keys::{KeyRing, KeySource, ZoneKey};
 use nostr_bbs_zone_migrate::relay::{

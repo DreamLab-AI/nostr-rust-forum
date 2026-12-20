@@ -89,7 +89,7 @@
 //!
 //! ```
 //! use nostr_bbs_core::keys::SecretKey;
-//! use nostr_bbs_core::sealed::{open_sealed, parse_sealed, seal_original};
+//! use nostr_bbs_sealed_original::{open_sealed, parse_sealed, seal_original};
 //! use nostr_bbs_core::{sign_event, UnsignedEvent};
 //!
 //! // Fixed test keys: the original author, the migrator (an admin) and the zone key.
@@ -121,10 +121,10 @@
 //! assert_eq!(opened.content, original.content);
 //! ```
 
-use crate::event::{sign_event, verify_event, NostrEvent, UnsignedEvent};
-use crate::keys::SecretKey;
-use crate::nip44;
 use k256::schnorr::SigningKey;
+use nostr_bbs_core::event::{sign_event, verify_event, NostrEvent, UnsignedEvent};
+use nostr_bbs_core::keys::SecretKey;
+use nostr_bbs_core::nip44;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -239,7 +239,7 @@ pub struct SealedRef {
 /// policy decisions that must also catch malformed markers.
 ///
 /// ```
-/// use nostr_bbs_core::sealed::parse_sealed;
+/// use nostr_bbs_sealed_original::parse_sealed;
 /// let id = "ab".repeat(32);
 /// let tags = vec![vec!["sealed".to_string(), id.clone(), "1".to_string()]];
 /// let r = parse_sealed(&tags).unwrap();
@@ -265,7 +265,7 @@ pub fn parse_sealed(tags: &[Vec<String>]) -> Option<SealedRef> {
 /// malformed marker cannot slip past a check that keys on [`parse_sealed`].
 ///
 /// ```
-/// use nostr_bbs_core::sealed::has_sealed_tag;
+/// use nostr_bbs_sealed_original::has_sealed_tag;
 /// assert!(has_sealed_tag(&[vec!["sealed".to_string()]]));
 /// assert!(!has_sealed_tag(&[vec!["e".to_string(), "x".to_string()]]));
 /// ```
@@ -277,12 +277,12 @@ pub fn has_sealed_tag(tags: &[Vec<String>]) -> bool {
 /// The channel a kind-42 event belongs to: the value of the first `e` tag
 /// marked `root`, or else the first `e` tag.
 ///
-/// This prefers the root marker, unlike [`crate::thread::post_root_channel`],
+/// This prefers the root marker, unlike [`nostr_bbs_core::thread::post_root_channel`],
 /// so a reply whose `reply`-marked `e` tag comes before its `root` tag still
 /// maps to the right channel.
 ///
 /// ```
-/// use nostr_bbs_core::sealed::channel_of;
+/// use nostr_bbs_sealed_original::channel_of;
 /// use nostr_bbs_core::NostrEvent;
 /// let ev = NostrEvent {
 ///     id: String::new(), pubkey: String::new(), created_at: 0, kind: 42, sig: String::new(),
@@ -376,7 +376,7 @@ pub fn seal_original(
 ///
 /// ```
 /// use nostr_bbs_core::keys::SecretKey;
-/// use nostr_bbs_core::sealed::{open_sealed, OriginalSealer};
+/// use nostr_bbs_sealed_original::{open_sealed, OriginalSealer};
 /// use nostr_bbs_core::{sign_event_deterministic, UnsignedEvent};
 ///
 /// let author = k256::schnorr::SigningKey::from_bytes(&[0x11u8; 32].into()).unwrap();
@@ -485,7 +485,7 @@ fn check_zone_key(zone: &str, epoch: u32, zone_pk_hex: &str) -> Result<[u8; 32],
     }
     let zone_pk =
         decode_hex32(zone_pk_hex).ok_or(SealError::InvalidZoneKey("zone pubkey must be 64 hex"))?;
-    crate::keys::PublicKey::from_bytes(zone_pk)
+    nostr_bbs_core::keys::PublicKey::from_bytes(zone_pk)
         .map_err(|_| SealError::InvalidZoneKey("zone pubkey is not on the curve"))?;
     Ok(zone_pk)
 }
@@ -579,7 +579,7 @@ pub fn open_sealed(outer: &NostrEvent, zone_sk: &[u8; 32]) -> Result<NostrEvent,
 /// ```
 /// use nostr_bbs_core::keys::SecretKey;
 /// use nostr_bbs_core::nip44::conversation_key;
-/// use nostr_bbs_core::sealed::{open_sealed, open_sealed_with_conversation_key, seal_original, SealError};
+/// use nostr_bbs_sealed_original::{open_sealed, open_sealed_with_conversation_key, seal_original, SealError};
 /// use nostr_bbs_core::{sign_event_deterministic, UnsignedEvent};
 ///
 /// let author = k256::schnorr::SigningKey::from_bytes(&[0x11u8; 32].into()).unwrap();
@@ -922,7 +922,7 @@ mod tests {
     fn opening_with_a_conversation_key_matches_open_sealed() {
         let zone_sk = *zone().as_bytes();
         let mpk = *migrator().public_key().as_bytes();
-        let ck = crate::nip44::conversation_key(&zone_sk, &mpk).unwrap();
+        let ck = nostr_bbs_core::nip44::conversation_key(&zone_sk, &mpk).unwrap();
         let good = seal_original(&original(), "zone2", 1, &zone_pk_hex(), &migrator()).unwrap();
         assert_eq!(
             serde_json::to_string(&open_sealed_with_conversation_key(&good, &mpk, &ck).unwrap())
@@ -958,7 +958,7 @@ mod tests {
 
         // A key for another author or another zone secret never opens it.
         let other_pk = *key(0x77).public_key().as_bytes();
-        let other = crate::nip44::conversation_key(&zone_sk, &other_pk).unwrap();
+        let other = nostr_bbs_core::nip44::conversation_key(&zone_sk, &other_pk).unwrap();
         assert!(matches!(
             open_sealed_with_conversation_key(&good, &mpk, &other),
             Err(SealError::Decrypt)
@@ -972,7 +972,7 @@ mod tests {
     fn opening_with_a_conversation_key_refuses_a_mismatched_author() {
         let zone_sk = *zone().as_bytes();
         let mpk = *migrator().public_key().as_bytes();
-        let ck = crate::nip44::conversation_key(&zone_sk, &mpk).unwrap();
+        let ck = nostr_bbs_core::nip44::conversation_key(&zone_sk, &mpk).unwrap();
         let good = seal_original(&original(), "zone2", 1, &zone_pk_hex(), &migrator()).unwrap();
         let other_pk = *key(0x77).public_key().as_bytes();
         assert_eq!(
@@ -1631,7 +1631,7 @@ mod tests {
 #[cfg(not(target_arch = "wasm32"))]
 mod proptests {
     use super::*;
-    use crate::keys::generate_keypair;
+    use nostr_bbs_core::keys::generate_keypair;
     use proptest::prelude::*;
 
     proptest! {

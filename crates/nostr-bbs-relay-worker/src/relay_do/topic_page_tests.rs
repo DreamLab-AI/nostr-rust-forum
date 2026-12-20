@@ -363,7 +363,7 @@ fn oracle(channel: &str, keys: &[String], all: &[NostrEvent]) -> Vec<String> {
         .iter()
         .filter(counts)
         .filter(|e| {
-            nostr_bbs_core::sealed::parse_sealed(&e.tags)
+            nostr_bbs_sealed_original::parse_sealed(&e.tags)
                 .is_none_or(|s| !counted.contains(s.inner_id.as_str()))
         })
         .collect();

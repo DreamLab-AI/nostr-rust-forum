@@ -10,8 +10,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use nostr_bbs_core::keys::SecretKey;
-use nostr_bbs_core::sealed::{channel_of, open_sealed, seal_original};
 use nostr_bbs_core::{verify_event, NostrEvent};
+use nostr_bbs_sealed_original::{channel_of, open_sealed, seal_original};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -933,7 +933,7 @@ pub fn first_encryption_refusal(
             let pk = t.get(3)?.to_ascii_lowercase();
             Some((epoch, pk))
         });
-        let ours = nostr_bbs_core::sealed::has_sealed_tag(&ev.tags)
+        let ours = nostr_bbs_sealed_original::has_sealed_tag(&ev.tags)
             && ev.kind == 42
             && ev.pubkey.eq_ignore_ascii_case(ctx.migrator_pk)
             && parsed
@@ -942,7 +942,7 @@ pub fn first_encryption_refusal(
         if ours {
             continue;
         }
-        return Some(if !nostr_bbs_core::sealed::has_sealed_tag(&ev.tags) {
+        return Some(if !nostr_bbs_sealed_original::has_sealed_tag(&ev.tags) {
             format!("the relay holds a live encrypted event of the zone (kind {}): seal against it instead", ev.kind)
         } else {
             "the relay holds a sealed envelope of the zone that is not this sealer's at the current key".into()
@@ -961,7 +961,7 @@ pub fn unanchored_purge_refusal(
     zone_events: &[NostrEvent],
 ) -> Option<String> {
     let anchored = zone_events.iter().any(|ev| {
-        !nostr_bbs_core::sealed::has_sealed_tag(&ev.tags)
+        !nostr_bbs_sealed_original::has_sealed_tag(&ev.tags)
             && !ev.pubkey.eq_ignore_ascii_case(migrator_pk)
             && ev.tags.iter().any(|t| {
                 t.len() >= 4

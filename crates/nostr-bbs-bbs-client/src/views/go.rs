@@ -69,7 +69,7 @@ pub fn resolve_post(
             guess: None,
         };
     };
-    let guess = nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_string);
+    let guess = nostr_bbs_sealed_original::reply_root_of(ev).map(str::to_string);
     let Some(cid) = channel_of(ev).filter(|c| !c.is_empty()) else {
         return Resolution::Pending {
             channel: None,

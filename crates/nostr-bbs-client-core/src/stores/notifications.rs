@@ -1539,11 +1539,11 @@ fn followed_marker(
     // it cannot be judged as a subscribed-topic post until it opens.
     if followed.is_empty()
         || crate::topics::thread::edit_target_of(event).is_some()
-        || nostr_bbs_core::sealed::parse_sealed(&event.tags).is_some()
+        || nostr_bbs_sealed_original::parse_sealed(&event.tags).is_some()
     {
         return None;
     }
-    let root = nostr_bbs_core::sealed::reply_root_of(event)?.to_ascii_lowercase();
+    let root = nostr_bbs_sealed_original::reply_root_of(event)?.to_ascii_lowercase();
     followed.get(&root).copied()
 }
 
