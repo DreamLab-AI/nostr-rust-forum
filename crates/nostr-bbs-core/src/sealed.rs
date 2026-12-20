@@ -528,7 +528,7 @@ fn seal_checked(
 /// The outer event must be kind 42 with a well-formed version-1 `sealed` tag
 /// and a channel `e` tag. Its content is NIP-44-decrypted with
 /// `zone_sk × outer.pubkey` and parsed strictly: exactly the seven NIP-01
-/// fields, with nothing extra or duplicated. Then **all six checks** must
+/// fields, with nothing extra or duplicated. Then **all seven checks** must
 /// pass:
 ///
 /// 1. `inner.kind == 42` ([`SealError::WrongKind`]);
@@ -536,7 +536,12 @@ fn seal_checked(
 /// 3. `inner.id` equals the `sealed` tag's id ([`SealError::IdMismatch`]);
 /// 4. `inner` has no `zk` tag ([`SealError::NestedZoneKey`]);
 /// 5. [`channel_of`] `inner` equals [`channel_of`] `outer` ([`SealError::ChannelMismatch`]);
-/// 6. `inner.created_at == outer.created_at` ([`SealError::CreatedAtMismatch`]).
+/// 6. `inner.created_at == outer.created_at` ([`SealError::CreatedAtMismatch`]);
+/// 7. thread placement and outer shape ([`SealError::ChannelMismatch`]): the
+///    outer carries no `e` tag beyond the channel and an optional topic tag
+///    and no `p` tag; an outer topic tag equals `inner`'s reply root; and a
+///    topic-root marker appears only on a root-shaped `inner`. An envelope
+///    sealed before the topic tag existed (no outer topic) still opens.
 ///
 /// Any error means the envelope is undecryptable. Callers must not fall back
 /// to showing partial data. The outer signature is not verified here; see the
@@ -560,7 +565,7 @@ pub fn open_sealed(outer: &NostrEvent, zone_sk: &[u8; 32]) -> Result<NostrEvent,
 /// keeps the binding even if a caller pairs the wrong cached key.)
 ///
 /// The result is otherwise identical to [`open_sealed`]'s for the same
-/// envelope and key, and **all six checks** run the same way, including the
+/// envelope and key, and **all seven checks** run the same way, including the
 /// inner event's id and BIP-340 signature. As for [`open_sealed`], the outer
 /// signature is not verified here.
 ///
@@ -621,7 +626,7 @@ pub fn open_sealed_with_conversation_key(
 
 /// The shared body of [`open_sealed`] and [`open_sealed_with_conversation_key`]:
 /// outer shape checks, `decrypt(migrator_pk, content)`, strict inner parse,
-/// then the six checks.
+/// then the seven checks.
 fn open_with(
     outer: &NostrEvent,
     decrypt: impl FnOnce(&[u8; 32], &str) -> Result<String, SealError>,
@@ -1092,7 +1097,7 @@ mod tests {
         );
     }
 
-    // ── The six open checks, each failing on its own ────────────────────────
+    // ── The seven open checks, each failing on its own ────────────────────────
 
     #[test]
     fn check1_inner_kind_must_be_42() {
