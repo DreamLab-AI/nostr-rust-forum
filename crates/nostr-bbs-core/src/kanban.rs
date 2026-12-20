@@ -111,6 +111,10 @@ pub enum KanbanError {
     /// Signing the event failed.
     #[error("signing failed: {0}")]
     SigningFailed(String),
+    /// An approval request carries no `d` tag, so a decision has no case to
+    /// bind to.
+    #[error("approval request has no `d` tag (no case to decide)")]
+    RequestWithoutCase,
 }
 
 // -- Helpers --------------------------------------------------------------------
@@ -677,15 +681,24 @@ pub async fn create_card_approval_request_signer(
 /// Build a kanban approval response (kind 31403) deciding request `request`,
 /// using a [`Signer`]. `approve: true` ⇒ content `"approve"`, else `"reject"`
 /// (parsed by [`crate::governance::broker::DecisionOutcome::from_response_content`]).
-/// The relay admits 31403 from admins only; the `e` tag references the request
-/// so the response is not an orphan.
+/// The relay admits 31403 from admins only.
+///
+/// The decision binds to its request as the governance contract's 31403 does
+/// (`contracts/governance/v1/31403-action-response.json`): its `d` is the
+/// request's `d`, which is the case id the request projects under, and its
+/// `e` is the request's event id. With a random `d` the decision named the
+/// right request but joined no case (KF-37). A request without a `d` names no
+/// case and is refused with [`KanbanError::RequestWithoutCase`].
 pub async fn create_card_approval_response_signer(
     signer: &dyn Signer,
     request: &NostrEvent,
     approve: bool,
 ) -> Result<NostrEvent, KanbanError> {
+    let case_id = crate::governance::extract_d_tag(&request.tags)
+        .filter(|d| !d.is_empty())
+        .ok_or(KanbanError::RequestWithoutCase)?;
     let mut tags = vec![
-        vec!["d".to_string(), random_d_tag()],
+        vec!["d".to_string(), case_id.to_string()],
         vec!["e".to_string(), request.id.clone()],
         vec!["k".to_string(), KIND_KANBAN_CARD.to_string()],
     ];
@@ -1463,6 +1476,50 @@ mod tests {
                 .unwrap();
             let decision = parse_approval_decision(&reject).unwrap();
             assert!(!decision.approved);
+        });
+    }
+
+    /// KF-37: a kanban decision binds to its request the way the governance
+    /// contract's 31403 does (`contracts/governance/v1/31403-action-response.json`
+    /// and the manifest's required `d` and `e`): its `d` is the request's `d`
+    /// (the case id) and its `e` is the request's event id.
+    #[test]
+    fn kanban_decision_binds_to_its_request_by_the_governance_contract() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            crate::governance::validate_governance_event(&request).unwrap();
+            let request_d = crate::governance::extract_d_tag(&request.tags).unwrap();
+
+            for approve in [true, false] {
+                let decision = create_card_approval_response_signer(&signer, &request, approve)
+                    .await
+                    .unwrap();
+                crate::governance::validate_governance_event(&decision).unwrap();
+                assert_eq!(
+                    crate::governance::extract_d_tag(&decision.tags),
+                    Some(request_d),
+                    "the decision's d is the request's case id"
+                );
+                assert_eq!(decision_request_link(&decision), Some(request.id.as_str()));
+                assert!(
+                    crate::governance::broker::DecisionOutcome::from_response_content(
+                        &decision.content
+                    )
+                    .is_some()
+                );
+            }
+
+            // A request with no `d` names no case: refuse rather than invent one.
+            let mut no_d = request.clone();
+            no_d.tags.retain(|t| t[0] != "d");
+            assert!(create_card_approval_response_signer(&signer, &no_d, true)
+                .await
+                .is_err());
         });
     }
 

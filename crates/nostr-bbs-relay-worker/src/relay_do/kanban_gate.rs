@@ -1338,21 +1338,13 @@ mod tests {
         nostr_bbs_core::PrfSigner::new(nostr_bbs_core::keys::Keypair { secret, public })
     }
 
-    /// KNOWN BUG (KF-37, docs/security/known-findings.md). This test documents
-    /// today's behaviour and is written to FAIL when someone fixes it.
-    ///
-    /// `create_card_approval_response_signer` gives the 31403 a fresh random `d`,
-    /// `receipts::correlate` uses that `d` as the case id, and the kanban 31402
-    /// projects a case keyed by its OWN `d`. So the decision cites the right
-    /// request but joins no case: every kanban case stays `open`, no decision
-    /// reaches `broker_decisions`, and the receipt stops at `projection-failed`
-    /// ("request case has not projected; retry after request").
-    ///
-    /// The fix is a wire change (the 31403 must carry the request's `d`) and
-    /// needs its own ADR. When it lands, delete this test and replace it with
-    /// one asserting the join.
+    /// KF-37 (fixed): a kanban 31403 carries its request's `d`, as the
+    /// governance contract's 31403 does, so `receipts::correlate` names the
+    /// case the kanban 31402 projected and the decision projects onto it.
+    /// Before the fix the decision had a random `d`, joined no case, and the
+    /// receipt stopped at `projection-failed`.
     #[test]
-    fn known_bug_kf37_kanban_decision_never_joins_the_request_case() {
+    fn kf37_kanban_decision_joins_the_request_case() {
         use super::super::nip_handlers::{plan_action_response, CASE_UPSERT_SQL};
         use super::super::receipts::test_support::governance_db;
 
@@ -1435,7 +1427,7 @@ mod tests {
         );
         assert_eq!(open_cases, vec![request_d.clone()], "the 31402 projects");
 
-        // The client-shaped 31403 cites the request but carries a random `d`.
+        // The client-shaped 31403 cites the request and carries its `d`.
         let response = block_on(nostr_bbs_core::create_card_approval_response_signer(
             &admin, &request, true,
         ))
@@ -1446,37 +1438,38 @@ mod tests {
             Some(request.id.as_str()),
             "the decision names the right request"
         );
-        // BUG: the case id is the 31403's own random `d`, not the request's.
-        assert_ne!(
-            corr.case_id, request_d,
-            "KF-37: decision does not join its case"
-        );
+        assert_eq!(corr.case_id, request_d, "the decision joins its case");
         let joined = rows(
             &conn,
-            "SELECT id FROM broker_cases WHERE id = ?1",
+            "SELECT nostr_event_id FROM broker_cases WHERE id = ?1",
             &[&corr.case_id],
         );
-        assert!(joined.is_empty(), "KF-37: no case row for the decision");
+        assert_eq!(
+            joined,
+            vec![request.id.clone()],
+            "the case row is the request's"
+        );
 
-        // So the projection plans against no case and refuses.
-        let err = plan_action_response(
+        // So the projection plans against that case and decides it.
+        let case_row = super::super::nip_handlers::BrokerCaseRow {
+            category: "manual_submission".into(),
+            state: "open".into(),
+            effective_tier: Some("medium".into()),
+            nostr_event_id: Some(request.id.clone()),
+            created_by: request.pubkey.clone(),
+            from_share_state: None,
+            to_share_state: None,
+        };
+        let projection = plan_action_response(
             &corr.case_id,
-            None,
+            Some(&case_row),
             &response.id,
             &response.content,
             &response.pubkey,
             None,
             response.created_at,
         )
-        .unwrap_err();
-        assert!(
-            format!("{err:?}").contains("request case has not projected"),
-            "KF-37: {err:?}"
-        );
-        // And the request's case is still open, with no decision recorded.
-        assert_eq!(
-            rows(&conn, "SELECT decision_id FROM broker_decisions", &[]),
-            Vec::<String>::new()
-        );
+        .expect("a kanban approval projects onto its case");
+        assert_eq!(projection.outcome, "approve");
     }
 }
