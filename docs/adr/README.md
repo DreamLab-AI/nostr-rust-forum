@@ -28,7 +28,7 @@ governing document **in the same change**, and regenerate this index
 
 The [historical closeout map](../adr-history-closeout.md) resolves each frozen record to its current governing surface and remaining acceptance work. [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) is a proposed governance receipt contract; its presence in this index does not ratify it.
 
-_44 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
+_49 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 
 | ID | Title | Date | Decision | Impl | Activation | Supersedes | Superseded by | Owner | Repo |
 |----|-------|------|----------|------|------------|------------|---------------|-------|------|
@@ -74,5 +74,10 @@ _44 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 | [ADR-2042](ADR-2042-group-money-tables-settle-one-transfer-per-debt.md) | Deal group no-limit tables for the chain asset, the house holding no seat, each debt settled by its own tagged transfer | 2026-12-02 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
 | [ADR-2043](ADR-2043-the-3d-table-seats-a-group-of-three-to-six.md) | The 3D table seats a group of three to six round the rail | 2026-12-02 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
 | [ADR-2044](ADR-2044-emoji-catalogue-is-fetched-on-demand-not-compiled-in.md) | The emoji catalogue is fetched on demand, not compiled into the WASM | 2026-12-04 | accepted | complete | staged | — | — | jjohare | nostr-rust-forum |
-| [ADR-2045](ADR-2045-stratum-node-replaces-native-pod-tier.md) | Private member storage on a Stratum node replaces the native pod tier | 2026-12-09 | proposed | partial | inactive | — | — | jjohare | nostr-rust-forum |
+| [ADR-2045](ADR-2045-stratum-node-replaces-native-pod-tier.md) | Private member storage on a Stratum node replaces the native pod tier | 2026-12-09 | proposed | complete | staged | — | — | jjohare | nostr-rust-forum |
 | [ADR-2046](ADR-2046-share-the-terminal-look-and-browser-auth-with-stratum.md) | Gated cross-federation Stratum BBS terminal, client-side voice, and graphical telemetry in the forum PWA | 2026-12-19 | accepted | complete | staged | — | — | jjohare | nostr-rust-forum |
+| [ADR-2047](ADR-2047-sealed-per-zone-search-replaces-server-search-on-encrypted-zones.md) | Sealed per-zone search on the member's device replaces server search on encrypted zones | 2026-12-20 | proposed | partial | staged | — | — | jjohare | nostr-rust-forum |
+| [ADR-2048](ADR-2048-bulk-import-from-keybase-and-the-offline-zone-sealer.md) | Bulk import from Keybase runs offline and seals encrypted zones before upload | 2026-12-20 | proposed | complete | staged | — | — | jjohare | nostr-rust-forum |
+| [ADR-2049](ADR-2049-link-previews-for-unlisted-sites-come-from-a-vps-fetcher-over-nip59.md) | Link previews for unlisted sites come from an isolated VPS fetcher reached over NIP-59 | 2026-12-20 | proposed | complete | staged | — | — | jjohare | nostr-rust-forum |
+| [ADR-2050](ADR-2050-a-retired-relay-refuses-every-write-and-stays-readable.md) | A retired relay refuses every write with a clear reason and stays readable | 2026-12-20 | proposed | partial | staged | — | — | jjohare | nostr-rust-forum |
+| [ADR-2051](ADR-2051-zone-key-grants-follow-issuer-receipts-and-admin-keys-are-grouped-privately.md) | Zone-key grants follow the issuing admin's invite receipts, and admins group a member's keys privately | 2026-12-20 | proposed | complete | staged | — | — | jjohare | nostr-rust-forum |

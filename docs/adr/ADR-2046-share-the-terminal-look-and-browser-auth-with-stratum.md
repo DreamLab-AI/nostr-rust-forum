@@ -7,13 +7,13 @@ implementation_status: complete
 activation_status: staged
 supersedes: []
 superseded_by: []
-verified_commit: "3f3441ae (origin/main base)"
+verified_commit: "3537801d (worktree HEAD on fix/estate-audit-2026-12-20, three commits past 9b551c1d; read from source on 20 December 2026, nothing built or run). 3f3441ae was the base of the original verification"
 owner: jjohare
 review_trigger: any change to Stratum node.session_browser_origins, OSC 7701 verbs, or client-core stratum auth/session transport
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
 evidence_class: source+test
-acceptance_boundary: Native unit and integration tests across nostr-bbs-config, nostr-bbs-client-core, nostr-bbs-forum-client, and nostr-bbs-bbs-client establish config validation, forum-env projection, delegation gating (default_delegated_pubkeys, stratum-mesh cohort, revocation, and global toggle), VT100/Braille/OSC 7701 parsing, voice draft sanitisation and confirmation, and route round-trips; wasm32 builds establish both browser clients compile against stratum-node-core and stratum-animation 0.1.0-alpha.30. They do not establish live end-to-end WebSocket attach against upgraded physical Stratum hosts or real-device iOS/Android Web Speech behaviour; activation_status stays staged until physical Stratum nodes run alpha.30 with node.session_browser_origins enabled and a live mobile session is verified.
+acceptance_boundary: Native unit and integration tests across nostr-bbs-config, nostr-bbs-client-core, nostr-bbs-forum-client (including the delegated native panel's access and D30 window-strip state machines) and nostr-bbs-bbs-client establish config validation, forum-env projection, delegation gating (default_delegated_pubkeys, stratum-mesh cohort, revocation, and the global toggle in the browser that holds it), VT100/Braille/OSC 7701 parsing in the BBS, voice draft sanitisation and confirmation, route round-trips and the D30 window_list and window_switch client transitions against a synthetic socket; wasm32 builds establish both browser clients compile against stratum-node-core and stratum-animation 0.1.0-alpha.30. They do not establish live end-to-end WebSocket attach against upgraded physical Stratum hosts, any D30 runner or controller answering window_list (alpha.30 nodes ignore it), real-device iOS/Android Web Speech behaviour, or that the master toggle reaches members other than the admin's own browser; activation_status stays staged until physical Stratum nodes run alpha.30 with node.session_browser_origins enabled and a live mobile session is verified.
 ---
 
 # ADR-2046 — Gated cross-federation Stratum BBS terminal, client-side voice, and graphical telemetry in the forum PWA
@@ -38,3 +38,34 @@ Stratum D28 defines browser-origin interactive workspace sessions (`node.session
 - Every Stratum node in the federated mesh (including slim VPS nodes without GPU speech sidecars) becomes voice-controllable and inspectable from one mobile PWA once the operator lists the forum origin in `node.session_browser_origins`.
 - Pod-only `node.browser_origins` and FT78 stay intact on Stratum nodes that do not opt into browser sessions.
 - No D1 migration or relay-worker redeploy is required for per-user admin checkbox delegation.
+
+## Amendment, 20 December 2026
+
+Dated note; the decision text above is unchanged except for the two in-place edits of 20 December that its commits
+`8abebb11` and `d9587397` made to Decisions 1, 2 and 5, and which are recorded here rather than rewritten. The record is
+read against `3537801d` (three commits past `9b551c1d`); nothing was built or run for this note. `decision_status`,
+`implementation_status` and `activation_status` are unchanged.
+
+- **The design is no longer one shared workspace in both clients.** The title ("... in the forum PWA") and the Context
+  describe the original design. Decision 1 now says the canvas terminal, voice and telemetry are BBS-only
+  (`StratumMeshWorkspace` at `#/stratum`, `crates/nostr-bbs-bbs-client/src/app.rs:395`), and that the main forum mounts its
+  own native panel at `/stratum` (`crates/nostr-bbs-forum-client/src/app.rs:1113`, `workspace_panel/mod.rs`,
+  `workspace_panel/browser.rs`). The panel renders selectable text and drops OSC events (`docs/stratum-web-design.md`).
+  The `title` header field was not renamed, because record ids and titles stay; a reader should take it as the original
+  scope.
+- **Forum navigation.** The desktop and mobile links show only when the member is delegated and at least one mesh node is
+  configured (`app.rs:1228-1235`; links at `:1361` and `:1492`). Delegation is decided in one place,
+  `crates/nostr-bbs-client-core/src/stores/zone_access.rs:185-196`.
+- **D30 window snapshots (`daff226c`).** After a session opens, the forum panel sends one `window_list` control and shows
+  a window strip only from an authoritative non-empty reply; a switch asks for confirmation, freezes input, sends
+  `window_switch` and waits for the matching `window_switched` marker before resuming
+  (`workspace_panel/windows.rs`, wired in `workspace_panel/browser.rs:414-480`; design in `docs/stratum-web-design.md`,
+  "Optional D30 window strip"). A legacy node that ignores the probe leaves the panel without tabs. The BBS has no window
+  strip. Live acceptance needs a Stratum runner and controller that implement D30, which this repository does not show.
+- **Corrected header fields.** `verified_commit` and `acceptance_boundary` now describe the delegated panel and the D30
+  strip and name what the evidence still leaves out. `evidence_class` is unchanged.
+- **Known limit, from the audit of 20 December.** The master toggle `stratum_federation_enabled` defaults to `true` and is
+  read from `localStorage` (`zone_access.rs:221-235`); it is fetched from `/api/settings` only on the admin Settings page
+  (`crates/nostr-bbs-forum-client/src/admin/settings.rs:268-285`). Switching it off therefore does not hide the
+  interface from other members. Authority is not breached, because each node checks the signed request, origin and
+  membership. The Consequences already say not to rely on the preference for revocation.
