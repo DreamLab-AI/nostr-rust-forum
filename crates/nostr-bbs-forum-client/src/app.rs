@@ -1110,6 +1110,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/governance") view=MemberGatedGovernance />
                     <Route path=path!("/governance/admin") view=AdminGatedGovernance />
                     <Route path=path!("/pod") view=AuthGatedPod />
+                    <Route path=path!("/stratum") view=AuthGatedWorkspace />
                     <Route path=path!("/wallet") view=AuthGatedWallet />
                     // Practice poker table: renders a notice unless POKER, the
                     // wallet and the member's own preference are all on.
@@ -1226,6 +1227,12 @@ fn Layout(children: Children) -> impl IntoView {
     };
 
     let zone_access = crate::stores::zone_access::use_zone_access();
+    let mesh_visible = Memo::new(move |_| {
+        is_authed.get()
+            && zone_access.loaded.get()
+            && zone_access.can_access_stratum_mesh(pubkey.get().as_deref())
+            && !crate::stratum::mesh::configured_mesh_nodes().is_empty()
+    });
 
     // The header carries no "Forums" item any more (issue #42): the brand
     // wordmark links to "/", which now lands authed members straight on their
@@ -1350,6 +1357,12 @@ fn Layout(children: Children) -> impl IntoView {
                                 {pod_icon()}
                                 <span class=NAV_LABEL_CLASS>"Pod"</span>
                             </A>
+                            {move || mesh_visible.get().then(|| view! {
+                                <A href=base_href("/stratum") attr:class=nav_link_class("/stratum")>
+                                    {workspace_icon()}
+                                    <span class=NAV_LABEL_CLASS>"Stratum"</span>
+                                </A>
+                            })}
                             // Member wallet (ADR-2015): only where the deployment
                             // switched it on, so other instances' nav is unchanged.
                             {crate::wallet::enabled().then(|| view! {
@@ -1475,6 +1488,12 @@ fn Layout(children: Children) -> impl IntoView {
                                 {pod_icon()}
                                 "Pod"
                             </A>
+                            {move || mesh_visible.get().then(|| view! {
+                                <A href=base_href("/stratum") attr:class=mobile_link_class("/stratum") on:click=close_mobile>
+                                    {workspace_icon()}
+                                    "Stratum"
+                                </A>
+                            })}
                             {crate::wallet::enabled().then(|| view! {
                                 <A href=base_href("/wallet") attr:class=mobile_link_class("/wallet") on:click=close_mobile>
                                     {wallet_icon()}
@@ -1535,7 +1554,10 @@ fn Layout(children: Children) -> impl IntoView {
             <ToastContainer />
             // Subscribed topics: a fixed column (desktop) or drawer (mobile),
             // overlaying the page so it never moves it; nothing signed out.
-            <crate::components::subscriptions_panel::SubscriptionsPanel />
+            // A workspace needs the entire terminal width. pathname() strips FORUM_BASE.
+            <Show when=move || pathname().trim_end_matches('/') != "/stratum">
+                <crate::components::subscriptions_panel::SubscriptionsPanel />
+            </Show>
             <GlobalSearch />
             <MobileBottomNav />
             <BookmarksModal is_open=bookmarks_open />
@@ -1743,6 +1765,12 @@ auth_gated!(AuthGatedSection, SectionPage);
 auth_gated!(AuthGatedThread, ThreadPage);
 auth_gated!(AuthGatedEvents, EventsPage);
 auth_gated!(AuthGatedProfile, ProfilePage);
+#[cfg(target_arch = "wasm32")]
+use crate::workspace_panel::browser::Workspace;
+#[cfg(not(target_arch = "wasm32"))]
+#[component]
+fn Workspace() -> impl IntoView {}
+auth_gated!(AuthGatedWorkspace, Workspace);
 auth_gated!(AuthGatedSettings, SettingsPage);
 auth_gated!(AuthGatedPod, PodBrowserPage);
 auth_gated!(AuthGatedWallet, WalletPage);
@@ -1866,6 +1894,14 @@ fn AdminGatedGovernance() -> impl IntoView {
                 </Show>
             </Show>
         </Show>
+    }
+}
+
+fn workspace_icon() -> impl IntoView {
+    view! {
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="m3 5 5 5-5 5M10 15h7"/>
+        </svg>
     }
 }
 

@@ -6,6 +6,8 @@ mod alloc_stats;
 mod app;
 mod components;
 mod pages;
+#[cfg(any(target_arch = "wasm32", test))]
+mod workspace_panel;
 
 pub(crate) use nostr_bbs_client_core::{
     auth, dm, poker, relay, stores, stratum, topics, utils, wallet, zone_crypto,
