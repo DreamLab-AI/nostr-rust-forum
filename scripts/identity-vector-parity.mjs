@@ -8,36 +8,28 @@
  * and re-derives every vector with Node's built-in `crypto`. No npm
  * dependencies. Node 22.
  *
- * ── Imported, or mirrored? ──────────────────────────────────────────────────
+ * ── Why a second implementation ─────────────────────────────────────────────
  *
- * MIRRORED, deliberately. The agentbox derivation lives in three call sites:
+ * This is an independent re-implementation of `derive_subkey` on Node's own
+ * `crypto`, so the fixture is checked by two unrelated HMAC stacks (Rust
+ * `hmac`/`sha2` and OpenSSL through Node). Any consumer in another language
+ * can vendor the fixture and run the same construction.
  *
- *   config/hooks/nostr-live-mirror.cjs  :: deriveChildKey()
- *   config/nostr-gateway/nostr-send.cjs :: loadIdentity()  (child mode)
- *   config/nostr-gateway/gateway.cjs    :: gateway-mode key (non-identity-port branch)
- *
- * None of them export the derivation. `nostr-live-mirror.cjs` exports only
- * `composeBody`/`mintActivityUrn`/`activityScopePubkey`/`bodyForEvent`/
- * `MAX_BODY_CHARS`; `nostr-send.cjs` and `gateway.cjs` are self-executing
- * entrypoints (they call `process.exit()` / bind a socket at require time), so
- * requiring them from a test harness is not safe. All three also gate the
- * derivation behind environment variables and a `nostr-tools` dependency that
- * does not exist in this repository.
- *
- * So this script re-executes the identical construction — a single raw
- * `crypto.createHmac('sha256', rootBytes).update(tag).digest()` — and, to stop
- * that mirror silently drifting, it PINS the agentbox sources: it reads each
- * file from the read-only agentbox checkout, records its SHA-256, and asserts
- * that the exact HMAC expression is still present. If agentbox changes its
- * derivation, this runner fails rather than quietly passing against a stale
- * copy of the algorithm.
+ * Until 20 December 2026 this runner also pinned the Agentbox JavaScript call
+ * sites that mirrored the derivation (`nostr-live-mirror.cjs`,
+ * `nostr-send.cjs`, `gateway.cjs`) by checking out the Agentbox repository in
+ * CI. Agentbox is retired as the agent runtime and its repository is private,
+ * so that checkout failed every run; Stratum, its replacement, does not use
+ * this derivation. The pinning step was removed with the checkout. What was
+ * lost: CI no longer notices if Agentbox's private copy of the construction
+ * drifts.
  *
  * ── The construction ────────────────────────────────────────────────────────
  *
  *   child_sk = HMAC-SHA-256(key = root's 32 secret bytes, msg = utf8(tag))
  *
- * Deliberately NOT HKDF. Do not "upgrade" it: Rust `derive_subkey` and the
- * agentbox JS must agree byte for byte.
+ * Deliberately NOT HKDF. Do not "upgrade" it: device keys already derived
+ * with Rust `derive_subkey` depend on these exact bytes.
  *
  * Exit code 0 on full parity, 1 on any mismatch or structural problem.
  * Prints a machine-readable JSON summary on stdout.
@@ -60,44 +52,13 @@ const SECP256K1_ORDER =
   0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const SECP256K1_ORDER_HEX = SECP256K1_ORDER.toString(16);
 
-/**
- * The agentbox JavaScript sources this mirror is pinned to. `AGENTBOX_ROOT`
- * overrides the default checkout location; when the checkout is absent the
- * pinning step is reported as `skipped` (and the parity vectors still run),
- * but a PRESENT file whose construction no longer matches is a hard failure.
- */
-const AGENTBOX_ROOT = process.env.AGENTBOX_ROOT || '/home/devuser/workspace/project/agentbox';
-const AGENTBOX_SOURCES = [
-  {
-    file: 'config/hooks/nostr-live-mirror.cjs',
-    symbol: 'deriveChildKey',
-    // Must appear verbatim in the source.
-    expression: "crypto.createHmac('sha256', Buffer.from(hex, 'hex')).update(tag).digest()",
-  },
-  {
-    file: 'config/nostr-gateway/nostr-send.cjs',
-    symbol: 'loadIdentity',
-    expression: "crypto.createHmac('sha256', Buffer.from(hex, 'hex')).update(tag).digest()",
-  },
-  {
-    file: 'config/nostr-gateway/gateway.cjs',
-    symbol: 'gateway-mode key (non-identity-port branch)',
-    // agentbox 31c16af renamed OP_HEX to operatorHex; the construction is unchanged.
-    expression: "crypto.createHmac('sha256', Buffer.from(operatorHex, 'hex')).update(",
-  },
-];
-
-// ── The mirrored agentbox derivation ────────────────────────────────────────
+// ── The derivation ──────────────────────────────────────────────────────────
 
 /**
- * Byte-for-byte mirror of the agentbox derivation.
+ * Independent implementation of Rust `derive_subkey`.
  *
- * agentbox writes it as:
- *   crypto.createHmac('sha256', Buffer.from(hex, 'hex')).update(tag).digest()
- *
- * `update(tag)` with no encoding argument defaults to UTF-8 for a string, which
- * is what Rust's `tag.as_bytes()` produces; `'utf8'` is passed explicitly here
- * so the encoding is not left to a default.
+ * The tag is hashed as UTF-8, which is what Rust's `tag.as_bytes()` produces;
+ * `'utf8'` is passed explicitly so the encoding is not left to a default.
  *
  * @param {Buffer} rootBytes 32 raw secret-key bytes
  * @param {string} tag purpose tag
@@ -188,45 +149,7 @@ if (!Array.isArray(fixture.vectors) || !Array.isArray(fixture.invalid)) {
   });
 }
 
-// ── 2. Pin the agentbox sources this mirror re-executes ─────────────────────
-
-const agentboxSources = [];
-for (const src of AGENTBOX_SOURCES) {
-  const abs = path.join(AGENTBOX_ROOT, src.file);
-  let text;
-  try {
-    text = fs.readFileSync(abs, 'utf8');
-  } catch {
-    agentboxSources.push({ file: src.file, path: abs, status: 'absent', sha256: null, symbol: src.symbol });
-    check(`agentbox.${src.file}.present`, true, 'checkout absent — pinning skipped, parity vectors still run');
-    continue;
-  }
-  const sha256 = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
-  const matches = text.includes(src.expression);
-  agentboxSources.push({
-    file: src.file,
-    path: abs,
-    status: 'present',
-    sha256,
-    symbol: src.symbol,
-    construction_verified: matches,
-  });
-  check(
-    `agentbox.${src.file}.construction_pinned`,
-    matches,
-    matches
-      ? `${src.symbol}: raw HMAC-SHA-256 construction present`
-      : `${src.symbol}: expected expression not found — agentbox derivation may have changed: ${src.expression}`,
-  );
-  // Guard against a silent switch to HKDF on the agentbox side.
-  check(
-    `agentbox.${src.file}.no_hkdf`,
-    !/hkdf/i.test(text),
-    'agentbox source mentions HKDF — ADR-2003 forbids that construction for subkey derivation',
-  );
-}
-
-// ── 3. Execute every vector ─────────────────────────────────────────────────
+// ── 2. Execute every vector ─────────────────────────────────────────────────
 
 let vectorsPassed = 0;
 const vectorResults = [];
@@ -260,7 +183,7 @@ for (const vector of fixture.vectors) {
     const expected = vector.expected_child_secret_hex;
 
     if (actual !== expected) {
-      throw new Error(`MISMATCH: expected ${expected}, agentbox JS construction produced ${actual}`);
+      throw new Error(`MISMATCH: expected ${expected}, the JS construction produced ${actual}`);
     }
     if (!isValidScalar(child)) {
       throw new Error(`derived child ${actual} is not a valid secp256k1 scalar`);
@@ -283,7 +206,7 @@ for (const vector of fixture.vectors) {
 
 check('vectors.all_passed', vectorsPassed === fixture.vectors.length, `${vectorsPassed}/${fixture.vectors.length}`);
 
-// ── 4. Rotation must actually rotate ────────────────────────────────────────
+// ── 3. Rotation must actually rotate ────────────────────────────────────────
 
 const byId = new Map(fixture.vectors.map((v) => [v.id, v]));
 for (const [v1Id, v2Id] of [
@@ -307,7 +230,7 @@ for (const [v1Id, v2Id] of [
   );
 }
 
-// ── 5. Invalid roots must be rejected ───────────────────────────────────────
+// ── 4. Invalid roots must be rejected ───────────────────────────────────────
 
 let invalidRejected = 0;
 const invalidResults = [];
@@ -333,7 +256,7 @@ for (const entry of fixture.invalid) {
 }
 check('invalid.all_rejected', invalidRejected === fixture.invalid.length, `${invalidRejected}/${fixture.invalid.length}`);
 
-// ── 6. Prove the construction is not HKDF ───────────────────────────────────
+// ── 5. Prove the construction is not HKDF ───────────────────────────────────
 
 {
   const root = Buffer.alloc(32, 0x01);
@@ -366,13 +289,7 @@ const summary = {
   fixture_algorithm_id: fixture.algorithm_id,
   fixture_sha256: fixtureSha256,
   node_version: process.version,
-  js_source: 'mirrored',
-  js_source_reason:
-    'The agentbox derivation is not exported by any of its call sites and two of the three ' +
-    'files self-execute at require time; the construction is re-executed here verbatim and ' +
-    'the agentbox sources are pinned by sha256 plus an exact-expression check.',
-  agentbox_root: AGENTBOX_ROOT,
-  agentbox_sources: agentboxSources,
+  js_source: 'independent',
   vectors_total: fixture.vectors.length,
   vectors_passed: vectorsPassed,
   invalid_total: fixture.invalid.length,
