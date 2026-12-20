@@ -789,8 +789,10 @@ impl AuthStore {
     /// - **Local key / passkey**: Uses the in-memory privkey (sync, wrapped in async).
     /// - **NIP-07**: Delegates to `window.nostr.signEvent()` (truly async).
     pub async fn sign_event_async(&self, event: UnsignedEvent) -> Result<NostrEvent, String> {
-        if self.state.get_untracked().is_nip07 {
-            nip07::nip07_sign_event(&event).await
+        let state = self.state.get_untracked();
+        if state.is_nip07 {
+            let session = state.pubkey.unwrap_or_default();
+            nip07::nip07_sign_event(&event, &session).await
         } else {
             self.sign_event(event)
         }
