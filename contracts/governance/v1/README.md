@@ -51,10 +51,15 @@ workspace), so a `-p` build and a `--workspace` build disagreed.
 
 ## Who consumes it
 
-Consumers that cannot link the Rust crate copy this directory verbatim. agentbox
-(JavaScript) loads `manifest.json` through `management-api/lib/governance-contract.js`
-and checks what it produces against these examples. Rust consumers such as
-VisionClaw should depend on `nostr-bbs-core` directly instead.
+Consumers that cannot link the Rust crate copy this directory verbatim. The
+agent runtime that used to do so, agentbox (JavaScript, via
+`management-api/lib/governance-contract.js`), is retired, and nothing in the
+committed Stratum code loads this directory yet. Stratum's design documents
+(`docs/design/knowledge-and-history.md` in the Stratum repository) say it will
+consume v1 and pin `patch_digest` and `base_revision` inside the signed 31402
+`fields`; treat that as planned, not built. Rust consumers such as VisionClaw
+(`Cargo.toml` depends on `nostr-bbs-core`) and Stratum's `vault` crate depend on
+`nostr-bbs-core` directly instead and need no copy.
 
 ## Regenerating
 
