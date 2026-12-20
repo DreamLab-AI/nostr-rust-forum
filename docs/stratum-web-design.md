@@ -14,11 +14,13 @@ The measured terminal has a selectable text transcript, independent scrollback a
 
 The desktop avatar receives one connection boolean. Capybara mode and its celebration are local choices. Reduced motion uses a static image. Graphics failure leaves terminal controls usable. Voice capture and speech controls belong to a separate client handoff.
 
-## Window targeting contract for a future server revision
+## Optional D30 window strip
 
-The current stream carries PTY data and supports resize. No window list or switch is implied. Keep the session label until an authorized server advertises structured window support. Bind a snapshot and monotonically increasing revision to an attachment generation. Give each window an opaque server identifier and a display label, plus a single active identifier. Never derive targets from terminal text, labels, or numeric position.
+After the session opens, the client sends one `window_list` text control. Alpha.30 ignores the probe. Without an authoritative non-empty reply there are no tabs. PTY data remains binary and has no control authority. The client accepts at most 128 distinct tmux IDs, one active view and names of at most 96 characters. Names are display text. The UTC timestamps show the last reported window activity, with no inference about running jobs. Refresh requests another snapshot.
 
-Submit only an identifier and expected revision over the negotiated control channel. The node must check current membership and that the window still belongs to this attachment. Suspend input during selection, wait for authoritative acknowledgment, then render the confirmed active tab. Reject stale input after a focus change, detach or reconnect. Keep shell commands out of the protocol.
+Selecting another window asks for confirmation using its name and opaque ID. Cancellation sends nothing. Confirmation drops the draft, freezes the composer and sends `window_switch`. The runner validates the named window and opens a private linked view. The panel waits for `window_switched` with the expected ID, resets its VT parser and sends the new nonce in `window_resume`. A mismatched marker, timeout or disconnect clears private state and requires another attach. A new snapshot is required before another switch. No terminal text, shell command or global tmux selection drives navigation.
+
+Verify the strip with legacy silence, a valid 15-window response, stale IDs, cancellation, mismatched acknowledgment, private target closure and a second attached client. A synthetic socket establishes client behavior only. Live private-view acceptance requires a D30 runner and controller.
 
 ## Release checks
 

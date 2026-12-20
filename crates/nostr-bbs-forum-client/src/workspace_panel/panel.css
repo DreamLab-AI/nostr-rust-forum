@@ -66,3 +66,11 @@
   .workspace-screen {padding:.4rem}
   .workspace-panel:focus-within {height:calc(var(--viewport) - 5rem)}
 }
+.workspace-view { display:flex; flex-direction:column; min-width:0; min-height:0 }
+.workspace-view .workspace-screen {flex:1; min-height:0}
+.workspace-tabs {display:flex; gap:.3rem; overflow-x:auto; white-space:nowrap; padding:.3rem; align-items:center}
+.workspace-tabs button {flex:none; max-width:18rem; overflow:hidden; text-overflow:ellipsis}
+.workspace-tabs button[aria-current=true] {background:#96e7db;color:#092138;opacity:1}
+.workspace-tabs [role=status] {position:sticky;left:0;background:#101e30;padding:.5rem;max-width:32%;overflow:hidden;text-overflow:ellipsis;flex:none}
+.workspace-tabs small {display:block;font-size:.7rem;opacity:.88}
+.workspace-tabs button {line-height:1.25;padding:.3rem .65rem;border-radius:.4rem}
