@@ -96,6 +96,18 @@ pub fn attach_url(node: &MeshNode) -> StratumUrl {
     StratumUrl::from_trusted_raw(node.session_attach_url())
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn attach_failure(error: super::Failure) -> String {
+    use super::Failure;
+    match error {
+        Failure::OriginNotAllowed => "The node responds, but the browser could not read the session response. Ask the operator to check node.session_browser_origins for this site. Storage access is separate.".to_owned(),
+        Failure::Unreachable => "The session node is unreachable. Check your connection.".to_owned(),
+        Failure::TimedOut => "The session request timed out. Try again.".to_owned(),
+        Failure::Redirected => "The node redirected a signed session request. Check the configured node address.".to_owned(),
+        other => other.describe(),
+    }
+}
+
 /// Requests a single-use browser attach ticket from `node` via NIP-98 signed
 /// `POST /api/v1/sessions/attach`.
 #[cfg(target_arch = "wasm32")]
@@ -118,7 +130,7 @@ pub async fn request_attach_ticket(
     let request = StratumRequest::PostJson { body };
     let reply = super::signed_fetch(&stratum_node, signer, &url, &request, Budget::Quick)
         .await
-        .map_err(|f| f.describe())?;
+        .map_err(attach_failure)?;
     if !reply.is_success() {
         let refusal = reply.refusal();
         return Err(if refusal.message.is_empty() {
@@ -181,7 +193,7 @@ pub async fn probe_node_reachability(node: &MeshNode) -> (bool, Option<u32>) {
             let elapsed = (js_sys::Date::now() - start).max(0.0).round() as u32;
             let ok = val
                 .dyn_into::<web_sys::Response>()
-                .map(|r| r.status() >= 200 && r.status() < 500)
+                .map(|r| r.ok())
                 .unwrap_or(false);
             (ok, Some(elapsed))
         }
@@ -191,6 +203,22 @@ pub async fn probe_node_reachability(node: &MeshNode) -> (bool, Option<u32>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distinguish_session_origin_from_signing_and_availability() {
+        use super::super::Failure;
+        let denied = super::attach_failure(Failure::OriginNotAllowed);
+        assert!(denied.contains("session_browser_origins"));
+        assert!(denied.contains("Storage access is separate"));
+        for other in [
+            Failure::Signer("cancelled".into()),
+            Failure::Unreachable,
+            Failure::TimedOut,
+            Failure::Redirected,
+        ] {
+            assert!(!super::attach_failure(other).contains("session_browser_origins"));
+        }
+    }
+
     use super::*;
 
     #[test]

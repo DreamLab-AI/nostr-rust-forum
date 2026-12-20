@@ -703,10 +703,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                     Err(e) => {
                         connecting.set(false);
                         status_line.set("Detached".to_owned());
-                        error_msg.set(Some(format!(
-                            "Attach refused by {} ({e}). Ensure this node runs alpha.30+ with node.session_browser_origins enabled.",
-                            node.alias
-                        )));
+                        error_msg.set(Some(format!("Could not attach to {}. {e}", node.alias)));
                     }
                 }
             });
@@ -723,15 +720,16 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
         let list = nodes_sig.get_untracked();
         if !list.is_empty() {
             active_tab.set(StratumTab::Telemetry);
+            probes.set(vec!["Checking public notices…".to_owned()]);
             #[cfg(target_arch = "wasm32")]
             wasm_bindgen_futures::spawn_local(async move {
                 let mut results = Vec::with_capacity(list.len());
                 for node in list {
                     let (ok, rtt) = crate::stratum::session::probe_node_reachability(&node).await;
                     let result = match (ok, rtt) {
-                        (true, Some(ms)) => format!("{ms} ms"),
-                        (true, None) => "reachable".to_owned(),
-                        (false, _) => "probe failed".to_owned(),
+                        (true, Some(ms)) => format!("notice {ms} ms"),
+                        (true, None) => "notice available".to_owned(),
+                        (false, _) => "notice unavailable".to_owned(),
                     };
                     results.push(format!("{} · {}", node.alias, result));
                     if probes.try_get_untracked().is_none() {
@@ -1240,7 +1238,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
             <Show when=move || active_tab.get() == StratumTab::Telemetry>
                 <div class="space-y-3">
                     <div class="flex items-center justify-between text-xs">
-                        <span>"PROCEDURAL BRAILLE MESH TELEMETRY (stratum-animation)"</span>
+                        <span>"MESH TELEMETRY"</span>
                         <button
                             type="button"
                             class="px-2.5 py-1 rounded border"
@@ -1259,6 +1257,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                         />
                     </div>
                     <div class="text-xs" role="status">
+                        <p>"Probes check public notices only. Attach Live tests session access."</p>
                         {move || probes.get().join("  |  ")}
                     </div>
                     <Show when=move || telemetry_hosts.get().is_empty()>
