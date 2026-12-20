@@ -130,8 +130,9 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current in-tree version is **`1.0.0-beta.23`** (`crates/nostr-bbs-core/Cargo.toml:3`;
-workspace path deps are pinned to `1.0.0-beta.23` in `Cargo.toml:216-219`, re-derived 2026-12-19 at the 1.0.0-beta.23 release).
+current in-tree version is **`1.0.0-beta.24`**, prepared on 2026-12-20 and not yet published
+(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.24` in
+`Cargo.toml:220-223`). The latest published release is `1.0.0-beta.23` (2026-12-19).
 `solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.27` with `default-features =
 false` and `features = ["core"]` (`Cargo.toml:211`; `Cargo.lock` resolves `0.5.0-alpha.27`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
@@ -142,6 +143,27 @@ build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
 > `solid-pod-rs` security release no longer forces a `nostr-bbs-core` republish. No ledger
 > record in `docs/adr/` carries that decision; ADR-2007 still records the exact pin. See the
 > note under invariant 6.
+
+#### Exit criterion for 1.0 (owner decision, 2026-12-20)
+
+The published crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) leave the
+`1.0.0-beta` series for `1.0.0` only when all four of these hold at the commit to be released:
+
+1. **Governance contract v1 is frozen** (`contracts/governance/v1/`): no edit to `v1/` after the
+   freeze (a breaking change goes to a new `v2/`, as the contract's README already requires), and
+   each known consumer of the contract builds against it: Rust consumers through `nostr-bbs-core`,
+   any other through a verbatim copy of `v1/`. The consumers are those named in the contract's
+   README under "Who consumes it".
+2. **The sealed-original envelope is out of the public API.** Met from `1.0.0-beta.24`: it lives in
+   the private crate `nostr-bbs-sealed-original` (`publish = false`) and no published crate exports
+   it.
+3. **CI is green on `main`** (the `CI required` aggregate of `.github/workflows/ci.yml`, and the ADR
+   workflow) for the commit to be released.
+4. **No decision record older than 60 days is still `proposed`**: every record in `docs/adr/` whose
+   `date` is more than 60 days before the release has been accepted, rejected, superseded or
+   withdrawn under the status contract.
+
+Until then every release stays a `1.0.0-beta.N`.
 
 ### Client surfaces
 
