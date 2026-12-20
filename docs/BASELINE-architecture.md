@@ -94,7 +94,11 @@ Pods are served by two tiers (legacy ADR-093, which superseded ADR-089):
 - **CF-Workers tier** (`nostr-bbs-pod-worker`) — pods as R2 prefixes; no
   filesystem, no `tokio::process`, no git. Non-git by design.
 - **agentbox native tier** — the git-capable pod, resolving the git-pods gap that
-  ADR-089 had deferred.
+  ADR-089 had deferred. (Note 2026-12-20: agentbox is retired and the agent runtime is
+  now Stratum; nothing in this repository builds or deploys this tier, so read it as
+  historical. The pod-worker's storage is as stated for the CF-Workers tier: R2 bucket
+  `nostr-bbs-pods` as `PODS`, KV `POD_META`, and D1 `REPLAY_DB` and `RELAY_DB`, per
+  `crates/nostr-bbs-pod-worker/wrangler.toml`.)
 
 ACL is Web Access Control absorbed over `solid_pod_rs::wac`
 (`crates/nostr-bbs-pod-worker/src/acl.rs:1`). The escalation guard
@@ -128,13 +132,13 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
 current in-tree version is **`1.0.0-beta.23`** (`crates/nostr-bbs-core/Cargo.toml:3`;
 workspace path deps are pinned to `1.0.0-beta.23` in `Cargo.toml:216-219`, re-derived 2026-12-19 at the 1.0.0-beta.23 release).
-`solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.24` with `default-features =
-false` and `features = ["core"]` (`Cargo.toml:188`); `Cargo.lock` still fixes what a
+`solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.27` with `default-features =
+false` and `features = ["core"]` (`Cargo.toml:211`; `Cargo.lock` resolves `0.5.0-alpha.27`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
 
 > Note 2026-11-22: this paragraph previously said `solid-pod-rs` was an exact pin at
 > `=0.5.0-alpha.7`. The manifest moved to a caret range under estate register ER-35, an
-> owner decision of 2026-10-18 recorded in the comment at `Cargo.toml:184-187`, so that each
+> owner decision of 2026-10-18 recorded in the comment at `Cargo.toml:207-210`, so that each
 > `solid-pod-rs` security release no longer forces a `nostr-bbs-core` republish. No ledger
 > record in `docs/adr/` carries that decision; ADR-2007 still records the exact pin. See the
 > note under invariant 6.
@@ -194,10 +198,11 @@ bounds them (`nip_handlers.rs:71-77`).
   authority for on-`wasm32` Schnorr.
 - **Kit version drift.** The published-version narrative in legacy ADR-103 and the
   `Cargo.toml` comment ("published to crates.io as 1.0.0-beta.3") is stale — the
-  workspace is on `1.0.0-beta.19` (`crates/nostr-bbs-core/Cargo.toml:3`). Reconcile
+  workspace was on `1.0.0-beta.19` when this was written; it is now `1.0.0-beta.23` (`crates/nostr-bbs-core/Cargo.toml:3`). Reconcile
   the published/registry version before the next release.
   > Note 2026-11-23: the `Cargo.toml` comment no longer names 1.0.0-beta.3; it says core, config, mesh and
   > rate-limit are published together at 1.0.0-beta.20, which crates.io serves as their newest version.
+  > Note 2026-12-20: the comment (`Cargo.toml:214`) now says beta.23, matching the in-tree version.
 - **ADR-109 index/file disagreement.** `docs/adr/README.md:50` lists ADR-109 as
   "implementation pending" while the ADR file header states it shipped in
   `1.0.0-beta.5` (`docs/archive/adr/ADR-109-zone-bound-bbs-pwa-install.md:3`). The file is
@@ -244,9 +249,9 @@ bounds them (`nip_handlers.rs:71-77`).
    author must never be used for the admission decision.
 6. **`solid-pod-rs` stays an exact (`=`) pin** — a caret range would let a resolve
    pull a newer published alpha.
-   > Note 2026-11-22: this invariant does not hold at `fd31193`. `Cargo.toml:188` declares a
-   > caret requirement at `0.5.0-alpha.24`, changed under ER-35 (owner decision 2026-10-18,
-   > `Cargo.toml:184-187`); `Cargo.lock` fixes the resolved version. The invariant and ADR-2007
+   > Note 2026-11-22: this invariant does not hold at `fd31193`. `Cargo.toml:211` declares a
+   > caret requirement at `0.5.0-alpha.27`, changed under ER-35 (owner decision 2026-10-18,
+   > `Cargo.toml:207-210`); `Cargo.lock` fixes the resolved version. The invariant and ADR-2007
    > need a ledger record of that decision before the text is changed.
 7. **A member's kind-5 is accepted only when the relay can vouch for every `e` target**
    (`member_deletion_gate`); a target with no stored row never counts as the signer's own, and a
@@ -352,7 +357,7 @@ zone…", and once it stalls (20 s without progress, 120 s cap, `zone_crypto/gra
 > (off while `GRANT_SWEEP_ENABLED` is on). A wrap left to retry (unanswered admin check,
 > refused NIP-07 decrypt) now holds the backlog open, the 120 s cap runs from the last scope's delivery
 > (`grant_backlog.rs:49`), and wraps are unwrapped newest-queued first, four at a time (`zone_crypto/wrap_queue.rs`).
-> Open limits: KF-31 (the relay answers a failed query as empty) and KF-32 (the page bound).
+> Open limit: KF-32 (the page bound). KF-31 (the relay answering a failed query as empty) is fixed: a failed read now sends no EOSE (`relay_do/nip_handlers.rs:2398-2404`).
 
 > Note 2026-11-23: this paragraph used to end "Open gap: the decision does not wait for zone keys, so an encrypted zone can still
 > show 'Topic Not Found' briefly (KF-23)". Kit PR #98 (`fd31193`) closed that gap; KF-23 is closed with the operator's live check
