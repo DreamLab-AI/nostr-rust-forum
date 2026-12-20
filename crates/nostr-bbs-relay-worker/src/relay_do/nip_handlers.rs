@@ -1891,12 +1891,11 @@ impl NostrRelayDO {
         // ADR-2028 decisions 4 and 6: the `zk` group hint and epoch uniqueness,
         // for the zone the event is bound to (the channel's bound zone for a
         // kind 42, the zone tag for kanban). A `zk` naming any other zone, or an
-        // unscoped channel, claims nothing. WARNING: within the bound zone a
-        // cohort member CAN still first-write-win future epochs (current+1..)
-        // with junk pubkeys and block the owner's later rotations; the claim cap
-        // bounds the blast radius but does not close it. The real fix is an
-        // owner-only epoch binding, the hard pre-flag-on blocker in ADR-2028.
-        // ZONE_GROUPS_ENABLED must stay off until that lands.
+        // unscoped channel, claims nothing. Claims are bound to the owner's
+        // epoch registry (ADR-2040's zone_epoch_registry): a registered epoch
+        // accepts only its registered key, and an epoch above current + 1 is
+        // refused, so a member can neither reserve future epochs nor block a
+        // rotation by squatting the next one.
         if self.zone_groups_enabled()
             && (event.kind == 42 || nostr_bbs_core::is_kanban_kind(event.kind))
         {
@@ -3724,8 +3723,8 @@ impl NostrRelayDO {
         tags: &[Vec<String>],
     ) -> std::result::Result<(), &'static str> {
         use crate::zone_groups::{
-            claim_epoch_key, epoch_verdict, hint_verdict, lookup_epoch_key, zk_claims,
-            REASON_EPOCH_UNAVAILABLE,
+            claim_epoch_key, epoch_verdict, hint_verdict, lookup_epoch_key, lookup_registry_view,
+            registry_verdict, zk_claims, EpochAuthority, REASON_EPOCH_UNAVAILABLE,
         };
         let claims = zk_claims(zone, tags);
         if claims.is_empty() {
@@ -3734,7 +3733,18 @@ impl NostrRelayDO {
         hint_verdict(true, &ZoneConfig::load(&self.env), zone, &claims)?;
         let db = self.env.d1("DB").map_err(|_| REASON_EPOCH_UNAVAILABLE)?;
         let now = auth::js_now_secs();
+        // The owner's registry first: a registered epoch takes only its
+        // registered key, and an unregistered one above current + 1 is refused.
+        let mut first_writer = Vec::with_capacity(claims.len());
         for c in &claims {
+            let view = lookup_registry_view(&db, zone, c.epoch)
+                .await
+                .map_err(|_| REASON_EPOCH_UNAVAILABLE)?;
+            if registry_verdict(&view, c)? == EpochAuthority::FirstWriter {
+                first_writer.push(c);
+            }
+        }
+        for c in &first_writer {
             let ck = format!("{zone}/{}", c.epoch);
             let stored = match self.zone_epoch_cache.get(&ck, now) {
                 Some(s) => Some(s),
@@ -3744,7 +3754,7 @@ impl NostrRelayDO {
             };
             epoch_verdict(stored.as_deref(), &c.pubkey)?;
         }
-        for c in &claims {
+        for c in &first_writer {
             let winner = claim_epoch_key(&db, zone, c.epoch, &c.pubkey, now)
                 .await
                 .map_err(|_| REASON_EPOCH_UNAVAILABLE)?;
