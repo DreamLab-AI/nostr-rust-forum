@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- The delegated Stratum terminal, voice and telemetry now live only in the retro BBS at `#/stratum`. The terminal opens first, follows the BBS palette and displays live output. Switching accounts or nodes clears the session. The main forum retains administration, invitations and private storage.
+
 ## [1.0.0-beta.23] — 2026-12-19
 
 `nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` move together from `1.0.0-beta.22` to

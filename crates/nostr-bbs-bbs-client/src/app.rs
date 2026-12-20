@@ -85,6 +85,15 @@ pub fn App() -> impl IntoView {
     // 2. Mount shared headless client-core providers (order matches forum-client)
     provide_auth();
     provide_zone_access();
+    let access = nostr_bbs_client_core::stores::zone_access::use_zone_access();
+    let authed = use_auth().is_authenticated();
+    let key = use_auth().pubkey();
+    let mesh_access = Memo::new(move |_| {
+        let pk = key.get();
+        let delegated = access.can_access_stratum_mesh(pk.as_deref());
+        MeshAccess::resolve(authed.get(), access.loaded.get(), pk, delegated)
+    });
+    provide_context(mesh_access);
     provide_toasts();
     provide_notification_store();
     provide_name_cache();
@@ -380,22 +389,26 @@ pub fn App() -> impl IntoView {
                     Route::Poker { chain } => view! { <PokerView chain=chain/> }.into_any(),
                     Route::Wallet => view! { <WalletView/> }.into_any(),
                     Route::Pod { path } => view! { <PodView path=path/> }.into_any(),
-                    Route::Stratum => view! {
-                        <Show
-                            when=move || {
-                                let za = nostr_bbs_client_core::stores::zone_access::use_zone_access();
-                                let auth = nostr_bbs_client_core::auth::use_auth();
-                                za.can_access_stratum_mesh(auth.pubkey().get().as_deref())
-                            }
-                            fallback=|| view! {
-                                <div class="bbs-card">
-                                    <p>"Cross-Federation Stratum access requires admin delegation (Admin → Users → Stratum Mesh)."</p>
-                                </div>
-                            }
-                        >
-                            <nostr_bbs_client_core::stratum::ui::StratumMeshWorkspace />
-                        </Show>
-                    }.into_any(),
+                    Route::Stratum => match mesh_access.get() {
+                        MeshAccess::Granted(_) => view! {
+                            <div on:keydown=move |ev| ev.stop_propagation()>
+                                <nostr_bbs_client_core::stratum::ui::StratumMeshWorkspace
+                                    theme=Signal::derive(move || prefs.theme.get().label().to_owned())
+                                />
+                            </div>
+                        }.into_any(),
+                        MeshAccess::Loading => view! {
+                            <p role="status">"Checking Stratum access…"</p>
+                        }.into_any(),
+                        MeshAccess::SignedOut => view! {
+                            <button type="button" class="bbs-btn" on:click=move |_| router.go(Route::Settings)>
+                                "Sign in to access Stratum"
+                            </button>
+                        }.into_any(),
+                        MeshAccess::Denied => view! {
+                            <p role="status">"Stratum is unavailable for this account. Ask an administrator to check mesh access."</p>
+                        }.into_any(),
+                    },
                     Route::Members => view! { <MembersView/> }.into_any(),
                     Route::Profile { pubkey } => view! { <ProfileView pubkey=pubkey/> }.into_any(),
                     Route::Bookmarks => view! { <BookmarksView/> }.into_any(),
@@ -407,5 +420,51 @@ pub fn App() -> impl IntoView {
             </TuiShell>
             <SearchOverlay/>
         </div>
+    }
+}
+
+/// Include the identity in the memo so an account change remounts the workspace
+/// even when both identities are delegated. All navigation uses the same gate.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum MeshAccess {
+    SignedOut,
+    Loading,
+    Denied,
+    Granted(String),
+}
+
+impl MeshAccess {
+    fn resolve(authed: bool, loaded: bool, key: Option<String>, delegated: bool) -> Self {
+        match (authed, loaded, key, delegated) {
+            (false, _, _, _) | (_, _, None, _) => Self::SignedOut,
+            (_, false, _, _) => Self::Loading,
+            (_, _, Some(key), true) => Self::Granted(key),
+            _ => Self::Denied,
+        }
+    }
+
+    pub(crate) fn granted(&self) -> bool {
+        matches!(self, Self::Granted(_))
+    }
+}
+
+pub(crate) fn use_mesh_access() -> Memo<MeshAccess> {
+    expect_context::<Memo<MeshAccess>>()
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use super::MeshAccess;
+
+    #[test]
+    fn only_mount_for_the_current_authenticated_delegated_identity() {
+        let user = || Some("alice".to_owned());
+        assert!(!MeshAccess::resolve(false, true, user(), true).granted());
+        assert!(!MeshAccess::resolve(true, true, None, true).granted());
+        assert!(!MeshAccess::resolve(true, false, user(), true).granted());
+        assert!(!MeshAccess::resolve(true, true, user(), false).granted());
+        let alice = MeshAccess::resolve(true, true, user(), true);
+        assert!(alice.granted());
+        assert!(alice != MeshAccess::resolve(true, true, Some("bob".to_owned()), true));
     }
 }

@@ -151,6 +151,7 @@ impl VoiceEngineState {
     pub fn clear_on_node_switch(&mut self) {
         self.draft.clear();
         self.speech_queue.clear();
+        self.last_spoken = None;
         self.remote_pose = None;
         self.phase = VoicePhase::Idle;
     }
@@ -215,6 +216,7 @@ mod tests {
         v.clear_on_node_switch();
         assert!(v.draft.is_empty());
         assert!(v.speech_queue.is_empty());
+        assert!(v.last_spoken.is_none());
         assert_eq!(v.remote_pose, None);
         assert_eq!(v.effective_pose(false), VoicePose::Sleepy);
         assert_eq!(v.effective_pose(true), VoicePose::Idle);

@@ -220,7 +220,7 @@ impl Route {
             ["pod", rest @ ..] => Route::Pod {
                 path: rest.join("/"),
             },
-            ["stratum"] | ["mesh"] | ["voice"] => Route::Stratum,
+            ["stratum"] | ["mesh"] | ["voice"] | ["telemetry"] => Route::Stratum,
             ["members"] | ["users"] => Route::Members,
             ["profile", pubkey] => Route::Profile {
                 pubkey: (*pubkey).to_string(),
@@ -380,11 +380,11 @@ impl Route {
             Route::Knowledge => "/knowledge".into(),
             Route::Wallet => "/wallet".into(),
             Route::Pod { .. } => "/pod".into(),
-            Route::Stratum => "/stratum".into(),
             Route::Profile { pubkey } => format!("/profile/{pubkey}"),
             Route::Settings => "/settings".into(),
             Route::Poker { .. } => "/table".into(),
-            Route::Landing
+            Route::Stratum
+            | Route::Landing
             | Route::Rebind
             | Route::Games
             | Route::Members
@@ -792,7 +792,12 @@ mod tests {
         assert_eq!(Route::from_hash("#/stratum"), Route::Stratum);
         assert_eq!(Route::from_hash("#/mesh"), Route::Stratum);
         assert_eq!(Route::from_hash("#/voice"), Route::Stratum);
-        assert_eq!(Route::Stratum.forum_path(&[], &[]), "/stratum");
+        assert_eq!(Route::from_hash("#/telemetry"), Route::Stratum);
+    }
+
+    #[test]
+    fn switching_clients_leaves_the_bbs_only_terminal() {
+        assert_eq!(Route::Stratum.forum_path(&[], &[]), "/");
     }
 
     #[test]

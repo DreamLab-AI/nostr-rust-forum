@@ -258,6 +258,7 @@ fn Sidebar() -> impl IntoView {
     let auth = use_auth();
     let channels = use_channel_store();
     let zone_access = use_zone_access();
+    let mesh_access = crate::app::use_mesh_access();
     let dm = use_dm_store();
     let panels = use_panel_registry();
     let notifs = use_notification_store();
@@ -549,7 +550,7 @@ fn Sidebar() -> impl IntoView {
                     <span class="tui-side-glyph">"▤"</span>
                     <span class="tui-side-label">"Solid Pod & Git"</span>
                 </button>
-                <Show when=move || zone_access.can_access_stratum_mesh(auth.pubkey().get().as_deref())>
+                <Show when=move || mesh_access.get().granted()>
                     <button
                         type="button"
                         class="tui-side-item"
@@ -592,6 +593,7 @@ fn Sidebar() -> impl IntoView {
 /// `/` command bar (power-user accelerator).
 #[component]
 fn CommandBar() -> impl IntoView {
+    let mesh_access = crate::app::use_mesh_access();
     let prefs = use_bbs_prefs();
     let router = use_router();
     // Looked up here: `/forum` runs in a handler, which has no reactive owner.
@@ -615,6 +617,9 @@ fn CommandBar() -> impl IntoView {
         text.set(String::new());
         prefs.cmd_open.set(false);
         match parse_slash_command(&raw) {
+            CommandAction::Navigate(Route::Stratum) if !mesh_access.get_untracked().granted() => {
+                toasts.show("Stratum access required".to_owned(), ToastVariant::Warning);
+            }
             CommandAction::Navigate(r) => router.go(r),
             CommandAction::Search(q) => search.open_with(q),
             CommandAction::CycleTheme => prefs.cycle_theme(),
