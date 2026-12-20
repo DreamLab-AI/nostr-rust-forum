@@ -463,7 +463,13 @@ impl Controller {
             return;
         };
         match action {
-            windows::Action::Updated => self.deadline.set_value(None),
+            windows::Action::Updated => {
+                self.deadline.set_value(Some(Timeout::new(1100, move || {
+                    if self.current(epoch) {
+                        self.windows.update(|w| w.cooling = false);
+                    }
+                })));
+            }
             windows::Action::Close => {
                 self.stop("The target could not be verified. Reconnect to continue.")
             }
@@ -512,7 +518,7 @@ fn WindowStrip(c: Controller) -> impl IntoView {
             <div class="workspace-tabs" role="group" aria-label="tmux windows">
                 <span role="status">{status}</span>
                 {tabs}
-                <button type="button" disabled=busy on:click=move |_| c.probe(c.panel.with_untracked(|p|p.epoch))>
+                <button type="button" disabled={busy || w.cooling} on:click=move |_| c.probe(c.panel.with_untracked(|p|p.epoch))>
                     "Refresh"
                 </button>
             </div>

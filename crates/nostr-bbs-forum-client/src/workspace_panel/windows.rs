@@ -25,6 +25,7 @@ pub(super) struct Windows {
     pub entries: Vec<Window>,
     pub pending: Option<String>,
     pub waiting: bool,
+    pub cooling: bool,
     pub pinned: Option<String>,
 }
 
@@ -38,7 +39,7 @@ pub(super) enum Action {
 
 impl Windows {
     pub fn probe(&mut self) -> bool {
-        if self.waiting || self.pending.is_some() {
+        if self.cooling || self.waiting || self.pending.is_some() {
             return false;
         }
         self.waiting = true;
@@ -85,6 +86,9 @@ impl Windows {
                 {
                     return Action::Close;
                 }
+                // The runner silently drops a second list within one second.
+                // Start the cooldown at receipt so network latency cannot shorten it.
+                self.cooling = true;
                 self.entries = windows;
                 Action::Updated
             }
@@ -99,6 +103,7 @@ impl Windows {
                     return Action::Close;
                 }
                 self.pending = None;
+                self.cooling = false;
                 self.entries.clear();
                 self.pinned = Some(id);
                 Action::Resume(
@@ -158,6 +163,18 @@ mod tests {
         assert!(w.select(&stale).is_none());
         assert!(w.select(&current).is_none());
         assert!(w.pending.is_none());
+    }
+
+    #[test]
+    fn rapid_refresh_does_not_start_a_timeout_or_hide_valid_windows() {
+        let mut w = Windows::default();
+        assert!(w.probe());
+        assert_eq!(w.reply(TWO), Action::Updated);
+        assert!(!w.probe());
+        assert!(!w.waiting);
+        assert_eq!(w.entries.len(), 2);
+        w.cooling = false;
+        assert!(w.probe());
     }
 
     #[test]
