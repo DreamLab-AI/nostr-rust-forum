@@ -1,0 +1,66 @@
+.workspace-panel {
+  display:grid;
+  grid-template: auto minmax(6rem,1fr) auto auto / minmax(0,1fr) clamp(12rem,18vw,16rem);
+  height:calc(var(--viewport) - 8rem);
+  min-height:20rem;
+  background:#101e30;
+  color:#edf5ff;
+  border:1px solid #354761;
+  border-radius:1rem;
+  overflow:hidden;
+  font-size:.925rem;
+}
+.workspace-panel header,.workspace-input {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:.6rem;
+  padding:.65rem .9rem;
+}
+.workspace-panel header {grid-column:1/-1;border-bottom:1px solid #354761}
+.workspace-panel h1 {font-size:1.1rem;font-weight:650}
+.workspace-target {overflow-wrap:anywhere;color:#b1c9e3}
+.workspace-panel header span[role] {margin-left:auto;color:#9ae5dc}
+.workspace-panel select,.workspace-panel button,.workspace-input textarea {
+  color:inherit;
+  background:#172b43;
+  border:1px solid #537090;
+  border-radius:.6rem;
+  min-height:44px;
+  padding:.5rem .8rem;
+  max-width:100%;
+}
+.workspace-panel select {margin-inline-start:.4rem;max-width:min(55vw,24rem)}
+.workspace-panel button:enabled:hover {border-color:#fff}
+.workspace-panel :focus-visible {outline:3px solid #ffc869;outline-offset:-3px}
+.workspace-panel :disabled {opacity:.65}
+.workspace-input button,.workspace-panel header button {background:#8ce4dc;color:#092138;font-weight:650}
+.workspace-panel aside {grid-column:2;grid-row:2/-1;overflow:auto;padding:.9rem .5rem}
+.workspace-panel .stratum-avatar > div + div > span:first-child {display:none}
+.workspace-screen {position:relative;min-width:0;padding:.65rem;background:#07111e}
+.workspace-screen pre,.workspace-screen > span {
+  font:14px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace;
+  font-variant-ligatures:none;
+  margin:0;padding:0;
+}
+.workspace-screen > span {position:absolute;visibility:hidden}
+.workspace-screen pre {height:100%;white-space:pre;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.workspace-screen p {position:absolute;inset:0;display:grid;align-items:center;padding:1rem;max-width:38ch;margin:auto;color:#bdd1e8;overflow:auto}
+.workspace-screen button {position:absolute;bottom:.5rem;right:1rem}
+.workspace-panel [role=alert] {color:#ffce96;padding-inline:.9rem;max-height:4rem;overflow:auto}
+.workspace-input textarea {flex:1;min-width:6rem;resize:none;font:16px/1.25 monospace}
+@media(max-width:850px),(max-height:540px) {
+  .workspace-panel {grid-template-columns:minmax(0,1fr);height:calc(var(--viewport) - 10rem);min-height:18rem}
+  .workspace-panel aside {grid-area:1/1;justify-self:start;align-self:center;padding:0;margin-left:.45rem}
+  .workspace-panel .stratum-avatar > div:first-child {width:36px!important}
+  .workspace-panel .stratum-avatar > div + div {display:none!important}
+  .workspace-panel header {grid-area:1/1;padding:.4rem .45rem .4rem 3.15rem;gap:.3rem}
+  .workspace-panel h1 {font-size:1rem}
+  .workspace-target {font-size:.8rem}
+  .workspace-panel header span[role] {font-size:.8rem}
+  .workspace-panel button {padding:.45rem .6rem}
+  .workspace-input {padding:.4rem .35rem calc(.4rem + env(safe-area-inset-bottom));gap:.35rem}
+  .workspace-screen pre,.workspace-screen > span {font-size:12px}
+  .workspace-screen {padding:.4rem}
+  .workspace-panel:focus-within {height:calc(var(--viewport) - 5rem)}
+}

@@ -1,6 +1,5 @@
 """Check the ADR-2046 client boundary alongside the mesh and router unit tests."""
 from pathlib import Path
-import re
 import unittest
 
 CRATES = Path(__file__).resolve().parents[2] / "crates"
@@ -14,11 +13,23 @@ def source(path):
 
 
 class StratumSurfaces(unittest.TestCase):
-    def test_forum_has_no_workspace_mount_route_or_link(self):
-        exposed = re.compile(r'StratumMeshWorkspace|AuthGatedStratum|StratumPage|"/stratum(?:[/?#]|")')
+    def test_forum_has_a_separate_gated_native_workspace(self):
+        app = " ".join(source(FORUM / "app.rs").split())
+        self.assertIn('path!("/stratum") view=AuthGatedWorkspace', app)
+        self.assertIn('auth_gated!(AuthGatedWorkspace, Workspace)', app)
+        self.assertEqual(app.count('href=base_href("/stratum")'), 2)
+        self.assertEqual(app.count('mesh_visible.get().then(|| view!'), 2)
+        self.assertIn("zone_access.can_access_stratum_mesh(", app)
+        self.assertIn("!crate::stratum::mesh::configured_mesh_nodes().is_empty()", app)
+        ui = source(FORUM / "workspace_panel/browser.rs")
+        self.assertIn("zones.can_access_stratum_mesh(", ui)
+        self.assertIn("Access::Granted(owner)", ui)
+        self.assertIn("if nodes.is_empty()", ui)
         for path in FORUM.rglob("*.rs"):
             with self.subTest(file=path.relative_to(FORUM)):
-                self.assertEqual(exposed.findall(source(path)), [])
+                self.assertNotIn("StratumMeshWorkspace", source(path))
+        for forbidden in ["demo_session_bytes", "getUserMedia", "SpeechRecognition"]:
+            self.assertNotIn(forbidden, ui)
 
     def test_forum_retains_delegation_and_private_storage(self):
         self.assertIn("delegation_cohort_delta", source(FORUM / "admin/user_table.rs"))
