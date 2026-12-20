@@ -1554,7 +1554,10 @@ fn Layout(children: Children) -> impl IntoView {
             <ToastContainer />
             // Subscribed topics: a fixed column (desktop) or drawer (mobile),
             // overlaying the page so it never moves it; nothing signed out.
-            <crate::components::subscriptions_panel::SubscriptionsPanel />
+            // A workspace needs the entire terminal width. pathname() strips FORUM_BASE.
+            <Show when=move || pathname().trim_end_matches('/') != "/stratum">
+                <crate::components::subscriptions_panel::SubscriptionsPanel />
+            </Show>
             <GlobalSearch />
             <MobileBottomNav />
             <BookmarksModal is_open=bookmarks_open />
@@ -1766,9 +1769,7 @@ auth_gated!(AuthGatedProfile, ProfilePage);
 use crate::workspace_panel::browser::Workspace;
 #[cfg(not(target_arch = "wasm32"))]
 #[component]
-fn Workspace() -> impl IntoView {
-    ()
-}
+fn Workspace() -> impl IntoView {}
 auth_gated!(AuthGatedWorkspace, Workspace);
 auth_gated!(AuthGatedSettings, SettingsPage);
 auth_gated!(AuthGatedPod, PodBrowserPage);
@@ -1896,6 +1897,14 @@ fn AdminGatedGovernance() -> impl IntoView {
     }
 }
 
+fn workspace_icon() -> impl IntoView {
+    view! {
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="m3 5 5 5-5 5M10 15h7"/>
+        </svg>
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1942,13 +1951,5 @@ mod tests {
             .expect("home link in the header");
         assert!(link.contains("home_mark()"));
         assert!(!link.contains("<span"), "no text beside the home mark");
-    }
-}
-
-fn workspace_icon() -> impl IntoView {
-    view! {
-        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
-            <path d="m3 5 5 5-5 5M10 15h7"/>
-        </svg>
     }
 }

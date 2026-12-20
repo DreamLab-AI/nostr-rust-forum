@@ -1,4 +1,5 @@
 //! Native forum UI. Core owns signing and the wire protocol.
+use super::windows;
 use super::{avatar, Access, Grid, Panel, Phase};
 use crate::{
     auth::{use_auth, AuthStore},
@@ -65,6 +66,7 @@ struct Controller {
     deadline: StoredValue<Option<Timeout>, LocalStorage>,
     issue: RwSignal<String>,
     follow: RwSignal<bool>,
+    windows: RwSignal<windows::Windows>,
 }
 
 impl Controller {
@@ -79,6 +81,7 @@ impl Controller {
 
     fn reset(self, node: usize, reason: &str) {
         self.panel.update(|p| p.reset(node));
+        self.windows.set(windows::Windows::default());
         self.deadline.set_value(None);
         self.stream.set_value(None);
         self.follow.set(true);
@@ -166,6 +169,7 @@ impl Controller {
             self.deadline.set_value(None);
             if let Some(frame) = self.panel.try_update(|p| p.opened(epoch)).flatten() {
                 self.send_size(frame);
+                self.probe(epoch);
             }
         });
         let message = EventListener::new(&socket, "message", move |event| {
@@ -174,7 +178,7 @@ impl Controller {
             }
             let data = event.unchecked_ref::<MessageEvent>().data();
             if let Some(text) = data.as_string() {
-                self.panel.update(|p| p.receive(epoch, text.as_bytes()));
+                self.control(epoch, &text);
             } else if data.is_instance_of::<js_sys::ArrayBuffer>() {
                 let bytes = js_sys::Uint8Array::new(&data).to_vec();
                 self.panel.update(|p| p.receive(epoch, &bytes));
@@ -231,7 +235,7 @@ fn watch_size(
             }
         };
         measure();
-        let callback = Closure::<dyn FnMut()>::new(move || measure());
+        let callback = Closure::<dyn FnMut()>::new(measure);
         let observer = ResizeObserver::new(callback.as_ref().unchecked_ref()).ok();
         if let Some(o) = &observer {
             o.observe(&terminal);
@@ -267,6 +271,7 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
         deadline: StoredValue::new_local(None),
         issue: RwSignal::new(String::new()),
         follow: RwSignal::new(true),
+        windows: RwSignal::new(windows::Windows::default()),
     };
     let options = nodes
         .iter()
@@ -282,7 +287,8 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
     watch_size(c, output, sample, height);
     let phase = Memo::new(move |_| panel.with(|p| p.phase));
     let idle = move || phase.get() == Phase::Idle;
-    let offline = move || phase.get() != Phase::Live;
+    let switching = Memo::new(move |_| c.windows.with(|w| w.pending.is_some()));
+    let offline = move || phase.get() != Phase::Live || switching.get();
     let transcript = Memo::new(move |_| panel.with(Panel::transcript));
     let draft = Memo::new(move |_| panel.with(|p| p.draft.clone()));
     Effect::new(move |_| {
@@ -294,6 +300,9 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
         }
     });
     let submit = move || {
+        if switching.get_untracked() {
+            return;
+        }
         if let Some(result) =
             panel.try_update(|p| p.submit(|bytes| c.send(|ws| ws.send_with_u8_array(bytes))))
         {
@@ -329,6 +338,9 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
         }
     };
     let edit = move |ev| {
+        if switching.get_untracked() {
+            return;
+        }
         panel.update(|p| p.edit(event_target_value(&ev)));
         c.issue.set(String::new());
     };
@@ -365,7 +377,9 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
             <aside aria-label="Workspace avatar">
                 <avatar::Avatar live=Signal::derive(move || phase.get()==Phase::Live) />
             </aside>
-            <div class="workspace-screen">
+            <div class="workspace-view">
+                <WindowStrip c/>
+                <div class="workspace-screen">
                 <span node_ref=sample aria-hidden="true">"M"</span>
                 <pre node_ref=output tabindex="0" role="region" aria-label="Terminal output and scrollback"
                     on:scroll=scroll>{move || transcript.get()}</pre>
@@ -376,7 +390,11 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
                     "Return to live output"
                 </button>
             </div>
+            </div>
             <p role="alert">{move || c.issue.get()}</p>
+            {move || {
+                let _ = switching.get();
+                view! {
             <div class="workspace-input">
                 <textarea aria-label="Terminal input" rows="2" disabled=offline
                     autocapitalize="off" spellcheck="false"
@@ -386,6 +404,119 @@ fn Console(owner: String, access: Memo<Access>, nodes: Vec<MeshNode>) -> impl In
                     {move || if panel.with(|p| p.confirm) {"Confirm lines"} else {"Enter"}}
                 </button>
             </div>
+                }
+            }}
         </div>
+    }
+}
+impl Controller {
+    fn probe(self, epoch: u64) {
+        if !self.current(epoch) || !self.windows.try_update(|w| w.probe()).unwrap_or(false) {
+            return;
+        }
+        if !self.send(|socket| socket.send_with_str(windows::LIST)) {
+            self.windows.update(|w| w.waiting = false);
+            return;
+        }
+        self.deadline.set_value(Some(Timeout::new(4500, move || {
+            if self.current(epoch) && self.windows.with_untracked(|w| w.waiting) {
+                self.windows.update(|w| {
+                    w.waiting = false;
+                    w.entries.clear()
+                });
+            }
+        })));
+    }
+
+    fn select(self, target: &windows::Window) {
+        if !self.authorized() {
+            return;
+        }
+        let prompt = format!(
+            "Switch to {} ({})? Discard the current draft and clear the terminal.",
+            target.name, target.id
+        );
+        if !web_sys::window()
+            .and_then(|win| win.confirm_with_message(&prompt).ok())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(frame) = self.windows.try_update(|w| w.select(target)).flatten() else {
+            return;
+        };
+        let epoch = self.panel.with_untracked(|p| p.epoch);
+        self.panel.update(|p| p.edit(String::new()));
+        self.issue.set(String::new());
+        if !self.send(|s| s.send_with_str(&frame)) {
+            return self.stop("Window switch failed. Reconnect to continue.");
+        }
+        self.deadline.set_value(Some(Timeout::new(10000, move || {
+            if self.current(epoch) && self.windows.with_untracked(|w| w.pending.is_some()) {
+                self.stop("Window switch timed out. Reconnect to continue.");
+            }
+        })));
+    }
+
+    fn control(self, epoch: u64, text: &str) {
+        let Some(action) = self.windows.try_update(|w| w.reply(text)) else {
+            return;
+        };
+        match action {
+            windows::Action::Updated => self.deadline.set_value(None),
+            windows::Action::Close => {
+                self.stop("The target could not be verified. Reconnect to continue.")
+            }
+            windows::Action::Ignore => (),
+            windows::Action::Resume(frame) => {
+                self.panel.update(|p| {
+                    p.edit(String::new());
+                    p.screen = p
+                        .grid
+                        .map(|g| crate::stratum::terminal::VtTerminal::new(g.0.into(), g.1.into()));
+                });
+                self.follow.set(true);
+                if !self.send(|s| s.send_with_str(&frame)) {
+                    return self.stop("Window resume failed. Reconnect to continue.");
+                }
+                self.deadline
+                    .set_value(Some(Timeout::new(1100, move || self.probe(epoch))));
+            }
+        }
+    }
+}
+
+#[component]
+fn WindowStrip(c: Controller) -> impl IntoView {
+    move || {
+        c.windows.with(|w| {
+        let busy=w.waiting || w.pending.is_some();
+        let current=w.entries.iter().find(|item|item.active).map(|item|format!("{} {}",item.id,item.name));
+        let status=if let Some(id)=&w.pending {format!("Switching to {id}…")}
+            else if let Some(label)=current {format!("Active · {label}")}
+            else if let Some(id)=&w.pinned {format!("Active · {id}")}
+            else {return None};
+        let tabs=w.entries.iter().cloned().map(|item|{
+            let label=format!("{} {}",item.id,item.name);
+            let time = if item.activity == 0 { "No activity timestamp".to_owned() }
+                else {format!("Last activity {:02}:{:02} UTC", (item.activity / 3600) % 24, (item.activity / 60) % 60)};
+            let hint = format!("{label} · {time}");
+            view!{
+                <button type="button" aria-current=item.active.to_string() disabled={busy||item.active}
+                    title=hint.clone() aria-label=hint on:click=move |_| c.select(&item)>
+                    <bdi>{label}</bdi><small>{time}</small>
+                </button>
+            }
+        }).collect_view();
+        Some(view!{
+            <div class="workspace-tabs" role="group" aria-label="tmux windows">
+                <span role="status">{status}</span>
+                {tabs}
+                <button type="button" disabled=busy on:click=move |_| c.probe(c.panel.with_untracked(|p|p.epoch))>
+                    "Refresh"
+                </button>
+            </div>
+        })
+    })
     }
 }

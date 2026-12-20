@@ -6,6 +6,7 @@ use crate::stratum::{session::resize_control_json, terminal::VtTerminal};
 mod avatar;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod browser;
+mod windows;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Access {
