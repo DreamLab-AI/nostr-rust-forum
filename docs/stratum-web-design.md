@@ -12,7 +12,7 @@ The header names the node and session. Only multiple targets need a selector. Co
 
 The measured terminal has a selectable text transcript, independent scrollback and a return-to-live action. ResizeObserver measures the text grid. Visual viewport changes account for mobile keyboards. Enter sends a line, Shift+Enter adds a line and pasted multiple lines require explicit confirmation. IME composition cannot trigger Enter. Input is sent only through the attached socket.
 
-The desktop avatar receives one connection boolean. Capybara mode and its celebration are local choices. Reduced motion uses a static image. Graphics failure leaves terminal controls usable. Voice capture and speech controls belong to a separate client handoff.
+The orbit core and optional capybara receive connection and local voice state only. Capybara mode and its celebration are local choices. Reduced motion uses a static image. Graphics failure leaves terminal controls usable. No transcript, sound samples or terminal-driven lip sync reach the artwork.
 
 ## Optional D30 window strip
 
@@ -21,6 +21,19 @@ After the session opens, the client sends one `window_list` text control. Alpha.
 Selecting another window asks for confirmation using its name and opaque ID. Cancellation sends nothing. Confirmation drops the draft, freezes the composer and sends `window_switch`. The runner validates the named window and opens a private linked view. The panel waits for `window_switched` with the expected ID, resets its VT parser and sends the new nonce in `window_resume`. A mismatched marker, timeout or disconnect clears private state and requires another attach. A new snapshot is required before another switch. No terminal text, shell command or global tmux selection drives navigation.
 
 Verify the strip with legacy silence, a valid 15-window response, stale IDs, cancellation, mismatched acknowledgment, private target closure and a second attached client. A synthetic socket establishes client behavior only. Live private-view acceptance requires a D30 runner and controller.
+
+## Optional session voice
+
+The forum and the retro BBS Voice tab share a speech control. A successful attachment must explicitly advertise `voice: true`. Absent or false leaves the terminal usable without microphone controls. The node can refuse any later request. The browser never probes storage or a different host for speech.
+
+1. Select **Pin for voice** and confirm the session and window. This also works for a single active window. The client waits for the D30 switch acknowledgment, resume and matching fresh window list. A previously confirmed private view already qualifies. Pinning clears the terminal and unsent input. It never requests a microphone.
+2. **Record** starts one visible recording. **Stop** or the five-second cutoff releases the microphone and prepares a local clip. **Cancel** discards it. **Transcribe** signs and sends that clip to the attached node. WebCodecs produces mono Opus, packaged as Ogg in Rust and limited to 12,000 bytes. Unsupported capture leaves typing available.
+3. Edit the single-line transcript and choose **Send text**. Confirm its exact contents and destination. The client sends those UTF-8 bytes once through the verified PTY without Enter. A foreground application can still act on individual keystrokes. Check what is running before sending.
+4. Select one line in the displayed output and choose **Read selection**. Review the exact selection and origin. Only confirmed text up to 160 UTF-8 bytes is sent. The client accepts a bounded mono 24 kHz PCM WAV and offers **Cancel** during playback. Browser speech synthesis, OSC speech and automatic output forwarding are disabled.
+
+Both operations use NIP-98 signed JSON POST requests to `/api/v1/sessions/voice`. Transcription sends `{"op":"transcribe","data":"<base64 Ogg>"}` and expects `{"text":"..."}`. Read-aloud sends `{"op":"speak","voice":"jarvis","text":"..."}` and expects `{"mimeType":"audio/wav","data":"<base64 WAV>"}`. The client supplies no model URL, provider token or session transcript. It stores no recordings or voice drafts on disk. Leaving the view, losing the identity, changing the target or hiding the page cancels local work. Cancellation cannot retract data a node already received.
+
+Verify both shells with synthetic audio and an isolated signer. Exercise missing and false capability, denial after attach, stale reply, permission pending during a switch, cancellation, invalid WAV, edited text without CR, and a one-window session. Compare the approved sample digest before Web Audio decoding and route playback to an unconsumed media stream. Live acceptance still requires an opted-in node, operator-approved providers, actual grant withdrawal and physical device checks.
 
 ## Release checks
 

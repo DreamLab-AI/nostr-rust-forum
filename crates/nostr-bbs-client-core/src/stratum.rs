@@ -34,11 +34,14 @@ pub mod membership;
 pub mod mesh;
 pub mod reply;
 pub mod session;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod speech;
 pub mod steward;
 pub mod terminal;
 pub mod transport;
 pub mod ui;
 pub mod voice;
+pub mod windows;
 
 use nostr_bbs_core::signer::Signer;
 
@@ -516,6 +519,17 @@ mod browser {
         Ok(reply)
     }
 
+    // Dropping a request (for example on a voice target change) must also
+    // stop the browser fetch. Do not abort a normally completed response.
+    struct Pending(Option<web_sys::AbortController>);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            if let Some(c) = self.0.take() {
+                c.abort();
+            }
+        }
+    }
+
     /// Sends `init` to `url` under a deadline, never following a redirect,
     /// and reads the answer.
     async fn exchange(
@@ -528,6 +542,7 @@ mod browser {
         let controller = web_sys::AbortController::new().map_err(|_| Outcome::NoAnswer)?;
         init.set_signal(Some(&controller.signal()));
         init.set_redirect(web_sys::RequestRedirect::Manual);
+        let mut pending = Pending(Some(controller.clone()));
         let _deadline = deadline(window, &controller, timeout_ms);
         let request =
             web_sys::Request::new_with_str_and_init(url, init).map_err(|_| Outcome::NoAnswer)?;
@@ -544,7 +559,10 @@ mod browser {
             return Err(Outcome::Redirected);
         }
         match read_reply(resp, &controller, max_body).await {
-            Ok(reply) => Ok(reply),
+            Ok(reply) => {
+                pending.0 = None;
+                Ok(reply)
+            }
             Err(e) if is_abort(&e) => Err(Outcome::TimedOut),
             Err(_) => Err(Outcome::NoAnswer),
         }

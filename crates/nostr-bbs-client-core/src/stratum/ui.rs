@@ -15,7 +15,7 @@ use crate::stratum::mesh::configured_mesh_nodes;
 #[cfg(target_arch = "wasm32")]
 use crate::stratum::terminal::{braille_dots, Osc7701Event, VoicePose};
 use crate::stratum::terminal::{TelemetryHost, TermColor, VtTerminal};
-use crate::stratum::voice::{VoiceEngineState, VoicePhase};
+use crate::stratum::windows;
 
 /// Sub-tab inside the gated Stratum Mesh interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +271,7 @@ fn draw_animation_scene(
             sample: Some((h.age_secs, f64::from(h.cpu_pct), f64::from(h.ram_pct))),
         })
         .collect();
+    let voice = matches!(scene, AnimScene::Voice(_));
     let lines = stratum_animation::render(
         (cols, rows),
         scene,
@@ -280,159 +281,16 @@ fn draw_animation_scene(
     );
     let mut grid = VtTerminal::new(usize::from(cols), usize::from(rows));
     for (idx, line) in lines.iter().enumerate() {
-        grid.feed(line.as_bytes());
+        // The terminal demo prints its own keyboard shortcuts and simulated
+        // status around the artwork. Neither describes this web client.
+        if !voice || (2..lines.len().saturating_sub(4)).contains(&idx) {
+            grid.feed(line.as_bytes());
+        }
         if idx + 1 < lines.len() {
             grid.feed(b"\r\n");
         }
     }
     draw_terminal_canvas(canvas, &grid, 0, pal, false);
-}
-
-/// Speaks `text` locally using the browser's `window.speechSynthesis` API.
-#[cfg(target_arch = "wasm32")]
-fn speak_local_tts(text: &str) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Ok(synth) = js_sys::Reflect::get(&window, &"speechSynthesis".into()) else {
-        return;
-    };
-    if synth.is_undefined() || synth.is_null() {
-        return;
-    }
-    let Ok(ctor) = js_sys::Reflect::get(&window, &"SpeechSynthesisUtterance".into()) else {
-        return;
-    };
-    let Ok(ctor_fn) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(ctor) else {
-        return;
-    };
-    let args = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(text));
-    if let Ok(utter) = js_sys::Reflect::construct(&ctor_fn, &args) {
-        if let Ok(speak_fn) = js_sys::Reflect::get(&synth, &"speak".into()) {
-            if let Ok(f) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(speak_fn) {
-                let _ = f.call1(&synth, &utter);
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-struct Recognition {
-    rec: wasm_bindgen::JsValue,
-    _result: wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue)>,
-    _error: wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue)>,
-    _end: wasm_bindgen::closure::Closure<dyn FnMut()>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for Recognition {
-    fn drop(&mut self) {
-        use wasm_bindgen::JsCast;
-        for name in ["onresult", "onerror", "onend"] {
-            let _ = js_sys::Reflect::set(&self.rec, &name.into(), &wasm_bindgen::JsValue::NULL);
-        }
-        if let Ok(abort) = js_sys::Reflect::get(&self.rec, &"abort".into()) {
-            if let Ok(f) = abort.dyn_into::<js_sys::Function>() {
-                let _ = f.call0(&self.rec);
-            }
-        }
-    }
-}
-
-/// Starts one push-to-talk recognition capture via `SpeechRecognition` or
-/// `webkitSpeechRecognition`, invoking `on_result` with transcript text or
-/// `on_error` when unavailable/denied.
-#[cfg(target_arch = "wasm32")]
-fn start_browser_stt(
-    on_result: impl Fn(String) + 'static,
-    on_end: impl Fn() + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> Option<Recognition> {
-    use wasm_bindgen::closure::Closure;
-    use wasm_bindgen::JsCast;
-
-    let Some(window) = web_sys::window() else {
-        on_error("Browser window unavailable".to_owned());
-        return None;
-    };
-    let ctor = js_sys::Reflect::get(&window, &"SpeechRecognition".into())
-        .ok()
-        .filter(|v| !v.is_undefined() && !v.is_null())
-        .or_else(|| {
-            js_sys::Reflect::get(&window, &"webkitSpeechRecognition".into())
-                .ok()
-                .filter(|v| !v.is_undefined() && !v.is_null())
-        });
-    let Some(ctor_fn) = ctor.and_then(|v| v.dyn_into::<js_sys::Function>().ok()) else {
-        on_error(
-            "Speech recognition is unavailable on this device. Type your draft instead.".to_owned(),
-        );
-        return None;
-    };
-    let Ok(rec) = js_sys::Reflect::construct(&ctor_fn, &js_sys::Array::new()) else {
-        on_error("Could not initialise SpeechRecognition.".to_owned());
-        return None;
-    };
-    let _ = js_sys::Reflect::set(&rec, &"continuous".into(), &wasm_bindgen::JsValue::FALSE);
-    let _ = js_sys::Reflect::set(&rec, &"interimResults".into(), &wasm_bindgen::JsValue::TRUE);
-    let _ = js_sys::Reflect::set(&rec, &"lang".into(), &"en-GB".into());
-
-    let res_cb =
-        Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |ev: wasm_bindgen::JsValue| {
-            if let Ok(results) = js_sys::Reflect::get(&ev, &"results".into()) {
-                let len = js_sys::Reflect::get(&results, &"length".into())
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as u32;
-                let mut full = String::new();
-                for i in 0..len {
-                    if let Ok(item) = js_sys::Reflect::get(&results, &i.into()) {
-                        if let Ok(alt) = js_sys::Reflect::get(&item, &0u32.into()) {
-                            if let Ok(t) = js_sys::Reflect::get(&alt, &"transcript".into()) {
-                                if let Some(s) = t.as_string() {
-                                    if !full.is_empty() {
-                                        full.push(' ');
-                                    }
-                                    full.push_str(&s);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !full.is_empty() {
-                    on_result(full);
-                }
-            }
-        });
-    let _ = js_sys::Reflect::set(&rec, &"onresult".into(), res_cb.as_ref().unchecked_ref());
-
-    let err_cb =
-        Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |ev: wasm_bindgen::JsValue| {
-            let code = js_sys::Reflect::get(&ev, &"error".into())
-                .ok()
-                .and_then(|v| v.as_string())
-                .unwrap_or_else(|| "speech error".to_owned());
-            on_error(format!("Speech recognition error: {code}"));
-        });
-    let _ = js_sys::Reflect::set(&rec, &"onerror".into(), err_cb.as_ref().unchecked_ref());
-
-    let end_cb = Closure::<dyn FnMut()>::new(move || {
-        on_end();
-    });
-    let _ = js_sys::Reflect::set(&rec, &"onend".into(), end_cb.as_ref().unchecked_ref());
-
-    let capture = Recognition {
-        rec,
-        _result: res_cb,
-        _error: err_cb,
-        _end: end_cb,
-    };
-    let start = js_sys::Reflect::get(&capture.rec, &"start".into())
-        .ok()?
-        .dyn_into::<js_sys::Function>()
-        .ok()?;
-    start.call0(&capture.rec).ok()?;
-    Some(capture)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -476,13 +334,20 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
     let scroll_offset = RwSignal::new(0usize);
     let cmd_input = RwSignal::new(String::new());
 
-    let voice_state = RwSignal::new(VoiceEngineState::default());
-    let stt_notice = RwSignal::new(Option::<String>::None);
-
+    let windows = RwSignal::new(windows::Windows::default());
+    let advertised = RwSignal::new(false);
+    let owner = RwSignal::new(None::<String>);
+    let key = auth.pubkey();
+    let authenticated = auth.is_authenticated();
+    let zones = crate::stores::zone_access::use_zone_access();
+    let principal = Memo::new(move |_| {
+        key.get()
+            .filter(|k| authenticated.get() && zones.can_access_stratum_mesh(Some(k)))
+    });
+    #[cfg(target_arch = "wasm32")]
+    let pose = RwSignal::new(VoicePose::Idle);
     let probes = RwSignal::new(Vec::<String>::new());
     let telemetry_hosts = RwSignal::new(Vec::<TelemetryHost>::new());
-    #[cfg(target_arch = "wasm32")]
-    let recognition = StoredValue::new_local(Option::<Recognition>::None);
     #[cfg(target_arch = "wasm32")]
     let ws_sv = StoredValue::new_local(Option::<LiveStream>::None);
     #[cfg(target_arch = "wasm32")]
@@ -502,7 +367,11 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
 
     // A closed socket must never look like a successful command.
     let send_pty_bytes = move |bytes: &[u8]| -> bool {
-        if bytes.is_empty() || !connected.get_untracked() {
+        if bytes.is_empty()
+            || !connected.get_untracked()
+            || windows.with_untracked(|w| w.pending.is_some())
+            || owner.get_untracked() != principal.get_untracked()
+        {
             return false;
         }
         #[cfg(target_arch = "wasm32")]
@@ -520,15 +389,6 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
         false
     };
 
-    let dispatch_voice = move |enter| {
-        let mut state = voice_state.get_untracked();
-        if let Some(bytes) = state.confirm_dispatch(enter) {
-            if send_pty_bytes(&bytes) {
-                voice_state.set(state);
-            }
-        }
-    };
-
     #[cfg(target_arch = "wasm32")]
     // Helper: feed incoming PTY bytes + apply any untrusted display-only OSC 7701 events.
     let ingest_pty = Callback::new(move |bytes: Vec<u8>| {
@@ -540,16 +400,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
         terminal_rev.update(|n| *n = n.wrapping_add(1));
         for ev in events {
             match ev {
-                Osc7701Event::Pose(pose) => {
-                    voice_state.update(|v| v.remote_pose = Some(pose));
-                }
-                Osc7701Event::Say(text) => {
-                    voice_state.update(|v| v.enqueue_say(text.clone()));
-                    #[cfg(target_arch = "wasm32")]
-                    if !voice_state.get_untracked().muted {
-                        speak_local_tts(&text);
-                    }
-                }
+                Osc7701Event::Pose(_) | Osc7701Event::Say(_) => (),
                 Osc7701Event::Telemetry(hosts) => {
                     telemetry_hosts.set(hosts);
                 }
@@ -562,16 +413,20 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
         #[cfg(target_arch = "wasm32")]
         {
             generation.update_value(|n| *n = n.wrapping_add(1));
-            recognition.set_value(None);
+
             ws_sv.set_value(None);
         }
         connected.set(false);
         connecting.set(false);
-        voice_state.update(|v| {
-            if v.phase == VoicePhase::Listening {
-                v.phase = VoicePhase::Idle;
-            }
-        });
+        windows.set(windows::Windows::default());
+        advertised.set(false);
+        if active_tab.get_untracked() == StratumTab::Voice {
+            active_tab.set(StratumTab::Text);
+        }
+        owner.set(None);
+        cmd_input.set(String::new());
+        terminal_sv.set_value(VtTerminal::new(80, 24));
+        terminal_rev.update(|n| *n = n.wrapping_add(1));
         status_line.set("Detached".to_owned());
     });
 
@@ -581,27 +436,56 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
             return;
         }
         disconnect_ws.run(());
-        cmd_input.set(String::new());
-        terminal_sv.set_value(VtTerminal::new(80, 24));
-        terminal_rev.update(|n| *n = n.wrapping_add(1));
         scroll_offset.set(0);
         telemetry_hosts.set(Vec::new());
-        stt_notice.set(None);
+
         selected_idx.set(idx);
-        voice_state.update(|v| v.clear_on_node_switch());
+
         error_msg.set(None);
         if let Some(node) = nodes_sig.get_untracked().get(idx).cloned() {
             status_line.set(format!(
                 "Selected {} ({}) — detached",
                 node.alias, node.origin
             ));
-            #[cfg(target_arch = "wasm32")]
-            if !voice_state.get_untracked().muted {
-                speak_local_tts(&format!("Switched to {}", node.alias));
-            }
         }
     });
 
+    Effect::new(move |_| {
+        if owner.get().is_some() && owner.get() != principal.get() {
+            disconnect_ws.run(());
+        }
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let control = move |frame: &str| {
+        ws_sv.with_value(|slot| {
+            slot.as_ref().is_some_and(|live| {
+                live.socket.ready_state() == web_sys::WebSocket::OPEN
+                    && live.socket.send_with_str(frame).is_ok()
+            })
+        })
+    };
+    #[cfg(target_arch = "wasm32")]
+    let pin = Callback::new(move |()| {
+        if !connected.get_untracked() || owner.get_untracked() != principal.get_untracked() {
+            return;
+        }
+        if let Some(frame) = windows.try_update(|w| w.pin()).flatten() {
+            cmd_input.set(String::new());
+            if !control(&frame) {
+                return disconnect_ws.run(());
+            }
+            let attempt = generation.get_value();
+            wasm_bindgen_futures::spawn_local(async move {
+                crate::stratum::sleep_ms(10000).await;
+                if generation.try_get_value() == Some(attempt)
+                    && windows.with_untracked(|w| w.pending.is_some() || w.entries.is_empty())
+                {
+                    disconnect_ws.run(());
+                }
+            });
+        }
+    });
     // Attach to currently selected Stratum node via NIP-98 + browser WS ticket.
     let on_attach = Callback::new(move |()| {
         let Some(node) = active_node.get_untracked() else {
@@ -612,7 +496,14 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
             error_msg.set(Some("Sign in with your key or passkey first.".to_owned()));
             return;
         };
+        let Some(account) = principal
+            .get_untracked()
+            .filter(|key| key == &signer.public_key())
+        else {
+            return;
+        };
         disconnect_ws.run(());
+        owner.set(Some(account));
         error_msg.set(None);
         connecting.set(true);
         status_line.set(format!("Signing attach ticket for {}…", node.alias));
@@ -628,6 +519,11 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                 }
                 match reply {
                     Ok(ticket) => {
+                        if ticket.session != node.session
+                            || owner.get_untracked() != principal.get_untracked()
+                        {
+                            return disconnect_ws.run(());
+                        }
                         status_line.set(format!(
                             "Opening stream to {} (slot {}, session {})…",
                             node.alias, ticket.slot, ticket.session
@@ -639,9 +535,22 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                 use wasm_bindgen::JsCast;
 
                                 let alias_open = node.alias.clone();
+                                let opening = ws.clone();
                                 let onopen = Closure::<dyn FnMut()>::new(move || {
                                     connecting.set(false);
+                                    if opening.protocol()
+                                        != crate::stratum::session::ATTACH_WS_SUBPROTOCOL
+                                    {
+                                        return disconnect_ws.run(());
+                                    }
                                     connected.set(true);
+                                    if ticket.voice {
+                                        advertised.set(true);
+                                        windows.update(|w| {
+                                            w.probe();
+                                        });
+                                        control(windows::LIST);
+                                    }
                                     status_line.set(format!("LIVE :: {alias_open}"));
                                 });
                                 ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
@@ -653,7 +562,32 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                             let arr = js_sys::Uint8Array::new(&ab);
                                             ingest_pty.run(arr.to_vec());
                                         } else if let Some(text) = ev.data().as_string() {
-                                            ingest_pty.run(text.into_bytes());
+                                            let Some(action) =
+                                                windows.try_update(|w| w.reply(&text))
+                                            else {
+                                                return;
+                                            };
+                                            match action {
+                                                windows::Action::Resume(frame) => {
+                                                    terminal_sv.set_value(VtTerminal::new(80, 24));
+                                                    terminal_rev.update(|n| *n = n.wrapping_add(1));
+                                                    if !control(&frame) {
+                                                        return disconnect_ws.run(());
+                                                    }
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        crate::stratum::sleep_ms(1100).await;
+                                                        if generation.try_get_value()
+                                                            == Some(attempt)
+                                                            && windows.try_update(|w| w.probe())
+                                                                == Some(true)
+                                                        {
+                                                            control(windows::LIST);
+                                                        }
+                                                    });
+                                                }
+                                                windows::Action::Close => disconnect_ws.run(()),
+                                                _ => (),
+                                            }
                                         }
                                     },
                                 );
@@ -664,6 +598,10 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                     move |ev: web_sys::CloseEvent| {
                                         connecting.set(false);
                                         connected.set(false);
+                                        advertised.set(false);
+                                        if active_tab.get_untracked() == StratumTab::Voice {
+                                            active_tab.set(StratumTab::Text);
+                                        }
                                         status_line.set(format!(
                                             "Closed :: {alias_close} (code {})",
                                             ev.code()
@@ -676,6 +614,10 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                     move |_| {
                                         connecting.set(false);
                                         connected.set(false);
+                                        advertised.set(false);
+                                        if active_tab.get_untracked() == StratumTab::Voice {
+                                            active_tab.set(StratumTab::Text);
+                                        }
                                         status_line.set("Detached".to_owned());
                                         error_msg.set(Some(
                                             "WebSocket stream refused or unreachable. Verify node.session_browser_origins includes this origin."
@@ -794,7 +736,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
             let elapsed = (js_sys::Date::now() - start_ms) / 1000.0;
             if tab == StratumTab::Voice {
                 if let Some(canvas) = voice_canvas_ref.get() {
-                    let pose = voice_state.get().effective_pose(connected.get());
+                    let pose = pose.get();
                     draw_animation_scene(
                         &canvas,
                         84,
@@ -819,61 +761,16 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
         });
     }
 
-    let on_ptt = move |_| {
-        let consented = voice_state.get_untracked().browser_stt_consent;
-        if !consented {
-            stt_notice.set(Some(
-                "Browser speech recognition may stream audio to your browser vendor (Google/Apple). Click 'Consent & Enable Mic' below, or type directly into the draft box."
-                    .to_owned(),
-            ));
-            return;
-        }
-        stt_notice.set(None);
-        voice_state.update(|v| v.phase = VoicePhase::Listening);
-        #[cfg(target_arch = "wasm32")]
-        let attempt = generation.get_value();
-        #[cfg(target_arch = "wasm32")]
-        let capture = start_browser_stt(
-            move |transcript| {
-                if generation.try_with_value(|n| *n) != Some(attempt) {
-                    return;
-                }
-                voice_state.update(|v| v.set_draft(&transcript));
-            },
-            move || {
-                if generation.try_with_value(|n| *n) != Some(attempt) {
-                    return;
-                }
-                voice_state.update(|v| {
-                    if v.phase == VoicePhase::Listening {
-                        v.phase = if v.draft.is_empty() {
-                            VoicePhase::Idle
-                        } else {
-                            VoicePhase::Drafting
-                        };
-                    }
-                });
-            },
-            move |err| {
-                if generation.try_with_value(|n| *n) != Some(attempt) {
-                    return;
-                }
-                voice_state.update(|v| v.phase = VoicePhase::Idle);
-                stt_notice.set(Some(err));
-            },
-        );
-        #[cfg(target_arch = "wasm32")]
-        {
-            if capture.is_none() {
-                voice_state.update(|v| v.phase = VoicePhase::Idle);
-                stt_notice.update(|msg| {
-                    msg.get_or_insert_with(|| "Could not start the microphone.".to_owned());
-                });
-            }
-            recognition.set_value(capture);
+    #[cfg(target_arch = "wasm32")]
+    let speech = move || {
+        view! {
+            <crate::stratum::speech::Dock windows pin pose
+                node=Signal::derive(move||if connected.get() && advertised.get() && active_tab.get()==StratumTab::Voice{active_node.get()}else{None})
+                owner=Signal::derive(move||owner.get().filter(|o|principal.get().as_ref()==Some(o))) send=Callback::new(move|line:String|send_pty_bytes(line.as_bytes()))/>
         }
     };
-
+    #[cfg(not(target_arch = "wasm32"))]
+    let speech = || ();
     view! {
         <section
             class="stratum-mesh-shell rounded-xl border p-3 sm:p-4 font-mono space-y-3"
@@ -990,10 +887,12 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                         let p = active_palette.get();
                         format!("border-color:{}; color:{};", p.dim, p.fg)
                     }
+                    disabled=move|| !advertised.get() || !connected.get() || windows.with(|w|w.entries.is_empty())
+                    title="Requires a voice-enabled attachment with verified windows"
                     aria-pressed=move || (active_tab.get() == StratumTab::Voice).to_string()
                     on:click=move |_| active_tab.set(StratumTab::Voice)
                 >
-                    "VOICE"
+                    {move||if advertised.get() {"VOICE"}else{"VOICE OFF"}}
                 </button>
                 <button
                     type="button"
@@ -1115,122 +1014,18 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                         />
                     </div>
 
-                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <button
-                            type="button"
-                            class="px-2.5 py-1 rounded border"
-                            on:click=move |_| voice_state.update(|v| v.muted = !v.muted)
-                        >
-                            {move || if voice_state.get().muted { "TTS: MUTED" } else { "TTS: ON" }}
-                        </button>
-                    </div>
-
-                    {move || voice_state.get().last_spoken.map(|caption| view! {
-                        <div class="rounded border px-3 py-2 text-xs flex items-center justify-between gap-2" style=move || format!("border-color:{};", active_palette.get().dim)>
-                            <span>{format!("SAY: {caption}")}</span>
-                            <button
-                                type="button"
-                                class="px-2 py-0.5 rounded border shrink-0"
-                                on:click=move |_| {
-                                    #[cfg(target_arch = "wasm32")]
-                                    speak_local_tts(&caption);
-                                }
-                            >
-                                "REPLAY"
-                            </button>
-                        </div>
-                    })}
-
-                    // Explicit vendor-privacy disclosure & consent before Web Speech STT
-                    {move || stt_notice.get().map(|notice| view! {
-                        <div class="rounded border border-amber-500/60 bg-amber-950/40 px-3 py-2 text-xs space-y-2">
-                            <p>{notice}</p>
-                            <Show when=move || !voice_state.get().browser_stt_consent>
-                                <button
-                                    type="button"
-                                    class="px-3 py-1 rounded border border-amber-400 font-bold"
-                                    on:click=move |_| {
-                                        voice_state.update(|v| v.browser_stt_consent = true);
-                                        stt_notice.set(None);
-                                    }
-                                >
-                                    "Consent & Enable Browser Mic STT"
-                                </button>
-                            </Show>
-                        </div>
-                    })}
-
-                    // Push-to-Talk + Editable Sanitised Draft + Explicit Confirm / Enter / Cancel
-                    <div class="space-y-2 rounded border p-3" style=move || format!("border-color:{};", active_palette.get().accent)>
-                        <div class="flex items-center justify-between gap-2 text-xs">
-                            <span class="font-bold">
-                                {move || format!(
-                                    "VOICE DRAFT -> {}",
-                                    active_node.get().map(|n| n.alias).unwrap_or_else(|| "No node".to_owned())
-                                )}
-                            </span>
-                            <span class="opacity-75">
-                                {move || format!("pose: {}", voice_state.get().effective_pose(connected.get()).as_str())}
-                            </span>
-                        </div>
-                        <textarea
-                            rows="2"
-                            class="w-full rounded border bg-black/60 px-3 py-2 text-sm focus:outline-none"
-                            style=move || format!("border-color:{}; color:{};", active_palette.get().dim, active_palette.get().fg)
-                            placeholder="Tap Push-to-Talk or type here. Draft stays local until you tap Send."
-                            prop:value=move || voice_state.get().draft
-                            on:input=move |ev| {
-                                let raw = event_target_value(&ev);
-                                voice_state.update(|v| v.set_draft(&raw));
-                            }
-                        />
-                        <div class="flex flex-wrap gap-2 text-xs font-bold">
-                            <button
-                                type="button"
-                                class="px-4 py-2 rounded border"
-                                style=move || {
-                                    let p = active_palette.get();
-                                    if voice_state.get().phase == VoicePhase::Listening {
-                                        "background:#ef4444; color:#fff; border-color:#ef4444;".to_owned()
-                                    } else {
-                                        format!("background:{}; color:{}; border-color:{};", p.accent, p.bg, p.accent)
-                                    }
-                                }
-                                disabled=move || voice_state.get().phase == VoicePhase::Listening
-                                on:click=on_ptt
-                            >
-                                {move || if voice_state.get().phase == VoicePhase::Listening { "● LISTENING…" } else { "🎙 PUSH TO TALK" }}
-                            </button>
-                            <button
-                                type="button"
-                                class="px-3 py-2 rounded border"
-                                disabled=move || !connected.get() || voice_state.get().phase == VoicePhase::Listening || voice_state.get().draft.is_empty()
-                                on:click=move |_| dispatch_voice(false)
-                            >
-                                "SEND TEXT"
-                            </button>
-                            <button
-                                type="button"
-                                class="px-3 py-2 rounded border"
-                                disabled=move || !connected.get() || voice_state.get().phase == VoicePhase::Listening || voice_state.get().draft.is_empty()
-                                on:click=move |_| dispatch_voice(true)
-                            >
-                                "SEND + ENTER ↵"
-                            </button>
-                            <button
-                                type="button"
-                                class="px-3 py-2 rounded border opacity-80 ml-auto"
-                                on:click=move |_| {
-                                    #[cfg(target_arch = "wasm32")]
-                                    recognition.set_value(None);
-                                    voice_state.update(|v| v.cancel_draft());
-                                }
-                            >
-                                "CANCEL"
-                            </button>
-                        </div>
-
-                    </div>
+                    <p role="status">{move||{
+                        if !connected.get(){return "Attach a workspace to use voice.".to_owned();}
+                        windows.with(|w|{
+                            if w.pending.is_some(){return "Confirming window…".to_owned();}
+                            w.entries.iter().find(|t|t.active).map(|t|format!("{} / {} / {} ({})",active_node.get().map(|n|n.alias).unwrap_or_default(),active_node.get().map(|n|n.session).unwrap_or_default(),t.name,t.id)).unwrap_or_else(||"Waiting for a verified tmux window. Voice needs a window-capable node.".into())
+                        })
+                    }}</p>
+                    <pre data-session-output="" tabindex="0" aria-label="Window output for selection" style="max-height:9rem;overflow:auto;user-select:text">{move||{
+                        terminal_rev.track();
+                        if connected.get() {terminal_sv.with_value(|t|t.screen_text().join("\n").trim_end().to_string())}else{String::new()}
+                    }}</pre>
+                    {speech}
                 </div>
             </Show>
 

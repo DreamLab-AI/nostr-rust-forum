@@ -3,10 +3,10 @@
 use serde::Deserialize;
 use std::collections::HashSet;
 
-pub(super) const LIST: &str = r#"{"type":"window_list"}"#;
+pub const LIST: &str = r#"{"type":"window_list"}"#;
 
 #[derive(Deserialize, Clone, Debug, Eq, PartialEq)]
-pub(super) struct Window {
+pub struct Window {
     pub id: String,
     pub name: String,
     pub active: bool,
@@ -21,7 +21,7 @@ enum Reply {
 }
 
 #[derive(Default)]
-pub(super) struct Windows {
+pub struct Windows {
     pub entries: Vec<Window>,
     pub pending: Option<String>,
     pub waiting: bool,
@@ -30,7 +30,7 @@ pub(super) struct Windows {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Action {
+pub enum Action {
     Updated,
     Resume(String),
     Ignore,
@@ -47,8 +47,23 @@ impl Windows {
     }
 
     pub fn select(&mut self, target: &Window) -> Option<String> {
-        if self.waiting || self.pending.is_some() || target.active || !self.entries.contains(target)
-        {
+        if target.active {
+            return None;
+        }
+        self.switch(target)
+    }
+
+    /// Only after an explicit confirmation. Bind the initially shared view to a private window.
+    pub fn pin(&mut self) -> Option<String> {
+        if self.pinned.is_some() {
+            return None;
+        }
+        let current = self.entries.iter().find(|w| w.active)?.clone();
+        self.switch(&current)
+    }
+
+    fn switch(&mut self, target: &Window) -> Option<String> {
+        if self.waiting || self.pending.is_some() || !self.entries.contains(target) {
             return None;
         }
         self.pending = Some(target.id.clone());
@@ -121,6 +136,22 @@ mod tests {
     use super::*;
     const TWO: &str = r#"{"type":"window_list","windows":[{"id":"@2","active":true,"name":"a","activity":100},{"id":"@9","active":false,"name":"b","activity":101}]}"#;
     const ACK: &str = r#"{"type":"window_switched","id":"@9","nonce":"once"}"#;
+    #[test]
+    fn pin_single_active_window_requires_ack_and_new_snapshot() {
+        let mut w = Windows::default();
+        assert!(w.pin().is_none());
+        assert!(w.probe());
+        let one = r#"{"type":"window_list","windows":[{"id":"@9","active":true,"name":"only","activity":1}]}"#;
+        assert_eq!(w.reply(one), Action::Updated);
+        assert!(w.pin().unwrap().contains("@9"));
+        assert!(w.pinned.is_none());
+        assert!(w.pin().is_none());
+        assert!(matches!(w.reply(ACK), Action::Resume(_)));
+        assert!(w.entries.is_empty());
+        assert!(w.probe());
+        assert_eq!(w.reply(one), Action::Updated);
+        assert!(w.pin().is_none());
+    }
     #[test]
     fn needs_positive_snapshot_and_exact_pending_target() {
         let mut w = Windows::default();
