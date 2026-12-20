@@ -1353,6 +1353,13 @@ async fn ensure_schema(env: &Env) -> bool {
         }
     }
 
+    // --- ADR-2024 panel binding column (migration 0019; error ignored if it
+    // exists). Read only to compute the bound boundary, which `warn` logs.
+    let _ = db
+        .prepare(relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL)
+        .run()
+        .await;
+
     // --- Whitelist columns (idempotent: errors ignored if column exists) ---
     let alter_stmts = [
         "ALTER TABLE whitelist ADD COLUMN is_admin INTEGER DEFAULT 0",

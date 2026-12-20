@@ -29,6 +29,7 @@ use super::calendar_projection;
 use super::filter::{self, NostrFilter};
 use super::kanban_gate;
 use super::nip42::{self, AuthMode};
+use super::panel_binding;
 use super::receipts::{self, ReceiptOutcome, ReceiptStore};
 use super::NostrRelayDO;
 
@@ -421,6 +422,38 @@ pub(crate) fn plan_request_boundary(
     advertised_default: RiskTier,
     calibration_key: &[u8],
 ) -> RequestBoundary {
+    plan_boundary_with(
+        governance::effective_tier,
+        case_id,
+        request_pubkey,
+        request_tags,
+        request_content,
+        panel_tags,
+        advertised_default,
+        calibration_key,
+    )
+}
+
+/// The rule that turns (panel properties, request properties, declared tier,
+/// advertised default) into the effective tier: [`governance::effective_tier`]
+/// for the legacy boundary, [`governance::effective_tier_bound`] for ADR-2024's.
+pub(crate) type TierRule =
+    fn(Option<&TaskProperties>, Option<&TaskProperties>, Option<RiskTier>, RiskTier) -> RiskTier;
+
+/// [`plan_request_boundary`] with the tier rule as a parameter, so the legacy
+/// and the operator-bound (ADR-2024) boundaries are derived by one body and
+/// cannot drift apart in anything but the rule.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_boundary_with(
+    tier_rule: TierRule,
+    case_id: &str,
+    request_pubkey: &str,
+    request_tags: &[Vec<String>],
+    request_content: &str,
+    panel_tags: Option<&[Vec<String>]>,
+    advertised_default: RiskTier,
+    calibration_key: &[u8],
+) -> RequestBoundary {
     let panel_props = panel_tags.and_then(TaskProperties::from_tags);
     // ADR-2013: an ontology proposal's `level` tag contributes a property floor
     // of its own — `schema` and `demotion` carry `stakes: critical`, whose
@@ -435,7 +468,7 @@ pub(crate) fn plan_request_boundary(
     );
     let merged = TaskProperties::merge_opt(panel_props.as_ref(), request_props.as_ref());
     let declared = declared_tier(request_tags, request_content);
-    let effective = governance::effective_tier(
+    let effective = tier_rule(
         panel_props.as_ref(),
         request_props.as_ref(),
         declared,
@@ -5148,15 +5181,43 @@ impl NostrRelayDO {
                 governance::ENV_CALIBRATION_SELECTION_KEY
             );
         }
-        let boundary = plan_request_boundary(
+        let advertised = self.advertised_default_tier();
+        let legacy = plan_request_boundary(
             d_tag,
             &event.pubkey,
             &event.tags,
             &event.content,
             panel_tags.as_deref(),
-            self.advertised_default_tier(),
+            advertised,
             &calibration_key,
         );
+        // ADR-2024: the operator-bound answer, from the panel bound to the
+        // requester rather than the one the request cites. `warn` (default)
+        // stores the legacy answer and logs the difference.
+        let mode = self.panel_binding_mode();
+        let bound_tags = self.bound_panel_tags(event).await;
+        let bound = panel_binding::plan_bound_request_boundary(
+            d_tag,
+            &event.pubkey,
+            &event.tags,
+            &event.content,
+            bound_tags.as_deref(),
+            advertised,
+            &calibration_key,
+        );
+        let choice = panel_binding::choose_boundary(mode, legacy, bound);
+        if let Some(div) = choice.divergence {
+            console_warn!(
+                "ADR-2024 {}: case {} by {} legacy tier {} bound tier {} (stored {})",
+                mode.as_str(),
+                d_tag,
+                event.pubkey,
+                div.legacy.as_str(),
+                div.bound.as_str(),
+                choice.stored.effective.as_str()
+            );
+        }
+        let boundary = choice.stored;
 
         let stmt = db.prepare(CASE_UPSERT_SQL);
         if let Ok(bound) = stmt.bind(&[

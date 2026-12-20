@@ -42,6 +42,11 @@ struct RegisterAgentBody {
     description: String,
     #[serde(default = "default_rate_limit")]
     rate_limit_per_min: u32,
+    /// ADR-2024: the `31400:<author>:<d>` address of the panel that governs
+    /// this agent's escalation boundary. Omitted leaves any existing binding
+    /// as it is.
+    #[serde(default)]
+    panel_address: Option<String>,
 }
 
 fn default_rate_limit() -> u32 {
@@ -108,6 +113,45 @@ fn validate_agent_fields(pubkey: &str, name: &str) -> std::result::Result<(), &'
 fn canonical_agent_pubkey(pubkey: &str, name: &str) -> std::result::Result<String, &'static str> {
     validate_agent_fields(pubkey, name)?;
     Ok(pubkey.to_ascii_lowercase())
+}
+
+/// Upsert of an agent's registry row, shared by register and provision.
+///
+/// An upsert rather than `INSERT OR REPLACE`: replacing the row would silently
+/// drop columns this statement does not name, such as the operator's ADR-2024
+/// panel binding. Names no column added after migration 0002, so it works on a
+/// database that has not yet gained `panel_address`.
+pub(crate) const REGISTER_AGENT_SQL: &str = "INSERT INTO agent_registry \
+     (pubkey, name, description, registered_by, registered_at, rate_limit_per_min, active) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) \
+     ON CONFLICT(pubkey) DO UPDATE SET \
+     name = excluded.name, description = excluded.description, \
+     registered_by = excluded.registered_by, registered_at = excluded.registered_at, \
+     rate_limit_per_min = excluded.rate_limit_per_min, active = 1";
+
+/// ADR-2024: record the operator's panel binding (relay migration 0019).
+pub(crate) const BIND_AGENT_PANEL_SQL: &str =
+    "UPDATE agent_registry SET panel_address = ?2 WHERE pubkey = ?1";
+
+/// Validate an optional ADR-2024 panel binding for `agent_pubkey` (already
+/// canonical) and return the canonical address to store.
+///
+/// Refused: anything that is not a `31400:<64-hex>:<d>` address, and a panel
+/// the agent authored itself (Decision 1: a panel is never authored by the
+/// agent it governs, so an agent cannot be its own escalation boundary).
+fn panel_binding_for(
+    agent_pubkey: &str,
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let address = nostr_bbs_core::governance::parse_panel_address(raw.trim())
+        .ok_or("invalid panel_address: must be 31400:<64 hex author>:<d>")?;
+    if !address.may_govern(agent_pubkey) {
+        return Err("panel_address refused: an agent cannot be bound to a panel it authored");
+    }
+    Ok(Some(address.to_address()))
 }
 
 /// Pure validation/normalisation for [`ProvisionAgentBody`].
@@ -374,30 +418,46 @@ pub async fn handle_register_agent(
         Err(msg) => return error_json(env, msg, 400),
     };
 
+    let panel_address = match panel_binding_for(&pubkey, body.panel_address.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => return error_json(env, msg, 400),
+    };
+
     let db = relay_db(env)?;
     let now = now_secs();
 
-    db.prepare(
-        "INSERT OR REPLACE INTO agent_registry \
-         (pubkey, name, description, registered_by, registered_at, rate_limit_per_min, active) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-    )
-    .bind(&[
+    let register = db.prepare(REGISTER_AGENT_SQL).bind(&[
         JsValue::from_str(&pubkey),
         JsValue::from_str(&body.name),
         JsValue::from_str(&body.description),
         JsValue::from_str(&admin_pk),
         JsValue::from_f64(now as f64),
         JsValue::from_f64(body.rate_limit_per_min as f64),
-    ])?
-    .run()
-    .await?;
+    ])?;
+    match &panel_address {
+        // One batch, so a binding the database cannot store (migration 0019
+        // not yet applied) fails the whole registration rather than half of it.
+        Some(address) => {
+            let bind = db
+                .prepare(BIND_AGENT_PANEL_SQL)
+                .bind(&[JsValue::from_str(&pubkey), JsValue::from_str(address)])?;
+            db.batch(vec![register, bind]).await?;
+        }
+        None => {
+            register.run().await?;
+        }
+    }
 
     // Echo what was STORED, not what was sent: a caller that posted uppercase
     // hex needs to see the identity its agent will actually be known by.
     json_response(
         env,
-        &json!({ "ok": true, "pubkey": pubkey, "name": body.name }),
+        &json!({
+            "ok": true,
+            "pubkey": pubkey,
+            "name": body.name,
+            "panel_address": panel_address,
+        }),
         201,
     )
 }
@@ -414,8 +474,8 @@ pub async fn handle_register_agent(
 ///    removes a cohort). Binds the same statement as the relay worker's
 ///    `/api/whitelist/add` ([`WHITELIST_GRANT_COHORTS_SQL`]), so the two paths
 ///    converge on identical row shapes.
-/// 2. Registry upsert — `INSERT OR REPLACE` into `agent_registry`, reusing the
-///    exact column set written by [`handle_register_agent`].
+/// 2. Registry upsert — [`REGISTER_AGENT_SQL`] into `agent_registry`, the
+///    statement [`handle_register_agent`] uses (an existing panel binding is kept).
 ///
 /// Because both tables live in the same physical D1, the two writes are issued
 /// as a single `db.batch(...)` — D1 batches run in one implicit transaction, so
@@ -470,21 +530,15 @@ pub async fn handle_provision_agent(
         JsValue::from_str(&admin_pk),
     ])?;
 
-    // Registry write — identical column set to handle_register_agent.
-    let registry_stmt = db
-        .prepare(
-            "INSERT OR REPLACE INTO agent_registry \
-             (pubkey, name, description, registered_by, registered_at, rate_limit_per_min, active) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-        )
-        .bind(&[
-            JsValue::from_str(&p.pubkey),
-            JsValue::from_str(&p.name),
-            JsValue::from_str(&p.description),
-            JsValue::from_str(&admin_pk),
-            JsValue::from_f64(now as f64),
-            JsValue::from_f64(p.rate_limit_per_min as f64),
-        ])?;
+    // Registry write — the same upsert as handle_register_agent.
+    let registry_stmt = db.prepare(REGISTER_AGENT_SQL).bind(&[
+        JsValue::from_str(&p.pubkey),
+        JsValue::from_str(&p.name),
+        JsValue::from_str(&p.description),
+        JsValue::from_str(&admin_pk),
+        JsValue::from_f64(now as f64),
+        JsValue::from_f64(p.rate_limit_per_min as f64),
+    ])?;
 
     // Same physical D1 → atomic batch. All-or-nothing; no partial state.
     db.batch(vec![whitelist_stmt, registry_stmt]).await?;
@@ -1915,5 +1969,113 @@ mod augmentation_api_tests {
         assert_eq!(median(&[]), 0);
         assert_eq!(percentile(&[7], 0.9), 7);
         assert_eq!(median(&[7]), 7);
+    }
+}
+
+#[cfg(test)]
+mod panel_binding_tests {
+    //! ADR-2024 Decision 1: the operator binds an agent's escalation panel at
+    //! registration, and never to a panel the agent authored.
+    use super::{panel_binding_for, BIND_AGENT_PANEL_SQL, REGISTER_AGENT_SQL};
+    use rusqlite::{params, Connection};
+
+    const AGENT: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const OPERATOR: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+
+    #[test]
+    fn self_authored_panel_binding_is_refused() {
+        let own = format!("31400:{AGENT}:mine");
+        assert!(panel_binding_for(AGENT, Some(&own)).is_err());
+        // Case does not disguise the author.
+        let shouted = format!("31400:{}:mine", AGENT.to_uppercase());
+        assert!(panel_binding_for(AGENT, Some(&shouted)).is_err());
+    }
+
+    #[test]
+    fn operator_panel_binding_is_accepted_and_canonicalised() {
+        let raw = format!("31400:{}:dream-machine", OPERATOR.to_uppercase());
+        assert_eq!(
+            panel_binding_for(AGENT, Some(&raw)).unwrap(),
+            Some(format!("31400:{OPERATOR}:dream-machine"))
+        );
+        assert_eq!(panel_binding_for(AGENT, None).unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_panel_binding_is_refused() {
+        for bad in [
+            format!("31402:{OPERATOR}:p"),
+            format!("31400:{OPERATOR}:"),
+            "31400:abc:p".to_string(),
+            String::new(),
+        ] {
+            assert!(panel_binding_for(AGENT, Some(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../nostr-bbs-relay-worker/migrations/0002_governance.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(include_str!(
+            "../../nostr-bbs-relay-worker/migrations/0019_agent_panel_binding.sql"
+        ))
+        .unwrap();
+        conn
+    }
+
+    fn register(conn: &Connection, name: &str, active_before: Option<i64>) {
+        if let Some(a) = active_before {
+            conn.execute(
+                "UPDATE agent_registry SET active = ?2 WHERE pubkey = ?1",
+                params![AGENT, a],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            REGISTER_AGENT_SQL,
+            params![AGENT, name, "d", OPERATOR, 10_i64, 60_i64],
+        )
+        .unwrap();
+    }
+
+    fn row(conn: &Connection) -> (String, i64, Option<String>) {
+        conn.query_row(
+            "SELECT name, active, panel_address FROM agent_registry WHERE pubkey = ?1",
+            [AGENT],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Re-registering or re-provisioning an agent must not silently drop the
+    /// operator's binding, which `INSERT OR REPLACE` would do.
+    #[test]
+    fn re_registration_keeps_the_binding_and_reactivates() {
+        let conn = db();
+        register(&conn, "first", None);
+        let address = format!("31400:{OPERATOR}:p");
+        conn.execute(BIND_AGENT_PANEL_SQL, params![AGENT, address])
+            .unwrap();
+        register(&conn, "renamed", Some(0));
+        assert_eq!(row(&conn), ("renamed".to_string(), 1, Some(address)));
+    }
+
+    /// Without migration 0019 a plain registration still works: the
+    /// statement does not name the new column.
+    #[test]
+    fn registration_without_the_binding_column_still_works() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../nostr-bbs-relay-worker/migrations/0002_governance.sql"
+        ))
+        .unwrap();
+        conn.execute(
+            REGISTER_AGENT_SQL,
+            params![AGENT, "a", "d", OPERATOR, 10_i64, 60_i64],
+        )
+        .unwrap();
     }
 }

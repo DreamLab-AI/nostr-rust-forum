@@ -582,6 +582,94 @@ pub fn effective_tier(
     }
 }
 
+/// The tier under ADR-2024's operator-bound rule (Decision 3).
+///
+/// Identical to [`effective_tier`] except where the operator has declared
+/// nothing: with no panel properties, the advertised default is a floor
+/// rather than a fallback, so an agent's own inputs (its `risk_tier` and any
+/// properties it restates on the request) can only raise the boundary.
+/// Under [`effective_tier`], a request that cites no panel and declares `low`
+/// sets its own boundary; under this rule it folds up to the default.
+///
+/// `panel_props` must come from the panel the operator bound to the agent,
+/// never from a panel the request chose; that binding is the relay's job.
+///
+/// Kept separate from [`effective_tier`] because that function is shared with
+/// the client's boundary view, and the relay computes both answers during the
+/// `warn` rollout phase while still storing the legacy one.
+pub fn effective_tier_bound(
+    panel_props: Option<&TaskProperties>,
+    request_props: Option<&TaskProperties>,
+    declared: Option<RiskTier>,
+    advertised_default: RiskTier,
+) -> RiskTier {
+    let tier = effective_tier(panel_props, request_props, declared, advertised_default);
+    if panel_props.is_some() {
+        tier
+    } else {
+        tier.max(advertised_default)
+    }
+}
+
+/// A parsed `31400:<author>:<d>` panel address (NIP-33), as an operator binds
+/// it to an agent under ADR-2024.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelAddress {
+    /// The panel author's x-only pubkey, lower-case hex.
+    pub pubkey: String,
+    /// The panel's `d` tag.
+    pub d: String,
+}
+
+impl PanelAddress {
+    /// ADR-2024 Decision 1: a panel is never authored by the agent it governs.
+    ///
+    /// ```
+    /// use nostr_bbs_core::governance::parse_panel_address;
+    /// let agent = "aa".repeat(32);
+    /// let own = parse_panel_address(&format!("31400:{agent}:p")).unwrap();
+    /// assert!(!own.may_govern(&agent));
+    /// ```
+    pub fn may_govern(&self, agent_pubkey: &str) -> bool {
+        !self.pubkey.eq_ignore_ascii_case(agent_pubkey)
+    }
+
+    /// The canonical address string, `31400:<lower-case author>:<d>`.
+    pub fn to_address(&self) -> String {
+        format!("{}:{}:{}", KIND_PANEL_DEFINITION, self.pubkey, self.d)
+    }
+}
+
+/// Parse a panel address. Only kind 31400, a 64-hex author and a non-empty
+/// `d` are accepted; the author is lower-cased, and `d` keeps any further
+/// colons (NIP-33 addresses split only twice).
+///
+/// ```
+/// use nostr_bbs_core::governance::parse_panel_address;
+/// let author = "BB".repeat(32);
+/// let a = parse_panel_address(&format!("31400:{author}:dream:machine")).unwrap();
+/// assert_eq!(a.pubkey, "bb".repeat(32));
+/// assert_eq!(a.d, "dream:machine");
+/// assert!(parse_panel_address(&format!("31402:{author}:p")).is_none());
+/// ```
+pub fn parse_panel_address(raw: &str) -> Option<PanelAddress> {
+    let mut parts = raw.splitn(3, ':');
+    let kind = parts.next()?.parse::<u64>().ok()?;
+    let pubkey = parts.next()?;
+    let d = parts.next()?;
+    if kind != KIND_PANEL_DEFINITION
+        || pubkey.len() != 64
+        || !pubkey.chars().all(|c| c.is_ascii_hexdigit())
+        || d.is_empty()
+    {
+        return None;
+    }
+    Some(PanelAddress {
+        pubkey: pubkey.to_ascii_lowercase(),
+        d: d.to_string(),
+    })
+}
+
 /// Whether the member surface may suppress this case (FR3.2, DDD §6).
 ///
 /// Suppression is a view filter over the *effective* tier, with two overrides
@@ -3335,6 +3423,63 @@ mod task_property_tests {
                 // The declared tier can only ever raise the result.
                 if let Some(d) = declared {
                     assert!(tier >= d, "declared tier was lowered: {d:?} => {tier:?}");
+                }
+            }
+        }
+    }
+
+    /// ADR-2024 Decision 3: with no operator panel declaration, the advertised
+    /// default is a floor. An agent that declares `low` and cites no panel no
+    /// longer sets its own boundary; under the legacy rule it did.
+    #[test]
+    fn declared_low_without_panel_folds_up_to_advertised_default() {
+        for default in [RiskTier::Low, RiskTier::Medium, RiskTier::High] {
+            let bound = effective_tier_bound(None, None, Some(RiskTier::Low), default);
+            assert_eq!(bound, default, "low folds up to the advertised {default:?}");
+        }
+        // The escape the decision closes, pinned so the difference is visible.
+        assert_eq!(
+            effective_tier(None, None, Some(RiskTier::Low), RiskTier::Medium),
+            RiskTier::Low
+        );
+        // A request's own restatement is agent input too: it may raise the
+        // boundary, never pull it under the floor.
+        let loose = TaskProperties::new(
+            Verifiability::Inspectable,
+            Reversibility::Reversible,
+            Stakes::Bounded,
+        );
+        assert_eq!(
+            effective_tier_bound(None, Some(&loose), Some(RiskTier::Low), RiskTier::Medium),
+            RiskTier::Medium
+        );
+        // Agent inputs still raise it.
+        assert_eq!(
+            effective_tier_bound(None, None, Some(RiskTier::Critical), RiskTier::Medium),
+            RiskTier::Critical
+        );
+    }
+
+    /// ADR-2024: an operator's panel declaration still governs under the
+    /// bound rule. A bound panel that declares low-risk work lets the agent's
+    /// `low` stand, exactly as the legacy rule does, over every triple.
+    #[test]
+    fn bound_rule_matches_legacy_whenever_the_operator_declares_properties() {
+        let tiers = [
+            None,
+            Some(RiskTier::Low),
+            Some(RiskTier::Medium),
+            Some(RiskTier::High),
+            Some(RiskTier::Critical),
+        ];
+        for props in all_triples() {
+            for declared in tiers {
+                for default in [RiskTier::Low, RiskTier::Medium, RiskTier::High] {
+                    assert_eq!(
+                        effective_tier_bound(Some(&props), None, declared, default),
+                        effective_tier(Some(&props), None, declared, default),
+                        "{props:?} declared={declared:?} default={default:?}"
+                    );
                 }
             }
         }

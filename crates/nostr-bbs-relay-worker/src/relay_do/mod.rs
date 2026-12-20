@@ -17,6 +17,7 @@
 //! - `filter` -- NIP-01 filter type, SQL query builder, in-memory matching
 //! - `broadcast` -- Event broadcasting, NIP-16 treatment, wire protocol, rate limiting
 //! - `nip_handlers` -- NIP-01/09/42/45 protocol handlers, event storage, whitelist
+//! - `panel_binding` -- ADR-2024 operator-bound escalation panels (`GOVERNANCE_PANEL_BINDING`)
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
 //! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
 //! - `post_rules` -- the SQL tag readers `SECTION-STATS` builds its statements from
@@ -30,6 +31,9 @@ pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPRO
 mod mod_cache;
 mod nip42;
 mod nip_handlers;
+mod panel_binding;
+#[cfg(test)]
+mod panel_binding_tests;
 mod post_rules;
 mod push_fanout;
 mod read_cache;
@@ -45,6 +49,7 @@ mod writes_closed;
 
 use crate::auth::AdminCache;
 pub(crate) use mod_cache::ModCache;
+pub(crate) use panel_binding::AGENT_PANEL_ADDRESS_ALTER_SQL;
 use read_cache::{ActivityLedger, TtlCache, LOOKUP_TTL_SECS, NEGATIVE_LOOKUP_TTL_SECS};
 
 #[cfg(feature = "test-exports")]

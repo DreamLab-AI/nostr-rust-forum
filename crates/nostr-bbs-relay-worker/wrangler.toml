@@ -101,6 +101,18 @@ RELAY_URL_ALIASES = ""
 ESCALATION_DEFAULT_TIER    = "medium"
 ESCALATION_DEFAULT_POSTURE = "escalate_to_human"
 
+# Operator-bound escalation panels (ADR-2024). An agent's panel is the one an
+# admin binds at registration (agent_registry.panel_address, migration 0019),
+# never the one its 31402 cites, and with no operator declaration the
+# ESCALATION_DEFAULT_TIER above is a floor rather than a fallback.
+#   "warn"    (default; also for unset or unrecognised) — the relay computes
+#             both boundaries, stores the legacy one, and logs every case where
+#             the bound one differs ("ADR-2024 warn: case ...").
+#   "enforce" — the bound boundary is stored.
+# Switch to "enforce" only after the warn logs show no unexplained divergence
+# and the operator's panel is published and bound.
+GOVERNANCE_PANEL_BINDING = "warn"
+
 # Calibration sampling (FR6.3 / ADR-2011). CALIBRATION_SELECTION_KEY is
 # deliberately NOT declared here as a plaintext var: it is a SECRET, set with
 #
