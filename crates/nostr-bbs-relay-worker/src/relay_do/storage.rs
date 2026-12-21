@@ -47,11 +47,41 @@ ON CONFLICT (id) DO NOTHING";
 
 /// Delete the rows for the same `(kind, pubkey, d_tag)` that the incoming
 /// event supersedes. Binds `?1` id, `?2` pubkey, `?3` created_at, `?4` kind,
-/// `?5` d_tag.
+/// `?5` d_tag. A kind-31402 uses [`REQUEST_PRUNE_SQL`] instead
+/// ([`addressable_prune_sql`]).
 pub(crate) const ADDRESSABLE_PRUNE_SQL: &str = "\
 DELETE FROM events \
 WHERE pubkey = ?2 AND kind = ?4 AND d_tag = ?5 AND id <> ?1 \
   AND (created_at < ?3 OR (created_at = ?3 AND id > ?1))";
+
+/// [`ADDRESSABLE_PRUNE_SQL`] for a kind-31402: never a 31402 that has taken
+/// effect (a request a case holds, an admitted appeal). Same binds.
+///
+/// Review r13, R13-6: a request re-post that passed the pre-check while its
+/// case was open could otherwise prune the request a decision had just come
+/// to cite, and an appeal whose `d` collided with an address could prune that
+/// address's held request. A re-post the case does take leaves the replaced
+/// request stored until the handler prunes again after the projection, when
+/// the case no longer holds it (`case_holding::prune_replaced_requests`). A
+/// 31403 is still replaced by its signer's newer 31403 on the case, by design:
+/// the decision row keeps the signed event, and the envelope repair never
+/// restores a replaced one.
+pub(crate) const REQUEST_PRUNE_SQL: &str = concat!(
+    "DELETE FROM events AS e \
+     WHERE e.pubkey = ?2 AND e.kind = ?4 AND e.d_tag = ?5 AND e.id <> ?1 \
+       AND (e.created_at < ?3 OR (e.created_at = ?3 AND e.id > ?1)) \
+       AND NOT ",
+    governance_projected!()
+);
+
+/// The prune an addressable event of `kind` runs after its insert.
+pub(crate) fn addressable_prune_sql(kind: u64) -> &'static str {
+    if kind == nostr_bbs_core::governance::KIND_ACTION_REQUEST {
+        REQUEST_PRUNE_SQL
+    } else {
+        ADDRESSABLE_PRUNE_SQL
+    }
+}
 
 /// Plain replaceable (kind 0, 3, 10000-19999) counterpart of
 /// [`ADDRESSABLE_INSERT_SQL`]: the key is `(kind, pubkey)` with no `d_tag`.
@@ -220,7 +250,7 @@ impl NostrRelayDO {
                 // harmless when the insert was refused: a row the incoming
                 // event beats is beaten by the row that refused it.
                 let insert_stmt = db.prepare(ADDRESSABLE_INSERT_SQL);
-                let prune_stmt = db.prepare(ADDRESSABLE_PRUNE_SQL);
+                let prune_stmt = db.prepare(addressable_prune_sql(event.kind));
                 let prune_binds = [
                     JsValue::from_str(&event.id),
                     JsValue::from_str(&event.pubkey),

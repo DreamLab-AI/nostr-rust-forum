@@ -230,7 +230,7 @@ mod tests {
     };
     use crate::relay_do::nip_handlers::CASE_UPSERT_SQL;
     use crate::relay_do::receipts::test_support::governance_db;
-    use crate::relay_do::storage::{ADDRESSABLE_INSERT_SQL, ADDRESSABLE_PRUNE_SQL};
+    use crate::relay_do::storage::{ADDRESSABLE_INSERT_SQL, REQUEST_PRUNE_SQL};
     use nostr_bbs_core::event::{sign_event_deterministic, UnsignedEvent};
     use nostr_bbs_core::keys::signing_key_from_bytes;
     use rusqlite::{params, Connection, OptionalExtension};
@@ -376,7 +376,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            ADDRESSABLE_PRUNE_SQL,
+            REQUEST_PRUNE_SQL,
             params![e.id, e.pubkey, e.created_at as i64, e.kind as i64, d],
         )
         .unwrap();
@@ -415,6 +415,13 @@ mod tests {
                 .unwrap();
             return Err(reason);
         }
+        // `prune_replaced_requests`: the case holds `e` now.
+        let d = d_of(e);
+        conn.execute(
+            REQUEST_PRUNE_SQL,
+            params![e.id, e.pubkey, e.created_at as i64, e.kind as i64, d],
+        )
+        .unwrap();
         Ok(())
     }
 

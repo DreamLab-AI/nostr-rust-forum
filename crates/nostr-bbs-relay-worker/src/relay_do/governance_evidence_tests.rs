@@ -859,3 +859,159 @@ fn r13_7_a_same_signer_supersession_whose_projection_failed_leaves_the_target_re
     assert!(relay.stored(&decision.id));
     assert_eq!(relay.state(), "decided");
 }
+
+// ── R13-5: an appeal's undo is bound to that appeal ─────────────────────────
+
+/// R13-5: appeal P reopens the case and its store stalls; decision B decides
+/// the case again; appeal P2, citing B, reopens it and is acknowledged; then
+/// P's store fails. P's undo was guarded only on the case being `reopened`, so
+/// it took back P2's reopening.
+#[test]
+fn r13_5_an_appeal_undo_cannot_take_back_a_later_acknowledged_appeal() {
+    let (relay, request, decision) = decided();
+    let p = appeal(200, "appeal:p", &decision);
+    let admitted_p = block_on(appeal_gate::admit(&relay, &p)).unwrap().unwrap();
+    assert!(block_on(appeal_gate::claim(&relay, &p, &admitted_p)).unwrap());
+    assert_eq!(relay.state(), "reopened");
+    let b = decide(OTHER_ADMIN, 300, &request, REJECT);
+    let admitted_b = block_on(decision_gate::admit(&relay, &b)).unwrap().unwrap();
+    block_on(decision_gate::project_and_store(&relay, &b, &admitted_b)).unwrap();
+    let p2 = appeal(400, "appeal:p2", &b);
+    let admitted_p2 = block_on(appeal_gate::admit(&relay, &p2)).unwrap().unwrap();
+    block_on(appeal_gate::project_and_store(&relay, &p2, &admitted_p2)).unwrap();
+    assert_eq!(relay.state(), "reopened");
+    // P's stalled store now fails.
+    relay.fail_next_store.set(true);
+    assert!(block_on(appeal_gate::store(&relay, &p, &admitted_p, true)).is_err());
+    assert_eq!(
+        relay.state(),
+        "reopened",
+        "P's undo took back P2's reopening"
+    );
+    assert_eq!(
+        relay.receipt(&p2.id).as_deref(),
+        Some("projection-committed")
+    );
+}
+
+/// The neighbour: with nothing after it, P's undo still restores the case.
+#[test]
+fn r13_5_an_appeal_whose_store_fails_with_nothing_after_it_is_undone() {
+    let (relay, _, decision) = decided();
+    let p = appeal(200, "appeal:p", &decision);
+    let admitted = block_on(appeal_gate::admit(&relay, &p)).unwrap().unwrap();
+    relay.fail_next_store.set(true);
+    assert!(block_on(appeal_gate::project_and_store(&relay, &p, &admitted)).is_err());
+    assert_eq!(relay.state(), "decided");
+    assert_eq!(relay.receipt(&p.id), None);
+}
+
+// ── R13-6: addressable replacement cannot evict a held request ─────────────
+
+/// A second case opened by the agent, with its stored request.
+fn second_case(relay: &Relay, id: &str) -> NostrEvent {
+    let request = sign(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        60,
+        vec![tag(&["d", id])],
+        r#"{"fields":{}}"#,
+    );
+    block_on(GovernanceIo::store_event(relay, &request));
+    relay
+        .conn
+        .execute(
+            "INSERT INTO broker_cases (id, category, subject_kind, subject_id, title, state, \
+             created_by, nostr_event_id, created_at, updated_at) \
+             VALUES (?1, 'manual_submission', 'opaque', 'x', 't', 'open', ?2, ?3, 60, 60)",
+            params![id, request.pubkey, request.id],
+        )
+        .unwrap();
+    request
+}
+
+/// R13-6 (1): an appeal of case X whose own `d` names case Y, which the
+/// appellant also holds, used to be stored at (31402, appellant, Y) and so
+/// prune Y's held request.
+#[test]
+fn r13_6_an_appeal_whose_d_names_a_case_is_refused_and_evicts_nothing() {
+    let (relay, _, decision) = decided();
+    let y = second_case(&relay, "vc-elev-other-case");
+    let p = appeal(200, "vc-elev-other-case", &decision);
+    let answer = block_on(appeal_gate::admit(&relay, &p));
+    assert_eq!(
+        answer.err().as_deref(),
+        Some(governance::APPEAL_D_NAMES_A_CASE)
+    );
+    assert!(relay.stored(&y.id));
+    // Even a store that bypassed the gate cannot prune a held request.
+    block_on(GovernanceIo::store_event(&relay, &p));
+    assert!(relay.stored(&y.id), "the held request was evicted");
+}
+
+/// R13-6 (2): a re-post R2 by the case's author passes the pre-check while
+/// the case is open; a decision citing R1 commits; R2's store pruned R1, the
+/// request the decided case holds and the decision cites, and R2 was then
+/// withdrawn. Storing a 31402 no longer evicts a request a case holds.
+#[test]
+fn r13_6_a_request_repost_racing_a_decision_never_evicts_the_held_request() {
+    let (relay, r1) = Relay::with_case("open", None);
+    let r2 = sign(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        70,
+        vec![tag(&["d", CASE])],
+        r#"{"fields":{"v":2}}"#,
+    );
+    let held = case_holding::CaseHolder::Held(case_holding::HeldRow {
+        created_by: r1.pubkey.clone(),
+        state: "open".into(),
+        request_id: Some(r1.id.clone()),
+        request_created_at: Some(r1.created_at),
+    });
+    assert_eq!(case_holding::request_ingest_refusal(&r2, &held), None);
+    let d = decide(DECIDER, 100, &r1, APPROVE);
+    let admitted = block_on(decision_gate::admit(&relay, &d)).unwrap().unwrap();
+    block_on(decision_gate::project_and_store(&relay, &d, &admitted)).unwrap();
+    block_on(GovernanceIo::store_event(&relay, &r2));
+    // The case did not take R2 (it is decided): the handler withdraws it.
+    relay
+        .conn
+        .execute(
+            case_holding::WITHDRAW_REQUEST_SQL,
+            params![r2.id, r2.pubkey],
+        )
+        .unwrap();
+    assert!(
+        relay.stored(&r1.id),
+        "the request the decision cites was evicted"
+    );
+    assert!(!relay.stored(&r2.id));
+}
+
+/// The neighbour: an ordinary re-post on an open case still replaces the
+/// held request once the case takes it (the prune runs again after the
+/// projection).
+#[test]
+fn r13_6_an_ordinary_repost_replaces_the_request_once_the_case_takes_it() {
+    let (relay, r1) = Relay::with_case("open", None);
+    let r2 = sign(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        70,
+        vec![tag(&["d", CASE])],
+        r#"{"fields":{"v":2}}"#,
+    );
+    block_on(GovernanceIo::store_event(&relay, &r2));
+    assert!(relay.stored(&r1.id), "R1 is held until the case takes R2");
+    relay
+        .conn
+        .execute(
+            "UPDATE broker_cases SET nostr_event_id = ?1 WHERE id = ?2",
+            params![r2.id, CASE],
+        )
+        .unwrap();
+    block_on(GovernanceIo::store_event(&relay, &r2));
+    assert!(!relay.stored(&r1.id), "the replaced request lingers");
+    assert!(relay.stored(&r2.id));
+}

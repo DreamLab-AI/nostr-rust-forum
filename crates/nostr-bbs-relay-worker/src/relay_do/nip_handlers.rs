@@ -2125,6 +2125,9 @@ impl NostrRelayDO {
                 Self::send_ok(ws, &event.id, false, reason);
                 return;
             }
+            // The case now holds this request: the one it replaced is no
+            // longer protected from the prune, which the store skipped (R13-6).
+            self.prune_replaced_requests(&event).await;
         }
         if saved {
             // ADR-2039: bring the topic-page memo up to date before the OK,

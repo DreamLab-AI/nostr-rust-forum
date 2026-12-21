@@ -1739,6 +1739,13 @@ pub const CASE_STATES_APPEALABLE: [&str; 5] = [
 /// The reason a relay gives for an appeal whose `case` tag names no case.
 pub const APPEAL_CASE_MISSING: &str = "blocked: case_missing";
 
+/// The reason a relay gives for an appeal whose own `d` is the id of a case.
+/// An appeal is a 31402, addressable by `(kind, appellant, d)`: stored at a
+/// case's id, it would replace the appellant's request that case holds
+/// (review r13, R13-6). The appeal names its case in the `case` tag; its `d`
+/// must be its own (for example `appeal:<case>:<n>`).
+pub const APPEAL_D_NAMES_A_CASE: &str = "blocked: appeal_d_names_a_case";
+
 /// The reason a relay gives for an appeal signed by anyone but the author of
 /// the request the case holds (compared case-insensitively).
 pub const APPEAL_NO_STANDING: &str = "blocked: appeal_no_standing";

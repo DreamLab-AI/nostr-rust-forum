@@ -29,7 +29,7 @@ use super::receipts::{
     PROJECTION_CASE_SQL, PROJECTION_DECISION_SQL, PROJECTION_RECEIPT_SQL, SUPERSESSION_CASE_SQL,
     SUPERSESSION_DECISION_SQL, SUPERSESSION_MARK_SQL,
 };
-use super::storage::{Stored, ADDRESSABLE_INSERT_SQL, ADDRESSABLE_PRUNE_SQL};
+use super::storage::{Stored, ADDRESSABLE_INSERT_SQL};
 use super::supersession_gate::{
     AdmittedSupersession, SupersessionIo, SUPERSESSION_CLAIM_SQL, SUPERSESSION_RELEASE_SQL,
     WITHDRAW_RESPONSE_SQL,
@@ -529,7 +529,7 @@ impl GovernanceIo for Relay {
             .unwrap();
         self.conn
             .execute(
-                ADDRESSABLE_PRUNE_SQL,
+                super::storage::addressable_prune_sql(e.kind),
                 params![e.id, e.pubkey, e.created_at as i64, e.kind as i64, d],
             )
             .unwrap();

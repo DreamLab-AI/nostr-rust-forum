@@ -96,6 +96,18 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
         return Ok(Some(AdmittedAppeal::Repeat));
     }
     let case_id = appealed_case(event);
+    // R13-6: the appeal is stored at (31402, appellant, d); a `d` that is a
+    // case's id would replace the appellant's request that case holds.
+    let own_d = governance::extract_d_tag(&event.tags).unwrap_or("");
+    if !own_d.is_empty()
+        && io
+            .read_case(own_d)
+            .await
+            .map_err(|()| APPEAL_LOOKUP_FAILED.to_string())?
+            .is_some()
+    {
+        return Err(governance::APPEAL_D_NAMES_A_CASE.to_string());
+    }
     let case = io
         .read_case(case_id)
         .await
@@ -196,6 +208,8 @@ pub(crate) async fn store<I: GovernanceIo + ?Sized>(
             case_id: commit.case_id.clone(),
             prior_state: prior_state.clone(),
             prior_updated_at: *prior_updated_at,
+            at: commit.at,
+            cited_decision_id: commit.cited_decision_id.clone(),
         })
         .await;
     }

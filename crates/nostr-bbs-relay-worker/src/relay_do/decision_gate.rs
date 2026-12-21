@@ -114,13 +114,22 @@ pub(crate) const DECISION_UNDO_ROW_SQL: &str =
     "DELETE FROM broker_decisions WHERE decision_id = ?1 AND changes() = 1";
 
 /// Undo a committed appeal whose event could not be stored: the receipt, only
-/// while it is `projection-committed`, the case is still `reopened` and the
-/// appeal is not stored (a store can commit and still report an error). Binds
-/// `?1` event id, `?2` case id.
+/// while it is `projection-committed`, the appeal is not stored (a store can
+/// commit and still report an error), and the case is still in the state THIS
+/// appeal put it in: `reopened` at this appeal's own time, with the decision
+/// it cited still the case's latest. Binds `?1` event id, `?2` case id, `?3`
+/// the appeal's reopening time, `?4` the cited decision id.
+///
+/// Review r13, R13-5: guarded only on `reopened`, the undo of an appeal whose
+/// store stalled across a new decision and a second, acknowledged appeal took
+/// back the second appeal's reopening. A decision on the reopened case makes
+/// it the latest, so the cited decision is no longer, and the undo refuses.
 pub(crate) const APPEAL_UNDO_RECEIPT_SQL: &str = "DELETE FROM governance_receipts \
      WHERE event_id = ?1 AND stage = 'projection-committed' \
      AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?1) \
-     AND EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = 'reopened')";
+     AND EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = 'reopened' AND updated_at = ?3) \
+     AND (SELECT decision_id FROM broker_decisions WHERE case_id = ?2 \
+          ORDER BY decided_at DESC, decision_id DESC LIMIT 1) = ?4";
 
 /// Then the case's previous state. Binds `?1` state, `?2` updated_at, `?3` case.
 pub(crate) const APPEAL_UNDO_CASE_SQL: &str =
@@ -199,6 +208,10 @@ pub(crate) enum Undo {
         case_id: String,
         prior_state: String,
         prior_updated_at: f64,
+        /// The reopening's time (`updated_at` it wrote).
+        at: u64,
+        /// The decision the appeal cited.
+        cited_decision_id: String,
     },
 }
 
@@ -237,8 +250,18 @@ impl Undo {
                 case_id,
                 prior_state,
                 prior_updated_at,
+                at,
+                cited_decision_id,
             } => vec![
-                (APPEAL_UNDO_RECEIPT_SQL, vec![t(event_id), t(case_id)]),
+                (
+                    APPEAL_UNDO_RECEIPT_SQL,
+                    vec![
+                        t(event_id),
+                        t(case_id),
+                        Bind::Number(*at as f64),
+                        t(cited_decision_id),
+                    ],
+                ),
                 (
                     APPEAL_UNDO_CASE_SQL,
                     vec![t(prior_state), Bind::Number(*prior_updated_at), t(case_id)],
