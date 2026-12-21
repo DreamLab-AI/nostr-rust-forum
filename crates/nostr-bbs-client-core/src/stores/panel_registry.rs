@@ -108,8 +108,9 @@ impl ActionEntry {
     /// `panel` is the 31400 this request belongs to, where the registry could
     /// resolve one. Computed rather than read back from the relay because the
     /// member surface has no authenticated read; the computation is the *same*
-    /// pure `nostr-bbs-core` code the relay runs over the same inputs, so both
-    /// sides necessarily agree.
+    /// pure `nostr-bbs-core` code the relay runs over the same inputs, under
+    /// the rule (`warn` legacy or `enforce` bound) and default tier the relay
+    /// publishes in NIP-11, so both sides agree.
     ///
     /// `calibration_sample` is the exception and is **not** computed: selection
     /// is HMAC'd under a relay-held secret so the requesting agent cannot grind
@@ -118,7 +119,8 @@ impl ActionEntry {
     /// comes from [`crate::stores::case_projection`], and `false` where the
     /// relay has said nothing.
     pub fn boundary(&self, panel: Option<&PanelContext>, calibration_sample: bool) -> CaseBoundary {
-        governance_view::compute_boundary(
+        governance_view::compute_boundary_under(
+            governance_view::advertised_panel_binding(),
             &self.agent_pubkey,
             &self.tags,
             &self.request(),

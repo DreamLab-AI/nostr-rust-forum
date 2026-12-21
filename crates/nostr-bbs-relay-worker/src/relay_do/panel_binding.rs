@@ -17,10 +17,12 @@
 //! - `enforce`: the relay stores the bound boundary.
 //!
 //! The record's precondition for `enforce` is a `warn`-phase log showing no
-//! unexplained divergence on live cases. The forum client's boundary view
-//! (`client-core` `compute_boundary`) still applies the legacy rule; it reads
-//! the relay-stored tier for anything it acts on, but its own preview moves to
-//! the bound rule only when a deployment switches to `enforce`.
+//! unexplained divergence on live cases. The relay publishes the mode it runs
+//! in NIP-11 (`nostr_bbs.panel_binding`, [`crate::nip11::panel_binding_block`]),
+//! and the forum client's boundary preview (`client-core`
+//! `compute_boundary_under`) and kanban rationale prompt follow it: the legacy
+//! rule under `warn`, the bound rule under `enforce`. The client still reads
+//! the relay-stored tier for anything it acts on.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -694,6 +694,21 @@ pub async fn create_card_approval_response_signer(
     request: &NostrEvent,
     approve: bool,
 ) -> Result<NostrEvent, KanbanError> {
+    create_card_approval_response_with_reasoning_signer(signer, request, approve, None).await
+}
+
+/// [`create_card_approval_response_signer`] carrying the admin's rationale as
+/// the 31403's `reasoning` (`{"action":"approve","reasoning":"…"}`), which the
+/// relay's FR2.2 gate requires when the case's effective tier is `high` or
+/// `critical` ([`crate::governance::check_rationale`]). `None`, or a rationale
+/// that is blank after trimming, produces exactly the rationale-free content.
+/// The rationale is sent as written, never filled in or shortened.
+pub async fn create_card_approval_response_with_reasoning_signer(
+    signer: &dyn Signer,
+    request: &NostrEvent,
+    approve: bool,
+    reasoning: Option<&str>,
+) -> Result<NostrEvent, KanbanError> {
     let case_id = crate::governance::extract_d_tag(&request.tags)
         .filter(|d| !d.is_empty())
         .ok_or(KanbanError::RequestWithoutCase)?;
@@ -718,13 +733,21 @@ pub async fn create_card_approval_response_signer(
         kind: crate::governance::KIND_ACTION_RESPONSE,
         tags,
         // Internally-tagged DecisionOutcome JSON, the format
-        // `DecisionOutcome::from_response_content` parses.
-        content: if approve {
-            r#"{"action":"approve"}"#
-        } else {
-            r#"{"action":"reject"}"#
-        }
-        .to_string(),
+        // `DecisionOutcome::from_response_content` parses; keys in a fixed
+        // order (`action`, then `reasoning`), whatever serde_json's features.
+        content: {
+            #[derive(serde::Serialize)]
+            struct Body<'a> {
+                action: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                reasoning: Option<&'a str>,
+            }
+            serde_json::to_string(&Body {
+                action: if approve { "approve" } else { "reject" },
+                reasoning: reasoning.filter(|r| !r.trim().is_empty()),
+            })
+            .map_err(|e| KanbanError::SigningFailed(e.to_string()))?
+        },
     };
     signer
         .sign_event(unsigned)
@@ -1520,6 +1543,56 @@ mod tests {
             assert!(create_card_approval_response_signer(&signer, &no_d, true)
                 .await
                 .is_err());
+        });
+    }
+
+    /// FR2.2 under a raised default tier: the admin's rationale rides the
+    /// 31403 as `reasoning`, where the relay's rationale gate and the
+    /// projection read it, and the decision still parses and binds as before.
+    #[test]
+    fn kanban_decision_carries_the_admins_rationale() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            let why = "Reviewed the card and the linked evidence \"in full\".";
+            for approve in [true, false] {
+                let decision = create_card_approval_response_with_reasoning_signer(
+                    &signer,
+                    &request,
+                    approve,
+                    Some(why),
+                )
+                .await
+                .unwrap();
+                assert!(verify_event(&decision));
+                crate::governance::validate_governance_event(&decision).unwrap();
+                assert_eq!(
+                    parse_approval_decision(&decision).unwrap().approved,
+                    approve
+                );
+                let body: serde_json::Value = serde_json::from_str(&decision.content).unwrap();
+                assert_eq!(body["action"], if approve { "approve" } else { "reject" });
+                assert_eq!(body["reasoning"], why);
+                assert!(crate::governance::check_rationale(
+                    crate::governance::RiskTier::High,
+                    body["action"].as_str().unwrap(),
+                    body["reasoning"].as_str(),
+                )
+                .is_ok());
+            }
+            // None or blank: the same bytes as the rationale-free builder.
+            for blank in [None, Some(""), Some("   ")] {
+                let decision = create_card_approval_response_with_reasoning_signer(
+                    &signer, &request, true, blank,
+                )
+                .await
+                .unwrap();
+                assert_eq!(decision.content, r#"{"action":"approve"}"#);
+            }
         });
     }
 

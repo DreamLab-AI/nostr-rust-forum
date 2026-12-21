@@ -52,3 +52,15 @@ acceptance_boundary:
 ## Re-verification note, 2026-12-20
 
 The Context statement that the approval-column gate "exists only in the client" is no longer true. The relay now checks every non-admin card version (kind 30302) that enters an approval column: the gate is `kanban_gate.rs` in `crates/nostr-bbs-relay-worker/src/relay_do/`, called from `nip_handlers.rs:1848-1873` (`kanban_approval_gate`), with the pure rules in `check_approved_entry` (`crates/nostr-bbs-core/src/kanban.rs`) and spent approvals in `kanban_move_approvals` (`migrations/0015_kanban_move_approvals.sql`). It is selected by `KANBAN_APPROVAL_GATE` (`crates/nostr-bbs-relay-worker/wrangler.toml:29`), which is `warn` as shipped: a refusal is logged and the event stored; only `enforce` rejects. So the gate is built but not yet enforcing, and Decision 5's activation condition on FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY closes when `enforce` is set. See KF-36 in `docs/security/known-findings.md`. KF-37 (a kanban 31403 joined no projected case, so the `applied` receipt this record promises was unreachable) is fixed on branch `fix/estate-audit-2026-12-20`: the decision now carries its request's `d`, as the governance contract's 31403 does (`create_card_approval_response_signer`, `crates/nostr-bbs-core/src/kanban.rs`; test `kf37_kanban_decision_joins_the_request_case`). Not deployed; decisions stored before it stay unprojected. No `applied` receipt has been observed.
+
+## Implementation note, 2026-12-21
+
+Since KF-37 was fixed (`a094d35e`) a kanban decision joins its request's case, so the relay's FR2.2 rationale gate
+(`governance::check_rationale`) applies to it. A kanban request declares `risk_tier: medium` and has no operator-bound
+panel, so under `GOVERNANCE_PANEL_BINDING=warn` its case stays `medium` and a bare decision is admitted; under `enforce`
+with `ESCALATION_DEFAULT_TIER` raised to `high` or `critical`, the relay would refuse a decision without a rationale of at
+least 20 characters (register FORUM-KANBAN-RATIONALE-UNDER-HIGH-TIER). On branch `fix/estate-audit-2026-12-20` the kanban
+card now reads the relay's NIP-11 (`nostr_bbs.panel_binding.mode` and the default tier) and, only when the relay will
+require one, shows a rationale field and refuses to send a decision without it; the rationale rides the 31403 as
+`reasoning` (`nostr-bbs-core` `create_card_approval_response_with_reasoning_signer`). With `warn`, the card is unchanged.
+Header fields are unchanged; not deployed. The relay gate itself still ships in `warn` (FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY).

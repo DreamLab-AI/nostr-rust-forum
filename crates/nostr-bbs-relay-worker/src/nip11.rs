@@ -66,6 +66,19 @@ pub(crate) fn escalation_defaults_block(default_tier: &str, posture: &str) -> se
     })
 }
 
+/// ADR-2024's rollout mode as the relay runs it (`GOVERNANCE_PANEL_BINDING`,
+/// parsed by the same [`crate::relay_do::panel_binding_mode_var`]), with the
+/// tiers at which a human decision must carry a rationale (FR2.2,
+/// `governance::check_rationale`). Clients read it to preview a case's tier
+/// with the rule the relay stores (`enforce` makes the advertised default a
+/// floor) and to ask for a rationale where the relay will require one.
+pub(crate) fn panel_binding_block(raw_mode: Option<&str>) -> serde_json::Value {
+    json!({
+        "mode": crate::relay_do::panel_binding_mode_var(raw_mode).as_str(),
+        "rationale_tiers": [RiskTier::High.as_str(), RiskTier::Critical.as_str()],
+    })
+}
+
 /// One NIP-11 retention rule: a set of event kinds and how long they are kept.
 ///
 /// This is the SINGLE SOURCE OF TRUTH shared by the advertised NIP-11
@@ -292,6 +305,15 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
                 &escalation_default_tier,
                 &escalation_posture,
             ),
+            // ADR-2024: which tier rule the relay stores (`warn`: legacy;
+            // `enforce`: the advertised default is a floor). See
+            // `panel_binding_block`.
+            "panel_binding": panel_binding_block(
+                env.var(crate::relay_do::GOVERNANCE_PANEL_BINDING_VAR)
+                    .ok()
+                    .map(|v| v.to_string())
+                    .as_deref(),
+            ),
         },
     });
 
@@ -361,6 +383,24 @@ mod tests {
         assert_eq!(tiers.len(), 4);
         assert_eq!(tiers[0], "low");
         assert_eq!(tiers[3], "critical");
+    }
+
+    /// ADR-2024: clients preview a case's tier, and the kanban card decides
+    /// whether to ask for a rationale, from this block, so it must publish
+    /// the mode the relay actually runs, parsed by the same function.
+    #[test]
+    fn panel_binding_block_publishes_the_mode_the_relay_runs() {
+        assert_eq!(panel_binding_block(None)["mode"], "warn");
+        assert_eq!(panel_binding_block(Some(""))["mode"], "warn");
+        assert_eq!(panel_binding_block(Some("warn"))["mode"], "warn");
+        assert_eq!(panel_binding_block(Some(" Enforce "))["mode"], "enforce");
+        assert_eq!(panel_binding_block(Some("bogus"))["mode"], "warn");
+        // A client reads `mode` and the tiers a decision needs a rationale at.
+        let block = panel_binding_block(Some("enforce"));
+        assert_eq!(
+            block["rationale_tiers"],
+            serde_json::json!(["high", "critical"])
+        );
     }
 
     #[test]

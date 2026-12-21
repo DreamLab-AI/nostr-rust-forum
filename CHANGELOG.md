@@ -23,6 +23,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **Docs:** the kit publishing section of `docs/BASELINE-architecture.md` gains a release checklist: a change to a published
   crate bumps its version in the same pull request, because `nostr-bbs-config` `1.0.0-beta.23` now names two different
   sources (the published crate and the source from `5dcdc6fd`).
+- **`nostr-bbs-relay-worker`, `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-core`:** the relay publishes its
+  ADR-2024 rollout mode in NIP-11 (`nostr_bbs.panel_binding`: `mode`, and the tiers at which a decision needs a rationale).
+  The client's tier preview follows it (the bound rule under `enforce`) and takes the default tier from the relay's
+  document; the kanban card asks for a rationale, and sends it as the 31403's `reasoning`, only when the relay will require
+  one. With `GOVERNANCE_PANEL_BINDING=warn` (the default) nothing a member or admin sees changes.
 
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 

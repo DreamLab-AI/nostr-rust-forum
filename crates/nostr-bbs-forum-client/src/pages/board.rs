@@ -863,10 +863,11 @@ fn CardView(
         }
     };
 
-    // Admin decision on the pending request.
+    // Admin decision on the pending request. `reasoning` is the admin's
+    // rationale, sent when the relay will require one (see `needs_rationale`).
     let decide = {
         let relay = relay.clone();
-        move |request_id: String, approve: bool| {
+        move |request_id: String, approve: bool, reasoning: Option<String>| {
             let Some(request) = ctx
                 .approval_requests
                 .get_untracked()
@@ -882,10 +883,33 @@ fn CardView(
             };
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match nostr_bbs_core::create_card_approval_response_signer(
+                // FR2.2: refuse here what the relay would refuse, and say why.
+                let required = nostr_bbs_client_core::relay::info::nip11()
+                    .await
+                    .is_ok_and(|doc| {
+                        nostr_bbs_client_core::utils::governance_view::request_needs_rationale(
+                            &doc, &request,
+                        )
+                    });
+                let reasoning = reasoning.filter(|r| !r.trim().is_empty());
+                if required
+                    && reasoning.as_deref().map_or(0, |r| r.trim().chars().count())
+                        < nostr_bbs_core::governance::MIN_HUMAN_RATIONALE_CHARS
+                {
+                    toasts.show(
+                        format!(
+                            "This decision needs a rationale of at least {} characters.",
+                            nostr_bbs_core::governance::MIN_HUMAN_RATIONALE_CHARS
+                        ),
+                        ToastVariant::Error,
+                    );
+                    return;
+                }
+                match nostr_bbs_core::create_card_approval_response_with_reasoning_signer(
                     signer.as_ref(),
                     &request,
                     approve,
+                    reasoning.as_deref(),
                 )
                 .await
                 {
@@ -1124,19 +1148,56 @@ fn CardView(
                             let decide_a = decide.clone();
                             let decide_r = decide.clone();
                             let req_r = req.clone();
+                            // Ask for a rationale only when the relay will
+                            // require one: its NIP-11 says `enforce` and the
+                            // tier it will store is high or critical. With
+                            // `warn` (today's default) this stays false.
+                            let rationale = RwSignal::new(String::new());
+                            let needs_rationale = RwSignal::new(false);
+                            if is_admin {
+                                if let Some(request) =
+                                    ctx.approval_requests.get_untracked().get(&req).cloned()
+                                {
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Ok(doc) = nostr_bbs_client_core::relay::info::nip11().await {
+                                            let needed = nostr_bbs_client_core::utils::governance_view::request_needs_rationale(
+                                                &doc, &request,
+                                            );
+                                            let _ = needs_rationale.try_set(needed);
+                                        }
+                                    });
+                                }
+                            }
+                            let reasoning = move || {
+                                needs_rationale
+                                    .get_untracked()
+                                    .then(|| rationale.get_untracked())
+                            };
                             Some(
                                 view! {
                                     <div class="flex items-center gap-2 flex-wrap">
                                         <span class="text-[11px] text-amber-400">
                                             {format!("Awaiting approval \u{2192} {target}")}
                                         </span>
+                                        <Show when=move || is_admin && needs_rationale.get()>
+                                            <textarea
+                                                class="w-full text-[11px] bg-gray-900 border border-gray-600 rounded px-2 py-1 text-gray-100"
+                                                rows="2"
+                                                placeholder=format!(
+                                                    "Rationale (required at this tier, at least {} characters)",
+                                                    nostr_bbs_core::governance::MIN_HUMAN_RATIONALE_CHARS
+                                                )
+                                                prop:value=move || rationale.get()
+                                                on:input=move |ev| rationale.set(event_target_value(&ev))
+                                            />
+                                        </Show>
                                         <Show when=move || is_admin>
                                             <button
                                                 class="text-[11px] bg-emerald-600 hover:bg-emerald-500 text-white rounded px-2 py-1"
                                                 on:click={
                                                     let decide_a = decide_a.clone();
                                                     let req_a = req.clone();
-                                                    move |_| decide_a(req_a.clone(), true)
+                                                    move |_| decide_a(req_a.clone(), true, reasoning())
                                                 }
                                             >
                                                 "Approve"
@@ -1146,7 +1207,7 @@ fn CardView(
                                                 on:click={
                                                     let decide_r = decide_r.clone();
                                                     let req_r = req_r.clone();
-                                                    move |_| decide_r(req_r.clone(), false)
+                                                    move |_| decide_r(req_r.clone(), false, reasoning())
                                                 }
                                             >
                                                 "Reject"

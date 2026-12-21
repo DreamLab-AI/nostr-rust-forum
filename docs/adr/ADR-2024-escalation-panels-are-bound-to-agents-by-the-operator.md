@@ -55,3 +55,17 @@ At 4a9b4ff:
 ## Owner ruling (2026-12-20)
 
 Accepted by the owner on 2026-12-20, as written in PR #104 (`docs/adr-2024-panel-binding-reverify`, `ba64478e`); `decision_status` moves from `proposed` to `accepted`. The text above is that branch's, unchanged. Implementation since the record was written: Decisions 1 to 4 were built on branch `fix/estate-audit-2026-12-20` (`70a40569`: `effective_tier_bound`, `PanelAddress`, `agent_registry.panel_address` in migration `0019`, the auth worker's binding, `GOVERNANCE_PANEL_BINDING` with `warn` as default), and KF-37 was fixed on the same branch; neither is merged or deployed, so `implementation_status` (`partial`) and `activation_status` (`inactive`) are left as they were, and `verified_commit` still names what this record's text was verified at. Not decided by this ruling and left to the owner: switching `GOVERNANCE_PANEL_BINDING` from `warn` to `enforce`, applying migration `0019` to the live database, and any deployment.
+
+## Implementation note (2026-12-21)
+
+Decision 4 says Decision 3 "ships only with `enforce`" because the client's preview shares `effective_tier`. On branch
+`fix/estate-audit-2026-12-20` the relay now publishes the mode it runs in NIP-11, `nostr_bbs.panel_binding.mode` (`warn`
+or `enforce`, parsed by the same `panel_binding_mode_var`), beside the existing
+`nostr_bbs.escalation_defaults.default_escalation_tier`. The client's preview (`client-core` `compute_boundary_under`,
+used by `stores/panel_registry.rs`) applies `effective_tier` under `warn` and `effective_tier_bound` under `enforce`, and
+takes its default tier from the relay's document once fetched (before that, the `window.__ENV__` override as before), so
+it no longer diverges from the relay when a deployment switches (register FORUM-CLIENT-TIER-PREVIEW-DIVERGES-UNDER-ENFORCE).
+With `warn`, and with a relay that publishes no mode, the preview is unchanged. The client knows only the panel a request
+cites, not the operator's binding, so for an agent citing a panel other than its bound one the relay-stored tier
+(`with_relay_tier`) still corrects the preview. The kanban card asks the admin for a rationale when the tier the relay
+will store is `high` or `critical` (see ADR-2035's note of the same date). Header fields are unchanged; not deployed.

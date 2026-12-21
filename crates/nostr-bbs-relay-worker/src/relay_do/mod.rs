@@ -49,7 +49,9 @@ mod writes_closed;
 
 use crate::auth::AdminCache;
 pub(crate) use mod_cache::ModCache;
-pub(crate) use panel_binding::AGENT_PANEL_ADDRESS_ALTER_SQL;
+pub(crate) use panel_binding::{
+    panel_binding_mode_var, AGENT_PANEL_ADDRESS_ALTER_SQL, GOVERNANCE_PANEL_BINDING_VAR,
+};
 use read_cache::{ActivityLedger, TtlCache, LOOKUP_TTL_SECS, NEGATIVE_LOOKUP_TTL_SECS};
 
 #[cfg(feature = "test-exports")]

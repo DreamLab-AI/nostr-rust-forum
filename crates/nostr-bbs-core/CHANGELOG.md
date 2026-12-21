@@ -6,6 +6,11 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- `kanban::create_card_approval_response_with_reasoning_signer` (re-exported at the crate root): a kanban 31403 that
+  carries the admin's rationale as `reasoning`, for a case the relay will gate under FR2.2. The existing
+  `create_card_approval_response_signer` delegates to it with no rationale; its output is byte-identical.
+- `tests/nip59_conformance.rs` and `contracts/nip59/v1/`: NIP-59 unwrap conformance vectors (test and data only).
+
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
