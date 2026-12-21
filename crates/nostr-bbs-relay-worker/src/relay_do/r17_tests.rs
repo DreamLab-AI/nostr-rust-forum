@@ -341,6 +341,47 @@ fn r17_4_a_repost_on_a_reopened_case_never_prunes_the_request_the_decisions_cite
     );
 }
 
+// ── R17-5: rows that never verify cannot starve the repair ─────────────────
+
+/// R17-5: the repair re-read the newest 25 candidates on every run with no
+/// memory of failures, so 25 rows that never verify, newer than a real
+/// orphan, kept it from ever being restored.
+#[test]
+fn r17_5_rows_that_never_verify_cannot_starve_the_repair() {
+    let (relay, decision) = orphan_at(100);
+    for i in 0..super::envelope_repair::REPAIR_BATCH as u64 {
+        // Distinct 16-digit prefixes, so distinct decision ids.
+        let id = format!("{:016x}{}", 0xc0de_0000 + i, "0".repeat(48));
+        let signer = format!("{:064x}", 0xbeef_0000 + i);
+        let event = serde_json::json!({
+            "id": id, "pubkey": signer, "created_at": 500 + i, "kind": 31403,
+            "tags": [["d", CASE]], "content": "corrupt", "sig": "00".repeat(64),
+        });
+        relay
+            .conn
+            .execute(
+                "INSERT INTO broker_decisions (decision_id, case_id, outcome, broker_pubkey, \
+                 decided_at, signed_event) VALUES (?1, ?2, 'approve', ?3, ?4, ?5)",
+                params![
+                    decision_id_for_event(&id),
+                    CASE,
+                    signer,
+                    (500 + i) as i64,
+                    event.to_string()
+                ],
+            )
+            .unwrap();
+    }
+    let repair = Repairer::new(&relay);
+    for _ in 0..3 {
+        repair.run(LATER);
+    }
+    assert!(
+        relay.stored(&decision.id),
+        "the real orphan was never reached"
+    );
+}
+
 // ── R17-6: the deleter's statements carry the predicate ─────────────────────
 
 /// R17-6: the kind-5 protection ran in the gate, and `process_deletion`'s
@@ -618,6 +659,31 @@ fn r17_9_without_the_signed_event_column_a_kind5_by_id_is_still_judged() {
         gate(&conn, &kind5(DECIDER, vec![tag(&["e", &decision_event])])),
         Some(governance::GOVERNANCE_EVENT_PROTECTED)
     );
+}
+
+// ── R17-10: a reset does not re-broadcast the past ──────────────────────────
+
+/// R17-10: after a database reset every kept decision was re-stored and
+/// broadcast to every subscriber over the following ticks. A decision older
+/// than the broadcast bound is now restored silently (served to any REQ, sent
+/// to no live subscription); a recent orphan is still announced once.
+#[test]
+fn r17_10_after_a_reset_old_decisions_are_restored_without_a_broadcast() {
+    let (relay, _, decision) = decided();
+    relay.conn.execute("DELETE FROM events", []).unwrap();
+    let repair = Repairer::new(&relay);
+    let report = repair.run(100 + 30 * 86_400);
+    assert_eq!(report.restored, 1);
+    assert!(relay.stored(&decision.id));
+    assert!(
+        repair.announced.borrow().is_empty(),
+        "a month-old decision was broadcast to every subscriber"
+    );
+    // A fresh orphan (an isolate lost minutes ago) is still announced.
+    let (relay, decision) = orphan_at(100);
+    let repair = Repairer::new(&relay);
+    repair.run(1_000);
+    assert_eq!(*repair.announced.borrow(), vec![decision.id.clone()]);
 }
 
 // ── Item 8: a kanban approval that admitted a move is evidence ──────────────

@@ -724,6 +724,8 @@ fn r13_4_a_delegation_is_recorded_when_its_decision_is_resent() {
 pub(crate) struct Repairer<'a> {
     pub(crate) relay: &'a Relay,
     pub(crate) announced: std::cell::RefCell<Vec<String>>,
+    /// The cursor the relay keeps in `settings`.
+    pub(crate) cursor: std::cell::RefCell<Option<super::envelope_repair::RepairCursor>>,
 }
 
 impl<'a> Repairer<'a> {
@@ -731,6 +733,7 @@ impl<'a> Repairer<'a> {
         Self {
             relay,
             announced: Default::default(),
+            cursor: Default::default(),
         }
     }
     pub(crate) fn run(&self, now: u64) -> super::envelope_repair::RepairReport {
@@ -743,6 +746,7 @@ impl super::envelope_repair::RepairIo for Repairer<'_> {
     async fn orphaned(
         &self,
         accepted_before: u64,
+        after: &super::envelope_repair::RepairCursor,
         limit: u32,
     ) -> Result<Vec<super::envelope_repair::OrphanRow>, String> {
         let mut st = self
@@ -751,17 +755,32 @@ impl super::envelope_repair::RepairIo for Repairer<'_> {
             .prepare(super::envelope_repair::ORPHANED_DECISIONS_SQL)
             .map_err(|e| e.to_string())?;
         let rows = st
-            .query_map(params![accepted_before as i64, limit as i64], |r| {
-                Ok(super::envelope_repair::OrphanRow {
-                    decision_id: r.get(0)?,
-                    case_id: r.get(1)?,
-                    signed_event: r.get(2)?,
-                })
-            })
+            .query_map(
+                params![
+                    accepted_before as i64,
+                    limit as i64,
+                    after.0 as i64,
+                    after.1
+                ],
+                |r| {
+                    Ok(super::envelope_repair::OrphanRow {
+                        decision_id: r.get(0)?,
+                        case_id: r.get(1)?,
+                        signed_event: r.get(2)?,
+                        decided_at: r.get::<_, i64>(3)? as f64,
+                    })
+                },
+            )
             .map_err(|e| e.to_string())?
             .map(Result::unwrap)
             .collect();
         Ok(rows)
+    }
+    async fn cursor(&self) -> Option<super::envelope_repair::RepairCursor> {
+        self.cursor.borrow().clone()
+    }
+    async fn set_cursor(&self, cursor: Option<&super::envelope_repair::RepairCursor>) {
+        *self.cursor.borrow_mut() = cursor.cloned();
     }
     async fn restore(&self, event: &NostrEvent) -> Stored {
         GovernanceIo::store_event(self.relay, event).await
@@ -780,12 +799,13 @@ fn r13_4_the_repair_pass_restores_an_orphan_and_broadcasts_it_once() {
     // The harness stamps `accepted_at = 1`: at 30 the projection is too young.
     assert_eq!(repair.run(30).scanned, 0);
     assert!(!relay.stored(&decision.id));
-    let report = repair.run(10_000);
+    // Within the broadcast bound of its `created_at` (100): announced.
+    let report = repair.run(1_000);
     assert_eq!((report.scanned, report.restored), (1, 1));
     assert!(relay.stored(&decision.id));
     assert_eq!(*repair.announced.borrow(), vec![decision.id.clone()]);
     // Nothing left to do, nothing announced again.
-    assert_eq!(repair.run(10_000), Default::default());
+    assert_eq!(repair.run(1_000), Default::default());
     assert_eq!(repair.announced.borrow().len(), 1);
     // A resend of the same event is now a repeat, acknowledged.
     let again = block_on(decision_gate::admit(&relay, &decision))

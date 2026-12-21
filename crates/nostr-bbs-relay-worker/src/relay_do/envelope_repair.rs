@@ -15,9 +15,16 @@
 //! full signed event in `broker_decisions.signed_event`. This pass finds rows
 //! whose signed event is not in `events`, verifies each (its id recomputed and
 //! its signature checked, its kind, `d` and decision id matching the row),
-//! stores it, and broadcasts it once, when the store inserted it. It runs from
-//! the cron (bounded: [`REPAIR_BATCH`] rows a tick) inside the relay's Durable
-//! Object, so the broadcast reaches connected subscribers.
+//! stores it, and broadcasts it once, when the store inserted it and it is
+//! recent ([`REPAIR_ANNOUNCE_MAX_AGE_SECS`]); an older one is restored
+//! silently (review 17, R17-10): served to every REQ, sent to no live
+//! subscription, so a database reset does not replay the past to every
+//! subscriber. It runs from the cron (bounded: [`REPAIR_BATCH`] rows a tick)
+//! inside the relay's Durable Object, so the broadcast reaches connected
+//! subscribers. It pages through the candidates with a durable cursor
+//! ([`REPAIR_CURSOR_SETTING`], newest first, wrapping to the start when a
+//! page comes back short), so rows that never verify cannot hold the others
+//! back for ever (R17-5): each is looked at once a cycle.
 //!
 //! What it never restores (a deliberate removal is a fact the repair honours,
 //! review 17):
@@ -62,17 +69,41 @@ pub(crate) const REPAIR_BATCH: u32 = 25;
 /// own clock) is left to the delivery that made it.
 pub(crate) const REPAIR_MIN_AGE_SECS: u64 = 60;
 
+/// A restored decision signed longer ago than this (by its `created_at`) is
+/// stored without a broadcast (R17-10). An orphan left by a lost isolate is
+/// repaired within a few cron ticks and is announced; a decision restored
+/// after a database reset is usually older and is not.
+pub(crate) const REPAIR_ANNOUNCE_MAX_AGE_SECS: u64 = 3_600;
+
+/// `settings` key holding the repair's cursor: `<decided_at>:<decision_id>` of
+/// the last row examined, or absent to start from the newest (R17-5).
+pub(crate) const REPAIR_CURSOR_SETTING: &str = "governance_envelope_repair_cursor";
+
+/// Where a cycle starts: past every `decided_at` (2^53 - 1, exact in a
+/// JavaScript number).
+pub(crate) const REPAIR_CURSOR_START: u64 = 9_007_199_254_740_991;
+
+/// The cursor: the `(decided_at, decision_id)` of the last row examined.
+pub(crate) type RepairCursor = (u64, String);
+
+/// Read a cursor stored as `<decided_at>:<decision_id>`.
+pub(crate) fn parse_cursor(text: &str) -> Option<RepairCursor> {
+    let (at, id) = text.split_once(':')?;
+    Some((at.parse().ok()?, id.to_string()))
+}
+
 /// Decision rows whose full signed event is kept but not stored, newest first,
 /// skipping rows that carry a removal record or no `content`, ids and
 /// addresses tombstoned under the signer, rows that are not their signer's
 /// decision in force on the case (a newer decision row by the same signer on
 /// the case exists: replacement by design, read from the rows, R17-2) and
-/// projections accepted after `?1`. Binds `?1` the age cut-off, `?2` the
-/// batch size.
+/// projections accepted after `?1`, after the cursor (`?3` its `decided_at`,
+/// `?4` its decision id). Binds `?1` the age cut-off, `?2` the batch size.
 pub(crate) const ORPHANED_DECISIONS_SQL: &str = "SELECT d.decision_id AS decision_id, \
-       d.case_id AS case_id, d.signed_event AS signed_event \
+       d.case_id AS case_id, d.signed_event AS signed_event, d.decided_at AS decided_at \
      FROM broker_decisions d \
-     WHERE json_valid(d.signed_event) \
+     WHERE (d.decided_at < ?3 OR (d.decided_at = ?3 AND d.decision_id < ?4)) \
+       AND json_valid(d.signed_event) \
        AND json_type(d.signed_event, '$.content') = 'text' \
        AND json_type(d.signed_event, '$.removed') IS NULL \
        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = json_extract(d.signed_event, '$.id')) \
@@ -93,11 +124,12 @@ pub(crate) const ORPHANED_DECISIONS_SQL: &str = "SELECT d.decision_id AS decisio
      ORDER BY d.decided_at DESC, d.decision_id DESC LIMIT ?2";
 
 /// One row [`ORPHANED_DECISIONS_SQL`] returns.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub(crate) struct OrphanRow {
     pub(crate) decision_id: String,
     pub(crate) case_id: String,
     pub(crate) signed_event: String,
+    pub(crate) decided_at: f64,
 }
 
 /// What one run did.
@@ -105,8 +137,11 @@ pub(crate) struct OrphanRow {
 pub(crate) struct RepairReport {
     /// Rows found without a stored envelope.
     pub(crate) scanned: u32,
-    /// Envelopes stored (and broadcast) by this run.
+    /// Envelopes stored by this run.
     pub(crate) restored: u32,
+    /// Of those, stored without a broadcast (older than
+    /// [`REPAIR_ANNOUNCE_MAX_AGE_SECS`]).
+    pub(crate) restored_silently: u32,
     /// Rows whose signed event did not verify or did not match the row.
     pub(crate) unverifiable: u32,
     /// Their decision ids, for the operator's log.
@@ -128,8 +163,18 @@ pub(crate) fn verified_envelope(row: &OrphanRow) -> Option<NostrEvent> {
 /// the relay and its SQLite tests.
 #[async_trait(?Send)]
 pub(crate) trait RepairIo {
-    /// [`ORPHANED_DECISIONS_SQL`].
-    async fn orphaned(&self, accepted_before: u64, limit: u32) -> Result<Vec<OrphanRow>, String>;
+    /// [`ORPHANED_DECISIONS_SQL`] after `after` (the cursor).
+    async fn orphaned(
+        &self,
+        accepted_before: u64,
+        after: &RepairCursor,
+        limit: u32,
+    ) -> Result<Vec<OrphanRow>, String>;
+    /// The stored cursor (`None` to start from the newest; a read that fails
+    /// is `None` too, so the pass still runs).
+    async fn cursor(&self) -> Option<RepairCursor>;
+    /// Store the cursor (`None` clears it). Best effort.
+    async fn set_cursor(&self, cursor: Option<&RepairCursor>);
     /// Store the envelope as the addressable kind it is (insert, then prune
     /// what it replaces).
     async fn restore(&self, event: &NostrEvent) -> Stored;
@@ -142,8 +187,16 @@ pub(crate) async fn repair_envelopes<I: RepairIo + ?Sized>(
     io: &I,
     now: u64,
 ) -> Result<RepairReport, String> {
+    let after = io
+        .cursor()
+        .await
+        .unwrap_or_else(|| (REPAIR_CURSOR_START, String::new()));
     let rows = io
-        .orphaned(now.saturating_sub(REPAIR_MIN_AGE_SECS), REPAIR_BATCH)
+        .orphaned(
+            now.saturating_sub(REPAIR_MIN_AGE_SECS),
+            &after,
+            REPAIR_BATCH,
+        )
         .await?;
     let mut report = RepairReport {
         scanned: rows.len() as u32,
@@ -158,24 +211,48 @@ pub(crate) async fn repair_envelopes<I: RepairIo + ?Sized>(
         match io.restore(&event).await {
             Stored::New => {
                 report.restored += 1;
-                io.announce(&event).await;
+                if event
+                    .created_at
+                    .saturating_add(REPAIR_ANNOUNCE_MAX_AGE_SECS)
+                    >= now
+                {
+                    io.announce(&event).await;
+                } else {
+                    report.restored_silently += 1;
+                }
             }
             // Another delivery stored it since the read: nothing to announce.
             Stored::Known => {}
             Stored::Failed => report.not_stored += 1,
         }
     }
+    // A full page: the next run continues after its last row. A short one:
+    // the cycle is done, and the next run starts again from the newest.
+    let next = (rows.len() as u32 == REPAIR_BATCH)
+        .then(|| {
+            rows.last()
+                .map(|r| (r.decided_at as u64, r.decision_id.clone()))
+        })
+        .flatten();
+    io.set_cursor(next.as_ref()).await;
     Ok(report)
 }
 
 #[async_trait(?Send)]
 impl RepairIo for NostrRelayDO {
-    async fn orphaned(&self, accepted_before: u64, limit: u32) -> Result<Vec<OrphanRow>, String> {
+    async fn orphaned(
+        &self,
+        accepted_before: u64,
+        after: &RepairCursor,
+        limit: u32,
+    ) -> Result<Vec<OrphanRow>, String> {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
         db.prepare(ORPHANED_DECISIONS_SQL)
             .bind(&[
                 JsValue::from_f64(accepted_before as f64),
                 JsValue::from_f64(limit as f64),
+                JsValue::from_f64(after.0 as f64),
+                JsValue::from_str(&after.1),
             ])
             .map_err(|e| e.to_string())?
             .all()
@@ -183,6 +260,45 @@ impl RepairIo for NostrRelayDO {
             .map_err(|e| e.to_string())?
             .results::<OrphanRow>()
             .map_err(|e| e.to_string())
+    }
+
+    async fn cursor(&self) -> Option<RepairCursor> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            value: String,
+        }
+        let db = self.env.d1("DB").ok()?;
+        db.prepare("SELECT value FROM settings WHERE key = ?1 LIMIT 1")
+            .bind(&[JsValue::from_str(REPAIR_CURSOR_SETTING)])
+            .ok()?
+            .first::<Row>(None)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| parse_cursor(&r.value))
+    }
+
+    async fn set_cursor(&self, cursor: Option<&RepairCursor>) {
+        let Ok(db) = self.env.d1("DB") else {
+            return;
+        };
+        let bound = match cursor {
+            Some((at, id)) => db
+                .prepare(crate::signed_event_backfill::BACKFILL_SETTING_PUT_SQL)
+                .bind(&[
+                    JsValue::from_str(REPAIR_CURSOR_SETTING),
+                    JsValue::from_str(&format!("{at}:{id}")),
+                ]),
+            None => db
+                .prepare("DELETE FROM settings WHERE key = ?1")
+                .bind(&[JsValue::from_str(REPAIR_CURSOR_SETTING)]),
+        };
+        if let Err(e) = match bound {
+            Ok(stmt) => stmt.run().await.map(|_| ()),
+            Err(e) => Err(e),
+        } {
+            worker::console_warn!("envelope repair: cursor not stored: {e}");
+        }
     }
 
     async fn restore(&self, event: &NostrEvent) -> Stored {
@@ -208,9 +324,10 @@ impl NostrRelayDO {
                 }
                 if report.scanned > 0 {
                     worker::console_log!(
-                        "envelope repair: scanned={} restored={} unverifiable={} not_stored={}",
+                        "envelope repair: scanned={} restored={} restored_silently={} unverifiable={} not_stored={}",
                         report.scanned,
                         report.restored,
+                        report.restored_silently,
                         report.unverifiable,
                         report.not_stored
                     );
