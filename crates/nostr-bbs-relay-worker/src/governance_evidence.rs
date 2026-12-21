@@ -44,8 +44,9 @@ pub(crate) const ROUTE_REPORT_DELETE: &str = "report-delete";
 pub(crate) const REMOVED_KEY: &str = "removed";
 
 /// The redacted record for `event`, removed by `by` at `at` through `route`,
-/// with no signed attestation (a record written before review 17, or by a
-/// test).
+/// with no signed attestation: the shape of a record written before review
+/// 17, which the tests still build.
+#[cfg(test)]
 pub(crate) fn redacted_envelope(event: &NostrEvent, by: &str, at: u64, route: &str) -> String {
     redacted_envelope_attested(event, by, at, route, None)
 }

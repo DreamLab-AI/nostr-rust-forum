@@ -1536,12 +1536,10 @@ pub fn supersession_refusal(
     original_rank: u8,
     superseder_rank: u8,
 ) -> Option<&'static str> {
-    let Some(named) = extract_supersedes_target(&response.tags) else {
-        return None;
-    };
     if response.kind != KIND_ACTION_RESPONSE {
         return None;
     }
+    let named = extract_supersedes_target(&response.tags)?;
     if !crate::coordinate::is_lower_hex64(named) {
         return Some(SUPERSESSION_TARGET_MALFORMED);
     }
@@ -1841,12 +1839,10 @@ pub fn appeal_refusal(
     case: Option<&AppealedCase<'_>>,
     cited_decision_case: Option<&str>,
 ) -> Option<String> {
-    let Some(cited_id) = extract_appeal_target(&appeal.tags) else {
-        return None;
-    };
     if appeal.kind != KIND_ACTION_REQUEST {
         return None;
     }
+    let cited_id = extract_appeal_target(&appeal.tags)?;
     if !crate::coordinate::is_lower_hex64(cited_id) {
         return Some(APPEAL_TARGET_MALFORMED.to_string());
     }
