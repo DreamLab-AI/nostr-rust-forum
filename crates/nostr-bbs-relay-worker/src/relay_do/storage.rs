@@ -1068,7 +1068,7 @@ impl NostrRelayDO {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
         let now = auth::js_now_secs();
         let stmt = db
-            .prepare("SELECT 1 as found FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
+            .prepare(WHITELIST_LOOKUP_SQL)
             .bind(&[JsValue::from_str(pubkey), JsValue::from_f64(now as f64)])
             .map_err(|e| e.to_string())?;
         stmt.first::<serde_json::Value>(None)
@@ -1077,6 +1077,11 @@ impl NostrRelayDO {
             .map_err(|e| e.to_string())
     }
 }
+
+/// Whether a pubkey is an unexpired member. Binds: `?1` pubkey (compared as
+/// written, so callers pass lower case), `?2` now.
+pub(crate) const WHITELIST_LOOKUP_SQL: &str = "SELECT 1 as found FROM whitelist \
+    WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)";
 
 /// Pauses before the second and third attempts of a whitelist lookup. Short
 /// enough that a member does not notice, long enough to outlast one slow query

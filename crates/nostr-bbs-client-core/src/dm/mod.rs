@@ -1926,8 +1926,9 @@ async fn publish_extended(
         outstanding: std::cell::Cell::new(rest.len()),
         done: OneShot::new(),
     });
-    for (_, target) in rest {
-        let (relay, ev, tally) = (relay.clone(), to_recipient.clone(), tally.clone());
+    for (copy, target) in rest {
+        let ev = delivery::wrap_for(*copy, to_recipient, to_self).clone();
+        let (relay, tally) = (relay.clone(), tally.clone());
         match target {
             delivery::Target::Ours => wasm_bindgen_futures::spawn_local(async move {
                 let attempt = publish_ours(&relay, &ev).await;

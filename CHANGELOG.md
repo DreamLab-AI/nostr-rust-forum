@@ -7,6 +7,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **NIP-17 overlay: the adoption tests and restore drill ADR-2027 asks for, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. `RECIPIENT_KEYS_ENABLED` stays off and nothing changes with it off.**
+  - The recipient gate's decision is now `recipient_keys::admit_recipient`, run by the relay and by the tests.
+  - Fix, seen only with the flag on: the client recognises the relay's "not registered" refusal as the expected answer
+    for a non-member, as it does "not whitelisted".
 - **A decision signed after its proposal expired is refused (ADR-2013), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
   `nostr-bbs-auth-worker`. No schema change.**
   - Behaviour change: a kind-31403 or an appeal signed after the case's `stale_after` is refused before storage with

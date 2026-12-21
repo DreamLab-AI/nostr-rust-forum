@@ -2727,6 +2727,21 @@ impl NostrRelayDO {
     }
 }
 
+#[async_trait::async_trait(?Send)]
+impl crate::recipient_keys::RecipientIo for NostrRelayDO {
+    async fn is_epoch_key(&self, key: &str) -> bool {
+        self.cached_epoch_zone(key).await.is_some()
+    }
+
+    async fn registration(&self, key: &str) -> Option<crate::recipient_keys::KeyRow> {
+        self.cached_recipient_row(key).await
+    }
+
+    async fn is_member(&self, pubkey: &str) -> bool {
+        self.is_whitelisted(pubkey).await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared read-authorization (REQ / COUNT / live broadcast)
 // ---------------------------------------------------------------------------
@@ -3544,45 +3559,19 @@ impl NostrRelayDO {
         fresh
     }
 
-    /// The gift-wrap recipient gate. Feature off: `is_ingress`, else the
-    /// recipient must be whitelisted, with the historical refusal. Feature on:
-    /// ingress, else a registered inbox key judged by its owner's membership,
-    /// else the key itself must be a member.
+    /// The gift-wrap recipient gate: [`crate::recipient_keys::admit_recipient`]
+    /// with this deployment's flags and D1.
     async fn gift_wrap_recipient_verdict(
         &self,
         event: &NostrEvent,
         is_ingress: bool,
     ) -> std::result::Result<(), &'static str> {
-        use crate::recipient_keys::{route, verdict, Route, REASON_NOT_WHITELISTED};
-        let Some(pk) = gift_wrap_recipient(event) else {
-            return Err(REASON_NOT_WHITELISTED);
+        let flags = crate::recipient_keys::GateFlags {
+            recipient_keys: self.recipient_keys_enabled(),
+            zone_groups: self.zone_groups_enabled(),
         };
-        // ADR-2028 decision 8: a registered, unrevoked epoch key is a zone's
-        // recipient. There is no owner to check, so no whitelist read; ingress
-        // and the inbox route behave as before for every other key.
-        if !is_ingress && self.zone_groups_enabled() && self.cached_epoch_zone(&pk).await.is_some()
-        {
-            return Ok(());
-        }
-        if !self.recipient_keys_enabled() {
-            return if is_ingress || self.is_whitelisted(&pk).await {
-                Ok(())
-            } else {
-                Err(REASON_NOT_WHITELISTED)
-            };
-        }
-        let row = if is_ingress {
-            None
-        } else {
-            self.cached_recipient_row(&pk).await
-        };
-        let route = route(is_ingress, row.as_ref());
-        let member = match &route {
-            Route::OwnerMustBeMember(owner) => self.is_whitelisted(owner).await,
-            Route::RecipientMustBeMember => self.is_whitelisted(&pk).await,
-            _ => false,
-        };
-        verdict(&route, member)
+        let recipient = gift_wrap_recipient(event);
+        crate::recipient_keys::admit_recipient(self, flags, recipient.as_deref(), is_ingress).await
     }
 
     /// Phase 2: whether registered recipient keys are honoured. Only the exact
