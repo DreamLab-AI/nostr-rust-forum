@@ -99,6 +99,11 @@ pub(crate) fn refusal(answers: impl IntoIterator<Item = Found>) -> Option<&'stat
     None
 }
 
+/// Log a failed lookup; the gate then refuses with [`DELETION_LOOKUP_FAILED`].
+fn logged(e: &dyn std::fmt::Display) {
+    worker::console_error!("kind-5 governance gate: {e}");
+}
+
 impl NostrRelayDO {
     /// The KF-44 gate: `Some(reason)` refuses a kind-5 before storage because
     /// it names a governance event the relay has projected, or because the
@@ -129,8 +134,11 @@ impl NostrRelayDO {
                         .first::<serde_json::Value>(None)
                         .await
                         .map(|row| row.is_some())
-                        .map_err(|e| worker::console_error!("kind-5 governance gate: {e}")),
-                    Err(e) => Err(worker::console_error!("kind-5 governance gate: {e}")),
+                        .map_err(|e| logged(&e)),
+                    Err(e) => {
+                        logged(&e);
+                        Err(())
+                    }
                 },
                 Err(_) => Err(()),
             };
@@ -150,8 +158,11 @@ impl NostrRelayDO {
                     .first::<serde_json::Value>(None)
                     .await
                     .map(|row| row.is_some())
-                    .map_err(|e| worker::console_error!("kind-5 governance gate: {e}")),
-                Err(e) => Err(worker::console_error!("kind-5 governance gate: {e}")),
+                    .map_err(|e| logged(&e)),
+                Err(e) => {
+                    logged(&e);
+                    Err(())
+                }
             };
             answers.push(answer);
         }
