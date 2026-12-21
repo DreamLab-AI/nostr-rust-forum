@@ -252,3 +252,85 @@ words and may reverse either.
   outcome that the KF-36 gate reads as spent.
 
 Header fields are unchanged; nothing is deployed.
+
+## Note (2026-12-21, after review r13): governance evidence, and every way out of the store
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Nothing is
+deployed. Review r13 (`/workspace/estate-audit-2026-12-20/r13-review-2026-12-21.md`) found that the previous passes
+protected two exits (kind-5, and validation before storage) and left others. Every choice below that the review left open
+is the coordinator's recommendation, applied under the owner's general instruction of 2026-12-21 ("keep pushing on, follow
+your own recommendations and re-engineer around the design toward best utility"); the owner did not make any of them in
+their own words and may reverse each.
+
+**The principle every change in this pass is held to.** A governance event that has taken effect is evidence: a 31402 a
+case holds, a 31403 with a decision row (a first-order decision or a supersession), and an admitted appeal. Its signed form
+must remain recoverable and verifiable for as long as its effect stands, whatever path tries to remove it, and whatever
+fails between the steps that record it. One SQL predicate now defines "taken effect" for every path that needs it
+(`governance_projected!` / `governance_taken_effect!` in `crates/nostr-bbs-relay-worker/src/lib.rs`).
+
+**Every exit from the relay's store, and the rule now.** The test
+`exits_table_every_way_out_of_the_store_leaves_evidence_in_force` (`relay_do/governance_evidence_tests.rs`) runs each
+row against a fixture holding one of each kind of evidence.
+
+| # | Exit | Could it remove or hide evidence in force before this pass? | Rule now |
+|---|---|---|---|
+| 1 | kind-5 by `e` | No for a stored event (KF-44); yes for a decision whose envelope was never stored (an orphan, R13-4), and a non-canonical id (upper case, whitespace) passed the gate and could still be folded by a client | Refused whole, for every signer, when any named id has taken effect, stored or not (decision row's kept event, held case, projected receipt); a kind-5 naming a non-canonical id is refused `invalid: deletion_target_malformed` |
+| 2 | kind-5 by `a` | Yes: the gate read the kind as an integer and the deleter as a decimal, so `31403.0` deleted the decision in force (R13-1) | One parser for a coordinate (`nostr_bbs_core::coordinate`), used by the gate, the deleter, the kanban gate, panel resolution, kanban and panel-address parsing, and the tombstone backfill; a non-canonical coordinate refuses the kind-5; an address whose decision row or held request is not stored is protected |
+| 3 | NIP-09 tombstones | Written by the exits in rows 1, 2, 10 and 14 | They follow those rows' rules (the purge no longer tombstones evidence). A tombstone does not stop the envelope repair |
+| 4 | Addressable replacement of a 31402 | Yes: a re-post racing a decision, or an appeal whose `d` was another case's id, pruned the held request (R13-6) | The store of a 31402 never prunes a 31402 that has taken effect (`REQUEST_PRUNE_SQL`); a re-post its case takes prunes the replaced request after the projection; an appeal whose `d` is a case id is refused (`blocked: appeal_d_names_a_case`) |
+| 5 | Addressable replacement of a 31403 by its signer's newer 31403 on the case | Yes, by design | Kept, by design (the protocol; a newer decision on the case is a supersession or a post-appeal decision): the decision row keeps the signed event (`signed_event`), the decisions API serves it, and the envelope repair never restores a replaced envelope |
+| 6 | Plain replaceable kinds (0, 3, 10000-19999) | Not governance kinds | Unchanged |
+| 7 | NIP-40 expiry, cron sweep | Yes (R13-3) | Never a governance event that has taken effect, in the candidate query and in the delete statement |
+| 8 | NIP-40 expiry, read-time filter | Yes (R13-3) | Served for as long as it has taken effect (one lookup per page; a failed lookup serves it) |
+| 9 | Retention windows (cron) | No: kinds 30000-39999 are kept indefinitely | Unchanged; the delete carries the same guard |
+| 10 | Moderator's report "delete" | Yes, and the decisions API kept serving the content (R13-8) | An operator act, not blocked. For a decision with a decision row the row keeps a redacted record (binding fields, `sig`, `content_sha256`, who, when, route; no content) and its `reasoning` is cleared; the API serves `signed_event: null` and `envelope_removed`; the repair never restores it. A held request or admitted appeal goes with no copy, and the reply says so |
+| 11 | Moderator "hide" and the three-report auto-hide | No: they write `hidden_events`, which the REQ path does not read | Unchanged |
+| 12 | Sealed-envelope purge (kind 42), recipient gift-wrap deletion (kind 1059) | Other kinds only | Unchanged |
+| 13 | Admin database reset (`POST /api/admin/reset-db`) | Yes, silently | An operator act, not blocked; it reports `governance_envelopes_removed` and `decision_envelopes_restorable`. The governance tables are not reset, so the envelope repair restores decision envelopes from their rows; requests and appeals are not restorable |
+| 14 | Admin user purge with `delete_events` | Yes, silently | Skips the user's governance events that have taken effect (neither deleted nor tombstoned) and reports `governance_events_kept`; a failed delete now reports `events_purged: false` |
+| 15 | Request withdraw (case did not take it) | Yes, if the case upsert committed but reported an error | Refused while a case holds the request (same statement) |
+| 16 | Supersession withdraw | Yes (R13-2) | Refused while the supersession has a decision row (same statement); also run, guarded, when the store reported failure |
+| 17 | Supersession slot release | Could free a slot while the successor was stored | Refused while the successor is stored |
+| 18 | Decision undo | Yes, after a store that committed but reported failure (R13-4's double failure) | Refused while the decision is stored |
+| 19 | Appeal undo | Yes: could take back a later, acknowledged appeal (R13-5) | Bound to this appeal's reopening time and cited decision, and refused while the appeal is stored |
+| 20 | Kanban claim release | Not evidence | Refused while the card event is stored (same statement) |
+| 21 | Offline operator tools (`nostr-bbs-bulk-import`, `nostr-bbs-zone-migrate`) | The bulk import prunes replaced addressable versions of what it imports and its reset deletes what it imported; zone-migrate touches kind 42 only | Not changed in this pass; neither is meant to be run over governance kinds |
+
+**What was built, by finding.** R13-1 `e47ef308` (fixes `df4b9f2f`, `e861f68e`); the undo audit and R13-2 `f1e5db19`;
+R13-3 `8b2820cf`; R13-4 `6cb84b88`; R13-5 and R13-6 `f9882bdb`; R13-7 `d01eb549`; R13-8 and rows 10, 13 and 14 of the
+table `9bfceb34`; R13-9 `99dbf1a3` (see the ADR-2024 note of the same date); negative vectors `c42aaa1a`
+(`contracts/governance/v1/evidence-vectors.json`); the runbook
+(`docs/runbooks/applying-pending-relay-schema-changes.md`, with review r13's deploy checklist as its section 0) in the
+commit after. **Schema: none changed** in this pass: no table, column, index or migration was added; migration `0021`'s
+comment was corrected. New `settings` keys only: `governance_signed_event_backfill_cursor` and
+`governance_signed_events_backfilled`.
+
+- **The decision row is the durable record (R13-4).** The envelope repair (`relay_do/envelope_repair.rs`) runs from the cron
+  inside the relay's Durable Object, restores the signed event of any decision row whose envelope is not stored (verified;
+  younger than a minute left alone; replaced, redacted or unverifiable rows skipped) and broadcasts it once. A resend of a
+  `delegate` decision records the delegation from the row. **What a subscriber can rely on:** a decision in force is
+  delivered live by its own delivery, or by the repair within one cron interval (5 minutes on the DreamLab overlay) after
+  its first minute; it is never deleted by a kind-5, by NIP-40, or by a replacement other than its own signer's newer
+  decision on the case, and its signed form stays in the decisions API.
+- **Request expiry (R13-3).** A request a case holds is exempt from NIP-40 whatever the case's state, an open, unanswered
+  case included. The forum's contract for a request's lapse is the case's `stale_after` (ADR-2013: the case closes without
+  a decision and keeps its request); NIP-40 on a 31402 is no part of it, and letting an open case's request expire would let
+  a later decision cite a request no subscriber can fetch. For the record: VisionClaw's `vault propose` puts a 14-day
+  `expiration` on every request it publishes (`/projects/AR-AI-Knowledge-Graph`, branch `fix/golden-thread-2026-12-20`,
+  `crates/vault/src/nostr.rs:136`, read only); those requests are now kept while their cases hold them. A decision's signer
+  adding an `expiration` to their own decision is no longer a way to delete it later.
+- **Moderation (R13-8): the choice made.** A NIP-01 id is the hash of the serialised event, content included, so without
+  the content the redacted record's id and signature verify but no longer bind the fields. The choice is to accept that
+  unverifiable link rather than keep the content for admins only, because the route exists so that the operator stops
+  holding content it judged unlawful or abusive; anyone holding the original can check it against `content_sha256`, the id
+  and the signature.
+- **Purge: the choice made.** Skip and report, not a flag that removes evidence: an operator who must remove a governance
+  event for its content uses the report route (row 10), one event at a time, which leaves the record above.
+- **Re-posts: the choice made.** The brief asked for validate-before-store on request re-posts. An undo of the case upsert
+  would need the whole prior row; instead the store itself can no longer evict a request a case holds, which closes the race
+  the review traced and every other 31402 path that could evict evidence by `d`. A re-post is still stored, then projected;
+  `OK false` still means not stored.
+- **Not closed.** An admitted appeal whose isolate is lost between the reopening and the store has no kept copy (no
+  schema change was made to keep one; a `governance_receipts.signed_event` column would close it, which needs a migration).
+  It is protected from deletion by id and is completed only by its publisher's resend. Whether D1 can report an error for a
+  batch that committed was not tested; every guard above is written for the case that it can.

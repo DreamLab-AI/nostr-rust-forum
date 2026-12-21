@@ -7,6 +7,32 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Governance evidence (review r13), `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`. No schema
+  change in this group.** A governance event that has taken effect (a request a case holds, a decision or supersession
+  with a decision row, an admitted appeal) is now kept, verifiable, for as long as its effect stands; every exit from the
+  store is tabled in the ADR-2010 note "after review r13". Each choice the review left open is the coordinator's
+  recommendation; the owner may reverse it.
+  - One parser for an addressable coordinate (`nostr_bbs_core::coordinate`). Behaviour change: a kind-5 naming an `e` id
+    that is not 64 lower-case hex, or an `a` coordinate not in canonical form (`31403.0`, `+31403`, `031403`, an
+    upper-case pubkey...), is refused for every signer with `invalid: deletion_target_malformed` (R13-1).
+  - NIP-40 expiry no longer deletes or hides a governance event that has taken effect, whatever its case's state
+    (R13-3). VisionClaw's 14-day `vault propose` requests are kept while their cases hold them.
+  - Every undo and withdraw is conditional, in its own statement, on what it undoes not having taken effect (R13-2, R13-5,
+    R13-4's double failure).
+  - A decision in force with no stored envelope is restored from its decision row by a cron-driven repair inside the
+    relay's Durable Object and broadcast once (within one cron interval after its first minute); it is protected from
+    deletion meanwhile; a resend records a lost delegation (R13-4). Pre-`0021` decision rows are backfilled, verified,
+    from stored envelopes (R13-7).
+  - A 31402 store never prunes a request a case holds or an admitted appeal; an appeal whose `d` is a case id is refused
+    with `blocked: appeal_d_names_a_case` (R13-6).
+  - Operator routes: the user purge keeps governance evidence and reports `governance_events_kept`; the database reset
+    reports what it removed; a moderator's report "delete" of a decision leaves a redacted record (no content) that the
+    decisions API serves as `envelope_removed` with `signed_event: null` (R13-8).
+  - `POST /api/governance/agents/case-prefix` answers `409` with `foreign_cases` for a prefix covering another key's
+    cases unless `acknowledge_existing_cases` is sent; the pre-storage probe needs `case_prefix` only for a 31402 under
+    `enforce` and `signed_event` only for a 31403 (R13-9).
+  - Vectors `contracts/governance/v1/evidence-vectors.json`.
+
 - **Schema (relay D1), two additive nullable columns, applied by the next relay deploy's schema pass:**
   `agent_registry.case_prefix TEXT` (migration `0020`) and `broker_decisions.signed_event TEXT` (migration `0021`). See
   `docs/runbooks/applying-pending-relay-schema-changes.md`.

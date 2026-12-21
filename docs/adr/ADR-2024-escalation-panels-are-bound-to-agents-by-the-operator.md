@@ -151,3 +151,23 @@ Open for the owner before `enforce`: VisionClaw's `vault propose` posts 31402s w
 its proposals would be refused; the choices are to change vault's `d` to `<prefix><digest>` (a change to VisionClaw's
 contract C5) or to leave this relay in `warn`. VisionClaw's panel key (`vc-elev-`, `vc-decelev-`, `--<n>`) fits the
 prefix `vc-` unchanged. Switching to `enforce` is the owner's decision. Header fields are unchanged; not deployed.
+
+## Note (2026-12-21, after review r13): prefix assignment and existing cases; probe columns by mode
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Not deployed.
+Both changes are the coordinator's recommendation under the owner's general instruction of 2026-12-21; the owner may
+reverse either.
+
+- **Existing cases (review r13, R13-9).** `POST /api/governance/agents/case-prefix` now refuses (`409`, with
+  `foreign_cases`, a count) a prefix that covers case ids created by a different key, unless the body carries
+  `"acknowledge_existing_cases": true`. The check is in the same conditional `UPDATE` as the overlap rule, so a case opened
+  meanwhile is seen. Before, an admin could give agent B the prefix `vc-` while VisionClaw held `vc-...` cases and get
+  `200`; B could not take those cases, but under `enforce` it was authorised to open VisionClaw's future ids. Existing
+  cases keep their creator in every case.
+- **Which column each mode needs.** The relay's pre-storage probe required `agent_registry.case_prefix` and
+  `broker_decisions.signed_event` for every 31402 and 31403, so a failed `ALTER` of either refused every governance event
+  even under `warn`. Now `case_prefix` is required only for a 31402 under `GOVERNANCE_CASE_NAMESPACE=enforce` (under `warn`
+  the namespace gate only logs, and a failed read is logged), and `signed_event` only for a 31403 (its projection writes
+  it, and the decision row is the durable record of the signed event). Test
+  `r13_9_under_warn_a_missing_new_column_refuses_only_the_kinds_that_need_it`. The admin route `unregistered-cases` still
+  lists its cases on a database without `case_prefix`, and says the namespace audit is unavailable.
