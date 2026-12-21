@@ -42,7 +42,7 @@ use crate::stores::channels::{use_channel_store, ChannelMeta};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, section_to_zone, Zone, ZoneVisibility};
 use crate::utils::capitalize;
-use crate::utils::lookup::{deadline_for, zone_is_gated, Lookup};
+use crate::utils::lookup::{deadline_for, timeout_detail, zone_is_gated, Lookup};
 use crate::utils::zone_theme::zone_accent_style_cfg;
 use wasm_bindgen_futures::spawn_local;
 
@@ -574,7 +574,13 @@ pub fn CategoryPage() -> impl IntoView {
                             <div class="glass-card p-8 text-center">
                                 <h2 class="text-xl font-bold text-white mb-2">"Sections Unavailable"</h2>
                                 <p class="text-gray-400 text-sm">
-                                    "This zone's sections did not finish loading. Check your connection and try again."
+                                    {timeout_detail(
+                                        zone_is_gated(&category_slug(), &load_zones()),
+                                        relay_for_totals
+                                            .with_value(|r| r.sign_in().get())
+                                            .notice(auth.get().is_nip07),
+                                        "This zone's sections did not finish loading. Check your connection and try again.",
+                                    )}
                                 </p>
                             </div>
                         }.into_any()

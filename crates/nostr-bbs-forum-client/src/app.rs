@@ -770,10 +770,13 @@ pub fn App() -> impl IntoView {
     // This is a replaceable event, so publishing again is idempotent.
     {
         let published_relay_list = RwSignal::new(false);
-        let relay_state = relay.connection_state();
+        let relay_authed = relay.authenticated();
         let auth_k10002 = auth;
         Effect::new(move |_| {
-            if relay_state.get() != ConnectionState::Connected {
+            // Not before the relay has signed us in: the relay refuses the
+            // write until then, and a signing extension that answers one
+            // request at a time should be asked for the sign-in first.
+            if !relay_authed.get() {
                 return;
             }
             if !is_authed.get() {
@@ -1546,6 +1549,7 @@ fn Layout(children: Children) -> impl IntoView {
             // data, so the footer starts at the fold instead of sitting in
             // view and being pushed down (a large cumulative layout shift)
             // when posts or topics arrive. style.css re-bases it on `100dvh`.
+            <crate::components::sign_in_notice::SignInNotice />
             <main id="main-content" class="flex-1 min-h-[calc(100vh-64px)]" role="main">
                 {children()}
             </main>

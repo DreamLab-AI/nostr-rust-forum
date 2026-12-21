@@ -7,6 +7,20 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A relay sign-in that is waiting for a signing extension says so, and can be asked for again**,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`. No relay or schema change.
+  - Until the relay accepts the NIP-42 sign-in it answers as it would a signed-out visitor. When a NIP-07 extension left
+    the request unanswered (locked, or an approval window nobody had noticed), every members-only page ended in "did not
+    finish loading. Check your connection". The forum now shows what it is waiting for after four seconds, with an "Ask
+    again" button that signs the same challenge on the same socket, and the timed-out page gives the same reason. The page
+    still fills in by itself when a late answer arrives (`relay::sign_in`, `RelayConnection::{sign_in, retry_sign_in}`).
+  - Behaviour change: for an extension session the encrypted-zone search indexes load once the relay sign-in has been
+    accepted, and the relay list (kind 10002) is signed after it for every session. The sign-in is no longer one of a
+    dozen requests the extension is handed at once.
+  - The forum index says "Posts not loaded yet" until the relay has answered for a section, instead of "No posts yet";
+    for a members-only section only an authenticated answer counts. A section's topic count is hidden until its list is
+    known, instead of reading "0 topics".
+
 - **A moderator's removal stays removed, and the report route says what it did (independent review of
   21 December 2026), `nostr-bbs-relay-worker`, `nostr-bbs-core`, `nostr-bbs-forum-client`. No schema change.**
   - Behaviour change: a 31403 whose decision row records a moderator's removal is refused at ingest, before storage,

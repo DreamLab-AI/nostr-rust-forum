@@ -175,6 +175,10 @@ pub struct ChannelStore {
     /// is a real "store is ready" receipt, used by pages instead of a timer to
     /// decide that an empty channel is authoritatively empty.
     pub msg_eose_received: RwSignal<bool>,
+    /// EOSE receipts for that broad subscription, split like
+    /// `channel_receipt`: an anonymous answer says nothing about whether a
+    /// members-only section has posts.
+    pub msg_receipt: RwSignal<SyncReceipt>,
     /// EOSE receipts for the channel-list subscription, split by whether the
     /// relay's REQ ledger judged the answer authenticated (see
     /// `relay::ReceiptCallback`). `eose_received` flips on the FIRST
@@ -323,6 +327,7 @@ impl ChannelStore {
             loading: RwSignal::new(!has_cache),
             eose_received: RwSignal::new(false),
             msg_eose_received: RwSignal::new(false),
+            msg_receipt: RwSignal::new(SyncReceipt::default()),
             channel_receipt: RwSignal::new(SyncReceipt::default()),
             history_receipts: RwSignal::new(HashMap::new()),
             sub_id: RwSignal::new(None),
@@ -990,7 +995,9 @@ impl ChannelStore {
 
         let store_for_eose = store;
         let msg_eose_sig = self.msg_eose_received;
-        let on_msg_eose = Rc::new(move || {
+        let msg_receipt = self.msg_receipt;
+        let on_msg_eose = Rc::new(move |authed: bool| {
+            msg_receipt.update(|r| r.record(authed));
             msg_eose_sig.set(true);
             store_for_eose.save_cache();
         });
@@ -1002,11 +1009,8 @@ impl ChannelStore {
             .iter()
             .map(|c| (c.id.clone(), c.section.clone()))
             .collect();
-        let id = relay.subscribe(
-            message_sync_filters(&known, &zones),
-            on_msg,
-            Some(on_msg_eose),
-        );
+        let id =
+            relay.subscribe_with_receipt(message_sync_filters(&known, &zones), on_msg, on_msg_eose);
         self.msg_sub_id.set(Some(id));
     }
 

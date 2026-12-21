@@ -450,14 +450,17 @@ pub fn ForumsPage() -> impl IntoView {
                     //   locked  -> greyed, non-openable tile (visibility=locked)
                     //   omitted -> not rendered (visibility=hidden, non-member)
                     let mut rendered: Vec<AnyView> = Vec::new();
+                    let answered = store.msg_receipt.get();
                     for zone in &all_zones {
                         let is_member = is_admin || zone.is_member(&cohorts);
+                        let posts_known =
+                            answered.settles(zone.visibility != ZoneVisibility::Public);
                         match (zone.visibility, is_member) {
                             // Public zone, or any zone the user is a member of:
                             // normal tile.
                             (ZoneVisibility::Public, _) | (_, true) => {
                                 let cats = zc.get(&zone.id).cloned().unwrap_or_default();
-                                rendered.push(zone_tile(zone, cats, &sec_meta, &targets));
+                                rendered.push(zone_tile(zone, cats, &sec_meta, &targets, posts_known));
                             }
                             // Locked zone, non-member: greyed locked tile.
                             (ZoneVisibility::Locked, false) => {
@@ -534,6 +537,7 @@ fn zone_tile(
     cats: HashMap<String, SectionCounts>,
     sec_meta: &HashMap<String, (String, String)>,
     targets: &HashMap<String, String>,
+    posts_known: bool,
 ) -> AnyView {
     let zone_id = zone.id.clone();
     // URL slug (never the raw immutable zone id) fed to each CategoryCard's
@@ -593,6 +597,7 @@ fn zone_tile(
                         channel_id=channel_id
                         icon="sparkle"
                         post_count=counts.total
+                        posts_known=posts_known
                         unread_count=counts.unread
                         unread_topics=counts.known_unread_topics()
                         accent_hex=accent_hex.clone()

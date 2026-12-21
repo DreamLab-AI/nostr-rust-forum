@@ -231,6 +231,18 @@ pub fn key_state_memo(
     keys
 }
 
+/// The detail line of a page that timed out. In a zone that withholds content
+/// from anonymous readers a sign-in that has not completed is the reason, and
+/// `sign_in` ([`crate::relay::sign_in::SignIn::notice`]) says so; anywhere
+/// else, or when sign-in is not the trouble, `otherwise` stands.
+pub fn timeout_detail(
+    zone_gated: bool,
+    sign_in: Option<&'static str>,
+    otherwise: &'static str,
+) -> &'static str {
+    sign_in.filter(|_| zone_gated).unwrap_or(otherwise)
+}
+
 /// Whether the zone a `:category` URL param names withholds content from
 /// anonymous readers. An unknown zone is treated as public: no section routes
 /// to it, so waiting for an authenticated receipt would only delay a genuine
@@ -375,6 +387,14 @@ mod tests {
     #[test]
     fn absent_after_deadline_without_receipt_is_timed_out() {
         assert_eq!(Lookup::decide(false, false, true), TimedOut);
+    }
+
+    #[test]
+    fn a_timeout_names_an_unfinished_sign_in_only_where_it_matters() {
+        let (wait, net) = ("waiting for the extension", "check your connection");
+        assert_eq!(timeout_detail(true, Some(wait), net), wait);
+        assert_eq!(timeout_detail(true, None, net), net);
+        assert_eq!(timeout_detail(false, Some(wait), net), net);
     }
 
     #[test]

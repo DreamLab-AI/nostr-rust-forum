@@ -76,7 +76,7 @@ use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, Zone, ZoneVisibility};
 use crate::utils::format_relative_time;
 use crate::utils::lookup::{
-    deadline_for, key_state_memo, zone_is_encrypted, zone_is_gated, Lookup,
+    deadline_for, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated, Lookup,
 };
 use crate::utils::section_url::{canonical_topic_path, find_by_section_slug, section_path};
 use crate::utils::slug_hash::matches_topic_slug;
@@ -393,6 +393,7 @@ fn resolve_section_channel(
 #[component]
 pub fn ThreadPage() -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
+    let sign_in = relay.sign_in();
     let auth = use_auth();
     let store = use_channel_store();
     let topic_read = use_topic_read();
@@ -1916,7 +1917,11 @@ pub fn ThreadPage() -> impl IntoView {
                     ),
                     Lookup::TimedOut => (
                         "Topic Unavailable",
-                        "This topic did not finish loading. Check your connection and try again.",
+                        timeout_detail(
+                            zone_is_gated(&category_slug(), &load_zones()),
+                            sign_in.try_get()?.notice(auth.state().try_get()?.is_nip07),
+                            "This topic did not finish loading. Check your connection and try again.",
+                        ),
                     ),
                     Lookup::KeysTimedOut => (
                         "Topic Unavailable",

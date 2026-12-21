@@ -151,6 +151,13 @@ pub fn aggregate<'a>(zones: impl IntoIterator<Item = &'a ZoneLoad>) -> Readiness
     }
 }
 
+/// Whether the load at sign-in holds back until the relay has signed the
+/// member in. `extension`: the session signs with a NIP-07 extension;
+/// `relay_authed`: `None` when there is no relay connection to wait for.
+pub fn waits_for_sign_in(extension: bool, relay_authed: Option<bool>) -> bool {
+    extension && relay_authed == Some(false)
+}
+
 /// The state while no load can start, or `None` when one should start.
 ///
 /// `configured`: a sealed zone and a publisher are configured; `signed_in`:
@@ -183,6 +190,14 @@ pub fn before_load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_extension_signs_the_relay_sign_in_before_any_index_read() {
+        assert!(waits_for_sign_in(true, Some(false)));
+        assert!(!waits_for_sign_in(true, Some(true)));
+        assert!(!waits_for_sign_in(false, Some(false)), "a held key is free");
+        assert!(!waits_for_sign_in(true, None));
+    }
 
     fn loading(loaded: u32, total: u32) -> ZoneLoad {
         ZoneLoad::Loading { loaded, total }

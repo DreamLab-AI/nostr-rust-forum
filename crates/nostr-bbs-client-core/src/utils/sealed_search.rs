@@ -1273,6 +1273,7 @@ pub fn autoload() {
     let Some(auth) = use_context::<crate::auth::AuthStore>() else {
         return;
     };
+    let relay_authed = use_context::<RelayConnection>().map(|r| r.authenticated());
     Effect::new(move |_| {
         let Some((authed, pubkey)) = auth
             .state
@@ -1300,6 +1301,19 @@ pub fn autoload() {
         }
         let sig = format!("{}|{}|{held}", pubkey.unwrap_or_default(), generation());
         if AUTOLOADED.with(|a| a.borrow().as_deref() == Some(sig.as_str())) {
+            return;
+        }
+        // Every index read is signed. An extension may take these one at a
+        // time, or show an approval for each: the relay sign-in, which the
+        // page itself needs, goes first.
+        let extension = auth.state.with_untracked(|s| s.is_nip07);
+        if state::waits_for_sign_in(extension, relay_authed.map(|s| s.get())) {
+            if ZONES.with(|m| m.borrow().is_empty()) {
+                publish(Readiness::Loading {
+                    loaded: 0,
+                    total: 0,
+                });
+            }
             return;
         }
         let Some(signer) = auth.get_signer() else {
