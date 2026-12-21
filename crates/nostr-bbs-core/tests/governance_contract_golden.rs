@@ -1119,6 +1119,138 @@ fn appeal_vectors() -> Value {
     json!({ "rule": APPEAL_RULE, "decision": decision, "vectors": vectors })
 }
 
+/// File name of the governance-evidence vectors in the contract directory.
+const EVIDENCE_FILE: &str = "evidence-vectors.json";
+
+/// The rule the evidence vectors pin, repeated in the contract README.
+const EVIDENCE_RULE: &str = "A governance event that has taken effect (a 31402 a case holds, a 31403 with a decision row, an admitted appeal) is evidence: a relay keeps it, verifiable, for as long as its effect stands. A kind-5 names its targets in canonical form only: an e value is 64 lower-case hex, and an a value is <kind>:<pubkey>:<d> with the kind in plain decimal digits (no sign, point, exponent, leading zero or whitespace) and the pubkey 64 lower-case hex; d is everything after the second colon. A kind-5 with any other e or a value is refused before storage with \"invalid: deletion_target_malformed\", whoever signs it, because a relay that matches exactly and a client that reads leniently would disagree on what it deletes. An appeal's own d must not be the id of a case the relay holds (an appeal is addressable by kind, appellant and d, and would replace the appellant's request that case holds): refused before storage with \"blocked: appeal_d_names_a_case\". NIP-40 expiry does not delete or hide evidence, and a relay restores a decision in force whose envelope it does not store from the decision row, within one cron interval.";
+
+/// The evidence vectors: kind-5 deletions in canonical and lenient spellings,
+/// and appeals whose `d` does or does not name a case, with the relay's answer.
+fn evidence_vectors() -> Value {
+    use nostr_bbs_core::coordinate::deletion_target_refusal;
+    let request = action_request();
+    let decision = action_response(&request.id);
+    let pk = decision.pubkey.clone();
+    // A kind-5 is not a governance kind, so it is signed here rather than
+    // through `signed`, which runs the governance validator.
+    let kind5 = |tags: Vec<Vec<String>>| {
+        let sk = signing_key_from_bytes(&HUMAN_SECRET).expect("valid fixture secret");
+        let event = sign_event_deterministic(
+            UnsignedEvent {
+                pubkey: hex::encode(sk.verifying_key().to_bytes()),
+                created_at: NOW + 1_000,
+                kind: 5,
+                tags,
+                content: String::new(),
+            },
+            &sk,
+        )
+        .expect("key matches pubkey");
+        assert!(verify_event(&event));
+        event
+    };
+    let a = |kind: &str| tag(&["a", &format!("{kind}:{pk}:{CASE_ID}")]);
+    type Deletion<'a> = (&'a str, NostrEvent);
+    let deletions: Vec<Deletion<'_>> = vec![
+        ("by-canonical-id", kind5(vec![tag(&["e", &decision.id])])),
+        ("by-canonical-address", kind5(vec![a("31403")])),
+        ("kind-with-a-decimal-point", kind5(vec![a("31403.0")])),
+        ("kind-in-exponent-form", kind5(vec![a("3.1403e4")])),
+        ("kind-with-a-zero-exponent", kind5(vec![a("31403e0")])),
+        ("kind-with-trailing-zeros", kind5(vec![a("31403.000")])),
+        ("kind-with-a-leading-zero", kind5(vec![a("031403")])),
+        ("kind-with-a-plus-sign", kind5(vec![a("+31403")])),
+        ("kind-with-whitespace", kind5(vec![a(" 31403")])),
+        ("kind-in-hex", kind5(vec![a("0x7aab")])),
+        (
+            "pubkey-in-upper-case",
+            kind5(vec![tag(&[
+                "a",
+                &format!("31403:{}:{CASE_ID}", pk.to_uppercase()),
+            ])]),
+        ),
+        (
+            "id-in-upper-case",
+            kind5(vec![tag(&["e", &decision.id.to_uppercase()])]),
+        ),
+        (
+            "id-with-whitespace",
+            kind5(vec![tag(&["e", &format!(" {}", decision.id)])]),
+        ),
+    ];
+    let deletion_vectors: Vec<Value> = deletions
+        .iter()
+        .map(|(name, event)| {
+            let refusal = deletion_target_refusal(event);
+            json!({
+                "name": name,
+                "well_formed": refusal.is_none(),
+                "refusal": refusal,
+                "deletion": event,
+            })
+        })
+        .collect();
+    let well_formed: Vec<bool> = deletion_vectors
+        .iter()
+        .map(|v| v["well_formed"] == true)
+        .collect();
+    assert_eq!(
+        well_formed[..2],
+        [true, true],
+        "two canonical deletions, then the negative vectors"
+    );
+    assert!(well_formed[2..].iter().all(|w| !w));
+
+    let appeal = |d: &str| {
+        signed(
+            AGENT_SECRET,
+            governance::KIND_ACTION_REQUEST,
+            NOW + 900,
+            vec![
+                tag(&["d", d]),
+                tag(&["case", CASE_ID]),
+                tag(&["e", &decision.id, "", "appeal"]),
+            ],
+            canonical_json_string(
+                &json!({ "fields": { "grounds": "The cited source was misread." } }),
+            ),
+        )
+    };
+    let other_case = "urn:agentbox:thing:golden:proposal-another";
+    let appeal_vectors: Vec<Value> = [
+        (
+            "appeal-with-its-own-d",
+            format!("{CASE_ID}:appeal-1"),
+            false,
+        ),
+        (
+            "appeal-whose-d-is-another-case",
+            other_case.to_string(),
+            true,
+        ),
+    ]
+    .iter()
+    .map(|(name, d, d_is_a_case)| {
+        let ev = appeal(d);
+        let refusal = governance::appeal_d_refusal(&ev, *d_is_a_case);
+        json!({
+            "name": name,
+            "d_names_a_case_the_relay_holds": d_is_a_case,
+            "admitted": refusal.is_none(),
+            "refusal": refusal,
+            "appeal": ev,
+        })
+    })
+    .collect();
+    json!({
+        "rule": EVIDENCE_RULE,
+        "decision": decision,
+        "deletions": deletion_vectors,
+        "appeals": appeal_vectors,
+    })
+}
+
 /// File name of the per-agent namespace vectors in the contract directory.
 const AGENT_NAMESPACE_FILE: &str = "request-agent-namespace-vectors.json";
 
@@ -1543,6 +1675,7 @@ fn governance_golden_files_match_the_crate() {
         AGENT_NAMESPACE_FILE.into(),
         render(&agent_namespace_vectors()),
     ));
+    expected.push((EVIDENCE_FILE.into(), render(&evidence_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

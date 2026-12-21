@@ -99,14 +99,14 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     // R13-6: the appeal is stored at (31402, appellant, d); a `d` that is a
     // case's id would replace the appellant's request that case holds.
     let own_d = governance::extract_d_tag(&event.tags).unwrap_or("");
-    if !own_d.is_empty()
+    let d_is_a_case = !own_d.is_empty()
         && io
             .read_case(own_d)
             .await
             .map_err(|()| APPEAL_LOOKUP_FAILED.to_string())?
-            .is_some()
-    {
-        return Err(governance::APPEAL_D_NAMES_A_CASE.to_string());
+            .is_some();
+    if let Some(reason) = governance::appeal_d_refusal(event, d_is_a_case) {
+        return Err(reason.to_string());
     }
     let case = io
         .read_case(case_id)

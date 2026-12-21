@@ -1,0 +1,332 @@
+{
+  "appeals": [
+    {
+      "admitted": true,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "d_names_a_case_the_relay_holds": false,
+      "name": "appeal-with-its-own-d",
+      "refusal": null
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "91bba1e338eebbe0afe4e69eb8cf93ba8c9539fbdc40c519295c690f4b722f74",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "d931f17d29d649f22ccafbd4ba4a47e26aa40714b53dc17fa160ba1d1cca21db2764287f1d0e8817c703d200a19bcb9b37ef51ad2c1097d605078666a0160320",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-another"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "d_names_a_case_the_relay_holds": true,
+      "name": "appeal-whose-d-is-another-case",
+      "refusal": "blocked: appeal_d_names_a_case"
+    }
+  ],
+  "decision": {
+    "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+    "created_at": 1790078460,
+    "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+    "kind": 31403,
+    "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+    "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+    "tags": [
+      [
+        "d",
+        "urn:agentbox:thing:golden:proposal-0123456789ab"
+      ],
+      [
+        "e",
+        "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+      ]
+    ]
+  },
+  "deletions": [
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "7633ef6ca1cecd6ada09fb664842a8d0ef335a2759fb9ae1a9362c8aa41b4722",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "d186c7ded2dc55ab01af18f21906538a4f81ca0eacc070787b23f60059cd59167cf3e230aba765197ca6cbd777d078129bdf123e521e88be1e3c8b40a537766a",
+        "tags": [
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ]
+        ]
+      },
+      "name": "by-canonical-id",
+      "refusal": null,
+      "well_formed": true
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "0511d846cff347cdef077c6cf3134fcef1256c03df6f685c866281e73fad7bbd",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "49a0aa05a8227497da2997d1d3adc5cf8dbf4857943a9dc5b8681d8760670bd03be08dd7109af5db88e9cf6047dda03a489dca567f81fff21811a5bebdf4c54f",
+        "tags": [
+          [
+            "a",
+            "31403:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "by-canonical-address",
+      "refusal": null,
+      "well_formed": true
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "a377bafdab7b8b3e39891feb69b61b603380270bae955259c82dfa86838599df",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "dcbd431bd4f35b9fba65843613e613a94449776f21610e7ab067779f593ea6d07a6f4a64bb3e6bd7391c612c015fa758665c558ada137a18957048c9bbc5a9e1",
+        "tags": [
+          [
+            "a",
+            "31403.0:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-with-a-decimal-point",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "a9804c9bf8712b8cc7e090f78e01ac9366f33ce3e4d1cb74f675244aa5d07307",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "cfc20ba58d566a94e05d547e432f404e8fe476fd75bde7a4fa1861841d381751d11fc30d377a7ecbb90a565718b3ed531bc92b1418563bb49371910fc91ec596",
+        "tags": [
+          [
+            "a",
+            "3.1403e4:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-in-exponent-form",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "624f5ee9349a51f45d1e3228bbb0d352ef7f6ae105767d2aaf3809e20a09d12d",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "3e22d68eff9b78f5d50c0b8b4306157ee526e4325d6fbd78590f3cd9f5886112f22019cabe8827b9038e07fb50732df61e09fbae0faf5e5048fc4e637ff0f0f2",
+        "tags": [
+          [
+            "a",
+            "31403e0:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-with-a-zero-exponent",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "41d6eb44aa68109543320f7579b8fef3927dff3ae4240f263556cf8fc662c778",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "1f7f9ce1304a472e4dcd51d1e1bfb2d3257cb10961698ea7447429564ca9fb8084b02093943872f42946ae536bc4eb6ee38f85ea00820cf76594d564112eab43",
+        "tags": [
+          [
+            "a",
+            "31403.000:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-with-trailing-zeros",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "ccd32114ed14a0ad2afb5c78694bed6953ae7bb4de19720e2ba9a8e52980b164",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "3dfe989362fe8d4dcddb865632d3e473fc0248bf6b84b38daa35adf91b670948b35a1106feb11365b7bb905229a00784476b7f89348401946b6747c69db069c5",
+        "tags": [
+          [
+            "a",
+            "031403:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-with-a-leading-zero",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "94fd58639b17d7270e67a75f9a72caf22c55d6d45f24eb1b4ad6a45bcf9733ea",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e06d4ed7dbedc2cad998020e191375d28d8cc58961031e7ccb00cd9e350b44ae356c2518a917d7870b7fe8c0b6a836a2359d6041e13ab9ea95e2e225e2bbf4c0",
+        "tags": [
+          [
+            "a",
+            "+31403:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-with-a-plus-sign",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "5093f6b29217cfa3c0e109f75712a3df8758ce0c2d9518bd475e0d0a993893ac",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "cd6ddb4ffa09ec974440b4351dcd48a2048a0a5ec54c0302a05f9582b85bcf19816f96b74e2b27b740cc454b28382e02f6e1e76056234ec34096859d0818b9b5",
+        "tags": [
+          [
+            "a",
+            " 31403:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-with-whitespace",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "1a50804f461895e536648d33ef1f7739294d265acd277f3da18e30acff186989",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "be49b9256639b370b37a304aee41458793c7f53e897dc8e20332738fa4ca8d660f025251e95d35abc996fa8ada4f32b3d4f9440abd00acbeddf6368e53325175",
+        "tags": [
+          [
+            "a",
+            "0x7aab:466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "kind-in-hex",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "b197862171263819e5992864f49125249af661c0767fbb708790875cacb66f58",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "7420663c4fc31a620a2b69a92f819735a260c7cff141611351b2f302c9d772bb377eef7906a43d08bed0e3d66bac66e7a8fa517f16d77ee158895692cde9ee3a",
+        "tags": [
+          [
+            "a",
+            "31403:466D7FCAE563E5CB09A0D1870BB580344804617879A14949CF22285F1BAE3F27:urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      },
+      "name": "pubkey-in-upper-case",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "34ef346db0418c066aa710a7ed74c2e91af41806f5ab89d4799d846ad446e812",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "ac8a94a71e2d08ac59abdaf5051503f96ecb6fea8e213afee5248e16b08c2610cb1556c0c251b8392b52ffbc77f0c041c2fe03772a0108e2ef17fe3b750750a7",
+        "tags": [
+          [
+            "e",
+            "4C4695D51452F59DA530FF38A4AAA4AA71EC7CC0F2FC1FA3111141F587958FA1"
+          ]
+        ]
+      },
+      "name": "id-in-upper-case",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    },
+    {
+      "deletion": {
+        "content": "",
+        "created_at": 1790079400,
+        "id": "667fb7e0df7021059a87734d21fb56a8d045e8ce65d752de6e21eaf9319d8d9b",
+        "kind": 5,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "549742128bf0110c8d3d8ccff532597826ff4756655e03c381cbb019989aac611a5d5a396768cff261d99a6f86b82cd3b881a78c755c319780144bc2a35df400",
+        "tags": [
+          [
+            "e",
+            " 4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ]
+        ]
+      },
+      "name": "id-with-whitespace",
+      "refusal": "invalid: deletion_target_malformed",
+      "well_formed": false
+    }
+  ],
+  "rule": "A governance event that has taken effect (a 31402 a case holds, a 31403 with a decision row, an admitted appeal) is evidence: a relay keeps it, verifiable, for as long as its effect stands. A kind-5 names its targets in canonical form only: an e value is 64 lower-case hex, and an a value is <kind>:<pubkey>:<d> with the kind in plain decimal digits (no sign, point, exponent, leading zero or whitespace) and the pubkey 64 lower-case hex; d is everything after the second colon. A kind-5 with any other e or a value is refused before storage with \"invalid: deletion_target_malformed\", whoever signs it, because a relay that matches exactly and a client that reads leniently would disagree on what it deletes. An appeal's own d must not be the id of a case the relay holds (an appeal is addressable by kind, appellant and d, and would replace the appellant's request that case holds): refused before storage with \"blocked: appeal_d_names_a_case\". NIP-40 expiry does not delete or hide evidence, and a relay restores a decision in force whose envelope it does not store from the decision row, within one cron interval."
+}

@@ -1746,6 +1746,32 @@ pub const APPEAL_CASE_MISSING: &str = "blocked: case_missing";
 /// must be its own (for example `appeal:<case>:<n>`).
 pub const APPEAL_D_NAMES_A_CASE: &str = "blocked: appeal_d_names_a_case";
 
+/// The rule for an appeal's own `d` ([`APPEAL_D_NAMES_A_CASE`]):
+/// `Some(reason)` when `appeal` is an appeal and `d_is_a_case` (the relay
+/// holds a case whose id is the appeal's `d`). Any other event is `None`.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::governance::{appeal_d_refusal, APPEAL_D_NAMES_A_CASE};
+/// let appeal = NostrEvent {
+///     id: String::new(), pubkey: String::new(), created_at: 0, kind: 31402,
+///     tags: vec![
+///         vec!["d".into(), "other-case".into()],
+///         vec!["case".into(), "case-1".into()],
+///         vec!["e".into(), "ab".repeat(32), String::new(), "appeal".into()],
+///     ],
+///     content: String::new(), sig: String::new(),
+/// };
+/// assert_eq!(appeal_d_refusal(&appeal, true), Some(APPEAL_D_NAMES_A_CASE));
+/// assert_eq!(appeal_d_refusal(&appeal, false), None);
+/// ```
+pub fn appeal_d_refusal(appeal: &NostrEvent, d_is_a_case: bool) -> Option<&'static str> {
+    (appeal.kind == KIND_ACTION_REQUEST
+        && extract_appeal_target(&appeal.tags).is_some()
+        && d_is_a_case)
+        .then_some(APPEAL_D_NAMES_A_CASE)
+}
+
 /// The reason a relay gives for an appeal signed by anyone but the author of
 /// the request the case holds (compared case-insensitively).
 pub const APPEAL_NO_STANDING: &str = "blocked: appeal_no_standing";
