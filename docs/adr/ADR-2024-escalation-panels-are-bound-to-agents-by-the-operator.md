@@ -69,3 +69,18 @@ With `warn`, and with a relay that publishes no mode, the preview is unchanged. 
 cites, not the operator's binding, so for an agent citing a panel other than its bound one the relay-stored tier
 (`with_relay_tier`) still corrects the preview. The kanban card asks the admin for a rationale when the tier the relay
 will store is `high` or `critical` (see ADR-2035's note of the same date). Header fields are unchanged; not deployed.
+
+## Note (2026-12-21): who may open a case
+
+Recorded after the second review of branch `fix/estate-audit-2026-12-20` (finding 2, KF-39); the text above is unchanged.
+At that branch, a kind-31402 opens a case (`CASE_UPSERT_SQL`, keyed by its `d`, owned by its first author) when it comes
+from an active `agent_registry` key with a `d` outside the kanban namespace, or from any whitelisted member as a kanban
+approval request with a `kanban-approval:` `d`; the relay now refuses both crossings at ingest
+(`nostr_bbs_core::kanban_namespace_refusal`), which removes a member's ability to take a governance case id first. A
+registered agent can still open a case id another registered agent will later need (for example VisionClaw's panel key's
+`vc-elev-<slug>` ids); every such key is registered by an admin, and the squat is attributable (`broker_cases.created_by`).
+Admitting non-kanban requests only from agents with a bound panel (Decision 1) was considered and not done: no live
+registration carries `panel_address` yet (migration `0019` is unapplied and `GOVERNANCE_PANEL_BINDING` defaults to
+`warn`), so it would refuse every agent request, VisionClaw's included, until an admin binds each agent. Binding a case-id
+namespace to each agent at registration, or making a binding a precondition of `enforce`, is left to the owner. Header
+fields are unchanged; not deployed.

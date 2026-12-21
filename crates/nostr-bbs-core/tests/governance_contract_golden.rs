@@ -415,6 +415,116 @@ fn binding_vectors() -> Value {
 }
 
 /// File name of the content-ordering vectors in the contract directory.
+/// File name of the request-namespace vectors in the contract directory.
+const NAMESPACE_FILE: &str = "request-namespace-vectors.json";
+
+/// The rule the namespace vectors pin, repeated in the contract README.
+const NAMESPACE_RULE: &str = "Who may open a case with a 31402: an active registered agent, with any d outside the kanban namespace; any whitelisted member, only with a kanban approval request (a k=30302 tag) whose d is \"kanban-approval:\" followed by at least one character. A kanban approval request with any other d is refused, and so is any other 31402 whose d starts with \"kanban-approval:\", whoever signs it. A relay refuses these at ingest, before storage, so a member cannot open a governance case id before the agent that needs it.";
+
+/// The refusal a relay gives a 31402 under [`NAMESPACE_RULE`]: the namespace
+/// rule from the crate, then the agent-registry rule for every request outside
+/// the member (kanban) path.
+fn namespace_refusal(request: &NostrEvent, registered_agent: bool) -> Option<&'static str> {
+    nostr_bbs_core::kanban_namespace_refusal(request).or_else(|| {
+        (!nostr_bbs_core::is_kanban_approval_request(request) && !registered_agent)
+            .then_some("blocked: pubkey not in agent registry")
+    })
+}
+
+/// The namespace vectors: one admitted request per author role, and the
+/// negative cases (a member's kanban request squatting a governance case id,
+/// a bare prefix, an agent's request in the kanban namespace, a member's
+/// non-kanban request).
+fn namespace_vectors() -> Value {
+    let kanban = |d: &str| {
+        signed(
+            MEMBER_SECRET,
+            governance::KIND_ACTION_REQUEST,
+            NOW + 30,
+            vec![
+                tag(&["d", d]),
+                tag(&["k", "30302"]),
+                tag(&["card_d", "golden-card"]),
+                tag(&["target_col", "done"]),
+            ],
+            canonical_json_string(&json!({ "fields": { "card_d": "golden-card" } })),
+        )
+    };
+    let plain = |secret: [u8; 32], d: &str| {
+        signed(
+            secret,
+            governance::KIND_ACTION_REQUEST,
+            NOW + 30,
+            vec![tag(&["d", d])],
+            canonical_json_string(&json!({ "fields": {} })),
+        )
+    };
+    let cases: Vec<(&str, &str, bool, NostrEvent)> = vec![
+        (
+            "member-kanban-request-in-the-namespace",
+            "member",
+            false,
+            kanban("kanban-approval:golden-0001"),
+        ),
+        (
+            "agent-request-for-a-governance-case",
+            "registered-agent",
+            true,
+            action_request(),
+        ),
+        (
+            "member-kanban-request-squatting-a-governance-case-id",
+            "member",
+            false,
+            kanban(CASE_ID),
+        ),
+        (
+            "member-kanban-request-with-the-bare-prefix",
+            "member",
+            false,
+            kanban("kanban-approval:"),
+        ),
+        (
+            "member-kanban-request-with-a-differently-cased-prefix",
+            "member",
+            false,
+            kanban("Kanban-Approval:golden-0001"),
+        ),
+        (
+            "agent-request-in-the-kanban-namespace",
+            "registered-agent",
+            true,
+            plain(AGENT_SECRET, "kanban-approval:golden-0001"),
+        ),
+        (
+            "member-request-for-a-governance-case",
+            "member",
+            false,
+            plain(MEMBER_SECRET, CASE_ID),
+        ),
+    ];
+    let vectors: Vec<Value> = cases
+        .into_iter()
+        .map(|(name, author, registered, request)| {
+            let refusal = namespace_refusal(&request, registered);
+            json!({
+                "name": name,
+                "author": author,
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "request": request,
+            })
+        })
+        .collect();
+    let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
+    assert_eq!(
+        admitted,
+        [true, true, false, false, false, false, false],
+        "two admitted requests, then the negative vectors"
+    );
+    json!({ "rule": NAMESPACE_RULE, "vectors": vectors })
+}
+
 const CONTENT_ORDER_FILE: &str = "content-key-order-vectors.json";
 
 /// The rule, repeated in `manifest.json` and in the contract README.
@@ -665,6 +775,7 @@ fn governance_golden_files_match_the_crate() {
     expected.push(("manifest.json".into(), render(&manifest(&index))));
     expected.push((CONTENT_ORDER_FILE.into(), render(&content_order_vectors())));
     expected.push((BINDING_FILE.into(), render(&binding_vectors())));
+    expected.push((NAMESPACE_FILE.into(), render(&namespace_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

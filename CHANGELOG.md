@@ -7,6 +7,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay refuses a kind-31402 at ingest when it breaks the kanban
+  namespace, whoever signs it: a kanban approval request (`k=30302`) whose `d` is not `kanban-approval:<id>`
+  (`blocked: kanban_request_outside_namespace`), and any other 31402 whose `d` starts with `kanban-approval:`
+  (`blocked: kanban_namespace_reserved`). Before, any member could publish a kanban request with a governance case's `d`
+  before the agent asked; the case then belonged to the member, the agent's request never took it over, and every human
+  decision on the agent's request was refused before storage (KF-39; review r2 finding 2). The rule is
+  `nostr_bbs_core::kanban_namespace_refusal`; new contract vectors `contracts/governance/v1/request-namespace-vectors.json`,
+  no existing golden file changed. A case already opened by a member's request under a governance id stays as it is.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** the relay's schema pass ignores only `duplicate column name` from an
   `ALTER TABLE ... ADD COLUMN`; any other `ALTER` failure fails the pass, so the stamp is not recorded and the next request
   runs it again. Before, every `ALTER` error was ignored, so a transient failure of the `recipient_keys.proof` `ALTER` (which

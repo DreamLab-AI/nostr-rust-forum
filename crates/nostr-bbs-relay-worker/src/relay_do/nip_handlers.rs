@@ -1470,6 +1470,21 @@ impl NostrRelayDO {
         // Admitting the *ask* is safe because the column ENTRY is checked
         // separately: `kanban_approval_gate` below refuses a card version that
         // enters an approval column without an admin-approved request.
+        //
+        // The exception is confined to the kanban namespace, checked first and
+        // for every author: a kanban request must have a `kanban-approval:` `d`,
+        // and no other 31402 may use that prefix. A case id belongs to the
+        // first request that opens it (`CASE_UPSERT_SQL`), so a member's kanban
+        // request with a governance case's `d` (predictable from public labels)
+        // used to take the case before its agent asked, after which every
+        // decision on the agent's request was refused before storage (review
+        // r2 finding 2, 2026-12-21). Who may publish a 31402 at all: an active
+        // registered agent (any `d` outside the kanban namespace), or any
+        // whitelisted member (kanban namespace only).
+        if let Some(reason) = nostr_bbs_core::kanban_namespace_refusal(&event) {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
         if governance::is_governance_kind(event.kind)
             && event.kind != governance::KIND_ACTION_RESPONSE
             && !nostr_bbs_core::is_kanban_approval_request(&event)

@@ -182,14 +182,14 @@ fn tag_with_marker(event: &NostrEvent, name: &str, marker: &str) -> Option<Strin
 // Each following statement is conditional on its predecessor changing one row.
 // D1 batch serialises these statements in one transaction. The first statement
 // checks request identity, legal-state snapshot, latest decision and receipt.
-const PROJECTION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
+pub(crate) const PROJECTION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
  (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at)
  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
  WHERE EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?9 AND nostr_event_id = ?10 AND state IN ('open', 'under_review', 'reopened'))
  AND (SELECT decision_id FROM broker_decisions WHERE case_id = ?2 ORDER BY decided_at DESC, decision_id DESC LIMIT 1) IS ?7
  AND EXISTS (SELECT 1 FROM governance_receipts WHERE event_id = ?11 AND case_id = ?2
  AND request_event_id = ?10 AND stage IN ('relay-accepted', 'projection-failed'))"#;
-const PROJECTION_CASE_SQL: &str = r#"UPDATE broker_cases SET state = ?1, assigned_to = ?2, updated_at = ?3
+pub(crate) const PROJECTION_CASE_SQL: &str = r#"UPDATE broker_cases SET state = ?1, assigned_to = ?2, updated_at = ?3
  WHERE id = ?4 AND changes() = 1"#;
 const PROJECTION_RECEIPT_SQL: &str = r#"UPDATE governance_receipts
  SET stage = ?1, projected_at = ?2, decision_id = ?3, stage_error = NULL

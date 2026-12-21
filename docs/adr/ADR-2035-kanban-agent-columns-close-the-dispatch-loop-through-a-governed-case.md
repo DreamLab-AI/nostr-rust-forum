@@ -72,3 +72,11 @@ the signer's earlier 31403 with the same `d` when it is stored, before projectio
 request its case holds (`relay_do/decision_binding.rs`), and kanban requests carry `d` = `kanban-approval:<random>`, the
 only form the decision builders accept. Pending kanban requests made before this change must be raised again. Header
 fields are unchanged; not deployed.
+
+**Note, 2026-12-21 (second review of `fix/estate-audit-2026-12-20`, finding 2).** The namespace in the note above was
+written only by the client's request builder; the relay still admitted a member's kanban request with any `d`. Because a
+case belongs to the first request that opens it, a member could open a governance case id before its agent did, and the
+binding gate then refused every decision on the agent's request (KF-39). The relay now enforces the namespace at ingest,
+for every author: a kanban request must have a `kanban-approval:` `d`, and no other 31402 may use that prefix
+(`nostr_bbs_core::kanban_namespace_refusal`, vectors `contracts/governance/v1/request-namespace-vectors.json`). Header
+fields are unchanged; not deployed.

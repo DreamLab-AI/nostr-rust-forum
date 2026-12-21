@@ -647,6 +647,43 @@ pub fn is_kanban_approval_d(d: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
+/// Refusal reason: a kanban approval request (31402 tagged `k=30302`) whose
+/// `d` is not a kanban approval case id ([`is_kanban_approval_d`]).
+pub const KANBAN_REQUEST_OUTSIDE_NAMESPACE: &str = "blocked: kanban_request_outside_namespace";
+
+/// Refusal reason: a 31402 that is not a kanban approval request but whose
+/// `d` starts with [`KANBAN_APPROVAL_D_PREFIX`].
+pub const KANBAN_NAMESPACE_RESERVED: &str = "blocked: kanban_namespace_reserved";
+
+/// The relay's namespace rule for kind-31402, which makes the kanban case ids
+/// and the governance case ids two disjoint sets: `Some(reason)` refuses the
+/// request at ingest, before it is stored or opens a case.
+///
+/// - A kanban approval request ([`is_kanban_approval_request`]) must carry a
+///   `d` in the kanban namespace. Any whitelisted member may publish one, and
+///   a case id belongs to the first request that opens it, so without this a
+///   member could open a governance case id (VisionClaw's are predictable
+///   from public labels) before its agent did, and every decision on the
+///   agent's real request would then be refused.
+/// - Any other 31402 may not use the namespace, so no request outside the
+///   member path can take a kanban case id either.
+///
+/// Every other kind is not this rule's business (`None`). The prefix is
+/// matched exactly and case-sensitively, as the builders write it; the first
+/// `d` tag is the case id, as everywhere else ([`crate::governance::extract_d_tag`]).
+pub fn kanban_namespace_refusal(event: &NostrEvent) -> Option<&'static str> {
+    if event.kind != crate::governance::KIND_ACTION_REQUEST {
+        return None;
+    }
+    let d = crate::governance::extract_d_tag(&event.tags).unwrap_or("");
+    if is_kanban_approval_request(event) {
+        (!is_kanban_approval_d(d)).then_some(KANBAN_REQUEST_OUTSIDE_NAMESPACE)
+    } else {
+        d.starts_with(KANBAN_APPROVAL_D_PREFIX)
+            .then_some(KANBAN_NAMESPACE_RESERVED)
+    }
+}
+
 fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>> {
     let mut tags = vec![
         vec![
@@ -1645,6 +1682,75 @@ mod tests {
                     .await
                     .is_ok()
             );
+        });
+    }
+
+    /// The relay's ingest rule: a kanban request needs a kanban `d`, and no
+    /// other 31402 may use the prefix; other kinds are not its business.
+    #[test]
+    fn kanban_namespace_refusal_keeps_the_two_case_id_sets_disjoint() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            assert_eq!(kanban_namespace_refusal(&request), None);
+
+            let with_d = |event: &NostrEvent, d: Option<&str>| {
+                let mut e = event.clone();
+                e.tags.retain(|t| t[0] != "d");
+                if let Some(d) = d {
+                    e.tags.insert(0, vec!["d".into(), d.into()]);
+                }
+                e
+            };
+            for d in [
+                Some("urn:agentbox:thing:golden:proposal-0123456789ab"),
+                Some("vc-elev-some-label"),
+                Some(KANBAN_APPROVAL_D_PREFIX),
+                Some("Kanban-Approval:0123"),
+                Some(" kanban-approval:0123"),
+                Some(""),
+                None,
+            ] {
+                assert_eq!(
+                    kanban_namespace_refusal(&with_d(&request, d)),
+                    Some(KANBAN_REQUEST_OUTSIDE_NAMESPACE),
+                    "kanban request with d {d:?}"
+                );
+            }
+
+            let mut plain = request.clone();
+            plain.tags.retain(|t| t[0] != "k");
+            assert_eq!(
+                kanban_namespace_refusal(&plain),
+                Some(KANBAN_NAMESPACE_RESERVED),
+                "a non-kanban request may not take a kanban case id"
+            );
+            assert_eq!(
+                kanban_namespace_refusal(&with_d(&plain, Some(KANBAN_APPROVAL_D_PREFIX))),
+                Some(KANBAN_NAMESPACE_RESERVED)
+            );
+            for d in [
+                Some("urn:agentbox:thing:golden:proposal-0123456789ab"),
+                Some("Kanban-Approval:0123"),
+                Some(""),
+                None,
+            ] {
+                assert_eq!(kanban_namespace_refusal(&with_d(&plain, d)), None, "{d:?}");
+            }
+
+            // Not a 31402: a kanban decision copies the kanban `d`, and a
+            // card or any other kind is out of scope.
+            let decision = create_card_approval_response_signer(&signer, &request, true)
+                .await
+                .unwrap();
+            assert_eq!(kanban_namespace_refusal(&decision), None);
+            let mut other = request.clone();
+            other.kind = KIND_KANBAN_CARD;
+            assert_eq!(kanban_namespace_refusal(&other), None);
         });
     }
 

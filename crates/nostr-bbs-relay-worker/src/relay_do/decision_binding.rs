@@ -223,9 +223,37 @@ mod tests {
         .unwrap();
     }
 
+    /// The test relay's agent registry: only the panel key ([`AGENT`]) is an
+    /// active registered agent; [`MEMBER`] is an ordinary whitelisted member.
+    fn registered_agent(pubkey: &str) -> bool {
+        pubkey
+            == hex::encode(
+                signing_key_from_bytes(&AGENT)
+                    .unwrap()
+                    .verifying_key()
+                    .to_bytes(),
+            )
+    }
+
+    /// The EVENT handler's admission gates for a kind-31402, in its order:
+    /// the kanban namespace for every author, then the agent registry for
+    /// every request outside the member (kanban) path.
+    fn admit_request(e: &NostrEvent) -> Result<(), &'static str> {
+        if let Some(reason) = nostr_bbs_core::kanban_namespace_refusal(e) {
+            return Err(reason);
+        }
+        if !nostr_bbs_core::is_kanban_approval_request(e) && !registered_agent(&e.pubkey) {
+            return Err("blocked: pubkey not in agent registry");
+        }
+        Ok(())
+    }
+
     /// The relay's EVENT path for a governance event, in the handler's order:
     /// the ingest gates, then storage, then projection.
     fn ingest(conn: &Connection, e: &NostrEvent) -> Result<(), &'static str> {
+        if e.kind == nostr_bbs_core::governance::KIND_ACTION_REQUEST {
+            admit_request(e)?;
+        }
         if binds_by_request(e) {
             let held = lookup(conn, &d_of(e));
             if let Some(reason) = response_binding_refusal(e, &held) {
@@ -311,10 +339,17 @@ mod tests {
         ingest(&conn, &earlier).expect("the admin's decision on the victim case");
 
         // The member's kanban request that reuses the victim case's `d`: the
-        // relay admits it from any member, and its projection leaves the
-        // victim case alone (another author).
+        // relay now refuses it at ingest (kanban namespace). One stored before
+        // that rule still exists on a live relay, so it is stored here as
+        // `save_event` would have, and its projection leaves the victim case
+        // alone (another author).
         let crafted = crafted_kanban_request(300, VICTIM_CASE);
-        ingest(&conn, &crafted).expect("a member may ask for a kanban approval");
+        assert_eq!(
+            ingest(&conn, &crafted),
+            Err("blocked: kanban_request_outside_namespace")
+        );
+        assert!(store(&conn, &crafted), "stored before the namespace rule");
+        project_request(&conn, &crafted);
         let held = conn
             .query_row(
                 "SELECT nostr_event_id FROM broker_cases WHERE id = ?1",
@@ -399,6 +434,213 @@ mod tests {
             stored.contains(&earlier.id),
             "and the victim's decision is still there"
         );
+    }
+
+    /// Project a stored first-order 31403 with the statements
+    /// `commit_projection` batches (after `record_accepted`'s receipt), and
+    /// answer how many decision rows it wrote.
+    fn project_decision(conn: &Connection, d: &NostrEvent, request_id: &str) -> usize {
+        conn.execute(
+            "INSERT OR IGNORE INTO governance_receipts \
+             (event_id, kind, case_id, request_event_id, signer_pubkey, decision_outcome, \
+              target_operation, supersedes_event_id, stage, signed_at, accepted_at, replays) \
+             VALUES (?1, 31403, ?2, ?3, ?4, 'approve', NULL, NULL, 'relay-accepted', ?5, ?5, 0)",
+            params![d.id, d_of(d), request_id, d.pubkey, d.created_at as i64],
+        )
+        .unwrap();
+        let written = conn
+            .execute(
+                receipts::PROJECTION_DECISION_SQL,
+                params![
+                    d.id,
+                    d_of(d),
+                    "approve",
+                    None::<String>,
+                    d.pubkey,
+                    "",
+                    None::<String>,
+                    d.created_at as i64,
+                    "open",
+                    request_id,
+                    d.id
+                ],
+            )
+            .unwrap();
+        conn.execute(
+            receipts::PROJECTION_CASE_SQL,
+            params!["decided", d.pubkey, d.created_at as i64, d_of(d)],
+        )
+        .unwrap();
+        written
+    }
+
+    fn case_state(conn: &Connection, case_id: &str) -> (String, String, String) {
+        conn.query_row(
+            "SELECT created_by, nostr_event_id, state FROM broker_cases WHERE id = ?1",
+            [case_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Review r2 finding 2 (2026-12-21): a member publishes a kanban-shaped
+    /// 31402 whose `d` is a governance case id that does not exist yet
+    /// (VisionClaw's ids are predictable from public graph labels). The case
+    /// must still belong to the panel key's request when that arrives, and the
+    /// human decision citing it must be stored and projected.
+    #[test]
+    fn a_member_cannot_squat_a_governance_case_id_with_a_kanban_request() {
+        let conn = db();
+        let squat = crafted_kanban_request(100, VICTIM_CASE);
+        let squatted = ingest(&conn, &squat);
+
+        let request = signed(
+            AGENT,
+            31402,
+            200,
+            vec![tag(&["d", VICTIM_CASE])],
+            r#"{"fields":{}}"#,
+        );
+        ingest(&conn, &request).expect("the panel key's request is admitted");
+        let (owner, held, _) = case_state(&conn, VICTIM_CASE);
+        assert_eq!(
+            (owner.as_str(), held.as_str()),
+            (request.pubkey.as_str(), request.id.as_str()),
+            "the case belongs to the panel key's request (the member's squat: {squatted:?})"
+        );
+
+        let human = decision(300, VICTIM_CASE, &request.id);
+        assert_eq!(
+            ingest(&conn, &human),
+            Ok(()),
+            "the human decision is stored"
+        );
+        assert!(stored_ids(&conn).contains(&human.id));
+        assert_eq!(project_decision(&conn, &human, &request.id), 1);
+        assert_eq!(case_state(&conn, VICTIM_CASE).2, "decided");
+
+        assert_eq!(squatted, Err("blocked: kanban_request_outside_namespace"));
+        let squat_stored: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE id = ?1",
+                [&squat.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(squat_stored, 0, "the squatting request is not stored");
+    }
+
+    /// The two namespaces are disjoint whoever publishes: the panel key cannot
+    /// take a kanban case id or publish a kanban request under a governance
+    /// id; a member's request needs the full prefix; a member still cannot
+    /// publish a non-kanban 31402; and a member's genuine kanban request is
+    /// admitted, decided and projected as before.
+    #[test]
+    fn kanban_and_governance_case_ids_are_disjoint_for_every_author() {
+        let conn = db();
+        let refusals = [
+            (
+                signed(
+                    AGENT,
+                    31402,
+                    100,
+                    vec![tag(&["d", "kanban-approval:0123"])],
+                    "{}",
+                ),
+                "blocked: kanban_namespace_reserved",
+            ),
+            (
+                signed(
+                    AGENT,
+                    31402,
+                    100,
+                    vec![tag(&["d", VICTIM_CASE]), tag(&["k", "30302"])],
+                    "{}",
+                ),
+                "blocked: kanban_request_outside_namespace",
+            ),
+            (
+                crafted_kanban_request(100, "kanban-approval:"),
+                "blocked: kanban_request_outside_namespace",
+            ),
+            (
+                crafted_kanban_request(100, " kanban-approval:0123"),
+                "blocked: kanban_request_outside_namespace",
+            ),
+            (
+                signed(MEMBER, 31402, 100, vec![tag(&["d", VICTIM_CASE])], "{}"),
+                "blocked: pubkey not in agent registry",
+            ),
+            (
+                signed(
+                    MEMBER,
+                    31402,
+                    100,
+                    vec![tag(&["d", "kanban-approval:0123"])],
+                    "{}",
+                ),
+                "blocked: kanban_namespace_reserved",
+            ),
+        ];
+        for (event, reason) in refusals {
+            assert_eq!(ingest(&conn, &event), Err(reason), "{:?}", event.tags);
+        }
+        let cases: i64 = conn
+            .query_row("SELECT count(*) FROM broker_cases", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cases, 0, "no refused request opened a case");
+
+        let card = nostr_bbs_core::KanbanCard {
+            id: "c1".into(),
+            pubkey: prf_signer(MEMBER).public_key().to_string(),
+            d_tag: "card1".into(),
+            board: BOARD.into(),
+            title: "Fix the gate".into(),
+            description: String::new(),
+            column: "doing".into(),
+            rank: 0,
+            assignees: vec![],
+            due: None,
+            zone: None,
+            pending_move: None,
+            deleted: false,
+            created_at: 1,
+        };
+        let genuine = block_on(nostr_bbs_core::create_card_approval_request_signer(
+            &prf_signer(MEMBER),
+            &card,
+            "done",
+            "ready",
+        ))
+        .unwrap();
+        assert_eq!(ingest(&conn, &genuine), Ok(()));
+        let approval = block_on(nostr_bbs_core::create_card_approval_response_signer(
+            &prf_signer(ADMIN),
+            &genuine,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(ingest(&conn, &approval), Ok(()));
+        assert_eq!(project_decision(&conn, &approval, &genuine.id), 1);
+        assert_eq!(case_state(&conn, &d_of(&genuine)).2, "decided");
+    }
+
+    /// The namespace gate runs in the EVENT handler before the registry gate
+    /// and before `save_event`.
+    #[test]
+    fn the_handler_checks_the_kanban_namespace_before_the_registry_and_storage() {
+        let src = include_str!("nip_handlers.rs");
+        let gate = src
+            .find("nostr_bbs_core::kanban_namespace_refusal(&event)")
+            .expect("the handler calls the namespace gate");
+        let registry = src
+            .find("&& !self.is_registered_agent(&event.pubkey).await")
+            .expect("the handler checks the registry");
+        let save = src
+            .find("let stored = self.save_event(&event, treatment).await;")
+            .expect("the handler saves");
+        assert!(gate < registry, "the namespace gate precedes the registry");
+        assert!(gate < save, "the namespace gate must run before storage");
     }
 
     /// A decision that could project is admitted exactly as before: the
