@@ -185,3 +185,85 @@ fn the_removal_refusal_reads_only_this_events_record() {
         Ok(())
     );
 }
+
+/// The removal record inside the decision row of `decision`.
+fn removed_by(relay: &Relay, decision: &NostrEvent) -> String {
+    relay
+        .conn
+        .query_row(
+            "SELECT json_extract(signed_event, '$.removed.by') FROM broker_decisions \
+             WHERE decision_id = ?1",
+            [super::nip_handlers::decision_id_for_event(&decision.id)],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Two moderators removing one decision: the second batch used to match the
+/// already-redacted row again and overwrite the first's removal record and
+/// attestation. The first removal stands; the second changes nothing.
+#[test]
+fn a_second_removal_of_the_same_decision_changes_nothing() {
+    let (relay, _, decision) = decided();
+    assert_eq!(remove(&relay, &decision, "first", 900), vec![1, 1, 1, 1]);
+    assert_eq!(remove(&relay, &decision, "second", 901), vec![0, 0, 0, 0]);
+    assert_eq!(removed_by(&relay, &decision), "first");
+    assert_eq!(tombstones(&relay), (1, 1));
+}
+
+/// A signer's kind-5 whose tombstone landed between the ingest's tombstone
+/// check and the decision's projection left a decision in force tombstoned
+/// under its own signer: the repair then never restored it once its envelope
+/// was lost. The kind-5's tombstone statement already refuses evidence that
+/// has taken effect, but here the evidence took effect after it. The repair
+/// now ignores an id tombstone written no later than the relay accepted the
+/// decision; one written after (a deliberate removal) still stands.
+#[test]
+fn a_kind5_tombstone_written_before_the_decision_took_effect_does_not_block_its_repair() {
+    use super::governance_deletion::KIND5_TOMBSTONE_ID_SQL;
+    // The harness accepts every receipt at 1.
+    for (written_at, restored) in [(1, 1), (900, 0)] {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        if written_at == 1 {
+            // Before the projection: the statement's predicate lets it through.
+            assert_eq!(
+                relay
+                    .conn
+                    .execute(
+                        KIND5_TOMBSTONE_ID_SQL,
+                        rusqlite::params![decision.id, decision.pubkey, written_at],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let admitted = block_on(decision_gate::admit(&relay, &decision))
+            .unwrap()
+            .unwrap();
+        block_on(decision_gate::project_and_store(
+            &relay, &decision, &admitted,
+        ))
+        .unwrap();
+        if written_at != 1 {
+            // A removal after it took effect, as the route wrote it before
+            // the removal batch existed.
+            relay
+                .conn
+                .execute(
+                    crate::TOMBSTONE_EVENT_ROW_SQL,
+                    rusqlite::params![decision.id, written_at],
+                )
+                .unwrap();
+        }
+        relay
+            .conn
+            .execute("DELETE FROM events WHERE id = ?1", [&decision.id])
+            .unwrap();
+        assert_eq!(
+            Repairer::new(&relay).run(LATER).restored,
+            restored,
+            "tombstone written at {written_at}"
+        );
+    }
+}

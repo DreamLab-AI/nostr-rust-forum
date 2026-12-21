@@ -413,7 +413,14 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                                     crate::governance_evidence::EVIDENCE_DECISION_REDACTED,
                                 ),
                                 attestation: None,
+                                already_removed: false,
                             });
+                        }
+                        Ok(_) if already_removed(&db, &report.reported_event_id).await => {
+                            // Another moderator removed it first (a race): the
+                            // first removal stands and this one changed nothing.
+                            deletion =
+                                Some(DeletionRecord::already_removed(&report.reported_event_id));
                         }
                         Ok(_) => {
                             // The redaction matched no row: nothing was
@@ -442,6 +449,9 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                             );
                         }
                     }
+                }
+                Some(RemovalPlan::AlreadyRemoved) => {
+                    deletion = Some(DeletionRecord::already_removed(&report.reported_event_id));
                 }
                 Some(RemovalPlan::NoCopy { governance }) => {
                     // No stored envelope and no copy of the content: there is
@@ -498,6 +508,7 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                             "kanbanApprovalRequest": request_event_id,
                             "moderationAction": body.moderation_action,
                         })),
+                        already_removed: false,
                     });
                 }
                 Some(RemovalPlan::Plain { governance }) => {
@@ -523,6 +534,7 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                         delete_error: run.err().map(|e| e.to_string()),
                         governance,
                         attestation: None,
+                        already_removed: false,
                     });
                 }
                 None => {}
@@ -599,6 +611,9 @@ enum RemovalPlan {
     NoCopy { governance: Option<&'static str> },
     /// A decision with a decision row: one batch, with this redacted record.
     Decision { record: String },
+    /// A decision whose row already records a moderator's removal: the first
+    /// removal stands; nothing is changed, and the report is resolved.
+    AlreadyRemoved,
     /// A 31403 with no decision row that admitted a kanban card move (from
     /// before kanban approvals joined their case): needs the moderator's
     /// attestation, then the tombstone and the DELETE; the attestation is
@@ -673,6 +688,14 @@ fn plan_from(
     if !decision {
         return RemovalPlan::Plain { governance: None };
     }
+    if facts.stored.is_none()
+        && facts
+            .kept
+            .as_deref()
+            .is_some_and(|t| records_removal_of(t, event_id))
+    {
+        return RemovalPlan::AlreadyRemoved;
+    }
     let source = facts.stored.or_else(|| {
         facts
             .kept
@@ -693,6 +716,33 @@ fn plan_from(
             governance: Some(ge::EVIDENCE_DECISION_NO_COPY),
         },
     }
+}
+
+/// Whether `record` (a decision row's kept text) is the removal record of
+/// `event_id`.
+fn records_removal_of(record: &str, event_id: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(record).is_ok_and(|v| {
+        v.get("id").and_then(serde_json::Value::as_str) == Some(event_id)
+            && v.get(crate::governance_evidence::REMOVED_KEY)
+                .is_some_and(serde_json::Value::is_object)
+    })
+}
+
+/// Whether the decision row of `event_id` already records a removal
+/// ([`crate::governance_evidence::ALREADY_REMOVED_SQL`]). A failed read is
+/// `false`: the route then answers that nothing was removed.
+async fn already_removed(db: &worker::D1Database, event_id: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Found {
+        found: f64,
+    }
+    let Ok(stmt) = db
+        .prepare(crate::governance_evidence::ALREADY_REMOVED_SQL)
+        .bind(&[js_str(event_id)])
+    else {
+        return false;
+    };
+    matches!(stmt.first::<Found>(None).await, Ok(Some(f)) if f.found != 0.0)
 }
 
 /// Read what `event_id` is: a lookup that fails is an error, and the caller
@@ -884,6 +934,24 @@ struct DeletionRecord {
     /// kanban approval): the moderator's attestation and what it names, kept
     /// in the audit log row only.
     attestation: Option<serde_json::Value>,
+    /// The decision was already removed by an earlier removal; this one
+    /// changed nothing.
+    already_removed: bool,
+}
+
+impl DeletionRecord {
+    /// The record of a "delete" that found the decision already removed.
+    fn already_removed(event_id: &str) -> Self {
+        DeletionRecord {
+            event_id: event_id.to_string(),
+            stored: None,
+            tombstoned: false,
+            delete_error: None,
+            governance: Some(crate::governance_evidence::EVIDENCE_DECISION_ALREADY_REMOVED),
+            attestation: None,
+            already_removed: true,
+        }
+    }
 }
 
 impl DeletionRecord {
@@ -909,6 +977,9 @@ impl DeletionRecord {
         }
         if let Some(g) = self.governance {
             fields.insert("governanceEvidence".into(), json!(g));
+        }
+        if self.already_removed {
+            fields.insert("alreadyRemoved".into(), json!(true));
         }
         fields
     }
@@ -939,6 +1010,7 @@ mod deletion_record_tests {
             delete_error: None,
             governance: None,
             attestation: None,
+            already_removed: false,
         };
         assert_eq!(
             d.removed_json(),
@@ -964,6 +1036,7 @@ mod deletion_record_tests {
             delete_error: None,
             governance: None,
             attestation: None,
+            already_removed: false,
         };
         assert!(d.removed_json().is_null());
         assert_eq!(
@@ -982,6 +1055,7 @@ mod deletion_record_tests {
             delete_error: Some("D1_ERROR: busy".into()),
             governance: None,
             attestation: None,
+            already_removed: false,
         };
         assert!(d.removed_json().is_null());
         assert_eq!(
@@ -1177,5 +1251,61 @@ mod removal_plan_tests {
             reply["governanceEvidence"],
             crate::governance_evidence::EVIDENCE_DECISION_KEPT
         );
+    }
+}
+
+#[cfg(test)]
+mod already_removed_tests {
+    use super::*;
+    use crate::relay_do::governance_harness::d1_batch;
+
+    /// A second moderator's "delete" of a removed decision: when the row's
+    /// kept text is the removal record and nothing is stored, the plan is
+    /// "already removed" (resolved, nothing changed), not "nothing to remove";
+    /// after a race the route reads the same from the row.
+    #[test]
+    fn a_second_delete_is_acknowledged_as_already_removed() {
+        let (relay, _, decision) = crate::relay_do::governance_evidence_tests::decided();
+        let record = crate::governance_evidence::redacted_envelope(
+            &decision,
+            "first",
+            900,
+            crate::governance_evidence::ROUTE_REPORT_DELETE,
+        );
+        d1_batch(
+            &relay.conn,
+            crate::governance_evidence::decision_removal_statements(&decision.id, &record, 900),
+        )
+        .unwrap();
+        let kept: Option<String> = relay
+            .conn
+            .query_row(
+                crate::governance_evidence::DECISION_SIGNED_EVENT_SQL,
+                [&decision.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let facts = RemovalFacts {
+            what: None,
+            has_row: true,
+            kept,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_from(facts, &decision.id, "second", 901, None),
+            RemovalPlan::AlreadyRemoved
+        );
+        let found: i64 = relay
+            .conn
+            .query_row(
+                crate::governance_evidence::ALREADY_REMOVED_SQL,
+                [&decision.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1);
+        let reply = DeletionRecord::already_removed(&decision.id).outcome_fields();
+        assert_eq!(reply["alreadyRemoved"], true);
+        assert!(reply["removed"].is_null());
     }
 }

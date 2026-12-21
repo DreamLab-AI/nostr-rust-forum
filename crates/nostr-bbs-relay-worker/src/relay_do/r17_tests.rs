@@ -207,7 +207,7 @@ fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
             .conn
             .execute(
                 crate::governance_evidence::DECISION_REMOVAL_DELETE_SQL,
-                [&decision.id]
+                [&decision.id, &record]
             )
             .unwrap(),
         0

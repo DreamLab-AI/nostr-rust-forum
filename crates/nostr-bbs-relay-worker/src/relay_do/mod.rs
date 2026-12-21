@@ -37,7 +37,7 @@ pub(crate) mod envelope_repair;
 mod filter;
 mod governance_deletion;
 #[cfg(test)]
-mod governance_evidence_tests;
+pub(crate) mod governance_evidence_tests;
 #[cfg(test)]
 pub(crate) mod governance_harness;
 mod kanban_gate;

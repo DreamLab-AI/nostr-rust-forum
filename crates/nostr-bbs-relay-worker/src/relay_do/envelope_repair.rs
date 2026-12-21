@@ -37,8 +37,15 @@
 //!   moderator's removal tombstones both, and since KF-44 no kind-5 can
 //!   tombstone a decision in force, so a tombstone on one is a deliberate
 //!   removal (by a moderator, or by its signer before KF-44) and stands even
-//!   if the row still holds the content (R17-1: the removal's redaction did
-//!   not land);
+//!   if the row still holds the content (a removal whose redaction did not
+//!   land). One exception: an id tombstone written no later than the relay
+//!   accepted the decision (its receipt's `accepted_at`, the relay's clock)
+//!   is ignored. The kind-5 that wrote it ran while the decision had not yet
+//!   taken effect (between the ingest's tombstone check and the projection);
+//!   its statement's "has not taken effect" condition could not see a
+//!   decision that took effect after it, and a deliberate removal always
+//!   comes after. An address tombstone records no time it was written, so it
+//!   always stands;
 //! - an envelope its signer has replaced by design: the rows record a newer
 //!   decision by the same signer on the case, so the older one stays in its
 //!   row only. This is read from `broker_decisions`, the chain the relay
@@ -109,7 +116,10 @@ pub(crate) const ORPHANED_DECISIONS_SQL: &str = "SELECT d.decision_id AS decisio
        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = json_extract(d.signed_event, '$.id')) \
        AND NOT EXISTS (SELECT 1 FROM deleted_events t \
              WHERE t.id = json_extract(d.signed_event, '$.id') \
-               AND t.pubkey = json_extract(d.signed_event, '$.pubkey')) \
+               AND t.pubkey = json_extract(d.signed_event, '$.pubkey') \
+               AND NOT EXISTS (SELECT 1 FROM governance_receipts ta \
+                     WHERE ta.event_id = t.id AND ta.accepted_at IS NOT NULL \
+                       AND t.deleted_at <= ta.accepted_at)) \
        AND NOT EXISTS (SELECT 1 FROM deleted_addresses a \
              WHERE a.kind = 31403 AND a.pubkey = json_extract(d.signed_event, '$.pubkey') \
                AND a.d_tag = d.case_id \
