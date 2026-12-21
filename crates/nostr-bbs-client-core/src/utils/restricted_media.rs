@@ -623,12 +623,21 @@ pub async fn head_restricted_size(
 ) -> Result<u64, RestrictedFetchError> {
     let resp = signed_request("HEAD", url, signer).await?;
     classify_status(resp.status())?;
-    resp.headers()
-        .get("content-length")
-        .ok()
-        .flatten()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .ok_or_else(|| RestrictedFetchError::Failed("no content-length".into()))
+    size_from_header(
+        resp.headers()
+            .get("content-length")
+            .ok()
+            .flatten()
+            .as_deref(),
+    )
+    .ok_or_else(|| RestrictedFetchError::Failed("no content-length".into()))
+}
+
+/// A stored object's size from a `HEAD` answer's `Content-Length`. No stored
+/// attachment is empty, so `0` means an intermediary rewrote the header for
+/// the empty `HEAD` body and the size is unknown.
+fn size_from_header(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 /// Delete a zone object with a NIP-98 signed `DELETE` (owner or admin; the pod
@@ -649,8 +658,8 @@ pub async fn delete_restricted_object(
 }
 
 /// Save `blob` to disk as `file_name` through a temporary object URL and a
-/// hidden `<a download>`. The URL is revoked a few seconds later, after the
-/// browser has taken the bytes.
+/// hidden `<a download>`. The URL is revoked a minute later: Safari on iPhone
+/// asks before it downloads, and reads the bytes only once the user agrees.
 pub fn save_blob_as(blob: &web_sys::Blob, file_name: &str) -> Result<(), String> {
     use wasm_bindgen::JsCast;
     let url = web_sys::Url::create_object_url_with_blob(blob).map_err(|e| format!("{e:?}"))?;
@@ -679,7 +688,7 @@ pub fn save_blob_as(blob: &web_sys::Blob, file_name: &str) -> Result<(), String>
         let _ = web_sys::Url::revoke_object_url(&revoke);
     });
     if let Some(w) = web_sys::window() {
-        let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 10_000);
+        let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 60_000);
     }
     Ok(())
 }
@@ -908,6 +917,14 @@ mod tests {
                 ),
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn a_head_size_of_zero_is_unknown_not_zero_bytes() {
+        assert_eq!(size_from_header(Some(" 1572864 ")), Some(1_572_864));
+        for unknown in [None, Some("0"), Some(""), Some("-1"), Some("x")] {
+            assert_eq!(size_from_header(unknown), None, "{unknown:?}");
         }
     }
 
