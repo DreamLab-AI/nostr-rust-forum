@@ -1344,14 +1344,20 @@ pub const TOMBSTONE_EVENT_ROW_ADDRESS_SQL: &str =
 /// [`TOMBSTONE_EVENT_ROW_ADDRESS_SQL`] for an author deleting their own event
 /// (`?3` the signer): a row by anyone else records nothing, so a member's
 /// kind-5 naming another author's replaceable event cannot tombstone its
-/// address.
-pub const TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL: &str =
+/// address. Only a kind-5 uses it, so it never tombstones a governance event
+/// that has taken effect (review 17, R17-6: the statement itself refuses,
+/// whatever took effect since the gate).
+pub const TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL: &str = concat!(
     "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
-    SELECT kind, pubkey, CASE WHEN kind >= 30000 THEN d_tag ELSE '' END, MIN(created_at, ?2) FROM events \
-    WHERE id = ?1 AND pubkey = ?3 \
-      AND (kind IN (0, 3) OR kind BETWEEN 10000 AND 19999 OR kind BETWEEN 30000 AND 39999) \
-    ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
-    WHERE excluded.deleted_until > deleted_addresses.deleted_until";
+    SELECT e.kind, e.pubkey, CASE WHEN e.kind >= 30000 THEN e.d_tag ELSE '' END, MIN(e.created_at, ?2) \
+    FROM events e \
+    WHERE e.id = ?1 AND e.pubkey = ?3 \
+      AND (e.kind IN (0, 3) OR e.kind BETWEEN 10000 AND 19999 OR e.kind BETWEEN 30000 AND 39999) \
+      AND NOT ",
+    governance_taken_effect!(),
+    " ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
+    WHERE excluded.deleted_until > deleted_addresses.deleted_until"
+);
 
 /// Tombstone every stored event by author `?1` (`?2` deletion time). Only
 /// well-formed ids are recorded, and never a governance event that has taken

@@ -97,6 +97,108 @@ pub(crate) const TAKEN_EFFECT_AMONG_SQL: &str = concat!(
     governance_taken_effect!()
 );
 
+// ── The deleter's own statements (review 17, R17-6) ───────────────────────
+//
+// The gate above runs before the kind-5 is stored; `process_deletion` runs
+// after the store, the topic memo, the `OK` and the broadcast, several D1
+// awaits later, and a Durable Object interleaves other deliveries at each.
+// A request or decision can take effect in between. So every statement the
+// deleter runs carries the same "has not taken effect" predicate itself: it
+// cannot remove or tombstone evidence whatever happened since the gate.
+
+/// The condition, on the id bound as `?1`, that it names a governance event
+/// that has taken effect, stored or not: a stored one by the shared
+/// predicate; one not stored by its case, its projected receipt, its
+/// decision row (matched by key, so this needs no `signed_event` column) or
+/// a spent kanban approval.
+macro_rules! governance_id_taken_effect {
+    () => {
+        concat!(
+            "(EXISTS (SELECT 1 FROM events e WHERE e.id = ?1 AND ",
+            governance_taken_effect!(),
+            ") \
+             OR EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = ?1) \
+             OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = ?1 \
+                        AND r.kind IN (31402, 31403) AND r.projected_at IS NOT NULL) \
+             OR EXISTS (SELECT 1 FROM broker_decisions d \
+                        WHERE d.decision_id = 'dec-' || substr(?1, 1, 16)))"
+        )
+    };
+}
+
+/// A moderator's kind-5 deleting one event by id. Binds `?1` the id.
+pub(crate) const KIND5_DELETE_ANY_SQL: &str = concat!(
+    "DELETE FROM events AS e WHERE e.id = ?1 AND NOT ",
+    governance_taken_effect!()
+);
+
+/// A member's kind-5 deleting their own event by id. Binds `?1` the id, `?2`
+/// the signer.
+pub(crate) const KIND5_DELETE_OWN_SQL: &str = concat!(
+    "DELETE FROM events AS e WHERE e.id = ?1 AND e.pubkey = ?2 AND NOT ",
+    governance_taken_effect!()
+);
+
+/// A kind-5 deleting the versions of an addressable event up to its
+/// `created_at`. Binds `?1` kind, `?2` author, `?3` `d`, `?4` the deletion's
+/// `created_at`.
+pub(crate) const KIND5_DELETE_ADDRESS_SQL: &str = concat!(
+    "DELETE FROM events AS e WHERE e.kind = ?1 AND e.pubkey = ?2 AND e.d_tag = ?3 \
+     AND e.created_at <= ?4 AND NOT ",
+    governance_taken_effect!()
+);
+
+/// A kind-5 deleting the versions of a plain replaceable event (one slot per
+/// kind and author) up to its `created_at`. Binds `?1` kind, `?2` author,
+/// `?3` the deletion's `created_at`. No governance kind is plain replaceable;
+/// the predicate is here so that every deleter statement carries it.
+pub(crate) const KIND5_DELETE_REPLACEABLE_SQL: &str = concat!(
+    "DELETE FROM events AS e WHERE e.kind = ?1 AND e.pubkey = ?2 AND e.created_at <= ?3 AND NOT ",
+    governance_taken_effect!()
+);
+
+/// The kind-5's id tombstone under its signer, never for evidence. Binds
+/// `?1` the id, `?2` the signer, `?3` now.
+pub(crate) const KIND5_TOMBSTONE_ID_SQL: &str = concat!(
+    "INSERT OR IGNORE INTO deleted_events (id, pubkey, deleted_at) SELECT ?1, ?2, ?3 WHERE NOT ",
+    governance_id_taken_effect!()
+);
+
+/// The address tombstone for the stored event `?1` (a moderator's kind-5:
+/// under its real author), never for evidence. Binds `?1` the id, `?2` now.
+/// A member's own kind-5 uses `crate::TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL`,
+/// which carries the same predicate.
+pub(crate) const KIND5_TOMBSTONE_EVENT_ADDRESS_SQL: &str = concat!(
+    "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
+     SELECT e.kind, e.pubkey, CASE WHEN e.kind >= 30000 THEN e.d_tag ELSE '' END, \
+            MIN(e.created_at, ?2) FROM events e \
+     WHERE e.id = ?1 \
+       AND (e.kind IN (0, 3) OR e.kind BETWEEN 10000 AND 19999 OR e.kind BETWEEN 30000 AND 39999) \
+       AND NOT ",
+    governance_taken_effect!(),
+    " ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
+     WHERE excluded.deleted_until > deleted_addresses.deleted_until"
+);
+
+/// A kind-5's address tombstone, never over a governance event that has taken
+/// effect at that address up to `?4` (as [`PROTECTED_AT_ADDRESS_SQL`] judges
+/// it, stored or not). Binds `?1` kind, `?2` author, `?3` the address `d`
+/// (empty for a plain replaceable), `?4` the deletion's `created_at` clamped
+/// to now.
+pub(crate) const KIND5_TOMBSTONE_ADDRESS_SQL: &str = concat!(
+    "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
+     SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM events e \
+       WHERE e.kind = ?1 AND e.pubkey = ?2 AND e.d_tag = ?3 AND e.created_at <= ?4 AND ",
+    governance_projected!(),
+    ") \
+     AND NOT (?1 = 31403 AND EXISTS (SELECT 1 FROM broker_decisions d \
+           WHERE d.case_id = ?3 AND d.broker_pubkey = ?2 AND d.decided_at <= ?4)) \
+     AND NOT (?1 = 31402 AND EXISTS (SELECT 1 FROM broker_cases c \
+           WHERE c.id = ?3 AND c.created_by = ?2 AND c.nostr_event_id IS NOT NULL)) \
+     ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
+     WHERE excluded.deleted_until > deleted_addresses.deleted_until"
+);
+
 /// The reason sent when the targets could not be looked up (nothing is
 /// stored or deleted; retryable).
 pub(crate) const DELETION_LOOKUP_FAILED: &str =

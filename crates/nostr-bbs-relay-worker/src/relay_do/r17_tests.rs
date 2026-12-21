@@ -325,3 +325,124 @@ fn r17_2_removing_a_newer_decision_never_resurrects_the_superseded_one() {
     relay.conn.execute("DELETE FROM events", []).unwrap();
     assert_eq!(Repairer::new(&relay).run(LATER).restored, 0);
 }
+
+// ── R17-6: the deleter's statements carry the predicate ─────────────────────
+
+/// R17-6: the kind-5 protection ran in the gate, and `process_deletion`'s
+/// deletes ran several awaits later, unguarded: a request or decision that
+/// took effect in between was deleted and tombstoned. Each of the deleter's
+/// statements now refuses evidence itself; an ordinary event still goes.
+#[test]
+fn r17_6_the_kind5_deleter_cannot_remove_evidence_whatever_happened_since_the_gate() {
+    use super::governance_deletion::{
+        KIND5_DELETE_ADDRESS_SQL, KIND5_DELETE_ANY_SQL, KIND5_DELETE_OWN_SQL,
+        KIND5_DELETE_REPLACEABLE_SQL, KIND5_TOMBSTONE_ADDRESS_SQL,
+        KIND5_TOMBSTONE_EVENT_ADDRESS_SQL, KIND5_TOMBSTONE_ID_SQL,
+    };
+    use crate::TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL as KIND5_TOMBSTONE_OWN_EVENT_ADDRESS_SQL;
+    // The gate has passed; then the request and the decision took effect.
+    let (relay, request, decision) = decided();
+    let c = &relay.conn;
+    for e in [&request, &decision] {
+        assert_eq!(c.execute(KIND5_DELETE_ANY_SQL, [&e.id]).unwrap(), 0);
+        assert_eq!(
+            c.execute(KIND5_DELETE_OWN_SQL, params![e.id, e.pubkey])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            c.execute(
+                KIND5_DELETE_ADDRESS_SQL,
+                params![e.kind as i64, e.pubkey, CASE, 10_000]
+            )
+            .unwrap(),
+            0
+        );
+        c.execute(KIND5_TOMBSTONE_ID_SQL, params![e.id, e.pubkey, 900])
+            .unwrap();
+        c.execute(KIND5_TOMBSTONE_EVENT_ADDRESS_SQL, params![e.id, 900])
+            .unwrap();
+        c.execute(
+            KIND5_TOMBSTONE_OWN_EVENT_ADDRESS_SQL,
+            params![e.id, 900, e.pubkey],
+        )
+        .unwrap();
+        c.execute(
+            KIND5_TOMBSTONE_ADDRESS_SQL,
+            params![e.kind as i64, e.pubkey, CASE, 900],
+        )
+        .unwrap();
+        assert!(relay.stored(&e.id), "kind {} was deleted", e.kind);
+    }
+    let tombstones: i64 = c
+        .query_row(
+            "SELECT (SELECT count(*) FROM deleted_events) + (SELECT count(*) FROM deleted_addresses)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tombstones, 0, "evidence was tombstoned");
+    // An orphan's id (not stored) is not tombstoned either.
+    let (relay, orphan) = orphan_at(100);
+    relay
+        .conn
+        .execute(
+            KIND5_TOMBSTONE_ID_SQL,
+            params![orphan.id, orphan.pubkey, 900],
+        )
+        .unwrap();
+    assert_eq!(
+        relay
+            .conn
+            .query_row("SELECT count(*) FROM deleted_events", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
+    // Neighbours: ordinary events still go, with their tombstones.
+    let (relay, _, _) = decided();
+    let c = &relay.conn;
+    let note = sign(AGENT, 1, 10, vec![], "a note");
+    let article = sign(AGENT, 30023, 10, vec![tag(&["d", "post"])], "text");
+    let profile = sign(AGENT, 0, 10, vec![], "{}");
+    for e in [&note, &article, &profile] {
+        block_on(GovernanceIo::store_event(&relay, e));
+    }
+    c.execute(KIND5_TOMBSTONE_ID_SQL, params![note.id, note.pubkey, 900])
+        .unwrap();
+    assert_eq!(
+        c.execute(KIND5_DELETE_OWN_SQL, params![note.id, note.pubkey])
+            .unwrap(),
+        1
+    );
+    c.execute(
+        KIND5_TOMBSTONE_ADDRESS_SQL,
+        params![30023, article.pubkey, "post", 900],
+    )
+    .unwrap();
+    assert_eq!(
+        c.execute(
+            KIND5_DELETE_ADDRESS_SQL,
+            params![30023, article.pubkey, "post", 900]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.execute(
+            KIND5_DELETE_REPLACEABLE_SQL,
+            params![0, profile.pubkey, 900]
+        )
+        .unwrap(),
+        1
+    );
+    let (ids, addresses): (i64, i64) = c
+        .query_row(
+            "SELECT (SELECT count(*) FROM deleted_events), (SELECT count(*) FROM deleted_addresses)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((ids, addresses), (1, 1));
+}

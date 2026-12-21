@@ -4872,13 +4872,19 @@ impl NostrRelayDO {
             // address, if replaceable, as the report route records), read from
             // the row before it goes. A claim naming the wrong author blocks
             // nothing: the id commits to its author.
+            // Review 17 (R17-6): every statement below carries the "has not
+            // taken effect" predicate itself, so whatever came to take effect
+            // since the gate ran is neither tombstoned nor deleted.
             let well_formed = is_canonical_event_id(target_id);
             if well_formed {
-                if let Ok(ins) = db.prepare(crate::DELETED_EVENT_INSERT_SQL).bind(&[
-                    JsValue::from_str(target_id),
-                    JsValue::from_str(&deletion_event.pubkey),
-                    JsValue::from_f64(now as f64),
-                ]) {
+                if let Ok(ins) = db
+                    .prepare(super::governance_deletion::KIND5_TOMBSTONE_ID_SQL)
+                    .bind(&[
+                        JsValue::from_str(target_id),
+                        JsValue::from_str(&deletion_event.pubkey),
+                        JsValue::from_f64(now as f64),
+                    ])
+                {
                     let _ = ins.run().await;
                 }
             }
@@ -4886,24 +4892,31 @@ impl NostrRelayDO {
             // version cannot be stored again: any author's for a moderator, the
             // signer's own only otherwise (their DELETE is scoped the same way).
             if well_formed {
-                let target = if can_delete_any {
-                    crate::TombstoneTarget::Event(target_id)
+                if can_delete_any {
+                    let bound = db
+                        .prepare(super::governance_deletion::KIND5_TOMBSTONE_EVENT_ADDRESS_SQL)
+                        .bind(&[JsValue::from_str(target_id), JsValue::from_f64(now as f64)]);
+                    if let Ok(stmt) = bound {
+                        if let Err(e) = stmt.run().await {
+                            worker::console_error!("tombstone for {target_id} failed: {e}");
+                        }
+                    }
                 } else {
-                    crate::TombstoneTarget::OwnEventAddress {
+                    let target = crate::TombstoneTarget::OwnEventAddress {
                         id: target_id,
                         author: &deletion_event.pubkey,
-                    }
-                };
-                let _ = crate::tombstone_before_delete(&db, target, now).await;
+                    };
+                    let _ = crate::tombstone_before_delete(&db, target, now).await;
+                }
             }
             let result = if can_delete_any {
-                let stmt = db.prepare("DELETE FROM events WHERE id = ?1");
+                let stmt = db.prepare(super::governance_deletion::KIND5_DELETE_ANY_SQL);
                 match stmt.bind(&[JsValue::from_str(target_id)]) {
                     Ok(s) => s.run().await,
                     Err(_) => continue,
                 }
             } else {
-                let stmt = db.prepare("DELETE FROM events WHERE id = ?1 AND pubkey = ?2");
+                let stmt = db.prepare(super::governance_deletion::KIND5_DELETE_OWN_SQL);
                 match stmt.bind(&[
                     JsValue::from_str(target_id),
                     JsValue::from_str(&deletion_event.pubkey),
@@ -4991,12 +5004,15 @@ impl NostrRelayDO {
             // NIP-09: versions up to the deletion stay deleted, but never past
             // now (a kind-5 may be dated ahead within the drift allowance).
             let until = deletion_event.created_at.min(now);
-            if let Ok(ins) = db.prepare(crate::DELETED_ADDRESS_UPSERT_SQL).bind(&[
-                JsValue::from_f64(kind as f64),
-                JsValue::from_str(pubkey),
-                JsValue::from_str(crate::address_d_tag(kind, d_tag)),
-                JsValue::from_f64(until as f64),
-            ]) {
+            if let Ok(ins) = db
+                .prepare(super::governance_deletion::KIND5_TOMBSTONE_ADDRESS_SQL)
+                .bind(&[
+                    JsValue::from_f64(kind as f64),
+                    JsValue::from_str(pubkey),
+                    JsValue::from_str(crate::address_d_tag(kind, d_tag)),
+                    JsValue::from_f64(until as f64),
+                ])
+            {
                 let _ = ins.run().await;
             }
 
@@ -5008,15 +5024,11 @@ impl NostrRelayDO {
             let (kind_js, author_js) = (JsValue::from_f64(kind as f64), JsValue::from_str(pubkey));
             let until_js = JsValue::from_f64(deletion_event.created_at as f64);
             let bound = if treatment == EventTreatment::Replaceable {
-                db.prepare(
-                    "DELETE FROM events WHERE kind = ?1 AND pubkey = ?2 AND created_at <= ?3",
-                )
-                .bind(&[kind_js, author_js, until_js])
+                db.prepare(super::governance_deletion::KIND5_DELETE_REPLACEABLE_SQL)
+                    .bind(&[kind_js, author_js, until_js])
             } else {
-                db.prepare(
-                    "DELETE FROM events WHERE kind = ?1 AND pubkey = ?2 AND d_tag = ?3 AND created_at <= ?4",
-                )
-                .bind(&[kind_js, author_js, JsValue::from_str(d_tag), until_js])
+                db.prepare(super::governance_deletion::KIND5_DELETE_ADDRESS_SQL)
+                    .bind(&[kind_js, author_js, JsValue::from_str(d_tag), until_js])
             };
             let _ = match bound {
                 Ok(s) => s.run().await,
