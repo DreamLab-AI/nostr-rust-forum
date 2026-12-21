@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay answers `OK false` with `blocked: case_held_by_another_request`,
+  and does not store the request, when a kind-31402's case would not take it: the case named by its `d` belongs to another
+  author, is decided, or holds a request at least as new. Before, the request was stored and acknowledged while the case
+  kept the other author's request (the result of the case upsert was discarded), so a publisher whose predictable case id
+  another registered agent had taken could not tell, and every decision bound to the other request (review r3 finding 6).
+  The request is now projected before the `OK` and the case read back; a request that lost a race to another first
+  request is withdrawn and refused the same way. New contract vectors
+  `contracts/governance/v1/request-case-holding-vectors.json`, no existing golden file changed. New read-only admin route
+  `GET /api/admin/governance/unregistered-cases` lists cases outside the kanban namespace whose creator is not an active
+  registered agent; runbook `docs/runbooks/governance-case-ownership.md`. Nothing is cleaned up; the per-agent case-id
+  namespace that would stop the squat is written up as options for the owner (ADR-2024 note).
 - **`nostr-bbs-relay-worker`:** a schema pass that fails no longer reruns on every request. After an `ALTER TABLE ... ADD
   COLUMN` error other than `duplicate column name`, the pass probes for the column and counts it done when present, whatever
   the error said (as the auth worker's bootstrap does); a pass that still fails is retried by each isolate at most five times,

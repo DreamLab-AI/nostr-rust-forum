@@ -1591,6 +1591,20 @@ impl NostrRelayDO {
             return;
         }
 
+        // A request its case would not take is refused before storage
+        // (`blocked: case_held_by_another_request`, governance contract v1):
+        // the case named by its `d` belongs to another author, is decided, or
+        // holds a newer request. Before, it was stored and acknowledged while
+        // the case kept the other request (review r3 finding 6). See
+        // `case_holding`.
+        if super::case_holding::opens_or_reposts_case(&event) {
+            let held = self.case_holder(governance::request_case_id(&event)).await;
+            if let Some(reason) = super::case_holding::request_ingest_refusal(&event, &held) {
+                Self::send_ok(ws, &event.id, false, reason);
+                return;
+            }
+        }
+
         // A `sealed` tag belongs only on a kind-42 envelope (finding 1: any
         // other kind carrying one could steer sealed-target resolution), and
         // the topic marker only on a topic root, never beside a reply tag.
@@ -2041,6 +2055,21 @@ impl NostrRelayDO {
                 }
             }
         }
+        if saved && super::case_holding::opens_or_reposts_case(&event) {
+            // Project the request before acknowledging it, and read the case
+            // back: a request that raced another first request past the gate
+            // above and lost is withdrawn and refused, so `OK true` means the
+            // case holds this request and `OK false` means it is not stored.
+            self.project_action_request(&event).await;
+            let held = self.case_holder(governance::request_case_id(&event)).await;
+            if let Some(reason) = super::case_holding::request_projection_refusal(&event, &held) {
+                if stored == super::storage::Stored::New {
+                    self.withdraw_request(&event).await;
+                }
+                Self::send_ok(ws, &event.id, false, reason);
+                return;
+            }
+        }
         if saved {
             // ADR-2039: bring the topic-page memo up to date before the OK,
             // so a writer who then asks for the page holding their post
@@ -2106,19 +2135,18 @@ impl NostrRelayDO {
             // into the broker_cases table for D1-queryable governance inbox.
             // F6 (DDD §7a.2): an ActionRequest carrying an `appeal` `e`-tag
             // marker is an *appeal* — it reopens the cited case rather than
-            // opening a fresh one.
-            if event.kind == governance::KIND_ACTION_REQUEST {
-                if governance::extract_appeal_target(&event.tags).is_some() {
-                    let receipt = self.project_appeal(&event).await;
-                    if !receipt.is_applied() {
-                        console_warn!(
-                            "governance appeal {} accepted but not applied: {:?}",
-                            &event.id,
-                            receipt
-                        );
-                    }
-                } else {
-                    self.project_action_request(&event).await;
+            // opening a fresh one. A request for its `d`'s case was projected
+            // before the OK (`case_holding`).
+            if event.kind == governance::KIND_ACTION_REQUEST
+                && governance::extract_appeal_target(&event.tags).is_some()
+            {
+                let receipt = self.project_appeal(&event).await;
+                if !receipt.is_applied() {
+                    console_warn!(
+                        "governance appeal {} accepted but not applied: {:?}",
+                        &event.id,
+                        receipt
+                    );
                 }
             }
 
@@ -5200,7 +5228,7 @@ impl NostrRelayDO {
             Err(_) => return,
         };
 
-        let d_tag = governance::extract_d_tag(&event.tags).unwrap_or(&event.id);
+        let d_tag = governance::request_case_id(event);
         let category =
             governance::extract_tag(&event.tags, "category").unwrap_or("manual_submission");
         let subject_kind = governance::extract_tag(&event.tags, "subject-kind").unwrap_or("opaque");

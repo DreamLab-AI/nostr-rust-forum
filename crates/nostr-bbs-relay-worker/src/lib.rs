@@ -20,6 +20,7 @@ mod admin_events;
 mod agent_disclosure;
 mod audit;
 mod auth;
+mod case_audit;
 mod cron;
 mod ingress;
 mod mesh;
@@ -642,6 +643,12 @@ async fn route(req: Request, env: &Env, path: &str) -> Result<Response> {
 
     if path == "/api/admin/audit-log" && method == Method::Get {
         return audit::handle_audit_log_list(&req, env).await;
+    }
+
+    // Review r3 finding 6: governance cases whose creator is not an active
+    // registered agent (read-only; NIP-98 admin only). See `case_audit`.
+    if path == "/api/admin/governance/unregistered-cases" && method == Method::Get {
+        return case_audit::handle_list(&req, env).await;
     }
 
     // --- Sprint v10: profiles (public, no auth) ---

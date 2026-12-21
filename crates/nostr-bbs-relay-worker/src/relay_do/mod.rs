@@ -25,6 +25,7 @@
 
 mod broadcast;
 mod calendar_projection;
+mod case_holding;
 mod decision_binding;
 mod filter;
 mod kanban_gate;

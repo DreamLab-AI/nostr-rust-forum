@@ -525,6 +525,98 @@ fn namespace_vectors() -> Value {
     json!({ "rule": NAMESPACE_RULE, "vectors": vectors })
 }
 
+/// File name of the case-holding vectors in the contract directory.
+const CASE_HOLDING_FILE: &str = "request-case-holding-vectors.json";
+
+/// The rule the case-holding vectors pin, repeated in the contract README.
+const CASE_HOLDING_RULE: &str = "A case belongs to the first 31402 that opens it (keyed by its d). A later 31402 with the same d takes the case only when it is by the case's author, the case is still open, under_review or reopened, and it is strictly newer than the request the case holds (a held request the relay no longer stores counts as oldest); a repeat of the held request is not refused. Any other 31402 for an existing case is refused before storage with OK false and the reason \"blocked: case_held_by_another_request\", and is not stored. A publisher must treat that reply as a failed publish: decisions on the case bind to the request it holds, not to the refused one.";
+
+/// The case-holding vectors: each pairs what the relay holds for the case
+/// with a request, and the relay's answer under [`CASE_HOLDING_RULE`].
+fn case_holding_vectors() -> Value {
+    let opener = action_request();
+    let request = |secret: [u8; 32], at: u64| {
+        signed(
+            secret,
+            governance::KIND_ACTION_REQUEST,
+            at,
+            vec![tag(&["d", CASE_ID])],
+            canonical_json_string(&json!({ "fields": {} })),
+        )
+    };
+    let held = |state: &str| {
+        json!({
+            "created_by": opener.pubkey,
+            "state": state,
+            "request_id": opener.id,
+            "request_created_at": opener.created_at,
+        })
+    };
+    let cases: Vec<(&str, Option<Value>, &str, NostrEvent)> = vec![
+        ("first-request-opens-the-case", None, "open", opener.clone()),
+        (
+            "authors-newer-repost-on-an-open-case",
+            Some(held("open")),
+            "open",
+            request(AGENT_SECRET, opener.created_at + 60),
+        ),
+        (
+            "repeat-of-the-held-request",
+            Some(held("approved")),
+            "approved",
+            opener.clone(),
+        ),
+        (
+            "another-registered-agents-request-for-the-case",
+            Some(held("open")),
+            "open",
+            request(MEMBER_SECRET, opener.created_at + 60),
+        ),
+        (
+            "authors-repost-on-a-decided-case",
+            Some(held("approved")),
+            "approved",
+            request(AGENT_SECRET, opener.created_at + 60),
+        ),
+        (
+            "authors-older-repost",
+            Some(held("open")),
+            "open",
+            request(AGENT_SECRET, opener.created_at - 60),
+        ),
+    ];
+    let vectors: Vec<Value> = cases
+        .into_iter()
+        .map(|(name, case, state, request)| {
+            let held = case.as_ref().map(|_| governance::HeldCase {
+                created_by: &opener.pubkey,
+                state,
+                request_id: Some(opener.id.as_str()),
+                request_created_at: Some(opener.created_at),
+            });
+            let refusal = governance::request_case_refusal(&request, held.as_ref());
+            json!({
+                "name": name,
+                "case": case,
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "request": request,
+            })
+        })
+        .collect();
+    let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
+    assert_eq!(
+        admitted,
+        [true, true, true, false, false, false],
+        "three admitted requests, then the negative vectors"
+    );
+    assert_eq!(
+        governance::REQUEST_CASE_HELD,
+        "blocked: case_held_by_another_request"
+    );
+    json!({ "rule": CASE_HOLDING_RULE, "vectors": vectors })
+}
+
 const CONTENT_ORDER_FILE: &str = "content-key-order-vectors.json";
 
 /// The rule, repeated in `manifest.json` and in the contract README.
@@ -776,6 +868,7 @@ fn governance_golden_files_match_the_crate() {
     expected.push((CONTENT_ORDER_FILE.into(), render(&content_order_vectors())));
     expected.push((BINDING_FILE.into(), render(&binding_vectors())));
     expected.push((NAMESPACE_FILE.into(), render(&namespace_vectors())));
+    expected.push((CASE_HOLDING_FILE.into(), render(&case_holding_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

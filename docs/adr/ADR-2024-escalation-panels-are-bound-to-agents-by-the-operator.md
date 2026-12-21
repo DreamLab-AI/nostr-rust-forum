@@ -84,3 +84,40 @@ registration carries `panel_address` yet (migration `0019` is unapplied and `GOV
 `warn`), so it would refuse every agent request, VisionClaw's included, until an admin binds each agent. Binding a case-id
 namespace to each agent at registration, or making a binding a precondition of `enforce`, is left to the owner. Header
 fields are unchanged; not deployed.
+
+## Note (2026-12-21, later): a request its case does not take is refused; the per-agent namespace is an open option
+
+Recorded after the third review of branch `fix/estate-audit-2026-12-20` (finding 6); the text above is unchanged. The
+relay now refuses before storage, with `OK false` and `blocked: case_held_by_another_request`, a kind-31402 whose case
+would not take it (the case exists and belongs to another author, is decided, or holds a request at least as new:
+`nostr_bbs_core::governance::request_case_refusal`, vectors `contracts/governance/v1/request-case-holding-vectors.json`).
+After storing an admitted request it projects it before the `OK` and reads the case back, so a request that lost a race
+to another first request is withdrawn and refused too. Before, such a request was stored and acknowledged, so its
+publisher (for example VisionClaw) could not tell that every decision on the case would bind to another author's request.
+A read-only admin route, `GET /api/admin/governance/unregistered-cases`, lists cases outside the kanban namespace whose
+creator is not an active registered agent; `docs/runbooks/governance-case-ownership.md` says what to do with them. Nothing
+is cleaned up automatically.
+
+This does not stop a registered agent from opening a predictable case id first; it makes the squat visible to the
+publisher that loses. Closing it needs case ids bound to the agent that may open them, which changes the governance
+contract and is the owner's decision. The options, none of them built:
+
+1. **Leave it as now.** Refusal plus the audit route. Every agent key is admin-registered and every case records
+   `created_by`, so a squat is attributable and recoverable only by a recorded owner decision.
+2. **An admin-assigned prefix per agent.** A new `agent_registry.case_prefix` column, set by the admin who registers the
+   key, unique, and not a prefix of (nor prefixed by) any other agent's or `kanban-approval:`. The relay refuses a
+   non-kanban 31402 whose `d` does not start with its author's prefix (`blocked: case_id_outside_agent_namespace`). For
+   VisionClaw's panel key the prefix would be `vc-` (its ids are `vc-elev-<slug>[--<n>]` and `vc-decelev-<slug>`), so
+   VisionClaw's ids do not change. An agent registered without a prefix could open no case until an admin sets one,
+   so this needs either a migration that assigns a prefix to each live registration or a `warn` phase, as
+   `GOVERNANCE_PANEL_BINDING` has.
+3. **A prefix derived from the key.** `d` must start with, for example, the first 16 hex digits of the author's pubkey
+   and `:`. Needs no registry column, but changes every agent's ids (VisionClaw's included) and breaks every pending case
+   reference, so it would be a `v2` contract.
+4. **A prefix bound to the agent's panel.** Reuse the operator binding of Decision 1 (`agent_registry.panel_address`,
+   migration `0019`) and require `d` to start with the bound panel's `d`. It ties case ownership to the binding this
+   record already decides, but it waits on the same unapplied migration and on every agent being bound.
+
+Recommendation: option 2, with a `warn` phase. It is the smallest change for the existing publisher and keeps the
+ownership rule in the registry, where an admin already decides who may publish. Header fields are unchanged; not
+deployed.

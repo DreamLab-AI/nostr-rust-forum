@@ -1399,6 +1399,67 @@ pub fn extract_appeal_target(tags: &[Vec<String>]) -> Option<&str> {
     extract_e_tag_with_marker(tags, "appeal")
 }
 
+// ── Which request a case holds ──────────────────────────────────────────────
+
+/// The reason a relay gives, in `["OK", <id>, false, <reason>]`, for a
+/// kind-31402 whose case it would not take: the case named by the request's
+/// `d` already exists and holds another request that this one may not replace.
+/// The request is not stored. A publisher must read this as a failed publish:
+/// decisions on that case bind to the request the case holds, not to this one.
+pub const REQUEST_CASE_HELD: &str = "blocked: case_held_by_another_request";
+
+/// Case states in which the request a case holds may still be replaced by a
+/// newer request from the case's author.
+pub const CASE_STATES_OPEN_TO_REPOST: [&str; 3] = ["open", "under_review", "reopened"];
+
+/// What a relay holds for the case a kind-31402 names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldCase<'a> {
+    /// The author of the request that opened the case.
+    pub created_by: &'a str,
+    /// The case's state (`open`, `approved`, ...).
+    pub state: &'a str,
+    /// The id of the request the case holds, if any.
+    pub request_id: Option<&'a str>,
+    /// That request's `created_at`, or `None` when the relay no longer stores
+    /// it (it then counts as oldest).
+    pub request_created_at: Option<u64>,
+}
+
+/// The case id a kind-31402 opens or re-posts: its `d`, or its own id when it
+/// has none (as the relay's projection keys it).
+pub fn request_case_id(request: &NostrEvent) -> &str {
+    extract_d_tag(&request.tags).unwrap_or(&request.id)
+}
+
+/// Whether a relay must refuse `request` because its case would not take it.
+///
+/// A case belongs to the first request that opens it. A later kind-31402 with
+/// the same `d` takes the case only when it is by the same author, the case is
+/// still undecided ([`CASE_STATES_OPEN_TO_REPOST`]) and it is strictly newer
+/// than the request the case holds; this is the condition of the relay's case
+/// upsert, checked before storage so that a request the case does not take is
+/// answered `OK false` with [`REQUEST_CASE_HELD`] instead of being stored and
+/// acknowledged while every decision binds to another request.
+///
+/// `held` is the case named by the request's `d`, or `None` when there is no
+/// such case (the request opens it). A request the case already holds is not
+/// refused (a repeat), and an appeal (`appeal`-marked `e`) is not a request
+/// for its `d`'s case and is not checked here.
+pub fn request_case_refusal(request: &NostrEvent, held: Option<&HeldCase>) -> Option<&'static str> {
+    if request.kind != KIND_ACTION_REQUEST || extract_appeal_target(&request.tags).is_some() {
+        return None;
+    }
+    let held = held?;
+    if held.request_id == Some(request.id.as_str()) {
+        return None;
+    }
+    let takes = held.created_by == request.pubkey
+        && CASE_STATES_OPEN_TO_REPOST.contains(&held.state)
+        && request.created_at > held.request_created_at.unwrap_or(0);
+    (!takes).then_some(REQUEST_CASE_HELD)
+}
+
 // ── Governance event validation (P2: authz / append-only audit log) ──────────
 
 /// Reasons a governance control-surface event can fail validation.
@@ -3928,5 +3989,126 @@ mod receipt_stage_tests {
         assert!(ReceiptStage::Applied.is_applied());
         assert!(ReceiptStage::AppliedManually.is_applied());
         assert!(!ReceiptStage::ConsumerReceived.is_applied());
+    }
+}
+
+#[cfg(test)]
+mod request_case_tests {
+    use super::*;
+
+    const AGENT: &str = "aa";
+    const OTHER: &str = "bb";
+
+    fn request(pubkey: &str, at: u64, tags: Vec<Vec<String>>) -> NostrEvent {
+        NostrEvent {
+            id: format!("req-{pubkey}-{at}"),
+            pubkey: pubkey.into(),
+            created_at: at,
+            kind: KIND_ACTION_REQUEST,
+            tags,
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    fn d(case: &str) -> Vec<Vec<String>> {
+        vec![vec!["d".into(), case.into()]]
+    }
+
+    fn held<'a>(by: &'a str, state: &'a str, id: Option<&'a str>, at: Option<u64>) -> HeldCase<'a> {
+        HeldCase {
+            created_by: by,
+            state,
+            request_id: id,
+            request_created_at: at,
+        }
+    }
+
+    #[test]
+    fn a_request_opening_a_new_case_is_not_refused() {
+        assert_eq!(
+            request_case_refusal(&request(AGENT, 10, d("c")), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_request_for_a_case_another_author_holds_is_refused() {
+        let r = request(AGENT, 200, d("c"));
+        let h = held(OTHER, "open", Some("req-bb-100"), Some(100));
+        assert_eq!(request_case_refusal(&r, Some(&h)), Some(REQUEST_CASE_HELD));
+    }
+
+    #[test]
+    fn the_authors_newer_repost_on_an_undecided_case_is_taken() {
+        for state in CASE_STATES_OPEN_TO_REPOST {
+            let r = request(AGENT, 200, d("c"));
+            let h = held(AGENT, state, Some("req-aa-100"), Some(100));
+            assert_eq!(request_case_refusal(&r, Some(&h)), None, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_repost_on_a_decided_case_is_refused() {
+        for state in ["approved", "rejected", "closed", "expired"] {
+            let r = request(AGENT, 200, d("c"));
+            let h = held(AGENT, state, Some("req-aa-100"), Some(100));
+            assert_eq!(
+                request_case_refusal(&r, Some(&h)),
+                Some(REQUEST_CASE_HELD),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_or_same_second_repost_is_refused() {
+        let h = held(AGENT, "open", Some("an-earlier-version"), Some(100));
+        for at in [50, 100] {
+            let r = request(AGENT, at, d("c"));
+            assert_eq!(
+                request_case_refusal(&r, Some(&h)),
+                Some(REQUEST_CASE_HELD),
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_request_no_longer_stored_counts_as_oldest() {
+        let r = request(AGENT, 1, d("c"));
+        let h = held(AGENT, "open", Some("swept"), None);
+        assert_eq!(request_case_refusal(&r, Some(&h)), None);
+    }
+
+    #[test]
+    fn a_repeat_of_the_held_request_is_not_refused() {
+        let r = request(OTHER, 100, d("c"));
+        let h = held(OTHER, "approved", Some("req-bb-100"), Some(100));
+        assert_eq!(request_case_refusal(&r, Some(&h)), None);
+    }
+
+    #[test]
+    fn appeals_and_other_kinds_are_not_checked() {
+        let mut tags = d("c");
+        tags.push(vec![
+            "e".into(),
+            "dec".into(),
+            String::new(),
+            "appeal".into(),
+        ]);
+        let appeal = request(AGENT, 200, tags);
+        let h = held(OTHER, "approved", Some("x"), Some(100));
+        assert_eq!(request_case_refusal(&appeal, Some(&h)), None);
+        let mut response = request(AGENT, 200, d("c"));
+        response.kind = KIND_ACTION_RESPONSE;
+        assert_eq!(request_case_refusal(&response, Some(&h)), None);
+    }
+
+    #[test]
+    fn a_request_without_d_names_its_own_id() {
+        let r = request(AGENT, 1, vec![]);
+        assert_eq!(request_case_id(&r), r.id);
+        assert_eq!(request_case_id(&request(AGENT, 1, d("c"))), "c");
     }
 }
