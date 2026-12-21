@@ -453,6 +453,86 @@ mod tests {
         }
     }
 
+    /// Item 3 of the 2026-12-21 pass, pinned: which signed decision envelopes
+    /// the relay still serves after a chain. A 31403 is addressable by
+    /// `(kind, pubkey, d)`, so a signer's newer 31403 on a case replaces their
+    /// older one; the decision rows keep the whole chain. No sequence here
+    /// deletes the envelope of the decision in force: only superseded or
+    /// appealed (historical) ones go, and only when the same signer publishes
+    /// again on the case.
+    #[test]
+    fn only_historical_envelopes_are_replaced_and_the_rows_keep_the_whole_chain() {
+        use crate::relay_do::governance_harness::OWNER;
+        use crate::relay_do::supersession_gate;
+        let (relay, first) = decided();
+        let request_id: String = relay
+            .conn
+            .query_row(
+                "SELECT nostr_event_id FROM broker_cases WHERE id = ?1",
+                [CASE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // The requester appeals; the case reopens; the same admin decides again.
+        let a = appeal(AGENT, 200, "appeal-1", CASE, &first.id);
+        ingest(&relay, &a).unwrap();
+        let second = sign(
+            DECIDER,
+            governance::KIND_ACTION_RESPONSE,
+            300,
+            vec![tag(&["d", CASE]), tag(&["e", &request_id])],
+            r#"{"action":"reject","reasoning":"on appeal the grant does not hold"}"#,
+        );
+        decide_(&relay, &second).unwrap();
+        assert!(relay.stored(&second.id), "the decision in force is served");
+        assert!(
+            !relay.stored(&first.id),
+            "the appealed decision's envelope is replaced by the same signer's newer one"
+        );
+        // The owner supersedes the decision in force.
+        let revoke = sign(
+            OWNER,
+            governance::KIND_ACTION_RESPONSE,
+            400,
+            vec![tag(&["d", CASE]), tag(&["e", &second.id, "", "supersedes"])],
+            r#"{"action":"approve","reasoning":"the grant holds after all"}"#,
+        );
+        let admitted = block_on(supersession_gate::admit(&relay, &revoke))
+            .unwrap()
+            .unwrap();
+        block_on(supersession_gate::store_and_project(
+            &relay, &revoke, &admitted,
+        ))
+        .unwrap();
+        // A different signer: the superseded envelope stays.
+        assert!(relay.stored(&second.id) && relay.stored(&revoke.id));
+        // The rows hold the whole chain, the superseded link marked.
+        assert_eq!(
+            relay.decisions(),
+            vec![
+                governance::decision_id_for_event(&first.id),
+                governance::decision_id_for_event(&second.id),
+                governance::decision_id_for_event(&revoke.id),
+            ]
+        );
+        // The receipts carry every full event id, the evicted one included,
+        // so a new subscriber learns the id it can no longer fetch.
+        assert_eq!(
+            relay.receipt(&first.id).as_deref(),
+            Some("projection-committed")
+        );
+        // A repeat of the historical decision cannot be stored again: the
+        // signer's newer 31403 on the case refuses it.
+        assert_eq!(
+            block_on(decision_gate::project_and_store(
+                &relay,
+                &first,
+                &decision_gate::AdmittedDecision::Repeat
+            )),
+            Err(SAVE_FAILED.to_string())
+        );
+    }
+
     /// In the EVENT handler the appeal checks run before the save and the
     /// reopening before the `OK`; an appeal is not projected after it.
     #[test]
