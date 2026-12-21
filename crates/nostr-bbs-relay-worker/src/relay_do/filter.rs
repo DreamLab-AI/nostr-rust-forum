@@ -645,19 +645,6 @@ pub fn zone_channel_id(event: &NostrEvent) -> Option<String> {
     }
 }
 
-/// Split a NIP-33 `a` reference, `kind:pubkey:d-tag`, into its parts.
-///
-/// Only the first two colons separate fields: a d-tag may itself contain `:`,
-/// and splitting on every colon truncated it so the deletion matched nothing.
-#[doc(hidden)]
-pub fn split_a_ref(a_ref: &str) -> Option<(f64, &str, &str)> {
-    let mut parts = a_ref.splitn(3, ':');
-    let kind: f64 = parts.next()?.parse().ok()?;
-    let pubkey = parts.next()?;
-    let d_tag = parts.next()?;
-    Some((kind, pubkey, d_tag))
-}
-
 /// Extract the first value for a given tag name from an event.
 #[doc(hidden)]
 pub fn tag_value(event: &NostrEvent, name: &str) -> Option<String> {
@@ -1124,17 +1111,6 @@ mod tests {
     fn like_pattern_escapes_the_escape_character_first() {
         assert_eq!(like_pattern("a\\b"), "%a\\\\b%");
         assert_eq!(like_pattern("50%_"), "%50\\%\\_%");
-    }
-
-    #[test]
-    fn split_a_ref_keeps_colons_inside_the_d_tag() {
-        assert_eq!(
-            split_a_ref("30023:abc:room:2026:notes"),
-            Some((30023.0, "abc", "room:2026:notes"))
-        );
-        assert_eq!(split_a_ref("30023:abc:"), Some((30023.0, "abc", "")));
-        assert_eq!(split_a_ref("30023:abc"), None);
-        assert_eq!(split_a_ref("x:abc:d"), None);
     }
 
     // ── zone_channel_id ──────────────────────────────────────────────────

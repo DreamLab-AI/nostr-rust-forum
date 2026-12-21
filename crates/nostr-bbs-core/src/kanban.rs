@@ -170,15 +170,13 @@ pub fn card_coord(pubkey: &str, d_tag: &str) -> String {
 }
 
 /// Parse an addressable coordinate `<kind>:<pubkey>:<d>` into its parts.
+///
+/// Read by [`crate::coordinate::parse_coordinate`], the one parser for a
+/// coordinate (canonical kind, 64 lower-case hex pubkey), with a non-empty
+/// `d`, which every kanban board and card has.
 pub fn parse_coord(coord: &str) -> Option<(u64, &str, &str)> {
-    let mut parts = coord.splitn(3, ':');
-    let kind = parts.next()?.parse::<u64>().ok()?;
-    let pubkey = parts.next()?;
-    let d = parts.next()?;
-    if pubkey.is_empty() || d.is_empty() {
-        return None;
-    }
-    Some((kind, pubkey, d))
+    let c = crate::coordinate::parse_coordinate(coord).ok()?;
+    (!c.d.is_empty()).then_some((c.kind, c.pubkey, c.d))
 }
 
 // -- Parsed types -----------------------------------------------------------------
@@ -332,7 +330,11 @@ impl KanbanCard {
         let board = event
             .tags
             .iter()
-            .find(|t| t.len() >= 2 && t[0] == "a" && t[1].starts_with("30301:"))
+            .find(|t| {
+                t.len() >= 2
+                    && t[0] == "a"
+                    && parse_coord(&t[1]).is_some_and(|(k, _, _)| k == KIND_KANBAN_BOARD)
+            })
             .map(|t| t[1].clone())?;
 
         let pending_move = event

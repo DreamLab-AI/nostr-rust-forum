@@ -341,10 +341,17 @@ impl NostrRelayDO {
             .filter(|t| t.len() >= 2 && t[0] == "a")
             .take(DELETION_TARGET_LIMIT)
         {
-            let Some((kind, pk, d)) = super::filter::split_a_ref(&t[1]) else {
+            // The one coordinate parser (R13-1); the kind-5 was already
+            // refused whole if any `a` value is not canonical.
+            let Ok(nostr_bbs_core::coordinate::Coordinate {
+                kind,
+                pubkey: pk,
+                d,
+            }) = nostr_bbs_core::coordinate::parse_coordinate(&t[1])
+            else {
                 continue;
             };
-            if kind != KIND_KANBAN_CARD as f64 || pk != event.pubkey {
+            if kind != KIND_KANBAN_CARD || pk != event.pubkey {
                 continue;
             }
             match self
@@ -680,8 +687,11 @@ mod tests {
 
     // -- Fixtures ----------------------------------------------------------------
 
-    const BOARD_PK: &str = "aa";
-    const BOARD_COORD: &str = "30301:aa:board1";
+    // Coordinates are read by the one canonical parser (R13-1): a 64-hex
+    // lower-case pubkey.
+    const BOARD_PK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BOARD_COORD: &str =
+        "30301:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:board1";
 
     fn norm(sql: &str) -> String {
         let stripped: String = sql
@@ -848,7 +858,13 @@ mod tests {
         insert(&conn, &card_event("c-real", "cc", 5, BOARD_COORD, "todo"));
         insert(
             &conn,
-            &card_event("c-fake", "cc", 6, "30301:ff:board1", "todo"),
+            &card_event(
+                "c-fake",
+                "cc",
+                6,
+                "30301:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:board1",
+                "todo",
+            ),
         );
         let prior = rows(
             &conn,

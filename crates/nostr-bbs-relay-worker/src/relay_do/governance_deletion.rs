@@ -115,6 +115,11 @@ impl NostrRelayDO {
         if deletion.kind != 5 {
             return None;
         }
+        // R13-1: a target in a form the relay would not act on exactly is
+        // refused whole, before the lookups, so no reader can read it another way.
+        if let Some(reason) = nostr_bbs_core::coordinate::deletion_target_refusal(deletion) {
+            return Some(reason);
+        }
         let ids = deletion_e_ids(deletion);
         let addresses = governance::deletion_governance_addresses(deletion);
         if ids.is_empty() && addresses.is_empty() {
@@ -184,6 +189,9 @@ mod tests {
 
     /// The gate over SQLite: the same statements, answered in the same order.
     fn gate(conn: &Connection, deletion: &NostrEvent) -> Option<&'static str> {
+        if let Some(reason) = nostr_bbs_core::coordinate::deletion_target_refusal(deletion) {
+            return Some(reason);
+        }
         let ids = deletion_e_ids(deletion);
         let mut answers: Vec<Found> = Vec::new();
         if !ids.is_empty() {
@@ -451,6 +459,105 @@ mod tests {
         let d = deletion(MEMBER, 1_000, vec![tag(&["e", &"a".repeat(64)])]);
         assert_eq!(gate(&conn, &d), Some(DELETION_LOOKUP_FAILED));
         assert!(DELETION_LOOKUP_FAILED.starts_with("error: "));
+    }
+
+    /// R13-1: the gate read an `a` tag's kind as an integer while the deleter
+    /// read it as a decimal number, so `31403.0` (and the reviewer's other
+    /// spellings) slipped past the gate and deleted the decision in force.
+    /// Whatever the spelling, the gate must refuse it or the deleter must
+    /// ignore it.
+    #[test]
+    fn r13_1_a_kind_spelled_as_a_decimal_neither_passes_the_gate_nor_deletes() {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &decision);
+        let pk = decision.pubkey.clone();
+        for kind in ["31403.0", "3.1403e4", "31403e0", "31403.000"] {
+            let a = format!("{kind}:{pk}:{CASE}");
+            let d = deletion(DECIDER, 1_000, vec![tag(&["a", &a])]);
+            let refused = gate(&relay.conn, &d).is_some();
+            let acts = crate::relay_do::nip_handlers::a_ref_target(&a, &pk, true).is_some();
+            assert!(
+                refused || !acts,
+                "{a}: the gate admits it and the deleter acts on it"
+            );
+        }
+    }
+
+    /// R13-1: a coordinate that is not in canonical form (kind as plain
+    /// decimal digits with no sign, point, exponent, leading zero or
+    /// whitespace; a 64-hex lower-case pubkey) is refused as malformed, so no
+    /// reader (the gate, the deleter, a client folding the stored kind-5)
+    /// interprets it leniently. A trailing colon or extra segments are part of
+    /// `d` (NIP-01 splits twice), so they name another address, and the gate
+    /// and the deleter must agree on which.
+    #[test]
+    fn r13_1_a_non_canonical_coordinate_is_refused_and_extra_segments_agree() {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &decision);
+        let pk = decision.pubkey.clone();
+        let upper = pk.to_uppercase();
+        let malformed = [
+            format!("031403:{pk}:{CASE}"),
+            format!("0031403:{pk}:{CASE}"),
+            format!("+31403:{pk}:{CASE}"),
+            format!(" 31403:{pk}:{CASE}"),
+            format!("31403 :{pk}:{CASE}"),
+            format!("31403: {pk}:{CASE}"),
+            format!("0x7AAB:{pk}:{CASE}"),
+            format!("7aab:{pk}:{CASE}"),
+            format!("31403:{upper}:{CASE}"),
+            format!("31403:{}:{CASE}", &pk[..63]),
+            format!("\u{ff13}\u{ff11}\u{ff14}\u{ff10}\u{ff13}:{pk}:{CASE}"),
+            format!("\u{663}\u{661}\u{664}\u{660}\u{663}:{pk}:{CASE}"),
+            format!("-31403:{pk}:{CASE}"),
+            format!(":{pk}:{CASE}"),
+            format!("31403:{pk}"),
+        ];
+        for a in &malformed {
+            let d = deletion(DECIDER, 1_000, vec![tag(&["a", a])]);
+            assert!(
+                gate(&relay.conn, &d).is_some_and(|r| r.starts_with("invalid:")),
+                "{a:?} is not refused as malformed"
+            );
+        }
+        // Canonical, but another address: both readers see the same `d`.
+        for (a, d_seen) in [
+            (format!("31403:{pk}:{CASE}:"), format!("{CASE}:")),
+            (
+                format!("31403:{pk}:{CASE}:extra:x"),
+                format!("{CASE}:extra:x"),
+            ),
+        ] {
+            let d = deletion(DECIDER, 1_000, vec![tag(&["a", &a])]);
+            assert_eq!(gate(&relay.conn, &d), None, "{a}");
+            let target = crate::relay_do::nip_handlers::a_ref_target(&a, &pk, true).unwrap();
+            assert_eq!((target.kind, target.d_tag), (31403, d_seen.as_str()));
+        }
+    }
+
+    /// R13-1, the `e` path: an id the relay would not match exactly (upper
+    /// case, surrounding whitespace) but a client folding the kind-5 might
+    /// still hide is refused as malformed, for every signer.
+    #[test]
+    fn r13_1_a_non_canonical_e_id_is_refused_as_malformed() {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &decision);
+        for id in [
+            decision.id.to_uppercase(),
+            format!(" {}", decision.id),
+            format!("{} ", decision.id),
+            format!("{}\n", decision.id),
+            decision.id[..63].to_string(),
+        ] {
+            let d = deletion(DECIDER, 1_000, vec![tag(&["e", &id])]);
+            assert!(
+                gate(&relay.conn, &d).is_some_and(|r| r.starts_with("invalid:")),
+                "{id:?} is not refused as malformed"
+            );
+        }
     }
 
     /// In the EVENT handler the gate runs for every signer (it is not inside

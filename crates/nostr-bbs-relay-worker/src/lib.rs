@@ -1355,7 +1355,10 @@ pub const DELETED_EVENTS_BACKFILL_SQL: &str =
 
 /// Backfill address tombstones from stored kind-5s' `a` tags naming their own
 /// author, for (parameterised) replaceable kinds only, with an empty d-tag for
-/// plain replaceable kinds. Idempotent (keeps the latest deletion time).
+/// plain replaceable kinds. Idempotent (keeps the latest deletion time). Only
+/// a kind in canonical spelling counts (plain digits, no leading zero), as
+/// `nostr_bbs_core::coordinate::parse_coordinate` reads it (R13-1); the author
+/// match already makes the pubkey canonical.
 pub const DELETED_ADDRESSES_BACKFILL_SQL: &str = "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
     SELECT CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER), \
            substr(rest, 1, instr(rest, ':') - 1), \
@@ -1370,6 +1373,7 @@ pub const DELETED_ADDRESSES_BACKFILL_SQL: &str = "INSERT INTO deleted_addresses 
     WHERE instr(a, ':') > 1 AND instr(rest, ':') > 1 \
       AND substr(rest, 1, instr(rest, ':') - 1) = author \
       AND substr(a, 1, instr(a, ':') - 1) NOT GLOB '*[^0-9]*' \
+      AND (substr(a, 1, 1) <> '0' OR instr(a, ':') = 2) \
       AND (CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER) IN (0, 3) \
            OR CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER) BETWEEN 10000 AND 19999 \
            OR CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER) BETWEEN 30000 AND 39999) \
@@ -3224,7 +3228,7 @@ mod tombstone_tests {
         let c = db();
         let upper = ID1.replace('1', "F");
         let tags = format!(
-            r#"[["e","{ID1}"],["e","short"],["e","{upper}"],["k","1"],["a","30023:{A}:post"],["a","30023:{B}:theirs"],["a","1:{A}:"],["a","-1:{A}:"],["a","3x:{A}:"]]"#
+            r#"[["e","{ID1}"],["e","short"],["e","{upper}"],["k","1"],["a","30023:{A}:post"],["a","30023:{B}:theirs"],["a","1:{A}:"],["a","-1:{A}:"],["a","3x:{A}:"],["a","030023:{A}:zero"],["a","0:{A}:"]]"#
         );
         kind5(&c, &"5".repeat(64), A, 100, &tags);
         for _ in 0..2 {
@@ -3237,7 +3241,9 @@ mod tombstone_tests {
         assert_eq!(n, 1, "only the well-formed lowercase-hex e tag, once");
         assert!(deleted(&c, ID1, A, -1, "", 1));
         let addrs: Vec<(i64, String, String, i64)> = c
-            .prepare("SELECT kind, pubkey, d_tag, deleted_until FROM deleted_addresses")
+            .prepare(
+                "SELECT kind, pubkey, d_tag, deleted_until FROM deleted_addresses ORDER BY kind",
+            )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
@@ -3245,8 +3251,12 @@ mod tombstone_tests {
             .collect();
         assert_eq!(
             addrs,
-            vec![(30023, A.to_string(), "post".to_string(), 100)],
-            "own addressable refs only: not another author's, a regular kind, or a malformed kind"
+            vec![
+                (0, A.to_string(), String::new(), 100),
+                (30023, A.to_string(), "post".to_string(), 100)
+            ],
+            "own replaceable refs only: not another author's, a regular kind, a malformed \
+             kind, or a kind with a leading zero (R13-1)"
         );
     }
 }

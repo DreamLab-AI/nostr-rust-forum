@@ -653,20 +653,19 @@ impl PanelAddress {
 /// assert!(parse_panel_address(&format!("31402:{author}:p")).is_none());
 /// ```
 pub fn parse_panel_address(raw: &str) -> Option<PanelAddress> {
-    let mut parts = raw.splitn(3, ':');
-    let kind = parts.next()?.parse::<u64>().ok()?;
-    let pubkey = parts.next()?;
-    let d = parts.next()?;
-    if kind != KIND_PANEL_DEFINITION
-        || pubkey.len() != 64
-        || !pubkey.chars().all(|c| c.is_ascii_hexdigit())
-        || d.is_empty()
-    {
+    // An operator types this address; its hex is lower-cased first, and the
+    // result is then read by the one coordinate parser (canonical kind, 64
+    // lower-case hex pubkey), like every `a` value the relay acts on.
+    let (head, d) = raw.split_once(':').map(|(k, rest)| (k, rest))?;
+    let (pubkey, d) = d.split_once(':')?;
+    let normalised = format!("{head}:{}:{d}", pubkey.to_ascii_lowercase());
+    let c = crate::coordinate::parse_coordinate(&normalised).ok()?;
+    if c.kind != KIND_PANEL_DEFINITION || c.d.is_empty() {
         return None;
     }
     Some(PanelAddress {
-        pubkey: pubkey.to_ascii_lowercase(),
-        d: d.to_string(),
+        pubkey: c.pubkey.to_string(),
+        d: c.d.to_string(),
     })
 }
 
@@ -1949,20 +1948,17 @@ pub const PROJECTED_GOVERNANCE_KINDS: [u64; 2] = [KIND_ACTION_REQUEST, KIND_ACTI
 /// kind is one of [`PROJECTED_GOVERNANCE_KINDS`], as `(kind, pubkey, d)`. A
 /// relay looks up the stored versions at each (up to the deletion's
 /// `created_at`) before it lets the deletion run.
+///
+/// Each value is read by [`crate::coordinate::parse_coordinate`], the parser
+/// the relay's deleter also uses (review r13, R13-1: the two used to differ,
+/// so `31403.0` passed this check and was then deleted as kind 31403). A
+/// value that is not canonical is not returned here; a relay refuses the
+/// whole kind-5 first ([`crate::coordinate::deletion_target_refusal`]).
 pub fn deletion_governance_addresses(deletion: &NostrEvent) -> Vec<(u64, &str, &str)> {
-    deletion
-        .tags
-        .iter()
-        .filter(|t| t.len() >= 2 && t[0] == "a")
-        .filter_map(|t| {
-            let mut parts = t[1].splitn(3, ':');
-            let kind = parts.next()?.parse::<u64>().ok()?;
-            let pubkey = parts.next()?;
-            let d = parts.next()?;
-            PROJECTED_GOVERNANCE_KINDS
-                .contains(&kind)
-                .then_some((kind, pubkey, d))
-        })
+    crate::coordinate::deletion_coordinates(deletion)
+        .into_iter()
+        .filter(|c| PROJECTED_GOVERNANCE_KINDS.contains(&c.kind))
+        .map(|c| (c.kind, c.pubkey, c.d))
         .collect()
 }
 

@@ -4168,22 +4168,29 @@ pub(crate) struct ARefTarget<'a> {
 /// An address only exists for (parameterised) replaceable kinds. For any other
 /// kind the reference is ignored entirely, neither deleted nor tombstoned:
 /// `kind = 1 AND pubkey = ? AND d_tag = ''` would otherwise match every kind-1
-/// that author ever posted, so one `["a","1:<pubkey>:"]` was a mass delete. A
-/// kind must be a non-negative integer (`-1.0 as u64` would saturate to kind 0),
-/// and without delete-any privilege the address must be the signer's own.
+/// that author ever posted, so one `["a","1:<pubkey>:"]` was a mass delete.
+/// The reference is read by [`nostr_bbs_core::coordinate::parse_coordinate`],
+/// the parser the KF-44 governance gate also uses: it used to be read here as
+/// a decimal number, so `31403.0` passed the gate (which read an integer) and
+/// was deleted here as kind 31403 (review r13, R13-1). A reference that is not
+/// canonical acts on nothing, and the handler refuses its kind-5 whole first.
+/// Without delete-any privilege the address must be the signer's own.
 pub(crate) fn a_ref_target<'a>(
     a_ref: &'a str,
     signer: &str,
     can_delete_any: bool,
 ) -> Option<ARefTarget<'a>> {
-    let (kind, pubkey, d_tag) = filter::split_a_ref(a_ref)?;
-    if !(kind >= 0.0 && kind.fract() == 0.0 && kind <= u32::MAX as f64) {
+    let nostr_bbs_core::coordinate::Coordinate {
+        kind,
+        pubkey,
+        d: d_tag,
+    } = nostr_bbs_core::coordinate::parse_coordinate(a_ref).ok()?;
+    if kind > u32::MAX as u64 {
         return None;
     }
     if !can_delete_any && pubkey != signer {
         return None;
     }
-    let kind = kind as u64;
     let treatment = event_treatment(kind);
     matches!(
         treatment,
@@ -4326,10 +4333,7 @@ pub(crate) fn deletion_e_targets(event: &NostrEvent) -> Vec<&str> {
 /// an uppercase rendering of someone else's id would find no row yet still
 /// hide the event on every client. Anything non-canonical is unknown.
 pub(crate) fn is_canonical_event_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    nostr_bbs_core::coordinate::is_lower_hex64(id)
 }
 
 /// One row of [`crate::DELETION_TARGETS_CLASSIFY_SQL`]: a target that is not
@@ -4865,10 +4869,7 @@ impl NostrRelayDO {
             // address, if replaceable, as the report route records), read from
             // the row before it goes. A claim naming the wrong author blocks
             // nothing: the id commits to its author.
-            let well_formed = target_id.len() == 64
-                && target_id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            let well_formed = is_canonical_event_id(target_id);
             if well_formed {
                 if let Ok(ins) = db.prepare(crate::DELETED_EVENT_INSERT_SQL).bind(&[
                     JsValue::from_str(target_id),
@@ -5179,14 +5180,12 @@ impl NostrRelayDO {
             tags: String,
         }
 
-        // `a` is `<kind>:<pubkey>:<d>`; we only honour a 31400 address.
+        // `a` is `<kind>:<pubkey>:<d>`, read by the one coordinate parser
+        // (R13-1); we only honour a 31400 address in canonical form.
         let addressed = governance::extract_tag(&event.tags, "a").and_then(|a| {
-            let mut parts = a.splitn(3, ':');
-            let kind = parts.next()?;
-            let pubkey = parts.next()?;
-            let d = parts.next()?;
-            (kind.parse::<u64>().ok() == Some(governance::KIND_PANEL_DEFINITION))
-                .then(|| (pubkey.to_string(), d.to_string()))
+            let c = nostr_bbs_core::coordinate::parse_coordinate(a).ok()?;
+            (c.kind == governance::KIND_PANEL_DEFINITION)
+                .then(|| (c.pubkey.to_string(), c.d.to_string()))
         });
         let named = governance::extract_tag(&event.tags, "panel")
             .map(|d| (event.pubkey.clone(), d.to_string()));

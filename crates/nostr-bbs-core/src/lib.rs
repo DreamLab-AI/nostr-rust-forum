@@ -25,6 +25,7 @@
 //! forum-side Tier-1/Tier-3 conveniences and the conformance wiring.
 
 pub mod calendar;
+pub mod coordinate;
 pub mod deletion;
 pub mod event;
 pub mod gift_wrap;
