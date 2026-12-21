@@ -399,7 +399,7 @@ mod tests {
         ReceiptStore, SupersessionCommit, PROJECTION_RECEIPT_SQL, SUPERSESSION_CASE_SQL,
         SUPERSESSION_DECISION_SQL, SUPERSESSION_MARK_SQL,
     };
-    use crate::relay_do::storage::{ADDRESSABLE_INSERT_SQL, ADDRESSABLE_PRUNE_SQL};
+    use crate::relay_do::storage::{addressable_insert_sql, ADDRESSABLE_PRUNE_SQL};
     use nostr_bbs_core::event::{sign_event_deterministic, UnsignedEvent};
     use nostr_bbs_core::keys::signing_key_from_bytes;
     use rusqlite::{params, Connection, OptionalExtension};
@@ -567,7 +567,7 @@ mod tests {
             let landed = self
                 .conn
                 .execute(
-                    ADDRESSABLE_INSERT_SQL,
+                    addressable_insert_sql(e.kind),
                     params![
                         e.id,
                         e.pubkey,

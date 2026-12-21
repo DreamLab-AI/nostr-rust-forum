@@ -752,12 +752,17 @@ fn a_delegation_is_recorded_when_its_decision_is_resent() {
     assert_eq!(delegations(&relay), 1);
 }
 
+/// What a test does to the relay in the middle of a repair pass.
+type RelayHook<'a> = Box<dyn FnOnce(&Relay) + 'a>;
+
 /// The repair pass over the harness, recording what it broadcasts.
 pub(crate) struct Repairer<'a> {
     pub(crate) relay: &'a Relay,
     pub(crate) announced: std::cell::RefCell<Vec<String>>,
     /// The cursor the relay keeps in `settings`.
     pub(crate) cursor: std::cell::RefCell<Option<super::envelope_repair::RepairCursor>>,
+    /// Runs once, after the page is read and before anything is stored.
+    pub(crate) after_read: std::cell::RefCell<Option<RelayHook<'a>>>,
 }
 
 impl<'a> Repairer<'a> {
@@ -766,6 +771,7 @@ impl<'a> Repairer<'a> {
             relay,
             announced: Default::default(),
             cursor: Default::default(),
+            after_read: Default::default(),
         }
     }
     pub(crate) fn run(&self, now: u64) -> super::envelope_repair::RepairReport {
@@ -806,6 +812,9 @@ impl super::envelope_repair::RepairIo for Repairer<'_> {
             .map_err(|e| e.to_string())?
             .map(Result::unwrap)
             .collect();
+        if let Some(meanwhile) = self.after_read.take() {
+            meanwhile(self.relay);
+        }
         Ok(rows)
     }
     async fn cursor(&self) -> Option<super::envelope_repair::RepairCursor> {

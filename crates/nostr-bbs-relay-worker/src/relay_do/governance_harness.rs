@@ -29,7 +29,7 @@ use super::receipts::{
     PROJECTION_CASE_SQL, PROJECTION_DECISION_SQL, PROJECTION_RECEIPT_SQL, SUPERSESSION_CASE_SQL,
     SUPERSESSION_DECISION_SQL, SUPERSESSION_MARK_SQL,
 };
-use super::storage::{Stored, ADDRESSABLE_INSERT_SQL};
+use super::storage::Stored;
 use super::supersession_gate::{
     AdmittedSupersession, SupersessionIo, SUPERSESSION_CLAIM_SQL, SUPERSESSION_RELEASE_SQL,
     WITHDRAW_RESPONSE_SQL,
@@ -559,7 +559,7 @@ impl GovernanceIo for Relay {
         let landed = self
             .conn
             .execute(
-                ADDRESSABLE_INSERT_SQL,
+                super::storage::addressable_insert_sql(e.kind),
                 params![
                     e.id,
                     e.pubkey,

@@ -7,6 +7,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Content a moderator removed cannot come back or get stuck (KF-67, KF-69), `nostr-bbs-relay-worker`,
+  `nostr-bbs-forum-client`. No schema change.**
+  - Fix: a kind-31403 whose decision row records a removal is refused by the store itself, so a delivery or an envelope
+    repair already under way cannot store it again. A second "delete" of a removed decision deletes a copy that was stored.
+  - Fix: a decision removed between its projection and its store is not undone; it stands, with its removal record.
+  - Behaviour change: a report "delete" whose DELETE failed answers `503` with `deleteError` and leaves the report pending;
+    it answered `200` and closed the report. For a kanban approval with no decision row, the attestation is written with the
+    DELETE or neither is.
+  - The admin reports page no longer says "No pending reports" when the list could not be loaded, loads 200 reports rather
+    than 50, and says when there may be more.
 - **A moderator's removal stays removed, and the report route says what it did (independent review of
   21 December 2026), `nostr-bbs-relay-worker`, `nostr-bbs-core`, `nostr-bbs-forum-client`. No schema change.**
   - Behaviour change: a 31403 whose decision row records a moderator's removal is refused at ingest, before storage,

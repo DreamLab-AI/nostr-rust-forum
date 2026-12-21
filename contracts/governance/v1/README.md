@@ -123,8 +123,9 @@ New refusal and route answers, with their reason strings:
 - `blocked: decision_removed_by_moderation` (`OK false`, event not stored): a kind-31403 whose id is a decision a
   moderator removed. Read from the relay's decision record, so it holds after a database reset empties the tombstones
   and for a removed decision whose envelope was never stored. Vectors: `removed-decision-vectors.json`.
-- `POST /api/reports/resolve` with `"resolution": "delete"` answers `409` with `"error": "nothing_removed"` when it
-  removed nothing (the report stays pending), and `200` with `"alreadyRemoved": true` when an earlier removal already
+- `POST /api/reports/resolve` with `"resolution": "delete"` answers `409` with `"error": "nothing_removed"` when the
+  target is governance evidence and it removed nothing (the report stays pending; for any other event it answers `200`
+  with `"removed": null`), `503` when the removal did not run (the report stays pending), and `200` with `"alreadyRemoved": true` when an earlier removal already
   removed the decision (nothing changes; the first removal's record and attestation stand; the report is resolved).
 - A kanban approval decision from before kanban approvals joined their case (no decision record) that admitted a card
   move is removed with the same attestation as a decision in force; the relay deletes and tombstones it, and keeps the

@@ -101,13 +101,19 @@ pub(crate) const RECEIPT_STAGE_SQL: &str =
 /// case open, so a second decision could be projected and stored on it
 /// (the double-failure case). An undo is conditional on the
 /// thing it undoes not having taken effect.
+///
+/// Nor is a decision undone whose content a moderator removed before it could
+/// be stored: it stands as the case's outcome, and its row is the only record
+/// of the removal.
 pub(crate) const DECISION_UNDO_RECEIPT_SQL: &str = "DELETE FROM governance_receipts \
      WHERE event_id = ?1 AND stage = 'projection-committed' AND decision_id = ?3 \
      AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?1) \
      AND EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?4) \
      AND (SELECT decision_id FROM broker_decisions WHERE case_id = ?2 \
           ORDER BY decided_at DESC, decision_id DESC LIMIT 1) = ?3 \
-     AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?3 AND superseded_by IS NULL)";
+     AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?3 AND superseded_by IS NULL \
+         AND json_extract(CASE WHEN json_valid(signed_event) THEN signed_event ELSE '{}' END, \
+                          '$.removed') IS NULL)";
 
 /// Then the case's previous state, only if the receipt went. Binds `?1`
 /// state, `?2` assigned_to, `?3` updated_at, `?4` case id.
@@ -351,7 +357,7 @@ pub(crate) struct FreshDecision {
 }
 
 impl FreshDecision {
-    fn undo(&self) -> Undo {
+    pub(super) fn undo(&self) -> Undo {
         Undo::Decision {
             event_id: self.commit.event_id.clone(),
             case_id: self.commit.case_id.clone(),
@@ -536,6 +542,12 @@ pub(crate) async fn store<I: GovernanceIo + ?Sized>(
         _ => None,
     };
     if !stored.is_saved() {
+        // A moderator removed it between the checks and the store, and the
+        // store refused it. The projection stands (as does the undo's guard).
+        let removed = nostr_bbs_core::moderation_events::DECISION_REMOVED_BY_MODERATION;
+        if removed_decision_refusal(io, event).await == Err(removed.to_string()) {
+            return Err(removed.to_string());
+        }
         if let Some(fresh) = fresh {
             // An undo its guards refuse (something has since built on the
             // decision) leaves the projection; sending the same signed event
