@@ -13,6 +13,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   `recipient_keys.proof` (so `0013` applies after it), `ensure_schema` adds `agent_registry.panel_address` after it creates
   `agent_registry`, and creates `idx_broker_cases_stale_after`. Operator procedure:
   [`docs/runbooks/applying-pending-relay-schema-changes.md`](docs/runbooks/applying-pending-relay-schema-changes.md).
+- **`nostr-bbs-core`:** `contracts/nip59/v1/` is a vendorable NIP-59 unwrap conformance corpus (13 gift wraps, one per
+  link of the trust chain: wrap kind and signature, wrap decrypt, seal kind, signature and decrypt, rumor kind, and the
+  rumor's author bound to the seal's signer), generated deterministically and checked against `unwrap_gift_kind` by
+  `tests/nip59_conformance.rs`. Test and data only; no code change.
 
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 
