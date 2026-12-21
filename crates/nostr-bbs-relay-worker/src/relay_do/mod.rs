@@ -39,7 +39,7 @@ mod governance_deletion;
 #[cfg(test)]
 mod governance_evidence_tests;
 #[cfg(test)]
-mod governance_harness;
+pub(crate) mod governance_harness;
 mod kanban_gate;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
 mod mod_cache;

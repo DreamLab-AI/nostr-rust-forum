@@ -8,8 +8,13 @@
 -- signed event (NIP-01 JSON: id, pubkey, created_at, kind, tags, content, sig)
 -- into the row when it projects a first-order decision or a supersession, and
 -- the auth worker's GET /api/governance/decisions serves it as signed_event.
--- NULL on every row written before this change; those rows cannot be filled in
--- from the rows alone.
+-- NULL on every row written before this change. (Corrected 2026-12-21, review
+-- r13 R13-7: such a row CAN be filled in while its envelope is still stored,
+-- since its decision id is "dec-" and the first 16 hex characters of the
+-- 31403's id. The relay does so itself, verifying each event's id and
+-- signature first, as a bounded, resumable one-time job run by ensure_schema
+-- and the cron: src/signed_event_backfill.rs. A row whose envelope the relay
+-- no longer stores stays NULL.)
 --
 -- Not idempotent on its own (SQLite has no ADD COLUMN IF NOT EXISTS). The
 -- relay's ensure_schema issues the same statement on every schema pass and

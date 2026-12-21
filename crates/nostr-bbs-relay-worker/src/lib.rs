@@ -59,6 +59,7 @@ mod profiles;
 mod push;
 mod recipient_keys;
 mod relay_do;
+mod signed_event_backfill;
 mod triage;
 mod trust;
 mod trust_sweep;
@@ -1829,6 +1830,10 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> Vec<String> {
     }
     backfill_tombstones_once(&db).await;
     rekey_plain_addresses_once(&db).await;
+    // R13-7: fill `broker_decisions.signed_event` for rows written before
+    // migration 0021, from the envelopes still stored (verified; bounded and
+    // resumable; the cron continues it until done).
+    signed_event_backfill::backfill_signed_events_once(&db).await;
     failed
 }
 
@@ -2349,6 +2354,11 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         }
         Err(e) => console_error!("retention sweep failed: {e}"),
     }
+
+    // R13-7: continue the one-time `signed_event` backfill until it is done
+    // (a no-op read of one `settings` row afterwards), before the repair,
+    // which restores only rows that keep a signed event.
+    signed_event_backfill::backfill_signed_events_once(&db).await;
 
     // R13-4: a decision in force whose envelope is not stored is restored from
     // its decision row and broadcast, inside the Durable Object so that
