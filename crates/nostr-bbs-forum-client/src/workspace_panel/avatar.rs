@@ -1,4 +1,4 @@
-//! Decorative companion. Its only panel input is attachment status.
+//! Decorative companion. Only attachment and local voice state reach the artwork.
 //! A replay is an explicit local gesture and never inferred from a session.
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
@@ -16,7 +16,10 @@ extern "C" {
 }
 
 #[component]
-pub(super) fn Avatar(live: Signal<bool>) -> impl IntoView {
+pub(super) fn Avatar(
+    live: Signal<bool>,
+    pose: RwSignal<crate::stratum::terminal::VoicePose>,
+) -> impl IntoView {
     let capybara = RwSignal::new(false);
     let replay = RwSignal::new(0u32);
     let canvas = NodeRef::<leptos::html::Canvas>::new();
@@ -40,7 +43,7 @@ pub(super) fn Avatar(live: Signal<bool>) -> impl IntoView {
 
     let button = "padding:.45rem .8rem;min-height:44px;border-radius:2rem;border:1px solid currentColor;font-size:.875rem";
     view! {
-        <div class="stratum-avatar" style="display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:.75rem">
+        <div class="stratum-avatar" data-voice=move||pose.get().as_str() style="display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:.75rem">
             <div aria-hidden="true" style="width:min(100%,clamp(104px,22vh,240px));aspect-ratio:1;position:relative;border-radius:50%;overflow:hidden;background:#081625;color:#fbbf24">
                 <svg viewBox="0 0 100 100" style="width:100%;height:100%">
                     <Show when=move || capybara.get() fallback=move || view! {

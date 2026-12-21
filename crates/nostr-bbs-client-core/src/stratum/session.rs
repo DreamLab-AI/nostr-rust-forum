@@ -48,6 +48,9 @@ pub struct SessionAttachTicket {
     /// Whether an existing worker container was reused.
     #[serde(default)]
     pub reused: Option<bool>,
+    /// The gate advertised speech for this member at attach time. Requests still require authorization.
+    #[serde(default)]
+    pub voice: bool,
 }
 
 /// Text-frame control message sent from client to server over the WebSocket.
@@ -203,6 +206,20 @@ pub async fn probe_node_reachability(node: &MeshNode) -> (bool, Option<u32>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_requires_positive_attach_capability() {
+        let mut body = serde_json::json!({"ticket":"t","slot":"a","session":"main","expires_at":1});
+        let advertised = |v: &serde_json::Value| {
+            serde_json::from_value::<super::SessionAttachTicket>(v.clone())
+                .unwrap()
+                .voice
+        };
+        assert!(!advertised(&body));
+        body["voice"] = false.into();
+        assert!(!advertised(&body));
+        body["voice"] = true.into();
+        assert!(advertised(&body));
+    }
     #[test]
     fn distinguish_session_origin_from_signing_and_availability() {
         use super::super::Failure;

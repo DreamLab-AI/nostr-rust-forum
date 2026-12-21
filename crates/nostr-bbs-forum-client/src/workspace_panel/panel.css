@@ -74,3 +74,10 @@
 .workspace-tabs [role=status] {position:sticky;left:0;background:#101e30;padding:.5rem;max-width:32%;overflow:hidden;text-overflow:ellipsis;flex:none}
 .workspace-tabs small {display:block;font-size:.7rem;opacity:.88}
 .workspace-tabs button {line-height:1.25;padding:.3rem .65rem;border-radius:.4rem}
+
+.workspace-voice {flex:none;min-width:0;max-height:30dvh;overflow:auto;padding-inline:.9rem}
+.workspace-voice:has(button) {padding-top:.4rem}
+.workspace-panel:has(.workspace-voice button){overflow:auto}
+.stratum-avatar[data-voice=listening]>div:first-child{outline:3px solid #fd987c;outline-offset:-3px}
+.stratum-avatar[data-voice=thinking]>div:first-child{outline:3px dashed #fbbf24;outline-offset:-3px}
+.stratum-avatar[data-voice=speaking]>div:first-child{outline:3px solid #5eead4;outline-offset:-3px}
