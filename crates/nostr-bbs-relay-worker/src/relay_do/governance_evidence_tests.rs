@@ -94,6 +94,9 @@ impl GovernanceIo for Faulty<'_> {
     async fn note_refusal(&self, event_id: &str, reason: &str) {
         GovernanceIo::note_refusal(self.relay, event_id, reason).await
     }
+    async fn decision_delegate(&self, decision_id: &str) -> Option<String> {
+        GovernanceIo::decision_delegate(self.relay, decision_id).await
+    }
     async fn record_delegation(
         &self,
         case_id: &str,
@@ -588,4 +591,271 @@ fn r13_3_the_read_time_expiry_filter_keeps_a_governance_event_that_has_taken_eff
     assert!(!hidden_at_read(&decision, NOW - 2, false));
     let note = expiring(OTHER_ADMIN, 1, 10, vec![], "a note");
     assert!(hidden_at_read(&note, NOW, false));
+}
+
+// ── R13-4: a projection with no stored envelope ─────────────────────────────
+
+/// An isolate lost between the projection batch and the store: the decision
+/// is in force (row, receipt `projection-committed`, case decided) and its
+/// envelope was never stored.
+fn orphan() -> (Relay, NostrEvent) {
+    let (relay, request) = Relay::with_case("open", None);
+    let decision = decide(DECIDER, 100, &request, APPROVE);
+    let admitted = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    assert!(block_on(decision_gate::claim(&relay, &decision, &admitted)).unwrap());
+    assert_eq!(relay.state(), "decided");
+    assert!(!relay.stored(&decision.id));
+    (relay, decision)
+}
+
+fn kind5(secret: [u8; 32], tags: Vec<Vec<String>>) -> NostrEvent {
+    sign(secret, 5, 1_000, tags, "")
+}
+
+/// R13-4: the KF-44 gate looked the id up in `events`, so a kind-5 naming an
+/// orphan by id or by address was admitted; it tombstoned the id, after which
+/// "resend fixes it" could never work. "Has a decision row" is the test.
+#[test]
+fn r13_4_an_orphan_projection_is_protected_by_id_and_by_address() {
+    let (relay, decision) = orphan();
+    let gate = super::governance_deletion::tests::gate;
+    let by_id = kind5(DECIDER, vec![tag(&["e", &decision.id])]);
+    assert_eq!(
+        gate(&relay.conn, &by_id),
+        Some(governance::GOVERNANCE_EVENT_PROTECTED)
+    );
+    let by_address = kind5(
+        DECIDER,
+        vec![tag(&["a", &format!("31403:{}:{CASE}", decision.pubkey)])],
+    );
+    assert_eq!(
+        gate(&relay.conn, &by_address),
+        Some(governance::GOVERNANCE_EVENT_PROTECTED)
+    );
+    // The request its case holds, were it lost, is protected too.
+    let request_id: String = relay
+        .conn
+        .query_row(
+            "SELECT nostr_event_id FROM broker_cases WHERE id = ?1",
+            [CASE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&request_id])
+        .unwrap();
+    let by_id = kind5(AGENT, vec![tag(&["e", &request_id])]);
+    assert_eq!(
+        gate(&relay.conn, &by_id),
+        Some(governance::GOVERNANCE_EVENT_PROTECTED)
+    );
+    let by_address = kind5(
+        AGENT,
+        vec![tag(&["a", &format!("31402:{}:{CASE}", pubkey(AGENT))])],
+    );
+    assert_eq!(
+        gate(&relay.conn, &by_address),
+        Some(governance::GOVERNANCE_EVENT_PROTECTED)
+    );
+    // Neighbours: an unrelated unknown id, and another case's address, pass.
+    let stray = kind5(DECIDER, vec![tag(&["e", &"7".repeat(64)])]);
+    assert_eq!(gate(&relay.conn, &stray), None);
+    let other = kind5(
+        DECIDER,
+        vec![tag(&[
+            "a",
+            &format!("31403:{}:another-case", decision.pubkey),
+        ])],
+    );
+    assert_eq!(gate(&relay.conn, &other), None);
+}
+
+/// R13-4: a delegation was recorded only for a fresh admission, so an isolate
+/// lost after the store left the case `delegated` with no delegation row, and
+/// the resend (a repeat) recorded nothing.
+#[test]
+fn r13_4_a_delegation_is_recorded_when_its_decision_is_resent() {
+    let (relay, request) = Relay::with_case("open", None);
+    let delegate = "d".repeat(64);
+    let decision = decide(
+        DECIDER,
+        100,
+        &request,
+        &format!(
+            r#"{{"action":"delegate","delegate_to":"{delegate}","reasoning":"over to the reviewer"}}"#
+        ),
+    );
+    let admitted = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    assert!(block_on(decision_gate::claim(&relay, &decision, &admitted)).unwrap());
+    // Stored, and the isolate is lost before the delegation is recorded.
+    block_on(GovernanceIo::store_event(&relay, &decision));
+    let delegations = |relay: &Relay| -> i64 {
+        relay
+            .conn
+            .query_row(
+                "SELECT count(*) FROM case_delegations WHERE case_id = ?1",
+                [CASE],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(delegations(&relay), 0);
+    // The publisher resends the same signed event.
+    let again = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    block_on(decision_gate::project_and_store(&relay, &decision, &again)).unwrap();
+    assert_eq!(delegations(&relay), 1, "the resend recorded no delegation");
+    // A second resend changes nothing.
+    block_on(decision_gate::project_and_store(&relay, &decision, &again)).unwrap();
+    assert_eq!(delegations(&relay), 1);
+}
+
+/// The repair pass over the harness, recording what it broadcasts.
+struct Repairer<'a> {
+    relay: &'a Relay,
+    announced: std::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> Repairer<'a> {
+    fn new(relay: &'a Relay) -> Self {
+        Self {
+            relay,
+            announced: Default::default(),
+        }
+    }
+    fn run(&self, now: u64) -> super::envelope_repair::RepairReport {
+        block_on(super::envelope_repair::repair_envelopes(self, now)).unwrap()
+    }
+}
+
+#[async_trait(?Send)]
+impl super::envelope_repair::RepairIo for Repairer<'_> {
+    async fn orphaned(
+        &self,
+        accepted_before: u64,
+        limit: u32,
+    ) -> Result<Vec<super::envelope_repair::OrphanRow>, String> {
+        let mut st = self
+            .relay
+            .conn
+            .prepare(super::envelope_repair::ORPHANED_DECISIONS_SQL)
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![accepted_before as i64, limit as i64], |r| {
+                Ok(super::envelope_repair::OrphanRow {
+                    decision_id: r.get(0)?,
+                    case_id: r.get(1)?,
+                    signed_event: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .map(Result::unwrap)
+            .collect();
+        Ok(rows)
+    }
+    async fn restore(&self, event: &NostrEvent) -> Stored {
+        GovernanceIo::store_event(self.relay, event).await
+    }
+    async fn announce(&self, event: &NostrEvent) {
+        self.announced.borrow_mut().push(event.id.clone());
+    }
+}
+
+/// R13-4: an orphan is restored from its decision row and broadcast once; a
+/// projection younger than a minute is left to its own delivery.
+#[test]
+fn r13_4_the_repair_pass_restores_an_orphan_and_broadcasts_it_once() {
+    let (relay, decision) = orphan();
+    let repair = Repairer::new(&relay);
+    // The harness stamps `accepted_at = 1`: at 30 the projection is too young.
+    assert_eq!(repair.run(30).scanned, 0);
+    assert!(!relay.stored(&decision.id));
+    let report = repair.run(10_000);
+    assert_eq!((report.scanned, report.restored), (1, 1));
+    assert!(relay.stored(&decision.id));
+    assert_eq!(*repair.announced.borrow(), vec![decision.id.clone()]);
+    // Nothing left to do, nothing announced again.
+    assert_eq!(repair.run(10_000), Default::default());
+    assert_eq!(repair.announced.borrow().len(), 1);
+    // A resend of the same event is now a repeat, acknowledged.
+    let again = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    assert!(block_on(decision_gate::project_and_store(&relay, &decision, &again)).is_ok());
+}
+
+/// The repair never restores an envelope its signer replaced by design, and
+/// never one that does not verify.
+#[test]
+fn r13_4_the_repair_pass_skips_replacement_by_design_and_tampered_rows() {
+    let (relay, _, decision) = decided();
+    // The signer supersedes their own decision: the store prunes the older
+    // envelope at the same address, by design; the row keeps it.
+    let successor = supersession(DECIDER, 200, &decision);
+    let admitted = block_on(supersession_gate::admit(&relay, &successor))
+        .unwrap()
+        .unwrap();
+    block_on(supersession_gate::store_and_project(
+        &relay, &successor, &admitted,
+    ))
+    .unwrap();
+    assert!(!relay.stored(&decision.id));
+    let repair = Repairer::new(&relay);
+    assert_eq!(
+        repair.run(10_000).scanned,
+        0,
+        "a replaced envelope came back"
+    );
+    // A row whose kept event was tampered with is counted, not stored.
+    relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&successor.id])
+        .unwrap();
+    relay
+        .conn
+        .execute(
+            "UPDATE broker_decisions SET signed_event = json_set(signed_event, '$.content', 'forged') \
+             WHERE decision_id = ?1",
+            [super::nip_handlers::decision_id_for_event(&successor.id)],
+        )
+        .unwrap();
+    let report = repair.run(10_000);
+    assert_eq!(report.unverifiable, 1);
+    assert!(!relay.stored(&successor.id));
+    // The older decision is restorable now that no newer one is stored: the
+    // run restores it (it is evidence of the chain).
+    assert!(relay.stored(&decision.id));
+}
+
+/// R13-7's scenario: a same-signer supersession prunes its target's envelope;
+/// if its projection then fails, the withdraw leaves no 31403 by that signer
+/// on the case. The target's row keeps the signed event and the repair
+/// restores it.
+#[test]
+fn r13_7_a_same_signer_supersession_whose_projection_failed_leaves_the_target_restorable() {
+    let (relay, _, decision) = decided();
+    let successor = supersession(DECIDER, 200, &decision);
+    let admitted = block_on(supersession_gate::admit(&relay, &successor))
+        .unwrap()
+        .unwrap();
+    relay.fail_next_projection.set(true);
+    assert!(block_on(supersession_gate::store_and_project(
+        &relay, &successor, &admitted
+    ))
+    .is_err());
+    assert!(!relay.stored(&successor.id));
+    assert!(
+        !relay.stored(&decision.id),
+        "the prune took the target's envelope"
+    );
+    let repair = Repairer::new(&relay);
+    assert_eq!(repair.run(10_000).restored, 1);
+    assert!(relay.stored(&decision.id));
+    assert_eq!(relay.state(), "decided");
 }

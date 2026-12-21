@@ -550,6 +550,17 @@ impl GovernanceIo for Relay {
             .unwrap();
     }
 
+    async fn decision_delegate(&self, decision_id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                super::decision_gate::DECISION_DELEGATE_SQL,
+                [decision_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
     async fn record_delegation(
         &self,
         case_id: &str,

@@ -2244,6 +2244,28 @@ pub(crate) async fn tombstone_before_delete(
     all_ran
 }
 
+/// Ask the relay's Durable Object to run one envelope repair (R13-4).
+async fn repair_envelopes_via_relay(env: &Env) -> Result<()> {
+    let stub = env.durable_object("RELAY")?.get_by_name("main")?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    let req = Request::new_with_init(
+        &format!(
+            "https://relay.internal{}",
+            relay_do::envelope_repair::REPAIR_PATH
+        ),
+        &init,
+    )?;
+    let resp = stub.fetch_with_request(req).await?;
+    if resp.status_code() >= 400 {
+        return Err(Error::RustError(format!(
+            "envelope repair answered {}",
+            resp.status_code()
+        )));
+    }
+    Ok(())
+}
+
 /// Check whether the request's Accept header includes `application/nostr+json`.
 fn accepts_nostr_json(req: &Request) -> bool {
     req.headers()
@@ -2326,6 +2348,14 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             }
         }
         Err(e) => console_error!("retention sweep failed: {e}"),
+    }
+
+    // R13-4: a decision in force whose envelope is not stored is restored from
+    // its decision row and broadcast, inside the Durable Object so that
+    // connected subscribers receive it. Bounded per tick; a failure is logged.
+    match repair_envelopes_via_relay(&env).await {
+        Ok(()) => {}
+        Err(e) => console_error!("envelope repair request failed: {e}"),
     }
 
     // FR4.3: a case nobody got to must age visibly rather than sit quietly

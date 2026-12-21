@@ -39,24 +39,55 @@ use wasm_bindgen::JsValue;
 
 use super::NostrRelayDO;
 
-/// A projected 31402/31403 among the ids a kind-5 names by `e`. Binds `?1` a
-/// JSON array of the ids. Ids are matched exactly, as the deletion is.
+/// A governance event that has taken effect among the ids a kind-5 names by
+/// `e`. Binds `?1` a JSON array of the ids. Ids are matched exactly, as the
+/// deletion is.
+///
+/// Stored or not (review r13, R13-4): "has a projection" is the test, not "is
+/// in the event store". A decision whose envelope was never stored (an isolate
+/// lost between the projection and the store) is protected by its decision
+/// row, which keeps the signed event (`signed_event`, whose `id` must be the
+/// named id); a request by the case that holds it; an appeal by its projected
+/// receipt. Before, an id absent from `events` passed, and the kind-5's
+/// tombstone then refused the very resend that would have repaired it.
 pub(crate) const PROTECTED_BY_ID_SQL: &str = concat!(
-    "SELECT e.id FROM events e \
-     WHERE e.id IN (SELECT value FROM json_each(?1)) \
-       AND e.kind IN (31402, 31403) AND ",
-    governance_projected!(),
-    " LIMIT 1"
+    "SELECT j.value AS id FROM json_each(?1) j \
+     WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = j.value AND ",
+    governance_taken_effect!(),
+    ") \
+     OR EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = j.value) \
+     OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = j.value \
+                AND r.kind IN (31402, 31403) AND r.projected_at IS NOT NULL) \
+     OR EXISTS (SELECT 1 FROM broker_decisions d \
+                WHERE d.decision_id = 'dec-' || substr(j.value, 1, 16) \
+                  AND json_valid(d.signed_event) AND json_extract(d.signed_event, '$.id') = j.value) \
+     LIMIT 1"
 );
 
-/// A projected version at a 31402/31403 address a kind-5 names by `a`, among
-/// the versions the deletion would remove. Binds `?1` kind, `?2` author, `?3`
-/// `d`, `?4` the deletion's `created_at`.
+/// A governance event that has taken effect at a 31402/31403 address a kind-5
+/// names by `a`, among the versions the deletion would remove (those created
+/// up to its `created_at`). Binds `?1` kind, `?2` author, `?3` `d`, `?4` the
+/// deletion's `created_at`.
+///
+/// A stored version is judged by its own `created_at`. One that is not stored
+/// (R13-4) is found by its projection: for 31403, a decision row by the author
+/// on the case `d` names (`decided_at` is the event's `created_at`); for 31402,
+/// the case `d` names, opened by the author, holding a request the relay does
+/// not store (its time is unknown, so the address is protected). An admitted
+/// appeal that is not stored is protected by id only: its own `d` is recorded
+/// nowhere but in the event.
 pub(crate) const PROTECTED_AT_ADDRESS_SQL: &str = concat!(
-    "SELECT e.id FROM events e \
-     WHERE e.kind = ?1 AND e.pubkey = ?2 AND e.d_tag = ?3 AND e.created_at <= ?4 AND ",
+    "SELECT 1 AS hit WHERE EXISTS (SELECT 1 FROM events e \
+       WHERE e.kind = ?1 AND e.pubkey = ?2 AND e.d_tag = ?3 AND e.created_at <= ?4 AND ",
     governance_projected!(),
-    " LIMIT 1"
+    ") \
+     OR (?1 = 31403 AND EXISTS (SELECT 1 FROM broker_decisions d \
+           WHERE d.case_id = ?3 AND d.broker_pubkey = ?2 AND d.decided_at <= ?4 \
+             AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = 31403 AND x.pubkey = ?2 \
+                             AND x.d_tag = ?3 AND substr(x.id, 1, 16) = substr(d.decision_id, 5)))) \
+     OR (?1 = 31402 AND EXISTS (SELECT 1 FROM broker_cases c \
+           WHERE c.id = ?3 AND c.created_by = ?2 AND c.nostr_event_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM events x WHERE x.id = c.nostr_event_id)))"
 );
 
 /// The governance events that have taken effect among the ids in `?1` (a
@@ -174,7 +205,7 @@ impl NostrRelayDO {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::relay_do::governance_harness::{
         block_on, decide, pubkey, sign, tag, Relay, AGENT, CASE, DECIDER,
@@ -186,7 +217,7 @@ mod tests {
     const MEMBER: [u8; 32] = [0x51; 32];
 
     /// The gate over SQLite: the same statements, answered in the same order.
-    fn gate(conn: &Connection, deletion: &NostrEvent) -> Option<&'static str> {
+    pub(crate) fn gate(conn: &Connection, deletion: &NostrEvent) -> Option<&'static str> {
         if let Some(reason) = nostr_bbs_core::coordinate::deletion_target_refusal(deletion) {
             return Some(reason);
         }
@@ -209,7 +240,7 @@ mod tests {
                 conn.query_row(
                     PROTECTED_AT_ADDRESS_SQL,
                     params![kind as i64, author, d, deletion.created_at as i64],
-                    |r| r.get::<_, String>(0),
+                    |r| r.get::<_, i64>(0),
                 )
                 .optional()
                 .map(|r| r.is_some())

@@ -33,6 +33,7 @@ pub(crate) mod case_namespace;
 pub(crate) mod decision_binding;
 mod decision_evidence;
 pub(crate) mod decision_gate;
+pub(crate) mod envelope_repair;
 mod filter;
 mod governance_deletion;
 #[cfg(test)]
@@ -262,6 +263,15 @@ impl DurableObject for NostrRelayDO {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
+        // The cron's envelope repair (R13-4). The Worker forwards only
+        // WebSocket upgrades here, so a plain POST to this path can come only
+        // from its own `scheduled` handler.
+        if req.headers().get("Upgrade")?.as_deref() != Some("websocket")
+            && req.method() == Method::Post
+            && req.path() == envelope_repair::REPAIR_PATH
+        {
+            return self.handle_envelope_repair().await;
+        }
         if req.headers().get("Upgrade")?.as_deref() != Some("websocket") {
             return Response::error("Expected WebSocket", 426);
         }

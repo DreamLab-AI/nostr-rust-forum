@@ -1,0 +1,207 @@
+//! The decision row is the durable record; the event store is repaired from it.
+//!
+//! A first-order 31403 is projected before it is stored (KF-42), and a
+//! supersession is stored, projected and, if the projection did not commit,
+//! withdrawn (KF-41). Between those steps a decision can come to be in force
+//! with no stored envelope: an isolate lost after the projection batch, a store
+//! that failed and whose undo was refused by its guards, a same-signer
+//! supersession that pruned its target's envelope and was then withdrawn, or an
+//! operator act that removed `events` rows (the database reset). Subscribers
+//! never saw such a decision, and before this change only the publisher's
+//! resend of the very same signed event could repair it (review r13, R13-4).
+//!
+//! Every decision row since migration `0021` (and every older row the one-time
+//! backfill could fill: see `lib.rs` `backfill_signed_events_once`) keeps the
+//! full signed event in `broker_decisions.signed_event`. This pass finds rows
+//! whose signed event is not in `events`, verifies each (its id recomputed and
+//! its signature checked, its kind, `d` and decision id matching the row),
+//! stores it, and broadcasts it once, when the store inserted it. It runs from
+//! the cron (bounded: [`REPAIR_BATCH`] rows a tick) inside the relay's Durable
+//! Object, so the broadcast reaches connected subscribers.
+//!
+//! What it never restores:
+//! - a row whose envelope was removed by a moderator for its content (the row
+//!   keeps a redacted record with no `content`, see `moderation.rs`);
+//! - an envelope its signer has replaced by design: a newer 31403 by the same
+//!   signer on the case is stored, so the older one stays in the row only;
+//! - a decision projected under a minute ago ([`REPAIR_MIN_AGE_SECS`]): its own
+//!   delivery may still be between the projection and the store;
+//! - a row whose signed event does not verify (logged and counted; it is the
+//!   operator's to look at).
+//!
+//! A NIP-09 tombstone for the id or the address does not stop the repair: since
+//! KF-44 a kind-5 cannot name an event in force, and a tombstone recorded
+//! before it would otherwise keep evidence of a decision in force off the relay.
+
+use async_trait::async_trait;
+use nostr_bbs_core::event::{verify_event, NostrEvent};
+use nostr_bbs_core::governance;
+use wasm_bindgen::JsValue;
+
+use super::broadcast::EventTreatment;
+use super::storage::Stored;
+use super::NostrRelayDO;
+
+/// Rows examined per run.
+pub(crate) const REPAIR_BATCH: u32 = 25;
+
+/// A projection younger than this (by its receipt's `accepted_at`, the relay's
+/// own clock) is left to the delivery that made it.
+pub(crate) const REPAIR_MIN_AGE_SECS: u64 = 60;
+
+/// Decision rows whose full signed event is kept but not stored, newest first,
+/// skipping redacted rows (no `content`), rows whose signer's newer 31403 on
+/// the case is stored (replacement by design) and projections accepted after
+/// `?1`. Binds `?1` the age cut-off, `?2` the batch size.
+pub(crate) const ORPHANED_DECISIONS_SQL: &str = "SELECT d.decision_id AS decision_id, \
+       d.case_id AS case_id, d.signed_event AS signed_event \
+     FROM broker_decisions d \
+     WHERE json_valid(d.signed_event) \
+       AND json_type(d.signed_event, '$.content') = 'text' \
+       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = json_extract(d.signed_event, '$.id')) \
+       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 31403 \
+             AND e.pubkey = json_extract(d.signed_event, '$.pubkey') AND e.d_tag = d.case_id \
+             AND (e.created_at > json_extract(d.signed_event, '$.created_at') \
+                  OR (e.created_at = json_extract(d.signed_event, '$.created_at') \
+                      AND e.id < json_extract(d.signed_event, '$.id')))) \
+       AND NOT EXISTS (SELECT 1 FROM governance_receipts r \
+             WHERE r.event_id = json_extract(d.signed_event, '$.id') AND r.accepted_at > ?1) \
+     ORDER BY d.decided_at DESC, d.decision_id DESC LIMIT ?2";
+
+/// One row [`ORPHANED_DECISIONS_SQL`] returns.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct OrphanRow {
+    pub(crate) decision_id: String,
+    pub(crate) case_id: String,
+    pub(crate) signed_event: String,
+}
+
+/// What one run did.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RepairReport {
+    /// Rows found without a stored envelope.
+    pub(crate) scanned: u32,
+    /// Envelopes stored (and broadcast) by this run.
+    pub(crate) restored: u32,
+    /// Rows whose signed event did not verify or did not match the row.
+    pub(crate) unverifiable: u32,
+    /// Their decision ids, for the operator's log.
+    pub(crate) unverifiable_ids: Vec<String>,
+    /// Envelopes the store refused or failed to write (retried next run).
+    pub(crate) not_stored: u32,
+}
+
+/// The signed event in `row`, if it verifies and matches the row.
+pub(crate) fn verified_envelope(row: &OrphanRow) -> Option<NostrEvent> {
+    let event: NostrEvent = serde_json::from_str(&row.signed_event).ok()?;
+    let matches = event.kind == governance::KIND_ACTION_RESPONSE
+        && governance::extract_d_tag(&event.tags) == Some(row.case_id.as_str())
+        && governance::decision_id_for_event(&event.id) == row.decision_id;
+    (matches && verify_event(&event)).then_some(event)
+}
+
+/// The reads and writes the repair needs, so the pass is one piece of code for
+/// the relay and its SQLite tests.
+#[async_trait(?Send)]
+pub(crate) trait RepairIo {
+    /// [`ORPHANED_DECISIONS_SQL`].
+    async fn orphaned(&self, accepted_before: u64, limit: u32) -> Result<Vec<OrphanRow>, String>;
+    /// Store the envelope as the addressable kind it is (insert, then prune
+    /// what it replaces).
+    async fn restore(&self, event: &NostrEvent) -> Stored;
+    /// Send a restored envelope to connected subscribers.
+    async fn announce(&self, event: &NostrEvent);
+}
+
+/// One bounded run at `now`.
+pub(crate) async fn repair_envelopes<I: RepairIo + ?Sized>(
+    io: &I,
+    now: u64,
+) -> Result<RepairReport, String> {
+    let rows = io
+        .orphaned(now.saturating_sub(REPAIR_MIN_AGE_SECS), REPAIR_BATCH)
+        .await?;
+    let mut report = RepairReport {
+        scanned: rows.len() as u32,
+        ..Default::default()
+    };
+    for row in &rows {
+        let Some(event) = verified_envelope(row) else {
+            report.unverifiable += 1;
+            report.unverifiable_ids.push(row.decision_id.clone());
+            continue;
+        };
+        match io.restore(&event).await {
+            Stored::New => {
+                report.restored += 1;
+                io.announce(&event).await;
+            }
+            // Another delivery stored it since the read: nothing to announce.
+            Stored::Known => {}
+            Stored::Failed => report.not_stored += 1,
+        }
+    }
+    Ok(report)
+}
+
+#[async_trait(?Send)]
+impl RepairIo for NostrRelayDO {
+    async fn orphaned(&self, accepted_before: u64, limit: u32) -> Result<Vec<OrphanRow>, String> {
+        let db = self.env.d1("DB").map_err(|e| e.to_string())?;
+        db.prepare(ORPHANED_DECISIONS_SQL)
+            .bind(&[
+                JsValue::from_f64(accepted_before as f64),
+                JsValue::from_f64(limit as f64),
+            ])
+            .map_err(|e| e.to_string())?
+            .all()
+            .await
+            .map_err(|e| e.to_string())?
+            .results::<OrphanRow>()
+            .map_err(|e| e.to_string())
+    }
+
+    async fn restore(&self, event: &NostrEvent) -> Stored {
+        self.save_event(event, EventTreatment::ParameterizedReplaceable)
+            .await
+    }
+
+    async fn announce(&self, event: &NostrEvent) {
+        self.broadcast_event(event).await;
+    }
+}
+
+impl NostrRelayDO {
+    /// The cron's request to the Durable Object: run one repair and answer
+    /// its report as JSON.
+    pub(crate) async fn handle_envelope_repair(&self) -> worker::Result<worker::Response> {
+        match repair_envelopes(self, crate::auth::js_now_secs()).await {
+            Ok(report) => {
+                for id in &report.unverifiable_ids {
+                    worker::console_error!(
+                        "envelope repair: decision {id} keeps a signed event that does not verify"
+                    );
+                }
+                if report.scanned > 0 {
+                    worker::console_log!(
+                        "envelope repair: scanned={} restored={} unverifiable={} not_stored={}",
+                        report.scanned,
+                        report.restored,
+                        report.unverifiable,
+                        report.not_stored
+                    );
+                }
+                worker::Response::from_json(&report)
+            }
+            Err(e) => {
+                worker::console_error!("envelope repair failed: {e}");
+                worker::Response::error(format!("envelope repair failed: {e}"), 500)
+            }
+        }
+    }
+}
+
+/// The path the cron posts to on the Durable Object. The Worker forwards only
+/// WebSocket upgrades to the Durable Object, so this is reachable only from
+/// the Worker's own `scheduled` handler.
+pub(crate) const REPAIR_PATH: &str = "/internal/governance/repair-envelopes";

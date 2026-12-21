@@ -73,6 +73,11 @@ pub(crate) const LATEST_DECISION_SQL: &str = "SELECT decision_id FROM broker_dec
 pub(crate) const DECISION_CASE_SQL: &str =
     "SELECT case_id FROM broker_decisions WHERE decision_id = ?1 LIMIT 1";
 
+/// The delegatee a projected `delegate` decision names. Binds `?1` decision id.
+pub(crate) const DECISION_DELEGATE_SQL: &str = "SELECT outcome_detail FROM broker_decisions \
+     WHERE decision_id = ?1 AND outcome = 'delegate' AND outcome_detail IS NOT NULL \
+     AND trim(outcome_detail) <> '' LIMIT 1";
+
 /// The receipt stage of a signed event. Binds `?1` event id.
 pub(crate) const RECEIPT_STAGE_SQL: &str =
     "SELECT stage FROM governance_receipts WHERE event_id = ?1 LIMIT 1";
@@ -266,6 +271,10 @@ pub(crate) trait GovernanceIo {
     async fn holds_event(&self, event_id: &str) -> Option<bool>;
     /// Record why a refused event's receipt did not commit (best effort).
     async fn note_refusal(&self, event_id: &str, reason: &str);
+    /// The delegatee of the projected `delegate` decision `decision_id`
+    /// ([`DECISION_DELEGATE_SQL`]); `None` for another outcome, or when the
+    /// database did not answer.
+    async fn decision_delegate(&self, decision_id: &str) -> Option<String>;
     /// Record an admin's `Delegate{to}` (FR6.2; best effort).
     async fn record_delegation(
         &self,
@@ -475,19 +484,38 @@ pub(crate) async fn store<I: GovernanceIo + ?Sized>(
         }
         return Err(SAVE_FAILED.to_string());
     }
-    if let Some(fresh) = fresh {
-        // FR6.2: only a delegation whose decision is projected AND stored
-        // opens the reviewer gate.
-        if let Some(delegate) = fresh.delegate_to.as_deref() {
-            io.record_delegation(
-                &fresh.commit.case_id,
+    // FR6.2: only a delegation whose decision is projected AND stored opens
+    // the reviewer gate. A delivery that did not project it (a resend of a
+    // decision projected before, perhaps by an isolate lost before it could
+    // record the delegation) reads the delegatee from the decision row:
+    // recording is an insert-or-ignore, so a repeat changes nothing (R13-4).
+    let (case_id, decision_id, delegate) = match fresh {
+        Some(fresh) => (
+            fresh.commit.case_id.clone(),
+            fresh.commit.decision_id.clone(),
+            fresh.delegate_to.clone(),
+        ),
+        None => {
+            let decision_id = super::nip_handlers::decision_id_for_event(&event.id);
+            let delegate = io.decision_delegate(&decision_id).await;
+            (
+                governance::extract_d_tag(&event.tags)
+                    .unwrap_or_default()
+                    .to_string(),
+                decision_id,
                 delegate,
-                &event.pubkey,
-                &fresh.commit.decision_id,
-                event.created_at,
             )
-            .await;
         }
+    };
+    if let Some(delegate) = delegate.as_deref() {
+        io.record_delegation(
+            &case_id,
+            delegate,
+            &event.pubkey,
+            &decision_id,
+            event.created_at,
+        )
+        .await;
     }
     Ok(stored)
 }
@@ -654,6 +682,22 @@ impl GovernanceIo for NostrRelayDO {
         {
             worker::console_warn!("governance receipt {event_id}: refusal not noted: {e}");
         }
+    }
+
+    async fn decision_delegate(&self, decision_id: &str) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            outcome_detail: String,
+        }
+        let db = self.env.d1("DB").ok()?;
+        db.prepare(DECISION_DELEGATE_SQL)
+            .bind(&[JsValue::from_str(decision_id)])
+            .ok()?
+            .first::<Row>(None)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.outcome_detail)
     }
 
     async fn record_delegation(
