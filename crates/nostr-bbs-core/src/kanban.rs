@@ -647,6 +647,17 @@ pub fn is_kanban_approval_d(d: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
+/// Whether `request` is a kanban approval request (31402 tagged `k=30302`)
+/// made before the `kanban-approval:` namespace ([`is_kanban_approval_d`]).
+/// The decision builders refuse such a request
+/// ([`KanbanError::RequestOutsideKanbanNamespace`]); a client shows it as
+/// needing to be asked again. The relay neither refuses nor rewrites the ones
+/// it already holds.
+pub fn kanban_request_predates_namespace(request: &NostrEvent) -> bool {
+    is_kanban_approval_request(request)
+        && !is_kanban_approval_d(crate::governance::extract_d_tag(&request.tags).unwrap_or(""))
+}
+
 /// Refusal reason: a kanban approval request (31402 tagged `k=30302`) whose
 /// `d` is not a kanban approval case id ([`is_kanban_approval_d`]).
 pub const KANBAN_REQUEST_OUTSIDE_NAMESPACE: &str = "blocked: kanban_request_outside_namespace";
@@ -2480,6 +2491,84 @@ mod tests {
         ];
         for (r, t) in all {
             assert_eq!(r.token(), t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod predates_namespace_tests {
+    use super::*;
+
+    fn req(kind: u64, tags: &[(&str, &str)]) -> NostrEvent {
+        NostrEvent {
+            id: "00".repeat(32),
+            pubkey: "ab".repeat(32),
+            created_at: 0,
+            kind,
+            tags: tags
+                .iter()
+                .map(|(k, v)| vec![k.to_string(), v.to_string()])
+                .collect(),
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_kanban_request_outside_the_namespace_predates_it() {
+        assert!(kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "3f2a"), ("k", "30302")]
+        )));
+        assert!(kanban_request_predates_namespace(&req(
+            31402,
+            &[("k", "30302")]
+        )));
+        assert!(kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "kanban-approval:"), ("k", "30302")]
+        )));
+        assert!(!kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "kanban-approval:3f2a"), ("k", "30302")]
+        )));
+        // Not kanban requests at all: governance requests and other kinds.
+        assert!(!kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "vc-elev-x")]
+        )));
+        assert!(!kanban_request_predates_namespace(&req(
+            31403,
+            &[("d", "3f2a"), ("k", "30302")]
+        )));
+    }
+
+    /// The card's notice and the builder agree: what the notice marks, the
+    /// builder refuses.
+    #[test]
+    fn the_builder_refuses_exactly_what_predates_the_namespace() {
+        let secret = crate::keys::SecretKey::from_bytes([0x09; 32]).unwrap();
+        let public = secret.public_key();
+        let signer = crate::PrfSigner::new(crate::keys::Keypair { secret, public });
+        for d in ["3f2a", "kanban-approval:", "kanban-approval:3f2a"] {
+            let r = req(31402, &[("d", d), ("k", "30302")]);
+            let built =
+                futures_lite_block_on(create_card_approval_response_signer(&signer, &r, true));
+            assert_eq!(
+                kanban_request_predates_namespace(&r),
+                matches!(built, Err(KanbanError::RequestOutsideKanbanNamespace)),
+                "{d}"
+            );
+        }
+    }
+
+    fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
         }
     }
 }

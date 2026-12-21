@@ -1,7 +1,8 @@
-# Governance case ownership
+# Governance case ownership: squatted case ids and legacy kanban requests
 
-Read-only checks for governance cases a live relay may still hold from before the kanban namespace rule (`cde42ae6`) and the case-holding refusal
-(review r3, 2026-12-21). Nothing here changes data. Every step that would change
+Read-only checks for two kinds of case a live relay may still hold from before the
+kanban namespace rule (`cde42ae6`) and the case-holding refusal (review r3,
+2026-12-21). Nothing here changes data. Every step that would change
 a case is a decision for the forum's owner, recorded before it is made.
 
 ## Background
@@ -49,8 +50,9 @@ What to do with each row:
 - `registry = inactive`: an agent that was registered when it opened the case.
   Normally nothing; the case and its decisions are genuine.
 - `registry = absent` and the id is one an agent needs (for example VisionClaw's
-  `vc-elev-<slug>` or `vc-decelev-<slug>`, whose publisher now logs a failed
-  publish with `case_held_by_another_request`): the case belongs to a member's
+  `vc-elev-<slug>` or `vc-decelev-<slug>`; its later request for that id is
+  refused with `case_held_by_another_request`, which a publisher must treat as a
+  failed publish): the case belongs to a member's
   request. Decisions on it bind to that request; the agent cannot take the id.
   Record the row (id, `createdBy`, `requestEventId`, state) and raise it with the
   owner. There is no in-band way to hand a case id to another author; editing or
@@ -59,3 +61,32 @@ What to do with each row:
 - `registry = absent` on any other id: report it; leave it.
 
 There is no automatic clean-up, by design.
+
+## 2. Legacy kanban approval requests without the `kanban-approval:` prefix
+
+Kanban approval requests made before the client wrote `d = kanban-approval:<random>`
+still exist as cases. The client's decision builder refuses to decide them
+(`KanbanError::RequestOutsideKanbanNamespace`). The board now says so on the
+card, with an "ask again" badge, the notice "This request predates the current
+format: ask again." and an "Ask again" button that raises a new request in the
+namespace (`nostr_bbs_core::kanban_request_predates_namespace`); Approve and
+Reject are not offered for it. The relay itself would still accept an older
+client's or a script's decision on one. Count them:
+
+```sql
+SELECT count(*) FROM broker_cases c
+JOIN events e ON e.id = c.nostr_event_id
+WHERE EXISTS (SELECT 1 FROM json_each(e.tags) t
+              WHERE json_extract(t.value, '$[0]') = 'k'
+                AND json_extract(t.value, '$[1]') = '30302')
+  AND substr(c.id, 1, 16) <> 'kanban-approval:';
+```
+
+A legacy kanban request whose `d` was a governance id also appears in section 1.
+A case whose request event is no longer stored is not counted (the join drops
+it); `SELECT count(*) FROM broker_cases WHERE nostr_event_id NOT IN (SELECT id
+FROM events)` shows how many such cases there are in total.
+
+What to do: nothing to the data. A member whose card shows the notice asks
+again from the card, which makes a request in the namespace. Whether to close
+the old cases is the owner's decision.

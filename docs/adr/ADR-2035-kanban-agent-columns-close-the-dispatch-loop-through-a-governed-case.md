@@ -80,3 +80,10 @@ binding gate then refused every decision on the agent's request (KF-39). The rel
 for every author: a kanban request must have a `kanban-approval:` `d`, and no other 31402 may use that prefix
 (`nostr_bbs_core::kanban_namespace_refusal`, vectors `contracts/governance/v1/request-namespace-vectors.json`). Header
 fields are unchanged; not deployed.
+
+**Note, 2026-12-21 (third review of `fix/estate-audit-2026-12-20`, suspected S4).** Kanban requests stored before the
+namespace still exist; the decision builders refuse them, and the relay does not. The board now marks such a pending card
+"ask again" (`nostr_bbs_core::kanban_request_predates_namespace`) and offers an "Ask again" button that raises a new
+request in the namespace, instead of Approve and Reject that could only fail. Nothing is done to the stored requests or
+their cases; whether to close them is the owner's decision. Count query: `docs/runbooks/governance-case-ownership.md`.
+Header fields are unchanged; not deployed.

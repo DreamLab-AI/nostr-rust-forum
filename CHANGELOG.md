@@ -7,6 +7,12 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-forum-client`, `nostr-bbs-core`:** a board card whose pending move rests on a kanban request made before the
+  `kanban-approval:` namespace now shows an "ask again" badge, the notice "This request predates the current format: ask
+  again." and an "Ask again" button that raises a new request, instead of Approve and Reject buttons that only failed
+  (the decision builder refuses such a request; review r3, suspected S4). Decided legacy requests can still be finalised.
+  `nostr_bbs_core::kanban_request_predates_namespace` is the shared test. Nothing changes for data the relay holds; the
+  runbook `docs/runbooks/governance-case-ownership.md` gives the count query.
 - **`nostr-bbs-relay-worker`:** an event whose projection needs a table the schema pass has not completed is refused
   before storage with `error: relay schema incomplete (<table>); retry later`, instead of being stored and acknowledged
   without its projection (review r3, suspected S3, confirmed for `broker_cases.stale_after`: the event insert ran and the

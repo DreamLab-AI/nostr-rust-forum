@@ -115,12 +115,12 @@ pub use kanban::{
     create_card_due_event_signer, create_card_signer, decision_request_link,
     deletion_reveals_approval_entry, entry_requires_approval, entry_requires_approval_at,
     evaluate_pending_move, fold_cards, is_kanban_approval_d, is_kanban_approval_request,
-    is_kanban_kind, kanban_namespace_refusal, parse_approval_decision, parse_coord,
-    ApprovalDecision, ApprovalFacts, ApprovalRefusal, ApprovedEntry, BoardColumn, CardInput,
-    DecisionFacts, KanbanBoard, KanbanCard, KanbanError, PendingMoveState, APPROVAL_COL_TAG,
-    COL_TAG, DUE_TAG, FUTURE_SKEW_SECS, KANBAN_APPROVAL_D_PREFIX, KANBAN_NAMESPACE_RESERVED,
-    KANBAN_REQUEST_OUTSIDE_NAMESPACE, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
-    PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
+    is_kanban_kind, kanban_namespace_refusal, kanban_request_predates_namespace,
+    parse_approval_decision, parse_coord, ApprovalDecision, ApprovalFacts, ApprovalRefusal,
+    ApprovedEntry, BoardColumn, CardInput, DecisionFacts, KanbanBoard, KanbanCard, KanbanError,
+    PendingMoveState, APPROVAL_COL_TAG, COL_TAG, DUE_TAG, FUTURE_SKEW_SECS,
+    KANBAN_APPROVAL_D_PREFIX, KANBAN_NAMESPACE_RESERVED, KANBAN_REQUEST_OUTSIDE_NAMESPACE,
+    KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD, PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
 };
 
 pub use moderation_events::{
