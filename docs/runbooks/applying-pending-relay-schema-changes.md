@@ -5,6 +5,8 @@
 > `dreamlab-ai-website` at its remote default branch, `origin/main` `46730393` (2026-12-20). Every command below is the form to
 > use, not a record of one that ran. The test that backs the claims about schema is
 > `crates/nostr-bbs-relay-worker/src/schema_replay_tests.rs`; it runs against in-memory SQLite, not D1.
+> Section 5 revised 2026-12-21 for the website's dispatch-only relay job (`workers-deploy.yml`, `deploy-relay`, on the
+> website branch `fix/estate-audit-2026-12-20`, commit `d5a69816`). That workflow has not been run either.
 
 For an operator at a shell with Cloudflare credentials for the account that holds the relay's D1 database. Placeholders are
 written `<LIKE_THIS>`; replace each before running. Nothing here needs the auth, pod or preview workers redeployed.
@@ -117,18 +119,38 @@ database was provisioned by the worker, not by `wrangler d1 migrations apply` (t
 
 ## 5. Deploy
 
-How this repository and the DreamLab overlay deploy. Read from `dreamlab-ai-website` `origin/main` `46730393`:
+How the DreamLab overlay deploys the relay, read from `dreamlab-ai-website` branch `fix/estate-audit-2026-12-20` (the change
+that adds the relay job, `d5a69816`, is on that branch and is not yet on its default branch; until it is merged, the relay has no workflow and
+the hand procedure at the end of this section is the only one):
 
-- `.github/workflows/workers-deploy.yml` ("Deploy Cloudflare Workers") runs on `workflow_dispatch` only; its push trigger was
-  removed. It deploys three workers, `dreamlab-auth-api-v2`, `dreamlab-pod-api-v2` and `dreamlab-link-preview-v2`, from the kit
-  at its `KIT_REF` pin.
-- **It does not deploy the relay.** Its header says the relay (`dreamlab-nostr-relay-v2`) is "operator-deployed by hand from
-  the container with a scoped token", and `forum-config/deploy/relay-worker.wrangler.toml` says the same. Both cite a
-  `RUNBOOK §9` that is not in that repository at `origin/main`; it was not read here.
-- The procedure the overlay's header gives: copy the overlay over the kit's relay `wrangler.toml` in the release worktree, then
-  `wrangler deploy`. The `wrangler.toml` carries `[build] command = "worker-build --release"`, so the deploy builds the worker.
+- `.github/workflows/workers-deploy.yml` ("Deploy Cloudflare Workers") runs on `workflow_dispatch` only, and a check in
+  `scripts/lib/config-mirrors.mjs` fails the website's CI if any other trigger is added. Its dispatch input `target` is
+  `workers` (the default: the auth, pod and preview workers), `relay` (the relay alone) or `all`.
+- The job `deploy-relay` runs only for `relay` or `all`, after the same pre-deploy gate as the other workers. It clones the kit at
+  the workflow's `KIT_REF`, copies `forum-config/deploy/relay-worker.wrangler.toml` over the kit's relay `wrangler.toml`, refuses
+  a placeholder binding id or a worker name other than `dreamlab-nostr-relay-v2`, and checks by name (never by value) that the
+  relay's Worker secrets are set: `VAPID_PRIVATE_KEY` and `TYPESAFE_API_KEY`, the list `REQUIRED_RELAY_SECRETS` in
+  `forum-config/src/deploy_config.rs`, which a test keeps equal to both the workflow's list and what the overlay's `[vars]`
+  switch on. It then runs `wrangler deploy` with the same toolchain pins as the other workers (Rust `1.90.0` with
+  `wasm32-unknown-unknown`, `worker-build` `0.8.4`, `wrangler` `3.114.17`), and finally makes the first request to `/health`
+  with a 30-second limit, which runs the schema pass, and fails unless it answers `200`.
 
-So, for the relay:
+So, for this change:
+
+1. Move the website's `KIT_REF` to `<KIT_COMMIT>` (section 2) in the three workflows and the compatibility record, as its
+   `pin-parity` check requires, and merge that.
+2. Record the schema stamp (section 6) before the deploy.
+3. Dispatch "Deploy Cloudflare Workers" with `target` = `relay`. Nothing here needs the other workers redeployed, so do not use
+   `all` for this change.
+4. Read the job log: the secret check, the deploy, and the health line. The workflow does not run the checks in section 6; run
+   them yourself.
+
+Which Cloudflare token the workflow's `CLOUDFLARE_API_TOKEN` secret holds, and whether its scope covers the relay's Durable
+Object, D1 bindings and cron trigger, was not checked here; the first dispatch will show it. The workflow has never been run.
+
+If the workflow cannot be used, the hand procedure the overlay described before the workflow existed is equivalent: copy the
+overlay over the kit's relay `wrangler.toml` in the release worktree and run `wrangler deploy` there with the same pins, then
+make the first request yourself:
 
 ```sh
 cp <WEBSITE_CHECKOUT>/forum-config/deploy/relay-worker.wrangler.toml <RELEASE_WORKTREE>/crates/nostr-bbs-relay-worker/wrangler.toml
@@ -137,17 +159,12 @@ export CLOUDFLARE_API_TOKEN=<SCOPED_DEPLOY_TOKEN> CLOUDFLARE_ACCOUNT_ID=<ACCOUNT
 wrangler deploy
 ```
 
-The toolchain pins that `workers-deploy.yml` uses for its three workers are Rust `1.90.0` with the `wasm32-unknown-unknown`
-target, `worker-build` `0.8.4` installed with `--locked`, and `wrangler` `3.114.17`; its comments explain that `worker-build`
-0.8.5 fails to build these crates. The relay is deployed by hand, so which versions that hand deploy uses is yours to decide;
-using the same pins is the safe default.
-
 Check the overlay before deploying: it should not set `RECIPIENT_KEYS_ENABLED` or `ZONE_GROUPS_ENABLED` to `"true"` (the
 DreamLab overlay sets neither; absent means off). The overlay replaces the template wholesale, so the template's `"false"`
 values are not in play.
 
 The schema pass runs on the first request after the deploy, inside that request (about 1.4 seconds, per the comment above
-`schema_gate`). Make it now, and make it deliberately:
+`schema_gate`). The workflow's last step makes it. After a hand deploy, make it now, and make it deliberately:
 
 ```sh
 curl -sS --max-time 30 -w '\nHTTP %{http_code}\n' https://<RELAY_HOST>/health

@@ -17,6 +17,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   link of the trust chain: wrap kind and signature, wrap decrypt, seal kind, signature and decrypt, rumor kind, and the
   rumor's author bound to the seal's signer), generated deterministically and checked against `unwrap_gift_kind` by
   `tests/nip59_conformance.rs`. Test and data only; no code change.
+- **Docs:** the relay runbook's deploy step (`docs/runbooks/applying-pending-relay-schema-changes.md` section 5) now uses the
+  DreamLab website's dispatch-only relay job (`workers-deploy.yml`, `target` = `relay`) and keeps the hand procedure as the
+  fallback; the cited "RUNBOOK §9" is gone from the website. Still never run against a live account.
 
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 
