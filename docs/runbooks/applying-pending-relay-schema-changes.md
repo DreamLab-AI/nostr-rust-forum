@@ -100,7 +100,9 @@ worker applies the schema itself, through `ensure_schema`, on the first request 
 
 Why. `0013` and `0019` are bare `ALTER TABLE ... ADD COLUMN`, and SQLite has no `ADD COLUMN IF NOT EXISTS`. `ensure_schema`
 issues the same `ALTER`s and ignores the error when the column already exists, so the worker is the idempotent path and the
-files are apply-once. `0006` and `0007` are the same kind. The test proves it on every run: it applies the files, applies them
+files are apply-once. Only that error (`duplicate column name`) is ignored: any other `ALTER` failure fails the pass, so its stamp
+is not recorded and the next request runs it again (amended 2026-12-21; before, every `ALTER` error was ignored, and a transient
+failure of the `proof` `ALTER` would have recorded the stamp without the column). `0006` and `0007` are the same kind. The test proves it on every run: it applies the files, applies them
 again, and checks that exactly `0006`, `0007`, `0013` and `0019` refuse the second run.
 
 What it looks like if someone does it anyway. The statement fails with SQLite's `duplicate column name: proof` (for `0013`) or
@@ -280,3 +282,8 @@ bookmark.
   walk without it. The one-off backfill in `0015_event_tags_time_backfill.sql` is likewise a file-only step.
 - The auth worker has its own `migrations/` directory with the same apply-once property (`0003` and `0006`); the same kind of
   test covers it.
+- (Added 2026-12-21.) Known cost of the first request after a deploy: every schema pass runs the probe-blinding batch, whose last
+  statement is `DELETE FROM event_tags WHERE name = 'probe'`. `event_tags` has no index that serves `name` alone, so it is a full
+  scan of the table under D1's write lock, and other requests queue behind it for as long as it takes. It has run on every pass
+  since before branch `fix/estate-audit-2026-12-20`, which does not change it. The pass itself runs once per deploy (or flag
+  change), or again on each request while a pass keeps failing (section 9), so a failing pass repeats this cost.

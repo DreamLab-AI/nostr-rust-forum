@@ -205,6 +205,11 @@ const SCHEMA_FINGERPRINT: &str = env!("RELAY_SCHEMA_FINGERPRINT");
 /// `settings` key holding the fingerprint of the last completed schema pass.
 const SCHEMA_FINGERPRINT_KEY: &str = "schema_fingerprint";
 
+/// Records the stamp of a completed pass. Binds `?1` key, `?2` stamp.
+pub(crate) const SCHEMA_STAMP_WRITE_SQL: &str =
+    "INSERT INTO settings (key, value, type, category) VALUES (?1, ?2, 'string', 'system') \
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+
 /// Whether a stored stamp means this build's schema is already in place.
 fn schema_is_current(stored: Option<&str>, expected: &str) -> bool {
     stored == Some(expected)
@@ -313,15 +318,10 @@ async fn schema_gate(env: &Env) {
     nostr_bbs_rate_limit::ensure_replay_schema(env, "REPLAY_DB").await;
     if ok {
         if let Ok(db) = env.d1("DB") {
-            let write = db
-                .prepare(
-                    "INSERT INTO settings (key, value, type, category) VALUES (?1, ?2, 'string', 'system') \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                )
-                .bind(&[
-                    wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT_KEY),
-                    wasm_bindgen::JsValue::from_str(&stamp),
-                ]);
+            let write = db.prepare(SCHEMA_STAMP_WRITE_SQL).bind(&[
+                wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT_KEY),
+                wasm_bindgen::JsValue::from_str(&stamp),
+            ]);
             if let Ok(stmt) = write {
                 if let Err(e) = stmt.run().await {
                     console_error!("schema_gate: fingerprint not recorded: {e}");
@@ -885,7 +885,8 @@ pub(crate) const PROBE_BLIND_STMTS: [&str; 5] = [
 
 /// Adds `event_tags.created_at`, which the v3 writer in [`PROBE_BLIND_STMTS`]
 /// fills. Run before that sequence; the duplicate-column error on every later
-/// boot is ignored, as for the `events` ALTERs.
+/// boot is ignored, as for the `events` ALTERs, and so is a missing
+/// `event_tags` (a database built without migration 0004).
 pub(crate) const EVENT_TAGS_TIME_COLUMN_SQL: &str =
     "ALTER TABLE event_tags ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0";
 
@@ -1274,13 +1275,90 @@ pub const GOVERNANCE_RECEIPTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS gov
             acknowledgement TEXT\
         )";
 
-/// Idempotent schema migrations. Returns `true` only when every CREATE succeeded
-/// (ALTER errors are expected duplicate-column noise and do not count), so the
-/// caller retries on the next request after a transient D1 failure.
+/// How one `ALTER TABLE ... ADD COLUMN` of the schema pass ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddColumnOutcome {
+    /// The column was added.
+    Added,
+    /// The column was already there: SQLite's `duplicate column name`, the
+    /// expected answer on every pass after the first.
+    AlreadyPresent,
+    /// The table is absent and the pass tolerates that for this statement
+    /// (only `event_tags`, which `ensure_schema` never creates).
+    TableAbsent,
+    /// Anything else (a transient D1 error, a missing table the pass should
+    /// have created): the column may be missing, so the pass must not record
+    /// its stamp and runs again on the next request.
+    Failed,
+}
+
+/// Whether a D1/SQLite error message is the duplicate-column error.
+pub(crate) fn is_duplicate_column_error(message: &str) -> bool {
+    message.contains("duplicate column name")
+}
+
+/// Classify an `ADD COLUMN` result by its error message.
+pub(crate) fn add_column_outcome(
+    result: Result<(), &str>,
+    table_may_be_absent: bool,
+) -> AddColumnOutcome {
+    match result {
+        Ok(()) => AddColumnOutcome::Added,
+        Err(e) if is_duplicate_column_error(e) => AddColumnOutcome::AlreadyPresent,
+        Err(e) if table_may_be_absent && e.contains("no such table") => {
+            AddColumnOutcome::TableAbsent
+        }
+        Err(_) => AddColumnOutcome::Failed,
+    }
+}
+
+impl AddColumnOutcome {
+    /// Whether this outcome leaves the pass incomplete.
+    pub(crate) fn fails_pass(self) -> bool {
+        self == AddColumnOutcome::Failed
+    }
+}
+
+/// Run `stmts` (each an `ADD COLUMN`) and report whether every one either
+/// added its column or found it present. A failure is logged with `what`.
+async fn add_columns(
+    db: &D1Database,
+    what: &str,
+    stmts: &[&str],
+    table_may_be_absent: bool,
+) -> bool {
+    let mut ok = true;
+    for stmt in stmts {
+        let result = db
+            .prepare(*stmt)
+            .run()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let outcome = add_column_outcome(
+            result.as_ref().map(|_| ()).map_err(String::as_str),
+            table_may_be_absent,
+        );
+        if outcome.fails_pass() {
+            console_error!(
+                "ensure_schema: {what} failed, pass will rerun: {}",
+                result.err().unwrap_or_default()
+            );
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Idempotent schema migrations. Returns `true` only when every CREATE and
+/// every `ADD COLUMN` succeeded, so the caller records its stamp only then and
+/// retries on the next request after a transient D1 failure.
 ///
-/// All statements use `IF NOT EXISTS` for tables or silently ignore errors
-/// for `ALTER TABLE ADD COLUMN` (D1/SQLite raises an error if the column
-/// already exists, which we swallow).
+/// Tables use `IF NOT EXISTS`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so an
+/// `ALTER TABLE ... ADD COLUMN` answers `duplicate column name` on every pass
+/// after the first: that one error means "already there" and is ignored
+/// ([`add_column_outcome`]). Any other ALTER failure counts against the pass.
+/// Index, trigger and data statements still ignore their errors.
 async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     let mut ok = true;
     let db = match env.d1("DB") {
@@ -1312,9 +1390,7 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
             console_error!("ensure_schema: {what} failed: {e}");
         }
     }
-    for &stmt in ENSURE_EVENTS_ALTER_STMTS {
-        let _ = db.prepare(stmt).run().await;
-    }
+    ok &= add_columns(&db, "events columns", ENSURE_EVENTS_ALTER_STMTS, false).await;
 
     // --- Whitelist table (ADR-2014 phase 1, migration 0008) ---
     // Must precede the ALTERs below: on a fresh D1 there is otherwise no table
@@ -1337,19 +1413,27 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     }
     if flags.push {
         // A deployment that created the table before the DM budget columns.
-        for stmt in push::PUSH_ALTER_SQL {
-            let _ = db.prepare(stmt).run().await;
-        }
+        ok &= add_columns(
+            &db,
+            "push_subscriptions columns",
+            &push::PUSH_ALTER_SQL,
+            false,
+        )
+        .await;
     }
     if flags.recipient_keys || flags.zone_groups {
         // Migration 0013, which follows 0012 as in the files: it adds `proof` to
         // the table just created, or to one created before the column existed.
-        // A duplicate-column error is the expected outcome everywhere else and
-        // does not count against `ok`, like the other ALTERs in this function.
-        let _ = db
-            .prepare(recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL)
-            .run()
-            .await;
+        // A duplicate-column error is the expected outcome everywhere else;
+        // any other failure counts against `ok`, so the stamp is not recorded
+        // without the column (`0012` no longer creates it).
+        ok &= add_columns(
+            &db,
+            "recipient_keys.proof",
+            &[recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL],
+            false,
+        )
+        .await;
     }
 
     // --- Zone rotation tables (ADR-2040, migration 0018) ---
@@ -1392,10 +1476,8 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
         }
     }
 
-    // --- Whitelist columns (idempotent: errors ignored if column exists) ---
-    for &stmt in ENSURE_ALTER_STMTS {
-        let _ = db.prepare(stmt).run().await;
-    }
+    // --- Columns added after the tables exist (a duplicate column is fine) ---
+    ok &= add_columns(&db, "column", ENSURE_ALTER_STMTS, false).await;
 
     // --- New tables (idempotent via IF NOT EXISTS) ---
     for &stmt in ENSURE_CREATE_STMTS {
@@ -1405,23 +1487,34 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
         }
     }
 
-    // --- ADR-2024 panel binding column (migration 0019; error ignored if it
-    // exists). Read only to compute the bound boundary, which `warn` logs. After
+    // --- ADR-2024 panel binding column (migration 0019; a duplicate column is
+    // fine, any other failure counts against the pass). Read only to compute the bound boundary, which `warn` logs. After
     // `create_stmts`, which creates `agent_registry`: on a database without the
     // table the ALTER used to run first, fail, and be ignored, and the pass then
     // recorded its stamp, so the column was never added.
-    let _ = db
-        .prepare(relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL)
-        .run()
-        .await;
+    ok &= add_columns(
+        &db,
+        "agent_registry.panel_address",
+        &[relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL],
+        false,
+    )
+    .await;
 
     // DDD §6 invariant 7 — probe blinding, and the tag writer that keeps
     // `event_tags.created_at` for paged reads. Ordered, so run as its own
     // sequence rather than folded into the unordered `create_stmts` above, and
     // as one batch so the writer swap is atomic. Should the batch fail (no
     // `event_tags` yet on a database built without migrations), the statements
-    // run one by one with errors ignored, as they always did.
-    let _ = db.prepare(EVENT_TAGS_TIME_COLUMN_SQL).run().await;
+    // run one by one with errors ignored, as they always did. The column
+    // itself follows the ALTER rule, except that a missing `event_tags` is
+    // tolerated (this pass never creates it; migration 0004 does).
+    ok &= add_columns(
+        &db,
+        "event_tags.created_at",
+        &[EVENT_TAGS_TIME_COLUMN_SQL],
+        true,
+    )
+    .await;
     let blind: Vec<D1PreparedStatement> =
         PROBE_BLIND_STMTS.iter().map(|s| db.prepare(*s)).collect();
     if let Err(e) = db.batch(blind).await {

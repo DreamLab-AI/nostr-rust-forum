@@ -13,7 +13,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::schema::{bootstrap_statements, COLUMN_ADDITIONS};
+use crate::schema::{add_columns, bootstrap_statements, ColumnStatements, COLUMN_ADDITIONS};
 
 #[path = "../../../tests/support/migration_check.rs"]
 mod check;
@@ -55,18 +55,139 @@ fn apply_all(db: &Connection, ms: &[Migration]) {
     }
 }
 
-/// One bootstrap pass: the batch, then each column addition only when its probe fails, as
-/// `bootstrap` does. Any error panics: nothing here is allowed to fail.
+/// One bootstrap pass: the batch, then the column step through the worker's own
+/// [`add_columns`]. Any error panics: nothing here is allowed to fail.
 fn ensure(db: &Connection) {
+    assert!(
+        bootstrap(db, Fault::None).is_ok(),
+        "a clean bootstrap completes"
+    );
+}
+
+/// Where to inject a transient (non-duplicate) failure into the column step.
+#[derive(Clone, Copy)]
+enum Fault<'a> {
+    None,
+    /// This ALTER answers a transient error instead of running.
+    Alter(&'a str),
+    /// This probe answers a transient error once, instead of running.
+    ProbeOnce(&'a str),
+}
+
+/// SQLite behind [`ColumnStatements`], with an injected fault.
+struct Replay<'a> {
+    db: &'a Connection,
+    fault: Fault<'a>,
+    probe_faulted: std::cell::Cell<bool>,
+    alters: std::cell::RefCell<Vec<String>>,
+}
+
+const TRANSIENT: &str = "D1_ERROR: database is locked: SQLITE_BUSY";
+
+impl ColumnStatements for Replay<'_> {
+    type Error = String;
+    async fn probe(&self, sql: &str) -> Result<(), String> {
+        if let Fault::ProbeOnce(p) = self.fault {
+            if p == sql && !self.probe_faulted.replace(true) {
+                return Err(TRANSIENT.into());
+            }
+        }
+        self.db.prepare(sql).map(|_| ()).map_err(|e| e.to_string())
+    }
+    async fn alter(&self, sql: &str) -> Result<(), String> {
+        self.alters.borrow_mut().push(sql.to_string());
+        if matches!(self.fault, Fault::Alter(a) if a == sql) {
+            return Err(TRANSIENT.into());
+        }
+        self.db.execute_batch(sql).map_err(|e| e.to_string())
+    }
+}
+
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    fn noop(_: *const ()) {}
+    fn clone(p: *const ()) -> RawWaker {
+        RawWaker::new(p, &VTAB)
+    }
+    static VTAB: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    // SAFETY: the vtable's functions ignore the null data pointer.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTAB)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}
+
+/// `bootstrap` against SQLite: `Ok` is what lets `ensure_schema` mark the isolate ready.
+/// Returns the ALTERs issued.
+fn bootstrap(db: &Connection, fault: Fault) -> Result<Vec<String>, String> {
     for sql in bootstrap_statements() {
         db.execute_batch(sql)
             .unwrap_or_else(|e| panic!("bootstrap statement failed: {e}\n{sql}"));
     }
+    let replay = Replay {
+        db,
+        fault,
+        probe_faulted: std::cell::Cell::new(false),
+        alters: std::cell::RefCell::new(Vec::new()),
+    };
+    block_on(add_columns(&replay, &COLUMN_ADDITIONS))?;
+    Ok(replay.alters.into_inner())
+}
+
+fn has_column(db: &Connection, probe: &str) -> bool {
+    db.prepare(probe).is_ok()
+}
+
+/// Every column of the step, in turn, with its ALTER failing for a reason other than a
+/// duplicate column: the bootstrap fails (the isolate stays unready), the column is absent, and
+/// the next bootstrap adds it and completes. Read in full, `COLUMN_ADDITIONS` already followed
+/// this rule (an ALTER failure is re-probed, never ignored); this pins it.
+#[test]
+fn a_non_duplicate_alter_failure_leaves_the_bootstrap_unready_until_a_pass_adds_the_column() {
+    let reference = fresh();
+    ensure(&reference);
+    let complete = check::schema(&reference);
     for (probe, ddl) in COLUMN_ADDITIONS {
-        if db.prepare(probe).is_err() {
-            db.execute_batch(ddl)
-                .unwrap_or_else(|e| panic!("column addition failed: {e}\n{ddl}"));
-        }
+        let db = fresh();
+        assert_eq!(
+            bootstrap(&db, Fault::Alter(ddl)),
+            Err(TRANSIENT.to_string()),
+            "{ddl}: the bootstrap fails"
+        );
+        assert!(!has_column(&db, probe), "{ddl}: the column is absent");
+        assert!(
+            bootstrap(&db, Fault::None).is_ok(),
+            "{ddl}: the retry completes"
+        );
+        let d = check::diff("clean", &complete, "failed then clean", &check::schema(&db));
+        assert!(
+            d.is_empty(),
+            "{ddl}: the retry ends on the complete schema: {d:#?}"
+        );
+        assert_eq!(
+            bootstrap(&db, Fault::None),
+            Ok(vec![]),
+            "{ddl}: a later pass issues no ALTER"
+        );
+    }
+}
+
+/// A probe that fails transiently on a database that has the column: the ALTER answers
+/// `duplicate column name`, the second probe finds the column, and the bootstrap completes.
+#[test]
+fn a_transient_probe_failure_on_an_existing_column_is_confirmed_by_the_second_probe() {
+    for (probe, ddl) in COLUMN_ADDITIONS {
+        let db = fresh();
+        ensure(&db);
+        assert_eq!(
+            bootstrap(&db, Fault::ProbeOnce(probe)),
+            Ok(vec![ddl.to_string()]),
+            "{ddl}: one ALTER, refused as a duplicate, then confirmed"
+        );
     }
 }
 

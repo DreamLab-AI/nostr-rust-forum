@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** the relay's schema pass ignores only `duplicate column name` from an
+  `ALTER TABLE ... ADD COLUMN`; any other `ALTER` failure fails the pass, so the stamp is not recorded and the next request
+  runs it again. Before, every `ALTER` error was ignored, so a transient failure of the `recipient_keys.proof` `ALTER` (which
+  `0012` no longer creates) would have recorded the stamp without the column. A missing `event_tags` is still tolerated for
+  its one `ALTER` (the pass never creates that table). The auth worker's column step already re-probed after a failed
+  `ALTER`; it now reports the `ALTER`'s own error. The migration contract tests inject a non-duplicate failure into every
+  `ADD COLUMN` of both workers.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay refuses, before storing it, a kind-31403 decision whose `e` does
   not cite the request its case (its `d`) holds (`blocked: decision_case_missing`, `decision_cites_no_request`,
   `decision_request_not_case_request`). Before, such a decision was stored and only its projection refused, and storing it

@@ -23,12 +23,12 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::{
-    flag_gated_schema, pubkey_aliases_need_upgrade, SchemaFlags, BROKER_CASES_CREATE_SQL,
-    BROKER_DECISIONS_CREATE_SQL, CHANNEL_CREATORS_CREATE_SQL, DELETED_ADDRESSES_CREATE_SQL,
-    DELETED_EVENTS_CREATE_SQL, ENSURE_ALTER_STMTS, ENSURE_CREATE_STMTS, ENSURE_EVENTS_ALTER_STMTS,
-    ENSURE_INDEX_STMTS, EVENTS_CREATE_SQL, EVENT_TAGS_TIME_COLUMN_SQL,
-    GOVERNANCE_RECEIPTS_CREATE_SQL, PAGING_INDEX_STMTS, PROBE_BLIND_STMTS,
-    PUBKEY_ALIASES_UPGRADE_STMTS,
+    add_column_outcome, flag_gated_schema, pubkey_aliases_need_upgrade, SchemaFlags,
+    BROKER_CASES_CREATE_SQL, BROKER_DECISIONS_CREATE_SQL, CHANNEL_CREATORS_CREATE_SQL,
+    DELETED_ADDRESSES_CREATE_SQL, DELETED_EVENTS_CREATE_SQL, ENSURE_ALTER_STMTS,
+    ENSURE_CREATE_STMTS, ENSURE_EVENTS_ALTER_STMTS, ENSURE_INDEX_STMTS, EVENTS_CREATE_SQL,
+    EVENT_TAGS_TIME_COLUMN_SQL, GOVERNANCE_RECEIPTS_CREATE_SQL, PAGING_INDEX_STMTS,
+    PROBE_BLIND_STMTS, PUBKEY_ALIASES_UPGRADE_STMTS, SCHEMA_STAMP_WRITE_SQL,
 };
 use crate::relay_do::{
     AGENT_PANEL_ADDRESS_ALTER_SQL, KANBAN_MOVE_APPROVALS_CREATE_SQL,
@@ -45,8 +45,12 @@ use check::Migration;
 enum Role {
     /// A failure is logged and the pass is retried (`ok = false`).
     Create,
-    /// An `ADD COLUMN`: the duplicate-column error is the expected outcome on a second run.
+    /// An `ADD COLUMN`: the duplicate-column error is the expected outcome on a second run;
+    /// any other failure counts against the pass ([`add_column_outcome`]).
     AddColumn,
+    /// The `event_tags.created_at` `ADD COLUMN`: as [`Role::AddColumn`], and a missing
+    /// `event_tags` (never created by `ensure_schema`) is tolerated too.
+    AddColumnTableMayBeAbsent,
     /// Any failure is discarded (indexes, the tag-writer triggers, the data purge).
     Ignored,
 }
@@ -97,7 +101,7 @@ fn replay(flags: SchemaFlags, aliases_need_upgrade: bool) -> Vec<(Role, &'static
     v.extend(ENSURE_ALTER_STMTS.iter().map(|s| (Role::AddColumn, *s)));
     v.extend(ENSURE_CREATE_STMTS.iter().map(|s| (Role::Create, *s)));
     v.push((Role::AddColumn, AGENT_PANEL_ADDRESS_ALTER_SQL));
-    v.push((Role::Ignored, EVENT_TAGS_TIME_COLUMN_SQL));
+    v.push((Role::AddColumnTableMayBeAbsent, EVENT_TAGS_TIME_COLUMN_SQL));
     v.extend(PROBE_BLIND_STMTS.iter().map(|s| (Role::Ignored, *s)));
     v.extend(PAGING_INDEX_STMTS.iter().map(|s| (Role::Ignored, *s)));
     if aliases_need_upgrade {
@@ -115,6 +119,28 @@ fn replay(flags: SchemaFlags, aliases_need_upgrade: bool) -> Vec<(Role, &'static
 /// discards and which did fail (with the error), so a test can show what a pass skipped.
 /// Panics on a failure the worker would count against the pass.
 fn ensure(db: &Connection, flags: SchemaFlags) -> Vec<String> {
+    let pass = pass(db, flags, None);
+    assert!(pass.ok, "a pass with no injected failure completes");
+    pass.skipped
+}
+
+/// What one replayed pass did.
+struct Pass {
+    /// What `ensure_schema` would return: the gate records the stamp only when `true`.
+    ok: bool,
+    /// Statements whose failure the worker discards and which did fail.
+    skipped: Vec<String>,
+}
+
+/// The error injected in place of running a statement: a transient D1 failure, not the
+/// duplicate-column answer.
+const INJECTED: &str = "D1_ERROR: database is locked: SQLITE_BUSY";
+
+/// One `ensure_schema` pass, with `fail` (if any) answering [`INJECTED`] instead of running.
+/// Each outcome is judged by the worker's own rules: a `Create` failure and an `ADD COLUMN`
+/// that [`add_column_outcome`] calls `Failed` clear `ok`. A failure that was not injected and
+/// counts against the pass panics, as before: nothing in a clean replay may fail that way.
+fn pass(db: &Connection, flags: SchemaFlags, fail: Option<&str>) -> Pass {
     let needs_upgrade = db
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pubkey_aliases'",
@@ -124,16 +150,56 @@ fn ensure(db: &Connection, flags: SchemaFlags) -> Vec<String> {
         .ok()
         .flatten()
         .is_some_and(|sql| pubkey_aliases_need_upgrade(&sql));
+    let mut ok = true;
     let mut skipped = Vec::new();
     for (role, sql) in replay(flags, needs_upgrade) {
-        match (db.execute_batch(sql), role) {
-            (Ok(()), _) => {}
-            (Err(e), Role::AddColumn) if check::is_duplicate_column(&e) => {}
-            (Err(e), Role::Ignored) => skipped.push(format!("{e}: {}", squeeze(sql))),
-            (Err(e), _) => panic!("ensure_schema statement failed ({role:?}): {e}\n{sql}"),
+        let injected = fail == Some(sql);
+        let result = if injected {
+            Err(INJECTED.to_string())
+        } else {
+            db.execute_batch(sql).map_err(|e| e.to_string())
+        };
+        let counts = match (&result, role) {
+            (Ok(()), _) => false,
+            (Err(e), Role::AddColumn) => add_column_outcome(Err(e), false).fails_pass(),
+            (Err(e), Role::AddColumnTableMayBeAbsent) => {
+                add_column_outcome(Err(e), true).fails_pass()
+            }
+            (Err(e), Role::Ignored) => {
+                skipped.push(format!("{e}: {}", squeeze(sql)));
+                false
+            }
+            (Err(_), Role::Create) => true,
+        };
+        if counts {
+            assert!(
+                injected,
+                "ensure_schema statement failed ({role:?}): {:?}\n{sql}",
+                result
+            );
+            ok = false;
         }
     }
-    skipped
+    Pass { ok, skipped }
+}
+
+/// `schema_gate` after a pass: the stamp is written only when the pass returned `true`.
+fn gate(db: &Connection, flags: SchemaFlags, fail: Option<&str>) -> bool {
+    let p = pass(db, flags, fail);
+    if p.ok {
+        db.execute(SCHEMA_STAMP_WRITE_SQL, ["schema_fingerprint", "stamp"])
+            .expect("the stamp is written");
+    }
+    p.ok
+}
+
+fn stamp(db: &Connection) -> Option<String> {
+    db.query_row(
+        "SELECT value FROM settings WHERE key = 'schema_fingerprint'",
+        [],
+        |r| r.get(0),
+    )
+    .ok()
 }
 
 fn squeeze(sql: &str) -> String {
@@ -538,5 +604,118 @@ fn destructive_scan_reads_sql_not_comments_strings_or_constraints() {
         )
         .len(),
         2
+    );
+}
+
+/// The finding behind the rule: a transient failure of an `ADD COLUMN` used to be ignored like
+/// the duplicate-column answer, so the pass recorded its stamp without the column and never ran
+/// again (`recipient_keys.proof` since `0012` stopped creating it). Every `ADD COLUMN` of the
+/// pass, in turn, fails with a non-duplicate error: the stamp stays unwritten, and the next pass
+/// adds the column and writes it.
+#[test]
+fn a_non_duplicate_add_column_failure_leaves_the_stamp_unwritten_until_a_pass_adds_it() {
+    let flags = all_on();
+    let reference = fresh();
+    ensure(&reference, flags);
+    let complete = check::schema(&reference);
+
+    let alters: Vec<&str> = replay(flags, false)
+        .into_iter()
+        .filter(|(r, _)| matches!(r, Role::AddColumn | Role::AddColumnTableMayBeAbsent))
+        .map(|(_, s)| s)
+        .collect();
+    assert!(alters.contains(&crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL));
+    for alter in alters {
+        // An empty database: every column is missing until the pass adds it (`event_tags` is
+        // absent too, which the pass tolerates for its one ALTER).
+        let db = fresh();
+        assert!(
+            !gate(&db, flags, Some(alter)),
+            "{alter}: the pass reports failure"
+        );
+        assert_eq!(stamp(&db), None, "{alter}: no stamp without the column");
+        assert!(gate(&db, flags, None), "{alter}: the next pass completes");
+        assert!(stamp(&db).is_some(), "{alter}: and records its stamp");
+        let d = check::diff(
+            "one clean pass",
+            &complete,
+            "failed then clean",
+            &check::schema(&db),
+        );
+        assert!(
+            d.is_empty(),
+            "{alter}: the retry ends on the complete schema: {d:#?}"
+        );
+        // And stays idempotent: the duplicate-column answers do not fail a later pass.
+        assert!(gate(&db, flags, None), "{alter}: a third pass completes");
+    }
+}
+
+/// The same injected failure on a database that already has the column still fails the pass:
+/// only the duplicate-column answer proves the column is there.
+#[test]
+fn a_non_duplicate_failure_counts_even_when_the_column_exists() {
+    let flags = all_on();
+    let db = fresh();
+    assert!(gate(&db, flags, None));
+    assert!(
+        !pass(
+            &db,
+            flags,
+            Some(crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL)
+        )
+        .ok
+    );
+}
+
+/// The classifier: only `duplicate column name` means present; a missing table is tolerated
+/// only where the caller says so; everything else fails the pass.
+#[test]
+fn add_column_outcomes_are_classified_by_the_error() {
+    use super::AddColumnOutcome::*;
+    let dup = "D1_ERROR: duplicate column name: proof: SQLITE_ERROR";
+    let absent = "D1_ERROR: no such table: event_tags: SQLITE_ERROR";
+    assert_eq!(add_column_outcome(Ok(()), false), Added);
+    assert_eq!(add_column_outcome(Err(dup), false), AlreadyPresent);
+    assert_eq!(add_column_outcome(Err(dup), true), AlreadyPresent);
+    assert_eq!(add_column_outcome(Err(absent), true), TableAbsent);
+    assert_eq!(add_column_outcome(Err(absent), false), Failed);
+    assert_eq!(add_column_outcome(Err(INJECTED), false), Failed);
+    assert_eq!(add_column_outcome(Err(INJECTED), true), Failed);
+    assert_eq!(add_column_outcome(Err(""), false), Failed);
+    assert!(Failed.fails_pass());
+    assert!(!AlreadyPresent.fails_pass() && !Added.fails_pass() && !TableAbsent.fails_pass());
+}
+
+/// Every `ADD COLUMN` constant `ensure_schema` issues goes through `add_columns`, which applies
+/// the classifier; none is run with its error discarded.
+#[test]
+fn ensure_schema_runs_every_add_column_through_the_classifier() {
+    let src = include_str!("lib.rs");
+    let start = src.find("async fn ensure_schema(").expect("ensure_schema");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").expect("end of ensure_schema")];
+    for name in [
+        "ENSURE_EVENTS_ALTER_STMTS",
+        "PUSH_ALTER_SQL",
+        "RECIPIENT_KEYS_ADD_PROOF_SQL",
+        "ENSURE_ALTER_STMTS",
+        "AGENT_PANEL_ADDRESS_ALTER_SQL",
+        "EVENT_TAGS_TIME_COLUMN_SQL",
+    ] {
+        let mut seen = false;
+        for (at, _) in body.match_indices(name) {
+            let before = &body[at.saturating_sub(160)..at];
+            assert!(
+                before.contains("add_columns("),
+                "{name} is issued outside add_columns"
+            );
+            seen = true;
+        }
+        assert!(seen, "{name} is issued by ensure_schema");
+    }
+    assert!(
+        !body.contains("ALTER TABLE"),
+        "no inline ALTER in ensure_schema"
     );
 }

@@ -4,8 +4,11 @@
 //! worker can self-apply the schema on cold start without requiring
 //! `wrangler d1 migrations apply` to run first. All statements are safe
 //! to re-run: tables use `CREATE TABLE IF NOT EXISTS`, indexes use
-//! `CREATE INDEX IF NOT EXISTS`, and `ALTER TABLE ADD COLUMN` errors
-//! are silently swallowed when the column already exists.
+//! `CREATE INDEX IF NOT EXISTS`, and each `ALTER TABLE ADD COLUMN` runs only
+//! when a probe of its column fails. An ALTER failure is accepted only when a
+//! second probe then finds the column (another isolate added it); otherwise
+//! the bootstrap fails and the isolate retries on its next request
+//! ([`add_columns`]).
 
 use worker::Env;
 
@@ -211,11 +214,50 @@ async fn bootstrap(env: &Env) -> worker::Result<()> {
     db.batch(batch).await?;
 
     // Existing databases may already have some or all of these columns.
-    for (probe, ddl) in COLUMN_ADDITIONS {
-        if db.prepare(probe).all().await.is_err() {
-            // Another cold isolate may have migrated concurrently.
-            if db.prepare(ddl).run().await.is_err() {
-                db.prepare(probe).all().await?;
+    add_columns(&D1Columns(&db), &COLUMN_ADDITIONS).await
+}
+
+/// The two operations the column step needs, so the rule can be replayed
+/// against SQLite with injected failures.
+pub(crate) trait ColumnStatements {
+    /// The error both operations return.
+    type Error;
+    /// Run a probe `SELECT`; `Ok` means the column exists.
+    async fn probe(&self, sql: &str) -> Result<(), Self::Error>;
+    /// Run an `ALTER TABLE ... ADD COLUMN`.
+    async fn alter(&self, sql: &str) -> Result<(), Self::Error>;
+}
+
+struct D1Columns<'a>(&'a worker::D1Database);
+
+impl ColumnStatements for D1Columns<'_> {
+    type Error = worker::Error;
+    async fn probe(&self, sql: &str) -> Result<(), Self::Error> {
+        self.0.prepare(sql).all().await.map(|_| ())
+    }
+    async fn alter(&self, sql: &str) -> Result<(), Self::Error> {
+        self.0.prepare(sql).run().await.map(|_| ())
+    }
+}
+
+/// Add each `(probe, ddl)` column whose probe fails. An ALTER that fails is
+/// accepted only if a second probe now finds the column (another cold isolate
+/// added it concurrently, so the ALTER saw `duplicate column name`); any other
+/// failure (the ALTER's error) is returned, so [`ensure_schema`] leaves the isolate unready and the
+/// next request runs the bootstrap again. A failing first probe on a database
+/// that has the column costs one ALTER, which answers `duplicate column name`,
+/// and the second probe confirms it.
+pub(crate) async fn add_columns<S: ColumnStatements>(
+    db: &S,
+    additions: &[(&str, &str)],
+) -> Result<(), S::Error> {
+    for (probe, ddl) in additions {
+        if db.probe(probe).await.is_err() {
+            if let Err(e) = db.alter(ddl).await {
+                // Report the ALTER's own error, the cause worth logging.
+                if db.probe(probe).await.is_err() {
+                    return Err(e);
+                }
             }
         }
     }
