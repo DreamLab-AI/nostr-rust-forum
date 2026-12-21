@@ -96,7 +96,7 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
         return Ok(Some(AdmittedAppeal::Repeat));
     }
     let case_id = appealed_case(event);
-    // R13-6: the appeal is stored at (31402, appellant, d); a `d` that is a
+    // The appeal is stored at (31402, appellant, d); a `d` that is a
     // case's id would replace the appellant's request that case holds.
     let own_d = governance::extract_d_tag(&event.tags).unwrap_or("");
     let d_is_a_case = !own_d.is_empty()
@@ -302,7 +302,7 @@ mod tests {
     fn an_appeal_on_a_case_that_is_not_decided_is_refused_and_not_stored() {
         let (relay, request) = Relay::with_case("open", None);
         // A decision on another case, so the cited target exists (its kept
-        // event names the full id the appeal cites, review 17 R17-7).
+        // event names the full id the appeal cites).
         relay
             .conn
             .execute(

@@ -1469,7 +1469,7 @@ pub const SUPERSESSION_TARGET_MISSING: &str = "blocked: supersession_target_miss
 /// target is not a canonical event id (64 lower-case hex digits). A relay
 /// keys its decision rows by a short form of the id and matches the target
 /// against the full id of the decision it holds, so only the full canonical
-/// id names a decision (review 17, R17-7). Refused before storage.
+/// id names a decision. Refused before storage.
 pub const SUPERSESSION_TARGET_MALFORMED: &str = "invalid: supersession_target_malformed";
 
 /// The reason a relay gives for a superseding kind-31403 whose target decision
@@ -1754,7 +1754,7 @@ pub const APPEAL_CASE_MISSING: &str = "blocked: case_missing";
 /// The reason a relay gives for an appeal whose own `d` is the id of a case.
 /// An appeal is a 31402, addressable by `(kind, appellant, d)`: stored at a
 /// case's id, it would replace the appellant's request that case holds
-/// (review r13, R13-6). The appeal names its case in the `case` tag; its `d`
+/// The appeal names its case in the `case` tag; its `d`
 /// must be its own (for example `appeal:<case>:<n>`).
 pub const APPEAL_D_NAMES_A_CASE: &str = "blocked: appeal_d_names_a_case";
 
@@ -1794,7 +1794,7 @@ pub const APPEAL_TARGET_MISSING: &str = "blocked: appeal_target_missing";
 
 /// The reason a relay gives for an appeal whose `appeal`-marked target is not
 /// a canonical event id (64 lower-case hex digits): only the full id names a
-/// decision (review 17, R17-7). Refused before storage.
+/// decision. Refused before storage.
 pub const APPEAL_TARGET_MALFORMED: &str = "invalid: appeal_target_malformed";
 
 /// The reason a relay gives for an appeal that cites a decision on another
@@ -2005,7 +2005,7 @@ pub const PROJECTED_GOVERNANCE_KINDS: [u64; 2] = [KIND_ACTION_REQUEST, KIND_ACTI
 /// `created_at`) before it lets the deletion run.
 ///
 /// Each value is read by [`crate::coordinate::parse_coordinate`], the parser
-/// the relay's deleter also uses (review r13, R13-1: the two used to differ,
+/// the relay's deleter also uses (the two used to differ,
 /// so `31403.0` passed this check and was then deleted as kind 31403). A
 /// value that is not canonical is not returned here; a relay refuses the
 /// whole kind-5 first ([`crate::coordinate::deletion_target_refusal`]).

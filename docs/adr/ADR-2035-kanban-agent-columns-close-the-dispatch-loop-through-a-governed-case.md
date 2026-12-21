@@ -107,7 +107,7 @@ admitted a card version into an approval column on it), so it is evidence in the
 named by a `kanban_move_approvals` row (`request_event_id` or `decision_event_id`). A kanban approval made since KF-37
 carries its request's `d` and has a decision row, so it was covered already. The owner's open question above (how an
 admin withdraws an approval) is unchanged; a spent approval cannot be deleted by kind-5 either way. Test
-`item8_a_kanban_approval_that_admitted_a_move_is_evidence` (failed at `7839fc7e`); commit `4224a711`.
+`a_kanban_approval_that_admitted_a_move_is_evidence` (failed at `7839fc7e`); commit `4224a711`.
 
 ## Note (2026-12-21, after an independent review the same day): a spent legacy kanban approval can be removed again
 

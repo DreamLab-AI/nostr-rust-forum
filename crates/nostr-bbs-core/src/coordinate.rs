@@ -5,7 +5,7 @@
 //! NIP-01 coordinate). The relay used to read the same `a` value two ways: the
 //! governance protection (KF-44) parsed its kind as an integer, the deleter as
 //! a decimal number, so `31403.0` or `3.1403e4` passed the protection and was
-//! then deleted as kind 31403 (review r13, R13-1). A client folding the stored
+//! then deleted as kind 31403. A client folding the stored
 //! kind-5 reads it a third way. The fix is one parser, strict enough that no
 //! two readers can disagree: a coordinate is acted on only in its canonical
 //! spelling, and anything else is malformed for everyone.
@@ -111,7 +111,7 @@ pub fn parse_coordinate(raw: &str) -> Result<Coordinate<'_>, CoordinateError> {
 /// or an `a` value that is not a canonical coordinate. Refused whole, before
 /// storage, for every signer: storing it would let a client that reads the
 /// value leniently (lower-casing, trimming, a decimal kind) hide an event the
-/// relay never deleted, and before R13-1 the relay itself read `a` two ways.
+/// relay never deleted, and before this parser the relay itself read `a` two ways.
 pub const DELETION_TARGET_MALFORMED: &str = "invalid: deletion_target_malformed";
 
 /// The `e` and `a` values a kind-5 names (tags with a value; a bare `["e"]`

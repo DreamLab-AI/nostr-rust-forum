@@ -1251,7 +1251,7 @@ fn evidence_vectors() -> Value {
     })
 }
 
-/// File name of the supersession and appeal target vectors (review 17).
+/// File name of the supersession and appeal target vectors.
 const TARGET_ID_FILE: &str = "target-id-vectors.json";
 
 /// The rule the target vectors pin, repeated in the contract README.
@@ -1385,7 +1385,7 @@ fn target_id_vectors() -> Value {
     })
 }
 
-/// File name of the removal-attestation vectors (review 17).
+/// File name of the removal-attestation vectors.
 const REMOVAL_FILE: &str = "removal-vectors.json";
 
 /// The rule the removal vectors pin, repeated in the contract README.

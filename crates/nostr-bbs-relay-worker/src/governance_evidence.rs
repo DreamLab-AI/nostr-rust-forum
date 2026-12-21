@@ -1,5 +1,5 @@
-//! What the operator's own removal routes do to governance evidence (review
-//! r13, the exits table in the ADR-2010 note of 2026-12-21).
+//! What the operator's own removal routes do to governance evidence (the exits
+//! table in the ADR-2010 note of 2026-12-21).
 //!
 //! A governance event that has taken effect (a 31402 a case holds, a 31403
 //! with a decision row, an admitted appeal) is evidence. The kind-5 path, the
@@ -13,7 +13,7 @@
 //!   content uses the report route, one event at a time.
 //! - **Report "delete"** (a moderator removing one event for its content)
 //!   still deletes it. What the target is is read first, and a lookup that
-//!   fails removes nothing (review 17, R17-1). When it is a decision with a
+//!   fails removes nothing. When it is a decision with a
 //!   decision row, the redaction, the tombstones and the DELETE run as one D1
 //!   batch ([`decision_removal_statements`]), and the tombstones and the
 //!   DELETE act only once the row records the removal, so a removal never
@@ -54,7 +54,7 @@ pub(crate) fn redacted_envelope(event: &NostrEvent, by: &str, at: u64, route: &s
 /// The redacted record for `event`, removed by `by` at `at` through `route`,
 /// carrying the moderator's signed kind-30914 removal attestation
 /// (`nostr_bbs_core::moderation_events::build_removal_attestation`) under
-/// `removed.attestation` (review 17, R17-3): the content cannot be verified
+/// `removed.attestation`: the content cannot be verified
 /// any more, but who removed it can.
 pub(crate) fn redacted_envelope_attested(
     event: &NostrEvent,

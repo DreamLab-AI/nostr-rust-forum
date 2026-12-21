@@ -86,7 +86,7 @@ pub(crate) const SUPERSESSION_RELEASE_SQL: &str =
 
 /// Withdraw a supersession the relay stored but could not project. Binds `?1`
 /// event id, `?2` author: it can remove nothing but that author's 31403, and
-/// nothing once the event has a decision row (review r13, R13-2: a projection
+/// nothing once the event has a decision row (a projection
 /// batch can commit and the call still report an error; the case is then
 /// superseded by this very event, whose envelope must stay). The same guard
 /// as [`SUPERSESSION_RELEASE_SQL`], in the same statement as the delete.
@@ -152,7 +152,7 @@ pub(crate) fn claim_verdict(
 #[async_trait(?Send)]
 pub(crate) trait SupersessionIo {
     /// The decision row `decision_id`, when `named` is given only if the row
-    /// was projected from the event with that full id (R17-7); `Err` when the
+    /// was projected from the event with that full id; `Err` when the
     /// database did not answer.
     async fn read_decision(
         &self,

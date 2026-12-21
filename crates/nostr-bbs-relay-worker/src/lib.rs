@@ -20,18 +20,18 @@
 /// projected it: a 31402 a case holds, a 31403 with a decision row (a
 /// first-order decision or a supersession), or an event whose receipt was
 /// projected (how an admitted appeal is recorded). With `e.kind IN (31402,
-/// 31403)` this is "a governance event that has taken effect" (review r13):
+/// 31403)` this is "a governance event that has taken effect":
 /// evidence that every exit (kind-5, NIP-40 expiry, the admin purge) must
 /// leave in place for as long as its effect stands. One definition, used by
 /// the KF-44 deletion gate, the expiry sweep and the read-time expiry filter.
 ///
-/// Review 17 added two arms:
+/// Two arms cover evidence the first ones miss:
 /// - a request a projected decision cites (its receipt's `request_event_id`),
-///   whether or not its case still holds it (R17-4: a re-post on a reopened
+///   whether or not its case still holds it (a re-post on a reopened
 ///   case moves the case to a newer request; the standing decisions still
 ///   cite the older one);
 /// - a kanban approval request or decision that admitted a card move
-///   (`kanban_move_approvals`, item 8): a board action took effect on it, and
+///   (`kanban_move_approvals`): a board action took effect on it, and
 ///   a pre-KF-37 kanban 31403 (a random `d`) has no decision row.
 macro_rules! governance_projected {
     () => {
@@ -58,8 +58,7 @@ macro_rules! governance_taken_effect {
 }
 
 /// The SQL condition, on a `broker_decisions` row aliased `d`, that the row
-/// was projected from the event whose full id is bound at `$id` (review 17,
-/// R17-7). Rows are keyed by `dec-` and the first 16 hex digits of the id, a
+/// was projected from the event whose full id is bound at `$id`. Rows are keyed by `dec-` and the first 16 hex digits of the id, a
 /// 64-bit prefix, so the key alone does not identify the event: the row's
 /// kept event names its full id; a row with none (written before migration
 /// `0021` and not backfilled) is matched by the receipt that projected it or,
@@ -294,7 +293,7 @@ pub(crate) fn schema_retry_delay_ms(failures: u32) -> f64 {
 /// One pass at a time: `in_flight` is set before the pass is awaited and cleared when it is
 /// recorded (or its request is dropped mid-pass), and a request that finds it set skips the gate.
 /// Before, every request the isolate took while a pass was awaiting started another pass, so the
-/// cap and the backoff did not hold under concurrent requests (review r3 finding 13).
+/// cap and the backoff did not hold under concurrent requests.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SchemaGateState {
     ready: bool,
@@ -797,7 +796,7 @@ async fn route(req: Request, env: &Env, path: &str) -> Result<Response> {
         return audit::handle_audit_log_list(&req, env).await;
     }
 
-    // Review r3 finding 6: governance cases whose creator is not an active
+    // Governance cases whose creator is not an active
     // registered agent (read-only; NIP-98 admin only). See `case_audit`.
     if path == "/api/admin/governance/unregistered-cases" && method == Method::Get {
         return case_audit::handle_list(&req, env).await;
@@ -1381,7 +1380,7 @@ pub const TOMBSTONE_EVENT_ROW_ADDRESS_SQL: &str =
 /// (`?3` the signer): a row by anyone else records nothing, so a member's
 /// kind-5 naming another author's replaceable event cannot tombstone its
 /// address. Only a kind-5 uses it, so it never tombstones a governance event
-/// that has taken effect (review 17, R17-6: the statement itself refuses,
+/// that has taken effect (the statement itself refuses,
 /// whatever took effect since the gate).
 pub const TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL: &str = concat!(
     "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
@@ -1436,7 +1435,7 @@ pub const DELETED_EVENTS_BACKFILL_SQL: &str =
 /// author, for (parameterised) replaceable kinds only, with an empty d-tag for
 /// plain replaceable kinds. Idempotent (keeps the latest deletion time). Only
 /// a kind in canonical spelling counts (plain digits, no leading zero), as
-/// `nostr_bbs_core::coordinate::parse_coordinate` reads it (R13-1); the author
+/// `nostr_bbs_core::coordinate::parse_coordinate` reads it; the author
 /// match already makes the pubkey canonical.
 pub const DELETED_ADDRESSES_BACKFILL_SQL: &str = "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
     SELECT CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER), \
@@ -1880,7 +1879,7 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> Vec<String> {
     }
     backfill_tombstones_once(&db).await;
     rekey_plain_addresses_once(&db).await;
-    // R13-7: fill `broker_decisions.signed_event` for rows written before
+    // Fill `broker_decisions.signed_event` for rows written before
     // migration 0021, from the envelopes still stored (verified; bounded and
     // resumable; the cron continues it until done).
     signed_event_backfill::backfill_signed_events_once(&db).await;
@@ -2299,7 +2298,7 @@ pub(crate) async fn tombstone_before_delete(
     all_ran
 }
 
-/// Ask the relay's Durable Object to run one envelope repair (R13-4).
+/// Ask the relay's Durable Object to run one envelope repair.
 async fn repair_envelopes_via_relay(env: &Env) -> Result<()> {
     let stub = env.durable_object("RELAY")?.get_by_name("main")?;
     let mut init = RequestInit::new();
@@ -2405,12 +2404,12 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         Err(e) => console_error!("retention sweep failed: {e}"),
     }
 
-    // R13-7: continue the one-time `signed_event` backfill until it is done
+    // Continue the one-time `signed_event` backfill until it is done
     // (a no-op read of one `settings` row afterwards), before the repair,
     // which restores only rows that keep a signed event.
     signed_event_backfill::backfill_signed_events_once(&db).await;
 
-    // R13-4: a decision in force whose envelope is not stored is restored from
+    // A decision in force whose envelope is not stored is restored from
     // its decision row and broadcast, inside the Durable Object so that
     // connected subscribers receive it. Bounded per tick; a failure is logged.
     match repair_envelopes_via_relay(&env).await {
@@ -3384,7 +3383,7 @@ mod tombstone_tests {
                 (30023, A.to_string(), "post".to_string(), 100)
             ],
             "own replaceable refs only: not another author's, a regular kind, a malformed \
-             kind, or a kind with a leading zero (R13-1)"
+             kind, or a kind with a leading zero"
         );
     }
 }

@@ -57,7 +57,7 @@ WHERE pubkey = ?2 AND kind = ?4 AND d_tag = ?5 AND id <> ?1 \
 /// [`ADDRESSABLE_PRUNE_SQL`] for a kind-31402: never a 31402 that has taken
 /// effect (a request a case holds, an admitted appeal). Same binds.
 ///
-/// Review r13, R13-6: a request re-post that passed the pre-check while its
+/// A request re-post that passed the pre-check while its
 /// case was open could otherwise prune the request a decision had just come
 /// to cite, and an appeal whose `d` collided with an address could prune that
 /// address's held request. A re-post the case does take leaves the replaced
@@ -886,7 +886,7 @@ impl NostrRelayDO {
                 .filter_map(EventRow::into_nostr_event)
                 .collect();
             // NIP-40: skip expired events at the application layer, except a
-            // governance event that has taken effect (R13-3), looked up in
+            // governance event that has taken effect, looked up in
             // one statement for the expired 31402/31403s of this page.
             let to_check: Vec<&str> = parsed
                 .iter()
@@ -980,7 +980,7 @@ pub(crate) fn nip40_expired(event: &NostrEvent, now: u64) -> bool {
 
 /// Whether the REQ path hides `event` at `now`: it has expired (NIP-40) and
 /// is not a governance event that has taken effect (`taken_effect`, read by
-/// [`super::governance_deletion::TAKEN_EFFECT_AMONG_SQL`]). Review r13, R13-3:
+/// [`super::governance_deletion::TAKEN_EFFECT_AMONG_SQL`]):
 /// such an event is evidence, served for as long as its effect stands.
 pub(crate) fn hidden_at_read(event: &NostrEvent, now: u64, taken_effect: bool) -> bool {
     nip40_expired(event, now) && !taken_effect

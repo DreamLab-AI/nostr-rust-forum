@@ -189,7 +189,7 @@ struct AssignCasePrefixBody {
     pubkey: String,
     case_prefix: String,
     /// Assign even though the prefix covers case ids another key created
-    /// (review r13, R13-9). Those cases keep their creator either way.
+    /// Those cases keep their creator either way.
     #[serde(default)]
     acknowledge_existing_cases: bool,
 }
@@ -207,7 +207,7 @@ struct AssignCasePrefixBody {
 /// admin acknowledged existing cases, else `0`.
 ///
 /// And, unless acknowledged, no existing case id inside the prefix was
-/// created by a different key (review r13, R13-9): such a prefix would
+/// created by a different key: such a prefix would
 /// authorise this agent, under `enforce`, to open the other party's future
 /// ids. In the same statement, so a case opened meanwhile is seen.
 pub(crate) const ASSIGN_CASE_PREFIX_SQL: &str = "UPDATE agent_registry SET case_prefix = ?2 \
@@ -650,7 +650,7 @@ pub async fn handle_revoke_agent(
 /// the other agent and its prefix) when another agent's prefix overlaps it;
 /// `409` with `foreign_cases` (a count) when existing case ids inside the
 /// prefix were created by a different key, unless the body carries
-/// `"acknowledge_existing_cases": true` (review r13, R13-9); `404` when no
+/// `"acknowledge_existing_cases": true`; `404` when no
 /// agent has that pubkey; `200` with the stored prefix otherwise. The relay's
 /// kind-31402 namespace gate reads the column (`GOVERNANCE_CASE_NAMESPACE`).
 /// Existing cases are not touched, and keep their creator.
@@ -2402,10 +2402,10 @@ mod case_prefix_tests {
         .unwrap();
     }
 
-    /// R13-9: the route did not look at existing cases, so an admin could give
+    /// The route did not look at existing cases, so an admin could give
     /// another agent `vc-` while VisionClaw held `vc-...` cases.
     #[test]
-    fn r13_9_a_prefix_covering_another_partys_cases_is_refused() {
+    fn a_prefix_covering_another_partys_cases_is_refused() {
         let conn = db();
         open_case(&conn, "vc-elev-one", VISIONCLAW);
         open_case(&conn, "vc-elev-two", &VISIONCLAW.to_uppercase());

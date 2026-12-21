@@ -109,8 +109,7 @@ pub enum PanelRef {
 
 /// Resolve the panel a request belongs to from its tags.
 pub fn resolve_panel_ref(request_tags: &[Vec<String>], request_pubkey: &str) -> PanelRef {
-    // Read by the one coordinate parser, as the relay reads it (review 17,
-    // R17-7): an `a` not in canonical form is skipped, never read leniently.
+    // Read by the one coordinate parser, as the relay reads it: an `a` not in canonical form is skipped, never read leniently.
     if let Some(a) = governance::extract_tag(request_tags, "a") {
         if let Ok(c) = nostr_bbs_core::coordinate::parse_coordinate(a) {
             if c.kind == governance::KIND_PANEL_DEFINITION {
@@ -628,7 +627,7 @@ pub fn panel_acknowledgement(
     let bound_to_panel = |d: &PanelDecision| {
         d.bound_event_id.as_deref() == Some(panel.event_id)
             || d.bound_address.as_deref().is_some_and(|a| {
-                // The one coordinate parser (R17-7): canonical spelling only.
+                // The one coordinate parser: canonical spelling only.
                 nostr_bbs_core::coordinate::parse_coordinate(a).is_ok_and(|c| {
                     c.kind == governance::KIND_PANEL_DEFINITION
                         && c.pubkey == panel.agent_pubkey.to_ascii_lowercase()
@@ -1065,13 +1064,13 @@ mod tests {
         );
     }
 
-    /// R17-7: a request whose `a` names the panel in a spelling the relay does
+    /// A request whose `a` names the panel in a spelling the relay does
     /// not act on (`031400:`, an upper-case pubkey, a non-hex pubkey) and whose
     /// `panel` tag names another: the relay skips the `a` and binds the
     /// `panel` one, so the client must too, or members are shown a boundary
     /// the relay does not enforce.
     #[test]
-    fn r17_7_client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way() {
+    fn client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way() {
         let pk = "ab".repeat(32);
         for a in [
             format!("031400:{pk}:strict"),
@@ -1725,12 +1724,12 @@ mod tests {
         assert_eq!(alert_ack(1_000, &[d]), None);
     }
 
-    /// R17-7: the client read a bound panel address leniently (a decimal kind
+    /// The client read a bound panel address leniently (a decimal kind
     /// with a leading zero, a pubkey in any case) where the relay reads it by
     /// `nostr_bbs_core::coordinate::parse_coordinate`, so the two could
     /// disagree on whether an acknowledgement binds to a panel.
     #[test]
-    fn r17_7_an_ack_bound_by_a_noncanonical_address_binds_to_nothing() {
+    fn an_ack_bound_by_a_noncanonical_address_binds_to_nothing() {
         let mut d = ack("ack-1", ADMIN, 2_000, "an-older-panel-event");
         for address in [
             format!("031400:{AGENT}:dream-machine"),

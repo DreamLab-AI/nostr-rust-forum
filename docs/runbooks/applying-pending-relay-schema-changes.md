@@ -11,12 +11,12 @@
 > `0021_decision_signed_event.sql`: two more additive columns, `agent_registry.case_prefix` and
 > `broker_decisions.signed_event`, which the next relay deploy applies with the others.
 
-> Revised 2026-12-21 (latest) against review r13 (`/workspace/estate-audit-2026-12-20/r13-review-2026-12-21.md`, its schema
+> Revised 2026-12-21 (latest) against an independent review on 21 December 2026 (review r13, its schema
 > section and deploy checklist): section 0 (the checklist) is new; section 1 now says which flags make `0012`, `0013` and
 > `0014` take effect and exactly what the first request changes; sections 6 and 9 cover the `signed_event` backfill, the
 > envelope repair and the namespace-mode columns. Still never run against a live account.
 
-> Revised 2026-12-21 (after review 17, `/workspace/estate-audit-2026-12-20/r17-review-2026-12-21.md`): section 0's step 4
+> Revised 2026-12-21 (after a further independent review on 21 December 2026, review 17): section 0's step 4
 > no longer reads as a manual job, and steps 9 and 10 are new (moderator deletes of decisions, the database reset); section
 > 8 covers the backfill after a rollback; section 9 covers the kind-5 symptom of a missing `signed_event` column, the
 > removal route's new answers and the repair's silent restores. No schema change. Still never run against a live account.

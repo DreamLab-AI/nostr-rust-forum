@@ -699,7 +699,7 @@ fn a_non_duplicate_add_column_failure_leaves_the_stamp_unwritten_until_a_pass_ad
 /// transient D1 answer; on real D1 the duplicate wording itself is unverified) on a database that
 /// already has the column: the probe that follows finds the column, so the pass completes and its
 /// stamp is written. Before, only the duplicate wording proved presence, so a wording mismatch
-/// would have rerun the whole pass forever (review r2 finding 4).
+/// would have rerun the whole pass forever.
 #[test]
 fn an_alter_error_of_unknown_wording_passes_when_the_probe_finds_the_column() {
     let flags = all_on();
@@ -777,7 +777,7 @@ fn every_add_column_has_a_probe() {
 /// error and the column is absent, on every attempt) is retried at most
 /// [`super::SCHEMA_PASS_MAX_ATTEMPTS`] times in one isolate, each after a growing wait, however
 /// many requests arrive: one request every 100 ms for an hour here. Before, every request reran
-/// the whole pass (review r2 finding 4).
+/// the whole pass.
 #[test]
 fn a_persistent_failure_is_retried_a_bounded_number_of_times_with_backoff() {
     let flags = all_on();
@@ -997,7 +997,7 @@ fn interleave<F: std::future::Future>(mut futures: Vec<std::pin::Pin<Box<F>>>) -
 /// Requests an isolate takes while a pass is awaiting must not start passes of their own: they
 /// skip the gate and are served with the schema the database has. Before, every request that
 /// arrived during a slow failing pass started another, so the five-attempt cap and the backoff
-/// did not hold under concurrency (review r3 finding 13).
+/// did not hold under concurrency.
 #[test]
 fn requests_during_a_slow_pass_do_not_start_another() {
     thread_local! {
@@ -1090,7 +1090,7 @@ fn a_request_dropped_mid_pass_releases_the_claim() {
 }
 
 // ---------------------------------------------------------------------------
-// Review r3 S3: requests that need a table or column after the pass has given up
+// Requests that need a table or column after the pass has given up
 // ---------------------------------------------------------------------------
 
 use crate::relay_do::projection_schema::{self as ps, ProjectionTable};
@@ -1190,7 +1190,7 @@ fn projection_probes_name_every_column_the_pass_creates() {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        // A table probed with two column sets (R13-9: by kind and namespace mode)
+        // A table probed with two column sets (by kind and namespace mode)
         // is listed once per set; the fullest set names every column.
         let fullest = ps::ALL
             .iter()
@@ -1368,12 +1368,12 @@ fn a_missing_flag_gated_table_refuses_no_event() {
     }
 }
 
-/// R13-9: under `GOVERNANCE_CASE_NAMESPACE=warn` (the default) the pre-storage probe must not
+/// Under `GOVERNANCE_CASE_NAMESPACE=warn` (the default) the pre-storage probe must not
 /// refuse every 31402 and 31403 merely because one of the two newest columns failed to be added.
 /// `case_prefix` is read only by the namespace gate, which under `warn` only logs; `signed_event`
 /// is written only by the 31403 projections.
 #[test]
-fn r13_9_under_warn_a_missing_new_column_refuses_only_the_kinds_that_need_it() {
+fn under_warn_a_missing_new_column_refuses_only_the_kinds_that_need_it() {
     // A complete schema, then the one column taken away (the pass failed to add it).
     let without_column = |table: &str, column: &str| {
         let db = fresh();

@@ -169,7 +169,7 @@ reverse either.
   even under `warn`. Now `case_prefix` is required only for a 31402 under `GOVERNANCE_CASE_NAMESPACE=enforce` (under `warn`
   the namespace gate only logs, and a failed read is logged), and `signed_event` only for a 31403 (its projection writes
   it, and the decision row is the durable record of the signed event). Test
-  `r13_9_under_warn_a_missing_new_column_refuses_only_the_kinds_that_need_it`. The admin route `unregistered-cases` still
+  `under_warn_a_missing_new_column_refuses_only_the_kinds_that_need_it`. The admin route `unregistered-cases` still
   lists its cases on a database without `case_prefix`, and says the namespace audit is unavailable.
 
 ## Note (2026-12-21, after review 17): the client reads a panel coordinate as the relay does
@@ -183,6 +183,6 @@ shown under `strict` by the client. Both now read the coordinate with `nostr_bbs
 non-canonical `a` is skipped by both and the `panel` tag decides. So do the other client readers of an `a` coordinate
 (calendar RSVPs, profile and badge awards), which also read a `d` containing colons correctly now. The one remaining
 hand split is `governance::parse_panel_address`, which lower-cases the pubkey an operator typed and then hands the result
-to the same parser. Tests `r17_7_client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way` and
-`r17_7_an_ack_bound_by_a_noncanonical_address_binds_to_nothing`, which failed at `7839fc7e`; commit `b8a32807`. Both
+to the same parser. Tests `client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way` and
+`an_ack_bound_by_a_noncanonical_address_binds_to_nothing`, which failed at `7839fc7e`; commit `b8a32807`. Both
 principles of the ADR-2010 note of the same date (after review 17) apply.

@@ -281,7 +281,7 @@ pub fn mute_expires_at(event: &NostrEvent) -> Result<Option<u64>, ModerationEven
     }
 }
 
-// ── Removal attestations (review 17, R17-3) ───────────────────────────────
+// ── Removal attestations ───────────────────────────────
 
 /// The `action` tag value of a [`KIND_MODERATION_ACTION`] that attests a
 /// moderator's removal of one event's content.

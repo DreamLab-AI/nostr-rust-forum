@@ -452,8 +452,7 @@ pub async fn sweep_retention(env: &Env) -> Result<RetentionSweepResult, String> 
 /// `event_tags` side table (migration 0004), an index seek on
 /// `name = 'expiration'`.
 ///
-/// A governance event that has taken effect is never a candidate (review r13,
-/// R13-3): a request a case holds (whatever the case's state), a decision or
+/// A governance event that has taken effect is never a candidate: a request a case holds (whatever the case's state), a decision or
 /// supersession with a decision row, an admitted appeal. Before, the sweep
 /// deleted any kind, so every VisionClaw `vault propose` request (a 14-day
 /// `expiration` on each) vanished from the relay while its case and the

@@ -44,7 +44,7 @@ mod kanban_gate;
 #[cfg(test)]
 mod moderator_removal_tests;
 #[cfg(test)]
-mod r17_tests;
+mod removal_is_a_fact_tests;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
 mod mod_cache;
 mod nip42;
@@ -268,7 +268,7 @@ impl DurableObject for NostrRelayDO {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        // The cron's envelope repair (R13-4). The Worker forwards only
+        // The cron's envelope repair. The Worker forwards only
         // WebSocket upgrades here, so a plain POST to this path can come only
         // from its own `scheduled` handler.
         if req.headers().get("Upgrade")?.as_deref() != Some("websocket")

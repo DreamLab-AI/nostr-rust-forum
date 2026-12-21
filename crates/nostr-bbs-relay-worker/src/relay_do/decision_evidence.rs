@@ -183,12 +183,12 @@ mod tests {
         assert_eq!(response["decisions"][0]["signed_event"], Value::Null);
     }
 
-    /// Review 17, R17-3: a decision whose content a moderator removed, with
+    /// A decision whose content a moderator removed, with
     /// their signed kind-30914 attestation, is served as
     /// `removed_by_moderation`, with what still binds the link and an
     /// attestation a consumer can verify; the content is served to no one.
     #[test]
-    fn r17_3_a_moderated_decision_is_served_with_a_verifiable_attestation() {
+    fn a_moderated_decision_is_served_with_a_verifiable_attestation() {
         use nostr_bbs_core::moderation_events::{
             build_removal_attestation, removal_attestation_refusal,
         };

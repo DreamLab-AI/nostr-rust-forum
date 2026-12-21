@@ -6,8 +6,7 @@
 //! store every admitted request, answer `OK true`, and then run the upsert
 //! and discard its result, so a request another publisher's case held was
 //! acknowledged as if it had been taken: its publisher believed its case was
-//! open while every decision bound to the other request (review r3 finding 6:
-//! any registered agent can open a predictable case id, such as VisionClaw's
+//! open while every decision bound to the other request (any registered agent can open a predictable case id, such as VisionClaw's
 //! `vc-elev-<slug>`, before the agent that needs it).
 //!
 //! Now the relay refuses such a request before storage
@@ -34,7 +33,7 @@ pub(crate) const CASE_HOLDER_SQL: &str = "SELECT c.created_by, c.state, c.nostr_
 /// Withdraw a request the relay stored but its case did not take. Binds `?1`
 /// event id, `?2` author, so it can remove nothing but that author's row, and
 /// nothing a case holds: the case upsert can commit and still report an
-/// error, and a request a case holds is evidence (review r13, undo audit).
+/// error, and a request a case holds is evidence (undo audit).
 pub(crate) const WITHDRAW_REQUEST_SQL: &str =
     "DELETE FROM events WHERE id = ?1 AND pubkey = ?2 AND kind = 31402 \
      AND NOT EXISTS (SELECT 1 FROM broker_cases WHERE nostr_event_id = ?1)";

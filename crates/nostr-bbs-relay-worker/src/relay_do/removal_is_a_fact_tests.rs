@@ -1,8 +1,7 @@
-//! Review 17 (`r17-review-2026-12-21.md`): a deliberate removal is also a
-//! fact the relay must honour.
+//! A deliberate removal is also a fact the relay must honour.
 //!
 //! A governance event that has taken effect is evidence whose signed form
-//! stays recoverable and verifiable while its effect stands (review r13). Its
+//! stays recoverable and verifiable while its effect stands. Its
 //! counterpart: nothing automatic (the envelope repair, the backfill, a
 //! re-broadcast) may bring back what a moderator removed or what a signer
 //! replaced. Each test here was written from the review's description of a
@@ -54,15 +53,15 @@ fn orphan_at(at: u64) -> (Relay, NostrEvent) {
     (relay, decision)
 }
 
-// ── R17-1: a moderator's removal is never undone by the repair ──────────────
+// ── a moderator's removal is never undone by the repair ──────────────
 
-/// R17-1: the report "delete" ran its redaction as a separate step that
+/// The report "delete" ran its redaction as a separate step that
 /// carried on when it failed; the event was then tombstoned and deleted while
 /// its row kept the full content, and the repair (which ignored tombstones)
 /// re-stored and re-broadcast it. The repair now honours the tombstones on
 /// its own, whatever the route did.
 #[test]
-fn r17_1_a_moderated_decision_is_not_republished_when_the_redaction_did_not_land() {
+fn a_moderated_decision_is_not_republished_when_the_redaction_did_not_land() {
     let (relay, _, decision) = decided();
     // The route as it was, with the redaction failed: tombstone, then DELETE.
     for sql in [
@@ -134,11 +133,11 @@ fn r17_1_a_moderated_decision_is_not_republished_when_the_redaction_did_not_land
     assert_eq!(Repairer::new(&relay).run(LATER).restored, 1);
 }
 
-/// R17-1 (defence in depth): a row that carries a removal record, or whose
+/// A row that carries a removal record, or whose
 /// content was cleared, is never restored, even if its text still parses as
 /// an event with content.
 #[test]
-fn r17_1_a_row_with_a_removal_record_or_cleared_content_is_never_restored() {
+fn a_row_with_a_removal_record_or_cleared_content_is_never_restored() {
     for (name, edit) in [
         (
             "removal record beside the content",
@@ -166,13 +165,13 @@ fn tombstones(relay: &Relay) -> (i64, i64) {
     )
 }
 
-/// R17-1, the route: a moderator's removal of a decision is one batch. If
+/// The route: a moderator's removal of a decision is one batch. If
 /// the redaction fails the whole batch rolls back (nothing deleted or
 /// tombstoned); if the redaction changes nothing, the tombstones and the
 /// DELETE, each guarded on the row recording the removal, change nothing
 /// either; otherwise all of it lands.
 #[test]
-fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
+fn a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
     use crate::governance_evidence::{decision_removal_statements, redacted_envelope};
     let (relay, _, decision) = decided();
     let record = redacted_envelope(&decision, "admin", 900, "report-delete");
@@ -253,15 +252,15 @@ fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
     assert_eq!(Repairer::new(&relay).run(LATER).restored, 0);
 }
 
-// ── R17-2: "replaced" is read from the rows, not from `events` ──────────────
+// ── "replaced" is read from the rows, not from `events` ──────────────
 
-/// R17-2: D approves (D1), then supersedes their own decision (S), which by
+/// D approves (D1), then supersedes their own decision (S), which by
 /// design prunes D1's envelope. A moderator removes S for its content (the
 /// redaction lands; no tombstone is needed for this test). The repair used to
 /// see no newer 31403 by D stored, re-store D1 and broadcast it: the address
 /// (31403, D, case) then served the superseded approval as D's current one.
 #[test]
-fn r17_2_removing_a_newer_decision_never_resurrects_the_superseded_one() {
+fn removing_a_newer_decision_never_resurrects_the_superseded_one() {
     let (relay, _, d1) = decided();
     let s = supersession(DECIDER, 200, &d1);
     let admitted = block_on(supersession_gate::admit(&relay, &s))
@@ -299,13 +298,13 @@ fn r17_2_removing_a_newer_decision_never_resurrects_the_superseded_one() {
     assert_eq!(Repairer::new(&relay).run(LATER).restored, 0);
 }
 
-// ── R17-4: every request a decision cites is evidence ──────────────────────
+// ── every request a decision cites is evidence ──────────────────────
 
-/// R17-4: a case decided on R1 is reopened by an appeal; its author re-posts
+/// A case decided on R1 is reopened by an appeal; its author re-posts
 /// R2, which the case takes. The prune then removed R1, the request the
 /// standing first-order decision cites (its `e` tag).
 #[test]
-fn r17_4_a_repost_on_a_reopened_case_never_prunes_the_request_the_decisions_cite() {
+fn a_repost_on_a_reopened_case_never_prunes_the_request_the_decisions_cite() {
     let (relay, r1, decision) = decided();
     let p = appeal(200, "appeal:one", &decision);
     let admitted = block_on(appeal_gate::admit(&relay, &p)).unwrap().unwrap();
@@ -341,13 +340,13 @@ fn r17_4_a_repost_on_a_reopened_case_never_prunes_the_request_the_decisions_cite
     );
 }
 
-// ── R17-5: rows that never verify cannot starve the repair ─────────────────
+// ── rows that never verify cannot starve the repair ─────────────────
 
-/// R17-5: the repair re-read the newest 25 candidates on every run with no
+/// The repair re-read the newest 25 candidates on every run with no
 /// memory of failures, so 25 rows that never verify, newer than a real
 /// orphan, kept it from ever being restored.
 #[test]
-fn r17_5_rows_that_never_verify_cannot_starve_the_repair() {
+fn rows_that_never_verify_cannot_starve_the_repair() {
     let (relay, decision) = orphan_at(100);
     for i in 0..super::envelope_repair::REPAIR_BATCH as u64 {
         // Distinct 16-digit prefixes, so distinct decision ids.
@@ -382,14 +381,14 @@ fn r17_5_rows_that_never_verify_cannot_starve_the_repair() {
     );
 }
 
-// ── R17-6: the deleter's statements carry the predicate ─────────────────────
+// ── the deleter's statements carry the predicate ─────────────────────
 
-/// R17-6: the kind-5 protection ran in the gate, and `process_deletion`'s
+/// The kind-5 protection ran in the gate, and `process_deletion`'s
 /// deletes ran several awaits later, unguarded: a request or decision that
 /// took effect in between was deleted and tombstoned. Each of the deleter's
 /// statements now refuses evidence itself; an ordinary event still goes.
 #[test]
-fn r17_6_the_kind5_deleter_cannot_remove_evidence_whatever_happened_since_the_gate() {
+fn the_kind5_deleter_cannot_remove_evidence_whatever_happened_since_the_gate() {
     use super::governance_deletion::{
         KIND5_DELETE_ADDRESS_SQL, KIND5_DELETE_ANY_SQL, KIND5_DELETE_OWN_SQL,
         KIND5_DELETE_REPLACEABLE_SQL, KIND5_TOMBSTONE_ADDRESS_SQL,
@@ -503,14 +502,14 @@ fn r17_6_the_kind5_deleter_cannot_remove_evidence_whatever_happened_since_the_ga
     assert_eq!((ids, addresses), (1, 1));
 }
 
-// ── R17-7: supersession and appeal targets are full canonical ids ───────────
+// ── supersession and appeal targets are full canonical ids ───────────
 
-/// R17-7: a supersession's `supersedes` target was resolved by its first 16
+/// A supersession's `supersedes` target was resolved by its first 16
 /// characters and never checked as a full id, so a target spelled as the
 /// decision's first 16 hex digits and 48 other characters was admitted and
 /// projected, naming no event.
 #[test]
-fn r17_7_a_supersession_target_must_be_the_full_canonical_id_of_the_decision() {
+fn a_supersession_target_must_be_the_full_canonical_id_of_the_decision() {
     let (relay, _, decision) = decided();
     let named = |target: &str| {
         sign(
@@ -541,9 +540,9 @@ fn r17_7_a_supersession_target_must_be_the_full_canonical_id_of_the_decision() {
     ));
 }
 
-/// R17-7: the same for an appeal's `appeal`-marked target.
+/// The same for an appeal's `appeal`-marked target.
 #[test]
-fn r17_7_an_appeal_target_must_be_the_full_canonical_id_of_the_decision() {
+fn an_appeal_target_must_be_the_full_canonical_id_of_the_decision() {
     let (relay, _, decision) = decided();
     let prefix = &decision.id[..16];
     for target in [
@@ -566,13 +565,13 @@ fn r17_7_an_appeal_target_must_be_the_full_canonical_id_of_the_decision() {
     ));
 }
 
-/// R17-7 (the 64-bit row key): decision rows are keyed by `dec-` and the
+/// Decision rows are keyed by `dec-` and the
 /// first 16 hex digits of the event id. A second decision whose id shares
 /// that prefix cannot overwrite the first: its projection fails (the key is
 /// taken), so it is refused and nothing changes. A characterisation of the
 /// residual risk recorded in ADR-2010, not a regression test.
 #[test]
-fn r17_7_a_decision_id_collision_is_refused_and_overwrites_nothing() {
+fn a_decision_id_collision_is_refused_and_overwrites_nothing() {
     let (relay, request) = Relay::with_case("open", None);
     let decision = decide(DECIDER, 100, &request, APPROVE);
     let admitted = block_on(decision_gate::admit(&relay, &decision))
@@ -608,14 +607,14 @@ fn r17_7_a_decision_id_collision_is_refused_and_overwrites_nothing() {
     );
 }
 
-// ── R17-9: a missing column degrades only what needs it ─────────────────────
+// ── a missing column degrades only what needs it ─────────────────────
 
-/// R17-9: the kind-5 gate's lookup by id read `broker_decisions.signed_event`,
+/// The kind-5 gate's lookup by id read `broker_decisions.signed_event`,
 /// so on a database where that column was never added every kind-5 by `e`
 /// was refused relay-wide with a retryable error. It now falls back to a
 /// lookup without the column (a decision row is then matched by its key).
 #[test]
-fn r17_9_without_the_signed_event_column_a_kind5_by_id_is_still_judged() {
+fn without_the_signed_event_column_a_kind5_by_id_is_still_judged() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     for ddl in [
         crate::BROKER_CASES_CREATE_SQL,
@@ -661,14 +660,14 @@ fn r17_9_without_the_signed_event_column_a_kind5_by_id_is_still_judged() {
     );
 }
 
-// ── R17-10: a reset does not re-broadcast the past ──────────────────────────
+// ── a reset does not re-broadcast the past ──────────────────────────
 
-/// R17-10: after a database reset every kept decision was re-stored and
+/// After a database reset every kept decision was re-stored and
 /// broadcast to every subscriber over the following ticks. A decision older
 /// than the broadcast bound is now restored silently (served to any REQ, sent
 /// to no live subscription); a recent orphan is still announced once.
 #[test]
-fn r17_10_after_a_reset_old_decisions_are_restored_without_a_broadcast() {
+fn after_a_reset_old_decisions_are_restored_without_a_broadcast() {
     let (relay, _, decision) = decided();
     relay.conn.execute("DELETE FROM events", []).unwrap();
     let repair = Repairer::new(&relay);
@@ -686,7 +685,7 @@ fn r17_10_after_a_reset_old_decisions_are_restored_without_a_broadcast() {
     assert_eq!(*repair.announced.borrow(), vec![decision.id.clone()]);
 }
 
-// ── Item 8: a kanban approval that admitted a move is evidence ──────────────
+// ── A kanban approval that admitted a move is evidence ──────────────
 
 /// A kanban 31403 from before KF-37 (a random `d`, so no decision row) whose
 /// approval admitted a card move, recorded in `kanban_move_approvals`, could
@@ -694,7 +693,7 @@ fn r17_10_after_a_reset_old_decisions_are_restored_without_a_broadcast() {
 /// that took effect, so it is evidence like any decision in force; so is the
 /// request it approved.
 #[test]
-fn item8_a_kanban_approval_that_admitted_a_move_is_evidence() {
+fn a_kanban_approval_that_admitted_a_move_is_evidence() {
     let relay = Relay::new();
     let request = sign(
         AGENT,

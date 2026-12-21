@@ -70,7 +70,7 @@ pub(crate) const LATEST_DECISION_SQL: &str = "SELECT decision_id FROM broker_dec
      WHERE case_id = ?1 ORDER BY decided_at DESC, decision_id DESC LIMIT 1";
 
 /// The case of the decision projected from the event whose full id is `?1`
-/// (an appeal's cited decision; review 17, R17-7: the row key is a 64-bit
+/// (an appeal's cited decision; the row key is a 64-bit
 /// prefix of the id, so the full id is checked against the row).
 pub(crate) const DECISION_CASE_SQL: &str = concat!(
     "SELECT d.case_id AS case_id FROM broker_decisions d \
@@ -99,7 +99,7 @@ pub(crate) const RECEIPT_STAGE_SQL: &str =
 /// committed but reported an error (with a read-back that did not answer)
 /// used to be undone, leaving the envelope stored with no projection and the
 /// case open, so a second decision could be projected and stored on it
-/// (review r13, R13-4's double-failure row). An undo is conditional on the
+/// (the double-failure case). An undo is conditional on the
 /// thing it undoes not having taken effect.
 pub(crate) const DECISION_UNDO_RECEIPT_SQL: &str = "DELETE FROM governance_receipts \
      WHERE event_id = ?1 AND stage = 'projection-committed' AND decision_id = ?3 \
@@ -126,7 +126,7 @@ pub(crate) const DECISION_UNDO_ROW_SQL: &str =
 /// it cited still the case's latest. Binds `?1` event id, `?2` case id, `?3`
 /// the appeal's reopening time, `?4` the cited decision id.
 ///
-/// Review r13, R13-5: guarded only on `reopened`, the undo of an appeal whose
+/// Guarded only on `reopened`, the undo of an appeal whose
 /// store stalled across a new decision and a second, acknowledged appeal took
 /// back the second appeal's reopening. A decision on the reopened case makes
 /// it the latest, so the cited decision is no longer, and the undo refuses.
@@ -548,7 +548,7 @@ pub(crate) async fn store<I: GovernanceIo + ?Sized>(
     // the reviewer gate. A delivery that did not project it (a resend of a
     // decision projected before, perhaps by an isolate lost before it could
     // record the delegation) reads the delegatee from the decision row:
-    // recording is an insert-or-ignore, so a repeat changes nothing (R13-4).
+    // recording is an insert-or-ignore, so a repeat changes nothing.
     let (case_id, decision_id, delegate) = match fresh {
         Some(fresh) => (
             fresh.commit.case_id.clone(),

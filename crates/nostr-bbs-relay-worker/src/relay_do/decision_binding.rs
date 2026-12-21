@@ -484,7 +484,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Review r2 finding 2 (2026-12-21): a member publishes a kanban-shaped
+    /// A member publishes a kanban-shaped
     /// 31402 whose `d` is a governance case id that does not exist yet
     /// (VisionClaw's ids are predictable from public graph labels). The case
     /// must still belong to the panel key's request when that arrives, and the

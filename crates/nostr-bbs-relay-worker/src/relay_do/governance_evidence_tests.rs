@@ -1,4 +1,4 @@
-//! A governance event that has taken effect is evidence (review r13).
+//! A governance event that has taken effect is evidence.
 //!
 //! A request a case holds, a decision or supersession with a decision row, and
 //! an admitted appeal must stay recoverable and verifiable for as long as their
@@ -219,13 +219,13 @@ fn superseded_by(relay: &Relay, decision: &NostrEvent) -> Option<String> {
         .unwrap()
 }
 
-// ── R13-2 and every undo on the branch (brief item 3) ───────────────────────
+// ── Every undo and withdraw is conditional ────────────────────────────────────
 
-/// R13-2: the supersession's projection committed but the call reported an
+/// The supersession's projection committed but the call reported an
 /// error. The withdraw used to delete the stored supersession unconditionally,
 /// though the case was already superseded by it.
 #[test]
-fn r13_2_a_supersession_committed_but_reported_failed_keeps_its_envelope() {
+fn a_supersession_committed_but_reported_failed_keeps_its_envelope() {
     let (relay, _, decision) = decided();
     let successor = supersession(OWNER, 200, &decision);
     let admitted = block_on(supersession_gate::admit(&relay, &successor))
@@ -250,7 +250,7 @@ fn r13_2_a_supersession_committed_but_reported_failed_keeps_its_envelope() {
 
 /// The supersession's withdraw still runs when nothing committed.
 #[test]
-fn r13_2_a_supersession_whose_projection_did_not_commit_is_still_withdrawn() {
+fn a_supersession_whose_projection_did_not_commit_is_still_withdrawn() {
     let (relay, _, decision) = decided();
     let successor = supersession(OWNER, 200, &decision);
     let admitted = block_on(supersession_gate::admit(&relay, &successor))
@@ -269,7 +269,7 @@ fn r13_2_a_supersession_whose_projection_did_not_commit_is_still_withdrawn() {
 /// The store committed but D1 reported a failure, the read-back did not
 /// answer, and the withdraw failed too, so the supersession stays stored: the
 /// slot release used to free the target while it was stored, so a second
-/// supersession could take it (two stored successors). Review 17 found that
+/// supersession could take it (two stored successors). A later review found that
 /// without the failed withdraw this test passed with the release's guard
 /// removed (the withdraw had already removed the copy); it now injects it.
 #[test]
@@ -318,13 +318,13 @@ fn undo_audit_a_supersession_slot_is_not_released_while_its_event_is_stored() {
     );
 }
 
-/// R13-4's double-failure row, closed by the undo audit: the decision's store
+/// The double-failure row, closed by the undo audit: the decision's store
 /// committed but D1 reported a failure and the read-back did not answer. The
 /// undo used to run, leaving the event stored with no projection and the case
 /// open, so a second decision was projected and stored: two first-order
 /// 31403s on one case.
 #[test]
-fn r13_4_store_committed_but_reported_failed_cannot_leave_two_decisions() {
+fn store_committed_but_reported_failed_cannot_leave_two_decisions() {
     let (relay, request) = Relay::with_case("open", None);
     let first = decide(DECIDER, 100, &request, APPROVE);
     let admitted = block_on(decision_gate::admit(&relay, &first))
@@ -406,7 +406,7 @@ fn undo_audit_a_request_withdraw_never_removes_a_request_a_case_holds() {
     let _ = pubkey(AGENT);
 }
 
-// ── R13-3: NIP-40 expiry ────────────────────────────────────────────────────
+// ── NIP-40 expiry ────────────────────────────────────────────────────
 
 /// Give the harness the trigger-maintained `event_tags` table the expiry
 /// sweep reads, filled for the rows already stored.
@@ -456,10 +456,10 @@ fn expiring(
     sign(secret, kind, at, tags, content)
 }
 
-/// R13-3: the cron's NIP-40 sweep deleted any kind whose `expiration` had
+/// The cron's NIP-40 sweep deleted any kind whose `expiration` had
 /// passed, governance events that have taken effect included.
 #[test]
-fn r13_3_the_expiry_sweep_never_selects_a_governance_event_that_has_taken_effect() {
+fn the_expiry_sweep_never_selects_a_governance_event_that_has_taken_effect() {
     let relay = Relay::new();
     with_event_tags(&relay);
     let request = expiring(
@@ -589,9 +589,9 @@ fn r13_3_the_expiry_sweep_never_selects_a_governance_event_that_has_taken_effect
     );
 }
 
-/// R13-3: the REQ path hid every event whose `expiration` had passed.
+/// The REQ path hid every event whose `expiration` had passed.
 #[test]
-fn r13_3_the_read_time_expiry_filter_keeps_a_governance_event_that_has_taken_effect() {
+fn the_read_time_expiry_filter_keeps_a_governance_event_that_has_taken_effect() {
     use super::storage::hidden_at_read;
     let decision = expiring(
         DECIDER,
@@ -613,7 +613,7 @@ fn r13_3_the_read_time_expiry_filter_keeps_a_governance_event_that_has_taken_eff
     assert!(hidden_at_read(&note, NOW, false));
 }
 
-// ── R13-4: a projection with no stored envelope ─────────────────────────────
+// ── a projection with no stored envelope ─────────────────────────────
 
 /// An isolate lost between the projection batch and the store: the decision
 /// is in force (row, receipt `projection-committed`, case decided) and its
@@ -634,11 +634,11 @@ fn kind5(secret: [u8; 32], tags: Vec<Vec<String>>) -> NostrEvent {
     sign(secret, 5, 1_000, tags, "")
 }
 
-/// R13-4: the KF-44 gate looked the id up in `events`, so a kind-5 naming an
+/// The KF-44 gate looked the id up in `events`, so a kind-5 naming an
 /// orphan by id or by address was admitted; it tombstoned the id, after which
 /// "resend fixes it" could never work. "Has a decision row" is the test.
 #[test]
-fn r13_4_an_orphan_projection_is_protected_by_id_and_by_address() {
+fn an_orphan_projection_is_protected_by_id_and_by_address() {
     let (relay, decision) = orphan();
     let gate = super::governance_deletion::tests::gate;
     let by_id = kind5(DECIDER, vec![tag(&["e", &decision.id])]);
@@ -656,7 +656,7 @@ fn r13_4_an_orphan_projection_is_protected_by_id_and_by_address() {
     );
     // A decision row with no projected receipt (written before receipts
     // existed, or whose receipt was lost): the decision-row clause alone must
-    // protect it. Review 17 found the receipt clause above satisfied this test
+    // protect it. A later review found the receipt clause above satisfied this test
     // with the decision-row clause removed.
     relay
         .conn
@@ -709,11 +709,11 @@ fn r13_4_an_orphan_projection_is_protected_by_id_and_by_address() {
     assert_eq!(gate(&relay.conn, &other), None);
 }
 
-/// R13-4: a delegation was recorded only for a fresh admission, so an isolate
+/// A delegation was recorded only for a fresh admission, so an isolate
 /// lost after the store left the case `delegated` with no delegation row, and
 /// the resend (a repeat) recorded nothing.
 #[test]
-fn r13_4_a_delegation_is_recorded_when_its_decision_is_resent() {
+fn a_delegation_is_recorded_when_its_decision_is_resent() {
     let (relay, request) = Relay::with_case("open", None);
     let delegate = "d".repeat(64);
     let decision = decide(
@@ -822,10 +822,10 @@ impl super::envelope_repair::RepairIo for Repairer<'_> {
     }
 }
 
-/// R13-4: an orphan is restored from its decision row and broadcast once; a
+/// An orphan is restored from its decision row and broadcast once; a
 /// projection younger than a minute is left to its own delivery.
 #[test]
-fn r13_4_the_repair_pass_restores_an_orphan_and_broadcasts_it_once() {
+fn the_repair_pass_restores_an_orphan_and_broadcasts_it_once() {
     let (relay, decision) = orphan();
     let repair = Repairer::new(&relay);
     // The harness stamps `accepted_at = 1`: at 30 the projection is too young.
@@ -849,7 +849,7 @@ fn r13_4_the_repair_pass_restores_an_orphan_and_broadcasts_it_once() {
 /// The repair never restores an envelope its signer replaced by design, and
 /// never one that does not verify.
 #[test]
-fn r13_4_the_repair_pass_skips_replacement_by_design_and_tampered_rows() {
+fn the_repair_pass_skips_replacement_by_design_and_tampered_rows() {
     let (relay, _, decision) = decided();
     // The signer supersedes their own decision: the store prunes the older
     // envelope at the same address, by design; the row keeps it.
@@ -885,17 +885,17 @@ fn r13_4_the_repair_pass_skips_replacement_by_design_and_tampered_rows() {
     assert_eq!(report.unverifiable, 1);
     assert!(!relay.stored(&successor.id));
     // The older decision is not restored though no newer one is stored: the
-    // rows say the signer replaced it (review 17, R17-2). It stays evidence
+    // rows say the signer replaced it. It stays evidence
     // in its row, served by the decisions API.
     assert!(!relay.stored(&decision.id));
 }
 
-/// R13-7's scenario: a same-signer supersession prunes its target's envelope;
+/// The backfill's scenario: a same-signer supersession prunes its target's envelope;
 /// if its projection then fails, the withdraw leaves no 31403 by that signer
 /// on the case. The target's row keeps the signed event and the repair
 /// restores it.
 #[test]
-fn r13_7_a_same_signer_supersession_whose_projection_failed_leaves_the_target_restorable() {
+fn a_same_signer_supersession_whose_projection_failed_leaves_the_target_restorable() {
     let (relay, _, decision) = decided();
     let successor = supersession(DECIDER, 200, &decision);
     let admitted = block_on(supersession_gate::admit(&relay, &successor))
@@ -917,14 +917,14 @@ fn r13_7_a_same_signer_supersession_whose_projection_failed_leaves_the_target_re
     assert_eq!(relay.state(), "decided");
 }
 
-// ── R13-5: an appeal's undo is bound to that appeal ─────────────────────────
+// ── an appeal's undo is bound to that appeal ─────────────────────────
 
-/// R13-5: appeal P reopens the case and its store stalls; decision B decides
+/// Appeal P reopens the case and its store stalls; decision B decides
 /// the case again; appeal P2, citing B, reopens it and is acknowledged; then
 /// P's store fails. P's undo was guarded only on the case being `reopened`, so
 /// it took back P2's reopening.
 #[test]
-fn r13_5_an_appeal_undo_cannot_take_back_a_later_acknowledged_appeal() {
+fn an_appeal_undo_cannot_take_back_a_later_acknowledged_appeal() {
     let (relay, request, decision) = decided();
     let p = appeal(200, "appeal:p", &decision);
     let admitted_p = block_on(appeal_gate::admit(&relay, &p)).unwrap().unwrap();
@@ -953,7 +953,7 @@ fn r13_5_an_appeal_undo_cannot_take_back_a_later_acknowledged_appeal() {
 
 /// The neighbour: with nothing after it, P's undo still restores the case.
 #[test]
-fn r13_5_an_appeal_whose_store_fails_with_nothing_after_it_is_undone() {
+fn an_appeal_whose_store_fails_with_nothing_after_it_is_undone() {
     let (relay, _, decision) = decided();
     let p = appeal(200, "appeal:p", &decision);
     let admitted = block_on(appeal_gate::admit(&relay, &p)).unwrap().unwrap();
@@ -963,7 +963,7 @@ fn r13_5_an_appeal_whose_store_fails_with_nothing_after_it_is_undone() {
     assert_eq!(relay.receipt(&p.id), None);
 }
 
-// ── R13-6: addressable replacement cannot evict a held request ─────────────
+// ── addressable replacement cannot evict a held request ─────────────
 
 /// A second case opened by the agent, with its stored request.
 fn second_case(relay: &Relay, id: &str) -> NostrEvent {
@@ -987,11 +987,11 @@ fn second_case(relay: &Relay, id: &str) -> NostrEvent {
     request
 }
 
-/// R13-6 (1): an appeal of case X whose own `d` names case Y, which the
+/// An appeal of case X whose own `d` names case Y, which the
 /// appellant also holds, used to be stored at (31402, appellant, Y) and so
 /// prune Y's held request.
 #[test]
-fn r13_6_an_appeal_whose_d_names_a_case_is_refused_and_evicts_nothing() {
+fn an_appeal_whose_d_names_a_case_is_refused_and_evicts_nothing() {
     let (relay, _, decision) = decided();
     let y = second_case(&relay, "vc-elev-other-case");
     let p = appeal(200, "vc-elev-other-case", &decision);
@@ -1006,12 +1006,12 @@ fn r13_6_an_appeal_whose_d_names_a_case_is_refused_and_evicts_nothing() {
     assert!(relay.stored(&y.id), "the held request was evicted");
 }
 
-/// R13-6 (2): a re-post R2 by the case's author passes the pre-check while
+/// A re-post R2 by the case's author passes the pre-check while
 /// the case is open; a decision citing R1 commits; R2's store pruned R1, the
 /// request the decided case holds and the decision cites, and R2 was then
 /// withdrawn. Storing a 31402 no longer evicts a request a case holds.
 #[test]
-fn r13_6_a_request_repost_racing_a_decision_never_evicts_the_held_request() {
+fn a_request_repost_racing_a_decision_never_evicts_the_held_request() {
     let (relay, r1) = Relay::with_case("open", None);
     let r2 = sign(
         AGENT,
@@ -1050,7 +1050,7 @@ fn r13_6_a_request_repost_racing_a_decision_never_evicts_the_held_request() {
 /// held request once the case takes it (the prune runs again after the
 /// projection).
 #[test]
-fn r13_6_an_ordinary_repost_replaces_the_request_once_the_case_takes_it() {
+fn an_ordinary_repost_replaces_the_request_once_the_case_takes_it() {
     let (relay, r1) = Relay::with_case("open", None);
     let r2 = sign(
         AGENT,
@@ -1073,7 +1073,7 @@ fn r13_6_an_ordinary_repost_replaces_the_request_once_the_case_takes_it() {
     assert!(relay.stored(&r2.id));
 }
 
-// ── The exits table (brief item 2) ──────────────────────────────────────────
+// ── The exits table ────────────────────────────────────────────────────────
 
 /// A relay holding one of each governance event that has taken effect: the
 /// request its case holds, the decision the appeal cited, the admitted appeal,
@@ -1185,13 +1185,13 @@ impl Fixture {
 
 /// Every way an event row leaves the relay's store or stops being served,
 /// against every governance event that has taken effect. The table is in the
-/// ADR-2010 note of 2026-12-21 (review r13); one row per block here.
+/// ADR-2010 note of 2026-12-21; one row per block here.
 #[test]
 fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
     let gate = super::governance_deletion::tests::gate;
 
     // 1-3. kind-5 by `e`, by `a`, and with a malformed target: refused for
-    // every signer (KF-44, R13-1, R13-4).
+    // every signer (KF-44).
     let f = fixture();
     for e in f.evidence() {
         let by_id = kind5(DECIDER, vec![tag(&["e", &e.id])]);
@@ -1221,7 +1221,7 @@ fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
     );
 
     // 4. Addressable replacement of a 31402: never evicts the held request or
-    // the admitted appeal (R13-6).
+    // the admitted appeal.
     for (d, at) in [(CASE, 60), ("appeal:one", 160)] {
         let newer = sign(
             AGENT,
@@ -1273,7 +1273,7 @@ fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
     );
     assert_eq!(Repairer::new(&f.relay).run(10_000).restored, 0);
 
-    // 6-7. NIP-40 expiry, the sweep and the read path (R13-3).
+    // 6-7. NIP-40 expiry, the sweep and the read path.
     let f = fixture();
     assert_eq!(sweep_candidates(&f.relay, NOW), vec![f.note.id.clone()]);
     for e in f.evidence() {
@@ -1351,7 +1351,7 @@ fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
 
     // 10. A moderator's report "delete" of a decision for its content: the
     // event goes, the row keeps a redacted record (no content), the API
-    // serves none, and the repair does not bring it back (R13-8).
+    // serves none, and the repair does not bring it back.
     let f = fixture();
     let what: String = f
         .relay
@@ -1394,7 +1394,7 @@ fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
     assert_eq!(v["removed"]["by"], "admin");
     assert_eq!(Repairer::new(&f.relay).run(10_000).scanned, 0);
 
-    // 10, the failure paths (review 17, R17-1). The route's one batch: a
+    // 10, the failure paths. The route's one batch: a
     // redaction that fails rolls the whole removal back; one that changes
     // nothing leaves the event stored and untombstoned.
     let f = fixture();
@@ -1434,7 +1434,7 @@ fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
         f.all_evidence_stored(),
         "deleted though the redaction did not land"
     );
-    // And the route as it was before review 17 (redaction failed, then the
+    // And the route as it was before the removal batch (redaction failed, then the
     // tombstones and the DELETE ran): the repair does not bring it back.
     let f = fixture();
     for sql in [

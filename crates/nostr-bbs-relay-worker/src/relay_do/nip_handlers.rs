@@ -1443,8 +1443,7 @@ impl NostrRelayDO {
         // first request that opens it (`CASE_UPSERT_SQL`), so a member's kanban
         // request with a governance case's `d` (predictable from public labels)
         // used to take the case before its agent asked, after which every
-        // decision on the agent's request was refused before storage (review
-        // r2 finding 2, 2026-12-21). Who may publish a 31402 at all: an active
+        // decision on the agent's request was refused before storage. Who may publish a 31402 at all: an active
         // registered agent (any `d` outside the kanban namespace), or any
         // whitelisted member (kanban namespace only).
         if let Some(reason) = nostr_bbs_core::kanban_namespace_refusal(&event) {
@@ -1465,7 +1464,7 @@ impl NostrRelayDO {
             return;
         }
 
-        // Review r3 S3: an event whose projection (or whose pre-storage
+        // An event whose projection (or whose pre-storage
         // governance gates) needs a table the schema pass has not completed
         // is refused here, before storage, with a retryable error naming the
         // table. Before, the projection failed after the event was stored and
@@ -1635,7 +1634,7 @@ impl NostrRelayDO {
         // (`blocked: case_held_by_another_request`, governance contract v1):
         // the case named by its `d` belongs to another author, is decided, or
         // holds a newer request. Before, it was stored and acknowledged while
-        // the case kept the other request (review r3 finding 6). See
+        // the case kept the other request. See
         // `case_holding`.
         if super::case_holding::opens_or_reposts_case(&event) {
             let held = self.case_holder(governance::request_case_id(&event)).await;
@@ -2136,7 +2135,7 @@ impl NostrRelayDO {
                 return;
             }
             // The case now holds this request: the one it replaced is no
-            // longer protected from the prune, which the store skipped (R13-6).
+            // longer protected from the prune, which the store skipped.
             self.prune_replaced_requests(&event).await;
         }
         if saved {
@@ -4185,7 +4184,7 @@ pub(crate) struct ARefTarget<'a> {
 /// The reference is read by [`nostr_bbs_core::coordinate::parse_coordinate`],
 /// the parser the KF-44 governance gate also uses: it used to be read here as
 /// a decimal number, so `31403.0` passed the gate (which read an integer) and
-/// was deleted here as kind 31403 (review r13, R13-1). A reference that is not
+/// was deleted here as kind 31403. A reference that is not
 /// canonical acts on nothing, and the handler refuses its kind-5 whole first.
 /// Without delete-any privilege the address must be the signer's own.
 pub(crate) fn a_ref_target<'a>(
@@ -4882,7 +4881,7 @@ impl NostrRelayDO {
             // address, if replaceable, as the report route records), read from
             // the row before it goes. A claim naming the wrong author blocks
             // nothing: the id commits to its author.
-            // Review 17 (R17-6): every statement below carries the "has not
+            // Every statement below carries the "has not
             // taken effect" predicate itself, so whatever came to take effect
             // since the gate ran is neither tombstoned nor deleted.
             let well_formed = is_canonical_event_id(target_id);
@@ -5206,7 +5205,7 @@ impl NostrRelayDO {
         }
 
         // `a` is `<kind>:<pubkey>:<d>`, read by the one coordinate parser
-        // (R13-1); we only honour a 31400 address in canonical form.
+        //; we only honour a 31400 address in canonical form.
         let addressed = governance::extract_tag(&event.tags, "a").and_then(|a| {
             let c = nostr_bbs_core::coordinate::parse_coordinate(a).ok()?;
             (c.kind == governance::KIND_PANEL_DEFINITION)

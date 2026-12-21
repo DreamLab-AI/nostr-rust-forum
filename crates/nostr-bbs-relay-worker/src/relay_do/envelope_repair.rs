@@ -8,7 +8,7 @@
 //! supersession that pruned its target's envelope and was then withdrawn, or an
 //! operator act that removed `events` rows (the database reset). Subscribers
 //! never saw such a decision, and before this change only the publisher's
-//! resend of the very same signed event could repair it (review r13, R13-4).
+//! resend of the very same signed event could repair it.
 //!
 //! Every decision row since migration `0021` (and every older row the one-time
 //! backfill could fill: see `lib.rs` `backfill_signed_events_once`) keeps the
@@ -17,17 +17,17 @@
 //! its signature checked, its kind, `d` and decision id matching the row),
 //! stores it, and broadcasts it once, when the store inserted it and it is
 //! recent ([`REPAIR_ANNOUNCE_MAX_AGE_SECS`]); an older one is restored
-//! silently (review 17, R17-10): served to every REQ, sent to no live
+//! silently: served to every REQ, sent to no live
 //! subscription, so a database reset does not replay the past to every
 //! subscriber. It runs from the cron (bounded: [`REPAIR_BATCH`] rows a tick)
 //! inside the relay's Durable Object, so the broadcast reaches connected
 //! subscribers. It pages through the candidates with a durable cursor
 //! ([`REPAIR_CURSOR_SETTING`], newest first, wrapping to the start when a
 //! page comes back short), so rows that never verify cannot hold the others
-//! back for ever (R17-5): each is looked at once a cycle.
+//! back for ever: each is looked at once a cycle.
 //!
 //! What it never restores (a deliberate removal is a fact the repair honours,
-//! review 17):
+//! see `moderation.rs`):
 //! - a row whose envelope was removed by a moderator for its content (the row
 //!   keeps a redacted record with `removed` and no `content`, see
 //!   `moderation.rs`), and any row whose kept event carries a removal record
@@ -49,7 +49,7 @@
 //! - an envelope its signer has replaced by design: the rows record a newer
 //!   decision by the same signer on the case, so the older one stays in its
 //!   row only. This is read from `broker_decisions`, the chain the relay
-//!   recorded, never from what `events` happens to hold (review 17, R17-2):
+//!   recorded, never from what `events` happens to hold:
 //!   when the newer decision is itself removed by a moderator, or lost, the
 //!   older one is still not its signer's current decision at the address
 //!   (31403, signer, case), and re-storing it would make every NIP-33 reader
@@ -77,13 +77,13 @@ pub(crate) const REPAIR_BATCH: u32 = 25;
 pub(crate) const REPAIR_MIN_AGE_SECS: u64 = 60;
 
 /// A restored decision signed longer ago than this (by its `created_at`) is
-/// stored without a broadcast (R17-10). An orphan left by a lost isolate is
+/// stored without a broadcast. An orphan left by a lost isolate is
 /// repaired within a few cron ticks and is announced; a decision restored
 /// after a database reset is usually older and is not.
 pub(crate) const REPAIR_ANNOUNCE_MAX_AGE_SECS: u64 = 3_600;
 
 /// `settings` key holding the repair's cursor: `<decided_at>:<decision_id>` of
-/// the last row examined, or absent to start from the newest (R17-5).
+/// the last row examined, or absent to start from the newest.
 pub(crate) const REPAIR_CURSOR_SETTING: &str = "governance_envelope_repair_cursor";
 
 /// Where a cycle starts: past every `decided_at` (2^53 - 1, exact in a
@@ -103,7 +103,7 @@ pub(crate) fn parse_cursor(text: &str) -> Option<RepairCursor> {
 /// skipping rows that carry a removal record or no `content`, ids and
 /// addresses tombstoned under the signer, rows that are not their signer's
 /// decision in force on the case (a newer decision row by the same signer on
-/// the case exists: replacement by design, read from the rows, R17-2) and
+/// the case exists: replacement by design, read from the rows) and
 /// projections accepted after `?1`, after the cursor (`?3` its `decided_at`,
 /// `?4` its decision id). Binds `?1` the age cut-off, `?2` the batch size.
 pub(crate) const ORPHANED_DECISIONS_SQL: &str = "SELECT d.decision_id AS decision_id, \

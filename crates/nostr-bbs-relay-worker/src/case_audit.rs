@@ -194,7 +194,7 @@ pub async fn handle_list(req: &Request, env: &Env) -> Result<Response> {
             .map(|v| v.to_string())
             .as_deref(),
     );
-    // Review r13 (R13-9): these read `agent_registry.case_prefix`. On a
+    // These read `agent_registry.case_prefix`. On a
     // database whose schema pass has not added it, the namespace audit says
     // so and the `cases` list above is still served.
     let namespace = match namespace_audit(&db, limit).await {

@@ -342,7 +342,7 @@ impl NostrRelayDO {
             .filter(|t| t.len() >= 2 && t[0] == "a")
             .take(DELETION_TARGET_LIMIT)
         {
-            // The one coordinate parser (R13-1); the kind-5 was already
+            // The one coordinate parser; the kind-5 was already
             // refused whole if any `a` value is not canonical.
             let Ok(nostr_bbs_core::coordinate::Coordinate {
                 kind,
@@ -688,7 +688,7 @@ mod tests {
 
     // -- Fixtures ----------------------------------------------------------------
 
-    // Coordinates are read by the one canonical parser (R13-1): a 64-hex
+    // Coordinates are read by the one canonical parser: a 64-hex
     // lower-case pubkey.
     const BOARD_PK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const BOARD_COORD: &str =

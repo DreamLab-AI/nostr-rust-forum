@@ -5,7 +5,7 @@
 //! `SCHEMA_PASS_MAX_ATTEMPTS`, with whatever schema the database has). Several kinds are stored
 //! and then projected into their own tables. Before, a projection that hit a missing table or
 //! column failed after the event was stored and acknowledged: a partial write, with the stored
-//! event and no projection (review r3, suspected S3). Worse, the pre-storage governance gates
+//! event and no projection. Worse, the pre-storage governance gates
 //! read through the same tables and treated an error as "nothing found": with
 //! `broker_cases.effective_tier` missing, the FR2.2 rationale check was skipped and the decision
 //! stored.
@@ -62,8 +62,7 @@ pub(crate) const BROKER_CASES: ProjectionTable = ProjectionTable {
 };
 
 /// `broker_decisions` as the 31402 paths read it (an appeal's cited decision):
-/// every column but `signed_event`, which only the 31403 projections write
-/// (review r13, R13-9).
+/// every column but `signed_event`, which only the 31403 projections write.
 pub(crate) const BROKER_DECISIONS_READ: ProjectionTable = ProjectionTable {
     table: "broker_decisions",
     columns: &[
@@ -140,7 +139,7 @@ pub(crate) const BROKER_ROLES: ProjectionTable = ProjectionTable {
 /// (`panel_address`) when a request is projected. Not `case_prefix`: the
 /// namespace gate reads it, and under `GOVERNANCE_CASE_NAMESPACE=warn` (the
 /// default) that gate only logs, so a failed `case_prefix` column must not
-/// refuse every 31402 and 31403 (review r13, R13-9).
+/// refuse every 31402 and 31403.
 pub(crate) const AGENT_REGISTRY: ProjectionTable = ProjectionTable {
     table: "agent_registry",
     columns: &[
@@ -284,7 +283,7 @@ pub(crate) fn projection_tables(kind: u64) -> &'static [&'static ProjectionTable
 }
 
 /// [`projection_tables`] for the namespace mode: `enforce` also needs `case_prefix` for a
-/// 31402. Which column each mode needs (review r13, R13-9): `case_prefix` only under
+/// 31402. Which column each mode needs: `case_prefix` only under
 /// `enforce`, and only for a 31402; `signed_event` only for a 31403, in every mode (the
 /// projection writes it, and the decision row is the durable record of the signed event).
 pub(crate) fn projection_tables_for(

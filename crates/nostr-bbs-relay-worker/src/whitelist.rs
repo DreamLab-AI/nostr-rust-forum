@@ -569,7 +569,7 @@ pub async fn handle_reset_db(mut req: Request, env: &Env) -> Result<Response> {
     };
 
     let db = env.d1("DB")?;
-    // Review r13: a reset is a deliberate operator act and is not blocked,
+    // A reset is a deliberate operator act and is not blocked,
     // but it says what it removes of the governance evidence. The governance
     // tables are not reset: decision rows keep their signed events, and the
     // envelope repair restores those envelopes on the next cron ticks.

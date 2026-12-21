@@ -52,7 +52,7 @@ struct ResolveReportBody {
     /// For a "delete" of a governance decision: the moderator's signed
     /// kind-30914 removal attestation
     /// (`nostr_bbs_core::moderation_events::build_removal_attestation`),
-    /// kept in the decision row's removal record (review 17, R17-3).
+    /// kept in the decision row's removal record.
     #[serde(default)]
     moderation_action: Option<nostr_bbs_core::event::NostrEvent>,
 }
@@ -237,7 +237,7 @@ pub async fn handle_list_reports(req: &Request, env: &Env) -> Result<Response> {
 ///
 /// Resolve a report. Body: `{ "report_id": 123, "resolution": "dismiss"|"hide"|"delete", "reason": "..." }`,
 /// plus `"moderation_action": <signed kind-30914>` to delete a governance
-/// decision in force (review 17, R17-3). NIP-98 admin-only.
+/// decision in force. NIP-98 admin-only.
 pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let request_url = url.to_string();
@@ -303,7 +303,7 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
         _ => unreachable!(),
     };
 
-    // A "delete" is planned before anything changes (review 17, R17-1): when
+    // A "delete" is planned before anything changes: when
     // what the target is cannot be read, nothing is removed and the report
     // stays pending, so a moderator's removal can never half-happen.
     let plan = if resolution == "delete" {
@@ -336,7 +336,7 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
     } else {
         None
     };
-    // R17-3: a decision's content is removed only with the moderator's signed
+    // A decision's content is removed only with the moderator's signed
     // attestation, which the record keeps, so a consumer can verify who
     // removed it. Refused before anything changes.
     if plan.as_ref().is_some_and(RemovalPlan::needs_attestation) {
@@ -399,7 +399,7 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
             };
             match plan {
                 Some(RemovalPlan::Decision { record }) => {
-                    // R17-1: redaction, tombstones and DELETE in one D1 batch
+                    // Redaction, tombstones and DELETE in one D1 batch
                     // (one transaction); each step after the redaction acts
                     // only if the row records the removal.
                     match remove_decision(&db, &report.reported_event_id, &record, now).await {

@@ -337,7 +337,7 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         .await;
 
     let mut events_purged = false;
-    // Review r13: the purge keeps the user's governance events that have
+    // The purge keeps the user's governance events that have
     // taken effect (a request a case holds, a decision with a decision row,
     // an admitted appeal) and says how many; see `governance_evidence`.
     let mut governance_events_kept: Option<u64> = None;

@@ -23,7 +23,7 @@
 //! them meanwhile.
 //!
 //! A decision whose envelope a moderator removed for its content (the relay's
-//! report "delete" route; review r13, R13-8) keeps a redacted record in its
+//! report "delete" route) keeps a redacted record in its
 //! row instead: the fields that bind the envelope (`id`, `pubkey`,
 //! `created_at`, `kind`, `tags`, `sig`), `content_sha256`, and `removed`
 //! (`by`, `at`, `route`). It is served as `envelope_removed`, and
@@ -32,13 +32,12 @@
 //! link is no longer verifiable from this response; anyone holding the
 //! original can check it against the hash, the id and the signature.
 //!
-//! Each entry also states the link's standing in `link_status` (review 17,
-//! R17-3): `signed` (verify `signed_event`), `removed_by_moderation` (see
+//! Each entry also states the link's standing in `link_status`: `signed` (verify `signed_event`), `removed_by_moderation` (see
 //! `removal`: when, by which key, the moderator's signed kind-30914
 //! attestation, and the fields that still bind the link) or `unavailable`
 //! (no signed copy kept). A consumer must never read a removed link as a
 //! link that was never signed: what it does with one is set out in the
-//! ADR-2010 note of 2026-12-21 (after review 17).
+//! ADR-2010 note of 2026-12-21 on deliberate removals.
 //!
 //! This file has no dependency beyond `serde` and `serde_json`; the relay
 //! worker's tests include it by path to check a chain its projection wrote
@@ -125,7 +124,7 @@ pub(crate) const LINK_REMOVED_BY_MODERATION: &str = "removed_by_moderation";
 /// `0021` and not backfilled): the link can only be checked against the relay.
 pub(crate) const LINK_UNAVAILABLE: &str = "unavailable";
 
-/// The machine-readable account of a removed link (review 17, R17-3), from
+/// The machine-readable account of a removed link, from
 /// the row's redacted record:
 ///
 /// - `removed_at`, `removed_by` (the moderator's hex key, as the relay
@@ -218,11 +217,11 @@ mod tests {
         );
     }
 
-    /// R13-8: a decision a moderator removed for its content serves no
+    /// A decision a moderator removed for its content serves no
     /// content: `signed_event` is null and the redacted record is served as
     /// `envelope_removed`; the row's reasoning was cleared by the relay.
     #[test]
-    fn r13_8_a_redacted_envelope_serves_no_content() {
+    fn a_redacted_envelope_serves_no_content() {
         let record = r#"{"id":"x","pubkey":"p","created_at":1,"kind":31403,"tags":[],"sig":"s","content_sha256":"ab","removed":{"by":"admin","at":5,"route":"report-delete"}}"#;
         let v = decision_json(&row(Some(record)));
         assert_eq!(v["signed_event"], Value::Null);
@@ -233,10 +232,10 @@ mod tests {
         assert_eq!(v["signed_event"]["content"], "c");
     }
 
-    /// R17-3: a removed link is stated in its own machine-readable fields,
+    /// A removed link is stated in its own machine-readable fields,
     /// distinct from a row that never had a signed copy.
     #[test]
-    fn r17_3_a_removed_link_is_unambiguous_and_machine_readable() {
+    fn a_removed_link_is_unambiguous_and_machine_readable() {
         let attestation = json!({"id":"a1","pubkey":"m","created_at":5,"kind":30914,
             "tags":[["d","remove-content:x"],["e","x"],["p","p"],["action","remove-content"]],
             "content":"unlawful","sig":"s2"});

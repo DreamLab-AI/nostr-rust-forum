@@ -1,5 +1,5 @@
 //! Fill `broker_decisions.signed_event` for rows written before migration
-//! `0021`, from the envelopes the relay still stores (review r13, R13-7).
+//! `0021`, from the envelopes the relay still stores.
 //!
 //! Migration `0021` added the column and said rows before it could not be
 //! filled in. They can, while the envelope is still in `events`: a decision id
@@ -16,7 +16,7 @@
 //! `settings` ([`BACKFILL_CURSOR_SETTING`]). The next run continues after it.
 //! A page is found by a range on the `events` primary key (an id between the
 //! row's 16-digit prefix and that prefix followed by `g`), so its cost grows
-//! with the rows it reads, not with the table (review 17, R17-8; the join on
+//! with the rows it reads, not with the table (the join on
 //! `substr(e.id, 1, 16)` it replaced scanned every stored 31403 for each
 //! row). When a page comes back short the job is done and
 //! [`BACKFILL_DONE_SETTING`] records when. It runs at the end of each schema
@@ -40,7 +40,7 @@ pub(crate) const BACKFILL_MAX_PAGES: u32 = 10;
 /// `settings` key holding the last decision id examined.
 pub(crate) const BACKFILL_CURSOR_SETTING: &str = "governance_signed_event_backfill_cursor";
 /// `settings` key marking the backfill done for this database; its value is
-/// the unix time it finished (`1` from a relay before review 17).
+/// the unix time it finished (`1` from an earlier relay build).
 pub(crate) const BACKFILL_DONE_SETTING: &str = "governance_signed_events_backfilled";
 
 /// Rows still without a signed event whose envelope is stored, after the
@@ -147,7 +147,7 @@ pub(crate) async fn run<I: BackfillIo + ?Sized>(
             report.done = true;
             return Ok(report);
         }
-        // Rows written without their signed copy since it finished (R17-8).
+        // Rows written without their signed copy since it finished.
         io.reopen().await?;
     }
     let mut cursor = io.cursor().await?;
@@ -414,11 +414,11 @@ mod tests {
             .unwrap()
     }
 
-    /// R13-7: a pre-0021 row (`signed_event` NULL) is filled from the stored
+    /// A pre-0021 row (`signed_event` NULL) is filled from the stored
     /// envelope, verified, once; a row whose stored event does not verify is
     /// left NULL; the job is resumable and stops when done.
     #[test]
-    fn r13_7_pre_0021_decision_rows_are_backfilled_from_stored_envelopes() {
+    fn pre_0021_decision_rows_are_backfilled_from_stored_envelopes() {
         let (relay, request) = Relay::with_case("open", None);
         relay
             .conn
@@ -525,12 +525,12 @@ mod tests {
             .unwrap();
     }
 
-    /// R17-8: the page query joined on `substr(e.id, 1, 16)`, which no index
+    /// The page query joined on `substr(e.id, 1, 16)`, which no index
     /// serves: for each NULL row it scanned every stored 31403 (4.9 s for one
     /// page at 5,000 x 5,000 on SQLite). It is now a range on the events
     /// primary key.
     #[test]
-    fn r17_8_the_backfill_page_is_keyed_on_the_event_id() {
+    fn the_backfill_page_is_keyed_on_the_event_id() {
         let (relay, _) = Relay::with_case("open", None);
         // The indexes a deployed relay has on `events` (`ensure_schema`).
         relay
@@ -569,12 +569,12 @@ mod tests {
         );
     }
 
-    /// R17-8: once "done" the backfill never ran again, so decision rows
+    /// Once "done" the backfill never ran again, so decision rows
     /// written without the signed copy afterwards (by `main`'s worker during a
     /// rollback, whose envelopes are stored) stayed empty for ever, and the
     /// repair cannot restore an empty row. It resumes when such a row exists.
     #[test]
-    fn r17_8_the_backfill_resumes_for_rows_written_empty_after_it_finished() {
+    fn the_backfill_resumes_for_rows_written_empty_after_it_finished() {
         let (relay, request) = Relay::with_case("open", None);
         with_settings(&relay);
         let io = Sqlite(&relay.conn);

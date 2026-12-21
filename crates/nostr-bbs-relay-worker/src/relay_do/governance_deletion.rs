@@ -43,7 +43,7 @@ use super::NostrRelayDO;
 /// `e`. Binds `?1` a JSON array of the ids. Ids are matched exactly, as the
 /// deletion is.
 ///
-/// Stored or not (review r13, R13-4): "has a projection" is the test, not "is
+/// Stored or not: "has a projection" is the test, not "is
 /// in the event store". A decision whose envelope was never stored (an isolate
 /// lost between the projection and the store) is protected by its decision
 /// row, which keeps the signed event (`signed_event`, whose `id` must be the
@@ -69,7 +69,7 @@ pub(crate) const PROTECTED_BY_ID_SQL: &str = concat!(
 );
 
 /// [`PROTECTED_BY_ID_SQL`] for a database without `broker_decisions.signed_event`
-/// (review 17, R17-9: an `ALTER` that never landed). The gate runs it when the
+/// (an `ALTER` that never landed). The gate runs it when the
 /// first lookup fails, so a missing column degrades only the one clause that
 /// needs it: a decision row is then matched by its key (`dec-` and the first
 /// 16 hex digits), which may protect an unrelated id that shares the prefix
@@ -97,7 +97,7 @@ pub(crate) const PROTECTED_BY_ID_WITHOUT_COPY_SQL: &str = concat!(
 /// deletion's `created_at`.
 ///
 /// A stored version is judged by its own `created_at`. One that is not stored
-/// (R13-4) is found by its projection: for 31403, a decision row by the author
+/// Is found by its projection: for 31403, a decision row by the author
 /// on the case `d` names (`decided_at` is the event's `created_at`); for 31402,
 /// the case `d` names, opened by the author, holding a request the relay does
 /// not store (its time is unknown, so the address is protected). An admitted
@@ -118,13 +118,13 @@ pub(crate) const PROTECTED_AT_ADDRESS_SQL: &str = concat!(
 );
 
 /// The governance events that have taken effect among the ids in `?1` (a
-/// JSON array): the REQ path's NIP-40 filter keeps these (R13-3).
+/// JSON array): the REQ path's NIP-40 filter keeps these.
 pub(crate) const TAKEN_EFFECT_AMONG_SQL: &str = concat!(
     "SELECT e.id AS id FROM events e WHERE e.id IN (SELECT value FROM json_each(?1)) AND ",
     governance_taken_effect!()
 );
 
-// ── The deleter's own statements (review 17, R17-6) ───────────────────────
+// ── The deleter's own statements ───────────────────────
 //
 // The gate above runs before the kind-5 is stored; `process_deletion` runs
 // after the store, the topic memo, the `OK` and the broadcast, several D1
@@ -277,7 +277,7 @@ impl NostrRelayDO {
         if deletion.kind != 5 {
             return None;
         }
-        // R13-1: a target in a form the relay would not act on exactly is
+        // A target in a form the relay would not act on exactly is
         // refused whole, before the lookups, so no reader can read it another way.
         if let Some(reason) = nostr_bbs_core::coordinate::deletion_target_refusal(deletion) {
             return Some(reason);
@@ -294,7 +294,7 @@ impl NostrRelayDO {
         if !ids.is_empty() {
             let answer = match serde_json::to_string(&ids) {
                 Ok(json) => {
-                    // R17-9: the full lookup, then the one without the
+                    // The full lookup, then the one without the
                     // `signed_event` column if that failed.
                     let mut answer = Err(());
                     for sql in [PROTECTED_BY_ID_SQL, PROTECTED_BY_ID_WITHOUT_COPY_SQL] {
@@ -366,7 +366,7 @@ pub(crate) mod tests {
         let mut answers: Vec<Found> = Vec::new();
         if !ids.is_empty() {
             // As the relay: the full lookup, then the one without the
-            // `signed_event` column if that failed (R17-9).
+            // `signed_event` column if that failed.
             let json = serde_json::to_string(&ids).unwrap();
             let by_id = |sql: &str| {
                 conn.query_row(sql, [&json], |r| r.get::<_, String>(0))
@@ -633,13 +633,13 @@ pub(crate) mod tests {
         assert!(DELETION_LOOKUP_FAILED.starts_with("error: "));
     }
 
-    /// R13-1: the gate read an `a` tag's kind as an integer while the deleter
+    /// The gate read an `a` tag's kind as an integer while the deleter
     /// read it as a decimal number, so `31403.0` (and the reviewer's other
     /// spellings) slipped past the gate and deleted the decision in force.
     /// Whatever the spelling, the gate must refuse it or the deleter must
     /// ignore it.
     #[test]
-    fn r13_1_a_kind_spelled_as_a_decimal_neither_passes_the_gate_nor_deletes() {
+    fn a_kind_spelled_as_a_decimal_neither_passes_the_gate_nor_deletes() {
         let (relay, request) = Relay::with_case("open", None);
         let decision = decide(DECIDER, 100, &request, APPROVE);
         decide_(&relay, &decision);
@@ -656,7 +656,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// R13-1: a coordinate that is not in canonical form (kind as plain
+    /// A coordinate that is not in canonical form (kind as plain
     /// decimal digits with no sign, point, exponent, leading zero or
     /// whitespace; a 64-hex lower-case pubkey) is refused as malformed, so no
     /// reader (the gate, the deleter, a client folding the stored kind-5)
@@ -664,7 +664,7 @@ pub(crate) mod tests {
     /// `d` (NIP-01 splits twice), so they name another address, and the gate
     /// and the deleter must agree on which.
     #[test]
-    fn r13_1_a_non_canonical_coordinate_is_refused_and_extra_segments_agree() {
+    fn a_non_canonical_coordinate_is_refused_and_extra_segments_agree() {
         let (relay, request) = Relay::with_case("open", None);
         let decision = decide(DECIDER, 100, &request, APPROVE);
         decide_(&relay, &decision);
@@ -709,11 +709,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// R13-1, the `e` path: an id the relay would not match exactly (upper
+    /// The `e` path: an id the relay would not match exactly (upper
     /// case, surrounding whitespace) but a client folding the kind-5 might
     /// still hide is refused as malformed, for every signer.
     #[test]
-    fn r13_1_a_non_canonical_e_id_is_refused_as_malformed() {
+    fn a_non_canonical_e_id_is_refused_as_malformed() {
         let (relay, request) = Relay::with_case("open", None);
         let decision = decide(DECIDER, 100, &request, APPROVE);
         decide_(&relay, &decision);
