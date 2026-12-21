@@ -39,6 +39,8 @@ pub(crate) struct Faulty<'a> {
     pub(crate) project_commits_then_fails: Cell<bool>,
     /// The read-back "is the event stored?" does not answer.
     pub(crate) holds_unknown: Cell<bool>,
+    /// The next withdraw fails (D1 error): it removes nothing.
+    pub(crate) withdraw_fails: Cell<bool>,
 }
 
 impl<'a> Faulty<'a> {
@@ -48,6 +50,7 @@ impl<'a> Faulty<'a> {
             store_commits_then_fails: Cell::new(false),
             project_commits_then_fails: Cell::new(false),
             holds_unknown: Cell::new(false),
+            withdraw_fails: Cell::new(false),
         }
     }
 
@@ -155,7 +158,9 @@ impl SupersessionIo for Faulty<'_> {
         }
     }
     async fn withdraw(&self, event: &NostrEvent) {
-        self.relay.withdraw(event).await
+        if !self.withdraw_fails.replace(false) {
+            self.relay.withdraw(event).await
+        }
     }
 }
 
@@ -258,9 +263,12 @@ fn r13_2_a_supersession_whose_projection_did_not_commit_is_still_withdrawn() {
     assert_eq!(superseded_by(&relay, &decision), None, "the slot is free");
 }
 
-/// The store committed but D1 reported a failure, and the read-back did not
-/// answer: the slot release used to free the target while the supersession
-/// was stored, so a second supersession could take it (two stored successors).
+/// The store committed but D1 reported a failure, the read-back did not
+/// answer, and the withdraw failed too, so the supersession stays stored: the
+/// slot release used to free the target while it was stored, so a second
+/// supersession could take it (two stored successors). Review 17 found that
+/// without the failed withdraw this test passed with the release's guard
+/// removed (the withdraw had already removed the copy); it now injects it.
 #[test]
 fn undo_audit_a_supersession_slot_is_not_released_while_its_event_is_stored() {
     let (relay, _, decision) = decided();
@@ -271,7 +279,12 @@ fn undo_audit_a_supersession_slot_is_not_released_while_its_event_is_stored() {
     let io = Faulty::new(&relay);
     io.store_commits_then_fails.set(true);
     io.holds_unknown.set(true);
+    io.withdraw_fails.set(true);
     assert!(block_on(supersession_gate::store_and_project(&io, &first, &admitted)).is_err());
+    assert!(
+        relay.stored(&first.id),
+        "the failed withdraw left the copy, which the release's guard must see"
+    );
     // Whatever happened to the stored copy, the relay never ends up holding
     // two successors of one decision.
     // The target's own signer: a different address from the first, so the
@@ -637,6 +650,22 @@ fn r13_4_an_orphan_projection_is_protected_by_id_and_by_address() {
     assert_eq!(
         gate(&relay.conn, &by_address),
         Some(governance::GOVERNANCE_EVENT_PROTECTED)
+    );
+    // A decision row with no projected receipt (written before receipts
+    // existed, or whose receipt was lost): the decision-row clause alone must
+    // protect it. Review 17 found the receipt clause above satisfied this test
+    // with the decision-row clause removed.
+    relay
+        .conn
+        .execute(
+            "DELETE FROM governance_receipts WHERE event_id = ?1",
+            [&decision.id],
+        )
+        .unwrap();
+    assert_eq!(
+        gate(&relay.conn, &by_id),
+        Some(governance::GOVERNANCE_EVENT_PROTECTED),
+        "an orphan with no receipt is protected by its decision row"
     );
     // The request its case holds, were it lost, is protected too.
     let request_id: String = relay
@@ -1361,6 +1390,65 @@ fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
     assert_eq!(v["sig"], f.successor.sig);
     assert_eq!(v["removed"]["by"], "admin");
     assert_eq!(Repairer::new(&f.relay).run(10_000).scanned, 0);
+
+    // 10, the failure paths (review 17, R17-1). The route's one batch: a
+    // redaction that fails rolls the whole removal back; one that changes
+    // nothing leaves the event stored and untombstoned.
+    let f = fixture();
+    let record =
+        crate::governance_evidence::redacted_envelope(&f.second, "admin", 900, "report-delete");
+    let removal =
+        || crate::governance_evidence::decision_removal_statements(&f.second.id, &record, 900);
+    f.relay
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_redaction BEFORE UPDATE ON broker_decisions \
+             BEGIN SELECT RAISE(ABORT, 'D1_ERROR'); END",
+        )
+        .unwrap();
+    assert!(super::governance_harness::d1_batch(&f.relay.conn, removal()).is_err());
+    f.relay
+        .conn
+        .execute_batch("DROP TRIGGER fail_redaction")
+        .unwrap();
+    assert!(f.all_evidence_stored());
+    f.relay
+        .conn
+        .execute(
+            "UPDATE broker_decisions SET signed_event = json_set(signed_event, '$.id', ?1) \
+             WHERE decision_id = ?2",
+            params![
+                "f".repeat(64),
+                super::nip_handlers::decision_id_for_event(&f.second.id)
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        super::governance_harness::d1_batch(&f.relay.conn, removal()).unwrap(),
+        vec![0, 0, 0, 0]
+    );
+    assert!(
+        f.all_evidence_stored(),
+        "deleted though the redaction did not land"
+    );
+    // And the route as it was before review 17 (redaction failed, then the
+    // tombstones and the DELETE ran): the repair does not bring it back.
+    let f = fixture();
+    for sql in [
+        crate::TOMBSTONE_EVENT_ROW_SQL,
+        crate::TOMBSTONE_EVENT_ROW_ADDRESS_SQL,
+    ] {
+        f.relay
+            .conn
+            .execute(sql, params![f.second.id, 900])
+            .unwrap();
+    }
+    f.relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&f.second.id])
+        .unwrap();
+    assert_eq!(Repairer::new(&f.relay).run(10_000).restored, 0);
+    assert!(!f.relay.stored(&f.second.id));
     // A held request removed this way has no copy anywhere: the reply says so.
     let what: String = f
         .relay
