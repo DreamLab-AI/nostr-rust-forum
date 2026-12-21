@@ -334,3 +334,128 @@ comment was corrected. New `settings` keys only: `governance_signed_event_backfi
   schema change was made to keep one; a `governance_receipts.signed_event` column would close it, which needs a migration).
   It is protected from deletion by id and is completed only by its publisher's resend. Whether D1 can report an error for a
   batch that committed was not tested; every guard above is written for the case that it can.
+
+## Note (2026-12-21, after review 17): a deliberate removal is also a fact
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Nothing is
+deployed. Review 17 (`/workspace/estate-audit-2026-12-20/r17-review-2026-12-21.md`) reviewed the previous note's pass
+(`c868e0f4..7839fc7e`) and found that the new machinery (the envelope repair, the backfill) met deliberate removal and
+undid it. Each choice below that the review left open is the coordinator's recommendation; the owner may reverse it.
+
+**The two principles every change is now held to.**
+
+1. *Evidence stays.* A governance event that has taken effect is evidence whose signed form stays recoverable and
+   verifiable while its effect stands (the previous note).
+2. *A deliberate removal is also a fact the system must honour.* Nothing automatic (the envelope repair, the backfill, a
+   re-broadcast) may bring back what a moderator removed or what a signer replaced. A removal is recorded where it
+   happened (the decision row's removal record, the NIP-09 tombstones, the chain of decision rows), and every automatic
+   path reads that record, never the absence of an `events` row.
+
+**What review 17 found, what is fixed, and how it is tested.** Every test was written from the review's description
+first and failed at `7839fc7e` (or, where it needs a new constant and so cannot compile there, fails with the old
+statement substituted, as stated).
+
+| Finding | Fix | Commit | Test |
+|---|---|---|---|
+| R17-1 (merge condition): a report "delete" redacted the decision row as a separate step that carried on when it failed; the repair, ignoring tombstones, then re-published the removed content | The route reads what the target is first and removes nothing (503, report left pending) if it cannot; a decision with a row is removed by one D1 batch (redaction, id and address tombstones, DELETE), each step after the redaction guarded on the row recording the removal. Independently, the repair never restores an id tombstoned under its author, an address tombstoned up to its `created_at`, a row with a removal record, or one with no `content` | `0b43fdfb` | `r17_1_a_moderated_decision_is_not_republished_when_the_redaction_did_not_land`, `r17_1_a_row_with_a_removal_record_or_cleared_content_is_never_restored`, `r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all` |
+| R17-2 (merge condition): "replaced" was read from `events`, so removing a newer decision resurrected the superseded one as the head of its address | A row is restorable only if the rows say it is its signer's decision in force on the case (no newer decision row by the same signer on the case) and no removal applies | `d6685350` | `r17_2_removing_a_newer_decision_never_resurrects_the_superseded_one` |
+| R17-6 (merge condition): the kind-5 rule ran in the gate; `process_deletion`'s deletes ran several awaits later, unguarded | Every deleter statement (deletes by id, by address, plain replaceable) and every tombstone it writes carries the shared predicate itself | `be0bcfc4` | `r17_6_the_kind5_deleter_cannot_remove_evidence_whatever_happened_since_the_gate` (new constants; fails with the old delete substituted) |
+| R17-7 (merge condition): the client read a panel coordinate leniently; supersession and appeal targets were matched by 16 characters | Every client and kit reader of a coordinate uses `nostr_bbs_core::coordinate::parse_coordinate`; a supersession or appeal target must be 64 lower-case hex (`invalid: supersession_target_malformed`, `invalid: appeal_target_malformed`) and is matched against the full id of the decision the relay holds | `b8a32807` | `r17_7_client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way`, `r17_7_an_ack_bound_by_a_noncanonical_address_binds_to_nothing`, `r17_7_a_supersession_target_must_be_the_full_canonical_id_of_the_decision`, `r17_7_an_appeal_target_must_be_the_full_canonical_id_of_the_decision`; vectors `target-id-vectors.json` |
+| R17-3: removing any link's content made VisionClaw refuse the case for ever, with a misleading reason; the removal record was not authenticated | The decisions API states each link's standing (`link_status`) and, for a removed link, a `removal` object; the removal of a decision needs the moderator's signed kind-30914 moderation action, kept in the record | `9d4ebcc6` | `r17_3_a_removed_link_is_unambiguous_and_machine_readable` (auth worker); vectors `removal-vectors.json` |
+| R17-4: a re-post on a reopened case pruned the request the standing decisions cite | "Taken effect" covers every request a projected decision's receipt cites | `4224a711` | `r17_4_a_repost_on_a_reopened_case_never_prunes_the_request_the_decisions_cite` |
+| Item 8 (residual): kanban approvals were not evidence | A kanban request or decision recorded in `kanban_move_approvals` (it admitted a card move) is evidence | `4224a711` | `item8_a_kanban_approval_that_admitted_a_move_is_evidence` |
+| R17-5: 25 rows that never verify starved the repair | A durable cursor (`settings` key `governance_envelope_repair_cursor`) pages through the candidates, newest first, wrapping when a page is short | `887cbfc3` | `r17_5_rows_that_never_verify_cannot_starve_the_repair` (at `7839fc7e` it failed on a fixture error, 25 ids sharing one key; corrected, it fails with the cursor removed) |
+| R17-10: a database reset re-broadcast every kept decision | A restored decision older than an hour (`REPAIR_ANNOUNCE_MAX_AGE_SECS`, by its `created_at`) is stored without a broadcast | `887cbfc3` | `r17_10_after_a_reset_old_decisions_are_restored_without_a_broadcast` |
+| R17-8: the backfill's page query was quadratic, and its done-marker never re-ran | The page is a range on the `events` primary key; each page's writes are one batch; once done, a run resumes when a row without its signed copy has an envelope received after it finished | `887cbfc3` | `r17_8_the_backfill_page_is_keyed_on_the_event_id`, `r17_8_the_backfill_resumes_for_rows_written_empty_after_it_finished` |
+| R17-9: without `signed_event`, every kind-5 by `e` was refused relay-wide | The lookup by id falls back to one without the column (a decision row matched by its key) | `4224a711` | `r17_9_without_the_signed_event_column_a_kind5_by_id_is_still_judged` |
+| Tests that did not test their names | `undo_audit_a_supersession_slot_is_not_released_while_its_event_is_stored` now injects the failed withdraw; `r13_4_an_orphan_projection_is_protected_by_id_and_by_address` now removes the receipt so only the decision-row clause can protect; `exits_table_*` row 10 now drives the failure paths | `39891af1` | the three named; each now fails under the mutation of its guard (the release's `NOT EXISTS events`, the decision-row clause, the removal DELETE's guard and the repair's tombstone clauses) |
+
+**Schema: none changed.** No table, column, index, trigger or migration was added or altered. New `settings` key only:
+`governance_envelope_repair_cursor`. The value of `governance_signed_events_backfilled` is now the unix time the backfill
+finished (`1` from an earlier build reads as "finished at 1", which makes the next run check once and re-mark it).
+The "taken effect" predicate now also reads `kanban_move_approvals`, a table every schema pass since migration `0015`
+creates.
+
+**The decision row key (R17-7).** Rows are keyed by `dec-` and the first 16 hex digits of the event id: a 64-bit prefix.
+As a key it is not collision-proof. What happens on a collision: the second decision's projection batch fails on the
+primary key, so it is refused (`error: the relay could not record the decision; retry`, and the retry fails the same way)
+and nothing is overwritten (test `r17_7_a_decision_id_collision_is_refused_and_overwrites_nothing`). By chance, among `n`
+decisions the probability of any collision is about `n^2 / 2^65` (about 3 in 10^8 at a million decisions). By design, an
+attacker must find an event whose id shares 64 bits with one chosen decision's: a second-preimage search of about 2^64
+SHA-256 evaluations, affordable to someone with mining-scale hardware. Since this pass, what such a collision buys is
+bounded: a supersession or appeal is matched on the full id, the repair and the backfill check the full id and the
+signature, and the removal route checks the full id; what remains is that a ground event whose prefix collides with a
+decision row is treated as "taken effect" by the predicate (it cannot be deleted by kind-5 or expired), and that a
+legitimate decision whose prefix collides with an existing row is refused. Recorded as a residual risk; widening the key
+would need a migration.
+
+**R17-3: what a consumer receives, and the open choice.** Each entry of `GET /api/governance/decisions` now carries
+`link_status`: `signed` (verify `signed_event` as before), `removed_by_moderation`, or `unavailable` (no signed copy kept:
+a row from before migration `0021` that the backfill could not fill). A removed link is served as:
+
+```json
+{
+  "decision_id": "dec-<16 hex>", "case_id": "<case>", "outcome": "<outcome>", "reasoning": "",
+  "prior_decision_id": null, "superseded_by": null, "decided_at": 1790000060,
+  "signed_event": null,
+  "envelope_removed": { "id": "...", "pubkey": "...", "created_at": 1790000060, "kind": 31403, "tags": [], "sig": "...",
+                        "content_sha256": "...", "removed": { "by": "<moderator>", "at": 1790002000, "route": "report-delete",
+                                                              "attestation": { "...": "signed kind 30914" } } },
+  "link_status": "removed_by_moderation",
+  "removal": {
+    "removed_at": 1790002000,
+    "removed_by": "<moderator pubkey, 64 hex>",
+    "route": "report-delete",
+    "attestation": { "id": "...", "pubkey": "<moderator>", "created_at": 1790002000, "kind": 30914,
+                     "tags": [["d", "remove-content:<event id>"], ["e", "<event id>"], ["p", "<decision signer>"],
+                              ["action", "remove-content"]],
+                     "content": "<the moderator's reason>", "sig": "..." },
+    "bound": { "id": "<event id>", "kind": 31403, "pubkey": "<decision signer>", "created_at": 1790000060,
+               "tags": [["d", "<case>"], ["e", "<request id>"]], "sig": "...", "content_sha256": "<64 hex>" }
+  }
+}
+```
+
+`attestation` is `null` for a removal recorded before this pass (none on the live database: the route has not been
+deployed from this branch). The relay refuses to remove a decision's content without an attestation signed by the
+moderator who asks (NIP-98 key), naming the event, with `action = remove-content`, signed within 600 seconds; the
+reasons are in `removal-vectors.json`. Kind 30914 is the forum's existing "moderation action" kind
+(`nostr_bbs_core::moderation_events::KIND_MODERATION_ACTION`, admin-signed); no kind was invented. The forum's own admin
+page does not build the attestation (and, separately, the admin page's resolve request does not match the route's body:
+it sends `action`, not `resolution`, a defect older than this branch and not fixed here); an operator builds it with
+`nostr_bbs_core::moderation_events::build_removal_attestation` and signs it with the moderator's key.
+
+For the VisionClaw engineer (`src/services/acsp/forum_confirmation.rs`, which already depends on `nostr-bbs-core`):
+
+1. Read `link_status` first. On `removed_by_moderation`, do not fall back to the relay by id (the relay deleted the
+   event; the fallback can only fail), and do not report "written before forum commit 0731f75e": give the reason
+   "the forum's moderation removed this decision's content; operator action needed".
+2. Verify what can be verified: `removal.attestation` with
+   `nostr_bbs_core::moderation_events::removal_attestation_refusal(att, removal.removed_by, removal.bound.id, att.created_at)`
+   (or an equivalent check: signature, kind 30914, `action = remove-content`, `e = bound.id`), that `att.pubkey` is a
+   moderator VisionClaw trusts, that `bound.id` gives the row's `decision_id`, and that `bound.tags`' `d` is the case.
+3. Then one of two policies, **which is the owner's decision and is open**:
+   - (a) *Never apply.* Treat a removed link as unknown and never apply the case: the safe default, and what VisionClaw
+     does today, with an honest reason. A moderator can then block application of a case but cannot change its outcome.
+   - (b) *Accept an attested gap.* Accept a chain with a moderator-attested removed link when every later link verifies
+     and the next link's `supersedes` tag names `bound.id`, so that a later signed decision vouches for the removed one's
+     place in the chain. This cannot apply when the removed link is the decision in force (its outcome is not
+     verifiable without its content), so a removal of the head still blocks the case.
+   The coordinator recommends (a) until the owner rules.
+
+**Behaviour changes an operator or member will notice.** A report "delete" of a decision needs `moderation_action` in
+the body, or is refused with `400` and nothing removed; a delete whose target cannot be read is refused with `503` and
+the report stays pending (it was resolved before the action ran; it is now resolved after). A decision older than an hour
+restored by the repair is not broadcast; subscribers see it on their next REQ. A supersession or appeal naming its target
+by anything but the full lower-case id is refused before storage. A client shows the panel the relay binds when a
+request's `a` tag is not canonical. A kanban approval that admitted a move can no longer be deleted by kind-5, expired by
+NIP-40 or purged (the ADR-2035 note of the same date). A request a projected decision cites can no longer be pruned or
+deleted.
+
+**Not closed, or not tested here.** Real D1 was not run: that a D1 `batch` is one transaction across these four
+statements (redaction, two tombstones, DELETE) is Cloudflare's documented behaviour and is modelled in the SQLite
+harness, not observed; the cron's call into the Durable Object (`repair_envelopes_via_relay`) and the `settings` cursor
+on D1 were not exercised; the wasm32 build of the workers was not built here. A decision row projected before receipts
+existed binds its request only through the case, so a request such a row cites is evidence only while its case holds it.
+The removal of a held request or admitted appeal by a moderator still keeps no copy (unchanged). Requests are still not
+restorable after a database reset.

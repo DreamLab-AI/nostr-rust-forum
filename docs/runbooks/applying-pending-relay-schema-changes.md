@@ -16,6 +16,11 @@
 > `0014` take effect and exactly what the first request changes; sections 6 and 9 cover the `signed_event` backfill, the
 > envelope repair and the namespace-mode columns. Still never run against a live account.
 
+> Revised 2026-12-21 (after review 17, `/workspace/estate-audit-2026-12-20/r17-review-2026-12-21.md`): section 0's step 4
+> no longer reads as a manual job, and steps 9 and 10 are new (moderator deletes of decisions, the database reset); section
+> 8 covers the backfill after a rollback; section 9 covers the kind-5 symptom of a missing `signed_event` column, the
+> removal route's new answers and the repair's silent restores. No schema change. Still never run against a live account.
+
 For an operator at a shell with Cloudflare credentials for the account that holds the relay's D1 database. Placeholders are
 written `<LIKE_THIS>`; replace each before running. Nothing here needs the auth, pod or preview workers redeployed for the schema; the auth worker serves the new decision
 column (`signed_event`) and the case-prefix admin route only once it is redeployed from the same commit.
@@ -33,10 +38,11 @@ From review r13's deploy verdict. Each step points at the section that says how.
 3. **Confirm the flags in the overlay.** `PUSH_ENABLED = "true"` (the DreamLab overlay sets it), `RECIPIENT_KEYS_ENABLED` and
    `ZONE_GROUPS_ENABLED` absent or `"false"`, and `GOVERNANCE_CASE_NAMESPACE` unset or `"warn"` (`enforce` refuses every
    31402 outside its agent's prefix, and no prefix is assigned yet). Section 7.
-4. **Run the `signed_event` backfill straight after the schema pass, and count what it could not fill.** The deployed worker
-   runs it itself (section 6, step 7): it fills `broker_decisions.signed_event` for rows written before `0021` from the
-   envelopes still stored, verifying each, and the cron continues it until it marks itself done. Then count the rows still
-   `NULL`; those decisions' envelopes were already gone, and their signatures cannot be recovered from the relay.
+4. **Check the `signed_event` backfill after the schema pass (the worker runs it; there is nothing to run by hand), and
+   count what it could not fill.** The deployed worker runs it itself at the end of the schema pass and on every cron tick
+   (section 6, step 7): it fills `broker_decisions.signed_event` for rows written before `0021` from the envelopes still
+   stored, verifying each, and marks itself done. Then count the rows still `NULL`; those decisions' envelopes were already
+   gone, and their signatures cannot be recovered from the relay.
 5. **Count projected requests that carry an `expiration` tag.** Before this build the NIP-40 sweep removed them (every
    VisionClaw `vault propose` request carries a 14-day one); from this build they are kept while their case holds them
    (review r13, R13-3). Record both numbers from section 6, step 8: requests still stored with a tag, and cases whose request
@@ -47,6 +53,16 @@ From review r13's deploy verdict. Each step points at the section that says how.
    force without its envelope is restored by the envelope repair within one cron interval (5 minutes on the DreamLab
    overlay) once it is a minute old; one that is still missing after two intervals is section 9.
 8. **Keep the previous worker version ready to roll back** (section 8). The new columns are inert to the old code.
+9. **Until the worker built from this branch at or after review 17's fixes is the one deployed, do not resolve a report
+   with `"delete"` when its target is a 31403, and do not call `POST /api/admin/reset-db`.** On earlier builds a decision
+   removed by a moderator could be re-published by the envelope repair (R17-1) or bring back the signer's superseded
+   decision as current (R17-2), and a reset re-broadcast every kept decision to every subscriber (R17-10). Once this build
+   is deployed: a report "delete" of a decision in force needs `moderation_action`, the moderator's signed kind-30914
+   removal attestation (`nostr_bbs_core::moderation_events::build_removal_attestation`: tags `d` =
+   `remove-content:<event id>`, `e` = the event id, `p` = its author, `action` = `remove-content`, signed by the same key
+   as the NIP-98 header, within 600 seconds); the reply then carries `governanceEvidence` naming the redaction. A reset
+   then restores decisions older than an hour without broadcasting them.
+10. **If you ever roll back to `main` and later return to this build**, read section 8's note on the backfill.
 
 ## 1. What will change, and why it is additive
 
@@ -81,7 +97,8 @@ database where push was already on. The overlay's cron is `*/5 * * * *`, which s
   are latched in `settings`, so a database `main` has touched skips them.
 - One new one-time data job runs: the `signed_event` backfill (section 6, step 7). It writes only into
   `broker_decisions.signed_event` cells that are `NULL`, only a verified event, and records its progress in `settings`
-  (`governance_signed_event_backfill_cursor`, `governance_signed_events_backfilled`). No schema change.
+  (`governance_signed_event_backfill_cursor`, `governance_signed_events_backfilled`). The envelope repair keeps its own
+  cursor there too (`governance_envelope_repair_cursor`, review 17). No schema change.
 
 What this means for a deployment that leaves the flags off, as this runbook does: the only schema changes that land are
 the three nullable columns `agent_registry.panel_address`, `agent_registry.case_prefix` and
@@ -296,7 +313,8 @@ After the health request:
    wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT count(*) AS still_null FROM broker_decisions WHERE signed_event IS NULL;"
    ```
 
-   Expect `governance_signed_events_backfilled` = `1` within a few cron ticks. `still_null` is the decisions whose envelope
+   Expect `governance_signed_events_backfilled` set within a few cron ticks: since review 17 its value is the unix time
+   the backfill finished (`1` from an earlier build). `still_null` is the decisions whose envelope
    the relay no longer stored; record it. `wrangler tail` shows `signed_event backfill: examined=... written=...
    unverifiable=...`; a non-zero `unverifiable` names stored 31403s that do not verify, which are the operator's to look at.
 8. Projected requests and NIP-40 expiry (checklist step 5):
@@ -340,6 +358,16 @@ bad deploy is to redeploy the previous worker: repeat section 5 from the commit 
 The columns stay; they are inert to the previous worker. The previous worker computes a different stamp and re-runs its own idempotent pass once.
 Do not drop the columns.
 
+The `signed_event` backfill after a rollback (review 17, R17-8): `main`'s worker writes decision rows without
+`signed_event`. When this build is deployed again, the backfill notices by itself (on each run after it finished it checks
+for a row without its signed copy whose envelope the relay received after it finished) and fills those rows. To force a
+full re-run instead, delete both of its `settings` keys before redeploying:
+
+```sh
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command \
+  "DELETE FROM settings WHERE key IN ('governance_signed_events_backfilled', 'governance_signed_event_backfill_cursor')"
+```
+
 Restoring data is only for a damaged database, not for a bad deploy. It replaces everything written since the export or the
 bookmark.
 
@@ -371,6 +399,10 @@ bookmark.
 | `panel_address` missing but the stamp changed | on a database with no `agent_registry` table yet, an older build ran this `ALTER` before the table existed; the build in this runbook runs it after | Confirm the column is absent with `PRAGMA table_info(agent_registry);`, then run `ALTER TABLE agent_registry ADD COLUMN panel_address TEXT;` once |
 | 31402 or 31403 refused with `error: relay schema incomplete (agent_registry); retry later` or `(broker_decisions)` | the pass has not added a column that mode needs. Since review r13 (R13-9) the probe asks per kind and mode: `case_prefix` only under `GOVERNANCE_CASE_NAMESPACE=enforce` (under `warn` the namespace gate only logs, and a failed read is logged); `signed_event` only for a 31403 (the decision projection writes it); `panel_address` for both | As the row above: read the `schema_gate:` line, fix its cause and deploy again |
 | `envelope repair: ... unverifiable=N` in `wrangler tail`, or a decision listed by section 6 step 9 for more than two cron intervals | a decision row keeps a signed event that does not verify, or the Durable Object did not answer the cron's repair request (`envelope repair request failed`) | Read the decision ids in the log line. An unverifiable row is not restored and needs an operator's look; a failed request retries on the next tick |
+| Every member's kind-5 by `e` refused with `error: could not look up the deletion's governance targets; retry` | before review 17 (R17-9): `broker_decisions.signed_event` missing. Since then the lookup falls back to one without that column, so this now means another table the lookup reads is missing (`broker_cases`, `governance_receipts`, `broker_decisions` or `kanban_move_approvals`) | `PRAGMA table_info(broker_decisions);` and check the tables exist; complete the schema pass (rows above) |
+| A report "delete" answers `503` "could not establish whether the target is governance evidence" or "the removal did not run" | a D1 read or the removal batch failed. Nothing was removed and the report is still pending (review 17, R17-1) | Retry. If it persists, read `report delete of <id>` lines in `wrangler tail` |
+| A report "delete" answers `400` with `invalid: removal_attestation_*` | the target is a governance decision in force and the body has no valid `moderation_action` (missing, unverified, not a removal, another key, another event, or more than 600 s from now) | Build and sign the attestation (section 0, step 9) with the moderator's key and send it again |
+| `envelope repair: ... restored_silently=N` | the repair restored decisions older than an hour without broadcasting them (after a database reset, typically) | Nothing: they are served to every REQ. Expected after a reset; after a normal deploy expect `restored=0` |
 | `duplicate column name: proof`, `: panel_address`, `: case_prefix` or `: signed_event` from wrangler | a migration file was run by hand (section 4) | Harmless to the data. Stop running files. Check `trg_event_tags_ai` is absent (verification 5) |
 | `trg_event_tags_ai` is present next to `trg_event_tags_ai_v3` | `0004` was run by hand after the worker had dropped it | Drop only the legacy trigger: `DROP TRIGGER IF EXISTS trg_event_tags_ai;`. Do not edit `event_tags` rows by hand (`disaster-recovery.md` section 3) |
 | Members report a problem and `recipient_keys` exists | a flag was switched on | Switch it back to off and redeploy; the tables stay and are inert |

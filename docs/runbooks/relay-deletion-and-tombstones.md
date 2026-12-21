@@ -47,7 +47,7 @@ the envelope on a device was not checked.
 
 | Route | Reply and audit fields |
 |---|---|
-| `POST /api/reports/resolve` with `resolution: "delete"` | Reply: `removed` (`{id, author, kind}` of the row actually deleted, or `null`), `tombstoned`, and `deleteError` only if the DELETE failed. The `admin_log` row has action `report_resolve`, `target_pubkey` = the stored author when a row was found (else the reporter's claim), and `new_value` JSON `{status, removed, tombstoned, reportedPubkey, deleteError?}`. |
+| `POST /api/reports/resolve` with `resolution: "delete"` | Reply: `removed` (`{id, author, kind}` of the row actually deleted, or `null`), `tombstoned`, and `deleteError` only if the DELETE failed. The `admin_log` row has action `report_resolve`, `target_pubkey` = the stored author when a row was found (else the reporter's claim), and `new_value` JSON `{status, removed, tombstoned, reportedPubkey, deleteError?}`. Since review 17 (2026-12-21): `governanceEvidence` names what governance evidence the target was; when it is a decision in force the body must carry `moderation_action` (the moderator's signed kind-30914 removal attestation) or the reply is `400` with `invalid: removal_attestation_*`; the redaction, tombstones and DELETE then run as one batch; if the target cannot be read, or the batch does not run, the reply is `503`, nothing is removed and the report stays pending. |
 | `POST /api/admin/user/delete` with `delete_events: true` | Reply and `admin_log` `new_value`: `tombstoned`. Without `delete_events` there is no `tombstoned` field: nothing was attempted. |
 | `POST /api/admin/events/delete` (ADR-2017 purge) | Unchanged reply `{deleted, notFound, skipped}` and one `events.delete` audit row; tombstones are recorded but not reported. |
 

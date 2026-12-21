@@ -7,6 +7,29 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A deliberate removal is a fact (review 17), `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`. No schema change** (one new `settings` key,
+  `governance_envelope_repair_cursor`). Nothing automatic may bring back what a moderator removed or what a signer
+  replaced; see the ADR-2010 note "after review 17".
+  - A moderator's report "delete" of a decision is one D1 batch (redaction, tombstones, DELETE) and removes nothing when
+    the target cannot be read (`503`, report left pending); the envelope repair honours tombstones, removal records and
+    cleared content (R17-1).
+  - The repair restores a decision only if the decision rows say it is its signer's decision in force on the case; a
+    removed newer decision no longer resurrects the superseded one (R17-2).
+  - Every kind-5 deleter statement and tombstone carries the "taken effect" predicate itself (R17-6).
+  - Behaviour change: a supersession or appeal must name its target by its full lower-case id
+    (`invalid: supersession_target_malformed`, `invalid: appeal_target_malformed`) and is matched on the whole id; the
+    clients read every coordinate with `nostr_bbs_core::coordinate`, so a non-canonical panel `a` tag is skipped as the
+    relay skips it (R17-7). Vectors `contracts/governance/v1/target-id-vectors.json`.
+  - Behaviour change: removing a decision's content needs the moderator's signed kind-30914 removal attestation
+    (`moderation_action`), kept in the record; `GET /api/governance/decisions` adds `link_status` and `removal` (R17-3).
+    New `nostr_bbs_core::moderation_events::{build_removal_attestation, removal_attestation_refusal}`. Vectors
+    `contracts/governance/v1/removal-vectors.json`.
+  - A request a projected decision cites, and a kanban approval that admitted a card move, are evidence (R17-4, item 8).
+  - The repair pages with a durable cursor (R17-5) and restores decisions older than an hour without broadcasting them
+    (R17-10); the `signed_event` backfill is keyed, batched and resumes after a rollback (R17-8); a missing
+    `signed_event` column no longer refuses every kind-5 by `e` (R17-9).
+
 - **Governance evidence (review r13), `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`. No schema
   change in this group.** A governance event that has taken effect (a request a case holds, a decision or supersession
   with a decision row, an admitted appeal) is now kept, verifiable, for as long as its effect stands; every exit from the

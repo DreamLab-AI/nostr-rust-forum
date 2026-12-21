@@ -171,3 +171,18 @@ reverse either.
   it, and the decision row is the durable record of the signed event). Test
   `r13_9_under_warn_a_missing_new_column_refuses_only_the_kinds_that_need_it`. The admin route `unregistered-cases` still
   lists its cases on a database without `case_prefix`, and says the namespace audit is unavailable.
+
+## Note (2026-12-21, after review 17): the client reads a panel coordinate as the relay does
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Not deployed.
+Review 17 (R17-7) found that the previous pass gave the relay one coordinate parser while the client's panel resolution
+(`resolve_panel_ref`) and acknowledgement binding (`panel_acknowledgement`) in
+`crates/nostr-bbs-client-core/src/utils/governance_view.rs` still split `kind:pubkey:d` by hand, leniently: a request
+with `["a","031400:<pk>:strict"]` or an upper-case pubkey and `["panel","lenient"]` was bound to `lenient` by the relay and
+shown under `strict` by the client. Both now read the coordinate with `nostr_bbs_core::coordinate::parse_coordinate`, so a
+non-canonical `a` is skipped by both and the `panel` tag decides. So do the other client readers of an `a` coordinate
+(calendar RSVPs, profile and badge awards), which also read a `d` containing colons correctly now. The one remaining
+hand split is `governance::parse_panel_address`, which lower-cases the pubkey an operator typed and then hands the result
+to the same parser. Tests `r17_7_client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way` and
+`r17_7_an_ack_bound_by_a_noncanonical_address_binds_to_nothing`, which failed at `7839fc7e`; commit `b8a32807`. Both
+principles of the ADR-2010 note of the same date (after review 17) apply.

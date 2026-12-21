@@ -95,3 +95,16 @@ on a decided kanban case is refused, and since KF-44 (`4a5bcd38`) a kind-5 of a 
 an admin's approval now ends only by expiry (`KANBAN_APPROVAL_TTL_SECS`) or by a supersession. Whether an admin should be
 able to withdraw it otherwise is the owner's choice; the options are in the ADR-2010 note of the same date. Header fields
 are unchanged; not deployed.
+
+## Note (2026-12-21, after review 17): a kanban approval that admitted a move is evidence
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Not deployed.
+Review 17 listed kanban approvals among the residual gaps of "taken effect": a kanban 31403 from before KF-37 (a random
+`d`, so no decision row) whose approval admitted a card move, recorded in `kanban_move_approvals`, could be removed by
+kind-5, NIP-40 expiry and the user purge. Such an approval gates a board action that took effect (the relay's KF-36 gate
+admitted a card version into an approval column on it), so it is evidence in the same sense as a decision in force: the
+"taken effect" predicate (`governance_projected!`, `crates/nostr-bbs-relay-worker/src/lib.rs`) now covers a 31402 or 31403
+named by a `kanban_move_approvals` row (`request_event_id` or `decision_event_id`). A kanban approval made since KF-37
+carries its request's `d` and has a decision row, so it was covered already. The owner's open question above (how an
+admin withdraws an approval) is unchanged; a spent approval cannot be deleted by kind-5 either way. Test
+`item8_a_kanban_approval_that_admitted_a_move_is_evidence` (failed at `7839fc7e`); commit `4224a711`.
