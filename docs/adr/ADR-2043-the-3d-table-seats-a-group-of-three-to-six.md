@@ -13,7 +13,7 @@ review_trigger: the group table maximum rising above six (`table3d/layout.js` MA
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
 evidence_class: source+test
-acceptance_boundary: Node tests establish that every footprint on the felt is clear of every other and of the rail at two to six seats (heads-up as the control), that the director lands every recorded and generated multi-way hand of three to six seats from every seat with no drift, with side pots, splits, run-outs, refunds and fold-outs all present at every size, and that picks and inspection groups find every seat. Native and wasm builds establish the page and component compile and their unit tests pass. They do not establish how the scene looks on a device; activation_status stays staged until a group hand has been played in 3D on the deployed site.
+acceptance_boundary: Node tests establish that every footprint on the felt is clear of every other and of the rail at two to six seats (heads-up as the control), that the director lands every recorded and generated multi-way hand of three to six seats from every seat with no drift, with side pots, splits, run-outs, refunds and fold-outs all present at every size, and that picks and inspection groups find every seat. Native and wasm builds establish the page and component compile and their unit tests pass. They do not establish how the scene looks on a device. Two group hands played in 3D on the deployed site on 2026-12-02 (Live evidence) support the live status.
 ---
 
 # ADR-2043 — The 3D table seats a group of three to six round the rail

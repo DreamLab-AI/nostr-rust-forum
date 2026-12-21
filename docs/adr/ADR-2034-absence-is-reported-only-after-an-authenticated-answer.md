@@ -8,7 +8,7 @@ activation_status: staged
 supersedes: []
 superseded_by: []
 verified_commit: 4a73a7a (zone-key wait from fd31193 and the 2026-11-23 note, read 2026-11-23; tests not run for the note); 3c48e26 (Context, Decision and Verification text)
-verified_paths: [crates/nostr-bbs-forum-client/src/utils/lookup.rs, crates/nostr-bbs-forum-client/src/zone_crypto/grant_backlog.rs, crates/nostr-bbs-forum-client/src/pages/section.rs, crates/nostr-bbs-forum-client/src/relay/receipt.rs, crates/nostr-bbs-forum-client/src/relay.rs, crates/nostr-bbs-forum-client/src/pages/thread.rs, crates/nostr-bbs-relay-worker/src/relay_do/nip_handlers.rs]
+verified_paths: [crates/nostr-bbs-client-core/src/utils/lookup.rs, crates/nostr-bbs-client-core/src/zone_crypto/grant_backlog.rs, crates/nostr-bbs-forum-client/src/pages/section.rs, crates/nostr-bbs-client-core/src/relay/receipt.rs, crates/nostr-bbs-client-core/src/relay.rs, crates/nostr-bbs-forum-client/src/pages/thread.rs, crates/nostr-bbs-relay-worker/src/relay_do/nip_handlers.rs]
 owner: jjohare
 review_trigger: a change to the zone-key grant sync or its stall window and cap (zone_crypto/grant_backlog.rs); a change to the relay's AUTH or subscription-cap handling
 repo: nostr-rust-forum
@@ -92,3 +92,9 @@ Run from the repository root of the worktree at `3c48e26`, reading code only; no
 - `grep -n "subscription_cap_reached\|\.insert(sub_id.to_string()\|wrap_read_set(&session_pubkey)" crates/nostr-bbs-relay-worker/src/relay_do/nip_handlers.rs` returned `:52` (definition), `:1862` (check), `:1907` (the await), `:1931` (insert), `:2787`, and tests at `:7666-7677`.
 - `sed -n 507,512p crates/nostr-bbs-forum-client/src/relay.rs` shows `pending_messages` drained on connect, and `sed -n 1021,1024p crates/nostr-bbs-forum-client/src/relay.rs` shows the comment that a closed socket's queue "is flushed on reconnect BEFORE the next AUTH".
 - CI: `.github/workflows/ci.yml:113` runs `cargo test --workspace --all-targets --all-features`; run 45056144222 for `3c48e2656d7cabefa894a59b827f5f0d3a8b32b7` concluded `success` (not inspected beyond that).
+
+## Path re-check, 2026-12-21
+
+ADR-2036 moved part of the forum client into `nostr-bbs-client-core` on 2026-11-26. `verified_paths` named files that
+no longer exist; it now names the same files at their new place. Read the older paths in the text the same way
+(`crates/nostr-bbs-forum-client/src/` is now `crates/nostr-bbs-client-core/src/`). Only that the files exist was checked.

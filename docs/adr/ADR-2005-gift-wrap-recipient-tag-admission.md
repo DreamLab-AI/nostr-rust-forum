@@ -17,6 +17,12 @@ lineage: distils legacy ADR-104 (gift-wrap recipient admission); cross-refs the 
 
 # ADR-2005 — Admit gift-wraps on the recipient `p` tag, whitelist-gated, never on the ephemeral author
 
+> **Note 2026-12-21.** "Only if that recipient is a whitelisted member" is no longer the whole rule. The recipient, never the
+> author, still decides, and it is one of: a whitelisted member; an ingress recipient the operator configured (ADR-2022); or,
+> with their flags on, a member's registered inbox key (ADR-2027) or a registered zone epoch key (ADR-2028). The decision is
+> `recipient_keys::admit_recipient`, tested for each of these, a stranger and a missing `p` tag in
+> `relay_do/nip17_adoption_tests.rs`. The line numbers below are out of date.
+
 ## Context
 
 NIP-17/59 gift-wraps (kind 1059) are signed by a fresh ephemeral key per message, so the

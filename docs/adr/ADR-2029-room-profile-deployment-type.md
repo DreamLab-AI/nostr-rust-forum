@@ -3,11 +3,11 @@ id: ADR-2029
 title: Offer a second deployment profile, "room", that speaks Anagram public rooms, NIP-171 private groups and NIP-17 DMs; the forum profile and the DreamLab board stay on NIP-28
 date: 2026-10-20
 decision_status: proposed
-implementation_status: none
+implementation_status: partial
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: fb9ef30 plus the uncommitted ADR-2025 working tree (design only; nothing implemented to verify)
+verified_commit: "6ca6ce7b (status header re-check of 2026-12-21, read from source)"
 owner: DreamLab-AI/nostr-rust-forum maintainers
 review_trigger: First operator asking to stand up a room-profile deployment; the nostr.chat profile changing section 4; NIP-171 merging; any request to flip the DreamLab board
 repo: nostr-rust-forum
@@ -169,3 +169,12 @@ profile says; and the documentation set in decision 9 present in the same change
 - Decision 7: the follow-up that removes the NIP-29 builders does not proceed for the client-side builders, because the `forum` profile claims them. ADR-2030 puts new engine builders in `nostr-bbs-groups`, not in core.
 
 Decisions 1 to 4, 6, 8 and 9 are unchanged.
+
+## Status re-check, 2026-12-21
+
+`implementation_status` moves from `none` to `partial`. Three items of decision 5 are built, because each was a fix wanted
+in both profiles; the `room` profile itself is not, and the record stays `proposed` and `inactive`.
+
+- Addressable replacement is conditional, lowest id breaking a tie: `relay_do/storage.rs`, `ADDRESSABLE_INSERT_SQL`.
+- The ban gate covers kinds 9 and 34550: `relay_do/nip_handlers.rs`, `is_ban_gated_kind`.
+- The relay no longer advertises NIP-29: `nip11.rs`, `SUPPORTED_NIPS`, held by the test `nip_29_is_not_advertised`.
