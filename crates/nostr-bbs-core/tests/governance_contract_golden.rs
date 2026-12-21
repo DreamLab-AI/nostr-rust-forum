@@ -765,6 +765,360 @@ fn supersession_vectors() -> Value {
     json!({ "rule": SUPERSESSION_RULE, "decision": decision, "vectors": vectors })
 }
 
+/// File name of the first-order decision vectors in the contract directory.
+const FIRST_ORDER_FILE: &str = "first-order-decision-vectors.json";
+
+/// The rule the first-order decision vectors pin, repeated in the contract README.
+const FIRST_ORDER_RULE: &str = "A first-order 31403 (no e tag marked supersedes) that cites the request its case holds is admitted only if the case is open to a decision (open, under_review or reopened), its content is a recognised outcome with the detail that outcome needs, a system: decider does not decide a high or critical case, and its signer is not the case's requester; a repeat of the decision the relay already projected is admitted whatever the state. The relay checks this, and every check its projection makes, before storing the event, and projects the decision before storing it in the same step that finds the case open, so of two first-order decisions on one open case, sequential or concurrent, exactly one is stored and broadcast. Anything else is answered OK false with the reason given here and is not stored, so it never replaces the signer's earlier 31403 on the case (the decision in force). The loser of two concurrent decisions gets blocked: case_already_decided. A decided case's outcome changes only through a supersession, or a fresh decision once an appeal has reopened the case. OK true means the decision is stored and projected.";
+
+/// The first-order decision vectors: what the relay holds for the case, the
+/// decision, and the relay's answer under [`FIRST_ORDER_RULE`].
+fn first_order_vectors() -> Value {
+    let request = action_request();
+    let decide = |secret: [u8; 32], at: u64, content: Value| {
+        signed(
+            secret,
+            governance::KIND_ACTION_RESPONSE,
+            at,
+            vec![tag(&["d", CASE_ID]), tag(&["e", &request.id])],
+            canonical_json_string(&content),
+        )
+    };
+    let approve = json!({ "action": "approve", "reasoning": HUMAN_RATIONALE });
+    let human = decide(HUMAN_SECRET, NOW + 60, approve.clone());
+    let other_admin = decide(
+        PEER_SECRET,
+        NOW + 120,
+        json!({ "action": "reject", "reasoning": HUMAN_RATIONALE }),
+    );
+    let malformed = decide(HUMAN_SECRET, NOW + 180, json!({ "action": "bless" }));
+    let machine = decide(
+        HUMAN_SECRET,
+        NOW + 240,
+        json!({ "action": "approve", "reasoning": HUMAN_RATIONALE, "decided_by": "system:whelk-gate" }),
+    );
+    let own_case = decide(AGENT_SECRET, NOW + 300, approve.clone());
+    let empty_amend = decide(
+        HUMAN_SECRET,
+        NOW + 360,
+        json!({ "action": "amend", "diff": "", "reasoning": HUMAN_RATIONALE }),
+    );
+    let empty_delegate = decide(
+        HUMAN_SECRET,
+        NOW + 420,
+        json!({ "action": "delegate", "delegate_to": "", "reasoning": HUMAN_RATIONALE }),
+    );
+    let backwards = decide(HUMAN_SECRET, NOW + 480, approve.clone());
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        Option<(&'a str, &'a str)>,
+        bool,
+        &'a NostrEvent,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "decision-on-an-open-case",
+            "open",
+            Some("high"),
+            "manual_submission",
+            None,
+            false,
+            &human,
+        ),
+        (
+            "decision-on-a-case-under-review",
+            "under_review",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &human,
+        ),
+        (
+            "decision-on-a-reopened-case",
+            "reopened",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &human,
+        ),
+        (
+            "repeat-of-the-projected-decision",
+            "decided",
+            None,
+            "manual_submission",
+            None,
+            true,
+            &human,
+        ),
+        (
+            "second-decision-on-a-decided-case",
+            "decided",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &other_admin,
+        ),
+        (
+            "decision-on-a-delegated-case",
+            "delegated",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &other_admin,
+        ),
+        (
+            "decision-on-a-superseded-case",
+            "superseded",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &other_admin,
+        ),
+        (
+            "decision-on-a-closed-case",
+            "closed",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &other_admin,
+        ),
+        (
+            "decision-on-a-case-in-an-unknown-state",
+            "approved",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &human,
+        ),
+        (
+            "unrecognised-outcome",
+            "open",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &malformed,
+        ),
+        (
+            "machine-decider-on-a-high-case",
+            "open",
+            Some("high"),
+            "manual_submission",
+            None,
+            false,
+            &machine,
+        ),
+        (
+            "requester-decides-their-own-case",
+            "open",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &own_case,
+        ),
+        (
+            "amend-without-a-diff",
+            "open",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &empty_amend,
+        ),
+        (
+            "delegate-without-a-delegatee",
+            "open",
+            None,
+            "manual_submission",
+            None,
+            false,
+            &empty_delegate,
+        ),
+        (
+            "share-move-that-is-not-forward",
+            "open",
+            None,
+            "contributor_mesh_share",
+            Some(("mesh", "team")),
+            false,
+            &backwards,
+        ),
+    ];
+    let creator = pubkey_of(AGENT_SECRET);
+    let vectors: Vec<Value> = cases
+        .into_iter()
+        .map(
+            |(name, state, tier, category, share, decided_by_this, decision)| {
+                let held = governance::DecidableCase {
+                    state,
+                    created_by: &creator,
+                    category,
+                    effective_tier: tier,
+                    from_share_state: share.map(|s| s.0),
+                    to_share_state: share.map(|s| s.1),
+                    decided_by_this,
+                };
+                let refusal = governance::first_order_decision_refusal(decision, &held);
+                json!({
+                    "name": name,
+                    "case": {
+                        "state": state,
+                        "created_by": creator,
+                        "category": category,
+                        "effective_tier": tier,
+                        "from_share_state": share.map(|s| s.0),
+                        "to_share_state": share.map(|s| s.1),
+                        "request_id": request.id,
+                        "decided_by_this": decided_by_this,
+                    },
+                    "admitted": refusal.is_none(),
+                    "refusal": refusal,
+                    "decision": decision,
+                })
+            },
+        )
+        .collect();
+    let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
+    assert_eq!(
+        admitted,
+        [
+            true, true, true, true, false, false, false, false, false, false, false, false, false,
+            false, false
+        ],
+        "four admitted decisions, then the negative vectors"
+    );
+    assert_eq!(
+        governance::DECISION_CASE_ALREADY_DECIDED,
+        "blocked: case_already_decided"
+    );
+    json!({ "rule": FIRST_ORDER_RULE, "request": request, "vectors": vectors })
+}
+
+/// File name of the appeal vectors in the contract directory.
+const APPEAL_FILE: &str = "appeal-vectors.json";
+
+/// The rule the appeal vectors pin, repeated in the contract README.
+const APPEAL_RULE: &str = "An appeal is a 31402 with an e tag marked appeal naming a decision, and a case tag (distinct from its d) naming the case. It is admitted only if the case exists, the appellant is the author of the request the case holds (compared case-insensitively), the decision named exists and belongs to that case, and the case is decided (decided, delegated, promoted, precedent or superseded); a repeat of an appeal the relay already projected is admitted. The relay checks this before storing the appeal and reopens the case in the same step that finds it decided, so of two appeals of one case, sequential or concurrent, exactly one is stored and broadcast; the other gets blocked: case_not_appealable:reopened. Anything else is answered OK false with the reason given here and is not stored. OK true means the appeal is stored and the case reopened.";
+
+/// The appeal vectors: what the relay holds for the case and the cited
+/// decision, the appeal, and the relay's answer under [`APPEAL_RULE`].
+fn appeal_vectors() -> Value {
+    let request = action_request();
+    let decision = action_response(&request.id);
+    let appeal = |secret: [u8; 32], at: u64, case: &str| {
+        signed(
+            secret,
+            governance::KIND_ACTION_REQUEST,
+            at,
+            vec![
+                tag(&["d", &format!("{CASE_ID}:appeal-1")]),
+                tag(&["case", case]),
+                tag(&["e", &decision.id, "", "appeal"]),
+            ],
+            canonical_json_string(
+                &json!({ "fields": { "grounds": "The cited source was misread." } }),
+            ),
+        )
+    };
+    let by_requester = appeal(AGENT_SECRET, NOW + 900, CASE_ID);
+    let by_stranger = appeal(MEMBER_SECRET, NOW + 900, CASE_ID);
+    let creator = pubkey_of(AGENT_SECRET);
+    type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a NostrEvent);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "requester-appeals-a-decided-case",
+            Some("decided"),
+            Some(CASE_ID),
+            &by_requester,
+        ),
+        (
+            "requester-appeals-a-superseded-case",
+            Some("superseded"),
+            Some(CASE_ID),
+            &by_requester,
+        ),
+        (
+            "appeal-by-someone-other-than-the-requester",
+            Some("decided"),
+            Some(CASE_ID),
+            &by_stranger,
+        ),
+        (
+            "appeal-of-an-open-case",
+            Some("open"),
+            Some(CASE_ID),
+            &by_requester,
+        ),
+        (
+            "second-appeal-of-a-reopened-case",
+            Some("reopened"),
+            Some(CASE_ID),
+            &by_requester,
+        ),
+        (
+            "appeal-of-a-closed-case",
+            Some("closed"),
+            Some(CASE_ID),
+            &by_requester,
+        ),
+        (
+            "appeal-citing-an-unknown-decision",
+            Some("decided"),
+            None,
+            &by_requester,
+        ),
+        (
+            "appeal-citing-a-decision-on-another-case",
+            Some("decided"),
+            Some("another-case"),
+            &by_requester,
+        ),
+        (
+            "appeal-of-an-unknown-case",
+            None,
+            Some(CASE_ID),
+            &by_requester,
+        ),
+    ];
+    let vectors: Vec<Value> = cases
+        .into_iter()
+        .map(|(name, state, cited_case, appeal)| {
+            let held = state.map(|state| governance::AppealedCase { created_by: &creator, state });
+            let refusal = governance::appeal_refusal(appeal, held.as_ref(), cited_case);
+            json!({
+                "name": name,
+                "case": state.map(|state| json!({ "id": CASE_ID, "created_by": creator, "state": state })),
+                "cited_decision": cited_case.map(|case_id| json!({
+                    "event_id": decision.id,
+                    "decision_id": governance::decision_id_for_event(&decision.id),
+                    "case_id": case_id,
+                })),
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "appeal": appeal,
+            })
+        })
+        .collect();
+    let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
+    assert_eq!(
+        admitted,
+        [true, true, false, false, false, false, false, false, false],
+        "two admitted appeals, then the negative vectors"
+    );
+    json!({ "rule": APPEAL_RULE, "decision": decision, "vectors": vectors })
+}
+
 const CONTENT_ORDER_FILE: &str = "content-key-order-vectors.json";
 
 /// The rule, repeated in `manifest.json` and in the contract README.
@@ -1018,6 +1372,8 @@ fn governance_golden_files_match_the_crate() {
     expected.push((NAMESPACE_FILE.into(), render(&namespace_vectors())));
     expected.push((CASE_HOLDING_FILE.into(), render(&case_holding_vectors())));
     expected.push((SUPERSESSION_FILE.into(), render(&supersession_vectors())));
+    expected.push((FIRST_ORDER_FILE.into(), render(&first_order_vectors())));
+    expected.push((APPEAL_FILE.into(), render(&appeal_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");
