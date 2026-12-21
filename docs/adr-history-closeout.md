@@ -30,6 +30,8 @@ Archived 090–092 contain relative canonical links that no longer resolve after
 | [ADR-107-zone-first-landing-and-scoped-navigation](archive/adr/ADR-107-zone-first-landing-and-scoped-navigation.md) | [BASELINE-architecture.md](BASELINE-architecture.md) | CP-06: exercise home-zone selection, multi-zone navigation and direct URLs. |
 | [ADR-108-bbs-mobile-first-redesign](archive/adr/ADR-108-bbs-mobile-first-redesign.md) | [BASELINE-architecture.md](BASELINE-architecture.md) | CP-06: verify mobile interaction and accessibility by tranche; historical shipped labels do not certify the current client. |
 | [ADR-109-zone-bound-bbs-pwa-install](archive/adr/ADR-109-zone-bound-bbs-pwa-install.md) | [BASELINE-architecture.md](BASELINE-architecture.md) | CP-04/06/08: verify installation, boot profile, zone binding, device forgetting and rotation in each supported browser. |
+| [ADR-2008-bbs-signer-holds-key-directly](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md) | [ADR-2036](adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md) | Archived 2026-12-21; its browser acceptance work now belongs to ADR-2036's shared `AuthStore`. |
+| [ADR-2026-zone-key-recovery-master](archive/adr/ADR-2026-zone-key-recovery-master.md) | [ADR-2028](adr/ADR-2028-zones-adopt-nip171-key-plane.md) | Archived 2026-12-21; never built, nothing to close. |
 
 ## Remaining evidence
 

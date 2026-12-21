@@ -171,7 +171,7 @@ notification previews are scoped the same way. The decision is recorded in ADR-2
   not (`auth.rs:182-188`, `whitelist.rs:139-141`). A static-only admin's deletion of a sealed
   original is therefore not honoured by clients. Recorded as `known-findings.md` KF-27.
 - **BBS client key custody consolidated (ADR-2036).** The retro client's
-  separate `BbsSigner` (ADR-2008) has been deleted; both `nostr-bbs-forum-client`
+  separate `BbsSigner` ([ADR-2008](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md), archived) has been deleted; both `nostr-bbs-forum-client`
   and `nostr-bbs-bbs-client` now share `nostr_bbs_client_core::auth::AuthStore`
   (`crates/nostr-bbs-client-core/src/auth/mod.rs`), consolidating key handling
   into a single browser-client implementation.

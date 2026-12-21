@@ -17,11 +17,13 @@ lineage: distils legacy ADR-105 §2.3 (BBS door-games/write architecture), amend
 
 # ADR-2008 — Let the retro BBS client hold its SecretKey directly, diverging from the ADR-105 `sign()` seam
 
-> **Superseded (2026-11-26) by [ADR-2036](ADR-2036-shared-client-core-and-retro-tui-redesign.md):** `BbsSigner` (`crates/nostr-bbs-bbs-client/src/signer.rs`) has been deleted. Both `nostr-bbs-forum-client` and `nostr-bbs-bbs-client` now share the single `AuthStore` signing implementation in `crates/nostr-bbs-client-core/src/auth/mod.rs`.
+> **Archived 2026-12-21:** `BbsSigner` is deleted and both clients sign through one `AuthStore`; see [ADR-2036](../../adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md). The original text is kept.
+
+> **Superseded (2026-11-26) by [ADR-2036](../../adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md):** `BbsSigner` (`crates/nostr-bbs-bbs-client/src/signer.rs`) has been deleted. Both `nostr-bbs-forum-client` and `nostr-bbs-bbs-client` now share the single `AuthStore` signing implementation in `crates/nostr-bbs-client-core/src/auth/mod.rs`.
 
 ## External review qualification — 2026-11-02
 
-The [dated source reconciliation](../audit/external-review-2026-11-02.md) records the current
+The [dated source reconciliation](../../audit/external-review-2026-11-02.md) records the current
 implementation evidence, open acceptance gaps and limits of the external review.
 It supplements this decision without changing its adoption or activation status.
 
@@ -71,4 +73,4 @@ The two local-key backends and extension-backed signing have different custody b
 
 **Acceptance condition:** Exercise adoption priority, logout, reload, storage clearing, signer cancellation and origin boundaries for each backend in a browser. State which persisted credentials survive each action and bind the resulting signature to the user-visible action.
 
-Dependencies: CP-01 release identity and the relevant identity, governance and recovery journeys. Reopen when the governed source, dependency, deployment profile or consumer contract changes. See the [estate forum review](../../../VisionFlow/docs/estate-review/forum-decisions.md) and [current source/test receipt](../../../VisionFlow/docs/estate-review/evidence/forum-closeout-snapshot.json).
+Dependencies: CP-01 release identity and the relevant identity, governance and recovery journeys. Reopen when the governed source, dependency, deployment profile or consumer contract changes. See the [estate forum review](../../../../VisionFlow/docs/estate-review/forum-decisions.md) and [current source/test receipt](../../../../VisionFlow/docs/estate-review/evidence/forum-closeout-snapshot.json).

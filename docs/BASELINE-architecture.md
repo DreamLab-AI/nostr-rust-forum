@@ -140,9 +140,8 @@ build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
 > Note 2026-11-22: this paragraph previously said `solid-pod-rs` was an exact pin at
 > `=0.5.0-alpha.7`. The manifest moved to a caret range under estate register ER-35, an
 > owner decision of 2026-10-18 recorded in the comment at `Cargo.toml:207-210`, so that each
-> `solid-pod-rs` security release no longer forces a `nostr-bbs-core` republish. No ledger
-> record in `docs/adr/` carries that decision; ADR-2007 still records the exact pin. See the
-> note under invariant 6.
+> `solid-pod-rs` security release no longer forces a `nostr-bbs-core` republish. See the
+> note under invariant 6. Note 2026-12-21: ADR-2007 now records the change.
 
 #### Exit criterion for 1.0 (owner decision, 2026-12-20)
 
@@ -204,7 +203,7 @@ different `nostr-bbs-config`s under one number. So, for every change to a publis
   `sidestr:dreamlab`.
 - **Retro BBS client** (`nostr-bbs-bbs-client`, served at `/community/bbs/`) —
   re-imagined under [ADR-2036](adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md)
-  (superseding ADR-2008) as a modern responsive desktop + mobile TUI over the
+  (superseding [ADR-2008](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md), archived) as a modern responsive desktop + mobile TUI over the
   shared `nostr-bbs-client-core` headless engine (`crates/nostr-bbs-bbs-client/src/app.rs`,
   `src/router.rs`, `src/shell.rs`, `assets/bbs.css`). Uses hash routing (`#/...`)
   while preserving the zone-bound one-shot PWA install (`?pwa=1`, `src/pwa.rs`,
@@ -253,7 +252,7 @@ bounds them (`nip_handlers.rs:71-77`).
   correct; the index is stale.
 - **BBS write-path key custody (resolved via ADR-2036).** Legacy ADR-105 §2.3
   decided the BBS client would delegate signing to a forum `sign()` seam; the
-  earlier M2 code diverged into a separate `BbsSigner` (ADR-2008). Under
+  earlier M2 code diverged into a separate `BbsSigner` ([ADR-2008](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md), archived). Under
   [ADR-2036](adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md),
   `BbsSigner` is deleted and both clients share `nostr_bbs_client_core::auth::AuthStore`
   (`crates/nostr-bbs-client-core/src/auth/mod.rs`).
@@ -299,6 +298,8 @@ bounds them (`nip_handlers.rs:71-77`).
    > need a ledger record of that decision before the text is changed.
    > Note 2026-12-20: still not holding. `Cargo.toml:211` now declares a caret requirement at
    > `0.5.0-alpha.27` (comment `Cargo.toml:207-210`), and `Cargo.lock` resolves `0.5.0-alpha.27`.
+   > Note 2026-12-21: **do not restore the exact pin.** ADR-2007 now says the owner replaced it with a caret range.
+   > The rule in force is the caret range with a committed `Cargo.lock`, moved only by a reviewed `cargo update`.
 7. **A member's kind-5 is accepted only when the relay can vouch for every `e` target**
    (`member_deletion_gate`); a target with no stored row never counts as the signer's own, and a
    sealed original is never a member's to delete (ADR-2033). Every client folds every `e` tag of a

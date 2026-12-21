@@ -222,7 +222,7 @@ pub async fn bake_local(secret: &[u8; 32], zone_id: &str) -> Result<(), JsValue>
 /// PWA mode on `zone_slug`, or route to [`crate::router::Route::Rebind`] when
 /// nothing is baked (no valid boot profile, as the forum's `is_baked`).
 ///
-/// The key is held in memory only (ADR-2008): the bake is the installed app's
+/// The key is held in memory only (ADR-2036): the bake is the installed app's
 /// durable copy, so it is never copied into web storage as plain hex.
 #[cfg(target_arch = "wasm32")]
 pub async fn adopt_baked_or_rebind(

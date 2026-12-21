@@ -28,7 +28,7 @@ governing document **in the same change**, and regenerate this index
 
 The [historical closeout map](../adr-history-closeout.md) resolves each frozen record to its current governing surface and remaining acceptance work. [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) is a proposed governance receipt contract; its presence in this index does not ratify it.
 
-_50 record(s). Regenerate with_ `node scripts/adr-index-gen.js /projects/nostr-rust-forum/target/wt-w43/idx/docs/adr`.
+_48 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 
 | ID | Title | Date | Decision | Impl | Activation | Supersedes | Superseded by | Owner | Repo |
 |----|-------|------|----------|------|------------|------------|---------------|-------|------|
@@ -39,7 +39,6 @@ _50 record(s). Regenerate with_ `node scripts/adr-index-gen.js /projects/nostr-r
 | [ADR-2005](ADR-2005-gift-wrap-recipient-tag-admission.md) | Admit gift-wraps on the recipient `p` tag, whitelist-gated, never on the ephemeral author | 2026-08-31 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
 | [ADR-2006](ADR-2006-trust-demotion-cron-tl3-never.md) | Run trust demotion time-driven on the cron trigger with hysteresis; never auto-demote TL3 | 2026-08-31 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
 | [ADR-2007](ADR-2007-kit-exact-pin-beta-channel.md) | Pin `solid-pod-rs` to an exact version and publish the kit on a single `1.0.0-beta.N` channel | 2026-08-31 | accepted | partial | live | — | — | jjohare | nostr-rust-forum |
-| [ADR-2008](ADR-2008-bbs-signer-holds-key-directly.md) | Let the retro BBS client hold its SecretKey directly, diverging from the ADR-105 `sign()` seam | 2026-08-31 | superseded | complete | inactive | — | ADR-2036 | jjohare | nostr-rust-forum |
 | [ADR-2009](ADR-2009-acl-sidecar-coerce-to-control.md) | Coerce every `.acl`/`.meta` sidecar access to `Control` via the shared upstream policy, reads and writes alike | 2026-08-31 | accepted | complete | live | — | — | jjohare | nostr-rust-forum |
 | [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) | Track governance decisions through durable projection and application receipts | 2026-09-04 | proposed | partial | staged | — | — | nostr-rust-forum maintainers (dreamlab AI) | nostr-rust-forum |
 | [ADR-2011](ADR-2011-operator-task-properties-set-the-escalation-boundary.md) | Operator-declared task properties set the escalation boundary, not the requesting agent's self-tier | 2026-09-14 | accepted | partial | live | — | — | jjohare | nostr-rust-forum |
@@ -57,7 +56,6 @@ _50 record(s). Regenerate with_ `node scripts/adr-index-gen.js /projects/nostr-r
 | [ADR-2023](ADR-2023-content-free-web-push-for-pwa-alerts.md) | Content-free Web Push delivers reply, DM and new-message alerts to the PWA | 2026-10-19 | accepted | complete | staged | — | — | DreamLab-AI/nostr-rust-forum maintainers | nostr-rust-forum |
 | [ADR-2024](ADR-2024-escalation-panels-are-bound-to-agents-by-the-operator.md) | Escalation panels are bound to agents by the operator, never selected by the request | 2026-10-19 | accepted | partial | inactive | — | — | DreamLab-AI/nostr-rust-forum maintainers | nostr-rust-forum |
 | [ADR-2025](ADR-2025-nip59-unwrap-verifies-the-wrap-and-never-echoes-plaintext.md) | NIP-59 unwrap verifies the outer wrap first and never echoes decrypted bytes in an error | 2026-10-19 | accepted | complete | live | — | — | DreamLab-AI/nostr-rust-forum maintainers | nostr-rust-forum |
-| [ADR-2026](ADR-2026-zone-key-recovery-master.md) | Derive zone epoch keys from a 12-word recovery master so a lost admin device does not lose a zone | 2026-10-19 | superseded | none | inactive | — | ADR-2028 | DreamLab-AI/nostr-rust-forum maintainers | nostr-rust-forum |
 | [ADR-2027](ADR-2027-nip17-overlay-for-nostr-chat-interop.md) | Reach the nostr.chat cluster by NIP-17 routing changes only; keep NIP-28 channels; consume, never port, the double ratchet | 2026-10-20 | accepted | partial | inactive | — | — | DreamLab-AI/nostr-rust-forum maintainers | nostr-rust-forum |
 | [ADR-2028](ADR-2028-zones-adopt-nip171-key-plane.md) | Zones adopt the NIP-171 key plane and ticket format; board transport stays signed kind 42; one owner per zone | 2026-10-20 | proposed | partial | inactive | ADR-2026 | — | DreamLab-AI/nostr-rust-forum maintainers | nostr-rust-forum |
 | [ADR-2029](ADR-2029-room-profile-deployment-type.md) | Offer a second deployment profile, "room", that speaks Anagram public rooms, NIP-171 private groups and NIP-17 DMs; the forum profile and the DreamLab board stay on NIP-28 | 2026-10-20 | proposed | partial | inactive | — | — | DreamLab-AI/nostr-rust-forum maintainers | nostr-rust-forum |
