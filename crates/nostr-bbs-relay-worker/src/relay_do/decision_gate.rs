@@ -1195,6 +1195,53 @@ mod tests {
         assert_eq!(relay.state(), "delegated");
     }
 
+    /// KF-45, pinned as it is until the owner rules what delegation is for
+    /// (ADR-2010, note of 2026-12-21): the reviewer gate admits the delegatee
+    /// for the case (FR6.2), but `delegated` is a decided state, so their
+    /// decision is refused before storage and nothing of it is kept. Whichever
+    /// option is chosen changes this test on purpose.
+    #[test]
+    fn kf45_pending_owner_ruling_a_delegatees_decision_on_a_delegated_case_is_refused() {
+        const DELEGATEE: [u8; 32] = [0x77; 32];
+        let content = format!(
+            r#"{{"action":"delegate","delegate_to":"{}","reasoning":"over to the reviewer"}}"#,
+            pubkey(DELEGATEE)
+        );
+        let (relay, request) = Relay::with_case("open", None);
+        let handover = decide(DECIDER, 100, &request, &content);
+        assert_eq!(ingest(&relay, &handover), Ok(Stored::New));
+
+        // The reviewer gate lets the delegatee through for this case...
+        let delegated: bool = relay
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM case_delegations \
+                 WHERE case_id = ?1 AND lower(delegate_pubkey) = ?2)",
+                [CASE, &pubkey(DELEGATEE)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(delegated);
+        assert_eq!(
+            crate::relay_do::nip_handlers::response_admission(false, true, delegated),
+            crate::relay_do::nip_handlers::ResponseAdmission::Admit
+        );
+
+        // ...and the case's state refuses what they decide, either way.
+        for (at, verdict) in [(200, APPROVE), (300, REJECT)] {
+            let decision = decide(DELEGATEE, at, &request, verdict);
+            assert_eq!(
+                ingest(&relay, &decision),
+                Err(governance::DECISION_CASE_ALREADY_DECIDED.to_string())
+            );
+            assert!(!relay.stored(&decision.id));
+            assert_eq!(relay.receipt(&decision.id), None);
+        }
+        assert_eq!(relay.state(), "delegated");
+        assert_eq!(relay.decisions(), vec![dec(&handover)]);
+        assert!(relay.stored(&handover.id));
+    }
+
     #[test]
     fn the_core_rule_and_the_projection_plan_agree() {
         let contents = [

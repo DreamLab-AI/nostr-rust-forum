@@ -487,3 +487,12 @@ decision with such a pre-effect id tombstone is still refused (the repair makes 
 A removed kanban approval of the legacy kind has no decision row, so after a database reset (which empties its
 tombstones) it could be sent again and stored; it would not take effect again (its approval is spent). Not run on D1 or
 Cloudflare; the client page was not run in a browser.
+
+## Note (2026-12-21, delegation pinned): KF-45
+
+The test this record asked for exists: `relay_do/decision_gate.rs`,
+`kf45_pending_owner_ruling_a_delegatees_decision_on_a_delegated_case_is_refused`. It pins today's behaviour: after an
+admin's `delegate` decision the reviewer gate admits the delegatee for that case, and their decision, approving or
+rejecting, is refused before storage with `blocked: case_already_decided`, leaving no event, no receipt and no decision
+row, and the case still `delegated` with the hand-over as its only decision. Behaviour is unchanged. What delegation is
+for, options (a) to (d) above, is still the owner's to decide; whichever is chosen will change this test on purpose.
