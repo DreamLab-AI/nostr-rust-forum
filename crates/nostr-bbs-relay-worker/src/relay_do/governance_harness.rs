@@ -461,6 +461,18 @@ impl GovernanceIo for Relay {
             .unwrap())
     }
 
+    async fn decision_case(&self, decision_id: &str) -> Result<Option<String>, ()> {
+        Ok(self
+            .conn
+            .query_row(
+                super::decision_gate::DECISION_CASE_SQL,
+                [decision_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap())
+    }
+
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome {
         receipts::apply_with_receipt(self, correlation, commit, 1).await
     }

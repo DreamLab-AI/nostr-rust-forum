@@ -1583,6 +1583,21 @@ impl NostrRelayDO {
             return;
         }
 
+        // An appeal is checked here, before storage, by everything its
+        // projection checks (DDD §7a.2): the case exists, the appellant is
+        // its requester of record, the cited decision exists and is on that
+        // case, and the case is decided. It reopens the case before it is
+        // stored, so of two appeals of one case only one is stored. A refused
+        // appeal is `OK false`, not stored and not broadcast. See
+        // `appeal_gate`.
+        let admitted_appeal = match super::appeal_gate::admit(self, &event).await {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
+            }
+        };
+
         // A request its case would not take is refused before storage
         // (`blocked: case_held_by_another_request`, governance contract v1):
         // the case named by its `d` belongs to another author, is decided, or
@@ -2034,14 +2049,16 @@ impl NostrRelayDO {
 
         // Save to D1. A supersession takes its target's successor slot first,
         // and is projected before the OK; a projection that does not commit
-        // withdraws it. A first-order decision is projected first and
-        // stored after; a store that fails undoes the projection.
+        // withdraws it. A first-order decision and an appeal are projected
+        // first and stored after; a store that fails undoes the projection.
         // Either way `OK false` means the event is not stored, and `OK true`
         // that it is stored and projected.
         let governed = if let Some(admitted) = admitted_supersession.as_ref() {
             Some(super::supersession_gate::store_and_project(self, &event, admitted).await)
         } else if let Some(admitted) = admitted_decision.as_ref() {
             Some(super::decision_gate::project_and_store(self, &event, admitted).await)
+        } else if let Some(admitted) = admitted_appeal.as_ref() {
+            Some(super::appeal_gate::project_and_store(self, &event, admitted).await)
         } else {
             None
         };
@@ -2147,27 +2164,10 @@ impl NostrRelayDO {
                 }
             }
 
-            // Agent Control Surface: project ActionRequest events (31402)
-            // into the broker_cases table for D1-queryable governance inbox.
-            // F6 (DDD §7a.2): an ActionRequest carrying an `appeal` `e`-tag
-            // marker is an *appeal* — it reopens the cited case rather than
-            // opening a fresh one. A request for its `d`'s case was projected
-            // before the OK (`case_holding`).
-            if event.kind == governance::KIND_ACTION_REQUEST
-                && governance::extract_appeal_target(&event.tags).is_some()
-            {
-                let receipt = self.project_appeal(&event).await;
-                if !receipt.is_applied() {
-                    console_warn!(
-                        "governance appeal {} accepted but not applied: {:?}",
-                        &event.id,
-                        receipt
-                    );
-                }
-            }
-
-            // A 31403, first-order or superseding, was projected before the
-            // OK above (`decision_gate`, `supersession_gate`).
+            // Governance events (31402 requests and appeals, 31403 decisions
+            // and supersessions) were projected before the OK above
+            // (`case_holding`, `appeal_gate`, `decision_gate`,
+            // `supersession_gate`); nothing is projected after it.
 
             // ADR-2023: wake members whose app is closed. Last, so the DO's
             // own bookkeeping above never queues behind recipient lookups;
@@ -5699,96 +5699,6 @@ impl NostrRelayDO {
             &store,
             &correlation,
             receipts::Commit::Supersession(&commit),
-            auth::js_now_secs(),
-        )
-        .await;
-        Self::log_receipt_outcome(&event.id, &outcome);
-        outcome
-    }
-
-    /// Project an *appeal* kind-31402 (F6, `DDD-judgment-broker-context.md`
-    /// §7a.2/§7a.3): reopen the cited case for a fresh human decision.
-    ///
-    /// An appeal reopens; it does not overturn. Standing is the case's requester
-    /// of record (`created_by`, case-insensitive) and the appeal must cite a
-    /// decision on that same case, which must be in a terminal state
-    /// ([`plan_appeal`]). A refusal parks the receipt at `projection-failed` with
-    /// a token; it is never a silent no-op. The overturning, if any, is a
-    /// subsequent authorised kind-31403 on the now-`reopened` case.
-    pub(crate) async fn project_appeal(&self, event: &NostrEvent) -> ReceiptOutcome {
-        let db = match self.env.d1("DB") {
-            Ok(db) => db,
-            Err(_) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: "DB binding missing".to_string(),
-                }
-            }
-        };
-        let Some(correlation) = receipts::correlate(event) else {
-            return ReceiptOutcome::Uncorrelated;
-        };
-        let Some(cited_event_id) = governance::extract_appeal_target(&event.tags) else {
-            return ReceiptOutcome::Uncorrelated;
-        };
-        if let Some(done) = Self::committed_replay(&self.env, &db, &correlation).await {
-            return done;
-        }
-        // Ingest guarantees a `case` tag distinct from `d` (`appeal_shape_refusal`).
-        let case_id = filter::tag_value(event, "case").unwrap_or_default();
-        let cited_decision_id = decision_id_for_event(cited_event_id);
-
-        let case_row = match db
-            .prepare(
-                "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-                 from_share_state, to_share_state \
-                 FROM broker_cases WHERE id = ?1 LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
-        {
-            Ok(stmt) => stmt.first::<BrokerCaseRow>(None).await.ok().flatten(),
-            Err(_) => None,
-        };
-        #[derive(serde::Deserialize)]
-        struct CitedRow {
-            case_id: String,
-        }
-        let cited_case = match db
-            .prepare("SELECT case_id FROM broker_decisions WHERE decision_id = ?1 LIMIT 1")
-            .bind(&[JsValue::from_str(&cited_decision_id)])
-        {
-            Ok(stmt) => stmt
-                .first::<CitedRow>(None)
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.case_id),
-            Err(_) => None,
-        };
-
-        if let Err(refusal) = plan_appeal(
-            &event.pubkey,
-            &case_id,
-            case_row.as_ref(),
-            cited_case.as_deref(),
-        ) {
-            let outcome = Self::refuse_projection(&self.env, &correlation, refusal.token()).await;
-            Self::log_receipt_outcome(&event.id, &outcome);
-            return outcome;
-        }
-
-        let commit = receipts::AppealCommit {
-            event_id: event.id.clone(),
-            case_id,
-            appellant: event.pubkey.clone(),
-            cited_event_id: cited_event_id.to_string(),
-            cited_decision_id,
-            at: event.created_at,
-        };
-        let store = receipts::D1ReceiptStore::new(db);
-        let outcome = receipts::apply_with_receipt(
-            &store,
-            &correlation,
-            receipts::Commit::Appeal(&commit),
             auth::js_now_secs(),
         )
         .await;

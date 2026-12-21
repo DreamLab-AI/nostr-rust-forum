@@ -1726,6 +1726,95 @@ pub fn first_order_decision_refusal(
     }
 }
 
+// ── Which appeal a case takes ────────────────────────────────────────────────
+
+/// Case states an appeal may reopen.
+pub const CASE_STATES_APPEALABLE: [&str; 5] = [
+    "decided",
+    "delegated",
+    "promoted",
+    "precedent",
+    "superseded",
+];
+
+/// The reason a relay gives for an appeal whose `case` tag names no case.
+pub const APPEAL_CASE_MISSING: &str = "blocked: case_missing";
+
+/// The reason a relay gives for an appeal signed by anyone but the author of
+/// the request the case holds (compared case-insensitively).
+pub const APPEAL_NO_STANDING: &str = "blocked: appeal_no_standing";
+
+/// The reason a relay gives for an appeal whose `appeal`-marked `e` tag names
+/// no decision it holds.
+pub const APPEAL_TARGET_MISSING: &str = "blocked: appeal_target_missing";
+
+/// The reason a relay gives for an appeal that cites a decision on another
+/// case than the one its `case` tag names.
+pub const APPEAL_TARGET_MISMATCH: &str = "blocked: appeal_target_mismatch";
+
+/// The prefix of the reason a relay gives for an appeal on a case that is not
+/// decided (it is open, under review, already reopened, or closed); the case's
+/// state follows the colon.
+pub const APPEAL_CASE_NOT_APPEALABLE_PREFIX: &str = "blocked: case_not_appealable:";
+
+/// What a relay holds for the case an appeal names in its `case` tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppealedCase<'a> {
+    /// The author of the request the case holds: the only party with standing.
+    pub created_by: &'a str,
+    /// The case's state.
+    pub state: &'a str,
+}
+
+/// Whether a relay must refuse `appeal`, a kind-31402 with an `appeal`-marked
+/// `e` tag, because of the case it names and the decision it cites.
+///
+/// `case` is the case named by the appeal's `case` tag (`None` when the relay
+/// holds no such case) and `cited_decision_case` the case of the decision the
+/// `appeal`-marked `e` tag names (`None` when the relay holds no such decision).
+/// In this order the case must exist ([`APPEAL_CASE_MISSING`]), the appellant
+/// must be its requester of record ([`APPEAL_NO_STANDING`]), the cited decision
+/// must exist ([`APPEAL_TARGET_MISSING`]) and be on that case
+/// ([`APPEAL_TARGET_MISMATCH`]), and the case must be decided
+/// ([`CASE_STATES_APPEALABLE`]; otherwise [`APPEAL_CASE_NOT_APPEALABLE_PREFIX`]
+/// and the state). The shape (a `case` tag distinct from `d`) is checked
+/// separately (`blocked: appeal_shape`).
+///
+/// A relay checks this before storing the appeal and reopens the case in the
+/// same step that finds it decided, so of two appeals of one case exactly one
+/// is stored; the other gets `blocked: case_not_appealable:reopened`. Any event
+/// that is not an appeal is not checked here.
+pub fn appeal_refusal(
+    appeal: &NostrEvent,
+    case: Option<&AppealedCase<'_>>,
+    cited_decision_case: Option<&str>,
+) -> Option<String> {
+    if appeal.kind != KIND_ACTION_REQUEST || extract_appeal_target(&appeal.tags).is_none() {
+        return None;
+    }
+    let Some(case) = case else {
+        return Some(APPEAL_CASE_MISSING.to_string());
+    };
+    if !case.created_by.eq_ignore_ascii_case(&appeal.pubkey) {
+        return Some(APPEAL_NO_STANDING.to_string());
+    }
+    let Some(cited) = cited_decision_case else {
+        return Some(APPEAL_TARGET_MISSING.to_string());
+    };
+    let named = appeal
+        .tags
+        .iter()
+        .find(|t| t.len() >= 2 && t[0] == "case")
+        .map(|t| t[1].as_str());
+    if named != Some(cited) {
+        return Some(APPEAL_TARGET_MISMATCH.to_string());
+    }
+    if !CASE_STATES_APPEALABLE.contains(&case.state) {
+        return Some(format!("{APPEAL_CASE_NOT_APPEALABLE_PREFIX}{}", case.state));
+    }
+    None
+}
+
 // ── Governance event validation (P2: authz / append-only audit log) ──────────
 
 /// Reasons a governance control-surface event can fail validation.

@@ -43,7 +43,8 @@
 //! isolate lost between the batch and the store) is completed by sending the
 //! same signed event again: [`admit`] recognises it by its committed receipt.
 //!
-//! The same module holds the D1 implementation of [`GovernanceIo`].
+//! The same module holds the D1 implementation of [`GovernanceIo`], which the
+//! appeal gate (`appeal_gate`) also uses.
 
 use async_trait::async_trait;
 use nostr_bbs_core::event::NostrEvent;
@@ -67,6 +68,10 @@ pub(crate) const GATE_CASE_SQL: &str =
 /// `?1` case id.
 pub(crate) const LATEST_DECISION_SQL: &str = "SELECT decision_id FROM broker_decisions \
      WHERE case_id = ?1 ORDER BY decided_at DESC, decision_id DESC LIMIT 1";
+
+/// The case a decision belongs to. Binds `?1` decision id.
+pub(crate) const DECISION_CASE_SQL: &str =
+    "SELECT case_id FROM broker_decisions WHERE decision_id = ?1 LIMIT 1";
 
 /// The receipt stage of a signed event. Binds `?1` event id.
 pub(crate) const RECEIPT_STAGE_SQL: &str =
@@ -94,6 +99,17 @@ pub(crate) const DECISION_UNDO_CASE_SQL: &str =
 /// Then the decision row, only if the case went back. Binds `?1` decision id.
 pub(crate) const DECISION_UNDO_ROW_SQL: &str =
     "DELETE FROM broker_decisions WHERE decision_id = ?1 AND changes() = 1";
+
+/// Undo a committed appeal whose event could not be stored: the receipt, only
+/// while it is `projection-committed` and the case is still `reopened`. Binds
+/// `?1` event id, `?2` case id.
+pub(crate) const APPEAL_UNDO_RECEIPT_SQL: &str = "DELETE FROM governance_receipts \
+     WHERE event_id = ?1 AND stage = 'projection-committed' \
+     AND EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = 'reopened')";
+
+/// Then the case's previous state. Binds `?1` state, `?2` updated_at, `?3` case.
+pub(crate) const APPEAL_UNDO_CASE_SQL: &str =
+    "UPDATE broker_cases SET state = ?1, updated_at = ?2 WHERE id = ?3 AND changes() = 1";
 
 /// The reason sent when the case or a receipt could not be read (nothing is
 /// stored; retryable). The same words as the binding gate's.
@@ -162,6 +178,13 @@ pub(crate) enum Undo {
         prior_assigned_to: Option<String>,
         prior_updated_at: f64,
     },
+    /// An appeal's reopening.
+    Appeal {
+        event_id: String,
+        case_id: String,
+        prior_state: String,
+        prior_updated_at: f64,
+    },
 }
 
 impl Undo {
@@ -194,11 +217,23 @@ impl Undo {
                 ),
                 (DECISION_UNDO_ROW_SQL, vec![t(decision_id)]),
             ],
+            Undo::Appeal {
+                event_id,
+                case_id,
+                prior_state,
+                prior_updated_at,
+            } => vec![
+                (APPEAL_UNDO_RECEIPT_SQL, vec![t(event_id), t(case_id)]),
+                (
+                    APPEAL_UNDO_CASE_SQL,
+                    vec![t(prior_state), Bind::Number(*prior_updated_at), t(case_id)],
+                ),
+            ],
         }
     }
 }
 
-/// The reads and writes the first-order decision path needs, so
+/// The reads and writes the first-order decision and appeal paths need, so
 /// the order in which they run them is one piece of code for the relay and
 /// for its SQLite tests.
 #[async_trait(?Send)]
@@ -209,6 +244,8 @@ pub(crate) trait GovernanceIo {
     async fn read_case(&self, case_id: &str) -> Result<Option<GateCaseRow>, ()>;
     /// The case's latest decision id ([`LATEST_DECISION_SQL`]).
     async fn latest_decision(&self, case_id: &str) -> Result<Option<String>, ()>;
+    /// The case a decision belongs to ([`DECISION_CASE_SQL`]).
+    async fn decision_case(&self, decision_id: &str) -> Result<Option<String>, ()>;
     /// Run the ADR-2010 stage machine with this commit.
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome;
     /// Run an undo batch: whether its first statement changed a row.
@@ -507,6 +544,21 @@ impl GovernanceIo for NostrRelayDO {
             .first::<Row>(None)
             .await
             .map(|row| row.map(|r| r.decision_id))
+            .map_err(|_| ())
+    }
+
+    async fn decision_case(&self, decision_id: &str) -> Result<Option<String>, ()> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            case_id: String,
+        }
+        let db = self.env.d1("DB").map_err(|_| ())?;
+        db.prepare(DECISION_CASE_SQL)
+            .bind(&[JsValue::from_str(decision_id)])
+            .map_err(|_| ())?
+            .first::<Row>(None)
+            .await
+            .map(|row| row.map(|r| r.case_id))
             .map_err(|_| ())
     }
 

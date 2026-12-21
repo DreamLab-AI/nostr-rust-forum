@@ -23,6 +23,7 @@
 //! - `post_rules` -- the SQL tag readers `SECTION-STATS` builds its statements from
 //! - `single_flight` -- one computation per key at a time, for both verbs
 
+pub(crate) mod appeal_gate;
 mod broadcast;
 mod calendar_projection;
 pub(crate) mod case_holding;
