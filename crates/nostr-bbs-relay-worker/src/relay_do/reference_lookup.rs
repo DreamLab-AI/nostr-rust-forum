@@ -1,0 +1,405 @@
+//! Batched target lookups for reactions, comments and reports.
+//!
+//! A reference-kind event is readable when the message it references is, so
+//! the read gate resolves each target's channel from D1. Done one event at a
+//! time that is a D1 round trip per reaction (two for a sealed or unknown
+//! target), in series: a REQ for a section's reactions took about six seconds
+//! whenever the relay's 60-second memo was cold. [`resolve_batch`] resolves
+//! the targets of a whole answer in at most four statements per
+//! [`BATCH_IDS`] ids: stored events and sealed originals, for the targets and
+//! then for the targets of those that are themselves references. The per-event
+//! gate then finds every answer in the relay's memos.
+//!
+//! The rules are those of [`NostrRelayDO::reference_target_channels`], which
+//! still resolves whatever is not memoised; both read [`target_shape`].
+
+use std::collections::HashMap;
+
+use nostr_bbs_core::NostrEvent;
+use wasm_bindgen::JsValue;
+
+use super::nip_handlers::{
+    is_reference_kind, parse_trusted_sealers, reference_targets, stored_target_channel,
+    MAX_REFERENCE_TARGETS,
+};
+use super::NostrRelayDO;
+use crate::auth;
+
+/// The most ids one statement is given.
+pub(crate) const BATCH_IDS: usize = 1000;
+
+/// The stored events with the ids in `?1` (a JSON array): what
+/// `TARGET_BY_ID_SQL` answers for each, as a [`TargetRow`]. `CROSS JOIN` fixes the order, so the cost is
+/// one primary-key search per id whatever the planner's statistics say.
+pub(crate) const TARGETS_BY_IDS_SQL: &str =
+    "SELECT e.id AS original, e.id AS id, e.kind AS kind, e.tags AS tags \
+     FROM json_each(?1) w CROSS JOIN events e WHERE e.id = w.value";
+
+/// `SEALED_TARGET_SQL` for every original id in `?1` (a JSON array), with the
+/// same shape and trusted-sealer rules (`?2`), as [`TargetRow`]s. At most `?3`
+/// rows come back for each id: one more than `MAX_REFERENCE_TARGETS`, enough to
+/// tell that there are too many.
+pub(crate) const SEALED_TARGETS_SQL: &str =
+    "SELECT original, id, kind, tags FROM (\
+     SELECT t.value AS original, s.id AS id, s.kind AS kind, s.tags AS tags, \
+       ROW_NUMBER() OVER (PARTITION BY t.value ORDER BY s.id) AS nth \
+     FROM json_each(?1) w CROSS JOIN event_tags t CROSS JOIN events s \
+     WHERE t.name = 'sealed' AND t.value = w.value AND s.id = t.event_id AND s.kind = 42 \
+       AND EXISTS (SELECT 1 FROM json_each(s.tags) st \
+                   WHERE json_extract(st.value, '$[0]') = 'sealed' \
+                     AND json_extract(st.value, '$[1]') = t.value \
+                     AND json_type(st.value, '$[2]') = 'text' \
+                     AND json_extract(st.value, '$[2]') <> '' \
+                     AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*') \
+       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND z.name = 'zk') \
+       AND (s.pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1) \
+            OR s.pubkey IN (SELECT a.old_pubkey FROM pubkey_aliases a \
+                            WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \
+            OR s.pubkey IN (SELECT value FROM json_each(?2)))\
+     ) WHERE nth <= ?3";
+
+/// What placement reads of a stored event.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct TargetRow {
+    /// The wanted id this row answers: its own, or the original it seals.
+    pub(crate) original: String,
+    pub(crate) id: String,
+    pub(crate) kind: f64,
+    pub(crate) tags: String,
+}
+
+impl TargetRow {
+    /// The event as far as placement needs it (no author, text or signature);
+    /// `None` when its tags are not the JSON the relay writes.
+    fn into_target(self) -> Option<(String, NostrEvent)> {
+        Some((
+            self.original,
+            NostrEvent {
+                id: self.id,
+                pubkey: String::new(),
+                created_at: 0,
+                kind: self.kind as u64,
+                tags: serde_json::from_str(&self.tags).ok()?,
+                content: String::new(),
+                sig: String::new(),
+            },
+        ))
+    }
+}
+
+/// Where the stored events behind one target id place it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TargetShape {
+    /// Their own channels.
+    pub(crate) channels: Vec<String>,
+    /// The targets of those that are references themselves, whose channels
+    /// count too. Empty for a direct target.
+    pub(crate) next: Vec<String>,
+}
+
+/// Read the placement of one target from the events stored for it. `Err` when
+/// it cannot be placed: a reference without a usable target list, or several
+/// envelopes that disagree on their channel.
+pub(crate) fn target_shape(targets: &[NostrEvent]) -> Result<TargetShape, ()> {
+    let mut shape = TargetShape::default();
+    let mut direct: Vec<Option<String>> = Vec::new();
+    for target in targets {
+        if is_reference_kind(target.kind) {
+            let next = reference_targets(target);
+            if next.is_empty() || next.len() > MAX_REFERENCE_TARGETS {
+                return Err(());
+            }
+            for id in next {
+                if !shape.next.contains(&id) {
+                    shape.next.push(id);
+                }
+            }
+        } else {
+            direct.push(stored_target_channel(target));
+        }
+    }
+    // Several envelopes for one original must agree on where it lives.
+    if direct.windows(2).any(|w| w[0] != w[1]) {
+        return Err(());
+    }
+    shape.channels = direct.into_iter().flatten().take(1).collect();
+    Ok(shape)
+}
+
+/// The channels an id's readers must be able to read, or `Err` when it cannot
+/// be placed (and so is refused).
+pub(crate) type Placement = Result<Vec<String>, ()>;
+
+/// What [`resolve_batch`] found for one id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Resolution {
+    /// Stored and placed by its own tags: these channels.
+    Direct(Vec<String>),
+    /// Nothing (or too much) is stored for it.
+    Missing,
+    /// Placed through its own targets, or stored but not placeable.
+    Settled(Placement),
+}
+
+/// The two statements a batch runs, so the same code runs against D1 and
+/// against SQLite in tests.
+#[allow(async_fn_in_trait)]
+pub(crate) trait ReferenceDb {
+    /// [`TARGETS_BY_IDS_SQL`].
+    async fn by_ids(&self, ids: &[String]) -> Result<Vec<TargetRow>, ()>;
+    /// [`SEALED_TARGETS_SQL`].
+    async fn sealed(&self, originals: &[String]) -> Result<Vec<TargetRow>, ()>;
+}
+
+/// Load what is stored for each id. An id left out of the map could not be
+/// looked up; one with no events is not stored.
+async fn load<D: ReferenceDb>(db: &D, ids: &[String]) -> HashMap<String, Vec<NostrEvent>> {
+    let mut found: HashMap<String, Vec<NostrEvent>> = HashMap::new();
+    for chunk in ids.chunks(BATCH_IDS) {
+        let Ok(rows) = db.by_ids(chunk).await else {
+            continue;
+        };
+        for (id, event) in rows.into_iter().filter_map(TargetRow::into_target) {
+            found.entry(id).or_default().push(event);
+        }
+        let rest: Vec<String> = chunk
+            .iter()
+            .filter(|id| !found.contains_key(*id))
+            .cloned()
+            .collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let Ok(rows) = db.sealed(&rest).await else {
+            continue;
+        };
+        for id in rest {
+            found.insert(id, Vec::new());
+        }
+        for (original, envelope) in rows.into_iter().filter_map(TargetRow::into_target) {
+            if let Some(list) = found.get_mut(&original) {
+                list.push(envelope);
+            }
+        }
+        for list in found.values_mut() {
+            if list.len() > MAX_REFERENCE_TARGETS {
+                list.clear();
+            }
+        }
+    }
+    found
+}
+
+/// Resolve every id in `wanted`, following one hop as the per-event path does
+/// with a hop budget of one. `known` answers an id the caller has memoised.
+/// An id whose lookup failed is left out: the caller's per-event path then
+/// decides it as it always did.
+pub(crate) async fn resolve_batch<D: ReferenceDb>(
+    db: &D,
+    wanted: &[String],
+    known: &dyn Fn(&str) -> Option<Placement>,
+) -> Vec<(String, Resolution)> {
+    let first = load(db, wanted).await;
+    let shapes: HashMap<&String, Result<TargetShape, ()>> = first
+        .iter()
+        .filter(|(_, events)| !events.is_empty())
+        .map(|(id, events)| (id, target_shape(events)))
+        .collect();
+    let mut onward: Vec<String> = Vec::new();
+    for shape in shapes.values().flatten() {
+        for id in &shape.next {
+            if !first.contains_key(id) && known(id).is_none() && !onward.contains(id) {
+                onward.push(id.clone());
+            }
+        }
+    }
+    let second = if onward.is_empty() {
+        HashMap::new()
+    } else {
+        load(db, &onward).await
+    };
+
+    // The end of the hop budget: a stored, direct target or a refusal.
+    // `None`: its lookup failed.
+    let last_hop = |id: &String| -> Option<Placement> {
+        if let Some(events) = first.get(id).or_else(|| second.get(id)) {
+            if events.is_empty() {
+                return Some(Err(()));
+            }
+            return Some(match target_shape(events) {
+                Ok(s) if s.next.is_empty() => Ok(s.channels),
+                _ => Err(()),
+            });
+        }
+        known(id)
+    };
+
+    let mut out: Vec<(String, Resolution)> = Vec::new();
+    for id in first.keys().chain(second.keys()) {
+        let events = first.get(id).or_else(|| second.get(id));
+        if events.is_some_and(Vec::is_empty) {
+            out.push((id.clone(), Resolution::Missing));
+            continue;
+        }
+        let Some(shape) = shapes.get(id) else {
+            // A second-hop id: only a direct answer is worth keeping.
+            if let Some(Ok(s)) = events.map(|e| target_shape(e)) {
+                if s.next.is_empty() {
+                    out.push((id.clone(), Resolution::Direct(s.channels)));
+                }
+            }
+            continue;
+        };
+        let resolution = match shape {
+            Err(()) => Resolution::Settled(Err(())),
+            Ok(s) if s.next.is_empty() => Resolution::Direct(s.channels.clone()),
+            Ok(s) => {
+                let Some(hops) = s.next.iter().map(last_hop).collect::<Option<Vec<_>>>() else {
+                    continue;
+                };
+                let mut channels = s.channels.clone();
+                let mut placed = Ok(());
+                for hop in hops {
+                    match hop {
+                        Ok(cs) => {
+                            for c in cs {
+                                if !channels.contains(&c) {
+                                    channels.push(c);
+                                }
+                            }
+                        }
+                        Err(()) => placed = Err(()),
+                    }
+                }
+                Resolution::Settled(placed.map(|()| channels))
+            }
+        };
+        out.push((id.clone(), resolution));
+    }
+    out
+}
+
+/// The distinct ids the reference-kind events among `events` need resolved,
+/// leaving out those `known` answers and events the gate refuses unlooked-up.
+pub(crate) fn wanted_targets(
+    events: &[NostrEvent],
+    known: &dyn Fn(&str) -> Option<Placement>,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for event in events.iter().filter(|e| is_reference_kind(e.kind)) {
+        let targets = reference_targets(event);
+        if targets.len() > MAX_REFERENCE_TARGETS {
+            continue;
+        }
+        for id in targets {
+            if seen.insert(id.clone()) && known(&id).is_none() {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// [`ReferenceDb`] over the relay's D1.
+struct D1Reference {
+    db: worker::D1Database,
+    trusted: String,
+}
+
+impl D1Reference {
+    async fn rows(&self, sql: &str, binds: &[JsValue]) -> Result<Vec<TargetRow>, ()> {
+        self.db
+            .prepare(sql)
+            .bind(binds)
+            .map_err(|_| ())?
+            .all()
+            .await
+            .map_err(|_| ())?
+            .results()
+            .map_err(|_| ())
+    }
+}
+
+impl ReferenceDb for D1Reference {
+    async fn by_ids(&self, ids: &[String]) -> Result<Vec<TargetRow>, ()> {
+        let ids = serde_json::to_string(ids).map_err(|_| ())?;
+        self.rows(TARGETS_BY_IDS_SQL, &[JsValue::from_str(&ids)])
+            .await
+    }
+
+    async fn sealed(&self, originals: &[String]) -> Result<Vec<TargetRow>, ()> {
+        let ids = serde_json::to_string(originals).map_err(|_| ())?;
+        self.rows(
+            SEALED_TARGETS_SQL,
+            &[
+                JsValue::from_str(&ids),
+                JsValue::from_str(&self.trusted),
+                JsValue::from_f64((MAX_REFERENCE_TARGETS + 1) as f64),
+            ],
+        )
+        .await
+    }
+}
+
+impl NostrRelayDO {
+    /// Resolve the targets of every reaction, comment and report in an answer
+    /// together, into the memos [`Self::reference_target_channels`] reads. A
+    /// failed statement memoises nothing.
+    pub(crate) async fn prefetch_reference_targets(&self, events: &[NostrEvent]) {
+        let now = auth::js_now_secs();
+        let known = |id: &str| self.memoised_target_channels(id, 1, now);
+        let wanted = wanted_targets(events, &known);
+        // One target costs the per-event path no more than a batch would.
+        if wanted.len() < 2 {
+            return;
+        }
+        let Ok(db) = self.env.d1("DB") else {
+            return;
+        };
+        let trusted = parse_trusted_sealers(
+            &self
+                .env
+                .var("TRUSTED_SEALERS")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        let Ok(trusted) = serde_json::to_string(&trusted) else {
+            return;
+        };
+        let direct = |id: &str| self.memoised_target_channels(id, 0, now);
+        for (id, resolution) in resolve_batch(&D1Reference { db, trusted }, &wanted, &direct).await
+        {
+            match resolution {
+                Resolution::Direct(channels) => self.ref_target_cache.insert(&id, channels, now),
+                Resolution::Missing => self.ref_unknown_cache.insert(&id, (), now),
+                Resolution::Settled(answer) => self.ref_settled_cache.insert(&id, answer, now),
+            }
+        }
+    }
+
+    /// What the memos say about target `id` for a caller with `hops` left.
+    /// Answers that needed a hop serve only callers that have one, so a result
+    /// never depends on the budget it was memoised under.
+    pub(crate) fn memoised_target_channels(
+        &self,
+        id: &str,
+        hops: u8,
+        now: u64,
+    ) -> Option<Placement> {
+        if let Some(hit) = self.ref_target_cache.get(id, now) {
+            return Some(Ok(hit));
+        }
+        if self.ref_unknown_cache.get(id, now).is_some() {
+            return Some(Err(()));
+        }
+        if hops == 1 {
+            return self.ref_settled_cache.get(id, now);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "reference_lookup_tests.rs"]
+mod tests;

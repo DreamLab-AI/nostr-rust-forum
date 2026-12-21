@@ -57,6 +57,7 @@ pub(crate) mod projection_schema;
 mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
+pub(crate) mod reference_lookup;
 mod section_stats;
 mod session;
 mod single_flight;
@@ -183,6 +184,9 @@ pub struct NostrRelayDO {
     pub(crate) ref_target_cache: TtlCache<Vec<String>>,
     /// F4: short-TTL memo of referenced ids that resolved to nothing stored.
     pub(crate) ref_unknown_cache: TtlCache<()>,
+    /// F4: short-TTL memo of referenced ids that resolved through their own
+    /// targets, or are stored but cannot be placed (see `reference_lookup`).
+    pub(crate) ref_settled_cache: TtlCache<reference_lookup::Placement>,
     /// Short-TTL memo of channels with no channel_zones row (finding 4).
     pub(crate) channel_zone_none_cache: TtlCache<()>,
     /// Memory copy of message-count snapshots per `(value, since)`; the
@@ -244,6 +248,7 @@ impl DurableObject for NostrRelayDO {
             channel_zone_cache: TtlCache::new(LOOKUP_TTL_SECS),
             ref_target_cache: TtlCache::new(LOOKUP_TTL_SECS),
             ref_unknown_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
+            ref_settled_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
             channel_zone_none_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
             count_cache: TtlCache::new(read_cache::COUNT_CACHE_TTL_SECS),
             count_inflight: RefCell::new(std::collections::HashSet::new()),
