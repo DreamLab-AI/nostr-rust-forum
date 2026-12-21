@@ -32,8 +32,15 @@
 //!   removal (by a moderator, or by its signer before KF-44) and stands even
 //!   if the row still holds the content (R17-1: the removal's redaction did
 //!   not land);
-//! - an envelope its signer has replaced by design: a newer 31403 by the same
-//!   signer on the case is stored, so the older one stays in the row only;
+//! - an envelope its signer has replaced by design: the rows record a newer
+//!   decision by the same signer on the case, so the older one stays in its
+//!   row only. This is read from `broker_decisions`, the chain the relay
+//!   recorded, never from what `events` happens to hold (review 17, R17-2):
+//!   when the newer decision is itself removed by a moderator, or lost, the
+//!   older one is still not its signer's current decision at the address
+//!   (31403, signer, case), and re-storing it would make every NIP-33 reader
+//!   show it as current. It stays evidence, served from its row by the
+//!   decisions API;
 //! - a decision projected under a minute ago ([`REPAIR_MIN_AGE_SECS`]): its own
 //!   delivery may still be between the projection and the store;
 //! - a row whose signed event does not verify (logged and counted; it is the
@@ -57,9 +64,11 @@ pub(crate) const REPAIR_MIN_AGE_SECS: u64 = 60;
 
 /// Decision rows whose full signed event is kept but not stored, newest first,
 /// skipping rows that carry a removal record or no `content`, ids and
-/// addresses tombstoned under the signer, rows whose signer's newer 31403 on
-/// the case is stored (replacement by design) and projections accepted after
-/// `?1`. Binds `?1` the age cut-off, `?2` the batch size.
+/// addresses tombstoned under the signer, rows that are not their signer's
+/// decision in force on the case (a newer decision row by the same signer on
+/// the case exists: replacement by design, read from the rows, R17-2) and
+/// projections accepted after `?1`. Binds `?1` the age cut-off, `?2` the
+/// batch size.
 pub(crate) const ORPHANED_DECISIONS_SQL: &str = "SELECT d.decision_id AS decision_id, \
        d.case_id AS case_id, d.signed_event AS signed_event \
      FROM broker_decisions d \
@@ -74,11 +83,11 @@ pub(crate) const ORPHANED_DECISIONS_SQL: &str = "SELECT d.decision_id AS decisio
              WHERE a.kind = 31403 AND a.pubkey = json_extract(d.signed_event, '$.pubkey') \
                AND a.d_tag = d.case_id \
                AND a.deleted_until >= json_extract(d.signed_event, '$.created_at')) \
-       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 31403 \
-             AND e.pubkey = json_extract(d.signed_event, '$.pubkey') AND e.d_tag = d.case_id \
-             AND (e.created_at > json_extract(d.signed_event, '$.created_at') \
-                  OR (e.created_at = json_extract(d.signed_event, '$.created_at') \
-                      AND e.id < json_extract(d.signed_event, '$.id')))) \
+       AND NOT EXISTS (SELECT 1 FROM broker_decisions n \
+             WHERE n.case_id = d.case_id AND n.decision_id <> d.decision_id \
+               AND lower(n.broker_pubkey) = lower(d.broker_pubkey) \
+               AND (n.decided_at > d.decided_at \
+                    OR (n.decided_at = d.decided_at AND n.decision_id < d.decision_id))) \
        AND NOT EXISTS (SELECT 1 FROM governance_receipts r \
              WHERE r.event_id = json_extract(d.signed_event, '$.id') AND r.accepted_at > ?1) \
      ORDER BY d.decided_at DESC, d.decision_id DESC LIMIT ?2";

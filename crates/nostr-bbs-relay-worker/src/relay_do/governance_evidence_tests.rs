@@ -828,9 +828,10 @@ fn r13_4_the_repair_pass_skips_replacement_by_design_and_tampered_rows() {
     let report = repair.run(10_000);
     assert_eq!(report.unverifiable, 1);
     assert!(!relay.stored(&successor.id));
-    // The older decision is restorable now that no newer one is stored: the
-    // run restores it (it is evidence of the chain).
-    assert!(relay.stored(&decision.id));
+    // The older decision is not restored though no newer one is stored: the
+    // rows say the signer replaced it (review 17, R17-2). It stays evidence
+    // in its row, served by the decisions API.
+    assert!(!relay.stored(&decision.id));
 }
 
 /// R13-7's scenario: a same-signer supersession prunes its target's envelope;

@@ -279,3 +279,49 @@ fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
     assert_eq!(tombstones(&relay), (1, 1));
     assert_eq!(Repairer::new(&relay).run(LATER).restored, 0);
 }
+
+// ── R17-2: "replaced" is read from the rows, not from `events` ──────────────
+
+/// R17-2: D approves (D1), then supersedes their own decision (S), which by
+/// design prunes D1's envelope. A moderator removes S for its content (the
+/// redaction lands; no tombstone is needed for this test). The repair used to
+/// see no newer 31403 by D stored, re-store D1 and broadcast it: the address
+/// (31403, D, case) then served the superseded approval as D's current one.
+#[test]
+fn r17_2_removing_a_newer_decision_never_resurrects_the_superseded_one() {
+    let (relay, _, d1) = decided();
+    let s = supersession(DECIDER, 200, &d1);
+    let admitted = block_on(supersession_gate::admit(&relay, &s))
+        .unwrap()
+        .unwrap();
+    block_on(supersession_gate::store_and_project(&relay, &s, &admitted)).unwrap();
+    assert!(!relay.stored(&d1.id), "the store pruned D1 by design");
+    let record = crate::governance_evidence::redacted_envelope(&s, "admin", 900, "report-delete");
+    relay
+        .conn
+        .execute(
+            crate::governance_evidence::REDACT_DECISION_SQL,
+            params![s.id, record],
+        )
+        .unwrap();
+    relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&s.id])
+        .unwrap();
+    let repair = Repairer::new(&relay);
+    let report = repair.run(LATER);
+    assert_eq!(
+        report.restored, 0,
+        "the superseded decision was re-stored as the head of its address"
+    );
+    assert!(!relay.stored(&d1.id));
+    assert!(repair.announced.borrow().is_empty());
+    assert_eq!(relay.state(), "superseded");
+    // D1 stays evidence: its row keeps the full signed event.
+    assert!(kept(&relay, &d1).unwrap().contains("the grant holds"));
+
+    // The same after a database reset: nothing of D's is restored but S's
+    // redacted record, which is not restorable.
+    relay.conn.execute("DELETE FROM events", []).unwrap();
+    assert_eq!(Repairer::new(&relay).run(LATER).restored, 0);
+}
