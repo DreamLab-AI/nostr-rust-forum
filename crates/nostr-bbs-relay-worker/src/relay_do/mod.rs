@@ -53,6 +53,8 @@ mod mod_cache;
 mod nip17_adoption_tests;
 mod nip42;
 mod nip_handlers;
+#[cfg(test)]
+mod panel_action_tests;
 mod panel_binding;
 #[cfg(test)]
 mod panel_binding_tests;

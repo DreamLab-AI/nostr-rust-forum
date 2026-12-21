@@ -145,6 +145,20 @@ New refusal and route answers, with their reason strings:
   proposal its case holds, and `signed_after_expiry` is `true` when the decision was signed later. A consumer must not
   apply such a decision unless its outcome is `reject`.
 
+## A panel's own action decides no case (added 2026-12-21)
+
+A panel's button (a 31400 `actions` entry, for example `acknowledge-alerts`) publishes a 31403 whose `d` is the panel's
+`d` and whose one `a` tag is the panel's address, `31400:<pubkey>:<d>`. It names no case.
+
+- A relay stores it when an admin signed it, the panel it holds at that address declares the `action`, and no case has
+  that `d` as its id. It gets no decision row and no receipt, and does not appear in `GET /api/governance/decisions`.
+- `blocked: panel_action_unknown` (`OK false`, event not stored): the relay holds no such panel, or the panel does not
+  declare the action. `blocked: self_review`: the panel's own agent signed it.
+- `approve`, `reject`, `amend`, `delegate`, `promote`, `demote` and `precedent` always decide a case. A 31403 with one
+  of them follows the decision rules whatever its `a` tag says.
+- A signer's newer action on the panel replaces their older one (the kind is addressable), so a consumer applies the
+  newest it sees and must not wait for each.
+
 ## Who consumes it
 
 Consumers that cannot link the Rust crate copy this directory verbatim. The

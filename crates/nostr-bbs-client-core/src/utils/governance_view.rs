@@ -551,6 +551,41 @@ pub fn decision_controls(
 /// published at or before the acknowledging 31403's `created_at`.
 pub const ACK_ALERTS_ACTION: &str = "acknowledge-alerts";
 
+/// The kind-31403 a panel's own button publishes: it answers the panel, not a
+/// case. `d` is the panel's `d`, `e` the panel event held, and `a` the panel's
+/// address, which survives a republish. The relay admits it by
+/// [`governance::panel_action`]: an admin's action that the panel declares.
+pub fn panel_action_response(
+    panel: &PanelTarget<'_>,
+    action_id: &str,
+    signer_pubkey: &str,
+    created_at: u64,
+) -> nostr_bbs_core::UnsignedEvent {
+    let tag = |name: &str, value: &str| vec![name.to_string(), value.to_string()];
+    nostr_bbs_core::UnsignedEvent {
+        pubkey: signer_pubkey.to_string(),
+        created_at,
+        kind: governance::KIND_ACTION_RESPONSE,
+        tags: vec![
+            tag("d", panel.d_tag),
+            tag("e", panel.event_id),
+            tag(
+                "a",
+                &format!(
+                    "{}:{}:{}",
+                    governance::KIND_PANEL_DEFINITION,
+                    panel.agent_pubkey,
+                    panel.d_tag
+                ),
+            ),
+        ],
+        content: governance::canonical_json_string(&serde_json::json!({
+            "action": action_id,
+            "reasoning": format!("Human selected '{action_id}' on this panel via the governance UI"),
+        })),
+    }
+}
+
 /// Whether a request is an alert, read from the engine's `fields.kind`.
 pub fn is_alert_request(fields: &serde_json::Value) -> bool {
     fields.get("kind").and_then(|k| k.as_str()) == Some("alert")

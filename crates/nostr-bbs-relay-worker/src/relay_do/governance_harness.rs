@@ -18,7 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use super::decision_gate::{GateCaseRow, GovernanceIo, Undo};
+use super::decision_gate::{GateCaseRow, GovernanceIo, Undo, PANEL_DEFINITION_SQL};
 use super::nip_handlers::{
     decision_id_for_event, plan_supersession, BrokerCaseRow, SupersededDecisionRow,
     SupersessionContext,
@@ -507,6 +507,13 @@ impl GovernanceIo for Relay {
             })
             .optional()
             .unwrap())
+    }
+
+    async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()> {
+        self.conn
+            .query_row(PANEL_DEFINITION_SQL, [pubkey, d], |r| r.get(0))
+            .optional()
+            .map_err(|_| ())
     }
 
     async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()> {

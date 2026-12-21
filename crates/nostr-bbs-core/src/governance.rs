@@ -1737,6 +1737,111 @@ pub fn first_order_decision_refusal(
     }
 }
 
+// ── A panel's own action, which decides no case ──────────────────────────────
+
+/// Every `action` that decides a case ([`broker::DecisionOutcome`]). A panel
+/// action never uses one: a decision must name its case.
+pub const DECISION_ACTIONS: [&str; 7] = [
+    "approve",
+    "reject",
+    "amend",
+    "delegate",
+    "promote",
+    "demote",
+    "precedent",
+];
+
+/// The reason a relay gives for a panel action whose panel it does not hold,
+/// or that the panel it holds does not declare. It is not stored.
+pub const PANEL_ACTION_UNKNOWN: &str = "blocked: panel_action_unknown";
+
+/// A kind-31403 that answers a panel instead of a case ([`panel_action`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelAction<'a> {
+    /// The panel's address (kind 31400), from the `a` tag.
+    pub panel: crate::coordinate::Coordinate<'a>,
+    /// The action pressed, one of the panel's [`PanelDefinition::actions`].
+    pub action: String,
+}
+
+/// Read `response` as a panel action: the one a panel's own button publishes,
+/// such as the dream-machine panel's `acknowledge-alerts`.
+///
+/// It is a kind-31403 with no `supersedes` tag whose single `a` tag is the
+/// canonical address of a panel (`31400:<pubkey>:<d>`) with the `d` the event
+/// itself carries, and whose `action` is not one of [`DECISION_ACTIONS`].
+/// `None` for anything else, which stays under the rules for decisions.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::governance::{panel_action, KIND_ACTION_RESPONSE};
+///
+/// let mut press = NostrEvent {
+///     id: "1".repeat(64),
+///     pubkey: "2".repeat(64),
+///     created_at: 1_000,
+///     kind: KIND_ACTION_RESPONSE,
+///     tags: vec![
+///         vec!["d".into(), "inbox".into()],
+///         vec!["a".into(), format!("31400:{}:inbox", "3".repeat(64))],
+///     ],
+///     content: r#"{"action":"acknowledge-alerts"}"#.into(),
+///     sig: "4".repeat(128),
+/// };
+/// assert_eq!(panel_action(&press).unwrap().action, "acknowledge-alerts");
+/// press.content = r#"{"action":"approve"}"#.into();
+/// assert_eq!(panel_action(&press), None);
+/// ```
+pub fn panel_action(response: &NostrEvent) -> Option<PanelAction<'_>> {
+    if response.kind != KIND_ACTION_RESPONSE || extract_supersedes_target(&response.tags).is_some()
+    {
+        return None;
+    }
+    let mut addresses = response
+        .tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "a"));
+    let (Some(address), None) = (addresses.next(), addresses.next()) else {
+        return None;
+    };
+    let panel = crate::coordinate::parse_coordinate(address.get(1)?).ok()?;
+    if panel.kind != KIND_PANEL_DEFINITION
+        || panel.d.is_empty()
+        || extract_d_tag(&response.tags) != Some(panel.d)
+    {
+        return None;
+    }
+    let content: serde_json::Value = serde_json::from_str(&response.content).ok()?;
+    let action = content.get("action")?.as_str()?;
+    (!DECISION_ACTIONS.contains(&action)).then(|| PanelAction {
+        panel,
+        action: action.to_string(),
+    })
+}
+
+/// Whether a relay must refuse `action`, signed by `signer`.
+///
+/// `definition` is the content of the kind-31400 the relay holds at the
+/// panel's address, `None` when it holds none. The panel must declare the
+/// action ([`PANEL_ACTION_UNKNOWN`]), and its own agent may not answer it
+/// ([`DECISION_SELF_REVIEW`]). A relay asks this only of an admin's event and
+/// only when no case has the panel's `d` as its id: a stored 31403 replaces
+/// the signer's earlier one with the same `d`, which on a case can be the
+/// decision in force. An admitted action is stored and projects nothing.
+pub fn panel_action_refusal(
+    action: &PanelAction<'_>,
+    signer: &str,
+    definition: Option<&str>,
+) -> Option<&'static str> {
+    if signer.eq_ignore_ascii_case(action.panel.pubkey) {
+        return Some(DECISION_SELF_REVIEW);
+    }
+    let declared = definition
+        .and_then(|c| serde_json::from_str::<PanelDefinition>(c).ok())
+        .is_some_and(|p| p.actions.iter().any(|a| a.id == action.action));
+    (!declared).then_some(PANEL_ACTION_UNKNOWN)
+}
+
 // ── What an expired proposal still takes (ADR-2013) ──────────────────────────
 
 /// The reason a relay gives for a governance event signed after the proposal

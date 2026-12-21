@@ -1510,7 +1510,10 @@ impl NostrRelayDO {
         // on the row. Everyone else is refused exactly as before.
         if event.kind == governance::KIND_ACTION_RESPONSE {
             let case_id = governance::extract_d_tag(&event.tags).unwrap_or_default();
-            let (is_reviewer, delegated) = if is_admin || case_id.is_empty() {
+            // A panel's own action names no case, so no delegation covers it:
+            // only an admin's is taken. `decision_gate::admit` checks the rest.
+            let panel_action = governance::panel_action(&event).is_some();
+            let (is_reviewer, delegated) = if is_admin || case_id.is_empty() || panel_action {
                 (false, false)
             } else {
                 (
@@ -1531,7 +1534,7 @@ impl NostrRelayDO {
             // member's kanban request reusing a live case's id) would replace
             // the signer's real decision on that case even though its
             // projection is then refused. See `decision_binding`.
-            if super::decision_binding::binds_by_request(&event) {
+            if !panel_action && super::decision_binding::binds_by_request(&event) {
                 let held = self.case_request(case_id).await;
                 if let Some(reason) =
                     super::decision_binding::response_binding_refusal(&event, &held)

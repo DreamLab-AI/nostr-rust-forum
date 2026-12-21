@@ -312,6 +312,9 @@ pub(crate) trait GovernanceIo {
     /// or the redacted record a moderator's removal left; `Ok(None)` for no
     /// row or no copy, `Err` when the database did not answer.
     async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()>;
+    /// The content of the kind-31400 held at `(pubkey, d)`
+    /// ([`PANEL_DEFINITION_SQL`]).
+    async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()>;
     /// Run the ADR-2010 stage machine with this commit.
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome;
     /// Run an undo batch: whether its first statement changed a row.
@@ -336,6 +339,11 @@ pub(crate) trait GovernanceIo {
         at: u64,
     );
 }
+
+/// The panel definition held at an address. Binds `?1` pubkey, `?2` d.
+pub(crate) const PANEL_DEFINITION_SQL: &str =
+    "SELECT content FROM events WHERE kind = 31400 AND pubkey = ?1 AND d_tag = ?2 \
+     ORDER BY created_at DESC, id LIMIT 1";
 
 /// Whether a receipt stage means the projection already committed.
 fn committed(stage: Option<&str>) -> bool {
@@ -381,7 +389,9 @@ impl FreshDecision {
 }
 
 /// The checks before storage. `Ok(None)` for an event that is not a
-/// first-order kind-31403; `Err(reason)` refuses it with `OK false`.
+/// first-order kind-31403, and for a panel's own action
+/// ([`governance::panel_action`]), which is stored and projects nothing;
+/// `Err(reason)` refuses it with `OK false`.
 pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     io: &I,
     event: &NostrEvent,
@@ -401,6 +411,20 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
         .read_case(&case_id)
         .await
         .map_err(|()| DECISION_LOOKUP_FAILED.to_string())?;
+    // A panel's button answers the panel and names no case. With a case of
+    // that id it stays under the decision rules, because storing it would
+    // replace the signer's decision there.
+    if case.is_none() {
+        if let Some(action) = governance::panel_action(event) {
+            let definition = io
+                .panel_definition(action.panel.pubkey, action.panel.d)
+                .await
+                .map_err(|()| DECISION_LOOKUP_FAILED.to_string())?;
+            let refusal =
+                governance::panel_action_refusal(&action, &event.pubkey, definition.as_deref());
+            return refusal.map_or(Ok(None), |reason| Err(reason.to_string()));
+        }
+    }
     // The projection's view of the row: the plan below reads it, and the
     // binding reads the request it holds.
     let row = case.as_ref().map(GateCaseRow::as_broker_row);
@@ -671,6 +695,21 @@ impl GovernanceIo for NostrRelayDO {
             .first::<Row>(None)
             .await
             .map(|row| row.map(|r| r.decision_id))
+            .map_err(|_| ())
+    }
+
+    async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            content: String,
+        }
+        let db = self.env.d1("DB").map_err(|_| ())?;
+        db.prepare(PANEL_DEFINITION_SQL)
+            .bind(&[JsValue::from_str(pubkey), JsValue::from_str(d)])
+            .map_err(|_| ())?
+            .first::<Row>(None)
+            .await
+            .map(|row| row.map(|r| r.content))
             .map_err(|_| ())
     }
 

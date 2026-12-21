@@ -7,6 +7,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **"Acknowledge all alerts" is accepted again (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`.** The case binding below refused a panel's own button, which names
+  no case. The relay now stores an admin's action that the stored panel declares, and it decides nothing.
+  New `nostr_bbs_core::governance::panel_action`.
 - **Two-origin test of the client's Stratum requests (ADR-2045), `nostr-bbs-client-core`.** The requests the forum builds,
   checked against a real `stratum-gate` on another origin when `STRATUM_GATE_BIN` names one, and always against a copy of
   its CORS rules. Tests only.
