@@ -44,15 +44,9 @@ use serde::Deserialize;
 /// Path prefix of the zone media containers inside a pod.
 pub const ZONE_MEDIA_ROOT: &str = "/media/zones";
 
-/// Raster image types accepted into, and served from, zone containers. SVG is
-/// deliberately absent: it is an active document type.
-pub const ALLOWED_IMAGE_TYPES: &[&str] = &[
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/gif",
-    "image/avif",
-];
+/// Raster image types accepted into, and served from, zone containers (never
+/// SVG, an active document type).
+pub use nostr_bbs_core::attachment::ZONE_PICTURE_TYPES as ALLOWED_IMAGE_TYPES;
 
 /// `Cache-Control` for every response on a zone path, errors included.
 pub const ZONE_CACHE_CONTROL: &str = "private, no-store";

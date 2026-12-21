@@ -1,5 +1,7 @@
-//! Video and EPUB attachments in zone containers: the type table, size caps,
-//! magic-byte checks and object-name grammar. Pure; no Worker types.
+//! Video and EPUB attachments in zone containers: the upload decision and the
+//! types served. Pure; no Worker types. The type table, size caps, magic-byte
+//! checks and object-name grammar are `nostr_bbs_core::attachment`, which the
+//! composer reads too, so the two cannot disagree.
 //!
 //! Only zone objects (`/media/zones/<zone>/<name>`) may hold these types; the
 //! public paths refuse them ([`is_zone_only`]). Raster images keep their own
@@ -11,63 +13,11 @@
 //! upload time in milliseconds, which fixes its expiry:
 //! `floor(ms / 1000) + VIDEO_LIFETIME_SECS`.
 
-/// Largest video accepted: 40 MiB.
-pub const VIDEO_MAX_BYTES: u64 = 40 * 1024 * 1024;
-
-/// Largest EPUB accepted: 20 MiB.
-pub const EPUB_MAX_BYTES: u64 = 20 * 1024 * 1024;
-
-/// Smallest body accepted as a video. A real clip is far larger; the floor
-/// stops a flood of 12-byte "videos" that pass the magic check, each costing
-/// a `media_expiry` row and a sweep delete.
-pub const VIDEO_MIN_BYTES: u64 = 1024;
-
-/// A video is removed this long after the time in its name: 14 days.
-pub const VIDEO_LIFETIME_SECS: u64 = 14 * 24 * 60 * 60;
+pub use nostr_bbs_core::attachment::*;
 
 /// Largest gap allowed between a video name's time and the request-arrival
 /// clock: 10 minutes.
 pub const NAME_CLOCK_SKEW_SECS: u64 = 600;
-
-/// The video containers accepted, by extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Video {
-    /// `.mp4` and `.m4v`: `video/mp4`.
-    Mp4,
-    /// `.webm`: `video/webm`.
-    WebM,
-    /// `.mov`: `video/quicktime`.
-    QuickTime,
-}
-
-/// The attachment kinds beyond raster images.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// A video file.
-    Video(Video),
-    /// An EPUB book (`application/epub+zip`).
-    Epub,
-}
-
-impl Kind {
-    /// The one `Content-Type` accepted and served for this kind.
-    pub fn canonical_type(self) -> &'static str {
-        match self {
-            Kind::Video(Video::Mp4) => "video/mp4",
-            Kind::Video(Video::WebM) => "video/webm",
-            Kind::Video(Video::QuickTime) => "video/quicktime",
-            Kind::Epub => "application/epub+zip",
-        }
-    }
-
-    /// Size cap for this kind.
-    pub fn max_bytes(self) -> u64 {
-        match self {
-            Kind::Video(_) => VIDEO_MAX_BYTES,
-            Kind::Epub => EPUB_MAX_BYTES,
-        }
-    }
-}
 
 /// Media type of a `Content-Type` value: lower-cased, parameters dropped.
 fn media_type(content_type: &str) -> String {
@@ -77,18 +27,6 @@ fn media_type(content_type: &str) -> String {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase()
-}
-
-/// The kind implied by an object name's extension (case-insensitive).
-pub fn kind_for_name(name: &str) -> Option<Kind> {
-    let (_, ext) = name.rsplit_once('.')?;
-    match ext.to_ascii_lowercase().as_str() {
-        "mp4" | "m4v" => Some(Kind::Video(Video::Mp4)),
-        "webm" => Some(Kind::Video(Video::WebM)),
-        "mov" => Some(Kind::Video(Video::QuickTime)),
-        "epub" => Some(Kind::Epub),
-        _ => None,
-    }
 }
 
 /// Whether an object name has a video extension.
@@ -109,53 +47,6 @@ pub fn is_zone_only(content_type: &str, name: &str) -> bool {
     is_video_or_epub_type(content_type) || kind_for_name(name).is_some()
 }
 
-/// The parts of a well-formed video or EPUB object name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NameParts {
-    /// Upload time, milliseconds since the epoch.
-    pub ms: u64,
-    /// The kind its (lower-case) extension names.
-    pub kind: Kind,
-}
-
-/// Parse a name against the grammar in the module docs (extension must be
-/// lower-case).
-pub fn parse_name(name: &str) -> Option<NameParts> {
-    let (rest, ext) = name.rsplit_once('.')?;
-    if !matches!(ext, "mp4" | "m4v" | "webm" | "mov" | "epub") {
-        return None;
-    }
-    let kind = kind_for_name(name)?;
-    let b = rest.as_bytes();
-    if b.len() < 13 + 1 + 4 + 1 + 1 {
-        return None;
-    }
-    let (ms, rest) = rest.split_at(13);
-    let rest = rest.strip_prefix('-')?;
-    let (nonce, rest) = rest.split_at_checked(4)?;
-    let stem = rest.strip_prefix('-')?;
-    let ms_ok = ms.bytes().all(|c| c.is_ascii_digit());
-    let nonce_ok = nonce
-        .bytes()
-        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    let stem_ok = (1..=48).contains(&stem.len())
-        && stem
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
-    if !(ms_ok && nonce_ok && stem_ok) {
-        return None;
-    }
-    Some(NameParts {
-        ms: ms.parse().ok()?,
-        kind,
-    })
-}
-
-/// When a video named with upload time `ms` is removed (unix seconds).
-pub fn video_expires_at(ms: u64) -> u64 {
-    ms / 1000 + VIDEO_LIFETIME_SECS
-}
-
 /// The expiry of a zone video object name, or `None` when `name` is not a
 /// well-formed video name.
 pub fn video_expiry_for_name(name: &str) -> Option<u64> {
@@ -163,39 +54,10 @@ pub fn video_expiry_for_name(name: &str) -> Option<u64> {
         NameParts {
             ms,
             kind: Kind::Video(_),
+            ..
         } => Some(video_expires_at(ms)),
         _ => None,
     }
-}
-
-/// Whether `body` starts the way its kind requires.
-///
-/// - mp4/m4v/mov: an ISO-BMFF `ftyp` box first (`body[4..8] == "ftyp"`).
-/// - webm: the EBML magic `1A 45 DF A3`.
-/// - EPUB (OCF): a local file header whose first entry is the stored,
-///   uncompressed `mimetype` file holding `application/epub+zip`. An extra
-///   field on that entry is accepted (many real EPUBs carry one).
-pub fn magic_matches(kind: Kind, body: &[u8]) -> bool {
-    match kind {
-        Kind::Video(Video::Mp4 | Video::QuickTime) => body.len() >= 12 && &body[4..8] == b"ftyp",
-        Kind::Video(Video::WebM) => body.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
-        Kind::Epub => epub_magic(body),
-    }
-}
-
-fn epub_magic(body: &[u8]) -> bool {
-    if body.len() < 38 {
-        return false;
-    }
-    let extra = usize::from(u16::from_le_bytes([body[28], body[29]]));
-    let Some(mime) = body.get(38 + extra..58 + extra) else {
-        return false;
-    };
-    body[0..4] == [0x50, 0x4B, 0x03, 0x04]
-        && body[8..10] == [0, 0]
-        && body[26..28] == [8, 0]
-        && &body[30..38] == b"mimetype"
-        && mime == b"application/epub+zip"
 }
 
 /// Why a video or EPUB upload is refused.
@@ -327,7 +189,7 @@ pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
     if c.declared_len.is_some_and(|n| n > kind.max_bytes()) || actual > kind.max_bytes() {
         return Err(Refusal::TooLarge);
     }
-    if matches!(kind, Kind::Video(_)) && actual < VIDEO_MIN_BYTES {
+    if actual < kind.min_bytes() {
         return Err(Refusal::ContentMismatch);
     }
     if !magic_matches(kind, c.body) {

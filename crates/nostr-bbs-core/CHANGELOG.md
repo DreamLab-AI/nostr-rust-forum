@@ -6,6 +6,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- `attachment`: the types, size limits, object-name grammar and content checks for files attached to messages, shared
+  by the pod worker and the forum client (additive).
 - `governance::agent_namespace_refusal`, `agent_namespace_applies`, `case_prefix_refusal`, `case_prefixes_overlap`,
   `is_case_prefix_char`, `CasePrefixError`, `CASE_PREFIX_MAX_LEN`, `CASE_ID_OUTSIDE_AGENT_NAMESPACE`,
   `AGENT_CASE_PREFIX_UNASSIGNED`: the per-agent case-id namespace rule (additive).

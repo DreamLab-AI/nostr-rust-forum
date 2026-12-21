@@ -24,6 +24,7 @@
 //! (`render_did_document_tier1` / `tier3`); this crate only adds the
 //! forum-side Tier-1/Tier-3 conveniences and the conformance wiring.
 
+pub mod attachment;
 pub mod calendar;
 pub mod coordinate;
 pub mod deletion;
