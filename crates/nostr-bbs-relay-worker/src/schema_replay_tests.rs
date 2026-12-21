@@ -138,7 +138,7 @@ const INJECTED: &str = "D1_ERROR: database is locked: SQLITE_BUSY";
 
 /// One `ensure_schema` pass, with `fail` (if any) answering [`INJECTED`] instead of running.
 /// Each outcome is judged by the worker's own rules: a `Create` failure and an `ADD COLUMN`
-/// that [`add_column_outcome`] calls `Failed` clear `ok`. A failure that was not injected and
+/// that the classifier and probe ([`column_outcome`]) cannot confirm clear `ok`. A failure that was not injected and
 /// counts against the pass panics, as before: nothing in a clean replay may fail that way.
 fn pass(db: &Connection, flags: SchemaFlags, fail: Option<&str>) -> Pass {
     let needs_upgrade = db
@@ -161,9 +161,9 @@ fn pass(db: &Connection, flags: SchemaFlags, fail: Option<&str>) -> Pass {
         };
         let counts = match (&result, role) {
             (Ok(()), _) => false,
-            (Err(e), Role::AddColumn) => add_column_outcome(Err(e), false).fails_pass(),
+            (Err(e), Role::AddColumn) => column_outcome(db, sql, e, false).fails_pass(),
             (Err(e), Role::AddColumnTableMayBeAbsent) => {
-                add_column_outcome(Err(e), true).fails_pass()
+                column_outcome(db, sql, e, true).fails_pass()
             }
             (Err(e), Role::Ignored) => {
                 skipped.push(format!("{e}: {}", squeeze(sql)));
@@ -181,6 +181,30 @@ fn pass(db: &Connection, flags: SchemaFlags, fail: Option<&str>) -> Pass {
         }
     }
     Pass { ok, skipped }
+}
+
+/// `add_columns` for one failed `ALTER`: the classifier, then, if the error did not prove the
+/// column present, the probe the worker derives from the statement, run against `db`.
+fn column_outcome(
+    db: &Connection,
+    alter: &str,
+    error: &str,
+    table_may_be_absent: bool,
+) -> super::AddColumnOutcome {
+    let outcome = add_column_outcome(Err(error), table_may_be_absent);
+    if outcome != super::AddColumnOutcome::Unconfirmed {
+        return outcome;
+    }
+    match super::column_probe_sql(alter) {
+        Some(probe) => {
+            let answer = db.prepare(&probe).map(|_| ()).map_err(|e| e.to_string());
+            super::confirm_column(
+                answer.as_ref().map(|_| ()).map_err(String::as_str),
+                table_may_be_absent,
+            )
+        }
+        None => super::AddColumnOutcome::Failed,
+    }
 }
 
 /// `schema_gate` after a pass: the stamp is written only when the pass returned `true`.
@@ -610,8 +634,10 @@ fn destructive_scan_reads_sql_not_comments_strings_or_constraints() {
 /// The finding behind the rule: a transient failure of an `ADD COLUMN` used to be ignored like
 /// the duplicate-column answer, so the pass recorded its stamp without the column and never ran
 /// again (`recipient_keys.proof` since `0012` stopped creating it). Every `ADD COLUMN` of the
-/// pass, in turn, fails with a non-duplicate error: the stamp stays unwritten, and the next pass
-/// adds the column and writes it.
+/// pass, in turn, fails with a non-duplicate error on an empty database: where the column is then
+/// missing, the stamp stays unwritten and the next pass adds the column and writes it; where an
+/// earlier `CREATE` of the same pass already made it (`events.d_tag`, for example), the probe
+/// finds it and the pass completes.
 #[test]
 fn a_non_duplicate_add_column_failure_leaves_the_stamp_unwritten_until_a_pass_adds_it() {
     let flags = all_on();
@@ -619,20 +645,25 @@ fn a_non_duplicate_add_column_failure_leaves_the_stamp_unwritten_until_a_pass_ad
     ensure(&reference, flags);
     let complete = check::schema(&reference);
 
-    let alters: Vec<&str> = replay(flags, false)
-        .into_iter()
-        .filter(|(r, _)| matches!(r, Role::AddColumn | Role::AddColumnTableMayBeAbsent))
-        .map(|(_, s)| s)
-        .collect();
+    let alters = add_column_statements(flags);
     assert!(alters.contains(&crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL));
+    let mut missing_after_failure = Vec::new();
     for alter in alters {
-        // An empty database: every column is missing until the pass adds it (`event_tags` is
-        // absent too, which the pass tolerates for its one ALTER).
         let db = fresh();
-        assert!(
-            !gate(&db, flags, Some(alter)),
-            "{alter}: the pass reports failure"
+        let completed = gate(&db, flags, Some(alter));
+        let probe = super::column_probe_sql(alter).unwrap();
+        let present = db.prepare(&probe).is_ok();
+        let table_absent = alter == EVENT_TAGS_TIME_COLUMN_SQL && !present;
+        assert_eq!(
+            completed,
+            present || table_absent,
+            "{alter}: the pass completes exactly when the column is there (or its table is tolerated absent)"
         );
+        if completed {
+            assert!(stamp(&db).is_some(), "{alter}: stamped");
+            continue;
+        }
+        missing_after_failure.push(alter);
         assert_eq!(stamp(&db), None, "{alter}: no stamp without the column");
         assert!(gate(&db, flags, None), "{alter}: the next pass completes");
         assert!(stamp(&db).is_some(), "{alter}: and records its stamp");
@@ -649,27 +680,153 @@ fn a_non_duplicate_add_column_failure_leaves_the_stamp_unwritten_until_a_pass_ad
         // And stays idempotent: the duplicate-column answers do not fail a later pass.
         assert!(gate(&db, flags, None), "{alter}: a third pass completes");
     }
-}
-
-/// The same injected failure on a database that already has the column still fails the pass:
-/// only the duplicate-column answer proves the column is there.
-#[test]
-fn a_non_duplicate_failure_counts_even_when_the_column_exists() {
-    let flags = all_on();
-    let db = fresh();
-    assert!(gate(&db, flags, None));
     assert!(
-        !pass(
-            &db,
-            flags,
-            Some(crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL)
-        )
-        .ok
+        missing_after_failure.contains(&crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL),
+        "the column the finding was about is among those a failure leaves missing"
     );
 }
 
-/// The classifier: only `duplicate column name` means present; a missing table is tolerated
-/// only where the caller says so; everything else fails the pass.
+/// An `ALTER` error whose wording is not `duplicate column name` (here [`INJECTED`], a
+/// transient D1 answer; on real D1 the duplicate wording itself is unverified) on a database that
+/// already has the column: the probe that follows finds the column, so the pass completes and its
+/// stamp is written. Before, only the duplicate wording proved presence, so a wording mismatch
+/// would have rerun the whole pass forever (review r2 finding 4).
+#[test]
+fn an_alter_error_of_unknown_wording_passes_when_the_probe_finds_the_column() {
+    let flags = all_on();
+    for alter in add_column_statements(flags) {
+        let db = fresh();
+        assert!(gate(&db, flags, None));
+        db.execute("DELETE FROM settings WHERE key = 'schema_fingerprint'", [])
+            .unwrap();
+        assert!(
+            gate(&db, flags, Some(alter)),
+            "{alter}: the column is there, whatever the error said"
+        );
+        assert!(stamp(&db).is_some(), "{alter}: and the stamp is written");
+    }
+}
+
+/// The same unknown wording where the column is missing: the probe finds nothing, so the pass
+/// fails and writes no stamp; a probe that itself fails counts as missing (fail closed).
+#[test]
+fn an_alter_error_of_unknown_wording_fails_when_the_probe_finds_no_column() {
+    let flags = all_on();
+    let db = fresh();
+    let proof = crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL;
+    assert!(!gate(&db, flags, Some(proof)));
+    assert_eq!(stamp(&db), None);
+    assert!(db
+        .prepare("SELECT proof FROM recipient_keys LIMIT 0")
+        .is_err());
+
+    use super::AddColumnOutcome::*;
+    let unknown = "D1_ERROR: Network connection lost.";
+    let no_table = "D1_ERROR: no such table: event_tags: SQLITE_ERROR";
+    assert_eq!(super::confirm_column(Ok(()), false), PresentByProbe);
+    assert_eq!(super::confirm_column(Err(unknown), false), Failed);
+    assert_eq!(super::confirm_column(Err(unknown), true), Failed);
+    assert_eq!(
+        super::confirm_column(Err("D1_ERROR: no such column: proof: SQLITE_ERROR"), false),
+        Failed
+    );
+    assert_eq!(super::confirm_column(Err(no_table), true), TableAbsent);
+    assert_eq!(super::confirm_column(Err(no_table), false), Failed);
+}
+
+/// Every `ADD COLUMN` the pass issues for `flags`.
+fn add_column_statements(flags: SchemaFlags) -> Vec<&'static str> {
+    replay(flags, false)
+        .into_iter()
+        .filter(|(r, _)| matches!(r, Role::AddColumn | Role::AddColumnTableMayBeAbsent))
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// Every `ADD COLUMN` the pass issues has a probe the worker derives from it, naming the same
+/// table and column.
+#[test]
+fn every_add_column_has_a_probe() {
+    for alter in add_column_statements(all_on()) {
+        let probe = super::column_probe_sql(alter).unwrap_or_else(|| panic!("no probe: {alter}"));
+        let words: Vec<&str> = alter.split_whitespace().collect();
+        assert_eq!(
+            probe,
+            format!("SELECT {} FROM {} LIMIT 0", words[5], words[2]),
+            "{alter}"
+        );
+    }
+    assert_eq!(super::column_probe_sql("CREATE TABLE t (a)"), None);
+    assert_eq!(super::column_probe_sql("ALTER TABLE t ADD COLUMN"), None);
+    assert_eq!(
+        super::column_probe_sql("ALTER TABLE t; DROP TABLE x ADD COLUMN c"),
+        None
+    );
+}
+
+/// A pass that keeps failing (here the `recipient_keys.proof` `ALTER` answers a non-duplicate
+/// error and the column is absent, on every attempt) is retried at most
+/// [`super::SCHEMA_PASS_MAX_ATTEMPTS`] times in one isolate, each after a growing wait, however
+/// many requests arrive: one request every 100 ms for an hour here. Before, every request reran
+/// the whole pass (review r2 finding 4).
+#[test]
+fn a_persistent_failure_is_retried_a_bounded_number_of_times_with_backoff() {
+    let flags = all_on();
+    let db = fresh();
+    let proof = crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL;
+    let mut state = super::SchemaGateState::new();
+    let mut passes: Vec<f64> = Vec::new();
+    let mut now = 0.0;
+    while now < 3_600_000.0 {
+        if state.due(now) {
+            passes.push(now);
+            let ok = gate(&db, flags, Some(proof));
+            state.record(ok, now);
+        }
+        now += 100.0;
+    }
+    assert_eq!(
+        passes.len() as u32,
+        super::SCHEMA_PASS_MAX_ATTEMPTS,
+        "passes at {passes:?}"
+    );
+    for (k, pair) in passes.windows(2).enumerate() {
+        let waited = pair[1] - pair[0];
+        assert!(
+            waited >= super::schema_retry_delay_ms(k as u32 + 1),
+            "attempt {} came {waited} ms after the one before",
+            k + 2
+        );
+    }
+    assert!(!state.is_ready());
+    assert_eq!(stamp(&db), None);
+}
+
+/// A transient failure is retried after the wait, and the retry that succeeds latches the gate:
+/// no pass after it.
+#[test]
+fn a_transient_failure_is_retried_after_the_wait_and_then_latches() {
+    let flags = all_on();
+    let db = fresh();
+    let proof = crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL;
+    let mut state = super::SchemaGateState::new();
+    assert!(state.due(0.0));
+    state.record(gate(&db, flags, Some(proof)), 0.0);
+    assert!(!state.due(1.0), "not on the next request");
+    let wait = super::schema_retry_delay_ms(1);
+    assert!(!state.due(wait - 1.0));
+    assert!(state.due(wait));
+    state.record(gate(&db, flags, None), wait);
+    assert!(state.is_ready() && stamp(&db).is_some());
+    assert!(
+        !state.due(wait * 100.0),
+        "a ready isolate never runs it again"
+    );
+}
+
+/// The classifier: `duplicate column name` means present without a probe; a missing table is
+/// tolerated only where the caller says so; everything else is unconfirmed until the probe
+/// answers, and fails the pass if it is never confirmed.
 #[test]
 fn add_column_outcomes_are_classified_by_the_error() {
     use super::AddColumnOutcome::*;
@@ -679,12 +836,17 @@ fn add_column_outcomes_are_classified_by_the_error() {
     assert_eq!(add_column_outcome(Err(dup), false), AlreadyPresent);
     assert_eq!(add_column_outcome(Err(dup), true), AlreadyPresent);
     assert_eq!(add_column_outcome(Err(absent), true), TableAbsent);
-    assert_eq!(add_column_outcome(Err(absent), false), Failed);
-    assert_eq!(add_column_outcome(Err(INJECTED), false), Failed);
-    assert_eq!(add_column_outcome(Err(INJECTED), true), Failed);
-    assert_eq!(add_column_outcome(Err(""), false), Failed);
-    assert!(Failed.fails_pass());
-    assert!(!AlreadyPresent.fails_pass() && !Added.fails_pass() && !TableAbsent.fails_pass());
+    assert_eq!(add_column_outcome(Err(absent), false), Unconfirmed);
+    assert_eq!(add_column_outcome(Err(INJECTED), false), Unconfirmed);
+    assert_eq!(add_column_outcome(Err(INJECTED), true), Unconfirmed);
+    assert_eq!(add_column_outcome(Err(""), false), Unconfirmed);
+    assert!(Failed.fails_pass() && Unconfirmed.fails_pass());
+    assert!(
+        !AlreadyPresent.fails_pass()
+            && !PresentByProbe.fails_pass()
+            && !Added.fails_pass()
+            && !TableAbsent.fails_pass()
+    );
 }
 
 /// Every `ADD COLUMN` constant `ensure_schema` issues goes through `add_columns`, which applies
@@ -717,5 +879,61 @@ fn ensure_schema_runs_every_add_column_through_the_classifier() {
     assert!(
         !body.contains("ALTER TABLE"),
         "no inline ALTER in ensure_schema"
+    );
+}
+
+/// One log line per failed attempt: it names the attempt, what happens next and the failing
+/// statement in full, and counts the rest. The gate logs exactly this line.
+#[test]
+fn a_failed_attempt_logs_one_line_naming_the_statement() {
+    let proof = format!(
+        "{}: D1_ERROR: overloaded",
+        crate::recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL
+    );
+    let line = super::schema_failure_line(
+        std::slice::from_ref(&proof),
+        1,
+        Some(super::schema_retry_delay_ms(1)),
+    );
+    assert!(!line.contains('\n'), "{line}");
+    assert!(line.contains("attempt 1 of 5"), "{line}");
+    assert!(
+        line.contains("next attempt in this isolate in 30 s"),
+        "{line}"
+    );
+    assert!(line.ends_with(&format!("failed: {proof}")), "{line}");
+
+    let last =
+        super::schema_failure_line(&[proof.clone(), "events create failed: x".into()], 5, None);
+    assert!(
+        last.contains("no further attempt in this isolate"),
+        "{last}"
+    );
+    assert!(
+        last.contains("(and 1 more: events create failed: x)"),
+        "{last}"
+    );
+
+    let src = include_str!("lib.rs");
+    let gate = &src[src.find("async fn schema_gate(").unwrap()..];
+    let gate = &gate[..gate.find("\n}\n").unwrap()];
+    assert_eq!(
+        gate.matches("console_error!").count(),
+        2,
+        "the stamp write and the one failure line"
+    );
+    assert!(gate.contains("schema_failure_line(&failed, attempt, wait)"));
+    let ensure = &src[src.find("async fn ensure_schema(").unwrap()..];
+    let ensure = &ensure[..ensure.find("\n}\n").unwrap()];
+    assert!(
+        !ensure.contains("ok = false"),
+        "every counted failure is collected, not logged alone"
+    );
+
+    assert_eq!(
+        (1..=6)
+            .map(super::schema_retry_delay_ms)
+            .collect::<Vec<_>>(),
+        [30_000.0, 60_000.0, 120_000.0, 240_000.0, 480_000.0, 600_000.0]
     );
 }

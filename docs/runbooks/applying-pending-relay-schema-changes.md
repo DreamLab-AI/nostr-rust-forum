@@ -102,7 +102,10 @@ Why. `0013` and `0019` are bare `ALTER TABLE ... ADD COLUMN`, and SQLite has no 
 issues the same `ALTER`s and ignores the error when the column already exists, so the worker is the idempotent path and the
 files are apply-once. Only that error (`duplicate column name`) is ignored: any other `ALTER` failure fails the pass, so its stamp
 is not recorded and the next request runs it again (amended 2026-12-21; before, every `ALTER` error was ignored, and a transient
-failure of the `proof` `ALTER` would have recorded the stamp without the column). `0006` and `0007` are the same kind. The test proves it on every run: it applies the files, applies them
+failure of the `proof` `ALTER` would have recorded the stamp without the column). Amended again 2026-12-21: after any other
+`ALTER` error the worker probes for the column (`SELECT <column> FROM <table> LIMIT 0`), and a column that is there counts
+as done whatever the error said, so a different wording of the duplicate-column error on D1 cannot fail the pass; a pass that
+still fails is retried at most five times per isolate, 30 s, 1, 2 and 4 minutes apart, not on every request. `0006` and `0007` are the same kind. The test proves it on every run: it applies the files, applies them
 again, and checks that exactly `0006`, `0007`, `0013` and `0019` refuse the second run.
 
 What it looks like if someone does it anyway. The statement fails with SQLite's `duplicate column name: proof` (for `0013`) or
@@ -260,8 +263,9 @@ bookmark.
 | What you see | Likely cause | What to do |
 |---|---|---|
 | Export is empty or `sqlite3` does not load it | the export failed or the wrong database was named | Stop. Do not deploy. Re-check `<RELAY_DB_NAME>` against the overlay |
-| `/health` returns non-200 or times out | cold start, build problem, or the schema pass failing | Retry once after a few seconds (a Durable Object is cold after a deploy). Then `wrangler tail <WORKER_NAME>` and look for `ensure_schema:` lines. If the worker is broken, redeploy the previous commit (section 8) |
-| `schema_fingerprint` unchanged after a successful `/health` | the pass did not complete, so its stamp was not recorded; the next request retries | `wrangler tail <WORKER_NAME>`, make another request, read the `ensure_schema: ... failed` line. Nothing is lost meanwhile |
+| `/health` returns non-200 or times out | cold start, build problem, or the schema pass failing | Retry once after a few seconds (a Durable Object is cold after a deploy). Then `wrangler tail <WORKER_NAME>` and look for `schema_gate:` and `ensure_schema:` lines. If the worker is broken, redeploy the previous commit (section 8) |
+| `schema_fingerprint` unchanged after a successful `/health` | the pass did not complete, so its stamp was not recorded. Each isolate retries it at most five times, 30 s, 1, 2 and 4 minutes after each failure, and serves requests meanwhile with the schema the database has | `wrangler tail <WORKER_NAME>` and read the one `schema_gate: schema pass failed (attempt N of 5) ...; failed: <statement>: <error>` line per attempt. A transient error (for example D1 `overloaded`) clears on a later attempt: the line stops and the stamp changes. The same statement failing on every attempt is not transient: fix its cause (for example a missing table), then deploy again, which starts every isolate afresh. After the fifth failure an isolate logs `no further attempt in this isolate` and stops trying until it is recycled or the next deploy. Nothing is lost meanwhile |
+| A `schema_gate` line names an `ADD COLUMN` whose column `PRAGMA table_info(<table>);` shows present | cannot happen with this build: after a failed `ALTER` the worker probes, and a present column counts as done. If it is seen, the probe itself failed (read its error in the same line) | Treat as a transient failure (the row above) |
 | `panel_address` missing but the stamp changed | on a database with no `agent_registry` table yet, an older build ran this `ALTER` before the table existed; the build in this runbook runs it after | Confirm the column is absent with `PRAGMA table_info(agent_registry);`, then run `ALTER TABLE agent_registry ADD COLUMN panel_address TEXT;` once |
 | `duplicate column name: proof` or `: panel_address` from wrangler | a migration file was run by hand (section 4) | Harmless to the data. Stop running files. Check `trg_event_tags_ai` is absent (verification 5) |
 | `trg_event_tags_ai` is present next to `trg_event_tags_ai_v3` | `0004` was run by hand after the worker had dropped it | Drop only the legacy trigger: `DROP TRIGGER IF EXISTS trg_event_tags_ai;`. Do not edit `event_tags` rows by hand (`disaster-recovery.md` section 3) |
@@ -287,3 +291,12 @@ bookmark.
   scan of the table under D1's write lock, and other requests queue behind it for as long as it takes. It has run on every pass
   since before branch `fix/estate-audit-2026-12-20`, which does not change it. The pass itself runs once per deploy (or flag
   change), or again on each request while a pass keeps failing (section 9), so a failing pass repeats this cost.
+- (Added 2026-12-21, second review.) A failing pass no longer reruns on every request. The duplicate-column wording on real D1
+  was never captured, and with the earlier rule a different wording would have failed every pass and rerun it, with the
+  probe-blinding scan above, on every request in every isolate; a transient "overloaded" from an `ALTER` would have fed the
+  overload the stamp was added to prevent (2026-11-26). Now, after an `ALTER` error that is not `duplicate column name`, the
+  worker probes the column and accepts it if present, and a pass that still fails is retried by each isolate at most five
+  times with a doubling wait from 30 s (`SCHEMA_PASS_MAX_ATTEMPTS`, `schema_retry_delay_ms` in `src/lib.rs`). What remains:
+  every new isolate makes its own first attempt, so a failure that persists still costs one pass per isolate start, as before
+  the stamp existed, until its cause is fixed and the worker deployed again. Requests are served throughout; anything that
+  needs a missing table or column fails on its own path until the pass completes.

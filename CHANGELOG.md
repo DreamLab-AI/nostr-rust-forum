@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`:** a schema pass that fails no longer reruns on every request. After an `ALTER TABLE ... ADD
+  COLUMN` error other than `duplicate column name`, the pass probes for the column and counts it done when present, whatever
+  the error said (as the auth worker's bootstrap does); a pass that still fails is retried by each isolate at most five times,
+  30 s, 1, 2 and 4 minutes apart, and each failed attempt logs one `schema_gate:` line naming the failing statements. Before,
+  an unrecognised error wording, or a transient D1 "overloaded", reran the whole pass (triggers, the probe-blinding `DELETE`,
+  indexes) on every request in every isolate (review r2 finding 4). Runbook notes and its "if something goes wrong" table
+  updated.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay refuses a kind-31402 at ingest when it breaks the kanban
   namespace, whoever signs it: a kanban approval request (`k=30302`) whose `d` is not `kanban-approval:<id>`
   (`blocked: kanban_request_outside_namespace`), and any other 31402 whose `d` starts with `kanban-approval:`

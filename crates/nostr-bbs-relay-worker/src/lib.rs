@@ -194,9 +194,109 @@ fn json_response(
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    /// Set once `ensure_schema` has completed in this isolate. A Worker isolate is
-    /// single-threaded, so a thread-local `Cell` is the whole synchronisation.
-    static SCHEMA_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This isolate's schema gate. A Worker isolate is single-threaded, so a
+    /// thread-local `Cell` is the whole synchronisation.
+    static SCHEMA_GATE: std::cell::Cell<SchemaGateState> =
+        const { std::cell::Cell::new(SchemaGateState::new()) };
+}
+
+/// Most schema passes one isolate starts while they keep failing. After that the isolate serves
+/// without trying again; a new isolate (or the next deploy) tries afresh.
+pub(crate) const SCHEMA_PASS_MAX_ATTEMPTS: u32 = 5;
+
+/// Wait after the first failed pass before the next attempt; it doubles after each failure.
+const SCHEMA_RETRY_BASE_MS: f64 = 30_000.0;
+
+/// Longest wait between two attempts.
+const SCHEMA_RETRY_MAX_MS: f64 = 600_000.0;
+
+/// How long to wait after the `failures`-th consecutive failed pass: 30 s, 60 s, 120 s, 240 s,
+/// then at most 10 minutes.
+pub(crate) fn schema_retry_delay_ms(failures: u32) -> f64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (SCHEMA_RETRY_BASE_MS * f64::from(1u32 << doublings)).min(SCHEMA_RETRY_MAX_MS)
+}
+
+/// Whether this isolate has the schema, and when it may next try a pass.
+///
+/// A failed pass is retried after [`schema_retry_delay_ms`], at most
+/// [`SCHEMA_PASS_MAX_ATTEMPTS`] times in one isolate; requests in between are served without the
+/// gate (and without its settings read). Before 2026-12-21 a failing pass reran on every request,
+/// which is the load the fingerprint stamp was added to remove (2026-11-26).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SchemaGateState {
+    ready: bool,
+    failures: u32,
+    next_attempt_ms: f64,
+}
+
+impl SchemaGateState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            ready: false,
+            failures: 0,
+            next_attempt_ms: 0.0,
+        }
+    }
+
+    /// Whether a request at `now_ms` should run the gate: not ready, attempts left, and the
+    /// wait after the last failure is over.
+    pub(crate) fn due(&self, now_ms: f64) -> bool {
+        !self.ready && self.failures < SCHEMA_PASS_MAX_ATTEMPTS && now_ms >= self.next_attempt_ms
+    }
+
+    /// Record a gate's outcome at `now_ms`. After a failure, answers the wait before the next
+    /// attempt, or `None` when this isolate has used its last attempt.
+    pub(crate) fn record(&mut self, ok: bool, now_ms: f64) -> Option<f64> {
+        if ok {
+            self.ready = true;
+            return None;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let wait = schema_retry_delay_ms(self.failures);
+        self.next_attempt_ms = now_ms + wait;
+        (self.failures < SCHEMA_PASS_MAX_ATTEMPTS).then_some(wait)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Consecutive failed passes in this isolate.
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+/// A statement's first words, whitespace collapsed, for a log line.
+fn statement_label(sql: &str) -> String {
+    let words: Vec<&str> = sql.split_whitespace().take(8).collect();
+    words.join(" ")
+}
+
+/// The one log line for a failed pass: the attempt, what happens next, and every statement that
+/// failed (the first in full, the count of the rest).
+pub(crate) fn schema_failure_line(failed: &[String], attempt: u32, wait_ms: Option<f64>) -> String {
+    let next = match wait_ms {
+        Some(ms) => format!(
+            "next attempt in this isolate in {} s",
+            (ms / 1000.0).round()
+        ),
+        None => "no further attempt in this isolate; a new isolate or the next deploy retries"
+            .to_string(),
+    };
+    let first = failed
+        .first()
+        .map(String::as_str)
+        .unwrap_or("(no statement named)");
+    let more = match failed.len() {
+        0 | 1 => String::new(),
+        n => format!(" (and {} more: {})", n - 1, failed[1..].join(" | ")),
+    };
+    format!(
+        "schema_gate: schema pass failed (attempt {attempt} of {SCHEMA_PASS_MAX_ATTEMPTS}), stamp not written, {next}; failed: {first}{more}"
+    )
 }
 
 /// Fingerprint of this build's schema code (see `build.rs`).
@@ -296,8 +396,10 @@ fn flag_gated_schema(flags: SchemaFlags) -> Vec<(&'static str, &'static str)> {
 /// are recycled quickly, so a page load's ~6 parallel requests each started a
 /// pass in a fresh isolate and the queued DDL left D1 "overloaded" for about
 /// five seconds (2026-11-26). Now a new isolate reads one `settings` row; only
-/// a build whose fingerprint differs runs the pass, then records it.
-async fn schema_gate(env: &Env) {
+/// a build whose fingerprint differs runs the pass, then records it. A pass that fails is
+/// retried with backoff and a per-isolate cap ([`SchemaGateState`]); the worker serves requests
+/// meanwhile with whatever schema the database has.
+async fn schema_gate(env: &Env, now_ms: f64) {
     let stored = match env.d1("DB") {
         Ok(db) => match db
             .prepare("SELECT value FROM settings WHERE key = ?1")
@@ -311,11 +413,12 @@ async fn schema_gate(env: &Env) {
     let flags = SchemaFlags::from_env(env);
     let stamp = schema_stamp(SCHEMA_FINGERPRINT, flags);
     if schema_is_current(stored.as_deref(), &stamp) {
-        record_schema_pass(true);
+        record_schema_pass(true, now_ms);
         return;
     }
-    let ok = ensure_schema(env, flags).await;
+    let failed = ensure_schema(env, flags).await;
     nostr_bbs_rate_limit::ensure_replay_schema(env, "REPLAY_DB").await;
+    let ok = failed.is_empty();
     if ok {
         if let Ok(db) = env.d1("DB") {
             let write = db.prepare(SCHEMA_STAMP_WRITE_SQL).bind(&[
@@ -329,15 +432,21 @@ async fn schema_gate(env: &Env) {
             }
         }
     }
-    record_schema_pass(ok);
+    let (wait, attempt) = record_schema_pass(ok, now_ms);
+    if !ok {
+        console_error!("{}", schema_failure_line(&failed, attempt, wait));
+    }
 }
 
-/// Latch the once-per-isolate guard after a schema pass. A pass that reported a
-/// failed CREATE leaves it open so the next request retries.
-fn record_schema_pass(ok: bool) {
-    if ok {
-        SCHEMA_READY.with(|c| c.set(true));
-    }
+/// Record a schema pass in this isolate's gate; answers the wait before the next attempt (after
+/// a failure with attempts left) and the number of consecutive failures.
+fn record_schema_pass(ok: bool, now_ms: f64) -> (Option<f64>, u32) {
+    SCHEMA_GATE.with(|c| {
+        let mut state = c.get();
+        let wait = state.record(ok, now_ms);
+        c.set(state);
+        (wait, state.failures())
+    })
 }
 
 // Invoked via wasm-bindgen by the Workers runtime; appears unused on native
@@ -356,8 +465,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // isolate, after the preflight short-circuit but BEFORE the WebSocket branch:
     // the Durable Object and `scheduled` never bootstrap the schema, so a
     // WebSocket-only isolate would otherwise never create it.
-    if !SCHEMA_READY.with(|c| c.get()) {
-        schema_gate(&env).await;
+    let now_ms = Date::now().as_millis() as f64;
+    if SCHEMA_GATE.with(|c| c.get().due(now_ms)) {
+        schema_gate(&env, now_ms).await;
     }
 
     // WebSocket upgrade -> Durable Object
@@ -1283,13 +1393,57 @@ pub(crate) enum AddColumnOutcome {
     /// The column was already there: SQLite's `duplicate column name`, the
     /// expected answer on every pass after the first.
     AlreadyPresent,
+    /// The `ALTER` failed with another error, and a probe then found the column: another isolate
+    /// added it, or D1 words the duplicate-column error differently.
+    PresentByProbe,
+    /// The `ALTER` failed with an error that does not prove the column present: the caller
+    /// probes ([`confirm_column`]); unprobed, it fails the pass.
+    Unconfirmed,
     /// The table is absent and the pass tolerates that for this statement
     /// (only `event_tags`, which `ensure_schema` never creates).
     TableAbsent,
-    /// Anything else (a transient D1 error, a missing table the pass should
-    /// have created): the column may be missing, so the pass must not record
-    /// its stamp and runs again on the next request.
+    /// The column could not be shown present (the probe failed too): the pass
+    /// must not record its stamp, and the gate retries it with backoff.
     Failed,
+}
+
+/// The probe for the column an `ALTER TABLE <table> ADD COLUMN <column> ...` adds:
+/// `SELECT <column> FROM <table> LIMIT 0`, which prepares only when the column exists and
+/// reads no row. `None` for anything not of that shape (identifiers are bare words here).
+pub(crate) fn column_probe_sql(alter: &str) -> Option<String> {
+    let words: Vec<&str> = alter.split_whitespace().collect();
+    let ident =
+        |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    match words.as_slice() {
+        [alter_kw, table_kw, table, add_kw, column_kw, column, ..]
+            if alter_kw.eq_ignore_ascii_case("ALTER")
+                && table_kw.eq_ignore_ascii_case("TABLE")
+                && add_kw.eq_ignore_ascii_case("ADD")
+                && column_kw.eq_ignore_ascii_case("COLUMN")
+                && ident(table)
+                && ident(column) =>
+        {
+            Some(format!("SELECT {column} FROM {table} LIMIT 0"))
+        }
+        _ => None,
+    }
+}
+
+/// Decide an `ADD COLUMN` whose error did not prove the column present, by the probe's answer:
+/// the column is there ([`AddColumnOutcome::PresentByProbe`]) or the pass fails. A probe that
+/// fails for any reason counts as "not there", so a doubtful column never gets a stamp, except
+/// that a missing table is tolerated where the caller says so, as for the `ALTER` itself.
+pub(crate) fn confirm_column(
+    probe: Result<(), &str>,
+    table_may_be_absent: bool,
+) -> AddColumnOutcome {
+    match probe {
+        Ok(()) => AddColumnOutcome::PresentByProbe,
+        Err(e) if table_may_be_absent && e.contains("no such table") => {
+            AddColumnOutcome::TableAbsent
+        }
+        Err(_) => AddColumnOutcome::Failed,
+    }
 }
 
 /// Whether a D1/SQLite error message is the duplicate-column error.
@@ -1297,7 +1451,9 @@ pub(crate) fn is_duplicate_column_error(message: &str) -> bool {
     message.contains("duplicate column name")
 }
 
-/// Classify an `ADD COLUMN` result by its error message.
+/// Classify an `ADD COLUMN` result by its error message. Only `duplicate column name` proves
+/// the column present without a probe; any other error is [`AddColumnOutcome::Unconfirmed`]
+/// until [`confirm_column`] has the probe's answer.
 pub(crate) fn add_column_outcome(
     result: Result<(), &str>,
     table_may_be_absent: bool,
@@ -1308,26 +1464,26 @@ pub(crate) fn add_column_outcome(
         Err(e) if table_may_be_absent && e.contains("no such table") => {
             AddColumnOutcome::TableAbsent
         }
-        Err(_) => AddColumnOutcome::Failed,
+        Err(_) => AddColumnOutcome::Unconfirmed,
     }
 }
 
 impl AddColumnOutcome {
     /// Whether this outcome leaves the pass incomplete.
     pub(crate) fn fails_pass(self) -> bool {
-        self == AddColumnOutcome::Failed
+        matches!(
+            self,
+            AddColumnOutcome::Failed | AddColumnOutcome::Unconfirmed
+        )
     }
 }
 
-/// Run `stmts` (each an `ADD COLUMN`) and report whether every one either
-/// added its column or found it present. A failure is logged with `what`.
-async fn add_columns(
-    db: &D1Database,
-    what: &str,
-    stmts: &[&str],
-    table_may_be_absent: bool,
-) -> bool {
-    let mut ok = true;
+/// Run `stmts` (each an `ADD COLUMN`) and return the ones whose column could not be shown
+/// present, each as `<statement>: <error>`. An error other than `duplicate column name` is
+/// followed by a probe for the column ([`column_probe_sql`]), as the auth worker's bootstrap
+/// does: a column that is there counts whatever the error said.
+async fn add_columns(db: &D1Database, stmts: &[&str], table_may_be_absent: bool) -> Vec<String> {
+    let mut failed = Vec::new();
     for stmt in stmts {
         let result = db
             .prepare(*stmt)
@@ -1335,35 +1491,49 @@ async fn add_columns(
             .await
             .map(|_| ())
             .map_err(|e| e.to_string());
-        let outcome = add_column_outcome(
+        let mut outcome = add_column_outcome(
             result.as_ref().map(|_| ()).map_err(String::as_str),
             table_may_be_absent,
         );
+        if outcome == AddColumnOutcome::Unconfirmed {
+            outcome = match column_probe_sql(stmt) {
+                Some(probe) => {
+                    let answer = db
+                        .prepare(&probe)
+                        .all()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    confirm_column(
+                        answer.as_ref().map(|_| ()).map_err(String::as_str),
+                        table_may_be_absent,
+                    )
+                }
+                None => AddColumnOutcome::Failed,
+            };
+        }
         if outcome.fails_pass() {
-            console_error!(
-                "ensure_schema: {what} failed, pass will rerun: {}",
-                result.err().unwrap_or_default()
-            );
-            ok = false;
+            failed.push(format!("{stmt}: {}", result.err().unwrap_or_default()));
         }
     }
-    ok
+    failed
 }
 
-/// Idempotent schema migrations. Returns `true` only when every CREATE and
-/// every `ADD COLUMN` succeeded, so the caller records its stamp only then and
-/// retries on the next request after a transient D1 failure.
+/// Idempotent schema migrations. Returns the statements that failed in a way that counts against
+/// the pass (a CREATE, or an `ADD COLUMN` whose column the probe could not find); the caller
+/// records its stamp only when there are none, and otherwise retries with backoff.
 ///
 /// Tables use `IF NOT EXISTS`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so an
 /// `ALTER TABLE ... ADD COLUMN` answers `duplicate column name` on every pass
 /// after the first: that one error means "already there" and is ignored
-/// ([`add_column_outcome`]). Any other ALTER failure counts against the pass.
-/// Index, trigger and data statements still ignore their errors.
-async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
-    let mut ok = true;
+/// ([`add_column_outcome`]). After any other ALTER error the column is probed
+/// ([`confirm_column`]): present counts as done, whatever the error said; absent
+/// (or a probe that fails) counts against the pass. Index, trigger and data statements still ignore their errors.
+async fn ensure_schema(env: &Env, flags: SchemaFlags) -> Vec<String> {
+    let mut failed: Vec<String> = Vec::new();
     let db = match env.d1("DB") {
         Ok(db) => db,
-        Err(_) => return false,
+        Err(e) => return vec![format!("DB binding: {e}")],
     };
 
     // --- Events table (migration 0009) ---
@@ -1372,12 +1542,10 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     // the older SETUP.md lacks `d_tag` and `received_at`; the ALTERs below add
     // them (errors on an existing column are ignored).
     if let Err(e) = db.prepare(EVENTS_CREATE_SQL).run().await {
-        console_error!("ensure_schema: events create failed: {e}");
-        ok = false;
+        failed.push(format!("events create failed: {e}"));
     }
     if let Err(e) = db.prepare(CHANNEL_CREATORS_CREATE_SQL).run().await {
-        console_error!("ensure_schema: channel_creators create failed: {e}");
-        ok = false;
+        failed.push(format!("channel_creators create failed: {e}"));
     }
     // NIP-09 tombstones, so a deleted event cannot be published again. The
     // one-time backfill from stored kind-5s runs at the end, once per database.
@@ -1390,14 +1558,13 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
             console_error!("ensure_schema: {what} failed: {e}");
         }
     }
-    ok &= add_columns(&db, "events columns", ENSURE_EVENTS_ALTER_STMTS, false).await;
+    failed.extend(add_columns(&db, ENSURE_EVENTS_ALTER_STMTS, false).await);
 
     // --- Whitelist table (ADR-2014 phase 1, migration 0008) ---
     // Must precede the ALTERs below: on a fresh D1 there is otherwise no table
     // for them to alter, and admission and every whitelist write fail.
     if let Err(e) = db.prepare(WHITELIST_CREATE_SQL).run().await {
-        console_error!("ensure_schema: whitelist create failed: {e}");
-        ok = false;
+        failed.push(format!("whitelist create failed: {e}"));
     }
 
     // --- Flag-gated feature tables ---
@@ -1407,38 +1574,26 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     // the gate's stamp, so switching one on re-runs this pass.
     for (what, sql) in flag_gated_schema(flags) {
         if let Err(e) = db.prepare(sql).run().await {
-            console_error!("ensure_schema: {what} failed: {e}");
-            ok = false;
+            failed.push(format!("{what} failed: {e}"));
         }
     }
     if flags.push {
         // A deployment that created the table before the DM budget columns.
-        ok &= add_columns(
-            &db,
-            "push_subscriptions columns",
-            &push::PUSH_ALTER_SQL,
-            false,
-        )
-        .await;
+        failed.extend(add_columns(&db, &push::PUSH_ALTER_SQL, false).await);
     }
     if flags.recipient_keys || flags.zone_groups {
         // Migration 0013, which follows 0012 as in the files: it adds `proof` to
         // the table just created, or to one created before the column existed.
         // A duplicate-column error is the expected outcome everywhere else;
-        // any other failure counts against `ok`, so the stamp is not recorded
+        // a column the probe cannot find counts against the pass, so the stamp is not recorded
         // without the column (`0012` no longer creates it).
-        ok &= add_columns(
-            &db,
-            "recipient_keys.proof",
-            &[recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL],
-            false,
-        )
-        .await;
+        failed
+            .extend(add_columns(&db, &[recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL], false).await);
     }
 
     // --- Zone rotation tables (ADR-2040, migration 0018) ---
     // Created whatever ZONE_ROTATION_ENABLED says, so the flag can be turned on
-    // without a schema pass. A failure is logged and does NOT clear `ok`: like
+    // without a schema pass. A failure is logged and does NOT count against the pass: like
     // the tombstone tables above, these are additive, and failing the pass would
     // keep it re-running (and the fingerprint unrecorded) on every request.
     for failure in zone_rotation::ensure_tables(&db).await {
@@ -1457,8 +1612,7 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
         ),
     ] {
         if let Err(e) = db.prepare(sql).run().await {
-            console_error!("ensure_schema: {name} create failed: {e}");
-            ok = false;
+            failed.push(format!("{name} create failed: {e}"));
         }
     }
 
@@ -1471,19 +1625,17 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
         ("governance_receipts", GOVERNANCE_RECEIPTS_CREATE_SQL),
     ] {
         if let Err(e) = db.prepare(sql).run().await {
-            console_error!("ensure_schema: {name} create failed: {e}");
-            ok = false;
+            failed.push(format!("{name} create failed: {e}"));
         }
     }
 
     // --- Columns added after the tables exist (a duplicate column is fine) ---
-    ok &= add_columns(&db, "column", ENSURE_ALTER_STMTS, false).await;
+    failed.extend(add_columns(&db, ENSURE_ALTER_STMTS, false).await);
 
     // --- New tables (idempotent via IF NOT EXISTS) ---
     for &stmt in ENSURE_CREATE_STMTS {
         if let Err(e) = db.prepare(stmt).run().await {
-            console_error!("ensure_schema: create failed: {e}");
-            ok = false;
+            failed.push(format!("{}: {e}", statement_label(stmt)));
         }
     }
 
@@ -1492,13 +1644,7 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     // `create_stmts`, which creates `agent_registry`: on a database without the
     // table the ALTER used to run first, fail, and be ignored, and the pass then
     // recorded its stamp, so the column was never added.
-    ok &= add_columns(
-        &db,
-        "agent_registry.panel_address",
-        &[relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL],
-        false,
-    )
-    .await;
+    failed.extend(add_columns(&db, &[relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL], false).await);
 
     // DDD §6 invariant 7 — probe blinding, and the tag writer that keeps
     // `event_tags.created_at` for paged reads. Ordered, so run as its own
@@ -1508,13 +1654,7 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     // run one by one with errors ignored, as they always did. The column
     // itself follows the ALTER rule, except that a missing `event_tags` is
     // tolerated (this pass never creates it; migration 0004 does).
-    ok &= add_columns(
-        &db,
-        "event_tags.created_at",
-        &[EVENT_TAGS_TIME_COLUMN_SQL],
-        true,
-    )
-    .await;
+    failed.extend(add_columns(&db, &[EVENT_TAGS_TIME_COLUMN_SQL], true).await);
     let blind: Vec<D1PreparedStatement> =
         PROBE_BLIND_STMTS.iter().map(|s| db.prepare(*s)).collect();
     if let Err(e) = db.batch(blind).await {
@@ -1557,7 +1697,7 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> bool {
     }
     backfill_tombstones_once(&db).await;
     rekey_plain_addresses_once(&db).await;
-    ok
+    failed
 }
 
 /// The columns a table created from the older SETUP.md lacks on `events`; a duplicate-column
@@ -2131,7 +2271,7 @@ mod cors_tests {
 
 #[cfg(test)]
 mod schema_order_tests {
-    use super::{BROKER_CASES_CREATE_SQL, GOVERNANCE_RECEIPTS_CREATE_SQL, SCHEMA_READY};
+    use super::{BROKER_CASES_CREATE_SQL, GOVERNANCE_RECEIPTS_CREATE_SQL, SCHEMA_GATE};
 
     #[test]
     fn the_schema_pass_runs_only_for_a_new_fingerprint() {
@@ -2238,14 +2378,14 @@ mod schema_order_tests {
 
     #[test]
     fn schema_guard_is_per_isolate_and_starts_unset() {
-        assert!(!SCHEMA_READY.with(|c| c.get()));
-        super::record_schema_pass(false);
+        assert!(!SCHEMA_GATE.with(|c| c.get().is_ready()));
+        super::record_schema_pass(false, 0.0);
         assert!(
-            !SCHEMA_READY.with(|c| c.get()),
+            !SCHEMA_GATE.with(|c| c.get().is_ready()),
             "a failed pass must be retried"
         );
-        super::record_schema_pass(true);
-        assert!(SCHEMA_READY.with(|c| c.get()));
+        super::record_schema_pass(true, 1.0);
+        assert!(SCHEMA_GATE.with(|c| c.get().is_ready()));
     }
 }
 
