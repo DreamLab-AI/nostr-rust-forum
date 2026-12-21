@@ -30,6 +30,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   one. With `GOVERNANCE_PANEL_BINDING=warn` (the default) nothing a member or admin sees changes.
 - **`nostr-bbs-poker-citizen`:** a payment claim whose transaction id is 64 characters but not hex is ignored, so it no
   longer starts the grace that lets a debtor sit before the chain shows the payment (DW-POKER-CLAIM-NONHEX-TXID).
+- **`nostr-bbs-relay-worker`, `nostr-bbs-client-core`, `nostr-bbs-forum-client`:** ADR-2014 phase 1 items: the admin member
+  list returns each member's trust level, suspension and silence, and the member table shows them instead of a fixed `TL0`
+  and an always-off silence switch; the relay's whitelist writers store pubkeys in lower case. No schema change.
 
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 

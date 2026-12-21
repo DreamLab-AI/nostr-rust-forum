@@ -20,12 +20,34 @@ pub struct WhitelistUser {
     pub added_at: Option<u64>,
     #[serde(default, alias = "isAdmin")]
     pub is_admin: bool,
+    /// Relay-computed trust level, TL0 to TL3 (ADR-2006); 0 from a relay that
+    /// predates it in the list (ADR-2014 phase 1).
+    #[serde(default, alias = "trustLevel")]
+    pub trust_level: u8,
+    /// Unix seconds until which the member is suspended, if suspended.
+    #[serde(default, alias = "suspendedUntil")]
+    pub suspended_until: Option<u64>,
+    /// Whether the member is silenced.
+    #[serde(default)]
+    pub silenced: bool,
     /// Admin-only real name, enriched from auth-worker `/api/admin/registrations`.
     #[serde(default, skip)]
     pub real_name: Option<String>,
     /// Claimed public handle (username), enriched from auth-worker.
     #[serde(default, skip)]
     pub handle: Option<String>,
+}
+
+impl WhitelistUser {
+    /// The trust badge text, `TL0` to `TL3`.
+    pub fn trust_label(&self) -> String {
+        format!("TL{}", self.trust_level)
+    }
+
+    /// Whether the member is suspended at `now` (Unix seconds).
+    pub fn is_suspended_at(&self, now: u64) -> bool {
+        self.suspended_until.is_some_and(|until| now < until)
+    }
 }
 
 /// A username reservation returned from the auth-worker
@@ -203,6 +225,30 @@ mod tests {
     use super::*;
     use futures::executor::block_on;
     use std::future::ready;
+
+    /// ADR-2014 phase 1: the relay's list carries trust, suspension and
+    /// silence; a relay that predates them still parses, as TL0, unsuspended
+    /// and not silenced.
+    #[test]
+    fn whitelist_user_reads_trust_suspension_and_silence() {
+        let u: WhitelistUser = serde_json::from_value(serde_json::json!({
+            "pubkey": "aa", "trustLevel": 2, "suspendedUntil": 5000, "silenced": true
+        }))
+        .unwrap();
+        assert_eq!(
+            (u.trust_level, u.suspended_until, u.silenced),
+            (2, Some(5000), true)
+        );
+        assert_eq!(u.trust_label(), "TL2");
+        let old: WhitelistUser =
+            serde_json::from_value(serde_json::json!({"pubkey": "aa"})).unwrap();
+        assert_eq!(
+            (old.trust_level, old.suspended_until, old.silenced),
+            (0, None, false)
+        );
+        assert_eq!(old.trust_label(), "TL0");
+        assert!(u.is_suspended_at(4999) && !u.is_suspended_at(5000));
+    }
 
     #[test]
     fn transient_failure_retries_only_the_missing_page() {

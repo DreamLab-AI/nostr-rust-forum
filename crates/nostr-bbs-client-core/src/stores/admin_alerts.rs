@@ -219,6 +219,9 @@ mod tests {
             display_name: None,
             added_at: None,
             is_admin,
+            trust_level: 0,
+            suspended_until: None,
+            silenced: false,
             real_name: None,
             handle: None,
         }
