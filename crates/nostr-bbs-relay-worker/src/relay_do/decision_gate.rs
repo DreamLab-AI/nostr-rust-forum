@@ -396,6 +396,7 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
         broker_pubkey: event.pubkey.clone(),
         new_state: plan.new_state.as_str().to_string(),
         decided_at: event.created_at,
+        signed_event: receipts::signed_event_json(event),
     };
     Ok(Some(AdmittedDecision::Fresh(Box::new(FreshDecision {
         correlation,

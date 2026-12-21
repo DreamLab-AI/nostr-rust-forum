@@ -73,6 +73,7 @@ pub(crate) const BROKER_DECISIONS: ProjectionTable = ProjectionTable {
         "prior_decision_id",
         "superseded_by",
         "decided_at",
+        "signed_event",
     ],
 };
 

@@ -462,7 +462,8 @@ mod tests {
                     d.created_at as i64,
                     "open",
                     request_id,
-                    d.id
+                    d.id,
+                    receipts::signed_event_json(d)
                 ],
             )
             .unwrap();

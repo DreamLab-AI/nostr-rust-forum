@@ -1448,7 +1448,8 @@ pub const BROKER_DECISIONS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS broker
             reasoning TEXT NOT NULL DEFAULT '', \
             prior_decision_id TEXT, \
             superseded_by TEXT, \
-            decided_at INTEGER NOT NULL\
+            decided_at INTEGER NOT NULL, \
+            signed_event TEXT\
         )";
 
 /// ADR-2010 durable governance outcome receipts. One row per signed governance
@@ -1826,6 +1827,11 @@ pub(crate) const ENSURE_ALTER_STMTS: &[&str] = &[
     // F6 (DDD §7a): supersession marker on the append-only decision trail.
     // Idempotent for already-deployed DBs whose broker_decisions predates F6.
     "ALTER TABLE broker_decisions ADD COLUMN superseded_by TEXT",
+    // KF-44 follow-up (migration 0021): the full signed 31403 a decision row
+    // was projected from, so every link of a chain stays verifiable after a
+    // signer's newer 31403 on the case replaces the older envelope. NULL on
+    // rows written before it.
+    "ALTER TABLE broker_decisions ADD COLUMN signed_event TEXT",
     // ADR-2011 (migration 0006): the effective escalation boundary and the
     // operator-declared triple it derives from, the calibration mark, the
     // seeded-probe digest and the panel's ageing deadline. Mirrored here

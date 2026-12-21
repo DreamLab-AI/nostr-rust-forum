@@ -322,6 +322,7 @@ impl ReceiptStore for Relay {
                     text(&c.expected_state),
                     text(&c.request_event_id),
                     text(&c.event_id),
+                    text(&c.signed_event),
                 ],
             ),
             (
@@ -361,6 +362,7 @@ impl ReceiptStore for Relay {
                     int(c.decided_at),
                     text(&c.expected_state),
                     text(&c.event_id),
+                    text(&c.signed_event),
                 ],
             ),
             (
@@ -682,6 +684,7 @@ impl SupersessionIo for Relay {
             reasoning: proj.reasoning,
             broker_pubkey: e.pubkey.clone(),
             decided_at: e.created_at,
+            signed_event: receipts::signed_event_json(e),
         };
         receipts::apply_with_receipt(self, &correlation, Commit::Supersession(&commit), 1).await
     }

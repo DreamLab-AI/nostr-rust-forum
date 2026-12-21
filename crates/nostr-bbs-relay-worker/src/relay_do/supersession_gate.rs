@@ -607,6 +607,7 @@ mod tests {
                 reasoning: proj.reasoning,
                 broker_pubkey: e.pubkey.clone(),
                 decided_at: e.created_at,
+                signed_event: receipts::signed_event_json(e),
             };
             block_on(receipts::apply_with_receipt(
                 self,
@@ -735,7 +736,8 @@ mod tests {
                         c.superseded_decision_id,
                         c.decided_at as i64,
                         c.expected_state,
-                        c.event_id
+                        c.event_id,
+                        c.signed_event
                     ],
                 )
                 .unwrap(),

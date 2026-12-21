@@ -5716,6 +5716,7 @@ impl NostrRelayDO {
             reasoning: proj.reasoning,
             broker_pubkey: event.pubkey.clone(),
             decided_at: event.created_at,
+            signed_event: receipts::signed_event_json(event),
         };
         let store = receipts::D1ReceiptStore::new(db);
         let outcome = receipts::apply_with_receipt(

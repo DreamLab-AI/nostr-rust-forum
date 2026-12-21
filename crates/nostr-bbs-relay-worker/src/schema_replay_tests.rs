@@ -314,6 +314,10 @@ const APPLY_ONCE: &[(&str, &str)] = &[
         "0020_agent_case_prefix.sql",
         "bare ADD COLUMN agent_registry.case_prefix; ensure_schema issues the same ALTER and ignores the duplicate",
     ),
+    (
+        "0021_decision_signed_event.sql",
+        "bare ADD COLUMN broker_decisions.signed_event; ensure_schema issues the same ALTER and ignores the duplicate",
+    ),
 ];
 
 /// Numbers used by two files, each naming both. They predate the duplicate check; a third file

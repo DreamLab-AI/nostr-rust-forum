@@ -7,15 +7,17 @@
 > `crates/nostr-bbs-relay-worker/src/schema_replay_tests.rs`; it runs against in-memory SQLite, not D1.
 > Section 5 revised 2026-12-21 for the website's dispatch-only relay job (`workers-deploy.yml`, `deploy-relay`, on the
 > website branch `fix/estate-audit-2026-12-20`, commit `d5a69816`). That workflow has not been run either.
-> Sections 1, 4, 6, 8 and 9 revised 2026-12-21 (later) for migration `0020_agent_case_prefix.sql`, one more additive
-> column, `agent_registry.case_prefix`, which the next relay deploy applies with the others.
+> Sections 1, 4, 6, 8 and 9 revised 2026-12-21 (later) for migrations `0020_agent_case_prefix.sql` and
+> `0021_decision_signed_event.sql`: two more additive columns, `agent_registry.case_prefix` and
+> `broker_decisions.signed_event`, which the next relay deploy applies with the others.
 
 For an operator at a shell with Cloudflare credentials for the account that holds the relay's D1 database. Placeholders are
-written `<LIKE_THIS>`; replace each before running. Nothing here needs the auth, pod or preview workers redeployed.
+written `<LIKE_THIS>`; replace each before running. Nothing here needs the auth, pod or preview workers redeployed for the schema; the auth worker serves the new decision
+column (`signed_event`) and the case-prefix admin route only once it is redeployed from the same commit.
 
 ## 1. What will change, and why it is additive
 
-Five numbered migrations in `crates/nostr-bbs-relay-worker/migrations/` have not reached the live database. All five add;
+Six numbered migrations in `crates/nostr-bbs-relay-worker/migrations/` have not reached the live database. All six add;
 none drops, rewrites or deletes a row.
 
 | File | Adds | Feature flag that makes the relay create it |
@@ -25,9 +27,11 @@ none drops, rewrites or deletes a row.
 | `0014_zone_epoch_keys.sql` | table `zone_epoch_keys` (`zone`, `epoch`, `pubkey`, `first_seen`; primary key `zone`, `epoch`) | `ZONE_GROUPS_ENABLED` |
 | `0019_agent_panel_binding.sql` | column `agent_registry.panel_address TEXT` (ADR-2024; `NULL` on every existing row) | none: added on every schema pass. The relay reads it only to compute the ADR-2024 boundary, which `GOVERNANCE_PANEL_BINDING = "warn"` (the default) logs and never stores or enforces |
 | `0020_agent_case_prefix.sql` (added 2026-12-21) | column `agent_registry.case_prefix TEXT` (ADR-2024 option 2, the per-agent case-id namespace; `NULL` on every existing row, meaning no prefix assigned) | none: added on every schema pass. The relay reads it before storing a non-kanban 31402; under `GOVERNANCE_CASE_NAMESPACE = "warn"` (the default) a request outside its author's prefix, or from an agent with none, is admitted as before and only logged. Written only by the admin route `POST /api/governance/agents/case-prefix` on the auth worker |
+| `0021_decision_signed_event.sql` (added 2026-12-21) | column `broker_decisions.signed_event TEXT` (the full signed 31403 a decision row was projected from; `NULL` on every existing row, which cannot be filled in) | none: added on every schema pass. Written by the relay for every first-order decision and supersession it projects after the deploy; served by the auth worker's `GET /api/governance/decisions` as `signed_event` (an auth worker built before this change omits the field until it is redeployed; see the note at the top) |
 
 What this means for a deployment that leaves the flags off, as this runbook does: the only schema changes that land are
-the two nullable columns `agent_registry.panel_address` and `agent_registry.case_prefix`. `recipient_keys` and `zone_epoch_keys` do not exist afterwards. They are created the first
+the three nullable columns `agent_registry.panel_address`, `agent_registry.case_prefix` and
+`broker_decisions.signed_event`. `recipient_keys` and `zone_epoch_keys` do not exist afterwards. They are created the first
 time a flag is switched on (section 7). That is read from `flag_gated_schema` and `ensure_schema` in
 `crates/nostr-bbs-relay-worker/src/lib.rs`.
 
@@ -101,7 +105,7 @@ arise.
 **Do not run `wrangler d1 migrations apply`, and do not run the numbered `.sql` files by hand, for these changes.** The deployed
 worker applies the schema itself, through `ensure_schema`, on the first request after the deploy.
 
-Why. `0013`, `0019` and `0020` are bare `ALTER TABLE ... ADD COLUMN`, and SQLite has no `ADD COLUMN IF NOT EXISTS`. `ensure_schema`
+Why. `0013`, `0019`, `0020` and `0021` are bare `ALTER TABLE ... ADD COLUMN`, and SQLite has no `ADD COLUMN IF NOT EXISTS`. `ensure_schema`
 issues the same `ALTER`s and ignores the error when the column already exists, so the worker is the idempotent path and the
 files are apply-once. Only that error (`duplicate column name`) is ignored: any other `ALTER` failure fails the pass, so its stamp
 is not recorded and the next request runs it again (amended 2026-12-21; before, every `ALTER` error was ignored, and a transient
@@ -109,11 +113,11 @@ failure of the `proof` `ALTER` would have recorded the stamp without the column)
 `ALTER` error the worker probes for the column (`SELECT <column> FROM <table> LIMIT 0`), and a column that is there counts
 as done whatever the error said, so a different wording of the duplicate-column error on D1 cannot fail the pass; a pass that
 still fails is retried at most five times per isolate, 30 s, 1, 2 and 4 minutes apart, not on every request. `0006` and `0007` are the same kind. The test proves it on every run: it applies the files, applies them
-again, and checks that exactly `0006`, `0007`, `0013`, `0019` and `0020` refuse the second run.
+again, and checks that exactly `0006`, `0007`, `0013`, `0019`, `0020` and `0021` refuse the second run.
 
 What it looks like if someone does it anyway. The statement fails with SQLite's `duplicate column name: proof` (for `0013`) or
-`duplicate column name: panel_address` (for `0019`) or `duplicate column name: case_prefix` (for `0020`), reported as
-`SQLITE_ERROR`. wrangler stops at the failing file, so a file
+`duplicate column name: panel_address` (for `0019`), `duplicate column name: case_prefix` (for `0020`) or
+`duplicate column name: signed_event` (for `0021`), reported as `SQLITE_ERROR`. wrangler stops at the failing file, so a file
 numbered after it is not applied. The data is untouched; the failure is the whole harm in that case. (The wording wrangler puts
 around the message was not captured here.)
 
@@ -149,8 +153,9 @@ So, for this change:
 1. Move the website's `KIT_REF` to `<KIT_COMMIT>` (section 2) in the three workflows and the compatibility record, as its
    `pin-parity` check requires, and merge that.
 2. Record the schema stamp (section 6) before the deploy.
-3. Dispatch "Deploy Cloudflare Workers" with `target` = `relay`. Nothing here needs the other workers redeployed, so do not use
-   `all` for this change.
+3. Dispatch "Deploy Cloudflare Workers" with `target` = `relay`. The schema needs only the relay, so do not use `all` for
+   it. The auth worker built from the same commit (the case-prefix admin route and `signed_event` in the decisions API) is
+   a separate dispatch with `target` = `workers`, after the relay.
 4. Read the job log: the secret check, the deploy, and the health line. The workflow does not run the checks in section 6; run
    them yourself.
 
@@ -208,7 +213,13 @@ After the health request:
    ```
 
    Expect `bound` `0` and `prefixed` `0`. Assigning prefixes is a separate, later step
-   (`docs/runbooks/governance-case-ownership.md` section 3).
+   (`docs/runbooks/governance-case-ownership.md` section 3). And the decision column:
+
+   ```sh
+   wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT count(*) AS rows, count(signed_event) AS signed FROM broker_decisions;"
+   ```
+
+   Expect `signed` `0` straight after the deploy; it grows by one with each decision projected afterwards.
 4. With the flags off, the flag-gated tables are absent. This should return no rows:
 
    ```sh
@@ -274,8 +285,8 @@ bookmark.
 | `schema_fingerprint` unchanged after a successful `/health` | the pass did not complete, so its stamp was not recorded. Each isolate retries it at most five times, 30 s, 1, 2 and 4 minutes after each failure, and serves requests meanwhile with the schema the database has | `wrangler tail <WORKER_NAME>` and read the one `schema_gate: schema pass failed (attempt N of 5) ...; failed: <statement>: <error>` line per attempt. A transient error (for example D1 `overloaded`) clears on a later attempt: the line stops and the stamp changes. The same statement failing on every attempt is not transient: fix its cause (for example a missing table), then deploy again, which starts every isolate afresh. After the fifth failure an isolate logs `no further attempt in this isolate` and stops trying until it is recycled or the next deploy. Nothing is lost meanwhile |
 | A `schema_gate` line names an `ADD COLUMN` whose column `PRAGMA table_info(<table>);` shows present | cannot happen with this build: after a failed `ALTER` the worker probes, and a present column counts as done. If it is seen, the probe itself failed (read its error in the same line) | Treat as a transient failure (the row above) |
 | `panel_address` missing but the stamp changed | on a database with no `agent_registry` table yet, an older build ran this `ALTER` before the table existed; the build in this runbook runs it after | Confirm the column is absent with `PRAGMA table_info(agent_registry);`, then run `ALTER TABLE agent_registry ADD COLUMN panel_address TEXT;` once |
-| Every 31402 and 31403 refused with `error: relay schema incomplete (agent_registry); retry later` | the pass has not added `panel_address` or `case_prefix` (the relay probes `agent_registry` before storing a governance request or decision, since the namespace gate reads it) | As the row above: read the `schema_gate:` line, fix its cause and deploy again |
-| `duplicate column name: proof`, `: panel_address` or `: case_prefix` from wrangler | a migration file was run by hand (section 4) | Harmless to the data. Stop running files. Check `trg_event_tags_ai` is absent (verification 5) |
+| Every 31402 and 31403 refused with `error: relay schema incomplete (agent_registry); retry later` or `(broker_decisions)` (`signed_event` missing) | the pass has not added `panel_address` or `case_prefix` (the relay probes `agent_registry` before storing a governance request or decision, since the namespace gate reads it) | As the row above: read the `schema_gate:` line, fix its cause and deploy again |
+| `duplicate column name: proof`, `: panel_address`, `: case_prefix` or `: signed_event` from wrangler | a migration file was run by hand (section 4) | Harmless to the data. Stop running files. Check `trg_event_tags_ai` is absent (verification 5) |
 | `trg_event_tags_ai` is present next to `trg_event_tags_ai_v3` | `0004` was run by hand after the worker had dropped it | Drop only the legacy trigger: `DROP TRIGGER IF EXISTS trg_event_tags_ai;`. Do not edit `event_tags` rows by hand (`disaster-recovery.md` section 3) |
 | Members report a problem and `recipient_keys` exists | a flag was switched on | Switch it back to off and redeploy; the tables stay and are inert |
 | Anything that looks like lost or damaged data | | Section 8, Time Travel first |

@@ -31,6 +31,7 @@ mod calendar_projection;
 pub(crate) mod case_holding;
 pub(crate) mod case_namespace;
 pub(crate) mod decision_binding;
+mod decision_evidence;
 pub(crate) mod decision_gate;
 mod filter;
 mod governance_deletion;

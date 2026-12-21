@@ -14,6 +14,7 @@ mod admin;
 mod admins;
 mod auth;
 mod crypto;
+mod decision_records;
 mod devices;
 mod did;
 mod governance_api;

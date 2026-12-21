@@ -56,6 +56,22 @@ workspace), so a `-p` build and a `--workspace` build disagreed.
 `nostr_bbs_core::governance::canonical_json_string` and
 `serialize_canonical` implement it; `content-key-order-vectors.json` pins it.
 
+## Deleting governance events (kind 5)
+
+A relay refuses, before storing it and so before deleting or tombstoning anything, a kind-5 that names by `e` id, or by an
+`a` address of kind 31402 or 31403 (the stored versions up to the kind-5's `created_at`), a governance event it has
+projected: a 31402 that a case holds, a 31403 with a decision row (a first-order decision or a supersession), or an
+appeal it admitted. The answer is `OK false` with `blocked: governance_event_protected`, whoever signs the kind-5,
+moderators and admins included, and one protected target refuses the whole kind-5. `error: could not look up the
+deletion's governance targets; retry` is retryable (nothing stored or deleted). Kinds 31400, 31401, 31404 and 31405
+have no projection row and may still be deleted, as may a 31402 or 31403 the relay stored without projecting.
+
+A signer's newer 31403 on the same case still replaces their older envelope (the kinds are addressable by kind,
+signer and `d`); that is the protocol and is unchanged. Instead, the forum's decisions API
+(`GET /api/governance/decisions`) serves each decision row's full signed 31403 as `signed_event` (a NIP-01 event
+object) for decisions projected since 2026-12-21, so a subscriber can verify every link of a decision chain from the
+API alone. Rows projected before that carry `signed_event: null`.
+
 ## Who consumes it
 
 Consumers that cannot link the Rust crate copy this directory verbatim. The

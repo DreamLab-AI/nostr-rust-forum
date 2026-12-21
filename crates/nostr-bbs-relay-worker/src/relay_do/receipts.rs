@@ -183,8 +183,8 @@ fn tag_with_marker(event: &NostrEvent, name: &str, marker: &str) -> Option<Strin
 // D1 batch serialises these statements in one transaction. The first statement
 // checks request identity, legal-state snapshot, latest decision and receipt.
 pub(crate) const PROJECTION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
- (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at)
- SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+ (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at, signed_event)
+ SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?12
  WHERE EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?9 AND nostr_event_id = ?10 AND state IN ('open', 'under_review', 'reopened'))
  AND (SELECT decision_id FROM broker_decisions WHERE case_id = ?2 ORDER BY decided_at DESC, decision_id DESC LIMIT 1) IS ?7
  AND EXISTS (SELECT 1 FROM governance_receipts WHERE event_id = ?11 AND case_id = ?2
@@ -194,6 +194,14 @@ pub(crate) const PROJECTION_CASE_SQL: &str = r#"UPDATE broker_cases SET state = 
 pub(crate) const PROJECTION_RECEIPT_SQL: &str = r#"UPDATE governance_receipts
  SET stage = ?1, projected_at = ?2, decision_id = ?3, stage_error = NULL
  WHERE event_id = ?4 AND changes() = 1"#;
+
+/// The signed event a decision row keeps (`broker_decisions.signed_event`):
+/// the NIP-01 event object as compact JSON, everything a subscriber needs to
+/// verify the signature offline (`id`, `pubkey`, `created_at`, `kind`, `tags`,
+/// `content`, `sig`).
+pub(crate) fn signed_event_json(event: &nostr_bbs_core::event::NostrEvent) -> String {
+    serde_json::to_string(event).unwrap_or_default()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionCommit {
@@ -210,6 +218,9 @@ pub struct ProjectionCommit {
     /// `broker_cases.state` after the decision.
     pub new_state: String,
     pub decided_at: u64,
+    /// The full signed 31403 as JSON text, kept in the decision row
+    /// (`broker_decisions.signed_event`, migration 0021).
+    pub signed_event: String,
 }
 
 /// Case states a supersession may act on (DDD §7a.3). `reopened` is the
@@ -235,8 +246,8 @@ pub const SUPERSEDABLE_STATES: [&str; 6] = [
 // the target's successor slot for the event before storing it
 // (`supersession_gate::SUPERSESSION_CLAIM_SQL`), and this batch completes it.
 pub(crate) const SUPERSESSION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
- (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at)
- SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+ (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at, signed_event)
+ SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11
  WHERE EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?9
  AND state IN ('decided', 'delegated', 'promoted', 'precedent', 'superseded', 'reopened'))
  AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?7 AND case_id = ?2
@@ -277,6 +288,9 @@ pub struct SupersessionCommit {
     pub broker_pubkey: String,
     /// `event.created_at`.
     pub decided_at: u64,
+    /// The full signed superseding 31403 as JSON text, kept in the decision
+    /// row (`broker_decisions.signed_event`, migration 0021).
+    pub signed_event: String,
 }
 
 /// Reopen a terminal case for its requester of record (appeal standing, DDD
@@ -689,6 +703,7 @@ impl ReceiptStore for D1ReceiptStore {
                 JsValue::from_str(&c.expected_state),
                 JsValue::from_str(&c.request_event_id),
                 JsValue::from_str(&c.event_id),
+                JsValue::from_str(&c.signed_event),
             ])
             .map_err(|e| format!("decision bind: {e:?}"))?;
 
@@ -735,6 +750,7 @@ impl ReceiptStore for D1ReceiptStore {
                 JsValue::from_f64(c.decided_at as f64),
                 JsValue::from_str(&c.expected_state),
                 JsValue::from_str(&c.event_id),
+                JsValue::from_str(&c.signed_event),
             ])
             .map_err(|e| format!("supersession decision bind: {e:?}"))?;
         let mark = self
@@ -1248,6 +1264,7 @@ mod tests {
             broker_pubkey: "a".repeat(64),
             new_state: "approved".to_string(),
             decided_at: 1_700_000_000,
+            signed_event: r#"{"id":"plan"}"#.into(),
         }
     }
 
@@ -1734,6 +1751,7 @@ mod tests {
             reasoning: "revoked".into(),
             broker_pubkey: "human-bob".into(),
             decided_at: 10,
+            signed_event: r#"{"id":"plan"}"#.into(),
         }
     }
 
@@ -1895,7 +1913,8 @@ mod tests {
                     c.superseded_decision_id,
                     c.decided_at as i64,
                     c.expected_state,
-                    c.event_id
+                    c.event_id,
+                    c.signed_event
                 ],
             )
             .unwrap(),
