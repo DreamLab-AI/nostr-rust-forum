@@ -1815,6 +1815,119 @@ pub fn appeal_refusal(
     None
 }
 
+// ── Which case ids an agent may open (per-agent namespace) ──────────────────
+
+/// The reason a relay gives, under its `enforce` phase, for a non-kanban
+/// kind-31402 whose `d` does not start with the case-id prefix an admin
+/// assigned to its author's agent-registry row. The request is not stored.
+pub const CASE_ID_OUTSIDE_AGENT_NAMESPACE: &str = "blocked: case_id_outside_agent_namespace";
+
+/// The reason a relay gives, under its `enforce` phase, for a non-kanban
+/// kind-31402 from a registered agent that has no case-id prefix assigned. The
+/// request is not stored; an admin assigns the prefix, then the agent
+/// publishes again.
+pub const AGENT_CASE_PREFIX_UNASSIGNED: &str = "blocked: agent_case_prefix_unassigned";
+
+/// The longest case-id prefix an admin may assign.
+pub const CASE_PREFIX_MAX_LEN: usize = 32;
+
+/// Whether `c` may appear in a case-id prefix: lower-case ASCII letters,
+/// digits, `-`, `_`, `.` and `:`. Case ids are compared byte for byte, so a
+/// prefix is kept to characters that read the same everywhere they are shown
+/// and need no escaping in a URL, a SQL literal or a JSON string.
+pub fn is_case_prefix_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | ':')
+}
+
+/// Whether two prefixes claim a common case id: one is a prefix of the other
+/// (equal prefixes included).
+pub fn case_prefixes_overlap(a: &str, b: &str) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Why a case-id prefix may not be assigned.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CasePrefixError {
+    /// The prefix is empty, which would claim every case id.
+    #[error("case_prefix must not be empty")]
+    Empty,
+    /// The prefix is longer than [`CASE_PREFIX_MAX_LEN`].
+    #[error("case_prefix is longer than {CASE_PREFIX_MAX_LEN} characters")]
+    TooLong,
+    /// The prefix holds a character outside [`is_case_prefix_char`].
+    #[error("case_prefix may hold only a-z, 0-9, '-', '_', '.' and ':' (found {0:?})")]
+    Character(char),
+    /// The prefix overlaps the kanban namespace
+    /// ([`crate::KANBAN_APPROVAL_D_PREFIX`]), which belongs to members' kanban
+    /// approval requests.
+    #[error("case_prefix overlaps the kanban namespace \"kanban-approval:\"")]
+    KanbanNamespace,
+    /// The prefix overlaps another agent's prefix (the other prefix is named).
+    #[error("case_prefix overlaps another agent's prefix {0:?}")]
+    Overlaps(String),
+}
+
+/// Whether `prefix` may be assigned to an agent whose fellow agents hold
+/// `others` (their assigned prefixes; the agent's own current prefix is not
+/// among them). A prefix is refused when it is empty, too long, uses a
+/// character outside [`is_case_prefix_char`], overlaps the kanban namespace,
+/// or overlaps (is a prefix of, is prefixed by, or equals) another agent's.
+pub fn case_prefix_refusal(prefix: &str, others: &[&str]) -> Result<(), CasePrefixError> {
+    if prefix.is_empty() {
+        return Err(CasePrefixError::Empty);
+    }
+    if prefix.chars().count() > CASE_PREFIX_MAX_LEN {
+        return Err(CasePrefixError::TooLong);
+    }
+    if let Some(c) = prefix.chars().find(|c| !is_case_prefix_char(*c)) {
+        return Err(CasePrefixError::Character(c));
+    }
+    if case_prefixes_overlap(prefix, crate::kanban::KANBAN_APPROVAL_D_PREFIX) {
+        return Err(CasePrefixError::KanbanNamespace);
+    }
+    if let Some(other) = others
+        .iter()
+        .find(|o| !o.is_empty() && case_prefixes_overlap(prefix, o))
+    {
+        return Err(CasePrefixError::Overlaps((*other).to_string()));
+    }
+    Ok(())
+}
+
+/// Whether the per-agent namespace rule applies to `event`: a kind-31402 that
+/// opens or re-posts the case its `d` names. A kanban approval request keeps
+/// its own namespace rule ([`crate::kanban_namespace_refusal`]), and an appeal
+/// (an `e` tag marked `appeal`) reopens the case its `case` tag names rather
+/// than opening one, so neither is checked here.
+pub fn agent_namespace_applies(event: &NostrEvent) -> bool {
+    event.kind == KIND_ACTION_REQUEST
+        && !crate::kanban::is_kanban_approval_request(event)
+        && extract_appeal_target(&event.tags).is_none()
+}
+
+/// The per-agent namespace rule for a kind-31402: `Some(reason)` when its
+/// author's agent may not open the case its `d` names.
+///
+/// `prefix` is the case-id prefix assigned to the author's agent-registry
+/// row, or `None` when none is assigned (an empty string counts as none). A
+/// request the rule does not apply to ([`agent_namespace_applies`]) is never
+/// refused. The `d` is compared byte for byte, as everywhere else.
+///
+/// A relay runs this in two phases: under `warn` it admits the request and
+/// logs the reason; under `enforce` it refuses the request before storage with
+/// the reason ([`CASE_ID_OUTSIDE_AGENT_NAMESPACE`] or
+/// [`AGENT_CASE_PREFIX_UNASSIGNED`]).
+pub fn agent_namespace_refusal(event: &NostrEvent, prefix: Option<&str>) -> Option<&'static str> {
+    if !agent_namespace_applies(event) {
+        return None;
+    }
+    let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
+        return Some(AGENT_CASE_PREFIX_UNASSIGNED);
+    };
+    let d = extract_d_tag(&event.tags).unwrap_or("");
+    (!d.starts_with(prefix)).then_some(CASE_ID_OUTSIDE_AGENT_NAMESPACE)
+}
+
 // ── Governance event validation (P2: authz / append-only audit log) ──────────
 
 /// Reasons a governance control-surface event can fail validation.
@@ -4588,5 +4701,132 @@ mod supersession_tests {
             SUPERSESSION_UNAUTHORISED,
             "blocked: supersession_unauthorised"
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_namespace_tests {
+    //! The per-agent case-id namespace (ADR-2024 option 2): an admin-assigned
+    //! prefix per registered agent, checked against a non-kanban 31402's `d`.
+    use super::*;
+
+    fn request(d: &str, extra: &[&[&str]]) -> NostrEvent {
+        let mut tags = vec![vec!["d".to_string(), d.to_string()]];
+        tags.extend(
+            extra
+                .iter()
+                .map(|t| t.iter().map(|s| s.to_string()).collect()),
+        );
+        NostrEvent {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1,
+            kind: KIND_ACTION_REQUEST,
+            tags,
+            content: "{}".into(),
+            sig: "c".repeat(128),
+        }
+    }
+
+    /// VisionClaw's case ids (`vc-elev-<slug>`, `vc-decelev-<slug>` and the
+    /// re-proposal form `…--<n>`) all fall inside the prefix `vc-`.
+    #[test]
+    fn visionclaw_shaped_ids_are_inside_the_vc_prefix() {
+        for d in [
+            "vc-elev-golden-example",
+            "vc-decelev-golden-example",
+            "vc-elev-golden-example--2",
+            "vc-decelev-golden-example--12",
+        ] {
+            assert_eq!(
+                agent_namespace_refusal(&request(d, &[]), Some("vc-")),
+                None,
+                "{d}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_outside_the_prefix_and_an_unassigned_agent_are_refused_with_distinct_reasons() {
+        assert_eq!(
+            agent_namespace_refusal(&request("vc-elev-x", &[]), Some("jj-")),
+            Some(CASE_ID_OUTSIDE_AGENT_NAMESPACE)
+        );
+        // Byte-exact: a differently cased id is outside.
+        assert_eq!(
+            agent_namespace_refusal(&request("VC-elev-x", &[]), Some("vc-")),
+            Some(CASE_ID_OUTSIDE_AGENT_NAMESPACE)
+        );
+        assert_eq!(
+            agent_namespace_refusal(&request("vc-elev-x", &[]), None),
+            Some(AGENT_CASE_PREFIX_UNASSIGNED)
+        );
+        assert_eq!(
+            agent_namespace_refusal(&request("vc-elev-x", &[]), Some("")),
+            Some(AGENT_CASE_PREFIX_UNASSIGNED)
+        );
+        assert_ne!(
+            CASE_ID_OUTSIDE_AGENT_NAMESPACE,
+            AGENT_CASE_PREFIX_UNASSIGNED
+        );
+    }
+
+    #[test]
+    fn kanban_requests_appeals_and_other_kinds_are_not_this_rules_business() {
+        let kanban = request("kanban-approval:abc", &[&["k", "30302"]]);
+        assert!(!agent_namespace_applies(&kanban));
+        assert_eq!(agent_namespace_refusal(&kanban, None), None);
+        let appeal = request(
+            "elsewhere:appeal-1",
+            &[
+                &["case", "vc-elev-x"],
+                &["e", &"f".repeat(64), "", "appeal"],
+            ],
+        );
+        assert_eq!(agent_namespace_refusal(&appeal, Some("vc-")), None);
+        let mut decision = request("vc-elev-x", &[]);
+        decision.kind = KIND_ACTION_RESPONSE;
+        assert_eq!(agent_namespace_refusal(&decision, None), None);
+    }
+
+    #[test]
+    fn prefixes_are_validated_on_assignment() {
+        assert_eq!(case_prefix_refusal("vc-", &[]), Ok(()));
+        assert_eq!(case_prefix_refusal("urn:agentbox:", &["vc-"]), Ok(()));
+        assert_eq!(case_prefix_refusal("", &[]), Err(CasePrefixError::Empty));
+        assert_eq!(
+            case_prefix_refusal(&"a".repeat(CASE_PREFIX_MAX_LEN + 1), &[]),
+            Err(CasePrefixError::TooLong)
+        );
+        assert_eq!(
+            case_prefix_refusal("VC-", &[]),
+            Err(CasePrefixError::Character('V'))
+        );
+        assert_eq!(
+            case_prefix_refusal("vc %", &[]),
+            Err(CasePrefixError::Character(' '))
+        );
+        // The kanban namespace, either way round.
+        for p in ["kanban-approval:", "kanban", "k", "kanban-approval:x"] {
+            assert_eq!(
+                case_prefix_refusal(p, &[]),
+                Err(CasePrefixError::KanbanNamespace),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_prefixes_are_refused_either_way_round() {
+        for (new, other) in [("vc-", "vc-"), ("vc", "vc-"), ("vc-elev-", "vc-")] {
+            assert_eq!(
+                case_prefix_refusal(new, &[other]),
+                Err(CasePrefixError::Overlaps(other.to_string())),
+                "{new} against {other}"
+            );
+        }
+        assert_eq!(case_prefix_refusal("vd-", &["vc-"]), Ok(()));
+        assert!(case_prefixes_overlap("vc-", "vc-elev-"));
+        assert!(!case_prefixes_overlap("vc-", "vd-"));
     }
 }

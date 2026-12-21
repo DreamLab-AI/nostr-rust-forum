@@ -8,6 +8,7 @@
 //! | POST   | /api/governance/agents/register  | admin | Register an agent pubkey             |
 //! | POST   | /api/governance/agents/provision | admin | Whitelist + register in one op (ADR-097) |
 //! | POST   | /api/governance/agents/revoke    | admin | Deactivate an agent                  |
+//! | POST   | /api/governance/agents/case-prefix | admin | Assign an agent its case-id prefix (ADR-2024 option 2) |
 //! | GET    | /api/governance/cases           | any   | List broker cases (optional ?state=)  |
 //! | GET    | /api/governance/cases/:id       | any   | Get a single broker case             |
 //! | GET    | /api/governance/decisions       | any   | List broker decisions (?case_id=, paged) |
@@ -182,6 +183,39 @@ struct RevokeAgentBody {
     pubkey: String,
 }
 
+/// Body of `POST /api/governance/agents/case-prefix`.
+#[derive(Deserialize)]
+struct AssignCasePrefixBody {
+    pubkey: String,
+    case_prefix: String,
+}
+
+/// ADR-2024 option 2: assign an agent its case-id prefix
+/// (`agent_registry.case_prefix`, relay migration `0020`).
+///
+/// One conditional statement, so the uniqueness rule holds against a
+/// concurrent assignment (D1 runs statements one at a time): the row changes
+/// only when no OTHER agent holds a prefix that overlaps this one (equal to it,
+/// a prefix of it, or prefixed by it). Re-assigning an agent's own prefix, or
+/// changing it, is allowed. Binds `?1` the agent's pubkey (lower-case hex),
+/// `?2` the prefix, already validated by
+/// [`nostr_bbs_core::governance::case_prefix_refusal`].
+pub(crate) const ASSIGN_CASE_PREFIX_SQL: &str = "UPDATE agent_registry SET case_prefix = ?2 \
+     WHERE lower(pubkey) = ?1 \
+       AND NOT EXISTS (SELECT 1 FROM agent_registry o \
+         WHERE lower(o.pubkey) <> ?1 AND o.case_prefix IS NOT NULL AND o.case_prefix <> '' \
+           AND (substr(o.case_prefix, 1, length(?2)) = ?2 \
+                OR substr(?2, 1, length(o.case_prefix)) = o.case_prefix))";
+
+/// After an assignment that changed nothing: the other agent whose prefix
+/// overlaps, if any. Same binds as [`ASSIGN_CASE_PREFIX_SQL`].
+pub(crate) const CASE_PREFIX_CONFLICT_SQL: &str =
+    "SELECT pubkey, case_prefix FROM agent_registry o \
+     WHERE lower(o.pubkey) <> ?1 AND o.case_prefix IS NOT NULL AND o.case_prefix <> '' \
+       AND (substr(o.case_prefix, 1, length(?2)) = ?2 \
+            OR substr(?2, 1, length(o.case_prefix)) = o.case_prefix) \
+     ORDER BY o.case_prefix LIMIT 1";
+
 #[derive(Deserialize)]
 struct GrantRoleBody {
     pubkey: String,
@@ -205,6 +239,10 @@ struct AgentRow {
     registered_at: f64,
     rate_limit_per_min: f64,
     active: f64,
+    /// ADR-2024 option 2: the agent's case-id prefix (`None`: unassigned, or
+    /// a database without migration 0020's column).
+    #[serde(default)]
+    case_prefix: Option<String>,
 }
 
 /// One `broker_cases` row as the REST surface sees it.
@@ -603,6 +641,100 @@ pub async fn handle_revoke_agent(
         &json!({ "ok": true, "pubkey": pubkey, "active": false }),
         200,
     )
+}
+
+/// `POST /api/governance/agents/case-prefix` (NIP-98, admin only): assign a
+/// registered agent its case-id prefix (ADR-2024 option 2).
+///
+/// Body `{"pubkey": <64 hex>, "case_prefix": <prefix>}`. Answers `400` for a
+/// malformed pubkey or a prefix that is empty, longer than
+/// [`nostr_bbs_core::governance::CASE_PREFIX_MAX_LEN`], uses a character
+/// outside `a-z 0-9 - _ . :` or overlaps the kanban namespace; `409` (naming
+/// the other agent and its prefix) when another agent's prefix overlaps it;
+/// `404` when no agent has that pubkey; `200` with the stored prefix
+/// otherwise. The relay's kind-31402 namespace gate reads the column
+/// (`GOVERNANCE_CASE_NAMESPACE`). Existing cases are not touched.
+pub async fn handle_assign_case_prefix(
+    body_bytes: &[u8],
+    auth_header: Option<&str>,
+    env: &Env,
+    origin: &str,
+) -> Result<Response> {
+    let url = canonical_url(origin, "/api/governance/agents/case-prefix");
+    if let Err((body, status)) =
+        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+    {
+        return json_response(env, &body, status);
+    }
+    let body: AssignCasePrefixBody = match serde_json::from_slice(body_bytes) {
+        Ok(b) => b,
+        Err(e) => return error_json(env, &format!("bad body: {e}"), 400),
+    };
+    let (pubkey, prefix) = match case_prefix_assignment(&body.pubkey, &body.case_prefix) {
+        Ok(v) => v,
+        Err(msg) => return error_json(env, &msg, 400),
+    };
+
+    let db = relay_db(env)?;
+    let binds = [JsValue::from_str(&pubkey), JsValue::from_str(&prefix)];
+    let result = db
+        .prepare(ASSIGN_CASE_PREFIX_SQL)
+        .bind(&binds)?
+        .run()
+        .await?;
+    let changed = result
+        .meta()
+        .ok()
+        .flatten()
+        .and_then(|m| m.changes)
+        .unwrap_or(0);
+    if changed == 0 {
+        #[derive(Deserialize)]
+        struct Conflict {
+            pubkey: String,
+            case_prefix: String,
+        }
+        if let Some(c) = db
+            .prepare(CASE_PREFIX_CONFLICT_SQL)
+            .bind(&binds)?
+            .first::<Conflict>(None)
+            .await?
+        {
+            return json_response(
+                env,
+                &json!({
+                    "error": format!(
+                        "case_prefix {prefix:?} overlaps the prefix {:?} of agent {}",
+                        c.case_prefix, c.pubkey
+                    ),
+                    "conflicting_pubkey": c.pubkey,
+                    "conflicting_prefix": c.case_prefix,
+                }),
+                409,
+            );
+        }
+        return error_json(env, "no such agent", 404);
+    }
+    json_response(
+        env,
+        &json!({ "ok": true, "pubkey": pubkey, "case_prefix": prefix }),
+        200,
+    )
+}
+
+/// Validate an assignment: the canonical (lower-case) pubkey, and the prefix
+/// by [`nostr_bbs_core::governance::case_prefix_refusal`] (its overlap with
+/// other agents is checked by the conditional update itself).
+fn case_prefix_assignment(
+    pubkey: &str,
+    prefix: &str,
+) -> std::result::Result<(String, String), String> {
+    if pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid pubkey: must be 64 hex chars".into());
+    }
+    nostr_bbs_core::governance::case_prefix_refusal(prefix, &[])
+        .map_err(|e| format!("invalid case_prefix: {e}"))?;
+    Ok((pubkey.to_ascii_lowercase(), prefix.to_string()))
 }
 
 pub async fn handle_list_cases(
@@ -2077,5 +2209,147 @@ mod panel_binding_tests {
             params![AGENT, "a", "d", OPERATOR, 10_i64, 60_i64],
         )
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod case_prefix_tests {
+    //! ADR-2024 option 2: an admin assigns each registered agent a unique,
+    //! non-overlapping case-id prefix. The statements run against the relay's
+    //! own migrations (0002, 0019, 0020).
+    use super::{
+        case_prefix_assignment, ASSIGN_CASE_PREFIX_SQL, CASE_PREFIX_CONFLICT_SQL,
+        REGISTER_AGENT_SQL,
+    };
+    use rusqlite::{params, Connection, OptionalExtension};
+
+    const VISIONCLAW: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const OTHER: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+    const ADMIN: &str = "cc00000000000000000000000000000000000000000000000000000000000003";
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        for file in [
+            include_str!("../../nostr-bbs-relay-worker/migrations/0002_governance.sql"),
+            include_str!("../../nostr-bbs-relay-worker/migrations/0019_agent_panel_binding.sql"),
+            include_str!("../../nostr-bbs-relay-worker/migrations/0020_agent_case_prefix.sql"),
+        ] {
+            conn.execute_batch(file).unwrap();
+        }
+        for pk in [VISIONCLAW, OTHER] {
+            conn.execute(
+                REGISTER_AGENT_SQL,
+                params![pk, pk, "d", ADMIN, 1_i64, 60_i64],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// The handler's statements: `Ok(())` is `200`, `Err(Some(prefix))` is
+    /// `409` naming the other prefix, `Err(None)` is `404`.
+    fn assign(conn: &Connection, pubkey: &str, prefix: &str) -> Result<(), Option<String>> {
+        let (pubkey, prefix) = case_prefix_assignment(pubkey, prefix).expect("valid input");
+        if conn
+            .execute(ASSIGN_CASE_PREFIX_SQL, params![pubkey, prefix])
+            .unwrap()
+            == 1
+        {
+            return Ok(());
+        }
+        Err(conn
+            .query_row(CASE_PREFIX_CONFLICT_SQL, params![pubkey, prefix], |r| {
+                r.get::<_, String>(1)
+            })
+            .optional()
+            .unwrap())
+    }
+
+    fn prefix_of(conn: &Connection, pubkey: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT case_prefix FROM agent_registry WHERE pubkey = ?1",
+            [pubkey],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn visionclaws_prefix_is_assigned_and_can_be_reassigned_to_it() {
+        let conn = db();
+        assert_eq!(assign(&conn, VISIONCLAW, "vc-"), Ok(()));
+        assert_eq!(prefix_of(&conn, VISIONCLAW).as_deref(), Some("vc-"));
+        // Its own prefix does not conflict with itself; it may change it.
+        assert_eq!(assign(&conn, &VISIONCLAW.to_uppercase(), "vc-"), Ok(()));
+        assert_eq!(assign(&conn, VISIONCLAW, "vc-elev-"), Ok(()));
+        assert_eq!(prefix_of(&conn, VISIONCLAW).as_deref(), Some("vc-elev-"));
+    }
+
+    #[test]
+    fn overlapping_prefixes_are_refused_at_assignment() {
+        let conn = db();
+        assign(&conn, VISIONCLAW, "vc-").unwrap();
+        for overlapping in ["vc-", "vc", "v", "vc-elev-"] {
+            assert_eq!(
+                assign(&conn, OTHER, overlapping),
+                Err(Some("vc-".to_string())),
+                "{overlapping}"
+            );
+        }
+        assert_eq!(prefix_of(&conn, OTHER), None, "nothing was stored");
+        assert_eq!(assign(&conn, OTHER, "jj-"), Ok(()));
+    }
+
+    /// Two admins assigning overlapping prefixes to two agents at once: D1
+    /// runs one statement at a time, so the second sees the first.
+    #[test]
+    fn of_two_concurrent_overlapping_assignments_only_the_first_lands() {
+        let conn = db();
+        let a = conn
+            .execute(ASSIGN_CASE_PREFIX_SQL, params![VISIONCLAW, "vc-"])
+            .unwrap();
+        let b = conn
+            .execute(ASSIGN_CASE_PREFIX_SQL, params![OTHER, "vc-e"])
+            .unwrap();
+        assert_eq!((a, b), (1, 0));
+    }
+
+    #[test]
+    fn an_unknown_agent_is_not_found() {
+        let conn = db();
+        let unknown = "dd00000000000000000000000000000000000000000000000000000000000004";
+        assert_eq!(assign(&conn, unknown, "zz-"), Err(None));
+    }
+
+    #[test]
+    fn malformed_input_is_refused_before_the_database() {
+        for (pk, prefix) in [
+            ("abc", "vc-"),
+            (VISIONCLAW, ""),
+            (VISIONCLAW, "VC-"),
+            (VISIONCLAW, "vc -"),
+            (VISIONCLAW, "kanban-approval:"),
+            (VISIONCLAW, "kan"),
+        ] {
+            assert!(case_prefix_assignment(pk, prefix).is_err(), "{pk} {prefix}");
+        }
+        assert_eq!(
+            case_prefix_assignment(&VISIONCLAW.to_uppercase(), "vc-"),
+            Ok((VISIONCLAW.to_string(), "vc-".to_string()))
+        );
+    }
+
+    /// Re-registering an agent keeps its prefix (the register upsert names
+    /// no column added after migration 0002).
+    #[test]
+    fn re_registration_keeps_the_prefix() {
+        let conn = db();
+        assign(&conn, VISIONCLAW, "vc-").unwrap();
+        conn.execute(
+            REGISTER_AGENT_SQL,
+            params![VISIONCLAW, "renamed", "d", ADMIN, 2_i64, 60_i64],
+        )
+        .unwrap();
+        assert_eq!(prefix_of(&conn, VISIONCLAW).as_deref(), Some("vc-"));
     }
 }

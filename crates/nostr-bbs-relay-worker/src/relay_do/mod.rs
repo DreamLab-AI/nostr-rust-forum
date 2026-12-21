@@ -18,6 +18,7 @@
 //! - `broadcast` -- Event broadcasting, NIP-16 treatment, wire protocol, rate limiting
 //! - `nip_handlers` -- NIP-01/09/42/45 protocol handlers, event storage, whitelist
 //! - `panel_binding` -- ADR-2024 operator-bound escalation panels (`GOVERNANCE_PANEL_BINDING`)
+//! - `case_namespace` -- per-agent case-id prefixes for kind-31402 (`GOVERNANCE_CASE_NAMESPACE`)
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
 //! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
 //! - `post_rules` -- the SQL tag readers `SECTION-STATS` builds its statements from
@@ -27,6 +28,7 @@ pub(crate) mod appeal_gate;
 mod broadcast;
 mod calendar_projection;
 pub(crate) mod case_holding;
+pub(crate) mod case_namespace;
 pub(crate) mod decision_binding;
 pub(crate) mod decision_gate;
 mod filter;
@@ -56,6 +58,9 @@ mod visitors;
 mod writes_closed;
 
 use crate::auth::AdminCache;
+pub(crate) use case_namespace::{
+    case_namespace_mode_var, AGENT_CASE_PREFIX_ALTER_SQL, GOVERNANCE_CASE_NAMESPACE_VAR,
+};
 pub(crate) use mod_cache::ModCache;
 #[cfg(test)]
 pub(crate) use nip_handlers::CASE_UPSERT_SQL;

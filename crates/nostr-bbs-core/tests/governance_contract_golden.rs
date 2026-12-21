@@ -1119,6 +1119,171 @@ fn appeal_vectors() -> Value {
     json!({ "rule": APPEAL_RULE, "decision": decision, "vectors": vectors })
 }
 
+/// File name of the per-agent namespace vectors in the contract directory.
+const AGENT_NAMESPACE_FILE: &str = "request-agent-namespace-vectors.json";
+
+/// The rule the per-agent namespace vectors pin, repeated in the contract README.
+const AGENT_NAMESPACE_RULE: &str = "An admin assigns each registered agent a case-id prefix: non-empty, at most 32 characters of a-z, 0-9, '-', '_', '.' and ':', not overlapping the kanban namespace \"kanban-approval:\" and not overlapping (equal to, a prefix of, or prefixed by) another agent's prefix. A 31402 that is not a kanban approval request and not an appeal opens or re-posts only a case whose d starts with its author's prefix, compared byte for byte. Under the relay's enforce phase (NIP-11 nostr_bbs.case_namespace.mode) a request outside its author's prefix is refused before storage with \"blocked: case_id_outside_agent_namespace\", and a request from an agent with no prefix with \"blocked: agent_case_prefix_unassigned\"; under warn (the default) both are admitted as before and logged. Kanban approval requests keep their own namespace rule (request-namespace-vectors.json) and appeals open no case, so neither is checked. Existing cases keep their creator.";
+
+/// The secret of a second registered agent, with the prefix `jj-`.
+const SECOND_AGENT_SECRET: [u8; 32] = [0x66; 32];
+
+/// The per-agent namespace vectors: a request, its author's assigned prefix,
+/// and the relay's answer under `enforce` ([`AGENT_NAMESPACE_RULE`]); then the
+/// prefix assignment rule.
+fn agent_namespace_vectors() -> Value {
+    let request = |secret: [u8; 32], d: &str| {
+        signed(
+            secret,
+            governance::KIND_ACTION_REQUEST,
+            NOW + 40,
+            vec![tag(&["d", d])],
+            canonical_json_string(&json!({ "fields": {} })),
+        )
+    };
+    let kanban = signed(
+        MEMBER_SECRET,
+        governance::KIND_ACTION_REQUEST,
+        NOW + 40,
+        vec![
+            tag(&["d", "kanban-approval:golden-0002"]),
+            tag(&["k", "30302"]),
+            tag(&["card_d", "golden-card"]),
+            tag(&["target_col", "done"]),
+        ],
+        canonical_json_string(&json!({ "fields": { "card_d": "golden-card" } })),
+    );
+    let decision_id = "0".repeat(64);
+    let appeal = signed(
+        PEER_SECRET,
+        governance::KIND_ACTION_REQUEST,
+        NOW + 40,
+        vec![
+            tag(&["d", "golden-appeal-1"]),
+            tag(&["case", "vc-elev-golden-example"]),
+            tag(&["e", &decision_id, "", "appeal"]),
+        ],
+        canonical_json_string(&json!({ "fields": { "grounds": "Misread." } })),
+    );
+    type Case<'a> = (&'a str, &'a str, Option<&'a str>, NostrEvent);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "visionclaw-elevation-id",
+            "registered-agent",
+            Some("vc-"),
+            request(AGENT_SECRET, "vc-elev-golden-example"),
+        ),
+        (
+            "visionclaw-decision-elevation-id",
+            "registered-agent",
+            Some("vc-"),
+            request(AGENT_SECRET, "vc-decelev-golden-example"),
+        ),
+        (
+            "visionclaw-re-proposal-id",
+            "registered-agent",
+            Some("vc-"),
+            request(AGENT_SECRET, "vc-elev-golden-example--2"),
+        ),
+        (
+            "member-kanban-request-is-not-checked",
+            "member",
+            None,
+            kanban,
+        ),
+        ("appeal-is-not-checked", "registered-agent", None, appeal),
+        (
+            "second-agent-uses-visionclaws-id",
+            "registered-agent",
+            Some("jj-"),
+            request(SECOND_AGENT_SECRET, "vc-elev-golden-example"),
+        ),
+        (
+            "differently-cased-id-is-outside-the-prefix",
+            "registered-agent",
+            Some("vc-"),
+            request(AGENT_SECRET, "VC-elev-golden-example"),
+        ),
+        (
+            "agent-with-no-prefix-assigned",
+            "registered-agent",
+            None,
+            request(PEER_SECRET, "vc-elev-golden-example"),
+        ),
+    ];
+    let vectors: Vec<Value> = cases
+        .into_iter()
+        .map(|(name, author, prefix, request)| {
+            let refusal = governance::agent_namespace_refusal(&request, prefix);
+            json!({
+                "name": name,
+                "author": author,
+                "author_case_prefix": prefix,
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "request": request,
+            })
+        })
+        .collect();
+    let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
+    assert_eq!(
+        admitted,
+        [true, true, true, true, true, false, false, false],
+        "five admitted requests, then the negative vectors"
+    );
+
+    let prefixes: Vec<(&str, &str, Vec<&str>)> = vec![
+        ("visionclaw-prefix", "vc-", vec!["jj-"]),
+        ("urn-prefix", "urn:agentbox:", vec!["vc-"]),
+        ("empty", "", vec![]),
+        ("too-long", "abcdefghijklmnopqrstuvwxyz0123456", vec![]),
+        ("upper-case", "VC-", vec![]),
+        ("space", "vc -", vec![]),
+        ("kanban-namespace", "kanban-approval:", vec![]),
+        ("prefix-of-the-kanban-namespace", "kanban", vec![]),
+        ("equal-to-another-agents", "vc-", vec!["vc-"]),
+        ("prefix-of-another-agents", "vc", vec!["vc-"]),
+        ("prefixed-by-another-agents", "vc-elev-", vec!["vc-"]),
+    ];
+    let prefix_vectors: Vec<Value> = prefixes
+        .into_iter()
+        .map(|(name, prefix, others)| {
+            let refusal = governance::case_prefix_refusal(prefix, &others)
+                .err()
+                .map(|e| e.to_string());
+            json!({
+                "name": name,
+                "prefix": prefix,
+                "other_agents_prefixes": others,
+                "assignable": refusal.is_none(),
+                "refusal": refusal,
+            })
+        })
+        .collect();
+    let assignable: Vec<bool> = prefix_vectors
+        .iter()
+        .map(|v| v["assignable"] == true)
+        .collect();
+    assert_eq!(
+        assignable,
+        [true, true, false, false, false, false, false, false, false, false, false],
+        "two assignable prefixes, then the refused ones"
+    );
+    assert_eq!(
+        governance::CASE_ID_OUTSIDE_AGENT_NAMESPACE,
+        "blocked: case_id_outside_agent_namespace"
+    );
+    assert_eq!(
+        governance::AGENT_CASE_PREFIX_UNASSIGNED,
+        "blocked: agent_case_prefix_unassigned"
+    );
+    json!({
+        "rule": AGENT_NAMESPACE_RULE,
+        "vectors": vectors,
+        "prefix_assignment": prefix_vectors,
+    })
+}
+
 const CONTENT_ORDER_FILE: &str = "content-key-order-vectors.json";
 
 /// The rule, repeated in `manifest.json` and in the contract README.
@@ -1374,6 +1539,10 @@ fn governance_golden_files_match_the_crate() {
     expected.push((SUPERSESSION_FILE.into(), render(&supersession_vectors())));
     expected.push((FIRST_ORDER_FILE.into(), render(&first_order_vectors())));
     expected.push((APPEAL_FILE.into(), render(&appeal_vectors())));
+    expected.push((
+        AGENT_NAMESPACE_FILE.into(),
+        render(&agent_namespace_vectors()),
+    ));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

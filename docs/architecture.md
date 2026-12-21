@@ -418,7 +418,7 @@ The governance dashboard at `/governance` uses these components:
 
 ### Governance REST API (auth-worker)
 
-Nine NIP-98-gated endpoints for programmatic access to governance data:
+Ten NIP-98-gated endpoints for programmatic access to governance data (the table omits the decisions, receipts and reviewers routes listed in the module header of `governance_api.rs`):
 
 | Method | Path | Gate | Purpose |
 |--------|------|------|---------|
@@ -426,6 +426,7 @@ Nine NIP-98-gated endpoints for programmatic access to governance data:
 | POST | `/api/governance/agents/provision` | admin | Atomic `whitelist` + `agent_registry` provisioning in one D1 `batch()` (ADR-097) |
 | POST | `/api/governance/agents/register` | admin | Register an agent pubkey |
 | POST | `/api/governance/agents/revoke` | admin | Deactivate an agent |
+| POST | `/api/governance/agents/case-prefix` | admin | Assign an agent its unique case-id prefix (`{pubkey, case_prefix}`; ADR-2024 option 2; `409` on overlap with another agent's) |
 | GET | `/api/governance/cases` | any authenticated | List broker cases (optional `?state=` filter) |
 | GET | `/api/governance/cases/:id` | any authenticated | Get a single broker case with details |
 | POST | `/api/governance/roles/grant` | admin | Grant a broker role to a pubkey |

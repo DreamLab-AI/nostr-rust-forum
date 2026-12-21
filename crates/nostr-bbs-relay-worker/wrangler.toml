@@ -122,6 +122,21 @@ ESCALATION_DEFAULT_POSTURE = "escalate_to_human"
 # and the operator's panel is published and bound.
 GOVERNANCE_PANEL_BINDING = "warn"
 
+# Per-agent case-id namespace (ADR-2024 option 2). An admin assigns each
+# registered agent a unique case-id prefix (agent_registry.case_prefix,
+# migration 0020; auth worker POST /api/governance/agents/case-prefix), and a
+# non-kanban 31402 opens only a case id inside its author's prefix.
+#   "warn"    (default; also for unset or unrecognised) — a request outside its
+#             author's prefix, or from an agent with none, is admitted as
+#             before and logged ("case namespace (warn): would refuse ..."); the
+#             cases are listed by GET /api/admin/governance/unregistered-cases.
+#   "enforce" — such a request is refused before storage
+#             (blocked: case_id_outside_agent_namespace,
+#             blocked: agent_case_prefix_unassigned).
+# Assign every publishing agent's prefix (VisionClaw's panel key: "vc-") and
+# read the warn log and the admin route before switching to "enforce".
+GOVERNANCE_CASE_NAMESPACE = "warn"
+
 # Calibration sampling (FR6.3 / ADR-2011). CALIBRATION_SELECTION_KEY is
 # deliberately NOT declared here as a plaintext var: it is a SECRET, set with
 #

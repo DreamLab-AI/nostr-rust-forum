@@ -1477,6 +1477,17 @@ impl NostrRelayDO {
             return;
         }
 
+        // ADR-2024 option 2: a non-kanban 31402 (not an appeal) opens or
+        // re-posts only a case id inside the prefix an admin assigned to its
+        // author's registry row. `GOVERNANCE_CASE_NAMESPACE=warn` (default)
+        // admits and logs a request outside it; `enforce` refuses it here,
+        // before storage, with `blocked: case_id_outside_agent_namespace` or
+        // `blocked: agent_case_prefix_unassigned`. See `case_namespace`.
+        if let Some(reason) = self.case_namespace_refusal(&event).await {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
+
         // P1-6 + FR6.2: kind-31403 ActionResponse is admin-only, EXCEPT for a
         // `reviewer`-role pubkey deciding a case an admin explicitly delegated
         // to it. That exception is what lets a junior reviewer do substantive

@@ -11,7 +11,22 @@
 //!
 //! `GET /api/admin/governance/unregistered-cases` (NIP-98, admin only) lists
 //! them. It changes nothing: what to do with each case is the operator's
-//! decision (runbook `docs/runbooks/governance-case-squats.md`).
+//! decision (runbook `docs/runbooks/governance-case-ownership.md`).
+//!
+//! The same route reports the per-agent case-id namespace (ADR-2024 option 2,
+//! `relay_do::case_namespace`) under `namespace`:
+//!
+//! - `mode`: the `GOVERNANCE_CASE_NAMESPACE` phase the relay runs.
+//! - `outsideCreatorPrefix`: cases outside the kanban namespace opened by an
+//!   active registered agent whose id is not inside that agent's prefix, or
+//!   whose agent has no prefix (`reason`: `outside` or `unassigned`). These are
+//!   the cases the `warn` phase admitted with a warning (and any opened before
+//!   the prefix was assigned); under `enforce` no new one appears.
+//! - `squatted`: cases whose id falls inside an agent's assigned prefix but
+//!   whose creator is a different key. A case opened before enforcement keeps
+//!   its creator; this list is how an operator finds them.
+//! - `counts`: the size of each list, uncapped. The warnings are counted from
+//!   the stored rows rather than a counter, so the count survives isolates.
 
 use nostr_bbs_core::d1_helpers::{js_f64, js_str};
 use serde_json::json;
@@ -36,6 +51,49 @@ pub(crate) const UNREGISTERED_CASES_SQL: &str = "SELECT c.id, c.category, c.stat
      ORDER BY c.created_at, c.id \
      LIMIT ?2";
 
+/// Cases outside the kanban namespace, opened by an active registered agent,
+/// whose id is not inside that agent's case-id prefix (`reason` `outside`) or
+/// whose agent has no prefix (`unassigned`). Binds `?1` the kanban namespace
+/// prefix, `?2` the row limit. Byte-prefix comparisons throughout, as the
+/// relay's rule makes them.
+pub(crate) const OUTSIDE_CREATOR_PREFIX_SQL: &str = "SELECT c.id, c.state, c.created_by, \
+     c.nostr_event_id, c.created_at, a.case_prefix, \
+     CASE WHEN a.case_prefix IS NULL OR a.case_prefix = '' THEN 'unassigned' ELSE 'outside' END AS reason \
+     FROM broker_cases c JOIN agent_registry a ON a.pubkey = c.created_by AND a.active = 1 \
+     WHERE substr(c.id, 1, length(?1)) <> ?1 \
+       AND (a.case_prefix IS NULL OR a.case_prefix = '' \
+            OR substr(c.id, 1, length(a.case_prefix)) <> a.case_prefix) \
+     ORDER BY c.created_at, c.id \
+     LIMIT ?2";
+
+/// Cases whose id falls inside an agent's assigned prefix but whose creator
+/// is a different key (the prefix's agent need not be active: the prefix is
+/// still its). Binds `?1` the row limit.
+pub(crate) const SQUATTED_CASES_SQL: &str = "SELECT c.id, c.state, c.created_by, \
+     c.nostr_event_id, c.created_at, o.pubkey AS prefix_owner, o.case_prefix \
+     FROM broker_cases c JOIN agent_registry o \
+       ON o.case_prefix IS NOT NULL AND o.case_prefix <> '' \
+      AND substr(c.id, 1, length(o.case_prefix)) = o.case_prefix \
+     WHERE lower(c.created_by) <> lower(o.pubkey) \
+     ORDER BY c.created_at, c.id \
+     LIMIT ?1";
+
+/// The uncapped size of each namespace list. Binds `?1` the kanban prefix.
+pub(crate) const NAMESPACE_COUNTS_SQL: &str = "SELECT \
+     (SELECT count(*) FROM broker_cases c JOIN agent_registry a \
+        ON a.pubkey = c.created_by AND a.active = 1 \
+      WHERE substr(c.id, 1, length(?1)) <> ?1 \
+        AND (a.case_prefix IS NULL OR a.case_prefix = '')) AS unassigned, \
+     (SELECT count(*) FROM broker_cases c JOIN agent_registry a \
+        ON a.pubkey = c.created_by AND a.active = 1 \
+      WHERE substr(c.id, 1, length(?1)) <> ?1 \
+        AND a.case_prefix IS NOT NULL AND a.case_prefix <> '' \
+        AND substr(c.id, 1, length(a.case_prefix)) <> a.case_prefix) AS outside, \
+     (SELECT count(*) FROM broker_cases c JOIN agent_registry o \
+        ON o.case_prefix IS NOT NULL AND o.case_prefix <> '' \
+       AND substr(c.id, 1, length(o.case_prefix)) = o.case_prefix \
+      WHERE lower(c.created_by) <> lower(o.pubkey)) AS squatted";
+
 /// Default and maximum number of rows one request returns.
 pub(crate) const DEFAULT_LIMIT: u32 = 200;
 pub(crate) const MAX_LIMIT: u32 = 1000;
@@ -57,6 +115,35 @@ struct Row {
     created_at: f64,
     title: String,
     registry: String,
+}
+
+#[derive(serde::Deserialize)]
+struct OutsideRow {
+    id: String,
+    state: String,
+    created_by: String,
+    nostr_event_id: Option<String>,
+    created_at: f64,
+    case_prefix: Option<String>,
+    reason: String,
+}
+
+#[derive(serde::Deserialize)]
+struct SquattedRow {
+    id: String,
+    state: String,
+    created_by: String,
+    nostr_event_id: Option<String>,
+    created_at: f64,
+    prefix_owner: String,
+    case_prefix: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CountsRow {
+    unassigned: f64,
+    outside: f64,
+    squatted: f64,
 }
 
 /// `GET /api/admin/governance/unregistered-cases?limit=200`
@@ -100,9 +187,66 @@ pub async fn handle_list(req: &Request, env: &Env) -> Result<Response> {
         })
         .collect();
     let truncated = cases.len() as u32 >= limit;
+
+    let kanban = js_str(nostr_bbs_core::KANBAN_APPROVAL_D_PREFIX);
+    let outside: Vec<OutsideRow> = db
+        .prepare(OUTSIDE_CREATOR_PREFIX_SQL)
+        .bind(&[kanban.clone(), js_f64(f64::from(limit))])?
+        .all()
+        .await?
+        .results()?;
+    let squatted: Vec<SquattedRow> = db
+        .prepare(SQUATTED_CASES_SQL)
+        .bind(&[js_f64(f64::from(limit))])?
+        .all()
+        .await?
+        .results()?;
+    let counts = db
+        .prepare(NAMESPACE_COUNTS_SQL)
+        .bind(&[kanban])?
+        .first::<CountsRow>(None)
+        .await?;
+    let mode = crate::relay_do::case_namespace_mode_var(
+        env.var(crate::relay_do::GOVERNANCE_CASE_NAMESPACE_VAR)
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref(),
+    );
+    let namespace = json!({
+        "mode": mode.as_str(),
+        "outsideCreatorPrefix": outside.iter().map(|r| json!({
+            "id": r.id,
+            "state": r.state,
+            "createdBy": r.created_by,
+            "requestEventId": r.nostr_event_id,
+            "createdAt": r.created_at as u64,
+            "creatorPrefix": r.case_prefix,
+            "reason": r.reason,
+        })).collect::<Vec<_>>(),
+        "squatted": squatted.iter().map(|r| json!({
+            "id": r.id,
+            "state": r.state,
+            "createdBy": r.created_by,
+            "requestEventId": r.nostr_event_id,
+            "createdAt": r.created_at as u64,
+            "prefixOwner": r.prefix_owner,
+            "prefix": r.case_prefix,
+        })).collect::<Vec<_>>(),
+        "counts": counts.map(|c| json!({
+            "unassigned": c.unassigned as u64,
+            "outside": c.outside as u64,
+            "squatted": c.squatted as u64,
+        })),
+        "truncated": outside.len() as u32 >= limit || squatted.len() as u32 >= limit,
+    });
     json_response(
         env,
-        &json!({ "cases": cases, "limit": limit, "truncated": truncated }),
+        &json!({
+            "cases": cases,
+            "limit": limit,
+            "truncated": truncated,
+            "namespace": namespace,
+        }),
         200,
     )
 }
@@ -191,11 +335,119 @@ mod tests {
     }
 
     #[test]
-    fn the_query_only_reads() {
-        let sql = UNREGISTERED_CASES_SQL.trim_start().to_ascii_uppercase();
-        assert!(sql.starts_with("SELECT"));
-        for verb in ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER"] {
-            assert!(!sql.contains(verb), "{verb}");
+    fn the_queries_only_read() {
+        for sql in [
+            UNREGISTERED_CASES_SQL,
+            OUTSIDE_CREATOR_PREFIX_SQL,
+            SQUATTED_CASES_SQL,
+            NAMESPACE_COUNTS_SQL,
+        ] {
+            let sql = sql.trim_start().to_ascii_uppercase();
+            assert!(sql.starts_with("SELECT"));
+            for verb in ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER"] {
+                assert!(!sql.contains(verb), "{verb}");
+            }
         }
+    }
+
+    /// The registry with the prefix column, VisionClaw (`vc-`), a second
+    /// agent (`jj-`) and an agent with no prefix.
+    fn namespace_db() -> Connection {
+        let conn = db();
+        conn.execute(crate::relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL, [])
+            .unwrap();
+        conn.execute(crate::relay_do::AGENT_CASE_PREFIX_ALTER_SQL, [])
+            .unwrap();
+        for (pk, prefix) in [
+            ("visionclaw", Some("vc-")),
+            ("jj", Some("jj-")),
+            (AGENT, None),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO agent_registry \
+                 (pubkey, name, registered_by, registered_at, active, case_prefix) \
+                 VALUES (?1, ?1, 'admin', 1, 1, ?2)",
+                rusqlite::params![pk, prefix],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn outside(conn: &Connection) -> Vec<(String, String)> {
+        let mut st = conn.prepare(OUTSIDE_CREATOR_PREFIX_SQL).unwrap();
+        st.query_map(
+            rusqlite::params![nostr_bbs_core::KANBAN_APPROVAL_D_PREFIX, DEFAULT_LIMIT],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(6)?)),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn squatted(conn: &Connection) -> Vec<(String, String, String)> {
+        let mut st = conn.prepare(SQUATTED_CASES_SQL).unwrap();
+        st.query_map(rusqlite::params![DEFAULT_LIMIT], |r| {
+            Ok((r.get(0)?, r.get(2)?, r.get(5)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn counts(conn: &Connection) -> (i64, i64, i64) {
+        conn.query_row(
+            NAMESPACE_COUNTS_SQL,
+            [nostr_bbs_core::KANBAN_APPROVAL_D_PREFIX],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lists_cases_outside_their_creators_prefix_and_counts_them() {
+        let conn = namespace_db();
+        seed_case(&conn, "vc-elev-own", "open", "visionclaw", None);
+        seed_case(&conn, "vc-elev-taken", "open", "jj", None);
+        seed_case(&conn, "jj-own", "open", "jj", None);
+        seed_case(&conn, "urn:x", "open", AGENT, None);
+        seed_case(&conn, "kanban-approval:abc", "open", MEMBER, None);
+        seed_case(&conn, "vc-elev-by-member", "open", MEMBER, None);
+        assert_eq!(
+            outside(&conn),
+            vec![
+                ("urn:x".to_string(), "unassigned".to_string()),
+                ("vc-elev-taken".to_string(), "outside".to_string()),
+            ]
+        );
+        assert_eq!(counts(&conn), (1, 1, 2));
+    }
+
+    /// A case whose id falls inside an agent's prefix but whose creator is a
+    /// different key: an agent's or a member's, active or not, and whatever
+    /// its state. The prefix holder's own cases are not listed.
+    #[test]
+    fn lists_cases_inside_an_agents_prefix_opened_by_another_key() {
+        let conn = namespace_db();
+        seed_case(&conn, "vc-elev-own", "open", "visionclaw", None);
+        seed_case(&conn, "vc-elev-taken", "approved", "jj", None);
+        seed_case(&conn, "vc-decelev-by-member", "open", MEMBER, None);
+        seed_case(&conn, "vc-elev-retired", "open", RETIRED, None);
+        seed_case(&conn, "VC-elev-cased", "open", "jj", None);
+        let rows = squatted(&conn);
+        let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["vc-decelev-by-member", "vc-elev-retired", "vc-elev-taken"]
+        );
+        assert!(rows.iter().all(|r| r.2 == "visionclaw"));
+        // A case is not hidden from the unregistered list by the prefix one.
+        assert_eq!(
+            listed(&conn, DEFAULT_LIMIT)
+                .into_iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>(),
+            ["vc-decelev-by-member", "vc-elev-retired"]
+        );
     }
 }

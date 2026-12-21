@@ -1739,6 +1739,12 @@ async fn ensure_schema(env: &Env, flags: SchemaFlags) -> Vec<String> {
     // recorded its stamp, so the column was never added.
     failed.extend(add_columns(&db, &[relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL], false).await);
 
+    // --- ADR-2024 option 2: the per-agent case-id prefix (migration 0020;
+    // same rule). Read by the kind-31402 namespace gate, which
+    // `GOVERNANCE_CASE_NAMESPACE=warn` (default) only logs. After
+    // `create_stmts` for the same reason as the panel binding above.
+    failed.extend(add_columns(&db, &[relay_do::AGENT_CASE_PREFIX_ALTER_SQL], false).await);
+
     // DDD §6 invariant 7 — probe blinding, and the tag writer that keeps
     // `event_tags.created_at` for paged reads. Ordered, so run as its own
     // sequence rather than folded into the unordered `create_stmts` above, and

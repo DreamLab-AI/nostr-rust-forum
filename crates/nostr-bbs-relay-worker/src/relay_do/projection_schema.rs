@@ -116,6 +116,24 @@ pub(crate) const BROKER_ROLES: ProjectionTable = ProjectionTable {
     columns: &["pubkey", "role", "granted_by", "granted_at"],
 };
 
+/// The agent registry: the kind-31402 registry gate and the per-agent
+/// namespace gate (`case_prefix`) read it before storage, and the bound
+/// escalation panel (`panel_address`) is read when a request is projected.
+pub(crate) const AGENT_REGISTRY: ProjectionTable = ProjectionTable {
+    table: "agent_registry",
+    columns: &[
+        "pubkey",
+        "name",
+        "description",
+        "registered_by",
+        "registered_at",
+        "rate_limit_per_min",
+        "active",
+        "panel_address",
+        "case_prefix",
+    ],
+};
+
 pub(crate) const REPORTS: ProjectionTable = ProjectionTable {
     table: "reports",
     columns: &[
@@ -171,12 +189,13 @@ pub(crate) const CHANNEL_CREATORS: ProjectionTable = ProjectionTable {
 };
 
 /// Every probed table, in the order of the per-isolate confirmation bits.
-pub(crate) const ALL: [&ProjectionTable; 9] = [
+pub(crate) const ALL: [&ProjectionTable; 10] = [
     &BROKER_CASES,
     &BROKER_DECISIONS,
     &GOVERNANCE_RECEIPTS,
     &CASE_DELEGATIONS,
     &BROKER_ROLES,
+    &AGENT_REGISTRY,
     &REPORTS,
     &MODERATION_ACTIONS,
     &PROFILES,
@@ -185,13 +204,15 @@ pub(crate) const ALL: [&ProjectionTable; 9] = [
 
 /// Governance requests and decisions: the case upsert and read-back, appeals, the 31403
 /// admission gates (reviewer role, delegation, request binding, rationale tier), the decision
-/// and supersession projections and their receipts.
+/// and supersession projections and their receipts, and the 31402 registry, namespace and
+/// panel-binding reads of `agent_registry`.
 const GOVERNANCE: &[&ProjectionTable] = &[
     &BROKER_CASES,
     &BROKER_DECISIONS,
     &GOVERNANCE_RECEIPTS,
     &CASE_DELEGATIONS,
     &BROKER_ROLES,
+    &AGENT_REGISTRY,
 ];
 
 /// The tables an event of `kind` is projected into after storage (or read through before it).

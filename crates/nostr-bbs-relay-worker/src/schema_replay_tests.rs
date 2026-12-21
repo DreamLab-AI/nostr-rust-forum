@@ -31,7 +31,7 @@ use super::{
     PROBE_BLIND_STMTS, PUBKEY_ALIASES_UPGRADE_STMTS, SCHEMA_STAMP_WRITE_SQL,
 };
 use crate::relay_do::{
-    AGENT_PANEL_ADDRESS_ALTER_SQL, KANBAN_MOVE_APPROVALS_CREATE_SQL,
+    AGENT_CASE_PREFIX_ALTER_SQL, AGENT_PANEL_ADDRESS_ALTER_SQL, KANBAN_MOVE_APPROVALS_CREATE_SQL,
     KANBAN_MOVE_APPROVALS_INDEX_SQL,
 };
 use nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL;
@@ -101,6 +101,7 @@ fn replay(flags: SchemaFlags, aliases_need_upgrade: bool) -> Vec<(Role, &'static
     v.extend(ENSURE_ALTER_STMTS.iter().map(|s| (Role::AddColumn, *s)));
     v.extend(ENSURE_CREATE_STMTS.iter().map(|s| (Role::Create, *s)));
     v.push((Role::AddColumn, AGENT_PANEL_ADDRESS_ALTER_SQL));
+    v.push((Role::AddColumn, AGENT_CASE_PREFIX_ALTER_SQL));
     v.push((Role::AddColumnTableMayBeAbsent, EVENT_TAGS_TIME_COLUMN_SQL));
     v.extend(PROBE_BLIND_STMTS.iter().map(|s| (Role::Ignored, *s)));
     v.extend(PAGING_INDEX_STMTS.iter().map(|s| (Role::Ignored, *s)));
@@ -308,6 +309,10 @@ const APPLY_ONCE: &[(&str, &str)] = &[
     (
         "0019_agent_panel_binding.sql",
         "bare ADD COLUMN agent_registry.panel_address; ensure_schema issues the same ALTER and ignores the duplicate",
+    ),
+    (
+        "0020_agent_case_prefix.sql",
+        "bare ADD COLUMN agent_registry.case_prefix; ensure_schema issues the same ALTER and ignores the duplicate",
     ),
 ];
 

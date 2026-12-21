@@ -79,6 +79,22 @@ pub(crate) fn panel_binding_block(raw_mode: Option<&str>) -> serde_json::Value {
     })
 }
 
+/// The per-agent case-id namespace mode as the relay runs it
+/// (`GOVERNANCE_CASE_NAMESPACE`, parsed by the same
+/// [`crate::relay_do::case_namespace_mode_var`]), with the reasons a publisher
+/// is refused under `enforce`. An agent reads it to know whether a request
+/// outside its assigned prefix (or from an agent with none) will be refused or
+/// only logged.
+pub(crate) fn case_namespace_block(raw_mode: Option<&str>) -> serde_json::Value {
+    json!({
+        "mode": crate::relay_do::case_namespace_mode_var(raw_mode).as_str(),
+        "refusals": [
+            nostr_bbs_core::governance::CASE_ID_OUTSIDE_AGENT_NAMESPACE,
+            nostr_bbs_core::governance::AGENT_CASE_PREFIX_UNASSIGNED,
+        ],
+    })
+}
+
 /// One NIP-11 retention rule: a set of event kinds and how long they are kept.
 ///
 /// This is the SINGLE SOURCE OF TRUTH shared by the advertised NIP-11
@@ -314,6 +330,15 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
                     .map(|v| v.to_string())
                     .as_deref(),
             ),
+            // ADR-2024 option 2: whether a 31402 outside its author's
+            // case-id prefix is refused (`enforce`) or only logged (`warn`).
+            // See `case_namespace_block`.
+            "case_namespace": case_namespace_block(
+                env.var(crate::relay_do::GOVERNANCE_CASE_NAMESPACE_VAR)
+                    .ok()
+                    .map(|v| v.to_string())
+                    .as_deref(),
+            ),
         },
     });
 
@@ -400,6 +425,25 @@ mod tests {
         assert_eq!(
             block["rationale_tiers"],
             serde_json::json!(["high", "critical"])
+        );
+    }
+
+    /// ADR-2024 option 2: an agent reads whether the relay refuses a request
+    /// outside its case-id prefix from this block, so it must publish the
+    /// mode the relay runs, parsed by the same function.
+    #[test]
+    fn case_namespace_block_publishes_the_mode_the_relay_runs() {
+        assert_eq!(case_namespace_block(None)["mode"], "warn");
+        assert_eq!(case_namespace_block(Some(""))["mode"], "warn");
+        assert_eq!(case_namespace_block(Some("warn"))["mode"], "warn");
+        assert_eq!(case_namespace_block(Some(" Enforce "))["mode"], "enforce");
+        assert_eq!(case_namespace_block(Some("bogus"))["mode"], "warn");
+        assert_eq!(
+            case_namespace_block(Some("enforce"))["refusals"],
+            serde_json::json!([
+                "blocked: case_id_outside_agent_namespace",
+                "blocked: agent_case_prefix_unassigned"
+            ])
         );
     }
 
