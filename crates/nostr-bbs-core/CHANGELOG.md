@@ -6,23 +6,17 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
-- `governance::agent_namespace_refusal`, `agent_namespace_applies`, `case_prefix_refusal`, `case_prefixes_overlap`,
-  `is_case_prefix_char`, `CasePrefixError`, `CASE_PREFIX_MAX_LEN`, `CASE_ID_OUTSIDE_AGENT_NAMESPACE`,
-  `AGENT_CASE_PREFIX_UNASSIGNED`: the per-agent case-id namespace rule (additive).
-- `governance::GOVERNANCE_EVENT_PROTECTED`, `PROJECTED_GOVERNANCE_KINDS`, `deletion_governance_addresses`: the relay's
-  kind-5 refusal for projected governance envelopes (KF-44; additive).
-- `kanban::create_card_approval_response_with_reasoning_signer` (re-exported at the crate root): a kanban 31403 that
-  carries the admin's rationale as `reasoning`, for a case the relay will gate under FR2.2. The existing
-  `create_card_approval_response_signer` delegates to it with no rationale; its output is byte-identical.
-- `tests/nip59_conformance.rs` and `contracts/nip59/v1/`: NIP-59 unwrap conformance vectors (test and data only).
-
-## [1.0.0-beta.24] — prepared 2026-12-20, not published
+## [1.0.0-beta.24] — 2026-12-21
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
 
-**Breaking changes, both listed here first:** the `sealed` module is removed (below), and `KanbanError` gained
-`RequestWithoutCase` and `RequestOutsideKanbanNamespace` and is now `#[non_exhaustive]`, so a `match` on it needs a
-wildcard arm.
+**Breaking changes:**
+
+- the `sealed` module is removed;
+- `KanbanError` gains `RequestWithoutCase` and `RequestOutsideKanbanNamespace` and is now `#[non_exhaustive]`, so a
+  `match` on it needs a wildcard arm;
+- `create_card_approval_response_signer` refuses a request with no `d`, or one outside the `kanban-approval:` namespace,
+  which it used to accept.
 
 ### Removed
 
@@ -51,6 +45,28 @@ wildcard arm.
 
 ### Added
 
+- `coordinate`: one strict parser for an addressable coordinate and an event id (`Coordinate`, `CoordinateError`,
+  `parse_coordinate`, `is_lower_hex64`, `deletion_coordinates`, `deletion_target_refusal`,
+  `DELETION_TARGET_MALFORMED`).
+- `governance`: the pre-storage rules a relay applies to a request, a decision, a supersession and an appeal, with their
+  input types and refusal strings: `request_case_id`, `request_case_refusal` (`HeldCase`), `first_order_decision_refusal`
+  (`DecidableCase`), `supersession_refusal` (`SupersededDecision`), `appeal_refusal` (`AppealedCase`), `appeal_d_refusal`,
+  `decision_id_for_event`, and the `CASE_STATES_*` lists.
+- `kanban`: the approval namespace (`KANBAN_APPROVAL_D_PREFIX`, `is_kanban_approval_d`, `kanban_namespace_refusal`,
+  `kanban_request_predates_namespace`, `KANBAN_NAMESPACE_RESERVED`, `KANBAN_REQUEST_OUTSIDE_NAMESPACE`). New requests
+  carry `d` = `kanban-approval:<random>`.
+- `moderation_events`: a moderator's signed removal of content (`build_removal_attestation`,
+  `removal_attestation_refusal`, `REMOVAL_ACTION`, `REMOVAL_ATTESTATION_*`) and the refusal of a decision a moderator
+  removed (`removed_decision_refusal`, `DECISION_REMOVED_BY_MODERATION`).
+- `governance::agent_namespace_refusal`, `agent_namespace_applies`, `case_prefix_refusal`, `case_prefixes_overlap`,
+  `is_case_prefix_char`, `CasePrefixError`, `CASE_PREFIX_MAX_LEN`, `CASE_ID_OUTSIDE_AGENT_NAMESPACE`,
+  `AGENT_CASE_PREFIX_UNASSIGNED`: the per-agent case-id namespace rule (additive).
+- `governance::GOVERNANCE_EVENT_PROTECTED`, `PROJECTED_GOVERNANCE_KINDS`, `deletion_governance_addresses`: the relay's
+  kind-5 refusal for projected governance envelopes (KF-44; additive).
+- `kanban::create_card_approval_response_with_reasoning_signer` (re-exported at the crate root): a kanban 31403 that
+  carries the admin's rationale as `reasoning`, for a case the relay will gate under FR2.2. The existing
+  `create_card_approval_response_signer` delegates to it with no rationale; its output is byte-identical.
+- `tests/nip59_conformance.rs` and `contracts/nip59/v1/`: NIP-59 unwrap conformance vectors (test and data only).
 - `governance::effective_tier_bound`, `governance::PanelAddress` and `governance::parse_panel_address` (ADR-2024
   operator-bound escalation panels). `effective_tier` is unchanged.
 - `contracts/nip98/v1/`: a vendorable NIP-98 conformance corpus (17 signed presentations with expected outcomes and a
