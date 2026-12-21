@@ -17,6 +17,11 @@ lineage: distils legacy ADR-096 (ACL container resolution & delegation) and Spri
 
 # ADR-2009 — Coerce every `.acl`/`.meta` sidecar access to `Control` via the shared upstream policy, reads and writes alike
 
+> **Note 2026-12-21.** Until this date a `.meta` file was checked for `Control` against the ACL found for the file's own name,
+> which is the folder's, so an agent with `Control` of a folder could read and replace `x.meta` although `x.acl` gave them
+> nothing. It is now decided by the ACL of `x`, as an `.acl` file already was (`acl.rs`, `access_target`, test
+> `control_of_the_folder_does_not_reach_the_meta_of_a_narrower_resource`).
+
 ## Context
 
 A `.acl`/`.meta` sidecar governs another resource's authorization graph. If it is treated

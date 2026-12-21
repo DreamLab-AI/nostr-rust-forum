@@ -7,6 +7,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A `.meta` file is decided by the ACL of the resource it describes (ADR-2009, KF-65), `nostr-bbs-pod-worker`.**
+  - Behaviour change: `Control` of a folder no longer gives access to `x.meta` when `x` has its own ACL that does not
+    give it. Without an ACL of its own, `x.meta` still follows the folder's.
 - **Zone groups: two prerequisites of `ZONE_GROUPS_ENABLED` (ADR-2028), `nostr-bbs-relay-worker`,
   `nostr-bbs-client-core`. The flags stay off. No schema change.**
   - New admin route `POST /api/admin/zone-rotation/record` records the keys of epochs that predate the registry. It
