@@ -27,7 +27,10 @@ mod broadcast;
 mod calendar_projection;
 pub(crate) mod case_holding;
 pub(crate) mod decision_binding;
+pub(crate) mod decision_gate;
 mod filter;
+#[cfg(test)]
+mod governance_harness;
 mod kanban_gate;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
 mod mod_cache;

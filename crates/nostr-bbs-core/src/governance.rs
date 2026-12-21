@@ -1553,6 +1553,179 @@ pub fn supersession_refusal(
     (!authority.is_authorised()).then_some(SUPERSESSION_UNAUTHORISED)
 }
 
+// ── Which first-order decision a case takes ─────────────────────────────────
+
+/// The reason a relay gives for a first-order kind-31403 (no `supersedes` tag)
+/// on a case that has already been decided: its state is `decided`,
+/// `delegated`, `promoted`, `precedent`, `superseded` or `closed` (or a legacy
+/// `resolved` or `rejected`). The event is not stored, so it never replaces the
+/// signer's earlier 31403 on the case, which may be the decision in force. A
+/// decided case's outcome changes only through a supersession (an `e` tag
+/// marked `supersedes` naming the decision in force), or a fresh decision after
+/// an appeal has reopened the case. Also the answer to the loser of two
+/// first-order decisions on one open case that arrive together.
+pub const DECISION_CASE_ALREADY_DECIDED: &str = "blocked: case_already_decided";
+
+/// The reason a relay gives for a first-order kind-31403 on a case whose stored
+/// state it does not recognise. The case needs repair by an operator before
+/// anything can decide it; the event is not stored.
+pub const DECISION_CASE_STATE_UNKNOWN: &str = "blocked: case_state_unknown";
+
+/// The reason a relay gives for a kind-31403 whose content is not a recognised
+/// decision outcome (`{"action": ...}` with the fields that action needs).
+pub const DECISION_OUTCOME_MALFORMED: &str = "blocked: decision_outcome_malformed";
+
+/// The reason a relay gives for a first-order kind-31403 whose content names a
+/// `system:` decider (`decided_by`) on a case whose effective tier is `high` or
+/// `critical`: only a human decides such a case (ADR-2011).
+pub const DECISION_HUMAN_REQUIRED: &str = "blocked: decision_human_required";
+
+/// The reason a relay gives for a kind-31403 signed by the author of the
+/// request its case holds: nobody decides their own case.
+pub const DECISION_SELF_REVIEW: &str = "blocked: self_review";
+
+/// The reason a relay gives for a first-order kind-31403 whose outcome lacks
+/// the detail it needs: an `amend` with an empty `diff`, or a `delegate` with
+/// an empty `delegate_to`.
+pub const DECISION_OUTCOME_INCOMPLETE: &str = "blocked: decision_outcome_incomplete";
+
+/// The reason a relay gives for a first-order `approve` or `promote` on a
+/// `contributor_mesh_share` case whose share-state move is not forward.
+pub const DECISION_SHARE_TRANSITION_REJECTED: &str = "blocked: decision_share_transition_rejected";
+
+/// Case states in which a first-order decision may still be made. Every other
+/// known state is decided ([`DECISION_CASE_ALREADY_DECIDED`]).
+pub const CASE_STATES_OPEN_TO_DECISION: [&str; 3] = ["open", "under_review", "reopened"];
+
+/// Case states, including the legacy `resolved` and `rejected`, that already
+/// hold a decision.
+pub const CASE_STATES_DECIDED: [&str; 8] = [
+    "decided",
+    "delegated",
+    "promoted",
+    "precedent",
+    "superseded",
+    "closed",
+    "resolved",
+    "rejected",
+];
+
+/// What a relay holds for the case a first-order kind-31403 names, once it has
+/// established that the case exists and holds the request the decision cites
+/// (`response-binding-vectors.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecidableCase<'a> {
+    /// The case's state.
+    pub state: &'a str,
+    /// The author of the request the case holds.
+    pub created_by: &'a str,
+    /// The case's category (`manual_submission`, `contributor_mesh_share`, ...).
+    pub category: &'a str,
+    /// The ADR-2011 effective tier, absent on a case projected before it existed.
+    pub effective_tier: Option<&'a str>,
+    /// The share state a `contributor_mesh_share` case moves from.
+    pub from_share_state: Option<&'a str>,
+    /// The share state a `contributor_mesh_share` case moves to.
+    pub to_share_state: Option<&'a str>,
+    /// Whether the relay has already projected this very 31403 onto the case.
+    /// A repeat of a projected decision is acknowledged, whatever the state.
+    pub decided_by_this: bool,
+}
+
+/// Whether a relay must refuse `response`, a first-order kind-31403 (one with
+/// no `supersedes`-marked `e` tag), because of the case it decides.
+///
+/// In this order: a repeat of the decision the relay already projected is
+/// admitted; the case must be open to a decision
+/// ([`CASE_STATES_OPEN_TO_DECISION`]), or the answer is
+/// [`DECISION_CASE_ALREADY_DECIDED`] (or [`DECISION_CASE_STATE_UNKNOWN`]);
+/// the content must be a recognised outcome ([`DECISION_OUTCOME_MALFORMED`]);
+/// a `system:` decider may not decide a `high` or `critical` case
+/// ([`DECISION_HUMAN_REQUIRED`]); and the decision goes through the case
+/// aggregate itself ([`broker::DecisionOrchestrator::decide`]), which refuses
+/// the case's own requester ([`DECISION_SELF_REVIEW`]), an outcome without its
+/// detail ([`DECISION_OUTCOME_INCOMPLETE`]) and a share-state move that is not
+/// forward ([`DECISION_SHARE_TRANSITION_REJECTED`]).
+///
+/// A relay checks this before storing the decision, so a decision its
+/// projection would refuse is answered `OK false` and never stored: a stored
+/// 31403 replaces the signer's earlier 31403 with the same `d`, which can be
+/// the decision in force. Of two first-order decisions on one open case,
+/// sequential or concurrent, exactly one is stored; the other gets
+/// [`DECISION_CASE_ALREADY_DECIDED`]. Any event that is not a first-order
+/// kind-31403 is not checked here.
+pub fn first_order_decision_refusal(
+    response: &NostrEvent,
+    case: &DecidableCase<'_>,
+) -> Option<&'static str> {
+    use broker::{
+        CaseCategory, CaseError, CaseSnapshot, CaseState, DecisionOrchestrator, DecisionOutcome,
+        OrchestrationError, ShareState,
+    };
+    if response.kind != KIND_ACTION_RESPONSE || extract_supersedes_target(&response.tags).is_some()
+    {
+        return None;
+    }
+    if case.decided_by_this {
+        return None;
+    }
+    if !CASE_STATES_OPEN_TO_DECISION.contains(&case.state) {
+        return Some(if CASE_STATES_DECIDED.contains(&case.state) {
+            DECISION_CASE_ALREADY_DECIDED
+        } else {
+            DECISION_CASE_STATE_UNKNOWN
+        });
+    }
+    let Some(outcome) = DecisionOutcome::from_response_content(&response.content) else {
+        return Some(DECISION_OUTCOME_MALFORMED);
+    };
+    let machine_decider = serde_json::from_str::<serde_json::Value>(&response.content)
+        .ok()
+        .and_then(|v| {
+            v.get("decided_by")
+                .and_then(|d| d.as_str())
+                .map(|d| d.starts_with("system:"))
+        })
+        .unwrap_or(false);
+    let tier_needs_human = case
+        .effective_tier
+        .map(RiskTier::parse)
+        .is_some_and(|t| matches!(t, RiskTier::High | RiskTier::Critical));
+    if machine_decider && tier_needs_human {
+        return Some(DECISION_HUMAN_REQUIRED);
+    }
+    let snapshot = CaseSnapshot {
+        id: extract_d_tag(&response.tags)
+            .unwrap_or_default()
+            .to_string(),
+        category: CaseCategory::parse(case.category),
+        created_by: case.created_by.to_string(),
+        state: CaseState::parse(case.state),
+        from_state: case.from_share_state.and_then(ShareState::parse),
+        to_state: case.to_share_state.and_then(ShareState::parse),
+        latest_decision_id: None,
+    };
+    let mut aggregate = snapshot.hydrate(response.created_at);
+    match DecisionOrchestrator.decide(
+        &mut aggregate,
+        decision_id_for_event(&response.id),
+        outcome,
+        &response.pubkey,
+        "",
+        response.created_at,
+    ) {
+        Ok(_) => None,
+        Err(OrchestrationError::Case(CaseError::SelfReview { .. })) => Some(DECISION_SELF_REVIEW),
+        Err(OrchestrationError::Case(CaseError::AlreadyTerminal(_))) => {
+            Some(DECISION_CASE_ALREADY_DECIDED)
+        }
+        Err(OrchestrationError::Case(_)) => Some(DECISION_OUTCOME_INCOMPLETE),
+        Err(OrchestrationError::ShareTransitionRejected(_)) => {
+            Some(DECISION_SHARE_TRANSITION_REJECTED)
+        }
+    }
+}
+
 // ── Governance event validation (P2: authz / append-only audit log) ──────────
 
 /// Reasons a governance control-surface event can fail validation.

@@ -562,7 +562,7 @@ pub(crate) struct ResponseProjection {
 /// routes the parsed outcome through **`DecisionOrchestrator::decide`**, so a
 /// `delegate`/`promote`/`precedent` outcome reaches the matching `CaseState`
 /// instead of the former fixed `under_review` fallback. The `Env`/D1 read + write
-/// stay in [`NostrRelayDO::project_action_response`]; this pure seam is what makes
+/// stay in `decision_gate` (which runs it before storage); this pure seam is what makes
 /// the lifecycle unit-testable in the worker crate without a live D1.
 ///
 /// ADR-2011 / DDD §6 invariants 4 and 8: a case whose **effective** tier is
@@ -1555,6 +1555,23 @@ impl NostrRelayDO {
             }
         };
 
+        // A first-order kind-31403 (no `supersedes` tag) is checked here,
+        // before storage, by everything its projection checks: the case is
+        // open to a decision (otherwise `blocked: case_already_decided`), a
+        // recognised outcome, a human on a high case, no self-review, a
+        // complete outcome and a forward share move. It is then projected
+        // before it is stored (the projection batch is the claim on the
+        // case), so a decision on a decided case never replaces the signer's
+        // decision in force, and of two decisions racing on one open case
+        // only one is stored. See `decision_gate`.
+        let admitted_decision = match super::decision_gate::admit(self, &event).await {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
+            }
+        };
+
         // Appeal standing (DDD §7a.2): an appeal-marked 31402 must name its case in
         // a `case` tag distinct from its `d` tag, or it would replace the
         // requester's own signed request. Refused before storage, so no receipt.
@@ -2017,16 +2034,22 @@ impl NostrRelayDO {
 
         // Save to D1. A supersession takes its target's successor slot first,
         // and is projected before the OK; a projection that does not commit
-        // withdraws it, so `OK false` means it is not stored.
-        let stored = match admitted_supersession.as_ref() {
-            Some(admitted) => {
-                match super::supersession_gate::store_and_project(self, &event, admitted).await {
-                    Ok(stored) => stored,
-                    Err(reason) => {
-                        Self::send_ok(ws, &event.id, false, &reason);
-                        return;
-                    }
-                }
+        // withdraws it. A first-order decision is projected first and
+        // stored after; a store that fails undoes the projection.
+        // Either way `OK false` means the event is not stored, and `OK true`
+        // that it is stored and projected.
+        let governed = if let Some(admitted) = admitted_supersession.as_ref() {
+            Some(super::supersession_gate::store_and_project(self, &event, admitted).await)
+        } else if let Some(admitted) = admitted_decision.as_ref() {
+            Some(super::decision_gate::project_and_store(self, &event, admitted).await)
+        } else {
+            None
+        };
+        let stored = match governed {
+            Some(Ok(stored)) => stored,
+            Some(Err(reason)) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
             }
             None => self.save_event(&event, treatment).await,
         };
@@ -2143,26 +2166,8 @@ impl NostrRelayDO {
                 }
             }
 
-            // Agent Control Surface: project ActionResponse events (31403)
-            // into broker_decisions and update the broker_cases state. F6 (DDD
-            // §7a): a *superseding* response (with a `supersedes` `e`-tag) was
-            // projected before the OK above (`supersession_gate`), and marks
-            // the superseded decision `Superseded` rather than recording a
-            // first-order decision.
-            if event.kind == governance::KIND_ACTION_RESPONSE && admitted_supersession.is_none() {
-                // ADR-2010: the OK above certified storage only. If the
-                // decision did not reach `projection-committed`, the
-                // response is accepted but NOT applied — say so, rather
-                // than letting the relay's OK stand as the last word.
-                let receipt = self.project_action_response(&event).await;
-                if !receipt.is_applied() {
-                    console_warn!(
-                        "governance response {} accepted but not applied: {:?}",
-                        &event.id,
-                        receipt
-                    );
-                }
-            }
+            // A 31403, first-order or superseding, was projected before the
+            // OK above (`decision_gate`, `supersession_gate`).
 
             // ADR-2023: wake members whose app is closed. Last, so the DO's
             // own bookkeeping above never queues behind recipient lookups;
@@ -5430,225 +5435,6 @@ impl NostrRelayDO {
         {
             let _ = stmt.run().await;
         }
-    }
-
-    /// Project a signed 31403 ActionResponse onto `broker_decisions` and the
-    /// case's state (COM-16 / F3).
-    ///
-    /// The parsed outcome — including the non-binary `delegate`/`promote`/
-    /// `precedent` forms — is routed through the tested `DecisionOrchestrator`
-    /// (via [`plan_action_response`], which calls `DecisionOrchestrator::decide`),
-    /// so the resulting `CaseState` matches the outcome instead of the former
-    /// projection's fixed `under_review` fallback. A malformed, terminal or
-    /// self-review response yields an error and persists nothing — the case is
-    /// left unchanged, never parked.
-    /// Project a 31403 ActionResponse, recording a durable receipt of the stage
-    /// the response actually reached (ADR-2010).
-    ///
-    /// The relay has already stored the envelope and sent `OK` by the time this
-    /// runs, so the acknowledgement the client saw certifies storage and nothing
-    /// more. What happens next is now recorded rather than assumed: a receipt is
-    /// written at `relay-accepted`, and the decision row, the case state and the
-    /// receipt's transition to `projection-committed` are submitted as a single
-    /// D1 batch — one implicit transaction, so a half-applied projection cannot
-    /// occur. A redelivery of the same signed event is recognised by its full
-    /// event id and never re-runs the mutation.
-    pub(crate) async fn project_action_response(&self, event: &NostrEvent) -> ReceiptOutcome {
-        let db = match self.env.d1("DB") {
-            Ok(db) => db,
-            Err(_) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: "DB binding missing".to_string(),
-                }
-            }
-        };
-
-        // Correlation first: an event we cannot join to a case gets no receipt
-        // and no projection. ADR-2010 keeps an uncorrelated request unresolved
-        // rather than absorbing it into a fallback case.
-        let correlation = match receipts::correlate(event) {
-            Some(c) => c,
-            None => return ReceiptOutcome::Uncorrelated,
-        };
-        let case_id = correlation.case_id.clone();
-        // Check completed receipts before hydrating a now-terminal case. A
-        // legitimate redelivery must report the prior result, not fail planning.
-        #[derive(serde::Deserialize)]
-        struct PriorReceipt {
-            stage: String,
-        }
-        let prior = match db
-            .prepare("SELECT stage FROM governance_receipts WHERE event_id = ?1")
-            .bind(&[JsValue::from_str(&event.id)])
-        {
-            Ok(stmt) => stmt.first::<PriorReceipt>(None).await,
-            Err(error) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: format!("receipt lookup bind: {error:?}"),
-                }
-            }
-        };
-        match prior {
-            Ok(Some(row)) if row.stage == "projection-committed" => {
-                let store = receipts::D1ReceiptStore::new(db);
-                return match store
-                    .record_accepted(&correlation, auth::js_now_secs())
-                    .await
-                {
-                    Ok(receipts::AcceptOutcome::Replay { replays, .. }) => {
-                        ReceiptOutcome::DuplicateIgnored { replays }
-                    }
-                    Ok(_) => ReceiptOutcome::NotRecorded {
-                        error: "committed receipt vanished".into(),
-                    },
-                    Err(error) => ReceiptOutcome::NotRecorded { error },
-                };
-            }
-            Err(error) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: format!("receipt lookup: {error:?}"),
-                }
-            }
-            _ => {}
-        }
-
-        // Hydrate the case aggregate from its D1 projection: the orchestrator
-        // reads category/state/created_by/share-states, and the latest decision
-        // id links the provenance chain.
-        let case_row = db
-            .prepare(
-                "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-                 from_share_state, to_share_state \
-                 FROM broker_cases WHERE id = ?1 LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
-            .ok();
-        let case_row = match case_row {
-            Some(stmt) => stmt.first::<BrokerCaseRow>(None).await.ok().flatten(),
-            None => None,
-        };
-
-        #[derive(serde::Deserialize)]
-        struct LatestDecisionRow {
-            decision_id: String,
-        }
-        let latest_stmt = db
-            .prepare(
-                "SELECT decision_id FROM broker_decisions \
-                 WHERE case_id = ?1 ORDER BY decided_at DESC, decision_id DESC LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
-            .ok();
-        let latest_decision_id = match latest_stmt {
-            Some(stmt) => stmt
-                .first::<LatestDecisionRow>(None)
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.decision_id),
-            None => None,
-        };
-
-        let proj = match plan_action_response(
-            &case_id,
-            case_row.as_ref(),
-            &event.id,
-            &event.content,
-            &event.pubkey,
-            latest_decision_id,
-            event.created_at,
-        ) {
-            Ok(proj) => proj,
-            Err(e) => {
-                // A malformed or unroutable response is a rejection, not a
-                // silent drop: the receipt records that it never projected.
-                let store = receipts::D1ReceiptStore::new(db);
-                let now = auth::js_now_secs();
-                let _ = store.record_accepted(&correlation, now).await;
-                let _ = store
-                    .mark_projection_failed(&event.id, &format!("{e:?}"), now)
-                    .await;
-                return ReceiptOutcome::ProjectionFailed {
-                    error: format!("{e:?}"),
-                };
-            }
-        };
-
-        // Captured before `proj` is consumed: an admin's `Delegate{to}` has to
-        // project a `case_delegations` row, which is what later admits the
-        // delegatee's own 31403 for this one case (FR6.2).
-        let delegate_target = if proj.outcome == "delegate" {
-            proj.outcome_detail.clone()
-        } else {
-            None
-        };
-        let delegating_decision_id = proj.decision_id.clone();
-        let delegated_case_id = case_id.clone();
-
-        let commit = receipts::ProjectionCommit {
-            event_id: event.id.clone(),
-            case_id,
-            request_event_id: case_row
-                .as_ref()
-                .and_then(|r| r.nostr_event_id.clone())
-                .unwrap_or_default(),
-            expected_state: case_row
-                .as_ref()
-                .map(|r| r.state.clone())
-                .unwrap_or_default(),
-            decision_id: proj.decision_id,
-            outcome: proj.outcome,
-            outcome_detail: proj.outcome_detail,
-            prior_decision_id: proj.prior_decision_id,
-            reasoning: proj.reasoning,
-            broker_pubkey: event.pubkey.clone(),
-            new_state: proj.new_state.as_str().to_string(),
-            decided_at: event.created_at,
-        };
-
-        let store = receipts::D1ReceiptStore::new(db);
-        let outcome = receipts::apply_with_receipt(
-            &store,
-            &correlation,
-            receipts::Commit::Response(&commit),
-            auth::js_now_secs(),
-        )
-        .await;
-
-        // FR6.2: only a delegation that actually COMMITTED opens the gate. A
-        // projection that failed leaves no delegation behind, so a reviewer can
-        // never be admitted on the strength of a decision that did not land.
-        if outcome.is_applied() {
-            if let Some(delegate) = delegate_target.as_deref().filter(|d| !d.trim().is_empty()) {
-                self.record_case_delegation(
-                    &delegated_case_id,
-                    delegate,
-                    &event.pubkey,
-                    &delegating_decision_id,
-                    event.created_at,
-                )
-                .await;
-            }
-        }
-
-        match &outcome {
-            ReceiptOutcome::ProjectionFailed { error } => {
-                console_warn!(
-                    "governance receipt {}: projection failed: {}",
-                    &event.id,
-                    error
-                );
-            }
-            ReceiptOutcome::NotRecorded { error } => {
-                console_warn!(
-                    "governance receipt {}: could not be recorded: {}",
-                    &event.id,
-                    error
-                );
-            }
-            _ => {}
-        }
-        outcome
     }
 
     /// F6 (DDD §7a.1): the governance-role rank of a pubkey for the
