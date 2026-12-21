@@ -215,3 +215,40 @@ No schema change: the projection batch (`PROJECTION_DECISION_SQL` and the case u
 So for every governance form the relay projects, `OK true` now certifies `projection-committed`. What the ordering costs: for a few milliseconds a receipt can read `projection-committed` before the envelope is stored; an isolate lost between the batch and the store leaves a projected decision with no stored envelope until the same signed event is sent again (`admit` recognises it and stores it). Signed history: a 31403 still replaces its signer's earlier 31403 on the case, so an appealed decision's envelope is replaced when the same signer decides the reopened case, and a superseded one when its signer supersedes it; the decision in force is never replaced, and `broker_decisions` (served by `GET /api/governance/decisions`) keeps the whole chain, with full event ids in `GET /api/governance/receipts`. A kind-5 deletion can still remove any 31403 or 31402 envelope, including the one in force (KF-44). Contracts: `contracts/governance/v1/first-order-decision-vectors.json`, `appeal-vectors.json`.
 
 What a publisher will notice: a second first-order decision on a decided case is refused, including an admin flipping a kanban approval to a rejection (the kanban gate reads the latest stored admin 31403, so before this the flip took effect while the projection refused it; it now has to be a supersession, which the kanban gate does not read, so a kanban approval can no longer be withdrawn once given); and a delegated reviewer's decision on a `delegated` case is refused with `blocked: case_already_decided`, because `delegated` is terminal and that decision never projected (KF-45, needs a ruling).
+
+## Note (2026-12-21, latest): governance envelopes and deletion (KF-44); delegation (KF-45); open choices
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged. Both built items were the coordinator's
+recommendations, applied under the owner's general instruction of 2026-12-21; the owner did not rule on them in their own
+words and may reverse either.
+
+- **Built, `4a5bcd38` (clippy fix `5cac6481`):** a kind-5 that names, by `e` id or by a 31402/31403 `a` address (versions
+  up to its `created_at`), a governance event the relay has projected (a 31402 a case holds, a 31403 with a decision row,
+  an appeal whose receipt was projected) is refused whole, for every signer, before it is stored:
+  `blocked: governance_event_protected`. Kinds 31400, 31401, 31404 and 31405 have no projection row and may still be
+  deleted. No schema change. Tests in `relay_do/governance_deletion.rs`. Can a 31402/31403 still be stored without being
+  projected? Not by the current gates for requests, decisions, supersessions or appeals (each projects before its `OK`);
+  what remains are events stored before this branch (for example kanban decisions with a random `d`, KF-37), and the
+  narrow windows already recorded under KF-41 and KF-42 (an isolate lost between the claim and the store).
+- **Built, `0731f75e`:** a signer's newer 31403 on a case still replaces their older envelope (replaceable semantics
+  unchanged), and so can a NIP-40 `expiration` tag, which the relay's expiry sweep honours for any kind. The decision rows
+  did not keep the signature. Now the projection writes the full signed event into `broker_decisions.signed_event`
+  (migration `0021_decision_signed_event.sql` and `ensure_schema`) and `GET /api/governance/decisions` serves it as
+  `signed_event`, so a chain is verifiable from the API alone (test
+  `a_chain_of_three_supersessions_is_verifiable_from_the_api_response_alone`). Rows written before it are `null` and stay
+  so.
+- **Not built, open for the owner (KF-45): what delegation is for.** A `delegate` outcome moves a case to `delegated`,
+  which the aggregate treats as terminal, so the delegatee's own 31403 is refused with `blocked: case_already_decided`.
+  Options: (a) make `delegated` non-terminal for the named delegatee only (their decision is the case's next first-order
+  decision); (b) treat delegation as a reopen addressed to the delegatee (the case returns to `reopened` with
+  `assigned_to` set); (c) keep delegation as a recorded hand-off only and have the delegatee act by supersession, which
+  needs a role rank above the delegator; (d) retire the `delegate` outcome. The pinning test was not written in this pass
+  (the pass was stopped at the owner's request before that item began); it belongs in `relay_do/decision_gate.rs`, named
+  `kf45_pending_owner_ruling_a_delegatees_decision_on_a_delegated_case_is_refused`.
+- **Open for the owner: withdrawing a kanban approval.** An admin's approval of a kanban move now ends only by expiry
+  (`KANBAN_APPROVAL_TTL_SECS`) or by a supersession, since a second first-order decision on a decided case is refused
+  (KF-42) and a kind-5 of the decision is refused (KF-44). Options: (a) leave it so (supersede to withdraw); (b) let an
+  admin's kind-5 of their own kanban approval through, as kanban cases are not shared facts; (c) a dedicated withdrawal
+  outcome that the KF-36 gate reads as spent.
+
+Header fields are unchanged; nothing is deployed.

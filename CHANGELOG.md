@@ -7,6 +7,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Schema (relay D1), two additive nullable columns, applied by the next relay deploy's schema pass:**
+  `agent_registry.case_prefix TEXT` (migration `0020`) and `broker_decisions.signed_event TEXT` (migration `0021`). See
+  `docs/runbooks/applying-pending-relay-schema-changes.md`.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`:** a per-agent case-id namespace (ADR-2024
+  option 2, the coordinator's recommendation; the owner may reverse it). An admin assigns each registered agent a unique
+  prefix (`POST /api/governance/agents/case-prefix`); a non-kanban, non-appeal 31402 must have a `d` inside its author's
+  prefix. Relay var `GOVERNANCE_CASE_NAMESPACE` (NIP-11 `nostr_bbs.case_namespace`): `warn` (default) admits and logs;
+  `enforce` refuses with `blocked: case_id_outside_agent_namespace` or `blocked: agent_case_prefix_unassigned`. The
+  unregistered-cases admin route lists cases outside their creator's prefix and squatted prefixes. No behaviour changes
+  under `warn`. Vectors `contracts/governance/v1/request-agent-namespace-vectors.json`.
+- **`nostr-bbs-relay-worker`:** a kind-5 naming a governance event the relay has projected (held request, decision,
+  supersession, admitted appeal) is refused for every signer with `blocked: governance_event_protected` (KF-44). Behaviour
+  change: a signer, moderator or admin can no longer delete those envelopes.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** decision rows keep the full signed 31403 and
+  `GET /api/governance/decisions` serves it as `signed_event` (`null` for rows written earlier), so every link of a
+  decision chain is verifiable from the API alone.
+
 - **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** a first-order kind-31403 (no `supersedes` tag) is now checked before
   storage by everything its projection checks and projected before it is stored, so a decision on an already-decided
   case is refused with `OK false` and `blocked: case_already_decided` and never replaces its signer's decision in force,

@@ -87,3 +87,11 @@ namespace still exist; the decision builders refuse them, and the relay does not
 request in the namespace, instead of Approve and Reject that could only fail. Nothing is done to the stored requests or
 their cases; whether to close them is the owner's decision. Count query: `docs/runbooks/governance-case-ownership.md`.
 Header fields are unchanged; not deployed.
+
+## Note (2026-12-21, latest): withdrawing a kanban approval is open for the owner
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged. Since KF-42 a second first-order decision
+on a decided kanban case is refused, and since KF-44 (`4a5bcd38`) a kind-5 of a projected kanban 31403 is refused too, so
+an admin's approval now ends only by expiry (`KANBAN_APPROVAL_TTL_SECS`) or by a supersession. Whether an admin should be
+able to withdraw it otherwise is the owner's choice; the options are in the ADR-2010 note of the same date. Header fields
+are unchanged; not deployed.

@@ -6,6 +6,11 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- `governance::agent_namespace_refusal`, `agent_namespace_applies`, `case_prefix_refusal`, `case_prefixes_overlap`,
+  `is_case_prefix_char`, `CasePrefixError`, `CASE_PREFIX_MAX_LEN`, `CASE_ID_OUTSIDE_AGENT_NAMESPACE`,
+  `AGENT_CASE_PREFIX_UNASSIGNED`: the per-agent case-id namespace rule (additive).
+- `governance::GOVERNANCE_EVENT_PROTECTED`, `PROJECTED_GOVERNANCE_KINDS`, `deletion_governance_addresses`: the relay's
+  kind-5 refusal for projected governance envelopes (KF-44; additive).
 - `kanban::create_card_approval_response_with_reasoning_signer` (re-exported at the crate root): a kanban 31403 that
   carries the admin's rationale as `reasoning`, for a case the relay will gate under FR2.2. The existing
   `create_card_approval_response_signer` delegates to it with no rationale; its output is byte-identical.

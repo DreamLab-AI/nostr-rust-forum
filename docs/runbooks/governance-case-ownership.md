@@ -90,3 +90,37 @@ FROM events)` shows how many such cases there are in total.
 What to do: nothing to the data. A member whose card shows the notice asks
 again from the card, which makes a request in the namespace. Whether to close
 the old cases is the owner's decision.
+
+## 3. Per-agent case-id prefixes (added 2026-12-21)
+
+Since commit `716adfbe` (ADR-2024 option 2, the coordinator's recommendation, which the owner may reverse) every
+registered agent may be given a case-id prefix, and a non-kanban, non-appeal 31402 must have a `d` inside its author's
+prefix. The relay var `GOVERNANCE_CASE_NAMESPACE` decides what happens otherwise: `warn` (the default) admits and logs;
+`enforce` refuses before storage (`blocked: case_id_outside_agent_namespace`, or `blocked: agent_case_prefix_unassigned`
+for an agent with no prefix). The relay publishes the mode in NIP-11 (`nostr_bbs.case_namespace.mode`).
+
+In order, for an operator:
+
+1. Deploy the relay (migration `0020` is applied by its schema pass; `applying-pending-relay-schema-changes.md`) and the
+   auth worker from the same commit. Leave `GOVERNANCE_CASE_NAMESPACE` at `warn`.
+2. **First step: assign VisionClaw's panel key the prefix `vc-`** (its ids are `vc-elev-<slug>`, `vc-decelev-<slug>` and
+   `…--<n>`, so nothing it publishes changes):
+
+   ```
+   POST /api/governance/agents/case-prefix   (NIP-98, admin)
+   {"pubkey": "<visionclaw panel key, 64 hex>", "case_prefix": "vc-"}
+   ```
+
+   `200` stores it; `409` names another agent whose prefix overlaps; `404` means the key is not registered.
+3. Assign every other agent that publishes 31402s a prefix covering its ids (for example `urn:agentbox:` for the
+   ontology proposals). List the agents and their prefixes with `GET /api/governance/agents`. An agent whose ids share no
+   prefix (VisionClaw's `vault propose` uses a bare hex digest as `d`) cannot be covered: raise it with the owner before
+   step 5.
+4. Watch the `warn` phase: `wrangler tail` lines `case namespace (warn): would refuse ...`, and the `namespace` block of
+   `GET /api/admin/governance/unregistered-cases` (`counts.unassigned`, `counts.outside`, `counts.squatted`, with the rows).
+   New warnings should stop once every publishing agent has a prefix. A `squatted` row (a case inside an agent's prefix
+   opened by another key) is recorded and raised with the owner as in section 1; it is never rewritten.
+5. Only with the owner's decision, set `GOVERNANCE_CASE_NAMESPACE = "enforce"` and redeploy the relay. Check NIP-11 shows
+   `"mode": "enforce"`.
+
+Rolling back is setting the var to `warn` again; prefixes stay assigned and inert.

@@ -121,3 +121,33 @@ contract and is the owner's decision. The options, none of them built:
 Recommendation: option 2, with a `warn` phase. It is the smallest change for the existing publisher and keeps the
 ownership rule in the registry, where an admin already decides who may publish. Header fields are unchanged; not
 deployed.
+
+## Implementation note (2026-12-21, latest): option 2 built behind a `warn` phase
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged. Option 2 of the previous note (an
+admin-assigned case-id prefix per agent) was built as the coordinator's recommendation, applied under the owner's
+general instruction of 2026-12-21 ("keep pushing on, follow your own recommendations and re-engineer around the design
+toward best utility"). The owner did not choose option 2 in their own words and may reverse it; options 1, 3 and 4 above
+stand as the alternatives. Commit `716adfbe`:
+
+- Schema: `agent_registry.case_prefix TEXT` (migration `0020_agent_case_prefix.sql` and the same `ALTER` in
+  `ensure_schema`; `agent_registry` added to the projection probe for 31402 and 31403). `NULL` on every existing row.
+- Assignment: `POST /api/governance/agents/case-prefix` on the auth worker (admin, NIP-98), one conditional `UPDATE`, so
+  a prefix that is equal to, a prefix of or prefixed by another agent's is refused (`409`) even against a concurrent
+  assignment; prefixes are 1 to 32 characters of `a-z 0-9 - _ . :` and clear of `kanban-approval:`. `GET
+  /api/governance/agents` lists `case_prefix`. The forum client's agents roster does not show or set it yet.
+- Rule (`nostr_bbs_core::governance::agent_namespace_refusal`): a 31402 that is neither a kanban approval request nor an
+  appeal must have a `d` starting with its author's prefix. Relay var `GOVERNANCE_CASE_NAMESPACE`, parsed as
+  `GOVERNANCE_PANEL_BINDING` is and published in NIP-11 as `nostr_bbs.case_namespace`: `warn` (default) admits and logs
+  `case namespace (warn): would refuse ...`; `enforce` refuses before storage with
+  `blocked: case_id_outside_agent_namespace`, or `blocked: agent_case_prefix_unassigned` for an agent with no prefix
+  (decided: under `enforce` an agent without a prefix may open no case; under `warn` it is admitted and logged).
+- Audit: `GET /api/admin/governance/unregistered-cases` gains `namespace` (cases outside their creator's prefix, cases
+  inside an agent's prefix opened by another key, and uncapped counts). Existing cases are never rewritten.
+- Vectors `contracts/governance/v1/request-agent-namespace-vectors.json`; no existing golden file changed.
+
+Open for the owner before `enforce`: VisionClaw's `vault propose` posts 31402s whose `d` is a bare hex digest
+(`crates/vault/src/nostr.rs` on its `main`). If that key is registered, no prefix can cover its ids, so under `enforce`
+its proposals would be refused; the choices are to change vault's `d` to `<prefix><digest>` (a change to VisionClaw's
+contract C5) or to leave this relay in `warn`. VisionClaw's panel key (`vc-elev-`, `vc-decelev-`, `--<n>`) fits the
+prefix `vc-` unchanged. Switching to `enforce` is the owner's decision. Header fields are unchanged; not deployed.
