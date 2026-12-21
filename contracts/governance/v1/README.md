@@ -8,6 +8,7 @@ these files are generated from it and never edited by hand.
 |------|---------|
 | `<kind>-<name>.json` | One valid, fully populated, signed example of each kind, built with the crate's own types and validated by the crate's own validator. |
 | `content-key-order-vectors.json` | Deliberately unsorted nested JSON inputs with the exact content text a producer must emit, plus one signed 31402 built from unsorted `fields` so an event id is pinned as well as the text. |
+| `response-binding-vectors.json` | Which 31403 binds a case: the case's own 31402, a member's kanban-shaped 31402 that reuses its `d`, a decision citing the first (`binds: true`) and one citing the second (`binds: false`, though its `d` equals that request's `d` as well). A relay must refuse the second before storing it, because a stored 31403 replaces the signer's earlier 31403 with the same `d`. |
 | `manifest.json` | The kinds and names, required and optional tags and content fields, every enum string the contract uses, and the numeric rules a producer must respect (for example `min_human_rationale_chars`). |
 
 Fixed test keys and timestamps are used, so the files are reproducible.

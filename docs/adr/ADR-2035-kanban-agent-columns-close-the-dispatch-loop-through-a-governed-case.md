@@ -64,3 +64,11 @@ card now reads the relay's NIP-11 (`nostr_bbs.panel_binding.mode` and the defaul
 require one, shows a rationale field and refuses to send a decision without it; the rationale rides the 31403 as
 `reasoning` (`nostr-bbs-core` `create_card_approval_response_with_reasoning_signer`). With `warn`, the card is unchanged.
 Header fields are unchanged; not deployed. The relay gate itself still ships in `warn` (FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY).
+
+**Note, 2026-12-21 (review of `fix/estate-audit-2026-12-20`).** The KF-37 fix let a member choose the case an admin's
+kanban approval names: the decision copies the request's `d`, any member may write a kanban request, and a 31403 replaces
+the signer's earlier 31403 with the same `d` when it is stored, before projection refuses it (KF-38 in
+`docs/security/known-findings.md`). The relay now refuses, before storage, a first-order 31403 whose `e` does not cite the
+request its case holds (`relay_do/decision_binding.rs`), and kanban requests carry `d` = `kanban-approval:<random>`, the
+only form the decision builders accept. Pending kanban requests made before this change must be raised again. Header
+fields are unchanged; not deployed.

@@ -35,7 +35,7 @@ const MAX_ROWS_PER_FRAME: u32 = super::MAX_FILTERS as u32 * MAX_QUERY_LIMIT;
 /// Insert an addressable event unless a stored row for the same
 /// `(kind, pubkey, d_tag)` supersedes it (newer `created_at`, or equal
 /// `created_at` with a lower id). Binds `?1..?9` as the plain insert does.
-const ADDRESSABLE_INSERT_SQL: &str = "\
+pub(crate) const ADDRESSABLE_INSERT_SQL: &str = "\
 INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag, received_at) \
 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
 WHERE NOT EXISTS ( \
@@ -48,7 +48,7 @@ ON CONFLICT (id) DO NOTHING";
 /// Delete the rows for the same `(kind, pubkey, d_tag)` that the incoming
 /// event supersedes. Binds `?1` id, `?2` pubkey, `?3` created_at, `?4` kind,
 /// `?5` d_tag.
-const ADDRESSABLE_PRUNE_SQL: &str = "\
+pub(crate) const ADDRESSABLE_PRUNE_SQL: &str = "\
 DELETE FROM events \
 WHERE pubkey = ?2 AND kind = ?4 AND d_tag = ?5 AND id <> ?1 \
   AND (created_at < ?3 OR (created_at = ?3 AND id > ?1))";

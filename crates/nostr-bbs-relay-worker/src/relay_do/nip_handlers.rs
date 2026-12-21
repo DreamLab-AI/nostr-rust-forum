@@ -1506,6 +1506,23 @@ impl NostrRelayDO {
                 return;
             }
 
+            // A first-order decision must cite the request its case holds.
+            // Checked HERE, before `save_event`: storing a 31403 evicts the
+            // signer's earlier 31403 with the same `d`, so a decision whose
+            // `d` names one case and whose `e` cites another request (a
+            // member's kanban request reusing a live case's id) would replace
+            // the signer's real decision on that case even though its
+            // projection is then refused. See `decision_binding`.
+            if super::decision_binding::binds_by_request(&event) {
+                let held = self.case_request(case_id).await;
+                if let Some(reason) =
+                    super::decision_binding::response_binding_refusal(&event, &held)
+                {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
+            }
+
             // FR2.2: a decision on a consequential case must carry the human's
             // own words. Enforced HERE, before `save_event`, because a 31403 is
             // a signed event any client or script can publish straight to the

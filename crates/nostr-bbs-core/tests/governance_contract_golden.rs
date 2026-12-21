@@ -334,6 +334,86 @@ fn content_order_vectors() -> Value {
     })
 }
 
+/// A member key, for the foreign request in the binding vectors (all-`0x33`).
+const MEMBER_SECRET: [u8; 32] = [0x33; 32];
+
+/// File name of the response-binding vectors in the contract directory.
+const BINDING_FILE: &str = "response-binding-vectors.json";
+
+/// The rule the binding vectors pin, repeated in the contract README.
+const BINDING_RULE: &str = "A 31403 decides only the request its case holds: the case named by its d is the one the first 31402 with that d opened (followed only by that author's re-posts), and its e must cite that request. A 31402 by anyone else that reuses the d (any member may publish a kanban 31402) opens nothing, and a 31403 citing it decides nothing; a relay refuses such a 31403 before storing it, because storing a 31403 replaces the signer's earlier 31403 with the same d.";
+
+/// Whether `response` binds `case_request` under [`BINDING_RULE`]: same `d`,
+/// and the first unmarked (or `request`-marked) `e` is the request's id.
+fn binds(response: &NostrEvent, case_request: &NostrEvent) -> bool {
+    let e_tags = || response.tags.iter().filter(|t| t.len() >= 2 && t[0] == "e");
+    let cited = e_tags()
+        .find(|t| t.get(3).is_some_and(|m| m == "request"))
+        .or_else(|| e_tags().find(|t| t.get(3).is_none_or(|m| m.is_empty())))
+        .map(|t| t[1].as_str());
+    extract_d_tag(&response.tags).is_some()
+        && extract_d_tag(&response.tags) == extract_d_tag(&case_request.tags)
+        && cited == Some(case_request.id.as_str())
+}
+
+/// The binding vectors: the golden request and decision (binds), and a
+/// member's kanban-shaped 31402 reusing the case's `d` with a decision citing
+/// it (must not bind, though its `d` equals that request's `d` too).
+fn binding_vectors() -> Value {
+    let case_request = action_request();
+    let binding = action_response(&case_request.id);
+    let foreign = signed(
+        MEMBER_SECRET,
+        governance::KIND_ACTION_REQUEST,
+        NOW + 30,
+        vec![
+            tag(&["d", CASE_ID]),
+            tag(&["k", "30302"]),
+            tag(&["card_d", "golden-card"]),
+            tag(&["target_col", "done"]),
+        ],
+        canonical_json_string(&json!({ "fields": { "card_d": "golden-card" } })),
+    );
+    let content = canonical_json_string(&json!({
+        "action": "approve",
+        "reasoning": HUMAN_RATIONALE,
+    }));
+    let unbound = signed(
+        HUMAN_SECRET,
+        governance::KIND_ACTION_RESPONSE,
+        NOW + 90,
+        vec![
+            tag(&["d", CASE_ID]),
+            tag(&["e", &foreign.id]),
+            tag(&["k", "30302"]),
+        ],
+        content,
+    );
+    assert!(binds(&binding, &case_request), "the golden decision binds");
+    assert!(
+        !binds(&unbound, &case_request),
+        "a decision citing a foreign request does not bind the case"
+    );
+    assert_eq!(
+        extract_d_tag(&unbound.tags),
+        extract_d_tag(&foreign.tags),
+        "the unbound decision satisfies d-equals-request-d against the foreign request"
+    );
+    json!({
+        "rule": BINDING_RULE,
+        "case_request": case_request,
+        "foreign_request": foreign,
+        "vectors": [
+            { "name": "decision-cites-the-case-request", "binds": true, "response": binding },
+            {
+                "name": "decision-cites-a-foreign-request-reusing-the-case-d",
+                "binds": false,
+                "response": unbound,
+            },
+        ],
+    })
+}
+
 /// File name of the content-ordering vectors in the contract directory.
 const CONTENT_ORDER_FILE: &str = "content-key-order-vectors.json";
 
@@ -584,6 +664,7 @@ fn governance_golden_files_match_the_crate() {
     let index: Vec<(u64, &str, &str)> = examples.iter().map(|(k, n, p, _)| (*k, *n, *p)).collect();
     expected.push(("manifest.json".into(), render(&manifest(&index))));
     expected.push((CONTENT_ORDER_FILE.into(), render(&content_order_vectors())));
+    expected.push((BINDING_FILE.into(), render(&binding_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

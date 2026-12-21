@@ -115,6 +115,14 @@ pub enum KanbanError {
     /// bind to.
     #[error("approval request has no `d` tag (no case to decide)")]
     RequestWithoutCase,
+    /// The request is not a kanban approval request, or its `d` is outside
+    /// the kanban namespace ([`KANBAN_APPROVAL_D_PREFIX`]). A decision copies
+    /// the request's `d`, and any member may write a kanban request, so a
+    /// foreign `d` could name a live governance case.
+    #[error(
+        "this is not a kanban approval request in the kanban namespace (an older or foreign request); ask for the move again"
+    )]
+    RequestOutsideKanbanNamespace,
 }
 
 // -- Helpers --------------------------------------------------------------------
@@ -620,9 +628,31 @@ pub fn is_kanban_approval_request(event: &NostrEvent) -> bool {
             .any(|t| t.len() >= 2 && t[0] == "k" && t[1] == "30302")
 }
 
+/// Prefix of every kanban approval request's `d` tag (its case id).
+///
+/// A kanban decision (kind 31403) copies its request's `d`, and 31403 is
+/// addressable by `(kind, pubkey, d)`. Any member may publish a kanban
+/// request, so without a namespace a member could pick the id of a live
+/// governance case as the request's `d`, and an admin approving the card would
+/// sign a decision that replaces the admin's own earlier decision on that
+/// case. The request builder writes this prefix and the decision builders
+/// refuse any request without it. The relay independently refuses a decision
+/// that does not cite the request its case holds.
+pub const KANBAN_APPROVAL_D_PREFIX: &str = "kanban-approval:";
+
+/// Whether `d` is a kanban approval case id: the exact prefix followed by at
+/// least one character.
+pub fn is_kanban_approval_d(d: &str) -> bool {
+    d.strip_prefix(KANBAN_APPROVAL_D_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>> {
     let mut tags = vec![
-        vec!["d".to_string(), random_d_tag()],
+        vec![
+            "d".to_string(),
+            format!("{KANBAN_APPROVAL_D_PREFIX}{}", random_d_tag()),
+        ],
         vec!["k".to_string(), KIND_KANBAN_CARD.to_string()],
         vec!["a".to_string(), card_coord(&card.pubkey, &card.d_tag)],
         vec!["board".to_string(), card.board.clone()],
@@ -688,7 +718,11 @@ pub async fn create_card_approval_request_signer(
 /// request's `d`, which is the case id the request projects under, and its
 /// `e` is the request's event id. With a random `d` the decision named the
 /// right request but joined no case (KF-37). A request without a `d` names no
-/// case and is refused with [`KanbanError::RequestWithoutCase`].
+/// case and is refused with [`KanbanError::RequestWithoutCase`]; a request
+/// that is not a kanban approval request, or whose `d` is outside the kanban
+/// namespace ([`KANBAN_APPROVAL_D_PREFIX`]), is refused with
+/// [`KanbanError::RequestOutsideKanbanNamespace`], so an approval can never
+/// carry another case's id.
 pub async fn create_card_approval_response_signer(
     signer: &dyn Signer,
     request: &NostrEvent,
@@ -712,6 +746,9 @@ pub async fn create_card_approval_response_with_reasoning_signer(
     let case_id = crate::governance::extract_d_tag(&request.tags)
         .filter(|d| !d.is_empty())
         .ok_or(KanbanError::RequestWithoutCase)?;
+    if !is_kanban_approval_request(request) || !is_kanban_approval_d(case_id) {
+        return Err(KanbanError::RequestOutsideKanbanNamespace);
+    }
     let mut tags = vec![
         vec!["d".to_string(), case_id.to_string()],
         vec!["e".to_string(), request.id.clone()],
@@ -1543,6 +1580,71 @@ mod tests {
             assert!(create_card_approval_response_signer(&signer, &no_d, true)
                 .await
                 .is_err());
+        });
+    }
+
+    /// A kanban decision copies its request's `d`, and any member may write
+    /// a kanban 31402, so the builder decides only a request whose `d` is in
+    /// the kanban namespace: otherwise a member could choose a live
+    /// governance case's id and have an admin's approval replace the admin's
+    /// own earlier decision on that case (31403 is addressable by `d`).
+    #[test]
+    fn kanban_decision_refuses_a_request_outside_the_kanban_namespace() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            let request_d = crate::governance::extract_d_tag(&request.tags).unwrap();
+            assert!(
+                request_d.starts_with(KANBAN_APPROVAL_D_PREFIX),
+                "the request builder writes a namespaced d: {request_d}"
+            );
+            assert!(request_d.len() > KANBAN_APPROVAL_D_PREFIX.len());
+
+            // The same request, re-signed with a governance case's id as `d`.
+            for foreign in [
+                "urn:agentbox:thing:golden:proposal-0123456789ab",
+                "0123456789abcdef0123456789abcdef",
+                KANBAN_APPROVAL_D_PREFIX,
+                "Kanban-Approval:0123",
+                " kanban-approval:0123",
+            ] {
+                let mut crafted = request.clone();
+                for t in crafted.tags.iter_mut().filter(|t| t[0] == "d") {
+                    t[1] = foreign.to_string();
+                }
+                for approve in [true, false] {
+                    let refused = create_card_approval_response_with_reasoning_signer(
+                        &signer,
+                        &crafted,
+                        approve,
+                        Some("Reviewed the card and the linked evidence."),
+                    )
+                    .await;
+                    assert!(
+                        matches!(refused, Err(KanbanError::RequestOutsideKanbanNamespace)),
+                        "{foreign:?} must be refused, got {refused:?}"
+                    );
+                }
+            }
+
+            // Not a kanban request at all (no `k=30302`): refused too.
+            let mut plain = request.clone();
+            plain.tags.retain(|t| t[0] != "k");
+            assert!(matches!(
+                create_card_approval_response_signer(&signer, &plain, true).await,
+                Err(KanbanError::RequestOutsideKanbanNamespace)
+            ));
+
+            // The genuine request still decides.
+            assert!(
+                create_card_approval_response_signer(&signer, &request, true)
+                    .await
+                    .is_ok()
+            );
         });
     }
 

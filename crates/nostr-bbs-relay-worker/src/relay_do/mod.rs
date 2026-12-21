@@ -25,6 +25,7 @@
 
 mod broadcast;
 mod calendar_projection;
+mod decision_binding;
 mod filter;
 mod kanban_gate;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};

@@ -7,6 +7,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay refuses, before storing it, a kind-31403 decision whose `e` does
+  not cite the request its case (its `d`) holds (`blocked: decision_case_missing`, `decision_cites_no_request`,
+  `decision_request_not_case_request`). Before, such a decision was stored and only its projection refused, and storing it
+  replaced the signer's earlier decision on that case: since the KF-37 fix a member could make a kanban request reuse a
+  live case's `d`, so an admin's approval of it evicted their own decision on that case (KF-38). Kanban requests now carry
+  `d` = `kanban-approval:<random>` (`KANBAN_APPROVAL_D_PREFIX`), and the kanban decision builders refuse any other request
+  (`KanbanError::RequestOutsideKanbanNamespace`); a kanban request made before this change must be raised again. New
+  contract vectors: `contracts/governance/v1/response-binding-vectors.json`.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** tests now pin the migration contract (the numbered files are
   apply-once; `ensure_schema` and the auth bootstrap are the idempotent path; no repeated number beyond the two `0015`
   files; no unlisted destructive statement from `0012` on). Three fixes found by them: `0012` no longer creates

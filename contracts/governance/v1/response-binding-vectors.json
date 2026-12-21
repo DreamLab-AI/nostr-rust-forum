@@ -1,0 +1,137 @@
+{
+  "case_request": {
+    "content": "{\"fields\":{\"proposal_urn\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"propose_iri\":\"urn:ngm:class:golden-example\",\"score\":0.92,\"term\":\"Golden example\"},\"reasoning\":\"Three independent notes define the term identically.\",\"context_url\":\"urn:ngm:class:golden-example\",\"risk_tier\":\"high\",\"confidence\":0.75,\"task_properties\":{\"verifiability\":\"partial\",\"reversibility\":\"compensable\",\"stakes\":\"significant\"},\"probe\":null}",
+    "created_at": 1790078402,
+    "id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+    "kind": 31402,
+    "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "sig": "54a43d9fbc195f538d086c11870e223f7aa833c94a5ee9ae18736d5bbbb4bbcf87a94fa05d84b9573573fb32cfb77b32b12e41d2c41cbc00bf2d1a032ae5d129",
+    "tags": [
+      [
+        "d",
+        "urn:agentbox:thing:golden:proposal-0123456789ab"
+      ],
+      [
+        "a",
+        "31400:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa:ontology-governance"
+      ],
+      [
+        "priority",
+        "high"
+      ],
+      [
+        "category",
+        "knowledge_enrichment"
+      ],
+      [
+        "subject-kind",
+        "opaque"
+      ],
+      [
+        "subject-id",
+        "urn:ngm:class:golden-example"
+      ],
+      [
+        "title",
+        "Promote Golden example"
+      ],
+      [
+        "risk-tier",
+        "high"
+      ],
+      [
+        "context_url",
+        "urn:ngm:class:golden-example"
+      ],
+      [
+        "tp-verifiability",
+        "partial"
+      ],
+      [
+        "tp-reversibility",
+        "compensable"
+      ],
+      [
+        "tp-stakes",
+        "significant"
+      ]
+    ]
+  },
+  "foreign_request": {
+    "content": "{\"fields\":{\"card_d\":\"golden-card\"}}",
+    "created_at": 1790078430,
+    "id": "bb31b4a02df43d5d5e0019b0f70eafbc042ccb0ed043f68338f9470806d3b924",
+    "kind": 31402,
+    "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+    "sig": "28c3add13ba18ee782dcab79fc6a6d1b47fd84bee0e59af6883a636a5bbf5fb1259398eac41910fd4f0a6eafb217aefcf6490baac88d70cce9e8f8b5043e7096",
+    "tags": [
+      [
+        "d",
+        "urn:agentbox:thing:golden:proposal-0123456789ab"
+      ],
+      [
+        "k",
+        "30302"
+      ],
+      [
+        "card_d",
+        "golden-card"
+      ],
+      [
+        "target_col",
+        "done"
+      ]
+    ]
+  },
+  "rule": "A 31403 decides only the request its case holds: the case named by its d is the one the first 31402 with that d opened (followed only by that author's re-posts), and its e must cite that request. A 31402 by anyone else that reuses the d (any member may publish a kanban 31402) opens nothing, and a 31403 citing it decides nothing; a relay refuses such a 31403 before storing it, because storing a 31403 replaces the signer's earlier 31403 with the same d.",
+  "vectors": [
+    {
+      "binds": true,
+      "name": "decision-cites-the-case-request",
+      "response": {
+        "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      }
+    },
+    {
+      "binds": false,
+      "name": "decision-cites-a-foreign-request-reusing-the-case-d",
+      "response": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078490,
+        "id": "1f67aabf7ed7a3ca8f27ae63d1c01a82c08fdfef57e7798d50bbc97b28a4dbb7",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "668be638bce961c534fdf077ca7d791c2d3cc2792b88d43bed3c405ea9e4d719271ce905c61a097882b261e4369dd62a1476c6535e78a9431fa44f6ee6c65452",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "bb31b4a02df43d5d5e0019b0f70eafbc042ccb0ed043f68338f9470806d3b924"
+          ],
+          [
+            "k",
+            "30302"
+          ]
+        ]
+      }
+    }
+  ]
+}
