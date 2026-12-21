@@ -127,6 +127,9 @@ panel they fall due together:
    describes the page": the corpus has moved on, the digest no longer matches,
    and applying it would write stale frontmatter over newer.
 
+A decision or appeal signed after that instant is refused even before the case is closed
+(`blocked: proposal_expired`); a supersession that rejects is still taken (ADR-2013, note of 2026-12-21).
+
 The panel deadline is set to match `stale_after` on purpose (forum ADR-2013), so
 both sweeps land on the same five-minute cron tick rather than a day either side
 of each other. Both receipts land on the same case, and that is the honest

@@ -7,6 +7,15 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A decision signed after its proposal expired is refused (ADR-2013), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: a kind-31403 or an appeal signed after the case's `stale_after` is refused before storage with
+    `blocked: proposal_expired`. The relay used to take it until the five-minute sweep closed the case. The signed
+    `created_at` is compared; the expiry second is in time. A supersession that rejects is still taken.
+  - `GET /api/governance/decisions` entries gain `proposal_stale_after` and `signed_after_expiry`, which mark decisions
+    taken before this rule. They stay in force; `scripts/sql/decisions-signed-after-expiry.sql` lists them (read-only).
+  - New `nostr_bbs_core::governance::{expired_proposal_refusal, PROPOSAL_EXPIRED}` and vectors
+    `contracts/governance/v1/expired-proposal-vectors.json`.
 - **Content a moderator removed cannot come back or get stuck (KF-67, KF-69), `nostr-bbs-relay-worker`,
   `nostr-bbs-forum-client`. No schema change.**
   - Fix: a kind-31403 whose decision row records a removal is refused by the store itself, so a delivery or an envelope

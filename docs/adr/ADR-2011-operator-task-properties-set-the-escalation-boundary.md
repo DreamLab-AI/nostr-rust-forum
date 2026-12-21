@@ -213,3 +213,14 @@ Receipts: `.claude/evidence/m4-2026-10-02/` (one JSON per probe, summaries, stdo
 - *Accumulated store* (`.deepsec-gate/data/nostr-rust-forum`, kept untouched as the ledger): `.deepsec-gate/reports/20260914T211502Z/receipt.json`, revision `afe863a`, **BLOCK**, 2 HIGH (both protected-read gate bypasses), fixed in `a14b2b7` and `12a10da`. The store never retires a fixed finding, so this verdict cannot turn green on its own.
 - *Fresh store* (project id `nrf-deepsec-head-341c5d2`, a detached worktree of the deployed `341c5d2` under `.tmp/`, `--files-from` the 27 code files the feature and its follow-ups touched, deepsec 2.3.10, 75-minute cap). The first attempt (15:02Z) died at 15:34Z with 20 of 27 files analysed; the re-run completed. Receipt: `.tmp/nrf-deepsec-head-341c5d2/.deepsec-gate/.deepsec-gate/reports/20261002T173331Z-resume/receipt.json`, **BLOCK**, 1 finding at or above HIGH: `stores/case_projection.rs:49,87,96`, cross-author projection lookup (finding `finding_d4dc5fdca9f6c089`). It was introduced in `98b99a4`, not pre-existing, and is fixed in `ff5780a` with two tests. Below the bar: 3 MEDIUM (the probe digest on the raw signed 31402, the known partial blindness, reported twice; an agent's self-declared `low` overriding the relay's advertised default tier) and 7 BUG (among them panel retirement without a replay tombstone, the probe's unbounded body reads, P10's fixed 3 s wait, the NIP-40 sweep on a non-numeric `expiration`). These are open, not triaged as fixed. An earlier fresh attempt at `98b99a4` (`nrf-deepsec-fresh-20261002`) also died at 16 of 27 files and is not a verdict.
 
+## Note 2026-12-21: who publishes panels, and what an agent can still set
+
+- **The publisher.** "Known limits (client)", item 3, says panels are published "today" by agentbox. Agentbox is retired.
+  No code in this repository publishes a panel for a deployment; whoever operates the publishing agent declares the triple,
+  and the README's governance tags remain the requirement.
+- **An agent can still set its own tier.** The title is not yet true of every request. A 31402 that cites no panel and
+  declares `low` is stored as `low`, because the panel is chosen by the request. ADR-2024 binds the panel to the agent at
+  registration and makes the advertised default a floor, but `GOVERNANCE_PANEL_BINDING` is `"warn"` in the relay's
+  template: the relay computes the bound tier, logs a difference and stores the legacy one
+  (`relay_do/panel_binding.rs`). Only `enforce` closes this, and its precondition is ADR-2024's. No header field changes:
+  `implementation_status` is `partial` already.

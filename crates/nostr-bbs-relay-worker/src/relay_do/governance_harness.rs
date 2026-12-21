@@ -482,6 +482,7 @@ impl GovernanceIo for Relay {
                     to_share_state: r.get(6)?,
                     assigned_to: r.get(7)?,
                     updated_at: r.get::<_, i64>(8)? as f64,
+                    stale_after: r.get::<_, Option<i64>>(9)?.map(|t| t as f64),
                 })
             })
             .optional()
@@ -651,6 +652,7 @@ impl SupersessionIo for Relay {
                         broker_pubkey: r.get(0)?,
                         case_id: r.get(1)?,
                         superseded_by: r.get(2)?,
+                        stale_after: r.get::<_, Option<i64>>(3)?.map(|t| t as f64),
                     })
                 },
             )

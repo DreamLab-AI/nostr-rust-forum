@@ -799,6 +799,9 @@ pub(crate) struct SupersededDecisionRow {
     /// Its successor, if it has been superseded already.
     #[serde(default)]
     pub superseded_by: Option<String>,
+    /// When the proposal on that case expires (ADR-2013); `None` for never.
+    #[serde(default)]
+    pub stale_after: Option<f64>,
 }
 
 /// Why an appeal is refused (stage error `projection-failed`).

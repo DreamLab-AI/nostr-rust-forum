@@ -18,7 +18,9 @@
 //!    core rule [`governance::first_order_decision_refusal`] (the case is open
 //!    to a decision, a recognised outcome, a human on a high case, no
 //!    self-review, a complete outcome, a forward share move) against the case
-//!    as it is, then the projection's own plan [`plan_action_response`]. A
+//!    as it is, then that the decision was signed before the proposal expired
+//!    ([`governance::expired_proposal_refusal`], ADR-2013), then the
+//!    projection's own plan [`plan_action_response`]. A
 //!    refusal is `OK false` with a `blocked:` reason, and nothing is stored.
 //!    A repeat of a decision the relay has already projected is admitted.
 //! 2. [`claim`] projects the decision BEFORE storing it. The projection batch
@@ -61,7 +63,7 @@ use super::NostrRelayDO;
 /// The case row the gates read. Binds `?1` case id.
 pub(crate) const GATE_CASE_SQL: &str =
     "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-     from_share_state, to_share_state, assigned_to, updated_at \
+     from_share_state, to_share_state, assigned_to, updated_at, stale_after \
      FROM broker_cases WHERE id = ?1 LIMIT 1";
 
 /// The case's latest decision, as the projection batch orders them. Binds
@@ -175,9 +177,17 @@ pub(crate) struct GateCaseRow {
     #[serde(default)]
     pub(crate) assigned_to: Option<String>,
     pub(crate) updated_at: f64,
+    /// When the proposal the case holds expires (ADR-2013); `None` for never.
+    #[serde(default)]
+    pub(crate) stale_after: Option<f64>,
 }
 
 impl GateCaseRow {
+    /// [`governance::expired_proposal_refusal`] for `event` on this case.
+    pub(crate) fn expiry_refusal(&self, event: &NostrEvent) -> Option<&'static str> {
+        governance::expired_proposal_refusal(event, self.stale_after.map(|t| t as i64))
+    }
+
     /// The projection's view of the row.
     pub(crate) fn as_broker_row(&self) -> BrokerCaseRow {
         BrokerCaseRow {
@@ -419,6 +429,12 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     }
     if decided_by_this {
         return Ok(Some(AdmittedDecision::Repeat));
+    }
+    // The case can be past its expiry and still open: the sweep that closes it
+    // runs on a timer. A re-posted request changes the expiry together with
+    // the request the case holds, which the projection batch checks.
+    if let Some(reason) = case.expiry_refusal(event) {
+        return Err(reason.to_string());
     }
 
     // The projection's own plan, against the same row: it must agree with the

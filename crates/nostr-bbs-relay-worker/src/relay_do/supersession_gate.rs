@@ -58,7 +58,9 @@ use super::NostrRelayDO;
 /// The decision row a supersession names. Binds `?1` decision id.
 pub(crate) const SUPERSEDED_DECISION_SQL: &str = concat!(
     "SELECT d.broker_pubkey AS broker_pubkey, d.case_id AS case_id, \
-            d.superseded_by AS superseded_by FROM broker_decisions d \
+            d.superseded_by AS superseded_by, \
+            (SELECT c.stale_after FROM broker_cases c WHERE c.id = d.case_id) AS stale_after \
+     FROM broker_decisions d \
      WHERE d.decision_id = ?1 AND (?2 IS NULL OR ",
     decision_row_names_event!("?2"),
     ") LIMIT 1"
@@ -237,6 +239,15 @@ pub(crate) async fn admit<I: SupersessionIo + ?Sized>(
         event.created_at,
     )
     .map_err(|e| format!("blocked: {}", e.token()))?;
+    // A target already marked with this very event was superseded by it: a
+    // repeat, or a delivery to complete. Otherwise an expired proposal can
+    // still be rejected, but not adopted (ADR-2013).
+    if target.superseded_by.as_deref() != Some(plan.decision_id.as_str()) {
+        let stale_after = target.stale_after.map(|t| t as i64);
+        if let Some(reason) = governance::expired_proposal_refusal(event, stale_after) {
+            return Err(reason.to_string());
+        }
+    }
     Ok(Some(AdmittedSupersession {
         case_id: case_id.to_string(),
         superseded_decision_id: plan.superseded_decision_id,
@@ -524,14 +535,14 @@ mod tests {
         fn target(&self, decision_id: &str) -> Option<SupersededDecisionRow> {
             self.conn
                 .query_row(
-                    "SELECT broker_pubkey, case_id, superseded_by FROM broker_decisions \
-                     WHERE decision_id = ?1",
-                    [decision_id],
+                    SUPERSEDED_DECISION_SQL,
+                    rusqlite::params![decision_id, None::<String>],
                     |r| {
                         Ok(SupersededDecisionRow {
                             broker_pubkey: r.get(0)?,
                             case_id: r.get(1)?,
                             superseded_by: r.get(2)?,
+                            stale_after: r.get::<_, Option<i64>>(3)?.map(|t| t as f64),
                         })
                     },
                 )

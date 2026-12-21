@@ -1737,6 +1737,74 @@ pub fn first_order_decision_refusal(
     }
 }
 
+// ── What an expired proposal still takes (ADR-2013) ──────────────────────────
+
+/// The reason a relay gives for a governance event signed after the proposal
+/// on its case expired ([`expired_proposal_refusal`]). It is not stored.
+pub const PROPOSAL_EXPIRED: &str = "blocked: proposal_expired";
+
+/// Whether a relay must refuse `event` because the proposal on the case it
+/// names had expired when it was signed.
+///
+/// `stale_after` is the case's expiry in unix seconds, `None` for a case whose
+/// request declared none (only an ontology proposal declares one). The event's
+/// own signed `created_at` is compared, by
+/// [`is_expired`](crate::ontology_governance::is_expired): an event signed in
+/// the expiry second is in time. Refused when late:
+///
+/// - a first-order kind-31403, whatever its outcome: the proposal closes
+///   without a decision;
+/// - a superseding kind-31403, unless its outcome is `reject`. Taking a
+///   decision back stays possible; adopting, amending or delegating an expired
+///   proposal through a supersession does not;
+/// - an appeal (a kind-31402 with an `appeal`-marked `e` tag): the case it
+///   reopened could take no decision.
+///
+/// No other event is checked here. A relay asks this only about an event it
+/// has not already projected: a repeat of one it took is acknowledged.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::governance::{
+///     expired_proposal_refusal, KIND_ACTION_RESPONSE, PROPOSAL_EXPIRED,
+/// };
+///
+/// let mut decision = NostrEvent {
+///     id: "1".repeat(64),
+///     pubkey: "2".repeat(64),
+///     created_at: 1_000,
+///     kind: KIND_ACTION_RESPONSE,
+///     tags: vec![vec!["d".into(), "case".into()]],
+///     content: r#"{"action":"approve"}"#.into(),
+///     sig: "3".repeat(128),
+/// };
+/// assert_eq!(expired_proposal_refusal(&decision, Some(1_000)), None);
+/// decision.created_at = 1_001;
+/// assert_eq!(expired_proposal_refusal(&decision, Some(1_000)), Some(PROPOSAL_EXPIRED));
+/// assert_eq!(expired_proposal_refusal(&decision, None), None);
+/// ```
+pub fn expired_proposal_refusal(
+    event: &NostrEvent,
+    stale_after: Option<i64>,
+) -> Option<&'static str> {
+    let signed_at = i64::try_from(event.created_at).unwrap_or(i64::MAX);
+    if !crate::ontology_governance::is_expired(stale_after?, signed_at) {
+        return None;
+    }
+    let late = match event.kind {
+        KIND_ACTION_RESPONSE => {
+            extract_supersedes_target(&event.tags).is_none()
+                || !matches!(
+                    broker::DecisionOutcome::from_response_content(&event.content),
+                    Some(broker::DecisionOutcome::Reject)
+                )
+        }
+        KIND_ACTION_REQUEST => extract_appeal_target(&event.tags).is_some(),
+        _ => false,
+    };
+    late.then_some(PROPOSAL_EXPIRED)
+}
+
 // ── Which appeal a case takes ────────────────────────────────────────────────
 
 /// Case states an appeal may reopen.
