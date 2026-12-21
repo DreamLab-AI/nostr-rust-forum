@@ -291,6 +291,11 @@ pub(crate) trait GovernanceIo {
     /// The case of the decision projected from the event `event_id`
     /// ([`DECISION_CASE_SQL`]).
     async fn decision_case(&self, event_id: &str) -> Result<Option<String>, ()>;
+    /// The text the decision row keyed by the 31403 `event_id` keeps
+    /// (`governance_evidence::DECISION_SIGNED_EVENT_SQL`): its signed event,
+    /// or the redacted record a moderator's removal left; `Ok(None)` for no
+    /// row or no copy, `Err` when the database did not answer.
+    async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()>;
     /// Run the ADR-2010 stage machine with this commit.
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome;
     /// Run an undo batch: whether its first statement changed a row.
@@ -456,6 +461,31 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     }))))
 }
 
+/// A 31403 whose content a moderator removed is never stored again, whatever
+/// the tombstones hold (a database reset empties them, and an orphan's removal
+/// before this check wrote none): the decision row's removal record outlives
+/// both. Runs before every other 31403 gate. `Err(reason)` refuses the event
+/// with `OK false` ([`moderation_events::DECISION_REMOVED_BY_MODERATION`], or
+/// a retryable lookup failure); any other kind passes.
+///
+/// [`moderation_events::DECISION_REMOVED_BY_MODERATION`]: nostr_bbs_core::moderation_events::DECISION_REMOVED_BY_MODERATION
+pub(crate) async fn removed_decision_refusal<I: GovernanceIo + ?Sized>(
+    io: &I,
+    event: &NostrEvent,
+) -> Result<(), String> {
+    if event.kind != governance::KIND_ACTION_RESPONSE {
+        return Ok(());
+    }
+    let record = io
+        .decision_record(&event.id)
+        .await
+        .map_err(|()| DECISION_LOOKUP_FAILED.to_string())?;
+    match nostr_bbs_core::moderation_events::removed_decision_refusal(event, record.as_deref()) {
+        Some(reason) => Err(reason.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// Project an admitted decision before it is stored. `Ok(true)` when this
 /// delivery committed the projection, `Ok(false)` when it was already
 /// committed (a repeat); `Err(reason)` refuses the event, which is not stored.
@@ -613,6 +643,21 @@ impl GovernanceIo for NostrRelayDO {
             .first::<Row>(None)
             .await
             .map(|row| row.map(|r| r.decision_id))
+            .map_err(|_| ())
+    }
+
+    async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            signed_event: Option<String>,
+        }
+        let db = self.env.d1("DB").map_err(|_| ())?;
+        db.prepare(crate::governance_evidence::DECISION_SIGNED_EVENT_SQL)
+            .bind(&[JsValue::from_str(event_id)])
+            .map_err(|_| ())?
+            .first::<Row>(None)
+            .await
+            .map(|row| row.and_then(|r| r.signed_event))
             .map_err(|_| ())
     }
 

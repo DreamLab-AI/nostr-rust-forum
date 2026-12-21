@@ -508,6 +508,19 @@ impl GovernanceIo for Relay {
             .unwrap())
     }
 
+    async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()> {
+        // A failed lookup (a missing column) is `Err`, as D1's would be.
+        self.conn
+            .query_row(
+                crate::governance_evidence::DECISION_SIGNED_EVENT_SQL,
+                [event_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(|_| ())
+    }
+
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome {
         receipts::apply_with_receipt(self, correlation, commit, 1).await
     }

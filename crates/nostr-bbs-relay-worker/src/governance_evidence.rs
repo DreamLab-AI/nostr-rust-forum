@@ -98,36 +98,55 @@ pub(crate) const REDACT_DECISION_SQL: &str = "UPDATE broker_decisions \
        AND (signed_event IS NULL OR NOT json_valid(signed_event) \
             OR json_extract(signed_event, '$.id') = ?1)";
 
+/// The condition, on a `broker_decisions` row aliased `rd` and the id bound
+/// as `?1`, that it is the row this event projected and records its removal
+/// (a redacted record with `removed`, whose `id` is the event's).
+macro_rules! removal_recorded_row {
+    () => {
+        "rd.decision_id = 'dec-' || substr(?1, 1, 16) \
+           AND json_valid(rd.signed_event) \
+           AND json_extract(rd.signed_event, '$.id') = ?1 \
+           AND json_type(rd.signed_event, '$.removed') = 'object'"
+    };
+}
+
 /// The condition, on the id bound as `?1`, that the decision row this event
-/// projected records its removal (a redacted record with `removed`, whose `id`
-/// is the event's). The removal's tombstones and delete run only under it.
+/// projected records its removal. The removal's delete runs only under it.
 macro_rules! removal_recorded {
     () => {
-        "EXISTS (SELECT 1 FROM broker_decisions rd \
-           WHERE rd.decision_id = 'dec-' || substr(?1, 1, 16) \
-             AND json_valid(rd.signed_event) \
-             AND json_extract(rd.signed_event, '$.id') = ?1 \
-             AND json_type(rd.signed_event, '$.removed') = 'object')"
+        concat!(
+            "EXISTS (SELECT 1 FROM broker_decisions rd WHERE ",
+            removal_recorded_row!(),
+            ")"
+        )
     };
 }
 
 /// The id tombstone for a decision being removed, under its real author, only
 /// once its row records the removal. Binds `?1` the event id, `?2` now.
+///
+/// Written from the decision row's removal record (its `id` and `pubkey`),
+/// not from `events`: a decision in force whose envelope is not stored (an
+/// orphan, or one a reset removed) is tombstoned too, so a resend of the
+/// original is refused like any deleted event.
 pub(crate) const DECISION_REMOVAL_TOMBSTONE_SQL: &str = concat!(
     "INSERT OR IGNORE INTO deleted_events (id, pubkey, deleted_at) \
-     SELECT id, pubkey, ?2 FROM events \
-     WHERE id = ?1 AND length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*' AND ",
-    removal_recorded!()
+     SELECT ?1, json_extract(rd.signed_event, '$.pubkey'), ?2 FROM broker_decisions rd \
+     WHERE length(?1) = 64 AND ?1 NOT GLOB '*[^0-9a-f]*' AND ",
+    removal_recorded_row!()
 );
 
 /// The address tombstone for a decision being removed (versions up to its
 /// `created_at`, clamped to now), only once its row records the removal.
-/// Binds `?1` the event id, `?2` now.
+/// Binds `?1` the event id, `?2` now. From the row's removal record too: kind
+/// 31403, its signer, its `d` (the row's case, which a decision's `d` names)
+/// and its `created_at`.
 pub(crate) const DECISION_REMOVAL_ADDRESS_TOMBSTONE_SQL: &str = concat!(
     "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
-     SELECT kind, pubkey, d_tag, MIN(created_at, ?2) FROM events \
-     WHERE id = ?1 AND kind = 31403 AND ",
-    removal_recorded!(),
+     SELECT 31403, json_extract(rd.signed_event, '$.pubkey'), rd.case_id, \
+            MIN(json_extract(rd.signed_event, '$.created_at'), ?2) FROM broker_decisions rd \
+     WHERE json_extract(rd.signed_event, '$.kind') = 31403 AND ",
+    removal_recorded_row!(),
     " ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
      WHERE excluded.deleted_until > deleted_addresses.deleted_until"
 );

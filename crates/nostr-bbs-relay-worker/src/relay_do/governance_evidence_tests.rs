@@ -82,6 +82,9 @@ impl GovernanceIo for Faulty<'_> {
     async fn decision_case(&self, event_id: &str) -> Result<Option<String>, ()> {
         GovernanceIo::decision_case(self.relay, event_id).await
     }
+    async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()> {
+        GovernanceIo::decision_record(self.relay, event_id).await
+    }
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome {
         GovernanceIo::commit(self.relay, correlation, commit).await
     }

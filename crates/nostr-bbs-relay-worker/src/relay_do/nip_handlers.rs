@@ -1561,6 +1561,16 @@ impl NostrRelayDO {
             }
         }
 
+        // A 31403 whose content a moderator removed is refused before every
+        // other gate (`blocked: decision_removed_by_moderation`), read from
+        // the decision row's removal record, which outlives the tombstones: a
+        // database reset empties those, and before this check a removed
+        // orphan had none. A resend of the original is never stored again.
+        if let Err(reason) = super::decision_gate::removed_decision_refusal(self, &event).await {
+            Self::send_ok(ws, &event.id, false, &reason);
+            return;
+        }
+
         // F6 (DDD §7a): a *superseding* kind-31403 — one carrying an `e`-tag
         // with the `supersedes` marker — is checked here, before storage, by
         // everything its projection checks: the target exists, is on the same

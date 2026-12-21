@@ -379,6 +379,61 @@ pub fn removal_attestation_refusal(
     None
 }
 
+/// The refusal a relay sends for a kind-31403 whose content a moderator has
+/// removed: the relay's decision record for it carries a removal record.
+pub const DECISION_REMOVED_BY_MODERATION: &str = "blocked: decision_removed_by_moderation";
+
+/// Why a relay refuses to store `event` again, given `record`, the text the
+/// relay keeps for the decision `event` projected (its decision row's copy of
+/// the signed event, or the redacted record that replaced it): `None` when it
+/// does not refuse.
+///
+/// It refuses ([`DECISION_REMOVED_BY_MODERATION`]) a kind-31403 when `record`
+/// is a JSON object whose `id` is the event's own id and which carries a
+/// `removed` object, the removal record a moderator's removal leaves. That
+/// record outlives every tombstone (a database reset empties those), so
+/// anyone who still holds the original signed event cannot have it stored and
+/// served again once a moderator has removed it. A record of another event,
+/// a record that still holds the full event, or no record at all refuses
+/// nothing; any other kind is never refused by this rule.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::moderation_events::{
+///     removed_decision_refusal, DECISION_REMOVED_BY_MODERATION,
+/// };
+/// let decision = NostrEvent {
+///     id: "ab".repeat(32),
+///     pubkey: "cd".repeat(32),
+///     created_at: 1,
+///     kind: 31403,
+///     tags: vec![vec!["d".into(), "case-1".into()]],
+///     content: "{}".into(),
+///     sig: "00".repeat(64),
+/// };
+/// let removed = format!(
+///     r#"{{"id":"{}","removed":{{"by":"{}","at":2}}}}"#,
+///     decision.id,
+///     "ef".repeat(32)
+/// );
+/// assert_eq!(
+///     removed_decision_refusal(&decision, Some(&removed)),
+///     Some(DECISION_REMOVED_BY_MODERATION)
+/// );
+/// assert_eq!(removed_decision_refusal(&decision, None), None);
+/// ```
+pub fn removed_decision_refusal(event: &NostrEvent, record: Option<&str>) -> Option<&'static str> {
+    if event.kind != crate::governance::KIND_ACTION_RESPONSE {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_str(record?).ok()?;
+    let names_event = record.get("id").and_then(serde_json::Value::as_str) == Some(&event.id);
+    let removed = record
+        .get("removed")
+        .is_some_and(serde_json::Value::is_object);
+    (names_event && removed).then_some(DECISION_REMOVED_BY_MODERATION)
+}
+
 // ── Public API: unsigned event builders ───────────────────────────────────
 
 /// Build an unsigned Ban event. Caller must sign with an admin key.
