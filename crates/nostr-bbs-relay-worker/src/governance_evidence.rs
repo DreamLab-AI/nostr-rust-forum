@@ -12,8 +12,12 @@
 //!   (`governance_events_kept`). An operator who must remove one for its
 //!   content uses the report route, one event at a time.
 //! - **Report "delete"** (a moderator removing one event for its content)
-//!   still deletes it. When it is a decision with a decision row, the row's
-//!   `signed_event` is replaced by a redacted record: the fields that bind the
+//!   still deletes it. What the target is is read first, and a lookup that
+//!   fails removes nothing (review 17, R17-1). When it is a decision with a
+//!   decision row, the redaction, the tombstones and the DELETE run as one D1
+//!   batch ([`decision_removal_statements`]), and the tombstones and the
+//!   DELETE act only once the row records the removal, so a removal never
+//!   half-happens. The row's `signed_event` is replaced by a redacted record: the fields that bind the
 //!   envelope (`id`, `pubkey`, `created_at`, `kind`, `tags`, `sig`), the
 //!   SHA-256 of the removed content, and who removed it, when and by which
 //!   route; the content itself goes, and so does the row's `reasoning`, which
@@ -72,9 +76,86 @@ pub(crate) const REDACT_DECISION_SQL: &str = "UPDATE broker_decisions \
        AND (signed_event IS NULL OR NOT json_valid(signed_event) \
             OR json_extract(signed_event, '$.id') = ?1)";
 
+/// The condition, on the id bound as `?1`, that the decision row this event
+/// projected records its removal (a redacted record with `removed`, whose `id`
+/// is the event's). The removal's tombstones and delete run only under it.
+macro_rules! removal_recorded {
+    () => {
+        "EXISTS (SELECT 1 FROM broker_decisions rd \
+           WHERE rd.decision_id = 'dec-' || substr(?1, 1, 16) \
+             AND json_valid(rd.signed_event) \
+             AND json_extract(rd.signed_event, '$.id') = ?1 \
+             AND json_type(rd.signed_event, '$.removed') = 'object')"
+    };
+}
+
+/// The id tombstone for a decision being removed, under its real author, only
+/// once its row records the removal. Binds `?1` the event id, `?2` now.
+pub(crate) const DECISION_REMOVAL_TOMBSTONE_SQL: &str = concat!(
+    "INSERT OR IGNORE INTO deleted_events (id, pubkey, deleted_at) \
+     SELECT id, pubkey, ?2 FROM events \
+     WHERE id = ?1 AND length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*' AND ",
+    removal_recorded!()
+);
+
+/// The address tombstone for a decision being removed (versions up to its
+/// `created_at`, clamped to now), only once its row records the removal.
+/// Binds `?1` the event id, `?2` now.
+pub(crate) const DECISION_REMOVAL_ADDRESS_TOMBSTONE_SQL: &str = concat!(
+    "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
+     SELECT kind, pubkey, d_tag, MIN(created_at, ?2) FROM events \
+     WHERE id = ?1 AND kind = 31403 AND ",
+    removal_recorded!(),
+    " ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
+     WHERE excluded.deleted_until > deleted_addresses.deleted_until"
+);
+
+/// Delete a decision's stored envelope, only once its row records the
+/// removal: a redaction that did not land leaves the event stored, whatever
+/// else ran (review 17, R17-1). Binds `?1` the event id.
+pub(crate) const DECISION_REMOVAL_DELETE_SQL: &str =
+    concat!("DELETE FROM events WHERE id = ?1 AND ", removal_recorded!());
+
+/// The one D1 batch that removes a decision for its content: redact the row,
+/// tombstone the id and the address, delete the envelope. D1 runs a batch as
+/// one transaction, so it lands whole or not at all, and each statement after
+/// the redaction acts only if the redaction is there. `record` is
+/// [`redacted_envelope`] of the event.
+pub(crate) fn decision_removal_statements(
+    event_id: &str,
+    record: &str,
+    now: u64,
+) -> Vec<(&'static str, Vec<crate::relay_do::decision_gate::Bind>)> {
+    use crate::relay_do::decision_gate::Bind;
+    let id = || Bind::Text(event_id.to_string());
+    vec![
+        (
+            REDACT_DECISION_SQL,
+            vec![id(), Bind::Text(record.to_string())],
+        ),
+        (
+            DECISION_REMOVAL_TOMBSTONE_SQL,
+            vec![id(), Bind::Number(now as f64)],
+        ),
+        (
+            DECISION_REMOVAL_ADDRESS_TOMBSTONE_SQL,
+            vec![id(), Bind::Number(now as f64)],
+        ),
+        (DECISION_REMOVAL_DELETE_SQL, vec![id()]),
+    ]
+}
+
 /// What a report deletion found the target to be, for the operator's reply.
 pub(crate) const EVIDENCE_DECISION_REDACTED: &str =
     "a decision in force: its row keeps a redacted record (no content), served as envelope_removed";
+/// A decision whose row the removal batch could not redact (its kept event is
+/// another event's): nothing was removed.
+pub(crate) const EVIDENCE_DECISION_KEPT: &str =
+    "a decision in force whose row could not be redacted: the envelope was kept";
+/// A decision row with no copy of the content and no stored envelope: there
+/// was nothing to redact or delete.
+pub(crate) const EVIDENCE_DECISION_NO_COPY: &str =
+    "a decision row with no copy of the content (already removed, or never kept): nothing to remove";
 /// A held request or admitted appeal: no copy is kept.
 pub(crate) const EVIDENCE_REQUEST_REMOVED: &str =
     "a governance request or appeal that had taken effect: no signed copy remains";
@@ -118,50 +199,3 @@ pub(crate) const COUNT_EVIDENCE_SQL: &str = concat!(
 pub(crate) const COUNT_RESTORABLE_DECISIONS_SQL: &str =
     "SELECT COUNT(*) AS n FROM broker_decisions \
      WHERE json_valid(signed_event) AND json_type(signed_event, '$.content') = 'text'";
-
-/// Write the redaction for `event_id` from `source` (the stored event, else
-/// the row's kept event). `Ok(true)` when a row was redacted.
-pub(crate) async fn redact_decision(
-    db: &worker::D1Database,
-    event_id: &str,
-    source: Option<&NostrEvent>,
-    by: &str,
-    at: u64,
-) -> Result<bool, String> {
-    use wasm_bindgen::JsValue;
-    #[derive(serde::Deserialize)]
-    struct Kept {
-        signed_event: Option<String>,
-    }
-    let kept: Option<NostrEvent> = match source {
-        Some(_) => None,
-        None => db
-            .prepare(DECISION_SIGNED_EVENT_SQL)
-            .bind(&[JsValue::from_str(event_id)])
-            .map_err(|e| e.to_string())?
-            .first::<Kept>(None)
-            .await
-            .map_err(|e| e.to_string())?
-            .and_then(|k| k.signed_event)
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .filter(|e: &NostrEvent| e.id == event_id),
-    };
-    let Some(event) = source.or(kept.as_ref()) else {
-        return Ok(false);
-    };
-    let record = redacted_envelope(event, by, at, ROUTE_REPORT_DELETE);
-    let result = db
-        .prepare(REDACT_DECISION_SQL)
-        .bind(&[JsValue::from_str(event_id), JsValue::from_str(&record)])
-        .map_err(|e| e.to_string())?
-        .run()
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(result
-        .meta()
-        .ok()
-        .flatten()
-        .and_then(|m| m.changes)
-        .unwrap_or(0)
-        > 0)
-}

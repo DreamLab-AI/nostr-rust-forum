@@ -1,0 +1,281 @@
+//! Review 17 (`r17-review-2026-12-21.md`): a deliberate removal is also a
+//! fact the relay must honour.
+//!
+//! A governance event that has taken effect is evidence whose signed form
+//! stays recoverable and verifiable while its effect stands (review r13). Its
+//! counterpart: nothing automatic (the envelope repair, the backfill, a
+//! re-broadcast) may bring back what a moderator removed or what a signer
+//! replaced. Each test here was written from the review's description of a
+//! finding, over the relay's SQLite harness and the real SQL constants, and
+//! failed at `7839fc7e`.
+
+use nostr_bbs_core::event::NostrEvent;
+use nostr_bbs_core::governance;
+use rusqlite::params;
+
+use super::decision_gate::{self, GovernanceIo};
+use super::governance_evidence_tests::{appeal, decided, supersession, Repairer};
+use super::governance_harness::{block_on, decide, pubkey, sign, tag, Relay, AGENT, CASE, DECIDER};
+use super::nip_handlers::decision_id_for_event;
+use super::{appeal_gate, supersession_gate};
+
+const APPROVE: &str = r#"{"action":"approve","reasoning":"the grant holds"}"#;
+
+/// Long after every fixture's events: the repair's minimum age has passed.
+const LATER: u64 = 10_000;
+
+fn kind5(secret: [u8; 32], tags: Vec<Vec<String>>) -> NostrEvent {
+    sign(secret, 5, 1_000, tags, "")
+}
+
+fn kept(relay: &Relay, event: &NostrEvent) -> Option<String> {
+    relay
+        .conn
+        .query_row(
+            "SELECT signed_event FROM broker_decisions WHERE decision_id = ?1",
+            [decision_id_for_event(&event.id)],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A decision in force with no stored envelope (an isolate lost after the
+/// projection), signed at `at`.
+fn orphan_at(at: u64) -> (Relay, NostrEvent) {
+    let (relay, request) = Relay::with_case("open", None);
+    let decision = decide(DECIDER, at, &request, APPROVE);
+    let admitted = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    assert!(block_on(decision_gate::claim(&relay, &decision, &admitted)).unwrap());
+    assert!(!relay.stored(&decision.id));
+    (relay, decision)
+}
+
+// ── R17-1: a moderator's removal is never undone by the repair ──────────────
+
+/// R17-1: the report "delete" ran its redaction as a separate step that
+/// carried on when it failed; the event was then tombstoned and deleted while
+/// its row kept the full content, and the repair (which ignored tombstones)
+/// re-stored and re-broadcast it. The repair now honours the tombstones on
+/// its own, whatever the route did.
+#[test]
+fn r17_1_a_moderated_decision_is_not_republished_when_the_redaction_did_not_land() {
+    let (relay, _, decision) = decided();
+    // The route as it was, with the redaction failed: tombstone, then DELETE.
+    for sql in [
+        crate::TOMBSTONE_EVENT_ROW_SQL,
+        crate::TOMBSTONE_EVENT_ROW_ADDRESS_SQL,
+    ] {
+        relay.conn.execute(sql, params![decision.id, 900]).unwrap();
+    }
+    relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&decision.id])
+        .unwrap();
+    assert!(
+        kept(&relay, &decision).unwrap().contains("the grant holds"),
+        "the row still holds the content (the redaction did not land)"
+    );
+    let repair = Repairer::new(&relay);
+    let report = repair.run(LATER);
+    assert_eq!(
+        report.restored, 0,
+        "the repair re-published a decision a moderator removed"
+    );
+    assert!(!relay.stored(&decision.id));
+    assert!(repair.announced.borrow().is_empty());
+
+    // Either tombstone alone suffices: the id's (under its author) …
+    let (relay, _, decision) = decided();
+    relay
+        .conn
+        .execute(crate::TOMBSTONE_EVENT_ROW_SQL, params![decision.id, 900])
+        .unwrap();
+    relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&decision.id])
+        .unwrap();
+    assert_eq!(Repairer::new(&relay).run(LATER).restored, 0, "id tombstone");
+    // … or the address's, covering the decision's `created_at`.
+    let (relay, _, decision) = decided();
+    relay
+        .conn
+        .execute(
+            crate::TOMBSTONE_EVENT_ROW_ADDRESS_SQL,
+            params![decision.id, 900],
+        )
+        .unwrap();
+    relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&decision.id])
+        .unwrap();
+    assert_eq!(
+        Repairer::new(&relay).run(LATER).restored,
+        0,
+        "address tombstone"
+    );
+    // A tombstone under someone else's key blocks nothing (an id commits to
+    // its author): the orphan is still restored.
+    let (relay, _, decision) = decided();
+    relay
+        .conn
+        .execute(
+            crate::DELETED_EVENT_INSERT_SQL,
+            params![decision.id, pubkey(AGENT), 900],
+        )
+        .unwrap();
+    relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&decision.id])
+        .unwrap();
+    assert_eq!(Repairer::new(&relay).run(LATER).restored, 1);
+}
+
+/// R17-1 (defence in depth): a row that carries a removal record, or whose
+/// content was cleared, is never restored, even if its text still parses as
+/// an event with content.
+#[test]
+fn r17_1_a_row_with_a_removal_record_or_cleared_content_is_never_restored() {
+    for (name, edit) in [
+        (
+            "removal record beside the content",
+            "UPDATE broker_decisions SET signed_event = json_set(signed_event, '$.removed', \
+             json('{\"by\":\"admin\",\"at\":900,\"route\":\"report-delete\"}'))",
+        ),
+        (
+            "content cleared",
+            "UPDATE broker_decisions SET signed_event = json_remove(signed_event, '$.content')",
+        ),
+    ] {
+        let (relay, decision) = orphan_at(100);
+        relay.conn.execute(edit, []).unwrap();
+        let report = Repairer::new(&relay).run(LATER);
+        assert_eq!(report.restored, 0, "{name}: restored");
+        assert!(!relay.stored(&decision.id), "{name}");
+    }
+}
+
+/// Run `statements` as D1 runs a batch: one transaction, rolled back whole
+/// at the first error. The rows each statement changed.
+fn run_batch(
+    conn: &rusqlite::Connection,
+    statements: Vec<(&str, Vec<super::decision_gate::Bind>)>,
+) -> Result<Vec<usize>, String> {
+    use super::decision_gate::Bind;
+    let tx = conn.unchecked_transaction().unwrap();
+    let mut changed = Vec::new();
+    for (sql, binds) in statements {
+        let binds: Vec<rusqlite::types::Value> = binds
+            .into_iter()
+            .map(|b| match b {
+                Bind::Text(s) => rusqlite::types::Value::Text(s),
+                Bind::OptText(s) => {
+                    s.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text)
+                }
+                Bind::Number(n) => rusqlite::types::Value::Integer(n as i64),
+            })
+            .collect();
+        match tx.execute(sql, rusqlite::params_from_iter(binds.iter())) {
+            Ok(n) => changed.push(n),
+            Err(e) => return Err(e.to_string()), // dropped: rolled back
+        }
+    }
+    tx.commit().unwrap();
+    Ok(changed)
+}
+
+fn tombstones(relay: &Relay) -> (i64, i64) {
+    let n = |sql: &str| relay.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+    (
+        n("SELECT count(*) FROM deleted_events"),
+        n("SELECT count(*) FROM deleted_addresses"),
+    )
+}
+
+/// R17-1, the route: a moderator's removal of a decision is one batch. If
+/// the redaction fails the whole batch rolls back (nothing deleted or
+/// tombstoned); if the redaction changes nothing, the tombstones and the
+/// DELETE, each guarded on the row recording the removal, change nothing
+/// either; otherwise all of it lands.
+#[test]
+fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
+    use crate::governance_evidence::{decision_removal_statements, redacted_envelope};
+    let (relay, _, decision) = decided();
+    let record = redacted_envelope(&decision, "admin", 900, "report-delete");
+
+    // A D1 error inside the batch: the redaction fails.
+    relay
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_redaction BEFORE UPDATE ON broker_decisions \
+             BEGIN SELECT RAISE(ABORT, 'D1_ERROR: storage operation exceeded timeout'); END",
+        )
+        .unwrap();
+    assert!(run_batch(
+        &relay.conn,
+        decision_removal_statements(&decision.id, &record, 900)
+    )
+    .is_err());
+    assert!(
+        relay.stored(&decision.id),
+        "deleted though the redaction failed"
+    );
+    assert!(kept(&relay, &decision).unwrap().contains("the grant holds"));
+    assert_eq!(tombstones(&relay), (0, 0));
+    relay
+        .conn
+        .execute_batch("DROP TRIGGER fail_redaction")
+        .unwrap();
+
+    // The DELETE on its own never removes a decision whose row keeps content.
+    assert_eq!(
+        relay
+            .conn
+            .execute(
+                crate::governance_evidence::DECISION_REMOVAL_DELETE_SQL,
+                [&decision.id]
+            )
+            .unwrap(),
+        0
+    );
+
+    // The redaction changes nothing (the row's kept event is another's): the
+    // rest of the batch changes nothing either.
+    let original = kept(&relay, &decision).unwrap();
+    relay
+        .conn
+        .execute(
+            "UPDATE broker_decisions SET signed_event = json_set(signed_event, '$.id', ?1) \
+             WHERE decision_id = ?2",
+            params!["f".repeat(64), decision_id_for_event(&decision.id)],
+        )
+        .unwrap();
+    let changed = run_batch(
+        &relay.conn,
+        decision_removal_statements(&decision.id, &record, 900),
+    )
+    .unwrap();
+    assert_eq!(changed, vec![0, 0, 0, 0]);
+    assert!(relay.stored(&decision.id));
+    assert_eq!(tombstones(&relay), (0, 0));
+    relay
+        .conn
+        .execute(
+            "UPDATE broker_decisions SET signed_event = ?1 WHERE decision_id = ?2",
+            params![original, decision_id_for_event(&decision.id)],
+        )
+        .unwrap();
+
+    // The removal lands whole.
+    let changed = run_batch(
+        &relay.conn,
+        decision_removal_statements(&decision.id, &record, 900),
+    )
+    .unwrap();
+    assert_eq!(changed, vec![1, 1, 1, 1]);
+    assert!(!relay.stored(&decision.id));
+    assert!(!kept(&relay, &decision).unwrap().contains("the grant holds"));
+    assert_eq!(tombstones(&relay), (1, 1));
+    assert_eq!(Repairer::new(&relay).run(LATER).restored, 0);
+}

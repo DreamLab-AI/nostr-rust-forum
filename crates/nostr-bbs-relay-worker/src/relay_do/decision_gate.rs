@@ -553,7 +553,7 @@ pub(crate) async fn project_and_store<I: GovernanceIo + ?Sized>(
     store(io, event, admitted, projected_here).await
 }
 
-fn js(bind: &Bind) -> JsValue {
+pub(crate) fn js(bind: &Bind) -> JsValue {
     match bind {
         Bind::Text(s) => JsValue::from_str(s),
         Bind::OptText(Some(s)) => JsValue::from_str(s),

@@ -296,19 +296,30 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
         _ => unreachable!(),
     };
 
-    // Update the report
-    db.prepare(
-        "UPDATE reports SET status = ?1, resolved_by = ?2, resolution = ?3, resolved_at = ?4 WHERE id = ?5",
-    )
-    .bind(&[
-        js_str(new_status),
-        js_str(&admin_pubkey),
-        js_str(&resolution),
-        js_f64(now as f64),
-        js_f64(report_id),
-    ])?
-    .run()
-    .await?;
+    // A "delete" is planned before anything changes (review 17, R17-1): when
+    // what the target is cannot be read, nothing is removed and the report
+    // stays pending, so a moderator's removal can never half-happen.
+    let plan = if resolution == "delete" {
+        match plan_removal(&db, &report.reported_event_id, &admin_pubkey, now).await {
+            Ok(plan) => Some(plan),
+            Err(e) => {
+                worker::console_error!(
+                    "report delete of {}: refused, the target could not be read: {e}",
+                    report.reported_event_id
+                );
+                return json_response(
+                    env,
+                    &json!({
+                        "error": "could not establish whether the target is governance evidence; \
+                                  nothing was removed and the report is still pending; retry",
+                    }),
+                    503,
+                );
+            }
+        }
+    } else {
+        None
+    };
 
     // What a "delete" actually removed, for the reply and the audit row.
     let mut deletion: Option<DeletionRecord> = None;
@@ -344,38 +355,90 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                 Ok(stmt) => stmt.first::<StoredEventRow>(None).await.ok().flatten(),
                 Err(_) => None,
             };
-            // Review r13 (R13-8): a decision in force keeps a redacted record
-            // in its row (no content), written before the row goes; a held
-            // request or admitted appeal goes with no copy. Either way the
-            // reply says so. See `governance_evidence`.
-            let governance =
-                self_evidence(&db, &report.reported_event_id, &admin_pubkey, now).await;
-            // A moderator's decision that the content goes: tombstone it under
-            // that real author, so it cannot be published again. Fails open.
-            let tombstoned = crate::tombstone_before_delete(
-                &db,
-                crate::TombstoneTarget::Event(&report.reported_event_id),
-                now,
-            )
-            .await;
-            let run = db
-                .prepare("DELETE FROM events WHERE id = ?1")
-                .bind(&[js_str(&report.reported_event_id)])?
-                .run()
-                .await;
-            // Claim a removal only when the DELETE ran.
-            deletion = Some(DeletionRecord {
-                event_id: report.reported_event_id.clone(),
-                stored: stored.map(|r| (r.pubkey, r.kind as u64)),
-                tombstoned,
-                delete_error: run.err().map(|e| e.to_string()),
-                governance,
-            });
+            match plan {
+                Some(RemovalPlan::Decision { record }) => {
+                    // R17-1: redaction, tombstones and DELETE in one D1 batch
+                    // (one transaction); each step after the redaction acts
+                    // only if the row records the removal.
+                    match remove_decision(&db, &report.reported_event_id, &record, now).await {
+                        Ok(done) => {
+                            deletion = Some(DeletionRecord {
+                                event_id: report.reported_event_id.clone(),
+                                stored: stored.map(|r| (r.pubkey, r.kind as u64)),
+                                tombstoned: done.tombstoned,
+                                delete_error: (!done.redacted).then(|| {
+                                    "the decision row could not be redacted; nothing was removed"
+                                        .to_string()
+                                }),
+                                governance: Some(if done.redacted {
+                                    crate::governance_evidence::EVIDENCE_DECISION_REDACTED
+                                } else {
+                                    crate::governance_evidence::EVIDENCE_DECISION_KEPT
+                                }),
+                            });
+                        }
+                        Err(e) => {
+                            worker::console_error!(
+                                "report delete of {}: the removal batch did not run: {e}",
+                                report.reported_event_id
+                            );
+                            return json_response(
+                                env,
+                                &json!({
+                                    "error": "the removal did not run; nothing was removed and \
+                                              the report is still pending; retry",
+                                }),
+                                503,
+                            );
+                        }
+                    }
+                }
+                Some(RemovalPlan::Plain { governance })
+                | Some(RemovalPlan::NoCopy { governance }) => {
+                    // A moderator's decision that the content goes: tombstone
+                    // it under that real author, so it cannot be published
+                    // again. Fails open.
+                    let tombstoned = crate::tombstone_before_delete(
+                        &db,
+                        crate::TombstoneTarget::Event(&report.reported_event_id),
+                        now,
+                    )
+                    .await;
+                    let run = db
+                        .prepare("DELETE FROM events WHERE id = ?1")
+                        .bind(&[js_str(&report.reported_event_id)])?
+                        .run()
+                        .await;
+                    // Claim a removal only when the DELETE ran.
+                    deletion = Some(DeletionRecord {
+                        event_id: report.reported_event_id.clone(),
+                        stored: stored.map(|r| (r.pubkey, r.kind as u64)),
+                        tombstoned,
+                        delete_error: run.err().map(|e| e.to_string()),
+                        governance,
+                    });
+                }
+                None => {}
+            }
         }
         _ => {
             // "dismiss" -- no action on the content
         }
     }
+
+    // Update the report, once its action has run.
+    db.prepare(
+        "UPDATE reports SET status = ?1, resolved_by = ?2, resolution = ?3, resolved_at = ?4 WHERE id = ?5",
+    )
+    .bind(&[
+        js_str(new_status),
+        js_str(&admin_pubkey),
+        js_str(&resolution),
+        js_f64(now as f64),
+        js_f64(report_id),
+    ])?
+    .run()
+    .await?;
 
     // Log to admin audit trail
     let action = match resolution.as_str() {
@@ -417,15 +480,28 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
     json_response(env, &body, 200)
 }
 
-/// Before a report deletion: what governance evidence `event_id` is, and for
-/// a decision with a decision row, redact the row's kept envelope (R13-8).
-/// Fails open (logged): the moderator's deletion goes ahead.
-async fn self_evidence(
+/// What a report "delete" will do, decided before anything changes.
+#[derive(Debug, Clone, PartialEq)]
+enum RemovalPlan {
+    /// Not a decision with a decision row: the tombstone, then the DELETE.
+    /// `governance` names a held request or admitted appeal (no copy kept).
+    Plain { governance: Option<&'static str> },
+    /// A decision row with no copy of the content to redact (already
+    /// redacted, or never kept) and no stored envelope to read it from.
+    NoCopy { governance: Option<&'static str> },
+    /// A decision with a decision row: one batch, with this redacted record.
+    Decision { record: String },
+}
+
+/// Read what `event_id` is (review 17, R17-1): a lookup that fails is an
+/// error, and the caller removes nothing. A decision with a decision row is
+/// planned as one batch with its redacted record.
+async fn plan_removal(
     db: &worker::D1Database,
     event_id: &str,
     admin: &str,
     now: u64,
-) -> Option<&'static str> {
+) -> std::result::Result<RemovalPlan, String> {
     use crate::governance_evidence as ge;
     #[derive(Deserialize)]
     struct What {
@@ -435,54 +511,106 @@ async fn self_evidence(
     struct Found {
         found: f64,
     }
+    #[derive(Deserialize)]
+    struct Kept {
+        signed_event: Option<String>,
+    }
+    let e = |e: worker::Error| e.to_string();
     let what = db
         .prepare(ge::EVIDENCE_KIND_SQL)
         .bind(&[js_str(event_id)])
-        .ok()?
+        .map_err(e)?
         .first::<What>(None)
         .await
-        .ok()
-        .flatten()
+        .map_err(e)?
         .map(|w| w.what);
     // An orphan (a decision in force not stored) has a row but no `events` row.
     let decision = match what.as_deref() {
         Some("decision") => true,
-        Some(_) => return Some(ge::EVIDENCE_REQUEST_REMOVED),
+        Some(_) => {
+            return Ok(RemovalPlan::Plain {
+                governance: Some(ge::EVIDENCE_REQUEST_REMOVED),
+            })
+        }
         None => db
             .prepare(ge::HAS_DECISION_ROW_SQL)
             .bind(&[js_str(event_id)])
-            .ok()?
+            .map_err(e)?
             .first::<Found>(None)
             .await
-            .ok()
-            .flatten()
+            .map_err(e)?
             .is_some_and(|f| f.found != 0.0),
     };
     if !decision {
-        return None;
+        return Ok(RemovalPlan::Plain { governance: None });
     }
-    let source = match db
+    let stored = db
         .prepare(
             "SELECT id, pubkey, created_at, kind, tags, content, sig FROM events WHERE id = ?1",
         )
         .bind(&[js_str(event_id)])
-    {
-        Ok(stmt) => stmt
-            .first::<crate::relay_do::EventRow>(None)
+        .map_err(e)?
+        .first::<crate::relay_do::EventRow>(None)
+        .await
+        .map_err(e)?
+        .and_then(|r| r.into_nostr_event());
+    let source = match stored {
+        Some(event) => Some(event),
+        None => db
+            .prepare(ge::DECISION_SIGNED_EVENT_SQL)
+            .bind(&[js_str(event_id)])
+            .map_err(e)?
+            .first::<Kept>(None)
             .await
-            .ok()
-            .flatten()
-            .and_then(|r| r.into_nostr_event()),
-        Err(_) => None,
+            .map_err(e)?
+            .and_then(|k| k.signed_event)
+            .and_then(|t| serde_json::from_str::<nostr_bbs_core::event::NostrEvent>(&t).ok())
+            .filter(|kept| kept.id == event_id),
     };
-    match ge::redact_decision(db, event_id, source.as_ref(), admin, now).await {
-        Ok(true) => Some(ge::EVIDENCE_DECISION_REDACTED),
-        Ok(false) => None,
-        Err(e) => {
-            worker::console_error!("report delete of {event_id}: decision row not redacted: {e}");
-            None
-        }
+    Ok(match source {
+        Some(event) => RemovalPlan::Decision {
+            record: ge::redacted_envelope(&event, admin, now, ge::ROUTE_REPORT_DELETE),
+        },
+        None => RemovalPlan::NoCopy {
+            governance: Some(ge::EVIDENCE_DECISION_NO_COPY),
+        },
+    })
+}
+
+/// What the removal batch did.
+struct RemovalDone {
+    redacted: bool,
+    tombstoned: bool,
+}
+
+/// Run [`crate::governance_evidence::decision_removal_statements`] as one D1
+/// batch. `Err` when the batch did not run (nothing changed).
+async fn remove_decision(
+    db: &worker::D1Database,
+    event_id: &str,
+    record: &str,
+    now: u64,
+) -> std::result::Result<RemovalDone, String> {
+    use crate::relay_do::decision_gate::js;
+    let mut prepared = Vec::new();
+    for (sql, binds) in
+        crate::governance_evidence::decision_removal_statements(event_id, record, now)
+    {
+        let binds: Vec<JsValue> = binds.iter().map(js).collect();
+        prepared.push(db.prepare(sql).bind(&binds).map_err(|e| e.to_string())?);
     }
+    let results = db.batch(prepared).await.map_err(|e| e.to_string())?;
+    let changes = |i: usize| {
+        results
+            .get(i)
+            .and_then(|r| r.meta().ok().flatten())
+            .and_then(|m| m.changes)
+            .unwrap_or(0)
+    };
+    Ok(RemovalDone {
+        redacted: changes(0) > 0,
+        tombstoned: changes(1) + changes(2) > 0,
+    })
 }
 
 #[derive(Deserialize)]

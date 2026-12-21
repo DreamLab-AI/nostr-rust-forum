@@ -717,19 +717,19 @@ fn r13_4_a_delegation_is_recorded_when_its_decision_is_resent() {
 }
 
 /// The repair pass over the harness, recording what it broadcasts.
-struct Repairer<'a> {
-    relay: &'a Relay,
-    announced: std::cell::RefCell<Vec<String>>,
+pub(crate) struct Repairer<'a> {
+    pub(crate) relay: &'a Relay,
+    pub(crate) announced: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a> Repairer<'a> {
-    fn new(relay: &'a Relay) -> Self {
+    pub(crate) fn new(relay: &'a Relay) -> Self {
         Self {
             relay,
             announced: Default::default(),
         }
     }
-    fn run(&self, now: u64) -> super::envelope_repair::RepairReport {
+    pub(crate) fn run(&self, now: u64) -> super::envelope_repair::RepairReport {
         block_on(super::envelope_repair::repair_envelopes(self, now)).unwrap()
     }
 }
