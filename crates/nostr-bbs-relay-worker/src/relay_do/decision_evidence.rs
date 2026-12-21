@@ -182,4 +182,50 @@ mod tests {
         let response: Value = serde_json::from_str(&api_response(&relay)).unwrap();
         assert_eq!(response["decisions"][0]["signed_event"], Value::Null);
     }
+
+    /// Review 17, R17-3: a decision whose content a moderator removed, with
+    /// their signed kind-30914 attestation, is served as
+    /// `removed_by_moderation`, with what still binds the link and an
+    /// attestation a consumer can verify; the content is served to no one.
+    #[test]
+    fn r17_3_a_moderated_decision_is_served_with_a_verifiable_attestation() {
+        use nostr_bbs_core::moderation_events::{
+            build_removal_attestation, removal_attestation_refusal,
+        };
+        const MODERATOR: [u8; 32] = [0x44; 32];
+        let (relay, request) = Relay::with_case("open", None);
+        let d = decide(DECIDER, 100, &request, APPROVE);
+        let admitted = block_on(decision_gate::admit(&relay, &d)).unwrap().unwrap();
+        block_on(decision_gate::project_and_store(&relay, &d, &admitted)).unwrap();
+        let moderator = crate::relay_do::governance_harness::pubkey(MODERATOR);
+        let u = build_removal_attestation(&moderator, &d.id, &d.pubkey, "unlawful", 900);
+        let att = sign(MODERATOR, u.kind, u.created_at, u.tags, &u.content);
+        let record = crate::governance_evidence::redacted_envelope_attested(
+            &d,
+            &moderator,
+            900,
+            crate::governance_evidence::ROUTE_REPORT_DELETE,
+            Some(&att),
+        );
+        crate::relay_do::governance_harness::d1_batch(
+            &relay.conn,
+            crate::governance_evidence::decision_removal_statements(&d.id, &record, 900),
+        )
+        .unwrap();
+        let text = api_response(&relay);
+        assert!(!text.contains("the grant holds"), "the content is served");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let entry = &v["decisions"][0];
+        assert_eq!(entry["link_status"], "removed_by_moderation");
+        assert_eq!(entry["signed_event"], Value::Null);
+        assert_eq!(entry["removal"]["bound"]["id"], d.id.as_str());
+        assert_eq!(entry["removal"]["bound"]["sig"], d.sig.as_str());
+        let served: NostrEvent =
+            serde_json::from_value(entry["removal"]["attestation"].clone()).unwrap();
+        let by = entry["removal"]["removed_by"].as_str().unwrap();
+        assert_eq!(
+            removal_attestation_refusal(&served, by, &d.id, served.created_at),
+            None
+        );
+    }
 }

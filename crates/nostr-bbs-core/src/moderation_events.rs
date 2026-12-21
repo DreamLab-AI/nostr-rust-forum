@@ -281,6 +281,104 @@ pub fn mute_expires_at(event: &NostrEvent) -> Result<Option<u64>, ModerationEven
     }
 }
 
+// ── Removal attestations (review 17, R17-3) ───────────────────────────────
+
+/// The `action` tag value of a [`KIND_MODERATION_ACTION`] that attests a
+/// moderator's removal of one event's content.
+pub const REMOVAL_ACTION: &str = "remove-content";
+
+/// How far a removal attestation's `created_at` may be from the relay's clock
+/// when it is presented, in seconds.
+pub const REMOVAL_ATTESTATION_MAX_SKEW_SECS: u64 = 600;
+
+/// The attestation's id or signature does not verify.
+pub const REMOVAL_ATTESTATION_UNVERIFIED: &str = "invalid: removal_attestation_unverified";
+/// The attestation is not a kind-30914 moderation action with
+/// `["action", "remove-content"]`.
+pub const REMOVAL_ATTESTATION_NOT_A_REMOVAL: &str = "invalid: removal_attestation_not_a_removal";
+/// The attestation is signed by another key than the moderator's who asks.
+pub const REMOVAL_ATTESTATION_WRONG_SIGNER: &str = "invalid: removal_attestation_wrong_signer";
+/// The attestation's `e` tag does not name the event being removed.
+pub const REMOVAL_ATTESTATION_WRONG_TARGET: &str = "invalid: removal_attestation_wrong_target";
+/// The attestation's `created_at` is more than
+/// [`REMOVAL_ATTESTATION_MAX_SKEW_SECS`] from now.
+pub const REMOVAL_ATTESTATION_STALE: &str = "invalid: removal_attestation_stale";
+/// A removal of a governance decision came with no attestation.
+pub const REMOVAL_ATTESTATION_MISSING: &str = "invalid: removal_attestation_missing";
+
+/// Build the unsigned kind-30914 moderation action by which a moderator
+/// attests that they removed the content of event `target_event_id` (written
+/// by `target_author`). The caller signs it with the moderator's own key.
+///
+/// The `d` tag is `remove-content:<event id>`, so one moderator's attestation
+/// of one removal is one address; `e` names the event, `p` its author, and
+/// `action` is [`REMOVAL_ACTION`]. `content` is the moderator's reason (it may
+/// be empty). A relay keeps the signed attestation in the removal record it
+/// serves in place of the content, so a consumer can verify who removed it
+/// even though the removed event itself can no longer be verified.
+///
+/// ```
+/// use nostr_bbs_core::moderation_events::{build_removal_attestation, KIND_MODERATION_ACTION};
+/// let target = "ab".repeat(32);
+/// let att = build_removal_attestation(&"cd".repeat(32), &target, &"ef".repeat(32), "unlawful", 1);
+/// assert_eq!(att.kind, KIND_MODERATION_ACTION);
+/// assert!(att.tags.contains(&vec!["e".to_string(), target.clone()]));
+/// ```
+pub fn build_removal_attestation(
+    moderator_pubkey: &str,
+    target_event_id: &str,
+    target_author: &str,
+    reason: &str,
+    created_at: u64,
+) -> UnsignedEvent {
+    UnsignedEvent {
+        pubkey: moderator_pubkey.to_string(),
+        created_at,
+        kind: KIND_MODERATION_ACTION,
+        tags: vec![
+            vec![
+                "d".to_string(),
+                format!("{REMOVAL_ACTION}:{target_event_id}"),
+            ],
+            vec!["e".to_string(), target_event_id.to_string()],
+            vec!["p".to_string(), target_author.to_string()],
+            vec!["action".to_string(), REMOVAL_ACTION.to_string()],
+        ],
+        content: reason.to_string(),
+    }
+}
+
+/// Why `attestation` does not attest that `moderator` removed the content of
+/// `target_event_id` now (`None` when it does). In this order: the id and
+/// signature verify; it is a kind-30914 with `["action", "remove-content"]`;
+/// its signer is `moderator`; its first `e` tag is `target_event_id`; its
+/// `created_at` is within [`REMOVAL_ATTESTATION_MAX_SKEW_SECS`] of `now`.
+pub fn removal_attestation_refusal(
+    attestation: &NostrEvent,
+    moderator: &str,
+    target_event_id: &str,
+    now: u64,
+) -> Option<&'static str> {
+    if verify_event_strict(attestation).is_err() {
+        return Some(REMOVAL_ATTESTATION_UNVERIFIED);
+    }
+    if attestation.kind != KIND_MODERATION_ACTION
+        || first_tag_value(attestation, "action") != Some(REMOVAL_ACTION)
+    {
+        return Some(REMOVAL_ATTESTATION_NOT_A_REMOVAL);
+    }
+    if attestation.pubkey != moderator {
+        return Some(REMOVAL_ATTESTATION_WRONG_SIGNER);
+    }
+    if first_tag_value(attestation, "e") != Some(target_event_id) {
+        return Some(REMOVAL_ATTESTATION_WRONG_TARGET);
+    }
+    if attestation.created_at.abs_diff(now) > REMOVAL_ATTESTATION_MAX_SKEW_SECS {
+        return Some(REMOVAL_ATTESTATION_STALE);
+    }
+    None
+}
+
 // ── Public API: unsigned event builders ───────────────────────────────────
 
 /// Build an unsigned Ban event. Caller must sign with an admin key.

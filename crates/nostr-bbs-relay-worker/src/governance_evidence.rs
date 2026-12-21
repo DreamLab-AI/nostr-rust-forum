@@ -43,8 +43,29 @@ pub(crate) const ROUTE_REPORT_DELETE: &str = "report-delete";
 /// The key of the removal record inside a redacted `signed_event`.
 pub(crate) const REMOVED_KEY: &str = "removed";
 
-/// The redacted record for `event`, removed by `by` at `at` through `route`.
+/// The redacted record for `event`, removed by `by` at `at` through `route`,
+/// with no signed attestation (a record written before review 17, or by a
+/// test).
 pub(crate) fn redacted_envelope(event: &NostrEvent, by: &str, at: u64, route: &str) -> String {
+    redacted_envelope_attested(event, by, at, route, None)
+}
+
+/// The redacted record for `event`, removed by `by` at `at` through `route`,
+/// carrying the moderator's signed kind-30914 removal attestation
+/// (`nostr_bbs_core::moderation_events::build_removal_attestation`) under
+/// `removed.attestation` (review 17, R17-3): the content cannot be verified
+/// any more, but who removed it can.
+pub(crate) fn redacted_envelope_attested(
+    event: &NostrEvent,
+    by: &str,
+    at: u64,
+    route: &str,
+    attestation: Option<&NostrEvent>,
+) -> String {
+    let mut removed = json!({ "by": by, "at": at, "route": route });
+    if let (Some(att), Some(fields)) = (attestation, removed.as_object_mut()) {
+        fields.insert("attestation".into(), json!(att));
+    }
     json!({
         "id": event.id,
         "pubkey": event.pubkey,
@@ -53,7 +74,7 @@ pub(crate) fn redacted_envelope(event: &NostrEvent, by: &str, at: u64, route: &s
         "tags": event.tags,
         "sig": event.sig,
         "content_sha256": hex::encode(Sha256::digest(event.content.as_bytes())),
-        REMOVED_KEY: { "by": by, "at": at, "route": route },
+        REMOVED_KEY: removed,
     })
     .to_string()
 }

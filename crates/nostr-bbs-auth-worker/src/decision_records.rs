@@ -32,6 +32,14 @@
 //! link is no longer verifiable from this response; anyone holding the
 //! original can check it against the hash, the id and the signature.
 //!
+//! Each entry also states the link's standing in `link_status` (review 17,
+//! R17-3): `signed` (verify `signed_event`), `removed_by_moderation` (see
+//! `removal`: when, by which key, the moderator's signed kind-30914
+//! attestation, and the fields that still bind the link) or `unavailable`
+//! (no signed copy kept). A consumer must never read a removed link as a
+//! link that was never signed: what it does with one is set out in the
+//! ADR-2010 note of 2026-12-21 (after review 17).
+//!
 //! This file has no dependency beyond `serde` and `serde_json`; the relay
 //! worker's tests include it by path to check a chain its projection wrote
 //! against the response this route would give.
@@ -84,6 +92,13 @@ pub(crate) fn decision_json(row: &DecisionRow) -> Value {
         Some(event) => (event, Value::Null),
         None => (Value::Null, Value::Null),
     };
+    let (link_status, removal) = if !envelope_removed.is_null() {
+        (LINK_REMOVED_BY_MODERATION, removal_json(&envelope_removed))
+    } else if !signed_event.is_null() {
+        (LINK_SIGNED, Value::Null)
+    } else {
+        (LINK_UNAVAILABLE, Value::Null)
+    };
     json!({
         "decision_id": row.decision_id,
         "case_id": row.case_id,
@@ -96,6 +111,49 @@ pub(crate) fn decision_json(row: &DecisionRow) -> Value {
         "decided_at": row.decided_at,
         "signed_event": signed_event,
         "envelope_removed": envelope_removed,
+        "link_status": link_status,
+        "removal": removal,
+    })
+}
+
+/// `link_status` of a row that serves its full signed event.
+pub(crate) const LINK_SIGNED: &str = "signed";
+/// `link_status` of a row whose content a moderator removed: `removal` says
+/// when, by which key, and carries what still binds the link.
+pub(crate) const LINK_REMOVED_BY_MODERATION: &str = "removed_by_moderation";
+/// `link_status` of a row with no signed event (written before migration
+/// `0021` and not backfilled): the link can only be checked against the relay.
+pub(crate) const LINK_UNAVAILABLE: &str = "unavailable";
+
+/// The machine-readable account of a removed link (review 17, R17-3), from
+/// the row's redacted record:
+///
+/// - `removed_at`, `removed_by` (the moderator's hex key, as the relay
+///   authenticated it) and `route`;
+/// - `attestation`: the moderator's signed kind-30914 moderation action
+///   (`["e", <id>]`, `["action", "remove-content"]`), or `null` for a removal
+///   recorded before attestations were required; a consumer verifies its
+///   signature and that its signer is a moderator it trusts;
+/// - `bound`: what still binds the link to its chain: `id`, `kind`, `pubkey`,
+///   `created_at`, `tags`, `sig` and `content_sha256`. The id commits to the
+///   content, which is gone, so the link itself cannot be verified; anyone
+///   holding the original can check it against these.
+fn removal_json(record: &Value) -> Value {
+    let removed = &record["removed"];
+    json!({
+        "removed_at": removed.get("at").cloned().unwrap_or(Value::Null),
+        "removed_by": removed.get("by").cloned().unwrap_or(Value::Null),
+        "route": removed.get("route").cloned().unwrap_or(Value::Null),
+        "attestation": removed.get("attestation").cloned().unwrap_or(Value::Null),
+        "bound": {
+            "id": record.get("id").cloned().unwrap_or(Value::Null),
+            "kind": record.get("kind").cloned().unwrap_or(Value::Null),
+            "pubkey": record.get("pubkey").cloned().unwrap_or(Value::Null),
+            "created_at": record.get("created_at").cloned().unwrap_or(Value::Null),
+            "tags": record.get("tags").cloned().unwrap_or(Value::Null),
+            "sig": record.get("sig").cloned().unwrap_or(Value::Null),
+            "content_sha256": record.get("content_sha256").cloned().unwrap_or(Value::Null),
+        },
     })
 }
 
@@ -173,6 +231,50 @@ mod tests {
         let v = decision_json(&row(Some(r#"{"id":"x","content":"c","sig":"y"}"#)));
         assert_eq!(v["envelope_removed"], Value::Null);
         assert_eq!(v["signed_event"]["content"], "c");
+    }
+
+    /// R17-3: a removed link is stated in its own machine-readable fields,
+    /// distinct from a row that never had a signed copy.
+    #[test]
+    fn r17_3_a_removed_link_is_unambiguous_and_machine_readable() {
+        let attestation = json!({"id":"a1","pubkey":"m","created_at":5,"kind":30914,
+            "tags":[["d","remove-content:x"],["e","x"],["p","p"],["action","remove-content"]],
+            "content":"unlawful","sig":"s2"});
+        let record = json!({"id":"x","pubkey":"p","created_at":1,"kind":31403,
+            "tags":[["d","c"]],"sig":"s","content_sha256":"ab",
+            "removed":{"by":"m","at":5,"route":"report-delete","attestation":attestation}})
+        .to_string();
+        let v = decision_json(&row(Some(&record)));
+        assert_eq!(v["link_status"], LINK_REMOVED_BY_MODERATION);
+        assert_eq!(v["signed_event"], Value::Null);
+        assert_eq!(v["removal"]["removed_at"], 5);
+        assert_eq!(v["removal"]["removed_by"], "m");
+        assert_eq!(v["removal"]["route"], "report-delete");
+        assert_eq!(v["removal"]["attestation"]["kind"], 30914);
+        for key in [
+            "id",
+            "kind",
+            "pubkey",
+            "created_at",
+            "tags",
+            "sig",
+            "content_sha256",
+        ] {
+            assert!(!v["removal"]["bound"][key].is_null(), "{key}");
+        }
+        // A record from before attestations: attestation null, still removed.
+        let legacy = r#"{"id":"x","pubkey":"p","created_at":1,"kind":31403,"tags":[],"sig":"s","content_sha256":"ab","removed":{"by":"admin","at":5,"route":"report-delete"}}"#;
+        let v = decision_json(&row(Some(legacy)));
+        assert_eq!(v["link_status"], LINK_REMOVED_BY_MODERATION);
+        assert_eq!(v["removal"]["attestation"], Value::Null);
+        // Neighbours: a signed link, and a row with no copy at all.
+        let v = decision_json(&row(Some(r#"{"id":"x","content":"c","sig":"y"}"#)));
+        assert_eq!(
+            (v["link_status"].as_str(), &v["removal"]),
+            (Some(LINK_SIGNED), &Value::Null)
+        );
+        let v = decision_json(&row(None));
+        assert_eq!(v["link_status"], LINK_UNAVAILABLE);
     }
 
     #[test]

@@ -49,6 +49,12 @@ struct ResolveReportBody {
     report_id: Option<f64>,
     resolution: Option<String>,
     reason: Option<String>,
+    /// For a "delete" of a governance decision: the moderator's signed
+    /// kind-30914 removal attestation
+    /// (`nostr_bbs_core::moderation_events::build_removal_attestation`),
+    /// kept in the decision row's removal record (review 17, R17-3).
+    #[serde(default)]
+    moderation_action: Option<nostr_bbs_core::event::NostrEvent>,
 }
 
 // ---------------------------------------------------------------------------
@@ -229,8 +235,9 @@ pub async fn handle_list_reports(req: &Request, env: &Env) -> Result<Response> {
 
 /// `POST /api/reports/resolve`
 ///
-/// Resolve a report. Body: `{ "report_id": 123, "resolution": "dismiss"|"hide"|"delete", "reason": "..." }`
-/// NIP-98 admin-only.
+/// Resolve a report. Body: `{ "report_id": 123, "resolution": "dismiss"|"hide"|"delete", "reason": "..." }`,
+/// plus `"moderation_action": <signed kind-30914>` to delete a governance
+/// decision in force (review 17, R17-3). NIP-98 admin-only.
 pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let request_url = url.to_string();
@@ -300,7 +307,16 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
     // what the target is cannot be read, nothing is removed and the report
     // stays pending, so a moderator's removal can never half-happen.
     let plan = if resolution == "delete" {
-        match plan_removal(&db, &report.reported_event_id, &admin_pubkey, now).await {
+        let attestation = body.moderation_action.as_ref();
+        match plan_removal(
+            &db,
+            &report.reported_event_id,
+            &admin_pubkey,
+            now,
+            attestation,
+        )
+        .await
+        {
             Ok(plan) => Some(plan),
             Err(e) => {
                 worker::console_error!(
@@ -320,6 +336,31 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
     } else {
         None
     };
+    // R17-3: a decision's content is removed only with the moderator's signed
+    // attestation, which the record keeps, so a consumer can verify who
+    // removed it. Refused before anything changes.
+    if let Some(RemovalPlan::Decision { .. }) = &plan {
+        use nostr_bbs_core::moderation_events as me;
+        let refusal = match body.moderation_action.as_ref() {
+            None => Some(me::REMOVAL_ATTESTATION_MISSING),
+            Some(att) => {
+                me::removal_attestation_refusal(att, &admin_pubkey, &report.reported_event_id, now)
+            }
+        };
+        if let Some(reason) = refusal {
+            return json_response(
+                env,
+                &json!({
+                    "error": reason,
+                    "detail": "the target is a governance decision in force: its content is removed \
+                               only with a kind-30914 moderation action signed by the moderator \
+                               (moderation_action; tags e = the event id, action = remove-content, \
+                               created_at within 600 s). Nothing was removed and the report is still pending.",
+                }),
+                400,
+            );
+        }
+    }
 
     // What a "delete" actually removed, for the reply and the audit row.
     let mut deletion: Option<DeletionRecord> = None;
@@ -501,6 +542,7 @@ async fn plan_removal(
     event_id: &str,
     admin: &str,
     now: u64,
+    attestation: Option<&nostr_bbs_core::event::NostrEvent>,
 ) -> std::result::Result<RemovalPlan, String> {
     use crate::governance_evidence as ge;
     #[derive(Deserialize)]
@@ -569,7 +611,13 @@ async fn plan_removal(
     };
     Ok(match source {
         Some(event) => RemovalPlan::Decision {
-            record: ge::redacted_envelope(&event, admin, now, ge::ROUTE_REPORT_DELETE),
+            record: ge::redacted_envelope_attested(
+                &event,
+                admin,
+                now,
+                ge::ROUTE_REPORT_DELETE,
+                attestation,
+            ),
         },
         None => RemovalPlan::NoCopy {
             governance: Some(ge::EVIDENCE_DECISION_NO_COPY),

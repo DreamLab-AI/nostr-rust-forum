@@ -1385,6 +1385,85 @@ fn target_id_vectors() -> Value {
     })
 }
 
+/// File name of the removal-attestation vectors (review 17).
+const REMOVAL_FILE: &str = "removal-vectors.json";
+
+/// The rule the removal vectors pin, repeated in the contract README.
+const REMOVAL_RULE: &str = "A moderator may remove the content of a governance decision in force (the forum's report delete). The relay then keeps, in place of the signed 31403, a redacted record: the fields that still bind the link (id, kind, pubkey, created_at, tags, sig) and the SHA-256 of the removed content, plus who removed it, when, by which route, and the moderator's signed attestation. The attestation is a kind-30914 moderation action signed by the moderator who asks, with tags d = remove-content:<event id>, e = the event id, p = its author and action = remove-content, and a created_at within 600 seconds of the relay's clock; the relay refuses a removal of a decision without one (\"invalid: removal_attestation_missing\") or with one that does not verify, is not a removal, is signed by another key, names another event, or is stale, and removes nothing. The decisions API serves such a link with link_status \"removed_by_moderation\" and a removal object {removed_at, removed_by, route, attestation, bound}; signed_event is null. The removed link cannot be verified (its id commits to the content); the attestation can, and says who removed it.";
+
+/// Removal attestations: a valid one and each refusal, for a decision.
+fn removal_vectors() -> Value {
+    use nostr_bbs_core::moderation_events::{
+        build_removal_attestation, removal_attestation_refusal,
+    };
+    let request = action_request();
+    let decision = action_response(&request.id);
+    let moderator_secret = [0x44; 32];
+    let moderator = pubkey_of(moderator_secret);
+    let at = NOW + 2_000;
+    let sign = |secret: [u8; 32], unsigned: UnsignedEvent| {
+        let sk = signing_key_from_bytes(&secret).expect("valid fixture secret");
+        let event = sign_event_deterministic(unsigned, &sk).expect("key matches pubkey");
+        assert!(verify_event(&event));
+        event
+    };
+    let attest = |target: &str, created_at: u64| {
+        build_removal_attestation(
+            &moderator,
+            target,
+            &decision.pubkey,
+            "Unlawful content.",
+            created_at,
+        )
+    };
+    let valid = sign(moderator_secret, attest(&decision.id, at));
+    let mut tampered = valid.clone();
+    tampered.content = "Edited after signing.".into();
+    let mut not_a_removal = attest(&decision.id, at);
+    not_a_removal.tags.retain(|t| t[0] != "action");
+    let mut other_signer = attest(&decision.id, at);
+    other_signer.pubkey = pubkey_of(HUMAN_SECRET);
+    let cases: Vec<(&str, NostrEvent)> = vec![
+        ("signed-by-the-moderator-naming-the-decision", valid.clone()),
+        ("content-changed-after-signing", tampered),
+        (
+            "no-remove-content-action",
+            sign(moderator_secret, not_a_removal),
+        ),
+        ("signed-by-another-key", sign(HUMAN_SECRET, other_signer)),
+        (
+            "names-another-event",
+            sign(moderator_secret, attest(&"f".repeat(64), at)),
+        ),
+        (
+            "signed-an-hour-earlier",
+            sign(moderator_secret, attest(&decision.id, at - 3_600)),
+        ),
+    ];
+    let vectors: Vec<Value> = cases
+        .iter()
+        .map(|(name, att)| {
+            let refusal = removal_attestation_refusal(att, &moderator, &decision.id, at);
+            json!({
+                "name": name,
+                "accepted": refusal.is_none(),
+                "refusal": refusal,
+                "attestation": att,
+            })
+        })
+        .collect();
+    let accepted: Vec<bool> = vectors.iter().map(|v| v["accepted"] == true).collect();
+    assert_eq!(accepted, [true, false, false, false, false, false]);
+    json!({
+        "rule": REMOVAL_RULE,
+        "decision": decision,
+        "moderator": moderator,
+        "relay_now": at,
+        "missing_attestation_refusal": nostr_bbs_core::moderation_events::REMOVAL_ATTESTATION_MISSING,
+        "vectors": vectors,
+    })
+}
+
 /// File name of the per-agent namespace vectors in the contract directory.
 const AGENT_NAMESPACE_FILE: &str = "request-agent-namespace-vectors.json";
 
@@ -1811,6 +1890,7 @@ fn governance_golden_files_match_the_crate() {
     ));
     expected.push((EVIDENCE_FILE.into(), render(&evidence_vectors())));
     expected.push((TARGET_ID_FILE.into(), render(&target_id_vectors())));
+    expected.push((REMOVAL_FILE.into(), render(&removal_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");
