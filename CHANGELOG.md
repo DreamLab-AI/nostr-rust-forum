@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The search worker's admin rule is one tested table (ADR-2047), `nostr-bbs-search-worker`.** No behaviour change: every
+  route but the status one needed an admin already. Its unused `JEV_*` variables are removed from `wrangler.toml`.
 - **An automatic promotion never overwrites a concurrent admin change (ADR-2006, KF-66), `nostr-bbs-relay-worker`.** The
   promotion applies only to the row it read, and its audit row is written only with it, as for demotions. Both are now
   tested with the production SQL.

@@ -1,7 +1,7 @@
 # Jev option (opt-in typed decisions)
 
-Three forum Workers can optionally ask [Jev](https://api.typesafe.ai) (TypeSafe System One:
-Choice / Score / Noul over `POST /v1/systemone`) a bounded semantic question. **The checked-in Worker manifests opt all three options in.**
+Two forum Workers can optionally ask [Jev](https://api.typesafe.ai) (TypeSafe System One:
+Choice / Score / Noul over `POST /v1/systemone`) a bounded semantic question. **The checked-in Worker manifests opt both options in.**
 The library remains off when the flag is absent. With its flag off, no request is built, nothing leaves the Worker, and behaviour is
 byte-for-byte the pre-change behaviour. On *any* failure (no endpoint, timeout, non-2xx, malformed
 body, missing answer, low confidence) the Worker falls back to the pre-change behaviour and logs one
@@ -25,8 +25,7 @@ Shared adapter: `crates/nostr-bbs-jev` (pure request/response core, injectable t
 4. Otherwise Jev is unavailable and the Worker falls back.
 
 `JEV_DEADLINE_MS` may shorten the 4000 ms default (clamped to 100..4000). A consumer is
-local-only only when its own `JEV_<CONSUMER>_LOCAL_ONLY=1` is set (`JEV_SEARCH_RERANK_LOCAL_ONLY`,
-`JEV_TRIAGE_LOCAL_ONLY`, `JEV_RATIONALE_CHECK_LOCAL_ONLY`; default off). A local-only consumer
+local-only only when its own `JEV_<CONSUMER>_LOCAL_ONLY=1` is set (`JEV_TRIAGE_LOCAL_ONLY`, `JEV_RATIONALE_CHECK_LOCAL_ONLY`; default off). A local-only consumer
 refuses steps 2 and 3 unless the backend is declared local (`JEV_LOCAL=1` with an explicit
 endpoint, or `AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL=1`); a consumer that is not local-only may use the
 proxy and the TypeSafe step (the Cloudflare default: TypeSafe direct with `TYPESAFE_API_KEY`).
@@ -35,21 +34,14 @@ proxy and the TypeSafe step (the Cloudflare default: TypeSafe direct with `TYPES
 
 | Item | Worker | Flag (default off) | What leaves | Question set |
 | --- | --- | --- | --- | --- |
-| NF-07-S1-01 rerank visible search results | search-worker | `JEV_SEARCH_RERANK=1` | the trimmed query text plus up to 10 public snippets (<= 280 chars, stored at ingest only for `public: true` entries when the flag is on) | `forum-search-rerank/1` |
 | NF-03-S1-01 moderation triage | relay-worker (cron) | `JEV_TRIAGE=1` | plaintext of an already-admitted kind-42 post in a public-read, non-encrypted zone, plus the post it replies to in the same channel | `forum-moderation-triage/1` |
 | NF-06-S1-01 rationale/evidence check | auth-worker | `JEV_RATIONALE_CHECK=1` | case title, summary, effective tier, task properties and the reviewer's draft rationale; cloud by default, local-only with `JEV_RATIONALE_CHECK_LOCAL_ONLY=1` | `governance-evidence-quality/1` (ES-05) |
 
-Tunables: `JEV_SEARCH_MIN_CONFIDENCE` (default 0.5), `JEV_TRIAGE_QUEUE_THRESHOLD` (default 0.5). Both
-are unfitted; fit on labelled data before relying on them.
+Tunable: `JEV_TRIAGE_QUEUE_THRESHOLD` (default 0.5). It is unfitted; fit it on labelled data before relying on it.
 
-### NF-07-S1-01 — search rerank
-Runs after the embedding-model gate and the public-visibility filter (`visible_top_k`), so it cannot
-surface a hidden or non-indexed candidate. Only the first 10 visible hits may be permuted; the tail
-keeps cosine order. Any head candidate without a stored snippet, or any answer below the confidence
-floor, falls back. The "no useful match" Noul is an annotation (`jev.noUsefulMatch`); it never drops a
-result. An accepted rerank adds a `jev` object to the response; a fallback response has no `jev` key
-and is byte-identical to before. The forum client's `ingest_message_signer` sends `snippet` (first 280 chars) for `public: true` entries only; until the flag is on the worker ignores it, and until snippets have been ingested every flag-on search falls back with `malformed` (an expected state, not a Jev fault; re-ingest to populate). Ingest accepts an optional `snippet` per entry; it is persisted
-(KV `<RVF_STORE_KEY>:snippets`) only when the flag is on and the entry is `public: true`.
+### NF-07-S1-01 — search rerank (removed)
+Removed with server-side search on encrypted zones (ADR-2047). The search worker has no Jev code, stores no snippets, and
+reads no `JEV_*` variable; `POST /admin/purge` deletes what earlier versions stored.
 
 ### NF-03-S1-01 — moderation triage
 A cron sweep, **after** the normal admission pipeline has stored the event. It does not touch
@@ -77,28 +69,17 @@ none). Output: per-question signals in [0,1], a flag for any yes/no signal below
 score; `authority: "none"`. The rubric's request-digest binding is not recorded because this route
 reads a case row, not the unsigned event content/tags the digest covers. No forum-client UI yet.
 
-## Snippet lifecycle (NF-07)
-
-With the flag on, every ingest entry rewrites its snippet: an edit overwrites it, and an un-publish
-(`public:false`) or a text-less re-ingest deletes it. With the flag off the worker does not touch the
-snippet store, so a post un-published meanwhile keeps a stale snippet in KV until the next flag-on
-re-ingest of that entry. It is never sent anyway, because rerank candidates come only from
-`visible_top_k`, which drops non-public labels.
-
 ## Operating it
 
 Enable per Worker with `wrangler.toml` `[vars]` (flag, endpoint, model) and `wrangler secret put` (key).
-The committed `wrangler.toml` files enable all three flags. Search and moderation
-use Typesafe Jev (`jev-latest`) and require a `TYPESAFE_API_KEY` Worker secret.
+The committed `wrangler.toml` files enable both flags. Moderation
+uses Typesafe Jev (`jev-latest`) and requires a `TYPESAFE_API_KEY` Worker secret.
 The auth route now uses Typesafe Jev like the others (needs `TYPESAFE_API_KEY`). To keep it
 private, set `JEV_RATIONALE_CHECK_LOCAL_ONLY=1`; it then returns unavailable until an
 authenticated, Worker-reachable sovereign inference ingress is configured. Cloudflare cannot
 reach agentbox loopback or Docker DNS; no false locality declaration is supplied.
 
-On first activation, re-ingest existing public entries through the normal signed
-ingest path with snippets. Old vectors carry no source text; until that happens,
-searches containing them retain their original order. The relay deployment must
-retain its five-minute cron trigger, otherwise moderation triage never runs.
+The relay deployment must retain its five-minute cron trigger, otherwise moderation triage never runs.
 
 The estate deployment overrides these kit manifests in
 `dreamlab-ai-website/forum-config/deploy/`; its kit pin must include commit
