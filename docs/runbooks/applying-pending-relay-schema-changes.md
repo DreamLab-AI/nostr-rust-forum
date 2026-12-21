@@ -57,11 +57,30 @@ From review r13's deploy verdict. Each step points at the section that says how.
    with `"delete"` when its target is a 31403, and do not call `POST /api/admin/reset-db`.** On earlier builds a decision
    removed by a moderator could be re-published by the envelope repair (R17-1) or bring back the signer's superseded
    decision as current (R17-2), and a reset re-broadcast every kept decision to every subscriber (R17-10). Once this build
-   is deployed: a report "delete" of a decision in force needs `moderation_action`, the moderator's signed kind-30914
-   removal attestation (`nostr_bbs_core::moderation_events::build_removal_attestation`: tags `d` =
-   `remove-content:<event id>`, `e` = the event id, `p` = its author, `action` = `remove-content`, signed by the same key
-   as the NIP-98 header, within 600 seconds); the reply then carries `governanceEvidence` naming the redaction. A reset
-   then restores decisions older than an hour without broadcasting them.
+   is deployed: a report "delete" of a decision in force, or of a kanban approval that admitted a card move, needs
+   `moderation_action`, the moderator's signed kind-30914 removal attestation
+   (`nostr_bbs_core::moderation_events::build_removal_attestation`: tags `d` = `remove-content:<event id>`, `e` = the
+   event id, `p` = its author, `action` = `remove-content`, signed by the same key as the NIP-98 header, within 600
+   seconds); the reply then carries `governanceEvidence` naming what was done. A reset then restores decisions older
+   than an hour without broadcasting them.
+
+   **What an operator can and cannot do from the shipped forum client.** Before this branch the client's admin
+   reports page could neither list nor resolve any report (it read the list with the wrong field types and sent
+   `action` where the route reads `resolution`), and nothing shipped could build the attestation. Built from this
+   branch, the page (Admin, Reports):
+   - **can** list pending reports; dismiss, hide or delete each one; and, on "delete", build the kind-30914 removal
+     attestation with the kit's builder and sign it with the moderator's own session signer (passkey key or NIP-07
+     extension, the same key that signs the NIP-98 request), so a moderator can remove a decision in force or a spent
+     kanban approval without writing code. It shows what the reply says was removed, or why nothing was (the report
+     then stays in the queue);
+   - **cannot** show the reported content itself (the list carries the event id, the reason and the reporter only),
+     tell in advance whether a reported event is governance evidence, warn a user (the route has no such resolution,
+     so the old "Warn" button is gone), undo a removal, or keep a copy of a removed request or appeal (none is kept);
+   - only works once the client is deployed from this branch: the client now live predates it and still cannot list
+     reports. Until then the only way to remove a decision is a hand-built request (build the attestation with
+     `build_removal_attestation`, sign it with the admin key, and send `POST /api/reports/resolve` with a NIP-98 header
+     signed by the same key and the body `{"report_id": <number>, "resolution": "delete", "moderation_action": <signed
+     event>}`).
 10. **If you ever roll back to `main` and later return to this build**, read section 8's note on the backfill.
 
 ## 1. What will change, and why it is additive
