@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** a decision is superseded at most once, and the relay stores at most one
+  successor per decision. A superseding kind-31403 is now checked before storage by everything its projection checks
+  (target, case, chain head, authority, stated reason, supersedable state, human decider on a high case, self-review) and
+  refused with `OK false` and `blocked: <token>`; the relay then takes the target's successor slot with one conditional
+  update before storing the event, projects it before the `OK`, and withdraws it (giving the slot back) if the projection
+  does not commit. Before, the only pre-storage check read a mark that the projection wrote after the `OK`, so a
+  supersession whose projection was refused, or two arriving together, left two stored and broadcast successors of one
+  decision with at most one projected (KF-41, reported from VisionClaw). The loser of two concurrent supersessions gets
+  `blocked: supersession_target_already_superseded`; a repeat of a stored supersession is now `OK true` instead of
+  `error: failed to save event`. New contract vectors `contracts/governance/v1/supersession-vectors.json` and the core
+  rule `nostr_bbs_core::governance::supersession_refusal`; no existing golden file changed.
 - **`nostr-bbs-forum-client`, `nostr-bbs-core`:** a board card whose pending move rests on a kanban request made before the
   `kanban-approval:` namespace now shows an "ask again" badge, the notice "This request predates the current format: ask
   again." and an "Ask again" button that raises a new request, instead of Approve and Reject buttons that only failed

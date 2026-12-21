@@ -16,7 +16,7 @@
 //! `e` tags. That is the condition the projection itself enforces
 //! (`PROJECTION_DECISION_SQL`), moved in front of storage, so no decision that
 //! could have projected is refused. A superseding 31403 carries no request and
-//! is bound by its own ingest gate (`supersession_ingest_refusal`, which
+//! is bound by its own ingest gate (`supersession_gate`, which
 //! refuses a decision from another case). The kanban builder additionally
 //! decides only kanban-namespaced requests
 //! (`nostr_bbs_core::KANBAN_APPROVAL_D_PREFIX`).
@@ -637,7 +637,7 @@ mod tests {
             .find("&& !self.is_registered_agent(&event.pubkey).await")
             .expect("the handler checks the registry");
         let save = src
-            .find("let stored = self.save_event(&event, treatment).await;")
+            .find("None => self.save_event(&event, treatment).await,")
             .expect("the handler saves");
         assert!(gate < registry, "the namespace gate precedes the registry");
         assert!(gate < save, "the namespace gate must run before storage");
@@ -743,7 +743,7 @@ mod tests {
 
     /// The pure rule on its own: an unanswered lookup refuses retryably, a
     /// case holding no request refuses, and a supersession or another kind is
-    /// not this gate's business (`supersession_ingest_refusal` binds those).
+    /// not this gate's business (`supersession_gate` binds those).
     #[test]
     fn the_pure_rule_fails_closed_and_leaves_supersessions_to_their_gate() {
         let response = decision(1, VICTIM_CASE, &"r".repeat(64));
@@ -786,7 +786,7 @@ mod tests {
             .find("super::decision_binding::response_binding_refusal(&event, &held)")
             .expect("the handler calls the binding gate");
         let save = src
-            .find("let stored = self.save_event(&event, treatment).await;")
+            .find("None => self.save_event(&event, treatment).await,")
             .expect("the handler saves");
         assert!(gate < save, "the binding gate must run before storage");
     }

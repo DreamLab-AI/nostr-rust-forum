@@ -229,18 +229,22 @@ pub const SUPERSEDABLE_STATES: [&str; 6] = [
 // its predecessor having changed exactly one row, so a stale snapshot writes
 // nothing at all. S1 appends the superseding decision only if the case is still
 // in the state the plan saw (and that state is supersedable), the superseded
-// decision still belongs to this case and is still effective, and the event's
-// own receipt is awaiting projection.
+// decision still belongs to this case and has no other successor, and the
+// event's own receipt is awaiting projection. "No other successor" is a
+// `superseded_by` that is NULL or already this decision's id: the relay takes
+// the target's successor slot for the event before storing it
+// (`supersession_gate::SUPERSESSION_CLAIM_SQL`), and this batch completes it.
 pub(crate) const SUPERSESSION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
  (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at)
  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
  WHERE EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?9
  AND state IN ('decided', 'delegated', 'promoted', 'precedent', 'superseded', 'reopened'))
- AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?7 AND case_id = ?2 AND superseded_by IS NULL)
+ AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?7 AND case_id = ?2
+ AND (superseded_by IS NULL OR superseded_by = ?1))
  AND EXISTS (SELECT 1 FROM governance_receipts WHERE event_id = ?10 AND case_id = ?2
  AND stage IN ('relay-accepted', 'projection-failed'))"#;
 pub(crate) const SUPERSESSION_MARK_SQL: &str = r#"UPDATE broker_decisions SET superseded_by = ?1
- WHERE decision_id = ?2 AND superseded_by IS NULL AND changes() = 1"#;
+ WHERE decision_id = ?2 AND (superseded_by IS NULL OR superseded_by = ?1) AND changes() = 1"#;
 pub(crate) const SUPERSESSION_CASE_SQL: &str = r#"UPDATE broker_cases
  SET state = 'superseded', assigned_to = ?1, updated_at = ?2
  WHERE id = ?3 AND changes() = 1"#;
@@ -2035,6 +2039,28 @@ mod tests {
         assert_eq!(
             one(&conn, "SELECT superseded_by FROM broker_decisions").as_deref(),
             Some("dec-other")
+        );
+    }
+
+    #[test]
+    fn supersession_batch_completes_the_claim_its_own_event_took() {
+        let (mut conn, plan) = seeded("decided");
+        conn.execute(
+            "UPDATE broker_decisions SET superseded_by = ?1",
+            [&plan.decision_id],
+        )
+        .unwrap();
+        assert_eq!(run_supersession(&mut conn, &plan), vec![1, 1, 1, 1]);
+        assert_eq!(
+            one(
+                &conn,
+                &format!(
+                    "SELECT superseded_by FROM broker_decisions WHERE decision_id = '{}'",
+                    plan.superseded_decision_id
+                )
+            )
+            .as_deref(),
+            Some(plan.decision_id.as_str())
         );
     }
 

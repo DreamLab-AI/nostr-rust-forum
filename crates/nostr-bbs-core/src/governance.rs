@@ -1460,6 +1460,99 @@ pub fn request_case_refusal(request: &NostrEvent, held: Option<&HeldCase>) -> Op
     (!takes).then_some(REQUEST_CASE_HELD)
 }
 
+// ── Which supersession a decision takes ─────────────────────────────────────
+
+/// The reason a relay gives for a superseding kind-31403 whose `supersedes`
+/// `e` tag names no decision it holds.
+pub const SUPERSESSION_TARGET_MISSING: &str = "blocked: supersession_target_missing";
+
+/// The reason a relay gives for a superseding kind-31403 whose target decision
+/// belongs to another case than the one its `d` names.
+pub const SUPERSESSION_CASE_MISMATCH: &str = "blocked: supersession_case_mismatch";
+
+/// The reason a relay gives for a superseding kind-31403 whose target decision
+/// already has another successor: a decision is superseded at most once, and
+/// only the current effective decision of a case (the head of its chain) may
+/// be superseded. Also the answer to the loser of two supersessions of the
+/// same decision that arrive together. The event is not stored.
+pub const SUPERSESSION_TARGET_ALREADY_SUPERSEDED: &str =
+    "blocked: supersession_target_already_superseded";
+
+/// The reason a relay gives for a superseding kind-31403 whose signer is
+/// neither the target decision's signer nor of a strictly higher governance
+/// role (`DDD-judgment-broker-context.md` §7a.1).
+pub const SUPERSESSION_UNAUTHORISED: &str = "blocked: supersession_unauthorised";
+
+/// The decision id a relay derives from a decision event's id: `dec-` and the
+/// first 16 hex characters. A supersession names its target by event id; the
+/// relay's decision rows, and their `superseded_by` marks, use this id.
+pub fn decision_id_for_event(event_id: &str) -> String {
+    let end = event_id
+        .char_indices()
+        .nth(16)
+        .map_or(event_id.len(), |(i, _)| i);
+    format!("dec-{}", &event_id[..end])
+}
+
+/// What a relay holds for the decision a superseding kind-31403 names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupersededDecision<'a> {
+    /// Who signed the decision.
+    pub signer: &'a str,
+    /// The case the decision belongs to.
+    pub case_id: &'a str,
+    /// The decision id of its successor, if it has one already.
+    pub superseded_by: Option<&'a str>,
+}
+
+/// Whether a relay must refuse `response`, a superseding kind-31403, because
+/// of the decision it supersedes.
+///
+/// `target` is the decision named by the `supersedes`-marked `e` tag (`None`
+/// when the relay holds no such decision); `original_rank` and
+/// `superseder_rank` are the governance-role ranks
+/// ([`broker::governance_role_rank`]) of its signer and of `response`'s
+/// signer. In this order the target must exist, belong to the case `d` names,
+/// have no successor other than `response` itself (a repeat of the successor
+/// is not refused), and the signer must be the target's signer or of a
+/// strictly higher role ([`broker::supersede_authority`]).
+///
+/// A relay checks this before storing the supersession, and takes the
+/// target's successor slot in the same step that checks it is free, so of two
+/// supersessions of one decision exactly one is stored; the other is refused
+/// with [`SUPERSESSION_TARGET_ALREADY_SUPERSEDED`]. Any event that is not a
+/// superseding kind-31403 is not checked here.
+pub fn supersession_refusal(
+    response: &NostrEvent,
+    target: Option<&SupersededDecision<'_>>,
+    original_rank: u8,
+    superseder_rank: u8,
+) -> Option<&'static str> {
+    if response.kind != KIND_ACTION_RESPONSE || extract_supersedes_target(&response.tags).is_none()
+    {
+        return None;
+    }
+    let Some(target) = target else {
+        return Some(SUPERSESSION_TARGET_MISSING);
+    };
+    if extract_d_tag(&response.tags) != Some(target.case_id) {
+        return Some(SUPERSESSION_CASE_MISMATCH);
+    }
+    if target
+        .superseded_by
+        .is_some_and(|by| by != decision_id_for_event(&response.id))
+    {
+        return Some(SUPERSESSION_TARGET_ALREADY_SUPERSEDED);
+    }
+    let authority = broker::supersede_authority(
+        target.signer,
+        &response.pubkey,
+        original_rank,
+        superseder_rank,
+    );
+    (!authority.is_authorised()).then_some(SUPERSESSION_UNAUTHORISED)
+}
+
 // ── Governance event validation (P2: authz / append-only audit log) ──────────
 
 /// Reasons a governance control-surface event can fail validation.
@@ -4110,5 +4203,128 @@ mod request_case_tests {
         let r = request(AGENT, 1, vec![]);
         assert_eq!(request_case_id(&r), r.id);
         assert_eq!(request_case_id(&request(AGENT, 1, d("c"))), "c");
+    }
+}
+
+#[cfg(test)]
+mod supersession_tests {
+    use super::*;
+
+    const CASE: &str = "case-1";
+    const BOB: &str = "bob";
+    const CAROL: &str = "carol";
+    const ADMIN: u8 = 3;
+    const OWNER: u8 = 4;
+
+    fn response(id: &str, pubkey: &str, tags: Vec<Vec<String>>) -> NostrEvent {
+        NostrEvent {
+            id: id.into(),
+            pubkey: pubkey.into(),
+            created_at: 10,
+            kind: KIND_ACTION_RESPONSE,
+            tags,
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    fn superseding(id: &str, pubkey: &str, case: &str) -> NostrEvent {
+        response(
+            id,
+            pubkey,
+            vec![
+                vec!["d".into(), case.into()],
+                vec![
+                    "e".into(),
+                    "a".repeat(64),
+                    String::new(),
+                    "supersedes".into(),
+                ],
+            ],
+        )
+    }
+
+    fn target<'a>(signer: &'a str, case: &'a str, by: Option<&'a str>) -> SupersededDecision<'a> {
+        SupersededDecision {
+            signer,
+            case_id: case,
+            superseded_by: by,
+        }
+    }
+
+    #[test]
+    fn the_signer_or_a_higher_role_may_supersede_an_effective_decision() {
+        let t = target(BOB, CASE, None);
+        let own = superseding(&"b".repeat(64), BOB, CASE);
+        assert_eq!(supersession_refusal(&own, Some(&t), ADMIN, ADMIN), None);
+        let owner = superseding(&"c".repeat(64), CAROL, CASE);
+        assert_eq!(supersession_refusal(&owner, Some(&t), ADMIN, OWNER), None);
+    }
+
+    #[test]
+    fn each_refusal_has_its_reason_in_order() {
+        let e = superseding(&"c".repeat(64), CAROL, CASE);
+        assert_eq!(
+            supersession_refusal(&e, None, ADMIN, OWNER),
+            Some(SUPERSESSION_TARGET_MISSING)
+        );
+        assert_eq!(
+            supersession_refusal(&e, Some(&target(BOB, "case-2", None)), ADMIN, OWNER),
+            Some(SUPERSESSION_CASE_MISMATCH)
+        );
+        assert_eq!(
+            supersession_refusal(&e, Some(&target(BOB, CASE, Some("dec-x"))), ADMIN, OWNER),
+            Some(SUPERSESSION_TARGET_ALREADY_SUPERSEDED)
+        );
+        assert_eq!(
+            supersession_refusal(&e, Some(&target(BOB, CASE, None)), ADMIN, ADMIN),
+            Some(SUPERSESSION_UNAUTHORISED)
+        );
+    }
+
+    #[test]
+    fn a_repeat_of_the_successor_is_not_refused() {
+        let e = superseding(&"c".repeat(64), CAROL, CASE);
+        let own = decision_id_for_event(&e.id);
+        let t = target(BOB, CASE, Some(&own));
+        assert_eq!(supersession_refusal(&e, Some(&t), ADMIN, OWNER), None);
+    }
+
+    #[test]
+    fn a_first_order_decision_and_other_kinds_are_not_checked() {
+        let first_order = response("x", BOB, vec![vec!["d".into(), CASE.into()]]);
+        assert_eq!(supersession_refusal(&first_order, None, 0, 0), None);
+        let mut request = superseding("y", BOB, CASE);
+        request.kind = KIND_ACTION_REQUEST;
+        assert_eq!(supersession_refusal(&request, None, 0, 0), None);
+    }
+
+    #[test]
+    fn the_decision_id_is_the_first_sixteen_characters() {
+        assert_eq!(
+            decision_id_for_event(&format!("{}{}", "0123456789abcdef", "f".repeat(48))),
+            "dec-0123456789abcdef"
+        );
+        assert_eq!(decision_id_for_event("abc"), "dec-abc");
+    }
+
+    #[test]
+    fn the_reasons_are_the_documented_wire_strings() {
+        assert_eq!(
+            SUPERSESSION_TARGET_ALREADY_SUPERSEDED,
+            "blocked: supersession_target_already_superseded"
+        );
+        assert_eq!(
+            SUPERSESSION_TARGET_MISSING,
+            "blocked: supersession_target_missing"
+        );
+        assert_eq!(
+            SUPERSESSION_CASE_MISMATCH,
+            "blocked: supersession_case_mismatch"
+        );
+        assert_eq!(
+            SUPERSESSION_UNAUTHORISED,
+            "blocked: supersession_unauthorised"
+        );
     }
 }

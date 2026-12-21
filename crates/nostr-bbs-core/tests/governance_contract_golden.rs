@@ -617,6 +617,154 @@ fn case_holding_vectors() -> Value {
     json!({ "rule": CASE_HOLDING_RULE, "vectors": vectors })
 }
 
+/// File name of the supersession vectors in the contract directory.
+const SUPERSESSION_FILE: &str = "supersession-vectors.json";
+
+/// The rule the supersession vectors pin, repeated in the contract README.
+const SUPERSESSION_RULE: &str = "A decision is superseded at most once. A 31403 carrying an e tag marked supersedes is admitted only if the decision it names exists, belongs to the case its d names, has no successor other than this very event (only the head of a case's decision chain may be superseded; the successor becomes the new head), and its signer is the decision's signer or of a strictly higher governance role. The relay checks this, and every check its projection makes, before storing the event, and takes the decision's successor slot in the same step that finds it free, so of two supersessions of one decision, sequential or concurrent, exactly one is stored and broadcast. Anything else is answered OK false with the reason given here and is not stored; the loser of two concurrent supersessions gets blocked: supersession_target_already_superseded. OK true means the supersession is stored and projected.";
+
+/// Key with the `owner` governance role in the supersession vectors (all-`0x44`).
+const OWNER_SECRET: [u8; 32] = [0x44; 32];
+/// A second `admin`, equal in rank to the golden decision's signer (all-`0x55`).
+const PEER_SECRET: [u8; 32] = [0x55; 32];
+
+/// One supersession vector's inputs: name, the target decision event (if the
+/// relay holds it), the target's case, its successor, and the supersession.
+type SupersessionCase<'a> = (
+    &'a str,
+    Option<&'a NostrEvent>,
+    &'a str,
+    Option<&'a str>,
+    &'a NostrEvent,
+);
+
+/// The supersession vectors: what the relay holds for the named decision,
+/// the superseding 31403, and the relay's answer under [`SUPERSESSION_RULE`].
+fn supersession_vectors() -> Value {
+    use governance::broker::governance_role_rank;
+    let request = action_request();
+    let decision = action_response(&request.id);
+    let supersede = |secret: [u8; 32], at: u64, target: &NostrEvent, d: &str| {
+        let content = canonical_json_string(&json!({
+            "action": "reject",
+            "reasoning": "The cited source was withdrawn after the decision was made.",
+        }));
+        signed(
+            secret,
+            governance::KIND_ACTION_RESPONSE,
+            at,
+            vec![tag(&["d", d]), tag(&["e", &target.id, "", "supersedes"])],
+            content,
+        )
+    };
+    let own = supersede(HUMAN_SECRET, NOW + 600, &decision, CASE_ID);
+    let by_owner = supersede(OWNER_SECRET, NOW + 660, &decision, CASE_ID);
+    let chain = supersede(OWNER_SECRET, NOW + 720, &own, CASE_ID);
+    let by_peer = supersede(PEER_SECRET, NOW + 780, &decision, CASE_ID);
+    let own_id = governance::decision_id_for_event(&own.id);
+    let role_of = |pubkey: &str| {
+        if pubkey == pubkey_of(OWNER_SECRET) {
+            "owner"
+        } else {
+            "admin"
+        }
+    };
+    let cases: Vec<SupersessionCase<'_>> = vec![
+        (
+            "signer-supersedes-their-own-effective-decision",
+            Some(&decision),
+            CASE_ID,
+            None,
+            &own,
+        ),
+        (
+            "higher-role-supersedes-an-effective-decision",
+            Some(&decision),
+            CASE_ID,
+            None,
+            &by_owner,
+        ),
+        (
+            "repeat-of-the-stored-successor",
+            Some(&decision),
+            CASE_ID,
+            Some(&own_id),
+            &own,
+        ),
+        (
+            "supersession-of-the-chain-head",
+            Some(&own),
+            CASE_ID,
+            None,
+            &chain,
+        ),
+        (
+            "second-supersession-of-a-superseded-decision",
+            Some(&decision),
+            CASE_ID,
+            Some(&own_id),
+            &by_owner,
+        ),
+        (
+            "equal-role-other-signer",
+            Some(&decision),
+            CASE_ID,
+            None,
+            &by_peer,
+        ),
+        (
+            "decision-on-another-case",
+            Some(&decision),
+            "another-case",
+            None,
+            &by_owner,
+        ),
+        ("unknown-decision", None, CASE_ID, None, &by_owner),
+    ];
+    let vectors: Vec<Value> = cases
+        .into_iter()
+        .map(|(name, target, case_id, superseded_by, supersession)| {
+            let held = target.map(|t| governance::SupersededDecision {
+                signer: &t.pubkey,
+                case_id,
+                superseded_by,
+            });
+            let refusal = governance::supersession_refusal(
+                supersession,
+                held.as_ref(),
+                target.map_or(0, |t| governance_role_rank(role_of(&t.pubkey))),
+                governance_role_rank(role_of(&supersession.pubkey)),
+            );
+            json!({
+                "name": name,
+                "target": target.map(|t| json!({
+                    "event_id": t.id,
+                    "decision_id": governance::decision_id_for_event(&t.id),
+                    "signer": t.pubkey,
+                    "signer_role": role_of(&t.pubkey),
+                    "case_id": case_id,
+                    "superseded_by": superseded_by,
+                })),
+                "superseder_role": role_of(&supersession.pubkey),
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "supersession": supersession,
+            })
+        })
+        .collect();
+    let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
+    assert_eq!(
+        admitted,
+        [true, true, true, true, false, false, false, false],
+        "four admitted supersessions, then the negative vectors"
+    );
+    assert_eq!(
+        governance::SUPERSESSION_TARGET_ALREADY_SUPERSEDED,
+        "blocked: supersession_target_already_superseded"
+    );
+    json!({ "rule": SUPERSESSION_RULE, "decision": decision, "vectors": vectors })
+}
+
 const CONTENT_ORDER_FILE: &str = "content-key-order-vectors.json";
 
 /// The rule, repeated in `manifest.json` and in the contract README.
@@ -869,6 +1017,7 @@ fn governance_golden_files_match_the_crate() {
     expected.push((BINDING_FILE.into(), render(&binding_vectors())));
     expected.push((NAMESPACE_FILE.into(), render(&namespace_vectors())));
     expected.push((CASE_HOLDING_FILE.into(), render(&case_holding_vectors())));
+    expected.push((SUPERSESSION_FILE.into(), render(&supersession_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

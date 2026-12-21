@@ -45,6 +45,7 @@ mod section_stats;
 mod session;
 mod single_flight;
 mod storage;
+pub(crate) mod supersession_gate;
 mod topic_groups;
 mod topic_page;
 mod visitors;

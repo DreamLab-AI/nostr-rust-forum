@@ -515,6 +515,12 @@ pub(crate) fn plan_boundary_with(
 }
 
 /// The `broker_cases` columns the 31403 projection reads to hydrate a case
+/// aggregate (COM-16). Binds `?1` case id; deserialises to [`BrokerCaseRow`].
+pub(crate) const BROKER_CASE_ROW_SQL: &str =
+    "SELECT category, state, effective_tier, nostr_event_id, created_by, \
+     from_share_state, to_share_state FROM broker_cases WHERE id = ?1 LIMIT 1";
+
+/// The `broker_cases` columns the 31403 projection reads to hydrate a case
 /// aggregate (COM-16). Deserialised straight from a D1 row.
 #[derive(serde::Deserialize)]
 pub(crate) struct BrokerCaseRow {
@@ -684,7 +690,7 @@ pub(crate) fn plan_action_response(
 /// `e`-tag; resolving that event id to its decision id is this same deterministic
 /// derivation, so the superseded row can be located without a second lookup.
 pub(crate) fn decision_id_for_event(event_id: &str) -> String {
-    format!("dec-{}", &event_id[..16.min(event_id.len())])
+    governance::decision_id_for_event(event_id)
 }
 
 /// The persistable result of projecting a *superseding* 31403 onto a case
@@ -770,7 +776,9 @@ pub(crate) struct SupersessionContext<'a> {
     pub case_id: &'a str,
     /// The case the superseded decision row belongs to.
     pub superseded_case_id: &'a str,
-    /// The superseded decision's `superseded_by`; `Some` means it is not effective.
+    /// The superseded decision's `superseded_by`: `None` while it is effective,
+    /// or the superseding event's own decision id once the relay has taken the
+    /// successor slot for it; any other value means another successor holds it.
     pub superseded_by: Option<&'a str>,
     /// The `d`-tag case's row; `None` when the case does not exist.
     pub case_row: Option<&'a BrokerCaseRow>,
@@ -791,54 +799,6 @@ pub(crate) struct SupersededDecisionRow {
     /// Its successor, if it has been superseded already.
     #[serde(default)]
     pub superseded_by: Option<String>,
-}
-
-/// Why a superseding 31403 is refused at ingest, before it is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SupersessionRefusal {
-    /// The `supersedes` `e` tag names no known decision.
-    TargetMissing,
-    /// The decision belongs to another case than the event's `d` tag.
-    CaseMismatch,
-    /// The decision already has a successor.
-    TargetAlreadySuperseded,
-    /// The signer is neither the original signer nor a higher governance role.
-    Unauthorised,
-}
-
-impl SupersessionRefusal {
-    /// The `OK false` reason sent to the signer.
-    pub(crate) fn reason(self) -> &'static str {
-        match self {
-            Self::TargetMissing => "blocked: supersession_target_missing",
-            Self::CaseMismatch => "blocked: supersession_case_mismatch",
-            Self::TargetAlreadySuperseded => "blocked: supersession_target_already_superseded",
-            Self::Unauthorised => "blocked: supersession_unauthorised",
-        }
-    }
-}
-
-/// The pure part of the ingest gate: the decision must exist, belong to the case
-/// the event names, and still be effective. Authority is checked after, because
-/// it needs the role ranks.
-pub(crate) fn supersession_ingest_refusal(
-    event_id: &str,
-    case_id: &str,
-    target: Option<&SupersededDecisionRow>,
-) -> std::result::Result<(), SupersessionRefusal> {
-    let target = target.ok_or(SupersessionRefusal::TargetMissing)?;
-    if target.case_id != case_id {
-        return Err(SupersessionRefusal::CaseMismatch);
-    }
-    // A redelivery of the very event that already superseded the target must
-    // pass: NIP-01 wants a duplicate accepted (`OK true`), and the projection
-    // reports it as `DuplicateIgnored`. Only a *different* successor refuses.
-    match target.superseded_by.as_deref() {
-        Some(by) if by != decision_id_for_event(event_id) => {
-            Err(SupersessionRefusal::TargetAlreadySuperseded)
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Why an appeal is refused (stage error `projection-failed`).
@@ -977,7 +937,14 @@ pub(crate) fn plan_supersession(
     if ctx.superseded_case_id != ctx.case_id {
         return Err(SupersessionError::CaseMismatch);
     }
-    if ctx.superseded_by.is_some() {
+    // The relay takes the target's successor slot for this event before
+    // storing it (`supersession_gate`), so a mark naming this very event is
+    // its own claim, not another successor.
+    let superseding_decision_id = decision_id_for_event(superseding_event_id);
+    if ctx
+        .superseded_by
+        .is_some_and(|by| by != superseding_decision_id)
+    {
         return Err(SupersessionError::TargetAlreadySuperseded);
     }
     if !state_supersedable(&row.state) {
@@ -1009,7 +976,6 @@ pub(crate) fn plan_supersession(
         latest_decision_id: Some(superseded_decision_id.clone()),
     };
     let mut case = snapshot.hydrate(now);
-    let superseding_decision_id = decision_id_for_event(superseding_event_id);
 
     case.supersede(
         superseding_decision_id.clone(),
@@ -1572,25 +1538,22 @@ impl NostrRelayDO {
             }
         }
 
-        // F6 (DDD §7a.1): a *superseding* kind-31403 — one carrying an `e`-tag
-        // with the `supersedes` marker — is additionally authority-gated. Only
-        // the original decision's signer, or a human of a strictly higher
-        // governance role, may supersede a published decision. The
-        // `RelayGovernanceGate` rejects any other superseder here, exactly as it
-        // rejects an orphan response under Invariant 2 — before the event is
-        // saved or projected.
-        if event.kind == governance::KIND_ACTION_RESPONSE {
-            if let Some(superseded_event_id) = governance::extract_supersedes_target(&event.tags) {
-                let case_id = governance::extract_d_tag(&event.tags).unwrap_or("");
-                if let Err(refusal) = self
-                    .supersession_authorised(&event.pubkey, &event.id, case_id, superseded_event_id)
-                    .await
-                {
-                    Self::send_ok(ws, &event.id, false, refusal.reason());
-                    return;
-                }
+        // F6 (DDD §7a): a *superseding* kind-31403 — one carrying an `e`-tag
+        // with the `supersedes` marker — is checked here, before storage, by
+        // everything its projection checks: the target exists, is on the same
+        // case and is the head of its chain; the signer is the target's signer
+        // or of a strictly higher governance role (§7a.1); and the plan
+        // (stated reason, supersedable state, human decider on a high case,
+        // no self-review) holds. Its successor slot is taken just before the
+        // save below, so two supersessions of one decision cannot both be
+        // stored. See `supersession_gate`.
+        let admitted_supersession = match super::supersession_gate::admit(self, &event).await {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
             }
-        }
+        };
 
         // Appeal standing (DDD §7a.2): an appeal-marked 31402 must name its case in
         // a `case` tag distinct from its `d` tag, or it would replace the
@@ -2052,8 +2015,21 @@ impl NostrRelayDO {
             }
         }
 
-        // Save to D1
-        let stored = self.save_event(&event, treatment).await;
+        // Save to D1. A supersession takes its target's successor slot first,
+        // and is projected before the OK; a projection that does not commit
+        // withdraws it, so `OK false` means it is not stored.
+        let stored = match admitted_supersession.as_ref() {
+            Some(admitted) => {
+                match super::supersession_gate::store_and_project(self, &event, admitted).await {
+                    Ok(stored) => stored,
+                    Err(reason) => {
+                        Self::send_ok(ws, &event.id, false, &reason);
+                        return;
+                    }
+                }
+            }
+            None => self.save_event(&event, treatment).await,
+        };
         let saved = stored.is_saved();
         if !saved {
             if let Some(entry) = approved_entry.as_ref() {
@@ -2169,32 +2145,22 @@ impl NostrRelayDO {
 
             // Agent Control Surface: project ActionResponse events (31403)
             // into broker_decisions and update the broker_cases state. F6 (DDD
-            // §7a): a *superseding* response (with a `supersedes` `e`-tag) marks
-            // the superseded decision `Superseded` and chains forward, rather
-            // than recording a first-order decision.
-            if event.kind == governance::KIND_ACTION_RESPONSE {
-                if governance::extract_supersedes_target(&event.tags).is_some() {
-                    let receipt = self.project_supersession(&event).await;
-                    if !receipt.is_applied() {
-                        console_warn!(
-                            "governance supersession {} accepted but not applied: {:?}",
-                            &event.id,
-                            receipt
-                        );
-                    }
-                } else {
-                    // ADR-2010: the OK above certified storage only. If the
-                    // decision did not reach `projection-committed`, the
-                    // response is accepted but NOT applied — say so, rather
-                    // than letting the relay's OK stand as the last word.
-                    let receipt = self.project_action_response(&event).await;
-                    if !receipt.is_applied() {
-                        console_warn!(
-                            "governance response {} accepted but not applied: {:?}",
-                            &event.id,
-                            receipt
-                        );
-                    }
+            // §7a): a *superseding* response (with a `supersedes` `e`-tag) was
+            // projected before the OK above (`supersession_gate`), and marks
+            // the superseded decision `Superseded` rather than recording a
+            // first-order decision.
+            if event.kind == governance::KIND_ACTION_RESPONSE && admitted_supersession.is_none() {
+                // ADR-2010: the OK above certified storage only. If the
+                // decision did not reach `projection-committed`, the
+                // response is accepted but NOT applied — say so, rather
+                // than letting the relay's OK stand as the last word.
+                let receipt = self.project_action_response(&event).await;
+                if !receipt.is_applied() {
+                    console_warn!(
+                        "governance response {} accepted but not applied: {:?}",
+                        &event.id,
+                        receipt
+                    );
                 }
             }
 
@@ -5719,63 +5685,32 @@ impl NostrRelayDO {
         rank
     }
 
-    /// F6 (DDD §7a.1): whether `superseder` may supersede the decision published
-    /// on `superseded_event_id`, on the case named by the superseding event's own
-    /// `d` tag (`case_id`).
-    ///
-    /// Deny-by-default: if the superseded decision cannot be located (so its
-    /// original signer is unknown), authority cannot be established and the
-    /// supersession is refused. The decision must belong to `case_id` and still be
-    /// effective (`superseded_by IS NULL`); otherwise the pure
-    /// `governance::broker::supersede_authority` decides from the two role ranks.
-    pub(crate) async fn supersession_authorised(
-        &self,
-        superseder: &str,
-        event_id: &str,
-        case_id: &str,
-        superseded_event_id: &str,
-    ) -> std::result::Result<(), SupersessionRefusal> {
-        let db = self
-            .env
-            .d1("DB")
-            .map_err(|_| SupersessionRefusal::TargetMissing)?;
-        let target = Self::load_superseded_decision(&db, superseded_event_id).await;
-        supersession_ingest_refusal(event_id, case_id, target.as_ref())?;
-        let target = target.ok_or(SupersessionRefusal::TargetMissing)?;
-
-        let original_rank = self.governance_rank(&target.broker_pubkey).await;
-        let superseder_rank = self.governance_rank(superseder).await;
-        if governance::broker::supersede_authority(
-            &target.broker_pubkey,
-            superseder,
-            original_rank,
-            superseder_rank,
-        )
-        .is_authorised()
-        {
-            Ok(())
-        } else {
-            Err(SupersessionRefusal::Unauthorised)
-        }
+    /// The decision row `decision_id` names (a supersession's target), as the
+    /// ingest gate and the projection read it. `Err` when the database did not
+    /// answer, so a failed read is never taken for "no such decision".
+    pub(crate) async fn load_superseded_decision(
+        db: &worker::D1Database,
+        decision_id: &str,
+    ) -> std::result::Result<Option<SupersededDecisionRow>, ()> {
+        db.prepare(super::supersession_gate::SUPERSEDED_DECISION_SQL)
+            .bind(&[JsValue::from_str(decision_id)])
+            .map_err(|_| ())?
+            .first::<SupersededDecisionRow>(None)
+            .await
+            .map_err(|_| ())
     }
 
-    /// The decision row a `supersedes` `e`-tag names, by its derived decision id.
-    async fn load_superseded_decision(
+    /// The case row a governance projection hydrates its aggregate from.
+    pub(crate) async fn load_broker_case(
         db: &worker::D1Database,
-        superseded_event_id: &str,
-    ) -> Option<SupersededDecisionRow> {
-        db.prepare(
-            "SELECT broker_pubkey, case_id, superseded_by FROM broker_decisions \
-             WHERE decision_id = ?1 LIMIT 1",
-        )
-        .bind(&[JsValue::from_str(&decision_id_for_event(
-            superseded_event_id,
-        ))])
-        .ok()?
-        .first::<SupersededDecisionRow>(None)
-        .await
-        .ok()
-        .flatten()
+        case_id: &str,
+    ) -> std::result::Result<Option<BrokerCaseRow>, ()> {
+        db.prepare(BROKER_CASE_ROW_SQL)
+            .bind(&[JsValue::from_str(case_id)])
+            .map_err(|_| ())?
+            .first::<BrokerCaseRow>(None)
+            .await
+            .map_err(|_| ())
     }
 
     /// Replay check shared by the governance projections: a receipt already at
@@ -5879,10 +5814,12 @@ impl NostrRelayDO {
     /// (F6, `DDD-judgment-broker-context.md` §7a), through the ADR-2010 stage
     /// machine.
     ///
-    /// The authority was already enforced at ingest (`supersession_authorised`);
-    /// this re-derives it and adds the state checks of [`plan_supersession`]. A
-    /// refused plan leaves the receipt at `projection-failed` with a token and
-    /// writes nothing: the prior decision stands, unmutated. A good plan commits
+    /// Every check of [`plan_supersession`] already ran before storage, and the
+    /// target's successor slot is already this event's (`supersession_gate`);
+    /// the plan is re-derived here against the rows as they are now. A refused
+    /// plan leaves the receipt at `projection-failed` with a token and writes
+    /// nothing: the prior decision stands, unmutated, and the handler withdraws
+    /// the event and gives the slot back. A good plan commits
     /// the superseding decision row, the `superseded_by` mark, the case's move to
     /// `superseded` and the receipt together, in one batch whose every statement
     /// must change exactly one row (the Nostr event itself is never touched,
@@ -5907,24 +5844,32 @@ impl NostrRelayDO {
         }
         let case_id = correlation.case_id.clone();
 
-        let Some(target) = Self::load_superseded_decision(&db, superseded_event_id).await else {
-            return Self::refuse_projection(
-                &self.env,
-                &correlation,
-                SupersessionError::MissingSupersededDecision.token(),
-            )
-            .await;
-        };
-        let case_row = match db
-            .prepare(
-                "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-                 from_share_state, to_share_state \
-                 FROM broker_cases WHERE id = ?1 LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
-        {
-            Ok(stmt) => stmt.first::<BrokerCaseRow>(None).await.ok().flatten(),
-            Err(_) => None,
+        let target =
+            match Self::load_superseded_decision(&db, &decision_id_for_event(superseded_event_id))
+                .await
+            {
+                Ok(Some(target)) => target,
+                Ok(None) => {
+                    return Self::refuse_projection(
+                        &self.env,
+                        &correlation,
+                        SupersessionError::MissingSupersededDecision.token(),
+                    )
+                    .await
+                }
+                Err(()) => {
+                    return ReceiptOutcome::NotRecorded {
+                        error: "superseded decision lookup failed".into(),
+                    }
+                }
+            };
+        let case_row = match Self::load_broker_case(&db, &case_id).await {
+            Ok(row) => row,
+            Err(()) => {
+                return ReceiptOutcome::NotRecorded {
+                    error: "case lookup failed".into(),
+                }
+            }
         };
 
         let original_rank = self.governance_rank(&target.broker_pubkey).await;
@@ -6525,10 +6470,10 @@ mod governance_projection_tests {
     // These exercise the pure `plan_supersession` seam — the worker-side
     // authority computation + aggregate supersede — that the env-bound
     // `project_supersession` shell wraps. The ingest-time gate
-    // (`supersession_authorised`) is the same `supersede_authority` call over the
-    // same ranks, so an unauthorised supersession is rejected here exactly as the
-    // relay rejects it before save (canon §7a.4: "an unauthorised supersede
-    // rejected by RelayGovernanceGate").
+    // (`supersession_gate::admit`) runs the same plan over the same ranks
+    // before storage, so an unauthorised supersession is rejected here exactly
+    // as the relay rejects it before save (canon §7a.4: "an unauthorised
+    // supersede rejected by RelayGovernanceGate").
 
     /// admin-rank = 3 (`governance_role_rank("admin")`); owner-rank = 4.
     const ADMIN_RANK: u8 = 3;
@@ -6702,55 +6647,46 @@ mod governance_projection_tests {
             t(SupersessionError::TargetAlreadySuperseded),
             "supersession_target_already_superseded"
         );
+        // The ingest gate's reasons are these tokens behind `blocked: `.
         assert_eq!(
-            SupersessionRefusal::Unauthorised.reason(),
-            "blocked: supersession_unauthorised"
+            governance::SUPERSESSION_UNAUTHORISED,
+            format!(
+                "blocked: {}",
+                t(SupersessionError::Unauthorised {
+                    superseder: String::new()
+                })
+            )
+        );
+        assert_eq!(
+            governance::SUPERSESSION_TARGET_ALREADY_SUPERSEDED,
+            format!("blocked: {}", t(SupersessionError::TargetAlreadySuperseded))
+        );
+        assert_eq!(
+            governance::SUPERSESSION_CASE_MISMATCH,
+            format!("blocked: {}", t(SupersessionError::CaseMismatch))
+        );
+        assert_eq!(
+            governance::SUPERSESSION_TARGET_MISSING,
+            format!(
+                "blocked: {}",
+                t(SupersessionError::MissingSupersededDecision)
+            )
         );
     }
 
-    const EV: &str = "ev-new";
-
     #[test]
-    fn redelivered_superseding_event_passes_ingest() {
-        let done = SupersededDecisionRow {
-            broker_pubkey: "human-bob".into(),
-            case_id: "case-1".into(),
-            superseded_by: Some(decision_id_for_event(EV)),
-        };
-        // The same signed event again: accepted, projection ignores the duplicate.
+    fn a_mark_naming_the_superseding_event_itself_is_its_own_claim() {
+        // The relay takes the successor slot before storage, so at projection
+        // the target already names this event; only another successor refuses.
+        let row = decided_row();
+        let own = decision_id_for_event(&"b".repeat(64));
+        let mut c = ctx(&row);
+        c.superseded_by = Some(&own);
+        assert!(plan_bob(REASONED, &c).is_ok());
+        c.superseded_by = Some("dec-someone-else");
         assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&done)),
-            Ok(())
-        );
-        // A different event racing for the same target is still refused.
-        assert_eq!(
-            supersession_ingest_refusal("ev-other", "case-1", Some(&done)),
-            Err(SupersessionRefusal::TargetAlreadySuperseded)
-        );
-    }
-
-    #[test]
-    fn ingest_refuses_a_missing_foreign_or_spent_target() {
-        let row = |case: &str, by: Option<&str>| SupersededDecisionRow {
-            broker_pubkey: "human-bob".into(),
-            case_id: case.into(),
-            superseded_by: by.map(str::to_string),
-        };
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", None),
-            Err(SupersessionRefusal::TargetMissing)
-        );
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&row("case-2", None))),
-            Err(SupersessionRefusal::CaseMismatch)
-        );
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&row("case-1", Some("dec-x")))),
-            Err(SupersessionRefusal::TargetAlreadySuperseded)
-        );
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&row("case-1", None))),
-            Ok(())
+            plan_bob(REASONED, &c),
+            Err(SupersessionError::TargetAlreadySuperseded)
         );
     }
 

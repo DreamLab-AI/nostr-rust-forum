@@ -2562,7 +2562,7 @@ fn the_memo_keeps_to_its_row_budget_by_dropping_the_least_recently_read() {
 fn after_the_save() -> String {
     let src = include_str!("nip_handlers.rs");
     let start = src
-        .find("let stored = self.save_event(&event, treatment).await;")
+        .find("None => self.save_event(&event, treatment).await,")
         .expect("handle_event saves the event");
     let end = src[start..]
         .find("fn validate_event")
