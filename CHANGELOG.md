@@ -20,6 +20,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **Docs:** the relay runbook's deploy step (`docs/runbooks/applying-pending-relay-schema-changes.md` section 5) now uses the
   DreamLab website's dispatch-only relay job (`workers-deploy.yml`, `target` = `relay`) and keeps the hand procedure as the
   fallback; the cited "RUNBOOK §9" is gone from the website. Still never run against a live account.
+- **Docs:** the kit publishing section of `docs/BASELINE-architecture.md` gains a release checklist: a change to a published
+  crate bumps its version in the same pull request, because `nostr-bbs-config` `1.0.0-beta.23` now names two different
+  sources (the published crate and the source from `5dcdc6fd`).
 
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 

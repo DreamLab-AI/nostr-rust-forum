@@ -165,6 +165,28 @@ The published crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) leave
 
 Until then every release stays a `1.0.0-beta.N`.
 
+#### Release checklist: one version, one source (added 2026-12-21)
+
+A published crate's version names exactly the files crates.io holds for it. Two revisions of
+`nostr-bbs-config` carry `1.0.0-beta.23`: the published crate, packaged from `8cd57019`, and the
+source from `5dcdc6fd` on, which added `Stratum::session_targets` (`src/stratum.rs`, `src/schema.rs`,
+`src/client_env.rs`, `README.md` differ) without a version bump. A deployment that builds clients from
+the kit source and links the library from crates.io, as the DreamLab website does, then runs two
+different `nostr-bbs-config`s under one number. So, for every change to a published crate
+(`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`):
+
+1. If the crate's last version is already on crates.io, bump it in the same pull request as the change
+   (the next `1.0.0-beta.N`, moving the workspace path pins in `Cargo.toml` with it), even when the
+   release itself will come later.
+2. Before publishing, compare each crate's `cargo package --list` with what changed since its last
+   tag, so a new file is not left out of the package.
+3. After publishing, consumers that pin a kit commit move to a commit whose crate sources equal the
+   published crates. The website checks this itself: `scripts/check-kit-crate-parity.mjs`, run by its
+   `kit-pin-guard.yml` (website commit `d87e789b`, on its branch `fix/estate-audit-2026-12-20`), compares the published `.crate` files with the kit source at its `KIT_REF` by
+   file hash and fails on any difference (it reports crates.io being unreachable as skipped, not as a
+   pass). It is red today for `nostr-bbs-config` and turns green when `1.0.0-beta.24` (prepared in
+   `b50eb7a9`, unpublished) is published and the website's pins move to it.
+
 ### Client surfaces
 
 - **Forum client** (`nostr-bbs-forum-client`) — the `FORUM_BASE` prefix is added in
