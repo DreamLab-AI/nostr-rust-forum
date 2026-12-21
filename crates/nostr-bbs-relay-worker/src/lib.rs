@@ -224,11 +224,17 @@ pub(crate) fn schema_retry_delay_ms(failures: u32) -> f64 {
 /// [`SCHEMA_PASS_MAX_ATTEMPTS`] times in one isolate; requests in between are served without the
 /// gate (and without its settings read). Before 2026-12-21 a failing pass reran on every request,
 /// which is the load the fingerprint stamp was added to remove (2026-11-26).
+///
+/// One pass at a time: `in_flight` is set before the pass is awaited and cleared when it is
+/// recorded (or its request is dropped mid-pass), and a request that finds it set skips the gate.
+/// Before, every request the isolate took while a pass was awaiting started another pass, so the
+/// cap and the backoff did not hold under concurrent requests (review r3 finding 13).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SchemaGateState {
     ready: bool,
     failures: u32,
     next_attempt_ms: f64,
+    in_flight: bool,
 }
 
 impl SchemaGateState {
@@ -237,18 +243,38 @@ impl SchemaGateState {
             ready: false,
             failures: 0,
             next_attempt_ms: 0.0,
+            in_flight: false,
         }
     }
 
-    /// Whether a request at `now_ms` should run the gate: not ready, attempts left, and the
-    /// wait after the last failure is over.
+    /// Whether a request at `now_ms` should run the gate: not ready, no pass in flight, attempts
+    /// left, and the wait after the last failure is over.
     pub(crate) fn due(&self, now_ms: f64) -> bool {
-        !self.ready && self.failures < SCHEMA_PASS_MAX_ATTEMPTS && now_ms >= self.next_attempt_ms
+        !self.ready
+            && !self.in_flight
+            && self.failures < SCHEMA_PASS_MAX_ATTEMPTS
+            && now_ms >= self.next_attempt_ms
+    }
+
+    /// Claim the pass for a request at `now_ms`: `true` (and in flight) when it is due.
+    pub(crate) fn begin(&mut self, now_ms: f64) -> bool {
+        let due = self.due(now_ms);
+        if due {
+            self.in_flight = true;
+        }
+        due
+    }
+
+    /// Give up a claimed pass that never finished (its request was dropped mid-pass), without
+    /// counting it as an attempt.
+    pub(crate) fn abandon(&mut self) {
+        self.in_flight = false;
     }
 
     /// Record a gate's outcome at `now_ms`. After a failure, answers the wait before the next
     /// attempt, or `None` when this isolate has used its last attempt.
     pub(crate) fn record(&mut self, ok: bool, now_ms: f64) -> Option<f64> {
+        self.in_flight = false;
         if ok {
             self.ready = true;
             return None;
@@ -400,7 +426,7 @@ fn flag_gated_schema(flags: SchemaFlags) -> Vec<(&'static str, &'static str)> {
 /// a build whose fingerprint differs runs the pass, then records it. A pass that fails is
 /// retried with backoff and a per-isolate cap ([`SchemaGateState`]); the worker serves requests
 /// meanwhile with whatever schema the database has.
-async fn schema_gate(env: &Env, now_ms: f64) {
+async fn schema_gate(env: &Env) -> Vec<String> {
     let stored = match env.d1("DB") {
         Ok(db) => match db
             .prepare("SELECT value FROM settings WHERE key = ?1")
@@ -414,13 +440,11 @@ async fn schema_gate(env: &Env, now_ms: f64) {
     let flags = SchemaFlags::from_env(env);
     let stamp = schema_stamp(SCHEMA_FINGERPRINT, flags);
     if schema_is_current(stored.as_deref(), &stamp) {
-        record_schema_pass(true, now_ms);
-        return;
+        return Vec::new();
     }
     let failed = ensure_schema(env, flags).await;
     nostr_bbs_rate_limit::ensure_replay_schema(env, "REPLAY_DB").await;
-    let ok = failed.is_empty();
-    if ok {
+    if failed.is_empty() {
         if let Ok(db) = env.d1("DB") {
             let write = db.prepare(SCHEMA_STAMP_WRITE_SQL).bind(&[
                 wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT_KEY),
@@ -433,14 +457,76 @@ async fn schema_gate(env: &Env, now_ms: f64) {
             }
         }
     }
-    let (wait, attempt) = record_schema_pass(ok, now_ms);
-    if !ok {
-        console_error!("{}", schema_failure_line(&failed, attempt, wait));
+    failed
+}
+
+/// A failed schema pass, as this isolate's gate recorded it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FailedPass {
+    /// The statements that counted against the pass.
+    pub(crate) failed: Vec<String>,
+    /// Consecutive failures in this isolate, this one included.
+    pub(crate) attempt: u32,
+    /// The wait before the next attempt, or `None` after the last.
+    pub(crate) wait_ms: Option<f64>,
+}
+
+/// Run `pass` through `gate` if a request at `now_ms` is due to run it, and record its outcome.
+/// `None` when the pass did not run or succeeded.
+pub(crate) async fn run_schema_gate_if_due<F, Fut>(
+    gate: &'static std::thread::LocalKey<std::cell::Cell<SchemaGateState>>,
+    now_ms: f64,
+    pass: F,
+) -> Option<FailedPass>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    let claimed = gate.with(|c| {
+        let mut state = c.get();
+        let claimed = state.begin(now_ms);
+        c.set(state);
+        claimed
+    });
+    if !claimed {
+        return None;
     }
+    // Clears the claim if this future is dropped before the pass is recorded.
+    struct Claim(
+        &'static std::thread::LocalKey<std::cell::Cell<SchemaGateState>>,
+        bool,
+    );
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.with(|c| {
+                    let mut state = c.get();
+                    state.abandon();
+                    c.set(state);
+                });
+            }
+        }
+    }
+    let mut claim = Claim(gate, true);
+    let failed = pass().await;
+    claim.1 = false;
+    let ok = failed.is_empty();
+    let (wait_ms, attempt) = gate.with(|c| {
+        let mut state = c.get();
+        let wait = state.record(ok, now_ms);
+        c.set(state);
+        (wait, state.failures())
+    });
+    (!ok).then_some(FailedPass {
+        failed,
+        attempt,
+        wait_ms,
+    })
 }
 
 /// Record a schema pass in this isolate's gate; answers the wait before the next attempt (after
 /// a failure with attempts left) and the number of consecutive failures.
+#[cfg(test)]
 fn record_schema_pass(ok: bool, now_ms: f64) -> (Option<f64>, u32) {
     SCHEMA_GATE.with(|c| {
         let mut state = c.get();
@@ -467,8 +553,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // the Durable Object and `scheduled` never bootstrap the schema, so a
     // WebSocket-only isolate would otherwise never create it.
     let now_ms = Date::now().as_millis() as f64;
-    if SCHEMA_GATE.with(|c| c.get().due(now_ms)) {
-        schema_gate(&env, now_ms).await;
+    if let Some(f) = run_schema_gate_if_due(&SCHEMA_GATE, now_ms, || schema_gate(&env)).await {
+        console_error!("{}", schema_failure_line(&f.failed, f.attempt, f.wait_ms));
     }
 
     // WebSocket upgrade -> Durable Object

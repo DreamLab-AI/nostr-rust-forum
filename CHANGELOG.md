@@ -7,6 +7,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`:** an isolate runs one schema pass at a time. Requests that arrive while a pass is awaiting
+  skip the gate (served with the schema the database has) instead of each starting another pass, so the five-attempt cap
+  and the backoff now hold under concurrent requests (review r3 finding 13). A request dropped mid-pass releases the claim
+  without counting an attempt.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay answers `OK false` with `blocked: case_held_by_another_request`,
   and does not store the request, when a kind-31402's case would not take it: the case named by its `d` belongs to another
   author, is decided, or holds a request at least as new. Before, the request was stored and acknowledged while the case

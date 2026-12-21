@@ -919,10 +919,18 @@ fn a_failed_attempt_logs_one_line_naming_the_statement() {
     let gate = &gate[..gate.find("\n}\n").unwrap()];
     assert_eq!(
         gate.matches("console_error!").count(),
-        2,
-        "the stamp write and the one failure line"
+        1,
+        "the stamp write; the failure line is logged where the pass is recorded"
     );
-    assert!(gate.contains("schema_failure_line(&failed, attempt, wait)"));
+    let fetch = &src[src.find("async fn fetch(").unwrap()..];
+    let fetch = &fetch[..fetch.find("\n}\n").unwrap()];
+    assert_eq!(
+        fetch
+            .matches("schema_failure_line(&f.failed, f.attempt, f.wait_ms)")
+            .count(),
+        1,
+        "the one failure line per failed attempt"
+    );
     let ensure = &src[src.find("async fn ensure_schema(").unwrap()..];
     let ensure = &ensure[..ensure.find("\n}\n").unwrap()];
     assert!(
@@ -936,4 +944,138 @@ fn a_failed_attempt_logs_one_line_naming_the_statement() {
             .collect::<Vec<_>>(),
         [30_000.0, 60_000.0, 120_000.0, 240_000.0, 480_000.0, 600_000.0]
     );
+}
+
+/// A pass that stays pending for `polls` polls, counting how many passes started, then answers
+/// `failed` (empty: success).
+struct SlowPass {
+    polls: u32,
+    failed: Vec<String>,
+}
+
+impl std::future::Future for SlowPass {
+    type Output = Vec<String>;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Vec<String>> {
+        if self.polls == 0 {
+            return std::task::Poll::Ready(std::mem::take(&mut self.failed));
+        }
+        self.polls -= 1;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
+
+/// Poll every request's future in turn, as one isolate interleaves requests at their awaits,
+/// until all have finished.
+fn interleave<F: std::future::Future>(mut futures: Vec<std::pin::Pin<Box<F>>>) -> Vec<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut out: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    while out.iter().any(Option::is_none) {
+        for (i, f) in futures.iter_mut().enumerate() {
+            if out[i].is_none() {
+                if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    out[i] = Some(v);
+                }
+            }
+        }
+    }
+    out.into_iter().map(Option::unwrap).collect()
+}
+
+/// Requests an isolate takes while a pass is awaiting must not start passes of their own: they
+/// skip the gate and are served with the schema the database has. Before, every request that
+/// arrived during a slow failing pass started another, so the five-attempt cap and the backoff
+/// did not hold under concurrency (review r3 finding 13).
+#[test]
+fn requests_during_a_slow_pass_do_not_start_another() {
+    thread_local! {
+        static GATE: std::cell::Cell<super::SchemaGateState> =
+            const { std::cell::Cell::new(super::SchemaGateState::new()) };
+    }
+    let started = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let request = |now: f64| {
+        let started = started.clone();
+        Box::pin(super::run_schema_gate_if_due(&GATE, now, move || {
+            started.set(started.get() + 1);
+            SlowPass {
+                polls: 50,
+                failed: vec!["ALTER TABLE x ADD COLUMN y".into()],
+            }
+        }))
+    };
+    // Twenty requests arrive within the first second of a failing pass.
+    let outcomes = interleave((0..20).map(|i| request(f64::from(i) * 50.0)).collect());
+    assert_eq!(started.get(), 1, "one pass for the twenty requests");
+    assert_eq!(outcomes.iter().filter(|o| o.is_some()).count(), 1);
+    assert_eq!(GATE.with(|c| c.get().failures()), 1);
+
+    // After the wait, the next due request runs the second attempt, and its concurrent
+    // neighbours again skip.
+    let wait = super::schema_retry_delay_ms(1);
+    let outcomes = interleave((0..10).map(|i| request(wait + f64::from(i))).collect());
+    assert_eq!(started.get(), 2);
+    assert_eq!(outcomes.iter().filter(|o| o.is_some()).count(), 1);
+    assert_eq!(GATE.with(|c| c.get().failures()), 2);
+}
+
+/// A successful slow pass latches the gate for the requests that waited beside it.
+#[test]
+fn a_slow_successful_pass_latches_for_its_concurrent_neighbours() {
+    thread_local! {
+        static GATE: std::cell::Cell<super::SchemaGateState> =
+            const { std::cell::Cell::new(super::SchemaGateState::new()) };
+    }
+    let started = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let request = |now: f64| {
+        let started = started.clone();
+        Box::pin(super::run_schema_gate_if_due(&GATE, now, move || {
+            started.set(started.get() + 1);
+            SlowPass {
+                polls: 10,
+                failed: Vec::new(),
+            }
+        }))
+    };
+    let outcomes = interleave((0..8).map(|i| request(f64::from(i))).collect());
+    assert!(outcomes.iter().all(Option::is_none));
+    assert_eq!(started.get(), 1);
+    assert!(GATE.with(|c| c.get().is_ready()));
+    let later = interleave(vec![request(1e9)]);
+    assert!(later[0].is_none());
+    assert_eq!(started.get(), 1, "a ready isolate never runs it again");
+}
+
+/// A request dropped while its pass is awaiting gives the claim back without counting an
+/// attempt, so the next request runs the pass instead of the isolate never trying again.
+#[test]
+fn a_request_dropped_mid_pass_releases_the_claim() {
+    thread_local! {
+        static GATE: std::cell::Cell<super::SchemaGateState> =
+            const { std::cell::Cell::new(super::SchemaGateState::new()) };
+    }
+    let started = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let request = |now: f64| {
+        let started = started.clone();
+        Box::pin(super::run_schema_gate_if_due(&GATE, now, move || {
+            started.set(started.get() + 1);
+            SlowPass {
+                polls: 5,
+                failed: Vec::new(),
+            }
+        }))
+    };
+    let mut first = request(0.0);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(first.as_mut(), &mut cx).is_pending());
+    assert!(!GATE.with(|c| c.get().due(1.0)), "in flight");
+    drop(first);
+    assert_eq!(GATE.with(|c| c.get().failures()), 0);
+    assert!(GATE.with(|c| c.get().due(2.0)), "claim released");
+    let out = interleave(vec![request(3.0)]);
+    assert!(out[0].is_none());
+    assert_eq!(started.get(), 2);
+    assert!(GATE.with(|c| c.get().is_ready()));
 }

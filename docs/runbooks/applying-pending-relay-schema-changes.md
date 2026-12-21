@@ -300,3 +300,9 @@ bookmark.
   every new isolate makes its own first attempt, so a failure that persists still costs one pass per isolate start, as before
   the stamp existed, until its cause is fixed and the worker deployed again. Requests are served throughout; anything that
   needs a missing table or column fails on its own path until the pass completes.
+- (Added 2026-12-21, third review.) One isolate runs one pass at a time. Before, every request an isolate took while a pass
+  was awaiting D1 started another pass, so under concurrent requests the five-attempt cap and the backoff did not hold and
+  one isolate could queue several passes' DDL at once (finding 13). The gate is now claimed before the pass is awaited
+  (`SchemaGateState::begin`), requests that find it claimed skip the gate and are served with the schema the database has,
+  and the claim is released when the pass is recorded or its request is dropped mid-pass (an abandoned pass is not counted
+  as an attempt). Separate isolates still each make their own attempt, as above.
