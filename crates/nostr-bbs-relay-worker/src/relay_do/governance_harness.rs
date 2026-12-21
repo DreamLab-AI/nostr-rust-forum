@@ -620,7 +620,7 @@ impl SupersessionIo for Relay {
         self.conn
             .execute(
                 SUPERSESSION_RELEASE_SQL,
-                params![a.decision_id, a.superseded_decision_id],
+                params![a.decision_id, a.superseded_decision_id, a.event_id],
             )
             .unwrap();
     }

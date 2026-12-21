@@ -32,9 +32,12 @@ pub(crate) const CASE_HOLDER_SQL: &str = "SELECT c.created_by, c.state, c.nostr_
      FROM broker_cases c WHERE c.id = ?1 LIMIT 1";
 
 /// Withdraw a request the relay stored but its case did not take. Binds `?1`
-/// event id, `?2` author, so it can remove nothing but that author's row.
+/// event id, `?2` author, so it can remove nothing but that author's row, and
+/// nothing a case holds: the case upsert can commit and still report an
+/// error, and a request a case holds is evidence (review r13, undo audit).
 pub(crate) const WITHDRAW_REQUEST_SQL: &str =
-    "DELETE FROM events WHERE id = ?1 AND pubkey = ?2 AND kind = 31402";
+    "DELETE FROM events WHERE id = ?1 AND pubkey = ?2 AND kind = 31402 \
+     AND NOT EXISTS (SELECT 1 FROM broker_cases WHERE nostr_event_id = ?1)";
 
 /// The reason sent when the case upsert itself failed (the request is withdrawn).
 pub(crate) const CASE_NOT_RECORDED: &str =

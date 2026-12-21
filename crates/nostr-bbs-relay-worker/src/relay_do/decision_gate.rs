@@ -83,8 +83,16 @@ pub(crate) const RECEIPT_STAGE_SQL: &str =
 /// to, the decision is still the case's latest and nothing supersedes it).
 /// Binds `?1` event id, `?2` case id, `?3` decision id, `?4` the state the
 /// decision moved the case to.
+///
+/// And, in the same statement, the event is not stored: a store that
+/// committed but reported an error (with a read-back that did not answer)
+/// used to be undone, leaving the envelope stored with no projection and the
+/// case open, so a second decision could be projected and stored on it
+/// (review r13, R13-4's double-failure row). An undo is conditional on the
+/// thing it undoes not having taken effect.
 pub(crate) const DECISION_UNDO_RECEIPT_SQL: &str = "DELETE FROM governance_receipts \
      WHERE event_id = ?1 AND stage = 'projection-committed' AND decision_id = ?3 \
+     AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?1) \
      AND EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?4) \
      AND (SELECT decision_id FROM broker_decisions WHERE case_id = ?2 \
           ORDER BY decided_at DESC, decision_id DESC LIMIT 1) = ?3 \
@@ -101,10 +109,12 @@ pub(crate) const DECISION_UNDO_ROW_SQL: &str =
     "DELETE FROM broker_decisions WHERE decision_id = ?1 AND changes() = 1";
 
 /// Undo a committed appeal whose event could not be stored: the receipt, only
-/// while it is `projection-committed` and the case is still `reopened`. Binds
+/// while it is `projection-committed`, the case is still `reopened` and the
+/// appeal is not stored (a store can commit and still report an error). Binds
 /// `?1` event id, `?2` case id.
 pub(crate) const APPEAL_UNDO_RECEIPT_SQL: &str = "DELETE FROM governance_receipts \
      WHERE event_id = ?1 AND stage = 'projection-committed' \
+     AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?1) \
      AND EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = 'reopened')";
 
 /// Then the case's previous state. Binds `?1` state, `?2` updated_at, `?3` case.

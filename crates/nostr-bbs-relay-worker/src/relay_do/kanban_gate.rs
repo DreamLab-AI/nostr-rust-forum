@@ -115,7 +115,8 @@ pub(crate) const SELECT_CONSUMPTION_SQL: &str =
 
 /// Give a claim back when the card event could not be stored.
 pub(crate) const DELETE_CLAIM_SQL: &str =
-    "DELETE FROM kanban_move_approvals WHERE request_event_id = ?1 AND card_event_id = ?2";
+    "DELETE FROM kanban_move_approvals WHERE request_event_id = ?1 AND card_event_id = ?2 \
+     AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?2)";
 
 /// Judge a claim from the row [`SELECT_CONSUMPTION_SQL`] returns after the
 /// insert: the same card event is a repeat (fine), another is a lost race, and
@@ -1193,6 +1194,13 @@ mod tests {
         insert(&conn, &card_event("F", "c1", 20, BOARD_COORD, "done"));
         let stored_after = Some(!rows(&conn, SELECT_EVENT_KNOWN_SQL, &[&"F"]).is_empty());
         assert!(!should_release_claim(stored_after));
+        assert_eq!(consumed(&conn, "r1").as_deref(), Some("F"));
+        // And the release statement itself refuses while F is stored (the
+        // read-back can fail; the guard is in the same statement).
+        assert_eq!(
+            conn.execute(DELETE_CLAIM_SQL, params!["r1", "F"]).unwrap(),
+            0
+        );
         assert_eq!(consumed(&conn, "r1").as_deref(), Some("F"));
 
         // A save that really failed (event absent) does release.

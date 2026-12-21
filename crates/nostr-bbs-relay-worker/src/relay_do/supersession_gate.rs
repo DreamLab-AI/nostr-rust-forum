@@ -69,17 +69,26 @@ pub(crate) const SUPERSESSION_CLAIM_SQL: &str = "UPDATE broker_decisions SET sup
      WHERE decision_id = ?2 AND case_id = ?3 AND superseded_by IS NULL";
 
 /// Give a slot back. Binds `?1` the superseding decision id, `?2` the target
-/// decision id. Changes nothing once the superseding decision row exists, so
-/// it can never undo a committed supersession.
+/// decision id, `?3` the superseding event id. Changes nothing once the
+/// superseding decision row exists, so it can never undo a committed
+/// supersession; nor while the superseding event is stored (a store can
+/// commit and still report an error), so the target can never end up with a
+/// stored successor and a free slot for a second one.
 pub(crate) const SUPERSESSION_RELEASE_SQL: &str =
     "UPDATE broker_decisions SET superseded_by = NULL \
      WHERE decision_id = ?2 AND superseded_by = ?1 \
-     AND NOT EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?1)";
+     AND NOT EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?1) \
+     AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?3)";
 
 /// Withdraw a supersession the relay stored but could not project. Binds `?1`
-/// event id, `?2` author: it can remove nothing but that author's 31403.
+/// event id, `?2` author: it can remove nothing but that author's 31403, and
+/// nothing once the event has a decision row (review r13, R13-2: a projection
+/// batch can commit and the call still report an error; the case is then
+/// superseded by this very event, whose envelope must stay). The same guard
+/// as [`SUPERSESSION_RELEASE_SQL`], in the same statement as the delete.
 pub(crate) const WITHDRAW_RESPONSE_SQL: &str =
-    "DELETE FROM events WHERE id = ?1 AND pubkey = ?2 AND kind = 31403";
+    "DELETE FROM events WHERE id = ?1 AND pubkey = ?2 AND kind = 31403 \
+     AND NOT EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = 'dec-' || substr(?1, 1, 16))";
 
 /// The reason sent when the target or its case could not be read, or the
 /// slot could not be taken (nothing is stored; retryable).
@@ -103,6 +112,8 @@ pub(crate) struct AdmittedSupersession {
     pub(crate) superseded_decision_id: String,
     /// The event's own decision id, written to the target's `superseded_by`.
     pub(crate) decision_id: String,
+    /// The event's id (the slot is never released while it is stored).
+    pub(crate) event_id: String,
 }
 
 /// What the successor-slot claim found.
@@ -220,6 +231,7 @@ pub(crate) async fn admit<I: SupersessionIo + ?Sized>(
         case_id: case_id.to_string(),
         superseded_decision_id: plan.superseded_decision_id,
         decision_id: plan.decision_id,
+        event_id: event.id.clone(),
     }))
 }
 
@@ -250,6 +262,11 @@ pub(crate) async fn store_and_project<I: SupersessionIo + ?Sized>(
         other => other,
     };
     if !stored.is_saved() {
+        // The store may have committed and still reported an error, with a
+        // read-back that did not answer. The withdraw removes such a copy
+        // (nothing projected it); the release frees the slot only once the
+        // event is not stored. Both are guarded in their own statements.
+        io.withdraw(event).await;
         io.release_slot(admitted).await;
         return Err(SAVE_FAILED.to_string());
     }
@@ -316,6 +333,7 @@ impl SupersessionIo for NostrRelayDO {
         let run = match db.prepare(SUPERSESSION_RELEASE_SQL).bind(&[
             JsValue::from_str(&a.decision_id),
             JsValue::from_str(&a.superseded_decision_id),
+            JsValue::from_str(&a.event_id),
         ]) {
             Ok(stmt) => stmt.run().await.map(|_| ()),
             Err(e) => Err(e),
@@ -818,7 +836,7 @@ mod tests {
             self.conn
                 .execute(
                     SUPERSESSION_RELEASE_SQL,
-                    params![a.decision_id, a.superseded_decision_id],
+                    params![a.decision_id, a.superseded_decision_id, a.event_id],
                 )
                 .unwrap();
         }
