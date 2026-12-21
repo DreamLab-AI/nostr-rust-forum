@@ -18,6 +18,7 @@
 //! - `broadcast` -- Event broadcasting, NIP-16 treatment, wire protocol, rate limiting
 //! - `nip_handlers` -- NIP-01/09/42/45 protocol handlers, event storage, whitelist
 //! - `panel_binding` -- ADR-2024 operator-bound escalation panels (`GOVERNANCE_PANEL_BINDING`)
+//! - `governance_deletion` -- KF-44: a kind-5 may not delete a projected governance envelope
 //! - `case_namespace` -- per-agent case-id prefixes for kind-31402 (`GOVERNANCE_CASE_NAMESPACE`)
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
 //! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
@@ -32,6 +33,7 @@ pub(crate) mod case_namespace;
 pub(crate) mod decision_binding;
 pub(crate) mod decision_gate;
 mod filter;
+mod governance_deletion;
 #[cfg(test)]
 mod governance_harness;
 mod kanban_gate;

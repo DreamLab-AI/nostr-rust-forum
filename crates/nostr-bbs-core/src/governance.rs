@@ -1928,6 +1928,44 @@ pub fn agent_namespace_refusal(event: &NostrEvent, prefix: Option<&str>) -> Opti
     (!d.starts_with(prefix)).then_some(CASE_ID_OUTSIDE_AGENT_NAMESPACE)
 }
 
+// ── Governance envelopes a kind-5 may not delete ────────────────────────────
+
+/// The reason a relay gives for a kind-5 deletion that names a governance
+/// event the relay has projected: a 31402 a case holds, a 31403 with a
+/// decision row (a first-order decision or a supersession), or an appeal the
+/// relay admitted. The deletion is refused whole, before anything is deleted.
+/// Without this a signer (or a moderator) could delete the signed envelope of
+/// a decision in force while its decision row survived, and a consumer that
+/// verifies each 31403 itself could no longer fetch the evidence.
+pub const GOVERNANCE_EVENT_PROTECTED: &str = "blocked: governance_event_protected";
+
+/// The governance kinds whose events a relay projects into case and decision
+/// rows (31402 requests and appeals, 31403 decisions and supersessions). The
+/// other governance kinds (31400, 31401, 31404, 31405) have no projection row,
+/// so a kind-5 may delete them.
+pub const PROJECTED_GOVERNANCE_KINDS: [u64; 2] = [KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE];
+
+/// The addresses a kind-5 names with `a` tags (`<kind>:<pubkey>:<d>`) whose
+/// kind is one of [`PROJECTED_GOVERNANCE_KINDS`], as `(kind, pubkey, d)`. A
+/// relay looks up the stored versions at each (up to the deletion's
+/// `created_at`) before it lets the deletion run.
+pub fn deletion_governance_addresses(deletion: &NostrEvent) -> Vec<(u64, &str, &str)> {
+    deletion
+        .tags
+        .iter()
+        .filter(|t| t.len() >= 2 && t[0] == "a")
+        .filter_map(|t| {
+            let mut parts = t[1].splitn(3, ':');
+            let kind = parts.next()?.parse::<u64>().ok()?;
+            let pubkey = parts.next()?;
+            let d = parts.next()?;
+            PROJECTED_GOVERNANCE_KINDS
+                .contains(&kind)
+                .then_some((kind, pubkey, d))
+        })
+        .collect()
+}
+
 // ── Governance event validation (P2: authz / append-only audit log) ──────────
 
 /// Reasons a governance control-surface event can fail validation.
@@ -4828,5 +4866,29 @@ mod agent_namespace_tests {
         assert_eq!(case_prefix_refusal("vd-", &["vc-"]), Ok(()));
         assert!(case_prefixes_overlap("vc-", "vc-elev-"));
         assert!(!case_prefixes_overlap("vc-", "vd-"));
+    }
+
+    #[test]
+    fn deletion_addresses_name_only_projected_governance_kinds() {
+        let mut deletion = request("unused", &[]);
+        deletion.kind = 5;
+        deletion.tags = vec![
+            vec!["a".into(), format!("31403:{}:vc-elev-x", "b".repeat(64))],
+            vec![
+                "a".into(),
+                format!("31402:{}:vc-elev-x:with-colon", "b".repeat(64)),
+            ],
+            vec!["a".into(), format!("31400:{}:panel", "b".repeat(64))],
+            vec!["a".into(), "30023:x:y".into()],
+            vec!["a".into(), "junk".into()],
+        ];
+        let b = "b".repeat(64);
+        assert_eq!(
+            deletion_governance_addresses(&deletion),
+            vec![
+                (31403, b.as_str(), "vc-elev-x"),
+                (31402, b.as_str(), "vc-elev-x:with-colon")
+            ]
+        );
     }
 }

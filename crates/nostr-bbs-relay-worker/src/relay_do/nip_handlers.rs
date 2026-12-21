@@ -1488,6 +1488,18 @@ impl NostrRelayDO {
             return;
         }
 
+        // KF-44: a kind-5 that names a governance event the relay has
+        // projected (a request a case holds, a decision or supersession with a
+        // decision row, an admitted appeal) is refused whole, for every
+        // signer, before it is stored and so before anything is deleted or
+        // tombstoned: `blocked: governance_event_protected`. Before, deleting
+        // the decision in force left its row standing without the signed
+        // evidence. See `governance_deletion`.
+        if let Some(reason) = self.governance_deletion_refusal(&event).await {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
+
         // P1-6 + FR6.2: kind-31403 ActionResponse is admin-only, EXCEPT for a
         // `reviewer`-role pubkey deciding a case an admin explicitly delegated
         // to it. That exception is what lets a junior reviewer do substantive

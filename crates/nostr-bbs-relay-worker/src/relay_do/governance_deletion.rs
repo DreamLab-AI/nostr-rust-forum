@@ -1,0 +1,464 @@
+//! A kind-5 may not delete a governance envelope the relay has projected (KF-44).
+//!
+//! A kind-5 used to be governance-blind: a decision's signer could delete
+//! their own 31403 (and an admin or TL3 member anyone's), including the
+//! decision in force, and the tombstone then refused the same signed event for
+//! ever. The `broker_decisions` row survived, so the relay's outcome stood
+//! while a consumer that verifies each 31403 itself (VisionClaw does) could no
+//! longer fetch the signed evidence for it.
+//!
+//! Now, before a kind-5 is stored (and so before anything it names is deleted
+//! or tombstoned), the relay looks up every event it names by `e` id, and every
+//! stored version at each 31402/31403 address it names by `a` (up to the
+//! deletion's `created_at`, the versions `process_deletion` would remove).
+//! If any of them has a projection row, the whole kind-5 is refused with
+//! [`governance::GOVERNANCE_EVENT_PROTECTED`], whoever signs it, admins
+//! included. "Has a projection row" means:
+//!
+//! - a 31402 a case holds (`broker_cases.nostr_event_id`);
+//! - a 31403 with a decision row (`broker_decisions.decision_id` derived from
+//!   its id: a first-order decision or a supersession);
+//! - a governance event whose receipt was projected
+//!   (`governance_receipts.projected_at`), which is how an admitted appeal is
+//!   recorded (an appeal reopens a case but has no decision row).
+//!
+//! The other governance kinds (31400 panel definitions, 31401, 31404, 31405)
+//! have no projection table, so a kind-5 still deletes them, and so is a
+//! 31402/31403 the relay stored without projecting (none should be stored any
+//! more: see the ADR-2010 note of 2026-12-21). A lookup that fails refuses the
+//! kind-5 with a retryable `error:`; nothing is deleted.
+//!
+//! The other way a 31403 envelope leaves the relay is by design: a signer's
+//! newer 31403 on the same case replaces their older one (addressable by kind,
+//! signer and `d`). That is not changed; the decision row keeps the full
+//! signed event instead (`broker_decisions.signed_event`).
+
+use nostr_bbs_core::event::NostrEvent;
+use nostr_bbs_core::governance;
+use wasm_bindgen::JsValue;
+
+use super::NostrRelayDO;
+
+/// The condition, on an `events` row aliased `e`, that the relay has projected it.
+macro_rules! projected {
+    () => {
+        "(EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = e.id) \
+         OR EXISTS (SELECT 1 FROM broker_decisions d WHERE d.decision_id = 'dec-' || substr(e.id, 1, 16)) \
+         OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = e.id AND r.projected_at IS NOT NULL))"
+    };
+}
+
+/// A projected 31402/31403 among the ids a kind-5 names by `e`. Binds `?1` a
+/// JSON array of the ids. Ids are matched exactly, as the deletion is.
+pub(crate) const PROTECTED_BY_ID_SQL: &str = concat!(
+    "SELECT e.id FROM events e \
+     WHERE e.id IN (SELECT value FROM json_each(?1)) \
+       AND e.kind IN (31402, 31403) AND ",
+    projected!(),
+    " LIMIT 1"
+);
+
+/// A projected version at a 31402/31403 address a kind-5 names by `a`, among
+/// the versions the deletion would remove. Binds `?1` kind, `?2` author, `?3`
+/// `d`, `?4` the deletion's `created_at`.
+pub(crate) const PROTECTED_AT_ADDRESS_SQL: &str = concat!(
+    "SELECT e.id FROM events e \
+     WHERE e.kind = ?1 AND e.pubkey = ?2 AND e.d_tag = ?3 AND e.created_at <= ?4 AND ",
+    projected!(),
+    " LIMIT 1"
+);
+
+/// The reason sent when the targets could not be looked up (nothing is
+/// stored or deleted; retryable).
+pub(crate) const DELETION_LOOKUP_FAILED: &str =
+    "error: could not look up the deletion's governance targets; retry";
+
+/// The ids a kind-5 names by `e`, as `process_deletion` reads them.
+pub(crate) fn deletion_e_ids(deletion: &NostrEvent) -> Vec<&str> {
+    deletion
+        .tags
+        .iter()
+        .filter(|t| t.len() >= 2 && t[0] == "e")
+        .map(|t| t[1].as_str())
+        .collect()
+}
+
+/// What one lookup answered: `Ok(true)` when a projected target was found.
+pub(crate) type Found = Result<bool, ()>;
+
+/// The refusal for a kind-5 given each lookup's answer, in order: the first
+/// failure or hit decides.
+pub(crate) fn refusal(answers: impl IntoIterator<Item = Found>) -> Option<&'static str> {
+    for answer in answers {
+        match answer {
+            Ok(false) => {}
+            Ok(true) => return Some(governance::GOVERNANCE_EVENT_PROTECTED),
+            Err(()) => return Some(DELETION_LOOKUP_FAILED),
+        }
+    }
+    None
+}
+
+impl NostrRelayDO {
+    /// The KF-44 gate: `Some(reason)` refuses a kind-5 before storage because
+    /// it names a governance event the relay has projected, or because the
+    /// lookup failed. Runs for every signer.
+    pub(crate) async fn governance_deletion_refusal(
+        &self,
+        deletion: &NostrEvent,
+    ) -> Option<&'static str> {
+        if deletion.kind != 5 {
+            return None;
+        }
+        let ids = deletion_e_ids(deletion);
+        let addresses = governance::deletion_governance_addresses(deletion);
+        if ids.is_empty() && addresses.is_empty() {
+            return None;
+        }
+        let Ok(db) = self.env.d1("DB") else {
+            return Some(DELETION_LOOKUP_FAILED);
+        };
+        let mut answers: Vec<Found> = Vec::new();
+        if !ids.is_empty() {
+            let answer = match serde_json::to_string(&ids) {
+                Ok(json) => match db
+                    .prepare(PROTECTED_BY_ID_SQL)
+                    .bind(&[JsValue::from_str(&json)])
+                {
+                    Ok(stmt) => stmt
+                        .first::<serde_json::Value>(None)
+                        .await
+                        .map(|row| row.is_some())
+                        .map_err(|e| worker::console_error!("kind-5 governance gate: {e}")),
+                    Err(e) => Err(worker::console_error!("kind-5 governance gate: {e}")),
+                },
+                Err(_) => Err(()),
+            };
+            answers.push(answer);
+        }
+        for (kind, pubkey, d) in addresses {
+            if refusal(answers.iter().copied()).is_some() {
+                break;
+            }
+            let answer = match db.prepare(PROTECTED_AT_ADDRESS_SQL).bind(&[
+                JsValue::from_f64(kind as f64),
+                JsValue::from_str(pubkey),
+                JsValue::from_str(d),
+                JsValue::from_f64(deletion.created_at as f64),
+            ]) {
+                Ok(stmt) => stmt
+                    .first::<serde_json::Value>(None)
+                    .await
+                    .map(|row| row.is_some())
+                    .map_err(|e| worker::console_error!("kind-5 governance gate: {e}")),
+                Err(e) => Err(worker::console_error!("kind-5 governance gate: {e}")),
+            };
+            answers.push(answer);
+        }
+        refusal(answers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay_do::governance_harness::{
+        block_on, decide, pubkey, sign, tag, Relay, AGENT, CASE, DECIDER,
+    };
+    use crate::relay_do::{appeal_gate, decision_gate, supersession_gate};
+    use rusqlite::{params, Connection, OptionalExtension};
+
+    const APPROVE: &str = r#"{"action":"approve","reasoning":"the grant holds"}"#;
+    const MEMBER: [u8; 32] = [0x51; 32];
+
+    /// The gate over SQLite: the same statements, answered in the same order.
+    fn gate(conn: &Connection, deletion: &NostrEvent) -> Option<&'static str> {
+        let ids = deletion_e_ids(deletion);
+        let mut answers: Vec<Found> = Vec::new();
+        if !ids.is_empty() {
+            answers.push(
+                conn.query_row(
+                    PROTECTED_BY_ID_SQL,
+                    [serde_json::to_string(&ids).unwrap()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map(|r| r.is_some())
+                .map_err(|_| ()),
+            );
+        }
+        for (kind, author, d) in governance::deletion_governance_addresses(deletion) {
+            answers.push(
+                conn.query_row(
+                    PROTECTED_AT_ADDRESS_SQL,
+                    params![kind as i64, author, d, deletion.created_at as i64],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map(|r| r.is_some())
+                .map_err(|_| ()),
+            );
+        }
+        refusal(answers)
+    }
+
+    fn deletion(secret: [u8; 32], at: u64, tags: Vec<Vec<String>>) -> NostrEvent {
+        sign(secret, 5, at, tags, "")
+    }
+
+    fn by_id(secret: [u8; 32], target: &NostrEvent) -> NostrEvent {
+        deletion(secret, 1_000, vec![tag(&["e", &target.id])])
+    }
+
+    fn by_address(secret: [u8; 32], target: &NostrEvent) -> NostrEvent {
+        let d = governance::extract_d_tag(&target.tags).unwrap();
+        deletion(
+            secret,
+            1_000,
+            vec![tag(&[
+                "a",
+                &format!("{}:{}:{d}", target.kind, target.pubkey),
+            ])],
+        )
+    }
+
+    fn decide_(r: &Relay, e: &NostrEvent) {
+        let admitted = block_on(decision_gate::admit(r, e)).unwrap().unwrap();
+        block_on(decision_gate::project_and_store(r, e, &admitted)).unwrap();
+    }
+
+    fn request_id(r: &Relay) -> String {
+        r.conn
+            .query_row(
+                "SELECT nostr_event_id FROM broker_cases WHERE id = ?1",
+                [CASE],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn the_request(r: &Relay) -> NostrEvent {
+        let id = request_id(r);
+        r.conn
+            .query_row(
+                "SELECT id, pubkey, created_at, kind, tags, content, sig FROM events WHERE id = ?1",
+                [&id],
+                |row| {
+                    Ok(NostrEvent {
+                        id: row.get(0)?,
+                        pubkey: row.get(1)?,
+                        created_at: row.get::<_, i64>(2)? as u64,
+                        kind: row.get::<_, i64>(3)? as u64,
+                        tags: serde_json::from_str(&row.get::<_, String>(4)?).unwrap(),
+                        content: row.get(5)?,
+                        sig: row.get(6)?,
+                    })
+                },
+            )
+            .unwrap()
+    }
+
+    /// Store an event as the relay does (the harness's addressable store).
+    fn store(r: &Relay, e: &NostrEvent) {
+        r.conn
+            .execute(
+                crate::relay_do::ADDRESSABLE_INSERT_SQL,
+                params![
+                    e.id,
+                    e.pubkey,
+                    e.created_at as i64,
+                    e.kind as i64,
+                    serde_json::to_string(&e.tags).unwrap(),
+                    e.content,
+                    e.sig,
+                    governance::extract_d_tag(&e.tags).unwrap_or(""),
+                    0
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn deleting_a_request_its_case_holds_is_refused() {
+        let (relay, _) = Relay::with_case("open", None);
+        let request = the_request(&relay);
+        for d in [by_id(AGENT, &request), by_address(AGENT, &request)] {
+            assert_eq!(
+                gate(&relay.conn, &d),
+                Some("blocked: governance_event_protected")
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_a_decision_with_a_decision_row_is_refused_by_id_and_by_address() {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &decision);
+        for d in [by_id(DECIDER, &decision), by_address(DECIDER, &decision)] {
+            assert_eq!(
+                gate(&relay.conn, &d),
+                Some(governance::GOVERNANCE_EVENT_PROTECTED)
+            );
+        }
+        // One protected target refuses the whole kind-5, whatever else it names.
+        let unrelated = sign(DECIDER, 1, 50, vec![], "hello");
+        store(&relay, &unrelated);
+        let mixed = deletion(
+            DECIDER,
+            1_000,
+            vec![tag(&["e", &unrelated.id]), tag(&["e", &decision.id])],
+        );
+        assert_eq!(
+            gate(&relay.conn, &mixed),
+            Some(governance::GOVERNANCE_EVENT_PROTECTED)
+        );
+    }
+
+    #[test]
+    fn deleting_a_supersession_is_refused() {
+        let (relay, request) = Relay::with_case("open", None);
+        let first = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &first);
+        let successor = sign(
+            DECIDER,
+            governance::KIND_ACTION_RESPONSE,
+            200,
+            vec![tag(&["d", CASE]), tag(&["e", &first.id, "", "supersedes"])],
+            r#"{"action":"reject","reasoning":"the grant was withdrawn"}"#,
+        );
+        let admitted = block_on(supersession_gate::admit(&relay, &successor))
+            .unwrap()
+            .unwrap();
+        block_on(supersession_gate::store_and_project(
+            &relay, &successor, &admitted,
+        ))
+        .unwrap();
+        assert!(relay.stored(&successor.id));
+        for d in [by_id(DECIDER, &successor), by_address(DECIDER, &successor)] {
+            assert_eq!(
+                gate(&relay.conn, &d),
+                Some(governance::GOVERNANCE_EVENT_PROTECTED)
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_an_admitted_appeal_is_refused() {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &decision);
+        let appeal = sign(
+            AGENT,
+            governance::KIND_ACTION_REQUEST,
+            200,
+            vec![
+                tag(&["d", "appeal-1"]),
+                tag(&["case", CASE]),
+                tag(&["e", &decision.id, "", "appeal"]),
+            ],
+            r#"{"fields":{"grounds":"the cited source was misread"}}"#,
+        );
+        let admitted = block_on(appeal_gate::admit(&relay, &appeal))
+            .unwrap()
+            .unwrap();
+        block_on(appeal_gate::project_and_store(&relay, &appeal, &admitted)).unwrap();
+        assert_eq!(relay.state(), "reopened");
+        for d in [by_id(AGENT, &appeal), by_address(AGENT, &appeal)] {
+            assert_eq!(
+                gate(&relay.conn, &d),
+                Some(governance::GOVERNANCE_EVENT_PROTECTED)
+            );
+        }
+    }
+
+    /// Deleting an unrelated event, a panel definition (no projection table),
+    /// or a 31403 the relay stored without projecting still works: the gate
+    /// passes and the relay's own deletion statement removes the row.
+    #[test]
+    fn deleting_an_unrelated_or_unprojected_event_still_works() {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &decision);
+
+        let note = sign(MEMBER, 1, 50, vec![], "a note");
+        let panel = sign(
+            MEMBER,
+            governance::KIND_PANEL_DEFINITION,
+            50,
+            vec![tag(&["d", "a-panel"])],
+            "{}",
+        );
+        // A legacy kanban decision (random `d`, never projected).
+        let legacy = sign(
+            MEMBER,
+            governance::KIND_ACTION_RESPONSE,
+            50,
+            vec![tag(&["d", "random-d"]), tag(&["e", &request.id])],
+            APPROVE,
+        );
+        for e in [&note, &panel, &legacy] {
+            store(&relay, e);
+            let d = by_id(MEMBER, e);
+            assert_eq!(gate(&relay.conn, &d), None, "kind {}", e.kind);
+            let n = relay
+                .conn
+                .execute(
+                    "DELETE FROM events WHERE id = ?1 AND pubkey = ?2",
+                    params![e.id, d.pubkey],
+                )
+                .unwrap();
+            assert_eq!(n, 1, "the deletion removes kind {}", e.kind);
+        }
+        assert_eq!(gate(&relay.conn, &by_address(MEMBER, &panel)), None);
+        // Nothing named at all.
+        assert_eq!(gate(&relay.conn, &deletion(MEMBER, 1_000, vec![])), None);
+        // The decision in force is still there.
+        assert!(relay.stored(&decision.id));
+        let _ = pubkey(MEMBER);
+    }
+
+    /// An `a` deletion dated before the protected version does not reach it
+    /// (`process_deletion` removes only versions up to its `created_at`).
+    #[test]
+    fn an_address_deletion_older_than_the_decision_does_not_reach_it() {
+        let (relay, request) = Relay::with_case("open", None);
+        let decision = decide(DECIDER, 100, &request, APPROVE);
+        decide_(&relay, &decision);
+        let older = deletion(
+            DECIDER,
+            99,
+            vec![tag(&["a", &format!("31403:{}:{CASE}", decision.pubkey)])],
+        );
+        assert_eq!(gate(&relay.conn, &older), None);
+    }
+
+    #[test]
+    fn a_failed_lookup_refuses_with_a_retryable_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(crate::EVENTS_CREATE_SQL, []).unwrap();
+        let d = deletion(MEMBER, 1_000, vec![tag(&["e", &"a".repeat(64)])]);
+        assert_eq!(gate(&conn, &d), Some(DELETION_LOOKUP_FAILED));
+        assert!(DELETION_LOOKUP_FAILED.starts_with("error: "));
+    }
+
+    /// In the EVENT handler the gate runs for every signer (it is not inside
+    /// the member-only block) and before the save.
+    #[test]
+    fn the_handler_runs_the_gate_for_every_signer_before_storage() {
+        let src = include_str!("nip_handlers.rs");
+        let gate = src
+            .find("self.governance_deletion_refusal(&event).await")
+            .expect("the handler runs the KF-44 gate");
+        let member_block_end = src
+            .find("// NIP-29: Admin-only group management kinds")
+            .expect("the end of the non-admin block");
+        let save = src
+            .find("None => self.save_event(&event, treatment).await,")
+            .expect("the save");
+        let process = src
+            .find("self.process_deletion(&event, can_delete_any).await;")
+            .expect("the deletion");
+        assert!(member_block_end < gate && gate < save && save < process);
+    }
+}
