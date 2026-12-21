@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Zone groups: two prerequisites of `ZONE_GROUPS_ENABLED` (ADR-2028), `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. The flags stay off. No schema change.**
+  - New admin route `POST /api/admin/zone-rotation/record` records the keys of epochs that predate the registry. It
+    exists only with `ZONE_ROTATION_ENABLED` on and writes only with `"apply": true`. Steps in
+    `docs/runbooks/deploy-phase-0-4.md`; not run anywhere.
+  - The client keeps a zone-key ticket that arrives before its signer's binding, still encrypted, and judges it again at
+    the next sign-in (KF-34).
 - **Pubkeys are stored and matched in lower case (ADR-2014), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
   `nostr-bbs-auth-worker`. No schema change.**
   - Behaviour change: the relay refuses an event whose author is not lower-case hex (NIP-01).

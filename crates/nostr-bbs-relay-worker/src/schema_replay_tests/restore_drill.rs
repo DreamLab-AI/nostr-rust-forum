@@ -193,3 +193,35 @@ fn importing_where_the_trigger_already_exists_doubles_event_tags() {
         2 * counts(&source)["event_tags"]
     );
 }
+
+/// The query the runbook uses to list the epochs a zone already has.
+#[test]
+fn the_epoch_query_lists_each_zone_key_that_stored_events_name() {
+    const SEEN: &str = include_str!("../../../../scripts/sql/zone-epoch-keys-seen.sql");
+    let db = deployed();
+    seed(&db);
+    add_event(
+        &db,
+        200,
+        42,
+        r#"[["zk","members","2","EE"],["zk","family","1","ff"]]"#,
+    );
+    add_event(&db, 201, 42, r#"[["zk","members","1","junk"]]"#);
+    let mut st = db.prepare(SEEN).unwrap();
+    let rows: Vec<(String, i64, String, i64, i64)> = st
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("family".into(), 1, "ff".into(), 1, 1),
+            ("members".into(), 1, "dd".into(), 20, 1),
+            ("members".into(), 1, "junk".into(), 1, 1),
+            ("members".into(), 2, "ee".into(), 1, 1),
+        ]
+    );
+}

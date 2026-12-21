@@ -22,6 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::zone_crypto::key_owner::{self, MintDecision, Owner, PutDecision};
+use crate::zone_crypto::unbound_tickets::{self, HeldTicket};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -271,15 +272,12 @@ async fn row_in(
     Ok(Some(from_js::<StoredZoneKey>(v)?))
 }
 
-/// The key `owner` sees for `store_id`, within the caller's transaction:
-/// [`key_owner::slot_view`] over their row and the legacy row. A row at the
-/// legacy id that carries an owner is not a legacy row and is ignored.
-/// The refused list stored under `id` in `kv` (empty when absent or
-/// unreadable as the current format).
-async fn refused_in(
+/// The JSON list stored under `id` in `kv` (empty when absent or unreadable as
+/// the current format).
+async fn list_in<T: serde::de::DeserializeOwned>(
     kv: &web_sys::IdbObjectStore,
     id: &str,
-) -> Result<Vec<key_owner::RefusedKey>, JsValue> {
+) -> Result<Vec<T>, JsValue> {
     let result = idb_request_result(&kv.get(&JsValue::from_str(id))?).await?;
     if result.is_undefined() || result.is_null() {
         return Ok(Vec::new());
@@ -288,10 +286,10 @@ async fn refused_in(
     Ok(serde_json::from_str(&rec.value).unwrap_or_default())
 }
 
-async fn put_refused_in(
+async fn put_list_in<T: Serialize>(
     kv: &web_sys::IdbObjectStore,
     id: &str,
-    list: &[key_owner::RefusedKey],
+    list: &[T],
 ) -> Result<(), JsValue> {
     let rec = ZoneKvRecord {
         id: id.to_string(),
@@ -301,6 +299,9 @@ async fn put_refused_in(
     Ok(())
 }
 
+/// The key `owner` sees for `store_id`, within the caller's transaction:
+/// [`key_owner::slot_view`] over their row and the legacy row. A row at the
+/// legacy id that carries an owner is not a legacy row and is ignored.
 async fn slot_view_in(
     store: &web_sys::IdbObjectStore,
     owner: &Owner,
@@ -517,10 +518,10 @@ impl ForumDb {
             return Ok(None);
         }
         let kv_id = key_owner::refused_keys_id(owner);
-        let list = key_owner::after_swap(refused_in(&kv, &kv_id).await?, new, expected);
+        let list = key_owner::after_swap(list_in(&kv, &kv_id).await?, new, expected);
         let rec = StoredZoneKey::owned(owner, new);
         idb_request_result(&keys.put(&to_js(&rec)?)?).await?;
-        put_refused_in(&kv, &kv_id, &list).await?;
+        put_list_in(&kv, &kv_id, &list).await?;
         Ok(Some(list))
     }
 
@@ -537,9 +538,9 @@ impl ForumDb {
             .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
         let kv = tx.object_store(STORE_ZONE_KV)?;
         let kv_id = key_owner::refused_keys_id(owner);
-        let mut list = refused_in(&kv, &kv_id).await?;
+        let mut list = list_in(&kv, &kv_id).await?;
         if key_owner::note_refused(&mut list, entry) {
-            put_refused_in(&kv, &kv_id, &list).await?;
+            put_list_in(&kv, &kv_id, &list).await?;
         }
         Ok(list)
     }
@@ -549,9 +550,41 @@ impl ForumDb {
         let tx = self
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readonly)?;
-        refused_in(
+        list_in(
             &tx.object_store(STORE_ZONE_KV)?,
             &key_owner::refused_keys_id(owner),
+        )
+        .await
+    }
+
+    /// Change `owner`'s held tickets ([`unbound_tickets`]) with `change`, which
+    /// says whether it changed anything: read, change and write in one
+    /// transaction, as [`add_refused_key`](Self::add_refused_key) does.
+    pub async fn update_unbound_tickets(
+        &self,
+        owner: &Owner,
+        change: impl FnOnce(&mut Vec<HeldTicket>) -> bool,
+    ) -> Result<(), JsValue> {
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
+        let kv = tx.object_store(STORE_ZONE_KV)?;
+        let kv_id = unbound_tickets::held_tickets_id(owner);
+        let mut list = list_in(&kv, &kv_id).await?;
+        if change(&mut list) {
+            put_list_in(&kv, &kv_id, &list).await?;
+        }
+        Ok(())
+    }
+
+    /// `owner`'s held tickets.
+    pub async fn unbound_tickets(&self, owner: &Owner) -> Result<Vec<HeldTicket>, JsValue> {
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readonly)?;
+        list_in(
+            &tx.object_store(STORE_ZONE_KV)?,
+            &unbound_tickets::held_tickets_id(owner),
         )
         .await
     }
@@ -947,7 +980,8 @@ impl ForumDb {
 }
 
 /// Whether `zone_kv` entry `id` records relay state, cleared when the relay
-/// changes: wraps unwrapped there, keys received through the inbox there,
+/// changes: wraps unwrapped there, tickets held for that relay's zone bindings
+/// (still encrypted), keys received through the inbox there,
 /// grants sent there (`grants_sent:…`; re-sending one repeats the same key),
 /// and the old-grant cleanup flag. Never anything holding a secret (the
 /// inbox key, refused and displaced keys), member choices (DM consents, the
@@ -955,6 +989,7 @@ impl ForumDb {
 /// re-open the first-grant confirmation gate to the new relay's whole roster.
 pub fn relay_scoped_kv(id: &str) -> bool {
     id.starts_with("processed_wraps")
+        || id.starts_with(unbound_tickets::KV_UNBOUND_TICKETS)
         || id.starts_with("inbox_granted:")
         || id.starts_with("grant_cleanup_finished:")
         || id.starts_with(&format!(
