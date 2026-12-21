@@ -414,11 +414,7 @@ pub async fn sweep_retention(env: &Env) -> Result<RetentionSweepResult, String> 
     // the table on every 5-minute cron tick (~10% of all D1 rows read).
     // name='expiration' is an index seek touching only events that actually
     // carry the tag — normally zero rows.
-    let expiry_sql = "SELECT DISTINCT event_id AS id FROM event_tags \
-         WHERE name = 'expiration' \
-           AND value <> '' AND value NOT GLOB '*[^0-9]*' \
-           AND CAST(value AS INTEGER) < ?1 \
-         LIMIT ?2";
+    let expiry_sql = EXPIRY_CANDIDATES_SQL;
 
     loop {
         if budget == 0 {
@@ -450,6 +446,38 @@ pub async fn sweep_retention(env: &Env) -> Result<RetentionSweepResult, String> 
         truncated: false,
     })
 }
+
+/// NIP-40 expiry candidates: ids whose `expiration` tag (plain unix seconds)
+/// has passed. Binds `?1` now, `?2` the page size. Probes the trigger-maintained
+/// `event_tags` side table (migration 0004), an index seek on
+/// `name = 'expiration'`.
+///
+/// A governance event that has taken effect is never a candidate (review r13,
+/// R13-3): a request a case holds (whatever the case's state), a decision or
+/// supersession with a decision row, an admitted appeal. Before, the sweep
+/// deleted any kind, so every VisionClaw `vault propose` request (a 14-day
+/// `expiration` on each) vanished from the relay while its case and the
+/// decisions citing it stood, and a decision's signer could delete their own
+/// decision in force later by tagging it with an `expiration`. The forum's
+/// own lapse for a request is the case's `stale_after` (ADR-2013: the case is
+/// closed without a decision and keeps its request), not NIP-40.
+pub(crate) const EXPIRY_CANDIDATES_SQL: &str = concat!(
+    "SELECT DISTINCT t.event_id AS id FROM event_tags t \
+     WHERE t.name = 'expiration' \
+       AND t.value <> '' AND t.value NOT GLOB '*[^0-9]*' \
+       AND CAST(t.value AS INTEGER) < ?1 \
+       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = t.event_id AND ",
+    governance_taken_effect!(),
+    ") LIMIT ?2"
+);
+
+/// Delete one swept row (`?1`), unless it has become a governance event that
+/// has taken effect since the page was read: the guard is in the statement.
+pub(crate) const SWEEP_DELETE_SQL: &str = concat!(
+    "DELETE FROM events WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = ?1 AND ",
+    governance_taken_effect!(),
+    ")"
+);
 
 /// No NIP-09 tombstone is recorded here, deliberately: retention and expiry are
 /// storage policy, not a decision that the content must never return, and a
@@ -487,7 +515,7 @@ async fn delete_id_page(
 
     let mut deletes = Vec::with_capacity(rows.len());
     for row in &rows {
-        let del = db.prepare("DELETE FROM events WHERE id = ?1");
+        let del = db.prepare(SWEEP_DELETE_SQL);
         let bound_del = del
             .bind(&[JsValue::from_str(&row.id)])
             .map_err(|e| format!("retention delete bind failed: {e:?}"))?;

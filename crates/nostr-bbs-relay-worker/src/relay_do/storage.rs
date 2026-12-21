@@ -851,22 +851,61 @@ impl NostrRelayDO {
             let result = stmt.all().await.map_err(|e| e.to_string())?;
             let rows: Vec<EventRow> = result.results().map_err(|e| e.to_string())?;
 
-            for row in rows {
-                if let Some(event) = row.into_nostr_event() {
-                    // NIP-40: Skip expired events at application layer
-                    if let Some(exp) = filter::tag_value(&event, "expiration") {
-                        if let Ok(exp_ts) = exp.parse::<u64>() {
-                            if exp_ts < now {
-                                continue;
-                            }
-                        }
-                    }
+            let parsed: Vec<NostrEvent> = rows
+                .into_iter()
+                .filter_map(EventRow::into_nostr_event)
+                .collect();
+            // NIP-40: skip expired events at the application layer, except a
+            // governance event that has taken effect (R13-3), looked up in
+            // one statement for the expired 31402/31403s of this page.
+            let to_check: Vec<&str> = parsed
+                .iter()
+                .filter(|e| expiry_needs_lookup(e, now))
+                .map(|e| e.id.as_str())
+                .collect();
+            let kept = if to_check.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                self.taken_effect_among(&db, &to_check).await
+            };
+            for event in parsed {
+                if !hidden_at_read(&event, now, kept.contains(event.id.as_str())) {
                     events.push(event);
                 }
             }
         }
 
         Ok(events)
+    }
+
+    /// The ids among `ids` that are governance events that have taken effect.
+    /// A lookup that fails keeps them all: evidence errs towards being served.
+    async fn taken_effect_among(
+        &self,
+        db: &D1Database,
+        ids: &[&str],
+    ) -> std::collections::HashSet<String> {
+        #[derive(Deserialize)]
+        struct Row {
+            id: String,
+        }
+        let all = || ids.iter().map(|s| s.to_string()).collect();
+        let Ok(json) = serde_json::to_string(ids) else {
+            return all();
+        };
+        let Ok(stmt) = db
+            .prepare(super::governance_deletion::TAKEN_EFFECT_AMONG_SQL)
+            .bind(&[JsValue::from_str(&json)])
+        else {
+            return all();
+        };
+        match stmt.all().await.and_then(|r| r.results::<Row>()) {
+            Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
+            Err(e) => {
+                console_error!("expiry exemption lookup failed, serving all: {e}");
+                all()
+            }
+        }
     }
 }
 
@@ -901,14 +940,33 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Whether `event` carries a NIP-40 `expiration` (unix seconds) that has
+/// passed at `now`.
+pub(crate) fn nip40_expired(event: &NostrEvent, now: u64) -> bool {
+    filter::tag_value(event, "expiration")
+        .and_then(|exp| exp.parse::<u64>().ok())
+        .is_some_and(|exp_ts| exp_ts < now)
+}
+
+/// Whether the REQ path hides `event` at `now`: it has expired (NIP-40) and
+/// is not a governance event that has taken effect (`taken_effect`, read by
+/// [`super::governance_deletion::TAKEN_EFFECT_AMONG_SQL`]). Review r13, R13-3:
+/// such an event is evidence, served for as long as its effect stands.
+pub(crate) fn hidden_at_read(event: &NostrEvent, now: u64, taken_effect: bool) -> bool {
+    nip40_expired(event, now) && !taken_effect
+}
+
+/// Whether an expired `event` must be looked up before it is hidden: only a
+/// 31402 or 31403 can have taken effect.
+pub(crate) fn expiry_needs_lookup(event: &NostrEvent, now: u64) -> bool {
+    matches!(event.kind, 31402 | 31403) && nip40_expired(event, now)
+}
+
 /// `rows` without those whose NIP-40 `expiration` has passed at `now`.
+/// Used for kind-42 message counts only, which hold no governance event.
 fn drop_expired(rows: Vec<NostrEvent>, now: u64) -> Vec<NostrEvent> {
     rows.into_iter()
-        .filter(|event| {
-            !filter::tag_value(event, "expiration")
-                .and_then(|exp| exp.parse::<u64>().ok())
-                .is_some_and(|exp_ts| exp_ts < now)
-        })
+        .filter(|event| !nip40_expired(event, now))
         .collect()
 }
 

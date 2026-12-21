@@ -39,22 +39,13 @@ use wasm_bindgen::JsValue;
 
 use super::NostrRelayDO;
 
-/// The condition, on an `events` row aliased `e`, that the relay has projected it.
-macro_rules! projected {
-    () => {
-        "(EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = e.id) \
-         OR EXISTS (SELECT 1 FROM broker_decisions d WHERE d.decision_id = 'dec-' || substr(e.id, 1, 16)) \
-         OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = e.id AND r.projected_at IS NOT NULL))"
-    };
-}
-
 /// A projected 31402/31403 among the ids a kind-5 names by `e`. Binds `?1` a
 /// JSON array of the ids. Ids are matched exactly, as the deletion is.
 pub(crate) const PROTECTED_BY_ID_SQL: &str = concat!(
     "SELECT e.id FROM events e \
      WHERE e.id IN (SELECT value FROM json_each(?1)) \
        AND e.kind IN (31402, 31403) AND ",
-    projected!(),
+    governance_projected!(),
     " LIMIT 1"
 );
 
@@ -64,8 +55,15 @@ pub(crate) const PROTECTED_BY_ID_SQL: &str = concat!(
 pub(crate) const PROTECTED_AT_ADDRESS_SQL: &str = concat!(
     "SELECT e.id FROM events e \
      WHERE e.kind = ?1 AND e.pubkey = ?2 AND e.d_tag = ?3 AND e.created_at <= ?4 AND ",
-    projected!(),
+    governance_projected!(),
     " LIMIT 1"
+);
+
+/// The governance events that have taken effect among the ids in `?1` (a
+/// JSON array): the REQ path's NIP-40 filter keeps these (R13-3).
+pub(crate) const TAKEN_EFFECT_AMONG_SQL: &str = concat!(
+    "SELECT e.id AS id FROM events e WHERE e.id IN (SELECT value FROM json_each(?1)) AND ",
+    governance_taken_effect!()
 );
 
 /// The reason sent when the targets could not be looked up (nothing is

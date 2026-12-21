@@ -382,3 +382,210 @@ fn undo_audit_a_request_withdraw_never_removes_a_request_a_case_holds() {
     assert_eq!(n, 1);
     let _ = pubkey(AGENT);
 }
+
+// ── R13-3: NIP-40 expiry ────────────────────────────────────────────────────
+
+/// Give the harness the trigger-maintained `event_tags` table the expiry
+/// sweep reads, filled for the rows already stored.
+fn with_event_tags(relay: &Relay) {
+    relay
+        .conn
+        .execute_batch(include_str!("../../migrations/0004_event_tags.sql"))
+        .unwrap();
+    relay
+        .conn
+        .execute_batch(
+            "INSERT INTO event_tags (event_id, name, value) \
+             SELECT e.id, json_extract(je.value, '$[0]'), COALESCE(json_extract(je.value, '$[1]'), '') \
+             FROM events e, json_each(e.tags) je WHERE json_type(je.value) = 'array'",
+        )
+        .unwrap();
+}
+
+/// The ids the sweep would delete at `now`.
+fn sweep_candidates(relay: &Relay, now: u64) -> Vec<String> {
+    let mut st = relay
+        .conn
+        .prepare(crate::cron::EXPIRY_CANDIDATES_SQL)
+        .unwrap();
+    let mut ids: Vec<String> = st
+        .query_map(params![now as i64, 1_000], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A decided case whose request, decision, supersession and appeal all carry
+/// an `expiration` tag that has passed by `NOW` (VisionClaw's `vault propose`
+/// puts a 14-day one on every request; a signer can put one on a decision).
+const NOW: u64 = 1_000_000;
+
+fn expiring(
+    secret: [u8; 32],
+    kind: u64,
+    at: u64,
+    mut tags: Vec<Vec<String>>,
+    content: &str,
+) -> NostrEvent {
+    tags.push(tag(&["expiration", &(NOW - 1).to_string()]));
+    sign(secret, kind, at, tags, content)
+}
+
+/// R13-3: the cron's NIP-40 sweep deleted any kind whose `expiration` had
+/// passed, governance events that have taken effect included.
+#[test]
+fn r13_3_the_expiry_sweep_never_selects_a_governance_event_that_has_taken_effect() {
+    let relay = Relay::new();
+    with_event_tags(&relay);
+    let request = expiring(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        50,
+        vec![tag(&["d", CASE])],
+        r#"{"fields":{}}"#,
+    );
+    block_on(GovernanceIo::store_event(&relay, &request));
+    relay
+        .conn
+        .execute(
+            "INSERT INTO broker_cases (id, category, subject_kind, subject_id, title, state, \
+             created_by, nostr_event_id, created_at, updated_at) \
+             VALUES (?1, 'manual_submission', 'opaque', 'x', 't', 'open', ?2, ?3, 50, 50)",
+            params![CASE, request.pubkey, request.id],
+        )
+        .unwrap();
+    // While the case is open and unanswered the request is already held.
+    assert!(
+        !sweep_candidates(&relay, NOW).contains(&request.id),
+        "open case's request"
+    );
+    let decision = expiring(
+        DECIDER,
+        governance::KIND_ACTION_RESPONSE,
+        100,
+        vec![tag(&["d", CASE]), tag(&["e", &request.id])],
+        APPROVE,
+    );
+    let admitted = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    block_on(decision_gate::project_and_store(
+        &relay, &decision, &admitted,
+    ))
+    .unwrap();
+    let appeal_ev = expiring(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        200,
+        vec![
+            tag(&["d", "appeal:one"]),
+            tag(&["case", CASE]),
+            tag(&["e", &decision.id, "", "appeal"]),
+        ],
+        r#"{"fields":{"grounds":"misread"}}"#,
+    );
+    let admitted = block_on(appeal_gate::admit(&relay, &appeal_ev))
+        .unwrap()
+        .unwrap();
+    block_on(appeal_gate::project_and_store(
+        &relay, &appeal_ev, &admitted,
+    ))
+    .unwrap();
+    let successor = expiring(
+        OWNER,
+        governance::KIND_ACTION_RESPONSE,
+        300,
+        vec![
+            tag(&["d", CASE]),
+            tag(&["e", &decision.id, "", "supersedes"]),
+        ],
+        REJECT,
+    );
+    let admitted = block_on(supersession_gate::admit(&relay, &successor))
+        .unwrap()
+        .unwrap();
+    block_on(supersession_gate::store_and_project(
+        &relay, &successor, &admitted,
+    ))
+    .unwrap();
+    // Neighbours: an ordinary note and an unprojected 31403 still expire.
+    let note = expiring(OTHER_ADMIN, 1, 10, vec![], "a note");
+    let stray = expiring(
+        OTHER_ADMIN,
+        governance::KIND_ACTION_RESPONSE,
+        10,
+        vec![tag(&["d", "nowhere"])],
+        APPROVE,
+    );
+    for e in [&note, &stray] {
+        block_on(GovernanceIo::store_event(&relay, e));
+    }
+    let mut expected = vec![note.id.clone(), stray.id.clone()];
+    expected.sort();
+    assert_eq!(sweep_candidates(&relay, NOW), expected);
+    // Before its expiry nothing is a candidate.
+    assert!(sweep_candidates(&relay, NOW - 2).is_empty());
+    // The read path's lookup names exactly the four in effect.
+    let all = [&request, &decision, &appeal_ev, &successor, &note, &stray];
+    let ids: Vec<&str> = all.iter().map(|e| e.id.as_str()).collect();
+    let mut st = relay
+        .conn
+        .prepare(super::governance_deletion::TAKEN_EFFECT_AMONG_SQL)
+        .unwrap();
+    let mut kept: Vec<String> = st
+        .query_map([serde_json::to_string(&ids).unwrap()], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    kept.sort();
+    let mut in_force = vec![
+        request.id.clone(),
+        decision.id.clone(),
+        appeal_ev.id.clone(),
+        successor.id.clone(),
+    ];
+    in_force.sort();
+    assert_eq!(kept, in_force);
+    // The sweep's delete is guarded too, in case a row took effect after the
+    // page was read.
+    for e in [&request, &decision, &appeal_ev, &successor] {
+        let n = relay
+            .conn
+            .execute(crate::cron::SWEEP_DELETE_SQL, [&e.id])
+            .unwrap();
+        assert_eq!(n, 0, "kind {} deleted by the sweep", e.kind);
+    }
+    assert_eq!(
+        relay
+            .conn
+            .execute(crate::cron::SWEEP_DELETE_SQL, [&note.id])
+            .unwrap(),
+        1
+    );
+}
+
+/// R13-3: the REQ path hid every event whose `expiration` had passed.
+#[test]
+fn r13_3_the_read_time_expiry_filter_keeps_a_governance_event_that_has_taken_effect() {
+    use super::storage::hidden_at_read;
+    let decision = expiring(
+        DECIDER,
+        governance::KIND_ACTION_RESPONSE,
+        100,
+        vec![tag(&["d", CASE])],
+        APPROVE,
+    );
+    assert!(
+        !hidden_at_read(&decision, NOW, true),
+        "a decision in force expired"
+    );
+    assert!(
+        hidden_at_read(&decision, NOW, false),
+        "an unprojected one still expires"
+    );
+    assert!(!hidden_at_read(&decision, NOW - 2, false));
+    let note = expiring(OTHER_ADMIN, 1, 10, vec![], "a note");
+    assert!(hidden_at_read(&note, NOW, false));
+}

@@ -16,6 +16,34 @@
 //! - `whitelist.rs` -- Whitelist management HTTP handlers
 //! - `auth.rs` -- NIP-98 admin verification wrapper
 
+/// The SQL condition, on an `events` row aliased `e`, that the relay has
+/// projected it: a 31402 a case holds, a 31403 with a decision row (a
+/// first-order decision or a supersession), or an event whose receipt was
+/// projected (how an admitted appeal is recorded). With `e.kind IN (31402,
+/// 31403)` this is "a governance event that has taken effect" (review r13):
+/// evidence that every exit (kind-5, NIP-40 expiry, the admin purge) must
+/// leave in place for as long as its effect stands. One definition, used by
+/// the KF-44 deletion gate, the expiry sweep and the read-time expiry filter.
+macro_rules! governance_projected {
+    () => {
+        "(EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = e.id) \
+         OR EXISTS (SELECT 1 FROM broker_decisions d WHERE d.decision_id = 'dec-' || substr(e.id, 1, 16)) \
+         OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = e.id AND r.projected_at IS NOT NULL))"
+    };
+}
+
+/// [`governance_projected!`] with the kind test: an `events` row aliased `e`
+/// is a governance event that has taken effect.
+macro_rules! governance_taken_effect {
+    () => {
+        concat!(
+            "(e.kind IN (31402, 31403) AND ",
+            governance_projected!(),
+            ")"
+        )
+    };
+}
+
 mod admin_events;
 mod agent_disclosure;
 mod audit;
