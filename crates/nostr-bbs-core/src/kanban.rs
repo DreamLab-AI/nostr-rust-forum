@@ -91,7 +91,40 @@ pub const DELETED_TAG: &str = "deleted";
 // -- Errors ---------------------------------------------------------------------
 
 /// Errors specific to kanban event creation.
+///
+/// The enum is `#[non_exhaustive]`: a later release may add a variant without
+/// a breaking change, so a `match` outside this crate needs a wildcard arm.
+///
+/// ```
+/// use nostr_bbs_core::kanban::KanbanError;
+/// fn is_input_error(e: &KanbanError) -> bool {
+///     match e {
+///         KanbanError::EmptyTitle | KanbanError::NoColumns => true,
+///         _ => false,
+///     }
+/// }
+/// assert!(is_input_error(&KanbanError::EmptyTitle));
+/// ```
+///
+/// A `match` that names every variant and has no wildcard does not compile:
+///
+/// ```compile_fail,E0004
+/// use nostr_bbs_core::kanban::KanbanError;
+/// fn name(e: &KanbanError) -> &'static str {
+///     match e {
+///         KanbanError::EmptyTitle => "empty title",
+///         KanbanError::NoColumns => "no columns",
+///         KanbanError::UnknownColumn(_) => "unknown column",
+///         KanbanError::InvalidCoord(_) => "invalid coordinate",
+///         KanbanError::InvalidKey(_) => "invalid key",
+///         KanbanError::SigningFailed(_) => "signing failed",
+///         KanbanError::RequestWithoutCase => "request without case",
+///         KanbanError::RequestOutsideKanbanNamespace => "outside namespace",
+///     }
+/// }
+/// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum KanbanError {
     /// The title is empty.
     #[error("title must not be empty")]

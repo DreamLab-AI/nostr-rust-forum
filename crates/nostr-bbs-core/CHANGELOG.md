@@ -20,6 +20,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
 
+**Breaking changes, both listed here first:** the `sealed` module is removed (below), and `KanbanError` gained
+`RequestWithoutCase` and `RequestOutsideKanbanNamespace` and is now `#[non_exhaustive]`, so a `match` on it needs a
+wildcard arm.
+
 ### Removed
 
 - **Breaking: the sealed-original envelope is no longer part of this crate's public API** (owner ruling
@@ -39,6 +43,9 @@ Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-
 - **Wire bytes: a kanban approval decision (kind 31403) carries its request's `d`** instead of a random one, the
   binding the governance contract's 31403 uses (KF-37), so it joins the request's case. `create_card_approval_response_signer`
   refuses a request with no `d` with the new `KanbanError::RequestWithoutCase` (a new variant of a public enum).
+- **Breaking: `KanbanError` is `#[non_exhaustive]`** and gains `RequestWithoutCase` and
+  `RequestOutsideKanbanNamespace`. A `match` on it outside this crate needs a wildcard arm (one breaking change,
+  made once, so that later variants are not breaking).
 - `ontology_governance::parse_rfc3339_utc` returns `None` instead of panicking when a multibyte character falls inside
   the date-time part.
 

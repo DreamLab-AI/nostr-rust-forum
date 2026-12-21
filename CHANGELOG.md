@@ -189,6 +189,20 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 
+**Two breaking changes for `nostr-bbs-core` users** (allowed by pre-release semver, so a `^1.0.0-beta.23`
+requirement admits this release; read these first):
+
+1. **The `sealed` module is removed** from `nostr-bbs-core` (`OriginalSealer`, `SealedRef`, `SealError`,
+   `seal_original`, `open_sealed*`, `parse_sealed`, `channel_of`, `reply_root_of`, `is_topic_root`,
+   `has_sealed_tag` and its constants); it lives on unchanged in the private workspace crate
+   `nostr-bbs-sealed-original`. Details below.
+2. **`nostr_bbs_core::kanban::KanbanError` gained two variants** (`RequestWithoutCase`,
+   `RequestOutsideKanbanNamespace`), which breaks any exhaustive `match` on it, **and is now `#[non_exhaustive]`**,
+   which breaks every `match` without a wildcard arm once. Add a `_ =>` arm; later variants will then not break
+   callers.
+
+No crate outside this workspace that we know of (VisionClaw, the website) uses either.
+
 `nostr-bbs-core` and `nostr-bbs-config` changed public API since `1.0.0-beta.23` (`config` gained
 `Stratum::session_targets` in `5dcdc6fd`); `nostr-bbs-mesh` and `nostr-bbs-rate-limit` move with them in
 lockstep as the workspace pins them. See `crates/nostr-bbs-core/CHANGELOG.md` for the core detail.
