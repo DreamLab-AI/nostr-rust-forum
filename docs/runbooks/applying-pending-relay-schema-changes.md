@@ -11,9 +11,42 @@
 > `0021_decision_signed_event.sql`: two more additive columns, `agent_registry.case_prefix` and
 > `broker_decisions.signed_event`, which the next relay deploy applies with the others.
 
+> Revised 2026-12-21 (latest) against review r13 (`/workspace/estate-audit-2026-12-20/r13-review-2026-12-21.md`, its schema
+> section and deploy checklist): section 0 (the checklist) is new; section 1 now says which flags make `0012`, `0013` and
+> `0014` take effect and exactly what the first request changes; sections 6 and 9 cover the `signed_event` backfill, the
+> envelope repair and the namespace-mode columns. Still never run against a live account.
+
 For an operator at a shell with Cloudflare credentials for the account that holds the relay's D1 database. Placeholders are
 written `<LIKE_THIS>`; replace each before running. Nothing here needs the auth, pod or preview workers redeployed for the schema; the auth worker serves the new decision
 column (`signed_event`) and the case-prefix admin route only once it is redeployed from the same commit.
+
+## 0. Deploy checklist, in order
+
+From review r13's deploy verdict. Each step points at the section that says how.
+
+1. **Bookmark and export first.** Record the D1 Time Travel bookmark, then take the export (section 3). Nothing else
+   starts until both are on storage that survives this host.
+2. **Read the live schema.** Run each pre-storage probe from `crates/nostr-bbs-relay-worker/src/relay_do/projection_schema.rs`
+   (`SELECT <columns> FROM <table> LIMIT 0` for each of its tables), and `PRAGMA table_info` for `agent_registry`,
+   `broker_decisions` and `broker_cases`. Confirm the database matches one of the two shapes in section 1 ("provisioned by
+   `main`'s worker" or "also had the migration files applied"). If it matches neither, stop: this runbook does not describe it.
+3. **Confirm the flags in the overlay.** `PUSH_ENABLED = "true"` (the DreamLab overlay sets it), `RECIPIENT_KEYS_ENABLED` and
+   `ZONE_GROUPS_ENABLED` absent or `"false"`, and `GOVERNANCE_CASE_NAMESPACE` unset or `"warn"` (`enforce` refuses every
+   31402 outside its agent's prefix, and no prefix is assigned yet). Section 7.
+4. **Run the `signed_event` backfill straight after the schema pass, and count what it could not fill.** The deployed worker
+   runs it itself (section 6, step 7): it fills `broker_decisions.signed_event` for rows written before `0021` from the
+   envelopes still stored, verifying each, and the cron continues it until it marks itself done. Then count the rows still
+   `NULL`; those decisions' envelopes were already gone, and their signatures cannot be recovered from the relay.
+5. **Count projected requests that carry an `expiration` tag.** Before this build the NIP-40 sweep removed them (every
+   VisionClaw `vault propose` request carries a 14-day one); from this build they are kept while their case holds them
+   (review r13, R13-3). Record both numbers from section 6, step 8: requests still stored with a tag, and cases whose request
+   is already gone.
+6. **Deploy at a quiet time**, when nobody is publishing decisions or appeals (section 5).
+7. **Immediately afterwards, run the governance probe end to end** (`nostr-bbs-governance-probe`), read the receipt rows for
+   its events, and check that no `projection-committed` receipt lacks its `events` row (section 6, step 9). A decision in
+   force without its envelope is restored by the envelope repair within one cron interval (5 minutes on the DreamLab
+   overlay) once it is a minute old; one that is still missing after two intervals is section 9.
+8. **Keep the previous worker version ready to roll back** (section 8). The new columns are inert to the old code.
 
 ## 1. What will change, and why it is additive
 
@@ -22,16 +55,37 @@ none drops, rewrites or deletes a row.
 
 | File | Adds | Feature flag that makes the relay create it |
 |---|---|---|
-| `0012_recipient_keys.sql` | table `recipient_keys` (`key` primary key, `owner_pubkey`, `zone`, `role` checked to `inbox` or `epoch`, `created_at`, `revoked`), index `idx_recipient_keys_owner` | `RECIPIENT_KEYS_ENABLED` (also created when `ZONE_GROUPS_ENABLED` is on, because it holds the `epoch` rows) |
-| `0013_recipient_keys_proof.sql` | column `recipient_keys.proof TEXT` | the same two flags |
-| `0014_zone_epoch_keys.sql` | table `zone_epoch_keys` (`zone`, `epoch`, `pubkey`, `first_seen`; primary key `zone`, `epoch`) | `ZONE_GROUPS_ENABLED` |
+| `0012_recipient_keys.sql` | table `recipient_keys` (`key` primary key, `owner_pubkey`, `zone`, `role` checked to `inbox` or `epoch`, `created_at`, `revoked`), index `idx_recipient_keys_owner` | `RECIPIENT_KEYS_ENABLED` (also created when `ZONE_GROUPS_ENABLED` is on, because it holds the `epoch` rows). **Takes effect only with one of those flags on** |
+| `0013_recipient_keys_proof.sql` | column `recipient_keys.proof TEXT` | the same two flags. **Takes effect only with one of them on** |
+| `0014_zone_epoch_keys.sql` | table `zone_epoch_keys` (`zone`, `epoch`, `pubkey`, `first_seen`; primary key `zone`, `epoch`) | `ZONE_GROUPS_ENABLED`. **Takes effect only with that flag on** |
 | `0019_agent_panel_binding.sql` | column `agent_registry.panel_address TEXT` (ADR-2024; `NULL` on every existing row) | none: added on every schema pass. The relay reads it only to compute the ADR-2024 boundary, which `GOVERNANCE_PANEL_BINDING = "warn"` (the default) logs and never stores or enforces |
 | `0020_agent_case_prefix.sql` (added 2026-12-21) | column `agent_registry.case_prefix TEXT` (ADR-2024 option 2, the per-agent case-id namespace; `NULL` on every existing row, meaning no prefix assigned) | none: added on every schema pass. The relay reads it before storing a non-kanban 31402; under `GOVERNANCE_CASE_NAMESPACE = "warn"` (the default) a request outside its author's prefix, or from an agent with none, is admitted as before and only logged. Written only by the admin route `POST /api/governance/agents/case-prefix` on the auth worker |
-| `0021_decision_signed_event.sql` (added 2026-12-21) | column `broker_decisions.signed_event TEXT` (the full signed 31403 a decision row was projected from; `NULL` on every existing row, which cannot be filled in) | none: added on every schema pass. Written by the relay for every first-order decision and supersession it projects after the deploy; served by the auth worker's `GET /api/governance/decisions` as `signed_event` (an auth worker built before this change omits the field until it is redeployed; see the note at the top) |
+| `0021_decision_signed_event.sql` (added 2026-12-21) | column `broker_decisions.signed_event TEXT` (the full signed 31403 a decision row was projected from; `NULL` on every existing row until the relay's one-time backfill fills it from the envelope it still stores, verified: corrected 2026-12-21, review r13 R13-7, which found the earlier "cannot be filled in" untrue) | none: added on every schema pass. Written by the relay for every first-order decision and supersession it projects after the deploy; served by the auth worker's `GET /api/governance/decisions` as `signed_event` (an auth worker built before this change omits the field until it is redeployed; see the note at the top) |
+
+Which flags the DreamLab overlay sets (read from `dreamlab-ai-website` `origin/main` `46730393`,
+`forum-config/deploy/relay-worker.wrangler.toml`, read-only): `PUSH_ENABLED = "true"`; `RECIPIENT_KEYS_ENABLED`,
+`ZONE_GROUPS_ENABLED` and `GOVERNANCE_CASE_NAMESPACE` are absent (off, off, `warn`). So with that overlay `0012`, `0013` and
+`0014` do not take effect. The push statements are unchanged between `origin/main` and this branch, so they are no-ops on a
+database where push was already on. The overlay's cron is `*/5 * * * *`, which sets the envelope repair's interval.
+
+**Exactly what the first request after the deploy changes** (review r13, reproduced on SQLite, not on D1):
+
+- On a database provisioned by `main`'s worker alone (the runbook's understanding of the live one): four statements change
+  the schema: `ALTER TABLE broker_decisions ADD COLUMN signed_event TEXT`, `ALTER TABLE agent_registry ADD COLUMN
+  panel_address TEXT`, `ALTER TABLE agent_registry ADD COLUMN case_prefix TEXT`, and `CREATE INDEX IF NOT EXISTS
+  idx_broker_cases_stale_after ...`.
+- On a database that also had `main`'s migration files `0001`-`0018` applied: the three `ALTER`s only (the index already
+  exists from a file).
+- Every other statement of the pass (98 in all with every flag off) is an `IF NOT EXISTS` no-op or a duplicate-column error;
+  nothing is dropped or rewritten. The two older one-time data jobs (`backfill_tombstones_once`, `rekey_plain_addresses_once`)
+  are latched in `settings`, so a database `main` has touched skips them.
+- One new one-time data job runs: the `signed_event` backfill (section 6, step 7). It writes only into
+  `broker_decisions.signed_event` cells that are `NULL`, only a verified event, and records its progress in `settings`
+  (`governance_signed_event_backfill_cursor`, `governance_signed_events_backfilled`). No schema change.
 
 What this means for a deployment that leaves the flags off, as this runbook does: the only schema changes that land are
 the three nullable columns `agent_registry.panel_address`, `agent_registry.case_prefix` and
-`broker_decisions.signed_event`. `recipient_keys` and `zone_epoch_keys` do not exist afterwards. They are created the first
+`broker_decisions.signed_event` (and the index, on a worker-provisioned database). `recipient_keys` and `zone_epoch_keys` do not exist afterwards. They are created the first
 time a flag is switched on (section 7). That is read from `flag_gated_schema` and `ensure_schema` in
 `crates/nostr-bbs-relay-worker/src/lib.rs`.
 
@@ -219,7 +273,8 @@ After the health request:
    wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT count(*) AS rows, count(signed_event) AS signed FROM broker_decisions;"
    ```
 
-   Expect `signed` `0` straight after the deploy; it grows by one with each decision projected afterwards.
+   Straight after the deploy, `signed` is the number of pre-existing decisions whose envelope the relay still stored (the
+   backfill, step 7); it grows by one with each decision projected afterwards.
 4. With the flags off, the flag-gated tables are absent. This should return no rows:
 
    ```sh
@@ -234,6 +289,35 @@ After the health request:
 
    Expect `trg_event_tags_ai_v3` and `trg_event_tags_probe_blind`, and not `trg_event_tags_ai` or `trg_event_tags_ai_v2`.
 6. Row counts did not move for the reason of this change: `SELECT count(*) FROM events;` is at least what the export held.
+7. The `signed_event` backfill. It runs at the end of the schema pass and then on every cron tick until done, 500 rows a run:
+
+   ```sh
+   wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT key, value FROM settings WHERE key IN ('governance_signed_event_backfill_cursor', 'governance_signed_events_backfilled');"
+   wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT count(*) AS still_null FROM broker_decisions WHERE signed_event IS NULL;"
+   ```
+
+   Expect `governance_signed_events_backfilled` = `1` within a few cron ticks. `still_null` is the decisions whose envelope
+   the relay no longer stored; record it. `wrangler tail` shows `signed_event backfill: examined=... written=...
+   unverifiable=...`; a non-zero `unverifiable` names stored 31403s that do not verify, which are the operator's to look at.
+8. Projected requests and NIP-40 expiry (checklist step 5):
+
+   ```sh
+   wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT count(*) AS held_with_expiration FROM events e WHERE e.kind = 31402 AND EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = e.id) AND EXISTS (SELECT 1 FROM event_tags t WHERE t.event_id = e.id AND t.name = 'expiration');"
+   wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT count(*) AS cases_missing_request FROM broker_cases c WHERE c.nostr_event_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = c.nostr_event_id);"
+   ```
+
+   Run both before the deploy too. With this build `held_with_expiration` stops falling at the expiry instants; requests the
+   sweep removed before the deploy (`cases_missing_request`) are not recoverable from the relay (no copy of a request is kept
+   anywhere else).
+9. Decisions in force with no stored envelope:
+
+   ```sh
+   wrangler d1 execute <RELAY_DB_NAME> --remote --config <RELAY_CONFIG> --command "SELECT r.event_id, r.kind, r.case_id, r.projected_at FROM governance_receipts r WHERE r.stage = 'projection-committed' AND r.kind IN (31402, 31403) AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = r.event_id);"
+   ```
+
+   A 31403 listed here whose decision row keeps a signed event is restored by the envelope repair (`envelope repair:
+   scanned=... restored=...` in `wrangler tail`) within one cron interval after its first minute. A 31402 (an appeal)
+   listed here has no kept copy: only its publisher's resend restores it.
 
 ## 7. Leave the feature flags off
 
@@ -285,7 +369,8 @@ bookmark.
 | `schema_fingerprint` unchanged after a successful `/health` | the pass did not complete, so its stamp was not recorded. Each isolate retries it at most five times, 30 s, 1, 2 and 4 minutes after each failure, and serves requests meanwhile with the schema the database has | `wrangler tail <WORKER_NAME>` and read the one `schema_gate: schema pass failed (attempt N of 5) ...; failed: <statement>: <error>` line per attempt. A transient error (for example D1 `overloaded`) clears on a later attempt: the line stops and the stamp changes. The same statement failing on every attempt is not transient: fix its cause (for example a missing table), then deploy again, which starts every isolate afresh. After the fifth failure an isolate logs `no further attempt in this isolate` and stops trying until it is recycled or the next deploy. Nothing is lost meanwhile |
 | A `schema_gate` line names an `ADD COLUMN` whose column `PRAGMA table_info(<table>);` shows present | cannot happen with this build: after a failed `ALTER` the worker probes, and a present column counts as done. If it is seen, the probe itself failed (read its error in the same line) | Treat as a transient failure (the row above) |
 | `panel_address` missing but the stamp changed | on a database with no `agent_registry` table yet, an older build ran this `ALTER` before the table existed; the build in this runbook runs it after | Confirm the column is absent with `PRAGMA table_info(agent_registry);`, then run `ALTER TABLE agent_registry ADD COLUMN panel_address TEXT;` once |
-| Every 31402 and 31403 refused with `error: relay schema incomplete (agent_registry); retry later` or `(broker_decisions)` (`signed_event` missing) | the pass has not added `panel_address` or `case_prefix` (the relay probes `agent_registry` before storing a governance request or decision, since the namespace gate reads it) | As the row above: read the `schema_gate:` line, fix its cause and deploy again |
+| 31402 or 31403 refused with `error: relay schema incomplete (agent_registry); retry later` or `(broker_decisions)` | the pass has not added a column that mode needs. Since review r13 (R13-9) the probe asks per kind and mode: `case_prefix` only under `GOVERNANCE_CASE_NAMESPACE=enforce` (under `warn` the namespace gate only logs, and a failed read is logged); `signed_event` only for a 31403 (the decision projection writes it); `panel_address` for both | As the row above: read the `schema_gate:` line, fix its cause and deploy again |
+| `envelope repair: ... unverifiable=N` in `wrangler tail`, or a decision listed by section 6 step 9 for more than two cron intervals | a decision row keeps a signed event that does not verify, or the Durable Object did not answer the cron's repair request (`envelope repair request failed`) | Read the decision ids in the log line. An unverifiable row is not restored and needs an operator's look; a failed request retries on the next tick |
 | `duplicate column name: proof`, `: panel_address`, `: case_prefix` or `: signed_event` from wrangler | a migration file was run by hand (section 4) | Harmless to the data. Stop running files. Check `trg_event_tags_ai` is absent (verification 5) |
 | `trg_event_tags_ai` is present next to `trg_event_tags_ai_v3` | `0004` was run by hand after the worker had dropped it | Drop only the legacy trigger: `DROP TRIGGER IF EXISTS trg_event_tags_ai;`. Do not edit `event_tags` rows by hand (`disaster-recovery.md` section 3) |
 | Members report a problem and `recipient_keys` exists | a flag was switched on | Switch it back to off and redeploy; the tables stay and are inert |
