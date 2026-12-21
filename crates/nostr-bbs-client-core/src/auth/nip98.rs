@@ -433,3 +433,82 @@ pub async fn fetch_with_nip98_get_signer(
     text.as_string()
         .ok_or_else(|| Nip98ClientError::Fetch("Response body not a string".into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+    use nostr_bbs_core::keys::{Keypair, SecretKey};
+    use nostr_bbs_core::signer::PrfSigner;
+
+    const URL: &str = "https://pod.example/pods/x/media/zones/z/1700000000000-00af-a.epub";
+    const AT: u64 = 1_700_000_000;
+
+    fn signer() -> PrfSigner {
+        let secret = SecretKey::from_bytes([7; 32]).unwrap();
+        let public = secret.public_key();
+        PrfSigner::new(Keypair { secret, public })
+    }
+
+    /// The upload path signs a digest it was given; the pod verifies the body
+    /// it received. Checked with the verifier the workers run.
+    #[test]
+    fn a_token_for_a_digest_verifies_against_the_body_it_was_taken_from() {
+        // FIPS 180-2 test vector: SHA-256("abc").
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let s = signer();
+        let token = block_on(sign_nip98_token_for_hash(&s, URL, "PUT", digest, AT, "n")).unwrap();
+        let header = format!("Nostr {token}");
+        let verify = |url: &str, body: &[u8]| {
+            nostr_bbs_core::nip98::verify_token_at(&header, url, "PUT", Some(body), AT)
+        };
+        let ok = verify(URL, b"abc").unwrap();
+        assert_eq!(ok.pubkey, s.public_key());
+        assert_eq!(ok.payload_hash.as_deref(), Some(digest));
+        assert!(verify(URL, b"abd").is_err(), "another body");
+        assert!(verify(&format!("{URL}x"), b"abc").is_err(), "another URL");
+    }
+
+    #[test]
+    fn digest_and_body_tokens_sign_the_same_event() {
+        let of_body = nip98_unsigned_event("pk", URL, "PUT", Some(b"abc"), AT, "n");
+        let hex = hex::encode(Sha256::digest(b"abc"));
+        let of_hash = unsigned_event_with_payload("pk", URL, "PUT", Some(&hex), AT, "n");
+        assert_eq!(of_body.tags, of_hash.tags);
+        assert_eq!(of_body.kind, of_hash.kind);
+    }
+
+    #[test]
+    fn a_retry_with_a_new_nonce_is_a_new_event() {
+        let (s, hex) = (signer(), "0f".repeat(32));
+        let t = |n: &str| {
+            let token = block_on(sign_nip98_token_for_hash(&s, URL, "PUT", &hex, AT, n)).unwrap();
+            let json = BASE64.decode(token).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&json).unwrap()["id"].clone()
+        };
+        assert_ne!(t("1"), t("2"), "the replay guard refuses a repeated id");
+    }
+
+    #[test]
+    fn only_a_lower_case_sha256_digest_is_signed() {
+        for bad in [
+            "0F".repeat(32),
+            "0f".repeat(31),
+            "zz".repeat(32),
+            String::new(),
+        ] {
+            let r = block_on(sign_nip98_token_for_hash(
+                &signer(),
+                URL,
+                "PUT",
+                &bad,
+                AT,
+                "n",
+            ));
+            assert!(
+                matches!(r, Err(Nip98ClientError::TokenCreation(_))),
+                "{bad}"
+            );
+        }
+    }
+}
