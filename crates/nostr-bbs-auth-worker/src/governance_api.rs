@@ -188,6 +188,10 @@ struct RevokeAgentBody {
 struct AssignCasePrefixBody {
     pubkey: String,
     case_prefix: String,
+    /// Assign even though the prefix covers case ids another key created
+    /// (review r13, R13-9). Those cases keep their creator either way.
+    #[serde(default)]
+    acknowledge_existing_cases: bool,
 }
 
 /// ADR-2024 option 2: assign an agent its case-id prefix
@@ -199,13 +203,27 @@ struct AssignCasePrefixBody {
 /// a prefix of it, or prefixed by it). Re-assigning an agent's own prefix, or
 /// changing it, is allowed. Binds `?1` the agent's pubkey (lower-case hex),
 /// `?2` the prefix, already validated by
-/// [`nostr_bbs_core::governance::case_prefix_refusal`].
+/// [`nostr_bbs_core::governance::case_prefix_refusal`], `?3` `1` when the
+/// admin acknowledged existing cases, else `0`.
+///
+/// And, unless acknowledged, no existing case id inside the prefix was
+/// created by a different key (review r13, R13-9): such a prefix would
+/// authorise this agent, under `enforce`, to open the other party's future
+/// ids. In the same statement, so a case opened meanwhile is seen.
 pub(crate) const ASSIGN_CASE_PREFIX_SQL: &str = "UPDATE agent_registry SET case_prefix = ?2 \
      WHERE lower(pubkey) = ?1 \
        AND NOT EXISTS (SELECT 1 FROM agent_registry o \
          WHERE lower(o.pubkey) <> ?1 AND o.case_prefix IS NOT NULL AND o.case_prefix <> '' \
            AND (substr(o.case_prefix, 1, length(?2)) = ?2 \
-                OR substr(?2, 1, length(o.case_prefix)) = o.case_prefix))";
+                OR substr(?2, 1, length(o.case_prefix)) = o.case_prefix)) \
+       AND (?3 = 1 OR NOT EXISTS (SELECT 1 FROM broker_cases c \
+         WHERE substr(c.id, 1, length(?2)) = ?2 AND lower(c.created_by) <> ?1))";
+
+/// After an assignment that changed nothing and found no overlapping agent:
+/// how many existing cases inside the prefix another key created. Binds `?1`
+/// the agent's pubkey, `?2` the prefix.
+pub(crate) const CASE_PREFIX_FOREIGN_CASES_SQL: &str = "SELECT COUNT(*) AS n FROM broker_cases c \
+     WHERE substr(c.id, 1, length(?2)) = ?2 AND lower(c.created_by) <> ?1";
 
 /// After an assignment that changed nothing: the other agent whose prefix
 /// overlaps, if any. Same binds as [`ASSIGN_CASE_PREFIX_SQL`].
@@ -630,9 +648,12 @@ pub async fn handle_revoke_agent(
 /// [`nostr_bbs_core::governance::CASE_PREFIX_MAX_LEN`], uses a character
 /// outside `a-z 0-9 - _ . :` or overlaps the kanban namespace; `409` (naming
 /// the other agent and its prefix) when another agent's prefix overlaps it;
-/// `404` when no agent has that pubkey; `200` with the stored prefix
-/// otherwise. The relay's kind-31402 namespace gate reads the column
-/// (`GOVERNANCE_CASE_NAMESPACE`). Existing cases are not touched.
+/// `409` with `foreign_cases` (a count) when existing case ids inside the
+/// prefix were created by a different key, unless the body carries
+/// `"acknowledge_existing_cases": true` (review r13, R13-9); `404` when no
+/// agent has that pubkey; `200` with the stored prefix otherwise. The relay's
+/// kind-31402 namespace gate reads the column (`GOVERNANCE_CASE_NAMESPACE`).
+/// Existing cases are not touched, and keep their creator.
 pub async fn handle_assign_case_prefix(
     body_bytes: &[u8],
     auth_header: Option<&str>,
@@ -656,9 +677,14 @@ pub async fn handle_assign_case_prefix(
 
     let db = relay_db(env)?;
     let binds = [JsValue::from_str(&pubkey), JsValue::from_str(&prefix)];
+    let acknowledged = JsValue::from_f64(if body.acknowledge_existing_cases {
+        1.0
+    } else {
+        0.0
+    });
     let result = db
         .prepare(ASSIGN_CASE_PREFIX_SQL)
-        .bind(&binds)?
+        .bind(&[binds[0].clone(), binds[1].clone(), acknowledged])?
         .run()
         .await?;
     let changed = result
@@ -688,6 +714,30 @@ pub async fn handle_assign_case_prefix(
                     ),
                     "conflicting_pubkey": c.pubkey,
                     "conflicting_prefix": c.case_prefix,
+                }),
+                409,
+            );
+        }
+        #[derive(Deserialize)]
+        struct Foreign {
+            n: f64,
+        }
+        let foreign = db
+            .prepare(CASE_PREFIX_FOREIGN_CASES_SQL)
+            .bind(&binds)?
+            .first::<Foreign>(None)
+            .await?
+            .map_or(0, |f| f.n as u64);
+        if foreign > 0 && !body.acknowledge_existing_cases {
+            return json_response(
+                env,
+                &json!({
+                    "error": format!(
+                        "case_prefix {prefix:?} covers {foreign} existing case(s) another key \
+                         created; send \"acknowledge_existing_cases\": true to assign it anyway \
+                         (those cases keep their creator)"
+                    ),
+                    "foreign_cases": foreign,
                 }),
                 409,
             );
@@ -2197,7 +2247,7 @@ mod case_prefix_tests {
     //! own migrations (0002, 0019, 0020).
     use super::{
         case_prefix_assignment, ASSIGN_CASE_PREFIX_SQL, CASE_PREFIX_CONFLICT_SQL,
-        REGISTER_AGENT_SQL,
+        CASE_PREFIX_FOREIGN_CASES_SQL, REGISTER_AGENT_SQL,
     };
     use rusqlite::{params, Connection, OptionalExtension};
 
@@ -2227,20 +2277,45 @@ mod case_prefix_tests {
     /// The handler's statements: `Ok(())` is `200`, `Err(Some(prefix))` is
     /// `409` naming the other prefix, `Err(None)` is `404`.
     fn assign(conn: &Connection, pubkey: &str, prefix: &str) -> Result<(), Option<String>> {
+        assign_acknowledging(conn, pubkey, prefix, false)
+    }
+
+    /// As [`assign`], with the acknowledgement; a foreign-case refusal (also
+    /// `409`) is `Err(Some("<n> foreign"))`.
+    fn assign_acknowledging(
+        conn: &Connection,
+        pubkey: &str,
+        prefix: &str,
+        acknowledged: bool,
+    ) -> Result<(), Option<String>> {
         let (pubkey, prefix) = case_prefix_assignment(pubkey, prefix).expect("valid input");
         if conn
-            .execute(ASSIGN_CASE_PREFIX_SQL, params![pubkey, prefix])
+            .execute(
+                ASSIGN_CASE_PREFIX_SQL,
+                params![pubkey, prefix, i64::from(acknowledged)],
+            )
             .unwrap()
             == 1
         {
             return Ok(());
         }
-        Err(conn
+        let conflict = conn
             .query_row(CASE_PREFIX_CONFLICT_SQL, params![pubkey, prefix], |r| {
                 r.get::<_, String>(1)
             })
             .optional()
-            .unwrap())
+            .unwrap();
+        let foreign: i64 = conn
+            .query_row(
+                CASE_PREFIX_FOREIGN_CASES_SQL,
+                params![pubkey, prefix],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if conflict.is_none() && foreign > 0 && !acknowledged {
+            return Err(Some(format!("{foreign} foreign")));
+        }
+        Err(conflict)
     }
 
     fn prefix_of(conn: &Connection, pubkey: &str) -> Option<String> {
@@ -2284,10 +2359,10 @@ mod case_prefix_tests {
     fn of_two_concurrent_overlapping_assignments_only_the_first_lands() {
         let conn = db();
         let a = conn
-            .execute(ASSIGN_CASE_PREFIX_SQL, params![VISIONCLAW, "vc-"])
+            .execute(ASSIGN_CASE_PREFIX_SQL, params![VISIONCLAW, "vc-", 0])
             .unwrap();
         let b = conn
-            .execute(ASSIGN_CASE_PREFIX_SQL, params![OTHER, "vc-e"])
+            .execute(ASSIGN_CASE_PREFIX_SQL, params![OTHER, "vc-e", 0])
             .unwrap();
         assert_eq!((a, b), (1, 0));
     }
@@ -2315,6 +2390,43 @@ mod case_prefix_tests {
             case_prefix_assignment(&VISIONCLAW.to_uppercase(), "vc-"),
             Ok((VISIONCLAW.to_string(), "vc-".to_string()))
         );
+    }
+
+    fn open_case(conn: &Connection, id: &str, created_by: &str) {
+        conn.execute(
+            "INSERT INTO broker_cases (id, category, subject_kind, subject_id, title, state, \
+             created_by, created_at, updated_at) \
+             VALUES (?1, 'manual_submission', 'opaque', 'x', 't', 'open', ?2, 1, 1)",
+            params![id, created_by],
+        )
+        .unwrap();
+    }
+
+    /// R13-9: the route did not look at existing cases, so an admin could give
+    /// another agent `vc-` while VisionClaw held `vc-...` cases.
+    #[test]
+    fn r13_9_a_prefix_covering_another_partys_cases_is_refused() {
+        let conn = db();
+        open_case(&conn, "vc-elev-one", VISIONCLAW);
+        open_case(&conn, "vc-elev-two", &VISIONCLAW.to_uppercase());
+        assert!(
+            assign(&conn, OTHER, "vc-").is_err(),
+            "assigned over VisionClaw's cases"
+        );
+        assert_eq!(
+            assign(&conn, OTHER, "vc-"),
+            Err(Some("2 foreign".to_string())),
+            "409 with the count"
+        );
+        assert_eq!(prefix_of(&conn, OTHER), None);
+        // Neighbours: the creator itself may take it; a prefix covering none
+        // of them is fine; an explicit acknowledgement assigns it.
+        assert_eq!(assign(&conn, VISIONCLAW, "vc-elev-"), Ok(()));
+        assert_eq!(assign(&conn, OTHER, "jj-"), Ok(()));
+        let conn = db();
+        open_case(&conn, "vc-elev-one", VISIONCLAW);
+        assert_eq!(assign_acknowledging(&conn, OTHER, "vc-", true), Ok(()));
+        assert_eq!(prefix_of(&conn, OTHER).as_deref(), Some("vc-"));
     }
 
     /// Re-registering an agent keeps its prefix (the register upsert names

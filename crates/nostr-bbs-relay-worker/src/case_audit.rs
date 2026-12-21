@@ -188,6 +188,65 @@ pub async fn handle_list(req: &Request, env: &Env) -> Result<Response> {
         .collect();
     let truncated = cases.len() as u32 >= limit;
 
+    let mode = crate::relay_do::case_namespace_mode_var(
+        env.var(crate::relay_do::GOVERNANCE_CASE_NAMESPACE_VAR)
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref(),
+    );
+    // Review r13 (R13-9): these read `agent_registry.case_prefix`. On a
+    // database whose schema pass has not added it, the namespace audit says
+    // so and the `cases` list above is still served.
+    let namespace = match namespace_audit(&db, limit).await {
+        Ok((outside, squatted, counts)) => json!({
+            "mode": mode.as_str(),
+            "outsideCreatorPrefix": outside.iter().map(|r| json!({
+                "id": r.id,
+                "state": r.state,
+                "createdBy": r.created_by,
+                "requestEventId": r.nostr_event_id,
+                "createdAt": r.created_at as u64,
+                "creatorPrefix": r.case_prefix,
+                "reason": r.reason,
+            })).collect::<Vec<_>>(),
+            "squatted": squatted.iter().map(|r| json!({
+                "id": r.id,
+                "state": r.state,
+                "createdBy": r.created_by,
+                "requestEventId": r.nostr_event_id,
+                "createdAt": r.created_at as u64,
+                "prefixOwner": r.prefix_owner,
+                "prefix": r.case_prefix,
+            })).collect::<Vec<_>>(),
+            "counts": counts.map(|c| json!({
+                "unassigned": c.unassigned as u64,
+                "outside": c.outside as u64,
+                "squatted": c.squatted as u64,
+            })),
+            "truncated": outside.len() as u32 >= limit || squatted.len() as u32 >= limit,
+        }),
+        Err(e) => json!({
+            "mode": mode.as_str(),
+            "error": format!("namespace audit unavailable (is agent_registry.case_prefix missing?): {e}"),
+        }),
+    };
+    json_response(
+        env,
+        &json!({
+            "cases": cases,
+            "limit": limit,
+            "truncated": truncated,
+            "namespace": namespace,
+        }),
+        200,
+    )
+}
+
+/// The three namespace reads of [`handle_list`].
+async fn namespace_audit(
+    db: &worker::D1Database,
+    limit: u32,
+) -> Result<(Vec<OutsideRow>, Vec<SquattedRow>, Option<CountsRow>)> {
     let kanban = js_str(nostr_bbs_core::KANBAN_APPROVAL_D_PREFIX);
     let outside: Vec<OutsideRow> = db
         .prepare(OUTSIDE_CREATOR_PREFIX_SQL)
@@ -206,49 +265,7 @@ pub async fn handle_list(req: &Request, env: &Env) -> Result<Response> {
         .bind(&[kanban])?
         .first::<CountsRow>(None)
         .await?;
-    let mode = crate::relay_do::case_namespace_mode_var(
-        env.var(crate::relay_do::GOVERNANCE_CASE_NAMESPACE_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    );
-    let namespace = json!({
-        "mode": mode.as_str(),
-        "outsideCreatorPrefix": outside.iter().map(|r| json!({
-            "id": r.id,
-            "state": r.state,
-            "createdBy": r.created_by,
-            "requestEventId": r.nostr_event_id,
-            "createdAt": r.created_at as u64,
-            "creatorPrefix": r.case_prefix,
-            "reason": r.reason,
-        })).collect::<Vec<_>>(),
-        "squatted": squatted.iter().map(|r| json!({
-            "id": r.id,
-            "state": r.state,
-            "createdBy": r.created_by,
-            "requestEventId": r.nostr_event_id,
-            "createdAt": r.created_at as u64,
-            "prefixOwner": r.prefix_owner,
-            "prefix": r.case_prefix,
-        })).collect::<Vec<_>>(),
-        "counts": counts.map(|c| json!({
-            "unassigned": c.unassigned as u64,
-            "outside": c.outside as u64,
-            "squatted": c.squatted as u64,
-        })),
-        "truncated": outside.len() as u32 >= limit || squatted.len() as u32 >= limit,
-    });
-    json_response(
-        env,
-        &json!({
-            "cases": cases,
-            "limit": limit,
-            "truncated": truncated,
-            "namespace": namespace,
-        }),
-        200,
-    )
+    Ok((outside, squatted, counts))
 }
 
 #[cfg(test)]

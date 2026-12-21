@@ -1190,10 +1190,22 @@ fn projection_probes_name_every_column_the_pass_creates() {
             .unwrap()
             .map(Result::unwrap)
             .collect();
+        // A table probed with two column sets (R13-9: by kind and namespace mode)
+        // is listed once per set; the fullest set names every column.
+        let fullest = ps::ALL
+            .iter()
+            .filter(|o| o.table == t.table)
+            .map(|o| o.columns.len())
+            .max()
+            .unwrap();
         let mut want: Vec<String> = t.columns.iter().map(|c| c.to_string()).collect();
         have.sort();
         want.sort();
-        assert_eq!(have, want, "{}", t.table);
+        if t.columns.len() == fullest {
+            assert_eq!(have, want, "{}", t.table);
+        } else {
+            assert!(want.iter().all(|c| have.contains(c)), "{}", t.table);
+        }
         assert!(probe_ok(&db, t), "{}", t.table);
     }
     for kind in [0, 1, 5, 7, 40, 1984, 30910, 31402, 31403] {
@@ -1243,8 +1255,12 @@ fn every_missing_column_that_breaks_a_projection_is_refused_before_storage() {
             .filter(|(_, sql)| db.prepare(sql).is_err())
             .map(|(name, _)| name)
             .collect();
-        let refused = refusal(&db, 31402).is_some();
-        assert_eq!(refused, refusal(&db, 31403).is_some());
+        // A 31403 needs every column a 31402 needs under `warn`, and more
+        // (`signed_event`), so whatever refuses a 31402 refuses a 31403.
+        let refused = refusal(&db, 31403).is_some();
+        if refusal(&db, 31402).is_some() {
+            assert!(refused, "{}", squeeze(alter));
+        }
         if !broken.is_empty() {
             assert!(
                 refused,
@@ -1350,4 +1366,62 @@ fn a_missing_flag_gated_table_refuses_no_event() {
             "kind {kind} with push_subscriptions missing"
         );
     }
+}
+
+/// R13-9: under `GOVERNANCE_CASE_NAMESPACE=warn` (the default) the pre-storage probe must not
+/// refuse every 31402 and 31403 merely because one of the two newest columns failed to be added.
+/// `case_prefix` is read only by the namespace gate, which under `warn` only logs; `signed_event`
+/// is written only by the 31403 projections.
+#[test]
+fn r13_9_under_warn_a_missing_new_column_refuses_only_the_kinds_that_need_it() {
+    // A complete schema, then the one column taken away (the pass failed to add it).
+    let without_column = |table: &str, column: &str| {
+        let db = fresh();
+        ensure(&db, all_on());
+        // The pass's tag writers name `event_tags`, which only a migration file
+        // creates; SQLite re-checks every trigger on DROP COLUMN, so drop them first
+        // (they are on `events`, which no probe reads).
+        for trigger in ["trg_event_tags_ai_v3", "trg_event_tags_probe_blind"] {
+            db.execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger}"))
+                .unwrap();
+        }
+        db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+            .unwrap();
+        db
+    };
+    let db = without_column("agent_registry", "case_prefix");
+    assert_eq!(
+        refusal(&db, 31402),
+        None,
+        "case_prefix missing refused a 31402 under warn"
+    );
+    assert_eq!(
+        refusal(&db, 31403),
+        None,
+        "case_prefix missing refused a 31403 under warn"
+    );
+    let db = without_column("broker_decisions", "signed_event");
+    assert_eq!(
+        refusal(&db, 31402),
+        None,
+        "signed_event missing refused a 31402"
+    );
+    assert_eq!(
+        refusal(&db, 31403),
+        Some("error: relay schema incomplete (broker_decisions); retry later".to_string()),
+        "a 31403's projection writes signed_event"
+    );
+    // Under `enforce` the namespace gate refuses on `case_prefix`, so a 31402 needs it there.
+    let db = without_column("agent_registry", "case_prefix");
+    let enforced = |kind| {
+        ps::projection_tables_for(kind, true)
+            .iter()
+            .find(|t| !probe_ok(&db, t))
+            .map(|t| ps::schema_incomplete(t.table))
+    };
+    assert_eq!(
+        enforced(31402),
+        Some("error: relay schema incomplete (agent_registry); retry later".to_string())
+    );
+    assert_eq!(enforced(31403), None);
 }

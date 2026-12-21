@@ -61,6 +61,24 @@ pub(crate) const BROKER_CASES: ProjectionTable = ProjectionTable {
     ],
 };
 
+/// `broker_decisions` as the 31402 paths read it (an appeal's cited decision):
+/// every column but `signed_event`, which only the 31403 projections write
+/// (review r13, R13-9).
+pub(crate) const BROKER_DECISIONS_READ: ProjectionTable = ProjectionTable {
+    table: "broker_decisions",
+    columns: &[
+        "decision_id",
+        "case_id",
+        "outcome",
+        "outcome_detail",
+        "broker_pubkey",
+        "reasoning",
+        "prior_decision_id",
+        "superseded_by",
+        "decided_at",
+    ],
+};
+
 pub(crate) const BROKER_DECISIONS: ProjectionTable = ProjectionTable {
     table: "broker_decisions",
     columns: &[
@@ -117,10 +135,29 @@ pub(crate) const BROKER_ROLES: ProjectionTable = ProjectionTable {
     columns: &["pubkey", "role", "granted_by", "granted_at"],
 };
 
-/// The agent registry: the kind-31402 registry gate and the per-agent
-/// namespace gate (`case_prefix`) read it before storage, and the bound
-/// escalation panel (`panel_address`) is read when a request is projected.
+/// The agent registry as every governance path reads it: the kind-31402
+/// registry gate before storage, and the bound escalation panel
+/// (`panel_address`) when a request is projected. Not `case_prefix`: the
+/// namespace gate reads it, and under `GOVERNANCE_CASE_NAMESPACE=warn` (the
+/// default) that gate only logs, so a failed `case_prefix` column must not
+/// refuse every 31402 and 31403 (review r13, R13-9).
 pub(crate) const AGENT_REGISTRY: ProjectionTable = ProjectionTable {
+    table: "agent_registry",
+    columns: &[
+        "pubkey",
+        "name",
+        "description",
+        "registered_by",
+        "registered_at",
+        "rate_limit_per_min",
+        "active",
+        "panel_address",
+    ],
+};
+
+/// [`AGENT_REGISTRY`] with `case_prefix`, which a 31402 needs under
+/// `GOVERNANCE_CASE_NAMESPACE=enforce`, where the namespace gate refuses.
+pub(crate) const AGENT_REGISTRY_ENFORCE: ProjectionTable = ProjectionTable {
     table: "agent_registry",
     columns: &[
         "pubkey",
@@ -189,10 +226,13 @@ pub(crate) const CHANNEL_CREATORS: ProjectionTable = ProjectionTable {
     columns: &["channel_id", "pubkey", "created_at"],
 };
 
-/// Every probed table, in the order of the per-isolate confirmation bits.
-pub(crate) const ALL: [&ProjectionTable; 10] = [
+/// Every probed table, in the order of the per-isolate confirmation bits. A
+/// table probed with two column sets appears once per set.
+pub(crate) const ALL: [&ProjectionTable; 12] = [
     &BROKER_CASES,
     &BROKER_DECISIONS,
+    &BROKER_DECISIONS_READ,
+    &AGENT_REGISTRY_ENFORCE,
     &GOVERNANCE_RECEIPTS,
     &CASE_DELEGATIONS,
     &BROKER_ROLES,
@@ -203,11 +243,30 @@ pub(crate) const ALL: [&ProjectionTable; 10] = [
     &CHANNEL_CREATORS,
 ];
 
-/// Governance requests and decisions: the case upsert and read-back, appeals, the 31403
-/// admission gates (reviewer role, delegation, request binding, rationale tier), the decision
-/// and supersession projections and their receipts, and the 31402 registry, namespace and
-/// panel-binding reads of `agent_registry`.
-const GOVERNANCE: &[&ProjectionTable] = &[
+/// A 31402 (request or appeal): the case upsert and read-back, appeals (which read the cited
+/// decision), the registry and panel-binding reads of `agent_registry`. Under `warn`.
+const GOVERNANCE_REQUEST: &[&ProjectionTable] = &[
+    &BROKER_CASES,
+    &BROKER_DECISIONS_READ,
+    &GOVERNANCE_RECEIPTS,
+    &CASE_DELEGATIONS,
+    &BROKER_ROLES,
+    &AGENT_REGISTRY,
+];
+
+/// [`GOVERNANCE_REQUEST`] under `enforce`, where the namespace gate reads `case_prefix`.
+const GOVERNANCE_REQUEST_ENFORCE: &[&ProjectionTable] = &[
+    &BROKER_CASES,
+    &BROKER_DECISIONS_READ,
+    &GOVERNANCE_RECEIPTS,
+    &CASE_DELEGATIONS,
+    &BROKER_ROLES,
+    &AGENT_REGISTRY_ENFORCE,
+];
+
+/// A 31403: the admission gates (reviewer role, delegation, request binding, rationale tier),
+/// and the decision and supersession projections, which write `signed_event`.
+const GOVERNANCE_RESPONSE: &[&ProjectionTable] = &[
     &BROKER_CASES,
     &BROKER_DECISIONS,
     &GOVERNANCE_RECEIPTS,
@@ -216,13 +275,27 @@ const GOVERNANCE: &[&ProjectionTable] = &[
     &AGENT_REGISTRY,
 ];
 
-/// The tables an event of `kind` is projected into after storage (or read through before it).
-/// Kinds not listed have no projection beyond the `events` row itself, whose own columns are
-/// checked by the insert.
+/// The tables an event of `kind` is projected into after storage (or read through before it),
+/// under the default `GOVERNANCE_CASE_NAMESPACE=warn`. Kinds not listed have no projection
+/// beyond the `events` row itself, whose own columns are checked by the insert.
+#[cfg(test)]
 pub(crate) fn projection_tables(kind: u64) -> &'static [&'static ProjectionTable] {
+    projection_tables_for(kind, false)
+}
+
+/// [`projection_tables`] for the namespace mode: `enforce` also needs `case_prefix` for a
+/// 31402. Which column each mode needs (review r13, R13-9): `case_prefix` only under
+/// `enforce`, and only for a 31402; `signed_event` only for a 31403, in every mode (the
+/// projection writes it, and the decision row is the durable record of the signed event).
+pub(crate) fn projection_tables_for(
+    kind: u64,
+    namespace_enforced: bool,
+) -> &'static [&'static ProjectionTable] {
     use nostr_bbs_core::{KIND_BAN, KIND_MUTE, KIND_REPORT_NIP56, KIND_UNBAN, KIND_UNMUTE};
     match kind {
-        governance::KIND_ACTION_REQUEST | governance::KIND_ACTION_RESPONSE => GOVERNANCE,
+        governance::KIND_ACTION_REQUEST if namespace_enforced => GOVERNANCE_REQUEST_ENFORCE,
+        governance::KIND_ACTION_REQUEST => GOVERNANCE_REQUEST,
+        governance::KIND_ACTION_RESPONSE => GOVERNANCE_RESPONSE,
         KIND_REPORT_NIP56 => &[&REPORTS],
         KIND_BAN | KIND_MUTE | KIND_UNBAN | KIND_UNMUTE => &[&MODERATION_ACTIONS],
         0 => &[&PROFILES],
@@ -249,7 +322,7 @@ thread_local! {
 fn bit(t: &ProjectionTable) -> u16 {
     let i = ALL
         .iter()
-        .position(|a| a.table == t.table)
+        .position(|a| std::ptr::eq(*a, t))
         .expect("every probed table is in ALL");
     1 << i
 }
@@ -266,7 +339,9 @@ impl NostrRelayDO {
     /// `Some(reason)` when an event of `kind` must be refused before storage because a table its
     /// projection needs is missing or incomplete (or the database did not answer the probe).
     pub(crate) async fn projection_schema_refusal(&self, kind: u64) -> Option<String> {
-        let tables = projection_tables(kind);
+        let enforced = kind == governance::KIND_ACTION_REQUEST
+            && self.case_namespace_mode() == super::case_namespace::CaseNamespaceMode::Enforce;
+        let tables = projection_tables_for(kind, enforced);
         if tables.iter().all(|t| is_confirmed(t)) {
             return None;
         }
