@@ -75,6 +75,8 @@ Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-
 
 ### Fixed
 
+- The package no longer carries the shared fixtures' provenance notes and checksum lists, which named paths on a build
+  machine. The fixtures themselves still ship.
 - The rustdoc of `nip98::is_canonical_pubkey` no longer begins with the description of the private `get_tag`.
 
 ## [1.0.0-beta.22] — 2026-12-10
