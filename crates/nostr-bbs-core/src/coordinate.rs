@@ -79,7 +79,8 @@ fn canonical_kind(s: &str) -> Option<u64> {
 /// ```
 /// use nostr_bbs_core::coordinate::{parse_coordinate, CoordinateError};
 /// let pk = "ab".repeat(32);
-/// let c = parse_coordinate(&format!("31403:{pk}:case:with:colons")).unwrap();
+/// let raw = format!("31403:{pk}:case:with:colons");
+/// let c = parse_coordinate(&raw).unwrap();
 /// assert_eq!((c.kind, c.pubkey, c.d), (31403, pk.as_str(), "case:with:colons"));
 /// assert_eq!(parse_coordinate(&format!("10002:{pk}:")).unwrap().d, "");
 /// for kind in ["31403.0", "3.1403e4", "+31403", "031403", " 31403"] {
