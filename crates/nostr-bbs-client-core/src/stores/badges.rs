@@ -287,8 +287,8 @@ impl BadgeStore {
                 .tags
                 .iter()
                 .find(|t| t.len() >= 2 && t[0] == "a")
-                .and_then(|t| t[1].rsplit(':').next())
-                .map(String::from);
+                .and_then(|t| nostr_bbs_core::coordinate::parse_coordinate(&t[1]).ok())
+                .map(|c| c.d.to_string());
 
             if let Some(bid) = badge_id {
                 badges.update(|list| {

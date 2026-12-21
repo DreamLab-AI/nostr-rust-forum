@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use nostr_bbs_core::keys::{signing_key_from_bytes, SecretKey};
-use nostr_bbs_core::sealed::seal_original;
 use nostr_bbs_core::{sign_event, NostrEvent, UnsignedEvent};
+use nostr_bbs_sealed_original::seal_original;
 use nostr_bbs_sealed_search::build::q_partner;
 use nostr_bbs_sealed_search::format::Kind;
 use nostr_bbs_sealed_search::manifest::{HighWater, Manifest, KIND};

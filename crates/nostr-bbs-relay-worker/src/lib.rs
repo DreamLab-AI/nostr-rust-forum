@@ -16,11 +16,76 @@
 //! - `whitelist.rs` -- Whitelist management HTTP handlers
 //! - `auth.rs` -- NIP-98 admin verification wrapper
 
+/// The SQL condition, on an `events` row aliased `e`, that the relay has
+/// projected it: a 31402 a case holds, a 31403 with a decision row (a
+/// first-order decision or a supersession), or an event whose receipt was
+/// projected (how an admitted appeal is recorded). With `e.kind IN (31402,
+/// 31403)` this is "a governance event that has taken effect":
+/// evidence that every exit (kind-5, NIP-40 expiry, the admin purge) must
+/// leave in place for as long as its effect stands. One definition, used by
+/// the KF-44 deletion gate, the expiry sweep and the read-time expiry filter.
+///
+/// Two arms cover evidence the first ones miss:
+/// - a request a projected decision cites (its receipt's `request_event_id`),
+///   whether or not its case still holds it (a re-post on a reopened
+///   case moves the case to a newer request; the standing decisions still
+///   cite the older one);
+/// - a kanban approval request or decision that admitted a card move
+///   (`kanban_move_approvals`): a board action took effect on it, and
+///   a pre-KF-37 kanban 31403 (a random `d`) has no decision row.
+macro_rules! governance_projected {
+    () => {
+        "(EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = e.id) \
+         OR EXISTS (SELECT 1 FROM broker_decisions d WHERE d.decision_id = 'dec-' || substr(e.id, 1, 16)) \
+         OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = e.id AND r.projected_at IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM governance_receipts q WHERE q.request_event_id = e.id \
+                    AND q.kind = 31403 AND q.projected_at IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM kanban_move_approvals k WHERE k.request_event_id = e.id) \
+         OR EXISTS (SELECT 1 FROM kanban_move_approvals k WHERE k.decision_event_id = e.id))"
+    };
+}
+
+/// [`governance_projected!`] with the kind test: an `events` row aliased `e`
+/// is a governance event that has taken effect.
+macro_rules! governance_taken_effect {
+    () => {
+        concat!(
+            "(e.kind IN (31402, 31403) AND ",
+            governance_projected!(),
+            ")"
+        )
+    };
+}
+
+/// The SQL condition, on a `broker_decisions` row aliased `d`, that the row
+/// was projected from the event whose full id is bound at `$id`. Rows are keyed by `dec-` and the first 16 hex digits of the id, a
+/// 64-bit prefix, so the key alone does not identify the event: the row's
+/// kept event names its full id; a row with none (written before migration
+/// `0021` and not backfilled) is matched by the receipt that projected it or,
+/// failing that, by the stored envelope.
+macro_rules! decision_row_names_event {
+    ($id:literal) => {
+        concat!(
+            "(CASE WHEN json_valid(d.signed_event) AND json_type(d.signed_event, '$.id') = 'text' \
+               THEN json_extract(d.signed_event, '$.id') = ",
+            $id,
+            " ELSE (EXISTS (SELECT 1 FROM governance_receipts rn WHERE rn.event_id = ",
+            $id,
+            " AND rn.decision_id = d.decision_id) \
+                  OR EXISTS (SELECT 1 FROM events xn WHERE xn.id = ",
+            $id,
+            " AND xn.kind = 31403)) END)"
+        )
+    };
+}
+
 mod admin_events;
 mod agent_disclosure;
 mod audit;
 mod auth;
+mod case_audit;
 mod cron;
+mod governance_evidence;
 mod ingress;
 mod mesh;
 mod moderation;
@@ -30,6 +95,7 @@ mod profiles;
 mod push;
 mod recipient_keys;
 mod relay_do;
+mod signed_event_backfill;
 mod triage;
 mod trust;
 mod trust_sweep;
@@ -194,9 +260,135 @@ fn json_response(
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    /// Set once `ensure_schema` has completed in this isolate. A Worker isolate is
-    /// single-threaded, so a thread-local `Cell` is the whole synchronisation.
-    static SCHEMA_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This isolate's schema gate. A Worker isolate is single-threaded, so a
+    /// thread-local `Cell` is the whole synchronisation.
+    static SCHEMA_GATE: std::cell::Cell<SchemaGateState> =
+        const { std::cell::Cell::new(SchemaGateState::new()) };
+}
+
+/// Most schema passes one isolate starts while they keep failing. After that the isolate serves
+/// without trying again; a new isolate (or the next deploy) tries afresh.
+pub(crate) const SCHEMA_PASS_MAX_ATTEMPTS: u32 = 5;
+
+/// Wait after the first failed pass before the next attempt; it doubles after each failure.
+const SCHEMA_RETRY_BASE_MS: f64 = 30_000.0;
+
+/// Longest wait between two attempts.
+const SCHEMA_RETRY_MAX_MS: f64 = 600_000.0;
+
+/// How long to wait after the `failures`-th consecutive failed pass: 30 s, 60 s, 120 s, 240 s,
+/// then at most 10 minutes.
+pub(crate) fn schema_retry_delay_ms(failures: u32) -> f64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (SCHEMA_RETRY_BASE_MS * f64::from(1u32 << doublings)).min(SCHEMA_RETRY_MAX_MS)
+}
+
+/// Whether this isolate has the schema, and when it may next try a pass.
+///
+/// A failed pass is retried after [`schema_retry_delay_ms`], at most
+/// [`SCHEMA_PASS_MAX_ATTEMPTS`] times in one isolate; requests in between are served without the
+/// gate (and without its settings read). Before 2026-12-21 a failing pass reran on every request,
+/// which is the load the fingerprint stamp was added to remove (2026-11-26).
+///
+/// One pass at a time: `in_flight` is set before the pass is awaited and cleared when it is
+/// recorded (or its request is dropped mid-pass), and a request that finds it set skips the gate.
+/// Before, every request the isolate took while a pass was awaiting started another pass, so the
+/// cap and the backoff did not hold under concurrent requests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SchemaGateState {
+    ready: bool,
+    failures: u32,
+    next_attempt_ms: f64,
+    in_flight: bool,
+}
+
+impl SchemaGateState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            ready: false,
+            failures: 0,
+            next_attempt_ms: 0.0,
+            in_flight: false,
+        }
+    }
+
+    /// Whether a request at `now_ms` should run the gate: not ready, no pass in flight, attempts
+    /// left, and the wait after the last failure is over.
+    pub(crate) fn due(&self, now_ms: f64) -> bool {
+        !self.ready
+            && !self.in_flight
+            && self.failures < SCHEMA_PASS_MAX_ATTEMPTS
+            && now_ms >= self.next_attempt_ms
+    }
+
+    /// Claim the pass for a request at `now_ms`: `true` (and in flight) when it is due.
+    pub(crate) fn begin(&mut self, now_ms: f64) -> bool {
+        let due = self.due(now_ms);
+        if due {
+            self.in_flight = true;
+        }
+        due
+    }
+
+    /// Give up a claimed pass that never finished (its request was dropped mid-pass), without
+    /// counting it as an attempt.
+    pub(crate) fn abandon(&mut self) {
+        self.in_flight = false;
+    }
+
+    /// Record a gate's outcome at `now_ms`. After a failure, answers the wait before the next
+    /// attempt, or `None` when this isolate has used its last attempt.
+    pub(crate) fn record(&mut self, ok: bool, now_ms: f64) -> Option<f64> {
+        self.in_flight = false;
+        if ok {
+            self.ready = true;
+            return None;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let wait = schema_retry_delay_ms(self.failures);
+        self.next_attempt_ms = now_ms + wait;
+        (self.failures < SCHEMA_PASS_MAX_ATTEMPTS).then_some(wait)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Consecutive failed passes in this isolate.
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+/// A statement's first words, whitespace collapsed, for a log line.
+fn statement_label(sql: &str) -> String {
+    let words: Vec<&str> = sql.split_whitespace().take(8).collect();
+    words.join(" ")
+}
+
+/// The one log line for a failed pass: the attempt, what happens next, and every statement that
+/// failed (the first in full, the count of the rest).
+pub(crate) fn schema_failure_line(failed: &[String], attempt: u32, wait_ms: Option<f64>) -> String {
+    let next = match wait_ms {
+        Some(ms) => format!(
+            "next attempt in this isolate in {} s",
+            (ms / 1000.0).round()
+        ),
+        None => "no further attempt in this isolate; a new isolate or the next deploy retries"
+            .to_string(),
+    };
+    let first = failed
+        .first()
+        .map(String::as_str)
+        .unwrap_or("(no statement named)");
+    let more = match failed.len() {
+        0 | 1 => String::new(),
+        n => format!(" (and {} more: {})", n - 1, failed[1..].join(" | ")),
+    };
+    format!(
+        "schema_gate: schema pass failed (attempt {attempt} of {SCHEMA_PASS_MAX_ATTEMPTS}), stamp not written, {next}; failed: {first}{more}"
+    )
 }
 
 /// Fingerprint of this build's schema code (see `build.rs`).
@@ -205,9 +397,88 @@ const SCHEMA_FINGERPRINT: &str = env!("RELAY_SCHEMA_FINGERPRINT");
 /// `settings` key holding the fingerprint of the last completed schema pass.
 const SCHEMA_FINGERPRINT_KEY: &str = "schema_fingerprint";
 
-/// Whether a stored fingerprint means this build's schema is already in place.
-fn schema_is_current(stored: Option<&str>) -> bool {
-    stored == Some(SCHEMA_FINGERPRINT)
+/// Records the stamp of a completed pass. Binds `?1` key, `?2` stamp.
+pub(crate) const SCHEMA_STAMP_WRITE_SQL: &str =
+    "INSERT INTO settings (key, value, type, category) VALUES (?1, ?2, 'string', 'system') \
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+
+/// Whether a stored stamp means this build's schema is already in place.
+fn schema_is_current(stored: Option<&str>, expected: &str) -> bool {
+    stored == Some(expected)
+}
+
+/// The worker vars that decide which feature tables `ensure_schema` creates.
+///
+/// They are read at run time, not at build time, so the build fingerprint
+/// alone cannot see them: switching one on at deploy time with unchanged code
+/// used to leave its tables uncreated. [`schema_stamp`] folds them into what
+/// the gate compares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SchemaFlags {
+    /// `PUSH_ENABLED` (ADR-2023): `push_subscriptions`, `push_prefs`.
+    pub(crate) push: bool,
+    /// `RECIPIENT_KEYS_ENABLED`: `recipient_keys`.
+    pub(crate) recipient_keys: bool,
+    /// `ZONE_GROUPS_ENABLED`: `recipient_keys` (it holds the `epoch` rows)
+    /// and `zone_epoch_keys`.
+    pub(crate) zone_groups: bool,
+}
+
+impl SchemaFlags {
+    /// The flags as this deployment has them. Each is on only for the exact
+    /// string `"true"`, as everywhere else they are read.
+    fn from_env(env: &Env) -> Self {
+        let var = |name: &str| env.var(name).ok().map(|v| v.to_string());
+        Self {
+            push: push::enabled(env),
+            recipient_keys: recipient_keys::recipient_keys_enabled_var(
+                var(recipient_keys::RECIPIENT_KEYS_ENABLED_VAR).as_deref(),
+            ),
+            zone_groups: zone_groups::zone_groups_enabled_var(
+                var(zone_groups::ZONE_GROUPS_ENABLED_VAR).as_deref(),
+            ),
+        }
+    }
+}
+
+/// What the gate stores and compares: the build fingerprint plus the
+/// effective flag set, so a flag switched on (or off) at deploy time re-runs
+/// the idempotent schema pass once, exactly as a code change does.
+fn schema_stamp(fingerprint: &str, flags: SchemaFlags) -> String {
+    format!(
+        "{fingerprint}+push={}+recipient_keys={}+zone_groups={}",
+        u8::from(flags.push),
+        u8::from(flags.recipient_keys),
+        u8::from(flags.zone_groups)
+    )
+}
+
+/// The `CREATE ... IF NOT EXISTS` statements for the feature tables `flags`
+/// switch on, labelled for the log. A failure among these counts against the
+/// pass, so its stamp is not recorded and the next request retries.
+fn flag_gated_schema(flags: SchemaFlags) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    if flags.push {
+        out.extend(push::PUSH_SCHEMA_SQL.iter().map(|sql| ("push table", *sql)));
+    }
+    // ZONE_GROUPS_ENABLED also needs `recipient_keys`: it holds the `epoch` rows.
+    if flags.recipient_keys || flags.zone_groups {
+        out.push((
+            "recipient_keys create",
+            recipient_keys::RECIPIENT_KEYS_CREATE_SQL,
+        ));
+        out.push((
+            "recipient_keys index",
+            recipient_keys::RECIPIENT_KEYS_INDEX_SQL,
+        ));
+    }
+    if flags.zone_groups {
+        out.push((
+            "zone_epoch_keys create",
+            zone_groups::ZONE_EPOCH_KEYS_CREATE_SQL,
+        ));
+    }
+    out
 }
 
 /// Bring the schema up to date at most once per deploy, not once per isolate.
@@ -217,8 +488,10 @@ fn schema_is_current(stored: Option<&str>) -> bool {
 /// are recycled quickly, so a page load's ~6 parallel requests each started a
 /// pass in a fresh isolate and the queued DDL left D1 "overloaded" for about
 /// five seconds (2026-11-26). Now a new isolate reads one `settings` row; only
-/// a build whose fingerprint differs runs the pass, then records it.
-async fn schema_gate(env: &Env) {
+/// a build whose fingerprint differs runs the pass, then records it. A pass that fails is
+/// retried with backoff and a per-isolate cap ([`SchemaGateState`]); the worker serves requests
+/// meanwhile with whatever schema the database has.
+async fn schema_gate(env: &Env) -> Vec<String> {
     let stored = match env.d1("DB") {
         Ok(db) => match db
             .prepare("SELECT value FROM settings WHERE key = ?1")
@@ -229,23 +502,19 @@ async fn schema_gate(env: &Env) {
         },
         Err(_) => None,
     };
-    if schema_is_current(stored.as_deref()) {
-        record_schema_pass(true);
-        return;
+    let flags = SchemaFlags::from_env(env);
+    let stamp = schema_stamp(SCHEMA_FINGERPRINT, flags);
+    if schema_is_current(stored.as_deref(), &stamp) {
+        return Vec::new();
     }
-    let ok = ensure_schema(env).await;
+    let failed = ensure_schema(env, flags).await;
     nostr_bbs_rate_limit::ensure_replay_schema(env, "REPLAY_DB").await;
-    if ok {
+    if failed.is_empty() {
         if let Ok(db) = env.d1("DB") {
-            let write = db
-                .prepare(
-                    "INSERT INTO settings (key, value, type, category) VALUES (?1, ?2, 'string', 'system') \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                )
-                .bind(&[
-                    wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT_KEY),
-                    wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT),
-                ]);
+            let write = db.prepare(SCHEMA_STAMP_WRITE_SQL).bind(&[
+                wasm_bindgen::JsValue::from_str(SCHEMA_FINGERPRINT_KEY),
+                wasm_bindgen::JsValue::from_str(&stamp),
+            ]);
             if let Ok(stmt) = write {
                 if let Err(e) = stmt.run().await {
                     console_error!("schema_gate: fingerprint not recorded: {e}");
@@ -253,15 +522,83 @@ async fn schema_gate(env: &Env) {
             }
         }
     }
-    record_schema_pass(ok);
+    failed
 }
 
-/// Latch the once-per-isolate guard after a schema pass. A pass that reported a
-/// failed CREATE leaves it open so the next request retries.
-fn record_schema_pass(ok: bool) {
-    if ok {
-        SCHEMA_READY.with(|c| c.set(true));
+/// A failed schema pass, as this isolate's gate recorded it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FailedPass {
+    /// The statements that counted against the pass.
+    pub(crate) failed: Vec<String>,
+    /// Consecutive failures in this isolate, this one included.
+    pub(crate) attempt: u32,
+    /// The wait before the next attempt, or `None` after the last.
+    pub(crate) wait_ms: Option<f64>,
+}
+
+/// Run `pass` through `gate` if a request at `now_ms` is due to run it, and record its outcome.
+/// `None` when the pass did not run or succeeded.
+pub(crate) async fn run_schema_gate_if_due<F, Fut>(
+    gate: &'static std::thread::LocalKey<std::cell::Cell<SchemaGateState>>,
+    now_ms: f64,
+    pass: F,
+) -> Option<FailedPass>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    let claimed = gate.with(|c| {
+        let mut state = c.get();
+        let claimed = state.begin(now_ms);
+        c.set(state);
+        claimed
+    });
+    if !claimed {
+        return None;
     }
+    // Clears the claim if this future is dropped before the pass is recorded.
+    struct Claim(
+        &'static std::thread::LocalKey<std::cell::Cell<SchemaGateState>>,
+        bool,
+    );
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.with(|c| {
+                    let mut state = c.get();
+                    state.abandon();
+                    c.set(state);
+                });
+            }
+        }
+    }
+    let mut claim = Claim(gate, true);
+    let failed = pass().await;
+    claim.1 = false;
+    let ok = failed.is_empty();
+    let (wait_ms, attempt) = gate.with(|c| {
+        let mut state = c.get();
+        let wait = state.record(ok, now_ms);
+        c.set(state);
+        (wait, state.failures())
+    });
+    (!ok).then_some(FailedPass {
+        failed,
+        attempt,
+        wait_ms,
+    })
+}
+
+/// Record a schema pass in this isolate's gate; answers the wait before the next attempt (after
+/// a failure with attempts left) and the number of consecutive failures.
+#[cfg(test)]
+fn record_schema_pass(ok: bool, now_ms: f64) -> (Option<f64>, u32) {
+    SCHEMA_GATE.with(|c| {
+        let mut state = c.get();
+        let wait = state.record(ok, now_ms);
+        c.set(state);
+        (wait, state.failures())
+    })
 }
 
 // Invoked via wasm-bindgen by the Workers runtime; appears unused on native
@@ -280,8 +617,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // isolate, after the preflight short-circuit but BEFORE the WebSocket branch:
     // the Durable Object and `scheduled` never bootstrap the schema, so a
     // WebSocket-only isolate would otherwise never create it.
-    if !SCHEMA_READY.with(|c| c.get()) {
-        schema_gate(&env).await;
+    let now_ms = Date::now().as_millis() as f64;
+    if let Some(f) = run_schema_gate_if_due(&SCHEMA_GATE, now_ms, || schema_gate(&env)).await {
+        console_error!("{}", schema_failure_line(&f.failed, f.attempt, f.wait_ms));
     }
 
     // WebSocket upgrade -> Durable Object
@@ -456,6 +794,12 @@ async fn route(req: Request, env: &Env, path: &str) -> Result<Response> {
 
     if path == "/api/admin/audit-log" && method == Method::Get {
         return audit::handle_audit_log_list(&req, env).await;
+    }
+
+    // Governance cases whose creator is not an active
+    // registered agent (read-only; NIP-98 admin only). See `case_audit`.
+    if path == "/api/admin/governance/unregistered-cases" && method == Method::Get {
+        return case_audit::handle_list(&req, env).await;
     }
 
     // --- Sprint v10: profiles (public, no auth) ---
@@ -809,7 +1153,8 @@ pub(crate) const PROBE_BLIND_STMTS: [&str; 5] = [
 
 /// Adds `event_tags.created_at`, which the v3 writer in [`PROBE_BLIND_STMTS`]
 /// fills. Run before that sequence; the duplicate-column error on every later
-/// boot is ignored, as for the `events` ALTERs.
+/// boot is ignored, as for the `events` ALTERs, and so is a missing
+/// `event_tags` (a database built without migration 0004).
 pub(crate) const EVENT_TAGS_TIME_COLUMN_SQL: &str =
     "ALTER TABLE event_tags ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0";
 
@@ -1034,32 +1379,45 @@ pub const TOMBSTONE_EVENT_ROW_ADDRESS_SQL: &str =
 /// [`TOMBSTONE_EVENT_ROW_ADDRESS_SQL`] for an author deleting their own event
 /// (`?3` the signer): a row by anyone else records nothing, so a member's
 /// kind-5 naming another author's replaceable event cannot tombstone its
-/// address.
-pub const TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL: &str =
+/// address. Only a kind-5 uses it, so it never tombstones a governance event
+/// that has taken effect (the statement itself refuses,
+/// whatever took effect since the gate).
+pub const TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL: &str = concat!(
     "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
-    SELECT kind, pubkey, CASE WHEN kind >= 30000 THEN d_tag ELSE '' END, MIN(created_at, ?2) FROM events \
-    WHERE id = ?1 AND pubkey = ?3 \
-      AND (kind IN (0, 3) OR kind BETWEEN 10000 AND 19999 OR kind BETWEEN 30000 AND 39999) \
-    ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
-    WHERE excluded.deleted_until > deleted_addresses.deleted_until";
+    SELECT e.kind, e.pubkey, CASE WHEN e.kind >= 30000 THEN e.d_tag ELSE '' END, MIN(e.created_at, ?2) \
+    FROM events e \
+    WHERE e.id = ?1 AND e.pubkey = ?3 \
+      AND (e.kind IN (0, 3) OR e.kind BETWEEN 10000 AND 19999 OR e.kind BETWEEN 30000 AND 39999) \
+      AND NOT ",
+    governance_taken_effect!(),
+    " ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
+    WHERE excluded.deleted_until > deleted_addresses.deleted_until"
+);
 
 /// Tombstone every stored event by author `?1` (`?2` deletion time). Only
-/// well-formed ids are recorded.
-pub const TOMBSTONE_AUTHOR_ROWS_SQL: &str =
+/// well-formed ids are recorded, and never a governance event that has taken
+/// effect, which the user purge keeps (`governance_evidence`).
+pub const TOMBSTONE_AUTHOR_ROWS_SQL: &str = concat!(
     "INSERT OR IGNORE INTO deleted_events (id, pubkey, deleted_at) \
-    SELECT id, pubkey, ?2 FROM events \
-    WHERE pubkey = ?1 AND length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*'";
+    SELECT e.id, e.pubkey, ?2 FROM events e \
+    WHERE e.pubkey = ?1 AND length(e.id) = 64 AND e.id NOT GLOB '*[^0-9a-f]*' AND NOT ",
+    governance_taken_effect!()
+);
 
 /// Address tombstones for every (parameterised) replaceable address author
-/// `?1` holds (`?2` now, the clamp), at the newest stored version of each.
-pub const TOMBSTONE_AUTHOR_ROWS_ADDRESS_SQL: &str =
+/// `?1` holds (`?2` now, the clamp), at the newest stored version of each,
+/// leaving out governance events that have taken effect (kept by the purge).
+pub const TOMBSTONE_AUTHOR_ROWS_ADDRESS_SQL: &str = concat!(
     "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
-    SELECT kind, pubkey, CASE WHEN kind >= 30000 THEN d_tag ELSE '' END AS addr_d, MIN(MAX(created_at), ?2) FROM events \
-    WHERE pubkey = ?1 \
-      AND (kind IN (0, 3) OR kind BETWEEN 10000 AND 19999 OR kind BETWEEN 30000 AND 39999) \
-    GROUP BY kind, pubkey, addr_d \
+    SELECT e.kind, e.pubkey, CASE WHEN e.kind >= 30000 THEN e.d_tag ELSE '' END AS addr_d, MIN(MAX(e.created_at), ?2) FROM events e \
+    WHERE e.pubkey = ?1 \
+      AND (e.kind IN (0, 3) OR e.kind BETWEEN 10000 AND 19999 OR e.kind BETWEEN 30000 AND 39999) \
+      AND NOT ",
+    governance_taken_effect!(),
+    " GROUP BY e.kind, e.pubkey, addr_d \
     ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
-    WHERE excluded.deleted_until > deleted_addresses.deleted_until";
+    WHERE excluded.deleted_until > deleted_addresses.deleted_until"
+);
 
 /// Backfill event-id tombstones from stored kind-5s, for deletions honoured
 /// before the tombstone tables existed. Own-deletion semantics only (the
@@ -1075,7 +1433,10 @@ pub const DELETED_EVENTS_BACKFILL_SQL: &str =
 
 /// Backfill address tombstones from stored kind-5s' `a` tags naming their own
 /// author, for (parameterised) replaceable kinds only, with an empty d-tag for
-/// plain replaceable kinds. Idempotent (keeps the latest deletion time).
+/// plain replaceable kinds. Idempotent (keeps the latest deletion time). Only
+/// a kind in canonical spelling counts (plain digits, no leading zero), as
+/// `nostr_bbs_core::coordinate::parse_coordinate` reads it; the author
+/// match already makes the pubkey canonical.
 pub const DELETED_ADDRESSES_BACKFILL_SQL: &str = "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
     SELECT CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER), \
            substr(rest, 1, instr(rest, ':') - 1), \
@@ -1090,6 +1451,7 @@ pub const DELETED_ADDRESSES_BACKFILL_SQL: &str = "INSERT INTO deleted_addresses 
     WHERE instr(a, ':') > 1 AND instr(rest, ':') > 1 \
       AND substr(rest, 1, instr(rest, ':') - 1) = author \
       AND substr(a, 1, instr(a, ':') - 1) NOT GLOB '*[^0-9]*' \
+      AND (substr(a, 1, 1) <> '0' OR instr(a, ':') = 2) \
       AND (CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER) IN (0, 3) \
            OR CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER) BETWEEN 10000 AND 19999 \
            OR CAST(substr(a, 1, instr(a, ':') - 1) AS INTEGER) BETWEEN 30000 AND 39999) \
@@ -1168,7 +1530,8 @@ pub const BROKER_DECISIONS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS broker
             reasoning TEXT NOT NULL DEFAULT '', \
             prior_decision_id TEXT, \
             superseded_by TEXT, \
-            decided_at INTEGER NOT NULL\
+            decided_at INTEGER NOT NULL, \
+            signed_event TEXT\
         )";
 
 /// ADR-2010 durable governance outcome receipts. One row per signed governance
@@ -1198,18 +1561,155 @@ pub const GOVERNANCE_RECEIPTS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS gov
             acknowledgement TEXT\
         )";
 
-/// Idempotent schema migrations. Returns `true` only when every CREATE succeeded
-/// (ALTER errors are expected duplicate-column noise and do not count), so the
-/// caller retries on the next request after a transient D1 failure.
+/// How one `ALTER TABLE ... ADD COLUMN` of the schema pass ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddColumnOutcome {
+    /// The column was added.
+    Added,
+    /// The column was already there: SQLite's `duplicate column name`, the
+    /// expected answer on every pass after the first.
+    AlreadyPresent,
+    /// The `ALTER` failed with another error, and a probe then found the column: another isolate
+    /// added it, or D1 words the duplicate-column error differently.
+    PresentByProbe,
+    /// The `ALTER` failed with an error that does not prove the column present: the caller
+    /// probes ([`confirm_column`]); unprobed, it fails the pass.
+    Unconfirmed,
+    /// The table is absent and the pass tolerates that for this statement
+    /// (only `event_tags`, which `ensure_schema` never creates).
+    TableAbsent,
+    /// The column could not be shown present (the probe failed too): the pass
+    /// must not record its stamp, and the gate retries it with backoff.
+    Failed,
+}
+
+/// The probe for the column an `ALTER TABLE <table> ADD COLUMN <column> ...` adds:
+/// `SELECT <column> FROM <table> LIMIT 0`, which prepares only when the column exists and
+/// reads no row. `None` for anything not of that shape (identifiers are bare words here).
+pub(crate) fn column_probe_sql(alter: &str) -> Option<String> {
+    let words: Vec<&str> = alter.split_whitespace().collect();
+    let ident =
+        |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    match words.as_slice() {
+        [alter_kw, table_kw, table, add_kw, column_kw, column, ..]
+            if alter_kw.eq_ignore_ascii_case("ALTER")
+                && table_kw.eq_ignore_ascii_case("TABLE")
+                && add_kw.eq_ignore_ascii_case("ADD")
+                && column_kw.eq_ignore_ascii_case("COLUMN")
+                && ident(table)
+                && ident(column) =>
+        {
+            Some(format!("SELECT {column} FROM {table} LIMIT 0"))
+        }
+        _ => None,
+    }
+}
+
+/// Decide an `ADD COLUMN` whose error did not prove the column present, by the probe's answer:
+/// the column is there ([`AddColumnOutcome::PresentByProbe`]) or the pass fails. A probe that
+/// fails for any reason counts as "not there", so a doubtful column never gets a stamp, except
+/// that a missing table is tolerated where the caller says so, as for the `ALTER` itself.
+pub(crate) fn confirm_column(
+    probe: Result<(), &str>,
+    table_may_be_absent: bool,
+) -> AddColumnOutcome {
+    match probe {
+        Ok(()) => AddColumnOutcome::PresentByProbe,
+        Err(e) if table_may_be_absent && e.contains("no such table") => {
+            AddColumnOutcome::TableAbsent
+        }
+        Err(_) => AddColumnOutcome::Failed,
+    }
+}
+
+/// Whether a D1/SQLite error message is the duplicate-column error.
+pub(crate) fn is_duplicate_column_error(message: &str) -> bool {
+    message.contains("duplicate column name")
+}
+
+/// Classify an `ADD COLUMN` result by its error message. Only `duplicate column name` proves
+/// the column present without a probe; any other error is [`AddColumnOutcome::Unconfirmed`]
+/// until [`confirm_column`] has the probe's answer.
+pub(crate) fn add_column_outcome(
+    result: Result<(), &str>,
+    table_may_be_absent: bool,
+) -> AddColumnOutcome {
+    match result {
+        Ok(()) => AddColumnOutcome::Added,
+        Err(e) if is_duplicate_column_error(e) => AddColumnOutcome::AlreadyPresent,
+        Err(e) if table_may_be_absent && e.contains("no such table") => {
+            AddColumnOutcome::TableAbsent
+        }
+        Err(_) => AddColumnOutcome::Unconfirmed,
+    }
+}
+
+impl AddColumnOutcome {
+    /// Whether this outcome leaves the pass incomplete.
+    pub(crate) fn fails_pass(self) -> bool {
+        matches!(
+            self,
+            AddColumnOutcome::Failed | AddColumnOutcome::Unconfirmed
+        )
+    }
+}
+
+/// Run `stmts` (each an `ADD COLUMN`) and return the ones whose column could not be shown
+/// present, each as `<statement>: <error>`. An error other than `duplicate column name` is
+/// followed by a probe for the column ([`column_probe_sql`]), as the auth worker's bootstrap
+/// does: a column that is there counts whatever the error said.
+async fn add_columns(db: &D1Database, stmts: &[&str], table_may_be_absent: bool) -> Vec<String> {
+    let mut failed = Vec::new();
+    for stmt in stmts {
+        let result = db
+            .prepare(*stmt)
+            .run()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let mut outcome = add_column_outcome(
+            result.as_ref().map(|_| ()).map_err(String::as_str),
+            table_may_be_absent,
+        );
+        if outcome == AddColumnOutcome::Unconfirmed {
+            outcome = match column_probe_sql(stmt) {
+                Some(probe) => {
+                    let answer = db
+                        .prepare(&probe)
+                        .all()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    confirm_column(
+                        answer.as_ref().map(|_| ()).map_err(String::as_str),
+                        table_may_be_absent,
+                    )
+                }
+                None => AddColumnOutcome::Failed,
+            };
+        }
+        if outcome.fails_pass() {
+            failed.push(format!("{stmt}: {}", result.err().unwrap_or_default()));
+        }
+    }
+    failed
+}
+
+/// Idempotent schema migrations. Returns the statements that failed in a way that counts against
+/// the pass (a CREATE, or an `ADD COLUMN` whose column the probe could not find); the caller
+/// records its stamp only when there are none, and otherwise retries with backoff.
 ///
-/// All statements use `IF NOT EXISTS` for tables or silently ignore errors
-/// for `ALTER TABLE ADD COLUMN` (D1/SQLite raises an error if the column
-/// already exists, which we swallow).
-async fn ensure_schema(env: &Env) -> bool {
-    let mut ok = true;
+/// Tables use `IF NOT EXISTS`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so an
+/// `ALTER TABLE ... ADD COLUMN` answers `duplicate column name` on every pass
+/// after the first: that one error means "already there" and is ignored
+/// ([`add_column_outcome`]). After any other ALTER error the column is probed
+/// ([`confirm_column`]): present counts as done, whatever the error said; absent
+/// (or a probe that fails) counts against the pass. Index, trigger and data statements still ignore their errors.
+async fn ensure_schema(env: &Env, flags: SchemaFlags) -> Vec<String> {
+    let mut failed: Vec<String> = Vec::new();
     let db = match env.d1("DB") {
         Ok(db) => db,
-        Err(_) => return false,
+        Err(e) => return vec![format!("DB binding: {e}")],
     };
 
     // --- Events table (migration 0009) ---
@@ -1218,12 +1718,10 @@ async fn ensure_schema(env: &Env) -> bool {
     // the older SETUP.md lacks `d_tag` and `received_at`; the ALTERs below add
     // them (errors on an existing column are ignored).
     if let Err(e) = db.prepare(EVENTS_CREATE_SQL).run().await {
-        console_error!("ensure_schema: events create failed: {e}");
-        ok = false;
+        failed.push(format!("events create failed: {e}"));
     }
     if let Err(e) = db.prepare(CHANNEL_CREATORS_CREATE_SQL).run().await {
-        console_error!("ensure_schema: channel_creators create failed: {e}");
-        ok = false;
+        failed.push(format!("channel_creators create failed: {e}"));
     }
     // NIP-09 tombstones, so a deleted event cannot be published again. The
     // one-time backfill from stored kind-5s runs at the end, once per database.
@@ -1236,86 +1734,42 @@ async fn ensure_schema(env: &Env) -> bool {
             console_error!("ensure_schema: {what} failed: {e}");
         }
     }
-    for stmt in [
-        "ALTER TABLE events ADD COLUMN d_tag TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE events ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0",
-    ] {
-        let _ = db.prepare(stmt).run().await;
-    }
+    failed.extend(add_columns(&db, ENSURE_EVENTS_ALTER_STMTS, false).await);
 
     // --- Whitelist table (ADR-2014 phase 1, migration 0008) ---
     // Must precede the ALTERs below: on a fresh D1 there is otherwise no table
     // for them to alter, and admission and every whitelist write fail.
     if let Err(e) = db.prepare(WHITELIST_CREATE_SQL).run().await {
-        console_error!("ensure_schema: whitelist create failed: {e}");
-        ok = false;
+        failed.push(format!("whitelist create failed: {e}"));
     }
 
-    // --- Web Push tables (ADR-2023, migration 0010) ---
-    // Only when the feature is on, so a default deploy pays nothing per request.
-    if push::enabled(env) {
-        for stmt in push::PUSH_SCHEMA_SQL {
-            if let Err(e) = db.prepare(stmt).run().await {
-                console_error!("ensure_schema: push table failed: {e}");
-                ok = false;
-            }
+    // --- Flag-gated feature tables ---
+    // Web Push (ADR-2023, migration 0010), recipient keys (Phase 2, migration
+    // 0012) and zone epoch keys (Phase 4b, migration 0014). Only when their
+    // flag is on, so a default deploy pays nothing; the flag set is part of
+    // the gate's stamp, so switching one on re-runs this pass.
+    for (what, sql) in flag_gated_schema(flags) {
+        if let Err(e) = db.prepare(sql).run().await {
+            failed.push(format!("{what} failed: {e}"));
         }
+    }
+    if flags.push {
         // A deployment that created the table before the DM budget columns.
-        for stmt in push::PUSH_ALTER_SQL {
-            let _ = db.prepare(stmt).run().await;
-        }
+        failed.extend(add_columns(&db, &push::PUSH_ALTER_SQL, false).await);
     }
-
-    // --- Recipient keys (Phase 2, migration 0012) ---
-    // Only when the feature is on, so a default deploy pays nothing per request.
-    let zone_groups_on = zone_groups::zone_groups_enabled_var(
-        env.var(zone_groups::ZONE_GROUPS_ENABLED_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    );
-    // ZONE_GROUPS_ENABLED also needs the table: it holds the `epoch` rows.
-    if zone_groups_on
-        || recipient_keys::recipient_keys_enabled_var(
-            env.var(recipient_keys::RECIPIENT_KEYS_ENABLED_VAR)
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-        )
-    {
-        for stmt in [
-            recipient_keys::RECIPIENT_KEYS_CREATE_SQL,
-            recipient_keys::RECIPIENT_KEYS_INDEX_SQL,
-        ] {
-            if let Err(e) = db.prepare(stmt).run().await {
-                console_error!("ensure_schema: recipient_keys create failed: {e}");
-                ok = false;
-            }
-        }
-        // Migration 0013: a database created before the `proof` column existed.
-        // A duplicate-column error is the expected outcome everywhere else and
-        // does not count against `ok`, like the other ALTERs in this function.
-        let _ = db
-            .prepare(recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL)
-            .run()
-            .await;
-    }
-
-    // --- Zone epoch keys (Phase 4b, migration 0014) ---
-    if zone_groups_on {
-        if let Err(e) = db
-            .prepare(zone_groups::ZONE_EPOCH_KEYS_CREATE_SQL)
-            .run()
-            .await
-        {
-            console_error!("ensure_schema: zone_epoch_keys create failed: {e}");
-            ok = false;
-        }
+    if flags.recipient_keys || flags.zone_groups {
+        // Migration 0013, which follows 0012 as in the files: it adds `proof` to
+        // the table just created, or to one created before the column existed.
+        // A duplicate-column error is the expected outcome everywhere else;
+        // a column the probe cannot find counts against the pass, so the stamp is not recorded
+        // without the column (`0012` no longer creates it).
+        failed
+            .extend(add_columns(&db, &[recipient_keys::RECIPIENT_KEYS_ADD_PROOF_SQL], false).await);
     }
 
     // --- Zone rotation tables (ADR-2040, migration 0018) ---
     // Created whatever ZONE_ROTATION_ENABLED says, so the flag can be turned on
-    // without a schema pass. A failure is logged and does NOT clear `ok`: like
+    // without a schema pass. A failure is logged and does NOT count against the pass: like
     // the tombstone tables above, these are additive, and failing the pass would
     // keep it re-running (and the fingerprint unrecorded) on every request.
     for failure in zone_rotation::ensure_tables(&db).await {
@@ -1334,8 +1788,7 @@ async fn ensure_schema(env: &Env) -> bool {
         ),
     ] {
         if let Err(e) = db.prepare(sql).run().await {
-            console_error!("ensure_schema: {name} create failed: {e}");
-            ok = false;
+            failed.push(format!("{name} create failed: {e}"));
         }
     }
 
@@ -1348,208 +1801,42 @@ async fn ensure_schema(env: &Env) -> bool {
         ("governance_receipts", GOVERNANCE_RECEIPTS_CREATE_SQL),
     ] {
         if let Err(e) = db.prepare(sql).run().await {
-            console_error!("ensure_schema: {name} create failed: {e}");
-            ok = false;
+            failed.push(format!("{name} create failed: {e}"));
         }
     }
 
-    // --- Whitelist columns (idempotent: errors ignored if column exists) ---
-    let alter_stmts = [
-        "ALTER TABLE whitelist ADD COLUMN is_admin INTEGER DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN trust_level INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN days_active INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN posts_read INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN posts_created INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN mod_actions_against INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN last_active_at INTEGER",
-        "ALTER TABLE whitelist ADD COLUMN trust_level_updated_at INTEGER",
-        "ALTER TABLE whitelist ADD COLUMN suspended_until INTEGER",
-        "ALTER TABLE whitelist ADD COLUMN silenced INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE whitelist ADD COLUMN user_notes TEXT",
-        // Read by admission (`expires_at IS NULL OR expires_at > now`) but, until
-        // ADR-2014 phase 1, created by no DDL in the repository.
-        "ALTER TABLE whitelist ADD COLUMN expires_at INTEGER",
-        // F6 (DDD §7a): supersession marker on the append-only decision trail.
-        // Idempotent for already-deployed DBs whose broker_decisions predates F6.
-        "ALTER TABLE broker_decisions ADD COLUMN superseded_by TEXT",
-        // ADR-2011 (migration 0006): the effective escalation boundary and the
-        // operator-declared triple it derives from, the calibration mark, the
-        // seeded-probe digest and the panel's ageing deadline. Mirrored here
-        // because THIS function is the live schema path — a deployed DB is
-        // provisioned from here, not from `wrangler d1 migrations apply`, so a
-        // column that exists only in migrations/ would never exist in
-        // production. SQLite has no `ADD COLUMN IF NOT EXISTS`; the error on a
-        // duplicate column is discarded below, which is how every ALTER above
-        // is already idempotent.
-        "ALTER TABLE broker_cases ADD COLUMN declared_tier TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN effective_tier TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN tp_verifiability TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN tp_reversibility TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN tp_stakes TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
-        "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
-        // ADR-2013 (migration 0007): the ontology proposal's own expiry, copied
-        // off the `PatchProposal` body at projection time so the expiry sweep
-        // is an indexed scan rather than a JSON parse per pending row.
-        "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
-        // FR4.1: provenance of an application-stage advance — who claimed it,
-        // when, and in whose words.
-        "ALTER TABLE governance_receipts ADD COLUMN applied_at INTEGER",
-        "ALTER TABLE governance_receipts ADD COLUMN applied_by TEXT",
-        "ALTER TABLE governance_receipts ADD COLUMN acknowledgement TEXT",
-    ];
-    for stmt in alter_stmts {
-        let _ = db.prepare(stmt).run().await;
-    }
+    // --- Columns added after the tables exist (a duplicate column is fine) ---
+    failed.extend(add_columns(&db, ENSURE_ALTER_STMTS, false).await);
 
     // --- New tables (idempotent via IF NOT EXISTS) ---
-    let create_stmts = [
-        "CREATE TABLE IF NOT EXISTS channel_zones (\
-            channel_id TEXT PRIMARY KEY, \
-            zone TEXT NOT NULL DEFAULT 'home', \
-            archived INTEGER NOT NULL DEFAULT 0\
-        )",
-        "CREATE TABLE IF NOT EXISTS admin_log (\
-            id INTEGER PRIMARY KEY AUTOINCREMENT, \
-            actor_pubkey TEXT NOT NULL, \
-            action TEXT NOT NULL, \
-            target_pubkey TEXT, \
-            target_id TEXT, \
-            previous_value TEXT, \
-            new_value TEXT, \
-            reason TEXT, \
-            created_at INTEGER NOT NULL\
-        )",
-        "CREATE TABLE IF NOT EXISTS settings (\
-            key TEXT PRIMARY KEY, \
-            value TEXT NOT NULL, \
-            type TEXT NOT NULL DEFAULT 'string', \
-            category TEXT NOT NULL DEFAULT 'general'\
-        )",
-        "CREATE TABLE IF NOT EXISTS reports (\
-            id INTEGER PRIMARY KEY AUTOINCREMENT, \
-            report_event_id TEXT NOT NULL UNIQUE, \
-            reporter_pubkey TEXT NOT NULL, \
-            reporter_trust_level INTEGER NOT NULL DEFAULT 0, \
-            reported_event_id TEXT NOT NULL, \
-            reported_pubkey TEXT NOT NULL, \
-            reason TEXT NOT NULL, \
-            reason_text TEXT, \
-            status TEXT NOT NULL DEFAULT 'pending', \
-            resolved_by TEXT, \
-            resolution TEXT, \
-            created_at INTEGER NOT NULL, \
-            resolved_at INTEGER\
-        )",
-        "CREATE TABLE IF NOT EXISTS hidden_events (\
-            event_id TEXT PRIMARY KEY, \
-            hidden_by TEXT NOT NULL, \
-            reason TEXT, \
-            created_at INTEGER NOT NULL\
-        )",
-        // WI-2: mirror of auth-worker's moderation_actions. Populated when
-        // kind-30910/30911 Nostr events signed by an admin are saved here.
-        // Consumed by the relay's ingress gate to block muted/banned authors.
-        "CREATE TABLE IF NOT EXISTS moderation_actions (\
-            id TEXT PRIMARY KEY, \
-            action TEXT NOT NULL, \
-            target_pubkey TEXT NOT NULL, \
-            performed_by TEXT NOT NULL, \
-            reason TEXT, \
-            expires_at INTEGER, \
-            event_id TEXT NOT NULL, \
-            created_at INTEGER NOT NULL\
-        )",
-        // Sprint v10: projection of the most-recent kind-0 per pubkey, with
-        // the JSON content fields parsed into typed columns. Maintained by
-        // the kind-0 ingest hook in `relay_do::storage::save_event`.
-        "CREATE TABLE IF NOT EXISTS profiles (\
-            pubkey TEXT PRIMARY KEY NOT NULL, \
-            name TEXT, \
-            display_name TEXT, \
-            picture TEXT, \
-            banner TEXT, \
-            about TEXT, \
-            nip05 TEXT, \
-            lud16 TEXT, \
-            last_kind0_at INTEGER NOT NULL, \
-            raw_event TEXT NOT NULL\
-        )",
-        // Agent Control Surface Protocol: registry of agents allowed to publish
-        // governance events (kinds 31400-31405).
-        "CREATE TABLE IF NOT EXISTS agent_registry (\
-            pubkey TEXT PRIMARY KEY NOT NULL, \
-            name TEXT NOT NULL, \
-            description TEXT NOT NULL DEFAULT '', \
-            registered_by TEXT NOT NULL, \
-            registered_at INTEGER NOT NULL, \
-            rate_limit_per_min INTEGER NOT NULL DEFAULT 60, \
-            active INTEGER NOT NULL DEFAULT 1\
-        )",
-        "CREATE TABLE IF NOT EXISTS broker_roles (\
-            pubkey TEXT NOT NULL, \
-            role TEXT NOT NULL, \
-            granted_by TEXT NOT NULL, \
-            granted_at INTEGER NOT NULL, \
-            PRIMARY KEY (pubkey, role)\
-        )",
-        // Task #7: pubkey alias map (old_pubkey -> new_pubkey). Nostr events are
-        // bound to the signing key and can never be re-signed, so identity
-        // inheritance is modelled as an alias: a newly-joining `new_pubkey` is
-        // linked to a prior `old_pubkey` so the DISPLAY layer attributes the new
-        // key's posts under the prior handle and cohorts can be inherited.
-        // `old_pubkey` is the PK: a replaced key has exactly one successor, a
-        // successor may replace several keys (see PUBKEY_ALIASES_UPGRADE_STMTS
-        // for deployments created with the earlier new_pubkey PK).
-        "CREATE TABLE IF NOT EXISTS pubkey_aliases (\
-            old_pubkey TEXT PRIMARY KEY NOT NULL CHECK (old_pubkey = lower(old_pubkey)), \
-            new_pubkey TEXT NOT NULL CHECK (new_pubkey = lower(new_pubkey)), \
-            created_by TEXT NOT NULL, \
-            created_at INTEGER NOT NULL, \
-            reason TEXT\
-        )",
-        // FR4.3 / FR4.5 (migration 0006): `escalated-on-age` and `expired` are
-        // receipts about a CASE, not about a signed decision event, so they
-        // cannot live in `governance_receipts` — every row there is keyed by a
-        // full 64-hex signed event id. The (case_id, stage) primary key is what
-        // makes the ageing cron idempotent: "exactly once per case" is a
-        // constraint, not a code path that has to remember.
-        "CREATE TABLE IF NOT EXISTS case_side_receipts (\
-            case_id TEXT NOT NULL, \
-            stage TEXT NOT NULL, \
-            recorded_at INTEGER NOT NULL, \
-            detail TEXT, \
-            PRIMARY KEY (case_id, stage)\
-        )",
-        // FR6.2 (migration 0006): an admin's Delegate{to} projects one row
-        // here and the 31403 admission gate consults it. A `reviewer`-role
-        // pubkey is otherwise read-only; a row here admits it for EXACTLY the
-        // named case, and `delegated_by` keeps the delegation attributable to
-        // the admin who granted it.
-        "CREATE TABLE IF NOT EXISTS case_delegations (\
-            case_id TEXT NOT NULL, \
-            delegate_pubkey TEXT NOT NULL, \
-            delegated_by TEXT NOT NULL, \
-            decision_id TEXT, \
-            delegated_at INTEGER NOT NULL, \
-            PRIMARY KEY (case_id, delegate_pubkey)\
-        )",
-    ];
-    for stmt in create_stmts {
+    for &stmt in ENSURE_CREATE_STMTS {
         if let Err(e) = db.prepare(stmt).run().await {
-            console_error!("ensure_schema: create failed: {e}");
-            ok = false;
+            failed.push(format!("{}: {e}", statement_label(stmt)));
         }
     }
+
+    // --- ADR-2024 panel binding column (migration 0019; a duplicate column is
+    // fine, any other failure counts against the pass). Read only to compute the bound boundary, which `warn` logs. After
+    // `create_stmts`, which creates `agent_registry`: on a database without the
+    // table the ALTER used to run first, fail, and be ignored, and the pass then
+    // recorded its stamp, so the column was never added.
+    failed.extend(add_columns(&db, &[relay_do::AGENT_PANEL_ADDRESS_ALTER_SQL], false).await);
+
+    // --- ADR-2024 option 2: the per-agent case-id prefix (migration 0020;
+    // same rule). Read by the kind-31402 namespace gate, which
+    // `GOVERNANCE_CASE_NAMESPACE=warn` (default) only logs. After
+    // `create_stmts` for the same reason as the panel binding above.
+    failed.extend(add_columns(&db, &[relay_do::AGENT_CASE_PREFIX_ALTER_SQL], false).await);
 
     // DDD §6 invariant 7 — probe blinding, and the tag writer that keeps
     // `event_tags.created_at` for paged reads. Ordered, so run as its own
     // sequence rather than folded into the unordered `create_stmts` above, and
     // as one batch so the writer swap is atomic. Should the batch fail (no
     // `event_tags` yet on a database built without migrations), the statements
-    // run one by one with errors ignored, as they always did.
-    let _ = db.prepare(EVENT_TAGS_TIME_COLUMN_SQL).run().await;
+    // run one by one with errors ignored, as they always did. The column
+    // itself follows the ALTER rule, except that a missing `event_tags` is
+    // tolerated (this pass never creates it; migration 0004 does).
+    failed.extend(add_columns(&db, &[EVENT_TAGS_TIME_COLUMN_SQL], true).await);
     let blind: Vec<D1PreparedStatement> =
         PROBE_BLIND_STMTS.iter().map(|s| db.prepare(*s)).collect();
     if let Err(e) = db.batch(blind).await {
@@ -1587,56 +1874,261 @@ async fn ensure_schema(env: &Env) -> bool {
     }
 
     // --- Indexes (idempotent via IF NOT EXISTS) ---
-    let index_stmts = [
-        "CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status)",
-        "CREATE INDEX IF NOT EXISTS idx_reports_reported_event ON reports(reported_event_id)",
-        "CREATE INDEX IF NOT EXISTS idx_reports_reported_pubkey ON reports(reported_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_action ON admin_log(action)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_actor ON admin_log(actor_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_target ON admin_log(target_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_admin_log_created ON admin_log(created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_mod_actions_target ON moderation_actions(target_pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_mod_actions_active ON moderation_actions(action, expires_at)",
-        // NIP-59 (Sealed DMs, kind-1059): index on kind for efficient recipient delivery.
-        // p-tag recipient filtering is applied via the tags LIKE pattern at query time;
-        // this index narrows the scan to kind-1059 rows first.
-        "CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind)",
-        "CREATE INDEX IF NOT EXISTS idx_events_pubkey ON events(pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_events_replaceable ON events(kind, pubkey, d_tag)",
-        // Sprint v10: profiles indexes for batch lookup and prefix typeahead.
-        "CREATE INDEX IF NOT EXISTS idx_profiles_name ON profiles(name)",
-        "CREATE INDEX IF NOT EXISTS idx_profiles_display_name ON profiles(display_name)",
-        "CREATE INDEX IF NOT EXISTS idx_profiles_last_kind0 ON profiles(last_kind0_at DESC)",
-        // Agent Control Surface Protocol indexes.
-        "CREATE INDEX IF NOT EXISTS idx_agent_registry_active ON agent_registry(active)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_state ON broker_cases(state)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_category ON broker_cases(category)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_assigned ON broker_cases(assigned_to)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_decisions_case ON broker_decisions(case_id)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_roles_pubkey ON broker_roles(pubkey)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_case ON governance_receipts(case_id)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_stage ON governance_receipts(stage)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_request ON governance_receipts(request_event_id)",
-        "CREATE INDEX IF NOT EXISTS idx_governance_receipts_signer ON governance_receipts(signer_pubkey)",
-        // Task #7: a successor's predecessors (old_pubkey is the PK).
-        "CREATE INDEX IF NOT EXISTS idx_pubkey_aliases_new ON pubkey_aliases(new_pubkey)",
-        // ADR-2011 (migration 0006). `idx_broker_cases_pending_age` serves the
-        // ageing sweep's state filter; the sweep orders by a computed deadline
-        // expression, which SQLite cannot index, so this narrows rather than
-        // satisfies the ORDER BY.
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_effective_tier ON broker_cases(effective_tier)",
-        "CREATE INDEX IF NOT EXISTS idx_broker_cases_pending_age ON broker_cases(state, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_case_side_receipts_stage ON case_side_receipts(stage)",
-        "CREATE INDEX IF NOT EXISTS idx_case_delegations_delegate ON case_delegations(delegate_pubkey)",
-    ];
-    for stmt in index_stmts {
+    for &stmt in ENSURE_INDEX_STMTS {
         let _ = db.prepare(stmt).run().await;
     }
     backfill_tombstones_once(&db).await;
     rekey_plain_addresses_once(&db).await;
-    ok
+    // Fill `broker_decisions.signed_event` for rows written before
+    // migration 0021, from the envelopes still stored (verified; bounded and
+    // resumable; the cron continues it until done).
+    signed_event_backfill::backfill_signed_events_once(&db).await;
+    failed
 }
+
+/// The columns a table created from the older SETUP.md lacks on `events`; a duplicate-column
+/// error is ignored.
+pub(crate) const ENSURE_EVENTS_ALTER_STMTS: &[&str] = &[
+    "ALTER TABLE events ADD COLUMN d_tag TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE events ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0",
+];
+
+/// The `ALTER TABLE ... ADD COLUMN` statements `ensure_schema` runs after the tables exist.
+/// A duplicate-column error is the expected outcome on a database that has them, and is ignored.
+pub(crate) const ENSURE_ALTER_STMTS: &[&str] = &[
+    "ALTER TABLE whitelist ADD COLUMN is_admin INTEGER DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN trust_level INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN days_active INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN posts_read INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN posts_created INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN mod_actions_against INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN last_active_at INTEGER",
+    "ALTER TABLE whitelist ADD COLUMN trust_level_updated_at INTEGER",
+    "ALTER TABLE whitelist ADD COLUMN suspended_until INTEGER",
+    "ALTER TABLE whitelist ADD COLUMN silenced INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE whitelist ADD COLUMN user_notes TEXT",
+    // Read by admission (`expires_at IS NULL OR expires_at > now`) but, until
+    // ADR-2014 phase 1, created by no DDL in the repository.
+    "ALTER TABLE whitelist ADD COLUMN expires_at INTEGER",
+    // F6 (DDD §7a): supersession marker on the append-only decision trail.
+    // Idempotent for already-deployed DBs whose broker_decisions predates F6.
+    "ALTER TABLE broker_decisions ADD COLUMN superseded_by TEXT",
+    // KF-44 follow-up (migration 0021): the full signed 31403 a decision row
+    // was projected from, so every link of a chain stays verifiable after a
+    // signer's newer 31403 on the case replaces the older envelope. NULL on
+    // rows written before it.
+    "ALTER TABLE broker_decisions ADD COLUMN signed_event TEXT",
+    // ADR-2011 (migration 0006): the effective escalation boundary and the
+    // operator-declared triple it derives from, the calibration mark, the
+    // seeded-probe digest and the panel's ageing deadline. Mirrored here
+    // because THIS function is the live schema path — a deployed DB is
+    // provisioned from here, not from `wrangler d1 migrations apply`, so a
+    // column that exists only in migrations/ would never exist in
+    // production. SQLite has no `ADD COLUMN IF NOT EXISTS`; the error on a
+    // duplicate column is discarded below, which is how every ALTER above
+    // is already idempotent.
+    "ALTER TABLE broker_cases ADD COLUMN declared_tier TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN effective_tier TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN tp_verifiability TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN tp_reversibility TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN tp_stakes TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
+    "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
+    // ADR-2013 (migration 0007): the ontology proposal's own expiry, copied
+    // off the `PatchProposal` body at projection time so the expiry sweep
+    // is an indexed scan rather than a JSON parse per pending row.
+    "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
+    // FR4.1: provenance of an application-stage advance — who claimed it,
+    // when, and in whose words.
+    "ALTER TABLE governance_receipts ADD COLUMN applied_at INTEGER",
+    "ALTER TABLE governance_receipts ADD COLUMN applied_by TEXT",
+    "ALTER TABLE governance_receipts ADD COLUMN acknowledgement TEXT",
+];
+
+/// The unordered `CREATE TABLE IF NOT EXISTS` statements `ensure_schema` runs; a failure counts
+/// against the pass.
+pub(crate) const ENSURE_CREATE_STMTS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS channel_zones (\
+        channel_id TEXT PRIMARY KEY, \
+        zone TEXT NOT NULL DEFAULT 'home', \
+        archived INTEGER NOT NULL DEFAULT 0\
+    )",
+    "CREATE TABLE IF NOT EXISTS admin_log (\
+        id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        actor_pubkey TEXT NOT NULL, \
+        action TEXT NOT NULL, \
+        target_pubkey TEXT, \
+        target_id TEXT, \
+        previous_value TEXT, \
+        new_value TEXT, \
+        reason TEXT, \
+        created_at INTEGER NOT NULL\
+    )",
+    "CREATE TABLE IF NOT EXISTS settings (\
+        key TEXT PRIMARY KEY, \
+        value TEXT NOT NULL, \
+        type TEXT NOT NULL DEFAULT 'string', \
+        category TEXT NOT NULL DEFAULT 'general'\
+    )",
+    "CREATE TABLE IF NOT EXISTS reports (\
+        id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        report_event_id TEXT NOT NULL UNIQUE, \
+        reporter_pubkey TEXT NOT NULL, \
+        reporter_trust_level INTEGER NOT NULL DEFAULT 0, \
+        reported_event_id TEXT NOT NULL, \
+        reported_pubkey TEXT NOT NULL, \
+        reason TEXT NOT NULL, \
+        reason_text TEXT, \
+        status TEXT NOT NULL DEFAULT 'pending', \
+        resolved_by TEXT, \
+        resolution TEXT, \
+        created_at INTEGER NOT NULL, \
+        resolved_at INTEGER\
+    )",
+    "CREATE TABLE IF NOT EXISTS hidden_events (\
+        event_id TEXT PRIMARY KEY, \
+        hidden_by TEXT NOT NULL, \
+        reason TEXT, \
+        created_at INTEGER NOT NULL\
+    )",
+    // WI-2: mirror of auth-worker's moderation_actions. Populated when
+    // kind-30910/30911 Nostr events signed by an admin are saved here.
+    // Consumed by the relay's ingress gate to block muted/banned authors.
+    "CREATE TABLE IF NOT EXISTS moderation_actions (\
+        id TEXT PRIMARY KEY, \
+        action TEXT NOT NULL, \
+        target_pubkey TEXT NOT NULL, \
+        performed_by TEXT NOT NULL, \
+        reason TEXT, \
+        expires_at INTEGER, \
+        event_id TEXT NOT NULL, \
+        created_at INTEGER NOT NULL\
+    )",
+    // Sprint v10: projection of the most-recent kind-0 per pubkey, with
+    // the JSON content fields parsed into typed columns. Maintained by
+    // the kind-0 ingest hook in `relay_do::storage::save_event`.
+    "CREATE TABLE IF NOT EXISTS profiles (\
+        pubkey TEXT PRIMARY KEY NOT NULL, \
+        name TEXT, \
+        display_name TEXT, \
+        picture TEXT, \
+        banner TEXT, \
+        about TEXT, \
+        nip05 TEXT, \
+        lud16 TEXT, \
+        last_kind0_at INTEGER NOT NULL, \
+        raw_event TEXT NOT NULL\
+    )",
+    // Agent Control Surface Protocol: registry of agents allowed to publish
+    // governance events (kinds 31400-31405).
+    "CREATE TABLE IF NOT EXISTS agent_registry (\
+        pubkey TEXT PRIMARY KEY NOT NULL, \
+        name TEXT NOT NULL, \
+        description TEXT NOT NULL DEFAULT '', \
+        registered_by TEXT NOT NULL, \
+        registered_at INTEGER NOT NULL, \
+        rate_limit_per_min INTEGER NOT NULL DEFAULT 60, \
+        active INTEGER NOT NULL DEFAULT 1\
+    )",
+    "CREATE TABLE IF NOT EXISTS broker_roles (\
+        pubkey TEXT NOT NULL, \
+        role TEXT NOT NULL, \
+        granted_by TEXT NOT NULL, \
+        granted_at INTEGER NOT NULL, \
+        PRIMARY KEY (pubkey, role)\
+    )",
+    // Task #7: pubkey alias map (old_pubkey -> new_pubkey). Nostr events are
+    // bound to the signing key and can never be re-signed, so identity
+    // inheritance is modelled as an alias: a newly-joining `new_pubkey` is
+    // linked to a prior `old_pubkey` so the DISPLAY layer attributes the new
+    // key's posts under the prior handle and cohorts can be inherited.
+    // `old_pubkey` is the PK: a replaced key has exactly one successor, a
+    // successor may replace several keys (see PUBKEY_ALIASES_UPGRADE_STMTS
+    // for deployments created with the earlier new_pubkey PK).
+    "CREATE TABLE IF NOT EXISTS pubkey_aliases (\
+        old_pubkey TEXT PRIMARY KEY NOT NULL CHECK (old_pubkey = lower(old_pubkey)), \
+        new_pubkey TEXT NOT NULL CHECK (new_pubkey = lower(new_pubkey)), \
+        created_by TEXT NOT NULL, \
+        created_at INTEGER NOT NULL, \
+        reason TEXT\
+    )",
+    // FR4.3 / FR4.5 (migration 0006): `escalated-on-age` and `expired` are
+    // receipts about a CASE, not about a signed decision event, so they
+    // cannot live in `governance_receipts` — every row there is keyed by a
+    // full 64-hex signed event id. The (case_id, stage) primary key is what
+    // makes the ageing cron idempotent: "exactly once per case" is a
+    // constraint, not a code path that has to remember.
+    "CREATE TABLE IF NOT EXISTS case_side_receipts (\
+        case_id TEXT NOT NULL, \
+        stage TEXT NOT NULL, \
+        recorded_at INTEGER NOT NULL, \
+        detail TEXT, \
+        PRIMARY KEY (case_id, stage)\
+    )",
+    // FR6.2 (migration 0006): an admin's Delegate{to} projects one row
+    // here and the 31403 admission gate consults it. A `reviewer`-role
+    // pubkey is otherwise read-only; a row here admits it for EXACTLY the
+    // named case, and `delegated_by` keeps the delegation attributable to
+    // the admin who granted it.
+    "CREATE TABLE IF NOT EXISTS case_delegations (\
+        case_id TEXT NOT NULL, \
+        delegate_pubkey TEXT NOT NULL, \
+        delegated_by TEXT NOT NULL, \
+        decision_id TEXT, \
+        delegated_at INTEGER NOT NULL, \
+        PRIMARY KEY (case_id, delegate_pubkey)\
+    )",
+];
+
+/// The `CREATE INDEX IF NOT EXISTS` statements `ensure_schema` runs last; errors are ignored.
+pub(crate) const ENSURE_INDEX_STMTS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status)",
+    "CREATE INDEX IF NOT EXISTS idx_reports_reported_event ON reports(reported_event_id)",
+    "CREATE INDEX IF NOT EXISTS idx_reports_reported_pubkey ON reports(reported_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_action ON admin_log(action)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_actor ON admin_log(actor_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_target ON admin_log(target_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_admin_log_created ON admin_log(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mod_actions_target ON moderation_actions(target_pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_mod_actions_active ON moderation_actions(action, expires_at)",
+    // NIP-59 (Sealed DMs, kind-1059): index on kind for efficient recipient delivery.
+    // p-tag recipient filtering is applied via the tags LIKE pattern at query time;
+    // this index narrows the scan to kind-1059 rows first.
+    "CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind)",
+    "CREATE INDEX IF NOT EXISTS idx_events_pubkey ON events(pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_events_replaceable ON events(kind, pubkey, d_tag)",
+    // Sprint v10: profiles indexes for batch lookup and prefix typeahead.
+    "CREATE INDEX IF NOT EXISTS idx_profiles_name ON profiles(name)",
+    "CREATE INDEX IF NOT EXISTS idx_profiles_display_name ON profiles(display_name)",
+    "CREATE INDEX IF NOT EXISTS idx_profiles_last_kind0 ON profiles(last_kind0_at DESC)",
+    // Agent Control Surface Protocol indexes.
+    "CREATE INDEX IF NOT EXISTS idx_agent_registry_active ON agent_registry(active)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_state ON broker_cases(state)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_category ON broker_cases(category)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_assigned ON broker_cases(assigned_to)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_decisions_case ON broker_decisions(case_id)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_roles_pubkey ON broker_roles(pubkey)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_case ON governance_receipts(case_id)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_stage ON governance_receipts(stage)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_request ON governance_receipts(request_event_id)",
+    "CREATE INDEX IF NOT EXISTS idx_governance_receipts_signer ON governance_receipts(signer_pubkey)",
+    // Task #7: a successor's predecessors (old_pubkey is the PK).
+    "CREATE INDEX IF NOT EXISTS idx_pubkey_aliases_new ON pubkey_aliases(new_pubkey)",
+    // ADR-2011 (migration 0006). `idx_broker_cases_pending_age` serves the
+    // ageing sweep's state filter; the sweep orders by a computed deadline
+    // expression, which SQLite cannot index, so this narrows rather than
+    // satisfies the ORDER BY.
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_effective_tier ON broker_cases(effective_tier)",
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_pending_age ON broker_cases(state, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_case_side_receipts_stage ON case_side_receipts(stage)",
+    "CREATE INDEX IF NOT EXISTS idx_case_delegations_delegate ON case_delegations(delegate_pubkey)",
+    // ADR-2013 (migration 0007): the expiry sweep's access path. The file creates it and
+    // `ensure_schema` did not, so a database the worker provisioned lacked it.
+    "CREATE INDEX IF NOT EXISTS idx_broker_cases_stale_after \
+     ON broker_cases(stale_after) WHERE stale_after IS NOT NULL",
+];
 
 /// Whether the one-off `settings` marker `key` is already set. A failed read
 /// answers `true`, so a migration is skipped rather than run blind.
@@ -1806,6 +2298,28 @@ pub(crate) async fn tombstone_before_delete(
     all_ran
 }
 
+/// Ask the relay's Durable Object to run one envelope repair.
+async fn repair_envelopes_via_relay(env: &Env) -> Result<()> {
+    let stub = env.durable_object("RELAY")?.get_by_name("main")?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    let req = Request::new_with_init(
+        &format!(
+            "https://relay.internal{}",
+            relay_do::envelope_repair::REPAIR_PATH
+        ),
+        &init,
+    )?;
+    let resp = stub.fetch_with_request(req).await?;
+    if resp.status_code() >= 400 {
+        return Err(Error::RustError(format!(
+            "envelope repair answered {}",
+            resp.status_code()
+        )));
+    }
+    Ok(())
+}
+
 /// Check whether the request's Accept header includes `application/nostr+json`.
 fn accepts_nostr_json(req: &Request) -> bool {
     req.headers()
@@ -1890,6 +2404,19 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         Err(e) => console_error!("retention sweep failed: {e}"),
     }
 
+    // Continue the one-time `signed_event` backfill until it is done
+    // (a no-op read of one `settings` row afterwards), before the repair,
+    // which restores only rows that keep a signed event.
+    signed_event_backfill::backfill_signed_events_once(&db).await;
+
+    // A decision in force whose envelope is not stored is restored from
+    // its decision row and broadcast, inside the Durable Object so that
+    // connected subscribers receive it. Bounded per tick; a failure is logged.
+    match repair_envelopes_via_relay(&env).await {
+        Ok(()) => {}
+        Err(e) => console_error!("envelope repair request failed: {e}"),
+    }
+
     // FR4.3: a case nobody got to must age visibly rather than sit quietly
     // pending. One `escalated-on-age` receipt per case, ever — the idempotency
     // is the `(case_id, stage)` primary key, not this tick's memory.
@@ -1937,6 +2464,9 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 }
 
 #[cfg(test)]
+mod schema_replay_tests;
+
+#[cfg(test)]
 mod cors_tests {
     #[test]
     fn cors_allows_every_configured_origin_not_just_the_first() {
@@ -1967,18 +2497,79 @@ mod cors_tests {
 
 #[cfg(test)]
 mod schema_order_tests {
-    use super::{BROKER_CASES_CREATE_SQL, GOVERNANCE_RECEIPTS_CREATE_SQL, SCHEMA_READY};
+    use super::{BROKER_CASES_CREATE_SQL, GOVERNANCE_RECEIPTS_CREATE_SQL, SCHEMA_GATE};
 
     #[test]
     fn the_schema_pass_runs_only_for_a_new_fingerprint() {
-        use super::{schema_is_current, SCHEMA_FINGERPRINT};
+        use super::{schema_is_current, schema_stamp, SchemaFlags, SCHEMA_FINGERPRINT};
         assert_eq!(SCHEMA_FINGERPRINT.len(), 16);
         assert!(SCHEMA_FINGERPRINT.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(schema_is_current(Some(SCHEMA_FINGERPRINT)));
-        // Fresh database, unreadable settings, or an older build: run the pass.
-        assert!(!schema_is_current(None));
-        assert!(!schema_is_current(Some("0000000000000000")));
-        assert!(!schema_is_current(Some("")));
+        let stamp = schema_stamp(SCHEMA_FINGERPRINT, SchemaFlags::default());
+        assert!(schema_is_current(Some(&stamp), &stamp));
+        // Fresh database, unreadable settings, an older build, or a stamp
+        // written before the flag set was part of it: run the pass.
+        assert!(!schema_is_current(None, &stamp));
+        assert!(!schema_is_current(Some("0000000000000000"), &stamp));
+        assert!(!schema_is_current(Some(SCHEMA_FINGERPRINT), &stamp));
+        assert!(!schema_is_current(Some(""), &stamp));
+    }
+
+    /// A flag switched on at deploy time with the code unchanged must still
+    /// get its tables: the stamp the gate compares carries the flag set.
+    #[test]
+    fn a_flag_newly_on_reruns_the_schema_pass_and_creates_its_tables() {
+        use super::{flag_gated_schema, schema_stamp, SchemaFlags, SCHEMA_FINGERPRINT};
+        let off = SchemaFlags::default();
+        let stored = schema_stamp(SCHEMA_FINGERPRINT, off);
+        assert_eq!(stored, schema_stamp(SCHEMA_FINGERPRINT, off));
+
+        let table_exists = |c: &rusqlite::Connection, name: &str| -> bool {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        };
+
+        for (flags, tables) in [
+            (
+                SchemaFlags { push: true, ..off },
+                &["push_subscriptions", "push_prefs"][..],
+            ),
+            (
+                SchemaFlags {
+                    recipient_keys: true,
+                    ..off
+                },
+                &["recipient_keys"][..],
+            ),
+            (
+                SchemaFlags {
+                    zone_groups: true,
+                    ..off
+                },
+                &["recipient_keys", "zone_epoch_keys"][..],
+            ),
+        ] {
+            // Same build, flag newly on: the stored stamp no longer matches.
+            let expected = schema_stamp(SCHEMA_FINGERPRINT, flags);
+            assert_ne!(stored, expected, "{flags:?} would skip the schema pass");
+
+            // The pass then creates the flag's tables (and is idempotent).
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            for _ in 0..2 {
+                for (_, sql) in flag_gated_schema(flags) {
+                    conn.execute(sql, []).unwrap();
+                }
+            }
+            for t in tables {
+                assert!(table_exists(&conn, t), "{flags:?}: {t} missing");
+            }
+        }
+        // Nothing switched on: nothing flag-gated is created.
+        assert!(flag_gated_schema(off).is_empty());
     }
 
     #[test]
@@ -2013,14 +2604,14 @@ mod schema_order_tests {
 
     #[test]
     fn schema_guard_is_per_isolate_and_starts_unset() {
-        assert!(!SCHEMA_READY.with(|c| c.get()));
-        super::record_schema_pass(false);
+        assert!(!SCHEMA_GATE.with(|c| c.get().is_ready()));
+        super::record_schema_pass(false, 0.0);
         assert!(
-            !SCHEMA_READY.with(|c| c.get()),
+            !SCHEMA_GATE.with(|c| c.get().is_ready()),
             "a failed pass must be retried"
         );
-        super::record_schema_pass(true);
-        assert!(SCHEMA_READY.with(|c| c.get()));
+        super::record_schema_pass(true, 1.0);
+        assert!(SCHEMA_GATE.with(|c| c.get().is_ready()));
     }
 }
 
@@ -2307,6 +2898,16 @@ mod tombstone_tests {
         c.execute_batch(EVENTS_CREATE_SQL).unwrap();
         c.execute_batch(DELETED_EVENTS_CREATE_SQL).unwrap();
         c.execute_batch(DELETED_ADDRESSES_CREATE_SQL).unwrap();
+        // The author purge's tombstones leave governance evidence out, which
+        // reads the governance tables.
+        for ddl in [
+            BROKER_CASES_CREATE_SQL,
+            BROKER_DECISIONS_CREATE_SQL,
+            GOVERNANCE_RECEIPTS_CREATE_SQL,
+            relay_do::KANBAN_MOVE_APPROVALS_CREATE_SQL,
+        ] {
+            c.execute_batch(ddl).unwrap();
+        }
         c
     }
 
@@ -2754,7 +3355,7 @@ mod tombstone_tests {
         let c = db();
         let upper = ID1.replace('1', "F");
         let tags = format!(
-            r#"[["e","{ID1}"],["e","short"],["e","{upper}"],["k","1"],["a","30023:{A}:post"],["a","30023:{B}:theirs"],["a","1:{A}:"],["a","-1:{A}:"],["a","3x:{A}:"]]"#
+            r#"[["e","{ID1}"],["e","short"],["e","{upper}"],["k","1"],["a","30023:{A}:post"],["a","30023:{B}:theirs"],["a","1:{A}:"],["a","-1:{A}:"],["a","3x:{A}:"],["a","030023:{A}:zero"],["a","0:{A}:"]]"#
         );
         kind5(&c, &"5".repeat(64), A, 100, &tags);
         for _ in 0..2 {
@@ -2767,7 +3368,9 @@ mod tombstone_tests {
         assert_eq!(n, 1, "only the well-formed lowercase-hex e tag, once");
         assert!(deleted(&c, ID1, A, -1, "", 1));
         let addrs: Vec<(i64, String, String, i64)> = c
-            .prepare("SELECT kind, pubkey, d_tag, deleted_until FROM deleted_addresses")
+            .prepare(
+                "SELECT kind, pubkey, d_tag, deleted_until FROM deleted_addresses ORDER BY kind",
+            )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
@@ -2775,8 +3378,12 @@ mod tombstone_tests {
             .collect();
         assert_eq!(
             addrs,
-            vec![(30023, A.to_string(), "post".to_string(), 100)],
-            "own addressable refs only: not another author's, a regular kind, or a malformed kind"
+            vec![
+                (0, A.to_string(), String::new(), 100),
+                (30023, A.to_string(), "post".to_string(), 100)
+            ],
+            "own replaceable refs only: not another author's, a regular kind, a malformed \
+             kind, or a kind with a leading zero"
         );
     }
 }

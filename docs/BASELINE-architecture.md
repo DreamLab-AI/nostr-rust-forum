@@ -94,7 +94,11 @@ Pods are served by two tiers (legacy ADR-093, which superseded ADR-089):
 - **CF-Workers tier** (`nostr-bbs-pod-worker`) — pods as R2 prefixes; no
   filesystem, no `tokio::process`, no git. Non-git by design.
 - **agentbox native tier** — the git-capable pod, resolving the git-pods gap that
-  ADR-089 had deferred.
+  ADR-089 had deferred. (Note 2026-12-20: agentbox is retired and the agent runtime is
+  now Stratum; nothing in this repository builds or deploys this tier, so read it as
+  historical. The pod-worker's storage is as stated for the CF-Workers tier: R2 bucket
+  `nostr-bbs-pods` as `PODS`, KV `POD_META`, and D1 `REPLAY_DB` and `RELAY_DB`, per
+  `crates/nostr-bbs-pod-worker/wrangler.toml`.)
 
 ACL is Web Access Control absorbed over `solid_pod_rs::wac`
 (`crates/nostr-bbs-pod-worker/src/acl.rs:1`). The escalation guard
@@ -126,18 +130,62 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current in-tree version is **`1.0.0-beta.23`** (`crates/nostr-bbs-core/Cargo.toml:3`;
-workspace path deps are pinned to `1.0.0-beta.23` in `Cargo.toml:216-219`, re-derived 2026-12-19 at the 1.0.0-beta.23 release).
-`solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.24` with `default-features =
-false` and `features = ["core"]` (`Cargo.toml:188`); `Cargo.lock` still fixes what a
+current in-tree version is **`1.0.0-beta.24`**, prepared on 2026-12-20 and not yet published
+(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.24` in
+`Cargo.toml:220-223`). The latest published release is `1.0.0-beta.23` (2026-12-19).
+`solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.27` with `default-features =
+false` and `features = ["core"]` (`Cargo.toml:211`; `Cargo.lock` resolves `0.5.0-alpha.27`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
 
 > Note 2026-11-22: this paragraph previously said `solid-pod-rs` was an exact pin at
 > `=0.5.0-alpha.7`. The manifest moved to a caret range under estate register ER-35, an
-> owner decision of 2026-10-18 recorded in the comment at `Cargo.toml:184-187`, so that each
+> owner decision of 2026-10-18 recorded in the comment at `Cargo.toml:207-210`, so that each
 > `solid-pod-rs` security release no longer forces a `nostr-bbs-core` republish. No ledger
 > record in `docs/adr/` carries that decision; ADR-2007 still records the exact pin. See the
 > note under invariant 6.
+
+#### Exit criterion for 1.0 (owner decision, 2026-12-20)
+
+The published crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) leave the
+`1.0.0-beta` series for `1.0.0` only when all four of these hold at the commit to be released:
+
+1. **Governance contract v1 is frozen** (`contracts/governance/v1/`): no edit to `v1/` after the
+   freeze (a breaking change goes to a new `v2/`, as the contract's README already requires), and
+   each known consumer of the contract builds against it: Rust consumers through `nostr-bbs-core`,
+   any other through a verbatim copy of `v1/`. The consumers are those named in the contract's
+   README under "Who consumes it".
+2. **The sealed-original envelope is out of the public API.** Met from `1.0.0-beta.24`: it lives in
+   the private crate `nostr-bbs-sealed-original` (`publish = false`) and no published crate exports
+   it.
+3. **CI is green on `main`** (the `CI required` aggregate of `.github/workflows/ci.yml`, and the ADR
+   workflow) for the commit to be released.
+4. **No decision record older than 60 days is still `proposed`**: every record in `docs/adr/` whose
+   `date` is more than 60 days before the release has been accepted, rejected, superseded or
+   withdrawn under the status contract.
+
+Until then every release stays a `1.0.0-beta.N`.
+
+#### Release checklist: one version, one source (added 2026-12-21)
+
+A published crate's version names exactly the files crates.io holds for it. Two revisions of
+`nostr-bbs-config` carry `1.0.0-beta.23`: the published crate, packaged from `8cd57019`, and the
+source from `5dcdc6fd` on, which added `Stratum::session_targets` (`src/stratum.rs`, `src/schema.rs`,
+`src/client_env.rs`, `README.md` differ) without a version bump. A deployment that builds clients from
+the kit source and links the library from crates.io, as the DreamLab website does, then runs two
+different `nostr-bbs-config`s under one number. So, for every change to a published crate
+(`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`):
+
+1. If the crate's last version is already on crates.io, bump it in the same pull request as the change
+   (the next `1.0.0-beta.N`, moving the workspace path pins in `Cargo.toml` with it), even when the
+   release itself will come later.
+2. Before publishing, compare each crate's `cargo package --list` with what changed since its last
+   tag, so a new file is not left out of the package.
+3. After publishing, consumers that pin a kit commit move to a commit whose crate sources equal the
+   published crates. The website checks this itself: `scripts/check-kit-crate-parity.mjs`, run by its
+   `kit-pin-guard.yml` (website commit `d87e789b`, on its branch `fix/estate-audit-2026-12-20`), compares the published `.crate` files with the kit source at its `KIT_REF` by
+   file hash and fails on any difference (it reports crates.io being unreachable as skipped, not as a
+   pass). It is red today for `nostr-bbs-config` and turns green when `1.0.0-beta.24` (prepared in
+   `b50eb7a9`, unpublished) is published and the website's pins move to it.
 
 ### Client surfaces
 
@@ -194,10 +242,11 @@ bounds them (`nip_handlers.rs:71-77`).
   authority for on-`wasm32` Schnorr.
 - **Kit version drift.** The published-version narrative in legacy ADR-103 and the
   `Cargo.toml` comment ("published to crates.io as 1.0.0-beta.3") is stale — the
-  workspace is on `1.0.0-beta.19` (`crates/nostr-bbs-core/Cargo.toml:3`). Reconcile
+  workspace was on `1.0.0-beta.19` when this was written; it is now `1.0.0-beta.23` (`crates/nostr-bbs-core/Cargo.toml:3`). Reconcile
   the published/registry version before the next release.
   > Note 2026-11-23: the `Cargo.toml` comment no longer names 1.0.0-beta.3; it says core, config, mesh and
   > rate-limit are published together at 1.0.0-beta.20, which crates.io serves as their newest version.
+  > Note 2026-12-20: the comment (`Cargo.toml:214`) now says beta.23, matching the in-tree version.
 - **ADR-109 index/file disagreement.** `docs/adr/README.md:50` lists ADR-109 as
   "implementation pending" while the ADR file header states it shipped in
   `1.0.0-beta.5` (`docs/archive/adr/ADR-109-zone-bound-bbs-pwa-install.md:3`). The file is
@@ -248,6 +297,8 @@ bounds them (`nip_handlers.rs:71-77`).
    > caret requirement at `0.5.0-alpha.24`, changed under ER-35 (owner decision 2026-10-18,
    > `Cargo.toml:184-187`); `Cargo.lock` fixes the resolved version. The invariant and ADR-2007
    > need a ledger record of that decision before the text is changed.
+   > Note 2026-12-20: still not holding. `Cargo.toml:211` now declares a caret requirement at
+   > `0.5.0-alpha.27` (comment `Cargo.toml:207-210`), and `Cargo.lock` resolves `0.5.0-alpha.27`.
 7. **A member's kind-5 is accepted only when the relay can vouch for every `e` target**
    (`member_deletion_gate`); a target with no stored row never counts as the signer's own, and a
    sealed original is never a member's to delete (ADR-2033). Every client folds every `e` tag of a
@@ -309,7 +360,7 @@ The pay routes are live (`PAY_ENABLED = "true"` in production). `crates/nostr-bb
 
 ## Encrypted zones and sealed-original history — ADR-2016, ADR-2017
 
-[ADR-2016](adr/ADR-2016-end-to-end-encrypted-zones.md) encrypts new kind-42 posts in a zone with `encrypted = true` behind the exact-`"true"` `ENCRYPTION_ENABLED` gate: NIP-44 v2 to a per-epoch zone key, a `["zk", zone, epoch, pk]` tag, keys granted by NIP-59 gift wrap (rumor kind 21453) from an admin, and a relay write gate that refuses plaintext into such a channel (`relay_do/nip_handlers.rs:1485-1497`, checked at `3c48e26`). [ADR-2017](adr/ADR-2017-sealed-original-history-migration.md) migrates the plaintext history that predates the gate: each original is re-published by an admin as a kind-42 envelope carrying a `["sealed", inner_id, "1"]` tag whose ciphertext is the full original signed event (`nostr_bbs_core::sealed`), keeping its id, author and `created_at`; readers substitute the verified inner event. The relay exempts sealed kind-42 from the seven-day drift check (`MAX_TIMESTAMP_DRIFT`, `nip_handlers.rs:44`) and accepts them only from admins into encrypted zones. The plaintext is then removed through the silent `POST /api/admin/events/delete`, never kind-5, because the forum client tombstones kind-5 targets (`tombstones::fold_deletion`, `stores/tombstones.rs:164`) and those are the ids the envelopes restore; the purge records a relay-side tombstone that is never served to clients, and who may delete a migrated post is decided in the next section. `nostr-bbs-zone-migrate` drives the run; the operator procedure is [`security/encrypted-zone-history-migration.md`](security/encrypted-zone-history-migration.md).
+[ADR-2016](adr/ADR-2016-end-to-end-encrypted-zones.md) encrypts new kind-42 posts in a zone with `encrypted = true` behind the exact-`"true"` `ENCRYPTION_ENABLED` gate: NIP-44 v2 to a per-epoch zone key, a `["zk", zone, epoch, pk]` tag, keys granted by NIP-59 gift wrap (rumor kind 21453) from an admin, and a relay write gate that refuses plaintext into such a channel (`relay_do/nip_handlers.rs:1485-1497`, checked at `3c48e26`). [ADR-2017](adr/ADR-2017-sealed-original-history-migration.md) migrates the plaintext history that predates the gate: each original is re-published by an admin as a kind-42 envelope carrying a `["sealed", inner_id, "1"]` tag whose ciphertext is the full original signed event (`nostr_bbs_sealed_original`, a private workspace crate with `publish = false` since 2026-12-20; it was `nostr_bbs_core::sealed` before), keeping its id, author and `created_at`; readers substitute the verified inner event. The relay exempts sealed kind-42 from the seven-day drift check (`MAX_TIMESTAMP_DRIFT`, `nip_handlers.rs:44`) and accepts them only from admins into encrypted zones. The plaintext is then removed through the silent `POST /api/admin/events/delete`, never kind-5, because the forum client tombstones kind-5 targets (`tombstones::fold_deletion`, `stores/tombstones.rs:164`) and those are the ids the envelopes restore; the purge records a relay-side tombstone that is never served to clients, and who may delete a migrated post is decided in the next section. `nostr-bbs-zone-migrate` drives the run; the operator procedure is [`security/encrypted-zone-history-migration.md`](security/encrypted-zone-history-migration.md).
 
 ## Deletion: tombstones, the member gate, deleter-scoped client sync — ADR-2033
 
@@ -352,7 +403,7 @@ zone…", and once it stalls (20 s without progress, 120 s cap, `zone_crypto/gra
 > (off while `GRANT_SWEEP_ENABLED` is on). A wrap left to retry (unanswered admin check,
 > refused NIP-07 decrypt) now holds the backlog open, the 120 s cap runs from the last scope's delivery
 > (`grant_backlog.rs:49`), and wraps are unwrapped newest-queued first, four at a time (`zone_crypto/wrap_queue.rs`).
-> Open limits: KF-31 (the relay answers a failed query as empty) and KF-32 (the page bound).
+> Open limit: KF-32 (the page bound). KF-31 (the relay answering a failed query as empty) is fixed: a failed read now sends no EOSE (`relay_do/nip_handlers.rs:2398-2404`).
 
 > Note 2026-11-23: this paragraph used to end "Open gap: the decision does not wait for zone keys, so an encrypted zone can still
 > show 'Topic Not Found' briefly (KF-23)". Kit PR #98 (`fd31193`) closed that gap; KF-23 is closed with the operator's live check

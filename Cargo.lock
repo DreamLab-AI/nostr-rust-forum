@@ -3291,6 +3291,7 @@ dependencies = [
  "nostr-bbs-config",
  "nostr-bbs-core",
  "nostr-bbs-poker",
+ "nostr-bbs-sealed-original",
  "qrcode",
  "send_wrapper",
  "serde",
@@ -3346,6 +3347,7 @@ dependencies = [
  "nostr-bbs-config",
  "nostr-bbs-core",
  "nostr-bbs-poker",
+ "nostr-bbs-sealed-original",
  "nostr-bbs-sealed-search",
  "qrcode",
  "rqrr",
@@ -3376,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-config"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "proptest",
  "schemars",
@@ -3389,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-core"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "aes",
  "async-trait",
@@ -3455,6 +3457,7 @@ dependencies = [
  "nostr-bbs-client-core",
  "nostr-bbs-core",
  "nostr-bbs-poker",
+ "nostr-bbs-sealed-original",
  "nostr-bbs-sealed-search",
  "qrcode",
  "rqrr",
@@ -3509,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-mesh"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "async-trait",
  "hex",
@@ -3621,7 +3624,7 @@ dependencies = [
 
 [[package]]
 name = "nostr-bbs-rate-limit"
-version = "1.0.0-beta.23"
+version = "1.0.0-beta.24"
 dependencies = [
  "async-trait",
  "hex",
@@ -3649,6 +3652,7 @@ dependencies = [
  "nostr-bbs-jev",
  "nostr-bbs-mesh",
  "nostr-bbs-rate-limit",
+ "nostr-bbs-sealed-original",
  "p256",
  "rusqlite",
  "serde",
@@ -3656,6 +3660,19 @@ dependencies = [
  "sha2 0.10.9",
  "wasm-bindgen",
  "worker",
+]
+
+[[package]]
+name = "nostr-bbs-sealed-original"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "k256",
+ "nostr-bbs-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3704,6 +3721,7 @@ dependencies = [
  "hex",
  "k256",
  "nostr-bbs-core",
+ "nostr-bbs-sealed-original",
  "nostr-bbs-sealed-search",
  "nostr-bbs-zone-migrate",
  "reqwest",
@@ -3789,6 +3807,7 @@ dependencies = [
  "futures-util",
  "hex",
  "nostr-bbs-core",
+ "nostr-bbs-sealed-original",
  "rayon",
  "reqwest",
  "rusqlite",

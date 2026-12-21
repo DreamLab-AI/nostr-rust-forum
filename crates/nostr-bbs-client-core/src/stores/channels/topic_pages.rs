@@ -49,7 +49,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use nostr_bbs_core::{sealed, NostrEvent};
+use nostr_bbs_core::NostrEvent;
+use nostr_bbs_sealed_original as sealed;
 
 use super::{
     deletion_targets, insert_message, reply_topic, topic_key, ChannelStore, InsertedMessage,

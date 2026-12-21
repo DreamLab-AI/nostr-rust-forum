@@ -166,3 +166,7 @@ then the flag stays off and the squat is unreachable (the gate only runs with th
 
 Interim defence-in-depth shipped flagged-off: a per-event cap on honoured `zk` tags, and an
 admin reset path for `zone_epoch_keys`.
+
+## Owner ruling (2026-12-20)
+
+Upgrade phases 0 to 4 (merged into `main` at `a80c572`; deployment steps in `docs/runbooks/deploy-phase-0-4.md`) stay switched off by decision of the owner on 2026-12-20. The flags that carry them remain off in every template: `RECIPIENT_KEYS_ENABLED` (Phase 2 inbox keys and the Phase 3 NIP-17 overlay, ADR-2027) and `ZONE_GROUPS_ENABLED` (the Phase 4 NIP-171 zone key plane, ADR-2028), both `"false"` in the relay worker's `wrangler.toml` and `RECIPIENT_KEYS_ENABLED` also in the auth worker's. Applying migrations `0012` to `0014` to the live databases, and any deployment that switches a phase on, are not decided and await the owner. This note changes no status field.

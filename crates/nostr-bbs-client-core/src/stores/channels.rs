@@ -125,7 +125,7 @@ pub struct InsertedMessage {
     /// The event's `created_at`.
     pub created_at: u64,
     /// The topic root it replies to, lower-case
-    /// ([`nostr_bbs_core::sealed::reply_root_of`]); `None` for a topic root.
+    /// ([`nostr_bbs_sealed_original::reply_root_of`]); `None` for a topic root.
     pub reply_root: Option<String>,
     /// Whether it is an edit of another post (`["e", id, "", "edit"]`).
     pub edit: bool,
@@ -143,9 +143,9 @@ impl InsertedMessage {
             id: ev.id.clone(),
             pubkey: ev.pubkey.clone(),
             created_at: ev.created_at,
-            reply_root: nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase),
+            reply_root: nostr_bbs_sealed_original::reply_root_of(ev).map(str::to_lowercase),
             edit: crate::topics::thread::edit_target_of(ev).is_some(),
-            sealed_inner: nostr_bbs_core::sealed::parse_sealed(&ev.tags).map(|s| s.inner_id),
+            sealed_inner: nostr_bbs_sealed_original::parse_sealed(&ev.tags).map(|s| s.inner_id),
         }
     }
 }
@@ -1357,12 +1357,12 @@ impl ChannelStore {
             // (whose inner shape check 7 binds); an unsealed event must be
             // root-shaped itself, so a marker planted on a plaintext reply
             // never lists it as a topic.
-            let sealed = nostr_bbs_core::sealed::parse_sealed(&ev.tags).is_some();
+            let sealed = nostr_bbs_sealed_original::parse_sealed(&ev.tags).is_some();
             let marked = sealed
                 && ev.tags.iter().any(|t| {
-                    t.len() == 2 && t[0] == "t" && t[1] == nostr_bbs_core::sealed::TOPIC_MARKER
+                    t.len() == 2 && t[0] == "t" && t[1] == nostr_bbs_sealed_original::TOPIC_MARKER
                 });
-            let rooty = nostr_bbs_core::sealed::is_topic_root(&ev) || marked;
+            let rooty = nostr_bbs_sealed_original::is_topic_root(&ev) || marked;
             if cid == channel && rooty {
                 return Some((key.to_string(), ev));
             }
@@ -1426,7 +1426,7 @@ impl ChannelStore {
             &key,
             Filter {
                 kinds: Some(vec![42]),
-                t_tags: Some(vec![nostr_bbs_core::sealed::TOPIC_MARKER.to_string()]),
+                t_tags: Some(vec![nostr_bbs_sealed_original::TOPIC_MARKER.to_string()]),
                 e_tags: Some(vec![cid.to_string()]),
                 limit: Some(RELAY_FILTER_LIMIT),
                 ..Default::default()
@@ -1615,11 +1615,11 @@ impl ChannelStore {
         cid: &str,
         ev: &NostrEvent,
     ) {
-        let root = nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase);
+        let root = nostr_bbs_sealed_original::reply_root_of(ev).map(str::to_lowercase);
         // An edit is not activity (`classify_topics`, ADR-2038): it carries
         // its topic's `reply` tag, so a limit-1 answer can be one.
         let opened = crate::topics::thread::edit_target_of(ev).is_none()
-            && nostr_bbs_core::sealed::parse_sealed(&ev.tags).is_none()
+            && nostr_bbs_sealed_original::parse_sealed(&ev.tags).is_none()
             && ev.content != crate::zone_crypto::PLACEHOLDER_MISSING_KEY
             && ev.content != crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE;
         if let Some(root) = root.filter(|r| opened && wanted.get(r).is_some_and(|c| c == cid)) {
@@ -2971,7 +2971,7 @@ pub fn reply_topic(ev: &NostrEvent) -> Option<String> {
     if crate::topics::thread::edit_target_of(ev).is_some() {
         return None;
     }
-    nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase)
+    nostr_bbs_sealed_original::reply_root_of(ev).map(str::to_lowercase)
 }
 
 /// How many times one run asks for a channel's snapshot before giving up.

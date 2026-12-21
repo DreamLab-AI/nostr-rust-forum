@@ -38,10 +38,10 @@ sequenceDiagram
 
 | Worker | Bindings | Responsibilities |
 |--------|----------|-----------------|
-| `nostr-bbs-auth-worker` | D1, KV (SESSIONS, POD_META, ADMIN_KV), R2 | WebAuthn passkey registration and authentication, PRF-based Nostr key derivation, NIP-98 token issuance and verification, first-user-is-admin flow, governance REST API (agent registry, broker cases/decisions, role management), rate limiting |
-| `nostr-bbs-relay-worker` | D1, Durable Objects | NIP-01 WebSocket relay, event persistence, subscription management, hibernation-safe sessions, NIP-42 AUTH gate, whitelist/cohort enforcement, NIP-29 group access, Agent Control Surface event routing (kinds 31400-31405), agent registry gate, action request projection to broker_cases |
-| `nostr-bbs-pod-worker` | KV (POD_META), R2 | Solid pod CRUD, LDP container management, WAC access control, JSON Patch, conditional requests (ETag/If-Match), per-user quotas, WebID profiles, HTTP 402 micropayments |
-| `nostr-bbs-search-worker` | R2, KV (SEARCH_CONFIG) | Vector indexing in RVF binary format, in-memory cosine k-NN search, NIP-50 search protocol, rate limiting |
+| `nostr-bbs-auth-worker` | D1 (DB, RELAY_DB), KV (SESSIONS, POD_META, KV), R2 (PODS) | WebAuthn passkey registration and authentication, PRF-based Nostr key derivation, NIP-98 token issuance and verification, first-user-is-admin flow, governance REST API (agent registry, broker cases/decisions, role management), rate limiting |
+| `nostr-bbs-relay-worker` | D1, Durable Objects | NIP-01 WebSocket relay, event persistence, subscription management, hibernation-safe sessions, NIP-42 AUTH gate, whitelist/cohort enforcement, gating of NIP-29 admin kinds (no group semantics; NIP-29 is not advertised in NIP-11), Agent Control Surface event routing (kinds 31400-31405), agent registry gate, action request projection to broker_cases |
+| `nostr-bbs-pod-worker` | R2 (PODS), KV (POD_META), D1 (REPLAY_DB, RELAY_DB) | Solid pod CRUD, LDP container management, WAC access control, JSON Patch, conditional requests (ETag/If-Match), per-user quotas, WebID profiles, HTTP 402 micropayments |
+| `nostr-bbs-search-worker` | R2 (VECTORS), KV (SEARCH_CONFIG), D1 (REPLAY_DB), Workers AI (AI) | Admin-only vector indexing in the sharded RVF v2 format (1-bit codes with exact rescoring). `/search`, `/embed`, `/ingest` and `/admin/purge` all require a NIP-98 admin; there is no public search and no open `/embed`. Members search encrypted zones on their own device ([ADR-2047](adr/ADR-2047-sealed-per-zone-search-replaces-server-search-on-encrypted-zones.md)) |
 | `nostr-bbs-preview-worker` | KV (RATE_LIMIT) | URL metadata extraction, Open Graph and oEmbed parsing, SSRF protection (private IP rejection, redirect limits), response caching |
 
 ## Pod Storage
@@ -124,7 +124,7 @@ graph TD
     subgraph "Storage"
         D1A["D1: auth<br/>(webauthn_credentials,<br/>challenges,<br/>agent_registry,<br/>broker_cases,<br/>broker_decisions,<br/>broker_roles)"]
         D1R["D1: relay<br/>(events, whitelist,<br/>agent_registry,<br/>broker_cases,<br/>broker_decisions,<br/>broker_roles)"]
-        KV["KV: sessions,<br/>pod_meta, rate_limit,<br/>search_config,<br/>admin_kv"]
+        KV["KV: sessions,<br/>pod_meta, rate_limit,<br/>search_config"]
         R2P["R2: pods"]
         R2V["R2: vectors"]
         DO["Durable Objects:<br/>relay sessions"]
@@ -418,7 +418,7 @@ The governance dashboard at `/governance` uses these components:
 
 ### Governance REST API (auth-worker)
 
-Nine NIP-98-gated endpoints for programmatic access to governance data:
+Ten NIP-98-gated endpoints for programmatic access to governance data (the table omits the decisions, receipts and reviewers routes listed in the module header of `governance_api.rs`):
 
 | Method | Path | Gate | Purpose |
 |--------|------|------|---------|
@@ -426,6 +426,7 @@ Nine NIP-98-gated endpoints for programmatic access to governance data:
 | POST | `/api/governance/agents/provision` | admin | Atomic `whitelist` + `agent_registry` provisioning in one D1 `batch()` (ADR-097) |
 | POST | `/api/governance/agents/register` | admin | Register an agent pubkey |
 | POST | `/api/governance/agents/revoke` | admin | Deactivate an agent |
+| POST | `/api/governance/agents/case-prefix` | admin | Assign an agent its unique case-id prefix (`{pubkey, case_prefix}`; ADR-2024 option 2; `409` on overlap with another agent's) |
 | GET | `/api/governance/cases` | any authenticated | List broker cases (optional `?state=` filter) |
 | GET | `/api/governance/cases/:id` | any authenticated | Get a single broker case with details |
 | POST | `/api/governance/roles/grant` | admin | Grant a broker role to a pubkey |
@@ -485,9 +486,13 @@ retired; both forms remain reachable so migration is non-breaking.
 `nostr-bbs-core` exposes `derive_subkey(root: &SecretKey, tag: &str) ->
 Result<SecretKey, KeyError>` = HMAC-SHA-256(`root.secret_bytes_32`, utf8(`tag`))
 mapped through the validating secp256k1 scalar constructor, with a wasm bridge
-(`derive_subkey_js`). It is byte-for-byte identical to agentbox's JS mirror
-derivation, pinned by a known-answer vector (root `0x01`×32 + tag
-`agentbox-mirror-v1` → `2d07f2ce93d0361687fdd81d2690082b5d6c35b93e3ece2d44bcf115ef8f695d`).
+(`derive_subkey_js`). It is pinned by a known-answer vector (root `0x01`×32 + tag
+`agentbox-mirror-v1` → `2d07f2ce93d0361687fdd81d2690082b5d6c35b93e3ece2d44bcf115ef8f695d`;
+the tag is a historical label, kept because the vector is frozen). The shared fixture
+`crates/nostr-bbs-core/tests/vectors/identity-subkey-vectors.v1.json` is checked in CI by the
+Rust suite and by an independent Node implementation
+(`scripts/identity-vector-parity.mjs`). Agentbox is retired and its repository is private,
+so CI no longer pins its copy of the derivation.
 Rotation is by tag suffix. It provides domain separation, **not** compromise
 isolation (subkeys are recoverable from the root) — for revocable delegation use
 NIP-26. This is distinct from `derive_from_prf` (HKDF, WebAuthn-PRF path), which

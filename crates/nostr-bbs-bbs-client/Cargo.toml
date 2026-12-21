@@ -28,6 +28,7 @@ nostr-bbs-client-core = { workspace = true }
 nostr-bbs-config = { workspace = true }
 # Kit core: event types, governance, kanban, calendar, sealed originals, signer.
 nostr-bbs-core = { workspace = true, features = ["did"] }
+nostr-bbs-sealed-original = { workspace = true }
 # Poker engine types & rules (shared with poker-citizen and forum-client).
 nostr-bbs-poker = { workspace = true }
 # Solid pod / WebID / did:nostr URL formatting.

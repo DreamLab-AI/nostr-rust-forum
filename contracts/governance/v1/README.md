@@ -8,6 +8,17 @@ these files are generated from it and never edited by hand.
 |------|---------|
 | `<kind>-<name>.json` | One valid, fully populated, signed example of each kind, built with the crate's own types and validated by the crate's own validator. |
 | `content-key-order-vectors.json` | Deliberately unsorted nested JSON inputs with the exact content text a producer must emit, plus one signed 31402 built from unsorted `fields` so an event id is pinned as well as the text. |
+| `response-binding-vectors.json` | Which 31403 binds a case: the case's own 31402, a member's kanban-shaped 31402 that reuses its `d`, a decision citing the first (`binds: true`) and one citing the second (`binds: false`, though its `d` equals that request's `d` as well). A relay must refuse the second before storing it, because a stored 31403 replaces the signer's earlier 31403 with the same `d`. |
+| `request-namespace-vectors.json` | Who may open a case with a 31402: a member's kanban request in the `kanban-approval:` namespace and a registered agent's request outside it are admitted; a member's kanban request with a governance case's `d`, a bare or differently cased prefix, an agent's request inside the namespace and a member's non-kanban request are refused, each with the relay's reason. A relay refuses them at ingest, before storage. |
+| `request-case-holding-vectors.json` | Which 31402 a relay accepts for a case that already exists: the case's author's strictly newer re-post while the case is `open`, `under_review` or `reopened`, and a repeat of the held request, are admitted; another author's request for the case, a re-post on a decided case and an older re-post are refused with `OK false` and the reason `blocked: case_held_by_another_request`, and are not stored. A publisher must treat that reply as a failed publish: decisions on the case bind to the request it holds. A relay that cannot read the case answers `error: could not look up the request's case; retry` (retryable, nothing stored). |
+| `request-agent-namespace-vectors.json` | Which case ids a registered agent may open (a per-agent namespace, ADR-2024 option 2): an admin assigns each agent a case-id prefix, and a 31402 that is neither a kanban approval request nor an appeal must have a `d` that starts with its author's prefix, byte for byte. VisionClaw's ids (`vc-elev-<slug>`, `vc-decelev-<slug>`, `vc-elev-<slug>--<n>`) under the prefix `vc-`, a member's kanban request and an appeal are admitted; another agent's request for a `vc-` id and a differently cased id are refused with `blocked: case_id_outside_agent_namespace`, and a request from an agent with no prefix with `blocked: agent_case_prefix_unassigned`. Those refusals apply when the relay runs its `enforce` phase, published in NIP-11 as `nostr_bbs.case_namespace.mode`; under `warn` (the default) the same requests are admitted as before and logged, so a publisher must read the mode. `prefix_assignment` pins which prefixes an admin may assign: non-empty, at most 32 characters of `a-z 0-9 - _ . :`, clear of the kanban namespace `kanban-approval:`, and not equal to, a prefix of or prefixed by another agent's. Under `enforce`, `error: could not look up the agent's case prefix; retry` is retryable (nothing stored). |
+| `supersession-vectors.json` | Which superseding 31403 (an `e` tag marked `supersedes`) a relay accepts, given what it holds for the decision named: the decision's signer superseding it, a strictly higher role superseding it, a repeat of the stored successor and a supersession of the chain's head are admitted; a second supersession of a decision that already has a successor (`blocked: supersession_target_already_superseded`, also the answer to the loser of two concurrent supersessions), an equal-role other signer (`blocked: supersession_unauthorised`), a decision on another case (`blocked: supersession_case_mismatch`) and an unknown decision (`blocked: supersession_target_missing`) are refused. A decision is superseded at most once, so a relay stores at most one successor per decision. The relay also refuses before storage, with `blocked: ` followed by the projection's token, a supersession its projection would refuse: `supersession_outcome_malformed`, `supersession_reason_missing`, `supersession_state_not_supersedable:<state>`, `supersession_case_missing`, `supersession_human_required` (a `system:` decider on a high or critical case) and `self_review` (the case's requester). Retryable, nothing stored: `error: could not look up the superseded decision; retry` and `error: the relay could not record the supersession; retry` (the projection did not commit; the stored copy was withdrawn). `OK true` means the supersession is stored and projected; `OK false` means it is not stored. |
+| `first-order-decision-vectors.json` | Which first-order 31403 (no `e` tag marked `supersedes`) a relay accepts for a case, once the decision cites the request the case holds (`response-binding-vectors.json`): a decision on an `open`, `under_review` or `reopened` case and a repeat of the decision the relay already projected are admitted; a second decision on a decided case (`decided`, `delegated`, `promoted`, `precedent`, `superseded`, `closed`, or a legacy `resolved` or `rejected`) is refused with `blocked: case_already_decided` (also the answer to the loser of two decisions racing on one open case), a case in a state the relay does not recognise with `blocked: case_state_unknown`, an unrecognised outcome with `blocked: decision_outcome_malformed`, a `system:` decider on a `high` or `critical` case with `blocked: decision_human_required`, the case's own requester with `blocked: self_review`, an `amend` without a `diff` or a `delegate` without a delegatee with `blocked: decision_outcome_incomplete`, and a `contributor_mesh_share` move that is not forward with `blocked: decision_share_transition_rejected`. None of these is stored, so none replaces the signer's earlier 31403 on the case (the decision in force). Retryable, nothing stored: `error: could not look up the decision's case; retry` and `error: the relay could not record the decision; retry`; `error: failed to save event` when the store fails (the projection is undone). The relay projects the decision before it stores it: `OK true` means the decision is stored and projected; `OK false` means it is not stored. A decided case's outcome changes only through a supersession (`supersession-vectors.json`), or a fresh decision after an appeal has reopened the case. |
+| `appeal-vectors.json` | Which appeal (a 31402 with an `e` tag marked `appeal` and a `case` tag distinct from its `d`) a relay accepts: the requester of record appealing a decided or superseded case is admitted; an appeal by anyone else (`blocked: appeal_no_standing`), of a case that is not decided (`blocked: case_not_appealable:<state>`; the loser of two appeals racing on one case gets `blocked: case_not_appealable:reopened`), citing a decision the relay does not hold (`blocked: appeal_target_missing`) or a decision on another case (`blocked: appeal_target_mismatch`), and of a case the relay does not hold (`blocked: case_missing`) are refused and not stored. A malformed shape is `blocked: appeal_shape` as before. Retryable, nothing stored: `error: could not look up the appealed case; retry`, `error: the relay could not record the appeal; retry`, and `error: failed to save event` (the reopening is undone). `OK true` means the appeal is stored and the case reopened. |
+| `evidence-vectors.json` | Governance events that have taken effect are evidence (review r13). `deletions`: a kind-5 naming its targets in canonical form (an `e` id of 64 lower-case hex; an `a` coordinate `<kind>:<pubkey>:<d>` with the kind in plain decimal digits and the pubkey 64 lower-case hex) is well formed; the same deletion with a kind written `31403.0`, `3.1403e4`, `31403e0`, `31403.000`, `031403`, `+31403`, ` 31403` or `0x7aab`, a pubkey in upper case, or an id in upper case or with whitespace is refused before storage with `invalid: deletion_target_malformed`, whoever signs it. `appeals`: an appeal whose own `d` is the id of a case the relay holds is refused before storage with `blocked: appeal_d_names_a_case`; an appeal with its own `d` (for example `<case>:appeal-1`) is not. |
+| `target-id-vectors.json` | Review 17 (R17-7): a supersession and an appeal name their target decision by its full event id, 64 lower-case hex digits. The same supersession and appeal with the target written in full, sharing only its first 16 digits with the decision, in upper case, as the 16-digit short form, with a non-hex character and with leading whitespace: the first is admitted; the second is refused as unknown (`blocked: supersession_target_missing`, `blocked: appeal_target_missing`), because a relay matches the whole id against the decision it holds; the rest with `invalid: supersession_target_malformed` or `invalid: appeal_target_malformed`, before storage, whoever signs it. A relay's `dec-` decision id is a display key only. |
+| `removal-vectors.json` | Review 17 (R17-3): removing the content of a governance decision in force needs the moderator's signed attestation, a kind-30914 moderation action (`d` = `remove-content:<event id>`, `e` = the event id, `p` = its author, `action` = `remove-content`, signed by the moderator who asks, within 600 seconds of the relay's clock). One accepted attestation, then one refused for each reason: `invalid: removal_attestation_unverified`, `_not_a_removal`, `_wrong_signer`, `_wrong_target`, `_stale`; with none, `invalid: removal_attestation_missing`. Nothing is removed on a refusal. |
+| `removed-decision-vectors.json` | A decision a moderator removed, sent again. The relay refuses a 31403 whose id is a removed decision's (its kept record carries a `removed` object) with `blocked: decision_removed_by_moderation`, before storage and whatever its tombstones hold; a record that still holds the full event, a removal record of another event, no record, or another kind refuses nothing by this rule. Each vector gives the event, the record the relay keeps, and the answer. |
 | `manifest.json` | The kinds and names, required and optional tags and content fields, every enum string the contract uses, and the numeric rules a producer must respect (for example `min_human_rationale_chars`). |
 
 Fixed test keys and timestamps are used, so the files are reproducible.
@@ -49,12 +60,87 @@ workspace), so a `-p` build and a `--workspace` build disagreed.
 `nostr_bbs_core::governance::canonical_json_string` and
 `serialize_canonical` implement it; `content-key-order-vectors.json` pins it.
 
+## Deleting governance events (kind 5)
+
+A relay refuses, before storing it and so before deleting or tombstoning anything, a kind-5 that names by `e` id, or by an
+`a` address of kind 31402 or 31403 (the stored versions up to the kind-5's `created_at`), a governance event it has
+projected: a 31402 that a case holds, a 31403 with a decision row (a first-order decision or a supersession), or an
+appeal it admitted. The answer is `OK false` with `blocked: governance_event_protected`, whoever signs the kind-5,
+moderators and admins included, and one protected target refuses the whole kind-5. `error: could not look up the
+deletion's governance targets; retry` is retryable (nothing stored or deleted). Kinds 31400, 31401, 31404 and 31405
+have no projection row and may still be deleted, as may a 31402 or 31403 the relay stored without projecting.
+
+A signer's newer 31403 on the same case still replaces their older envelope (the kinds are addressable by kind,
+signer and `d`); that is the protocol and is unchanged. Instead, the forum's decisions API
+(`GET /api/governance/decisions`) serves each decision row's full signed 31403 as `signed_event` (a NIP-01 event
+object) for decisions projected since 2026-12-21, so a subscriber can verify every link of a decision chain from the
+API alone. Rows projected before that carry `signed_event: null` until the relay's backfill fills them (next section).
+
+## Governance events that have taken effect (added 2026-12-21, review r13)
+
+A 31402 a case holds, a 31403 with a decision row and an admitted appeal are evidence: a relay keeps each, verifiable, for
+as long as its effect stands. What a consumer can rely on, and the reasons it may now see:
+
+- `invalid: deletion_target_malformed`: a kind-5 whose `e` or `a` values are not in canonical form (see
+  `evidence-vectors.json`). Before, a relay read an `a` kind two ways and `31403.0` deleted a decision in force.
+- `blocked: appeal_d_names_a_case`: an appeal whose own `d` is a case id. Give an appeal its own `d`.
+- A NIP-40 `expiration` tag does not delete or hide a governance event that has taken effect, at any case state. It still
+  applies to everything else, including a 31402 or 31403 the relay never projected.
+- A relay restores a decision in force whose envelope it does not store (a failure between projection and storage) from
+  the decision row, and broadcasts it, within one cron interval after its first minute.
+- `GET /api/governance/decisions` serves, beside `signed_event`, `envelope_removed`: `null`, or the record a moderator's
+  removal of the decision for its content left (`id`, `pubkey`, `created_at`, `kind`, `tags`, `sig`, `content_sha256`,
+  `removed` {`by`, `at`, `route`}); `signed_event` is then `null`. A NIP-01 id commits to the content, so such a link
+  cannot be verified from the response; a holder of the original can check it against the hash, id and signature.
+- Rows projected before 2026-12-21 get `signed_event` filled in by the relay from envelopes it still stores, verified;
+  a row whose envelope was already gone stays `null`.
+
+## A deliberate removal is also a fact (added 2026-12-21, review 17)
+
+Nothing automatic (the relay's envelope repair, its backfill, a re-broadcast) brings back what a moderator removed or
+what a signer replaced. What a consumer can rely on:
+
+- Each entry of `GET /api/governance/decisions` carries `link_status`: `signed` (verify `signed_event`),
+  `removed_by_moderation`, or `unavailable` (no signed copy kept; check the relay). Never read a removed link as one that
+  was never signed, and never fall back to the relay for it: the relay deleted it.
+- A removed link carries `removal`: `removed_at`, `removed_by` (the moderator's key), `route`, `attestation` (the
+  moderator's signed kind-30914, see `removal-vectors.json`; `null` only for a removal recorded before attestations were
+  required) and `bound` (`id`, `kind`, `pubkey`, `created_at`, `tags`, `sig`, `content_sha256`). The link cannot be
+  verified (its id commits to the removed content); the attestation can. Whether a consumer may then accept a chain with
+  such a link is the forum owner's open decision (ADR-2010, note after review 17); until it is made, treat it as unknown.
+- A relay never re-publishes a decision whose row records a removal, whose id is tombstoned under its signer, or whose
+  address is tombstoned up to its `created_at`, and never re-publishes a decision its signer replaced (the decision rows
+  record a newer one by the same signer on the case), even when the newer one was itself removed.
+- A request a projected decision cites, and a kanban approval request or decision that admitted a card move, are evidence
+  like the events listed above.
+- A decision the relay restores is broadcast only if it was signed within the last hour; an older one is stored and
+  served to every REQ without a live broadcast.
+
+## A removal stays removed (added 2026-12-21, after an independent review)
+
+New refusal and route answers, with their reason strings:
+
+- `blocked: decision_removed_by_moderation` (`OK false`, event not stored): a kind-31403 whose id is a decision a
+  moderator removed. Read from the relay's decision record, so it holds after a database reset empties the tombstones
+  and for a removed decision whose envelope was never stored. Vectors: `removed-decision-vectors.json`.
+- `POST /api/reports/resolve` with `"resolution": "delete"` answers `409` with `"error": "nothing_removed"` when it
+  removed nothing (the report stays pending), and `200` with `"alreadyRemoved": true` when an earlier removal already
+  removed the decision (nothing changes; the first removal's record and attestation stand; the report is resolved).
+- A kanban approval decision from before kanban approvals joined their case (no decision record) that admitted a card
+  move is removed with the same attestation as a decision in force; the relay deletes and tombstones it, and keeps the
+  attestation in its audit log rather than in a decision record.
+
 ## Who consumes it
 
-Consumers that cannot link the Rust crate copy this directory verbatim. agentbox
-(JavaScript) loads `manifest.json` through `management-api/lib/governance-contract.js`
-and checks what it produces against these examples. Rust consumers such as
-VisionClaw should depend on `nostr-bbs-core` directly instead.
+Consumers that cannot link the Rust crate copy this directory verbatim. The
+agent runtime that used to do so, agentbox (JavaScript, via
+`management-api/lib/governance-contract.js`), is retired, and nothing in the
+committed Stratum code loads this directory yet. Stratum's design documents
+(`docs/design/knowledge-and-history.md` in the Stratum repository) say it will
+consume v1 and pin `patch_digest` and `base_revision` inside the signed 31402
+`fields`; treat that as planned, not built. Rust consumers such as VisionClaw
+(`Cargo.toml` depends on `nostr-bbs-core`) and Stratum's `vault` crate depend on
+`nostr-bbs-core` directly instead and need no copy.
 
 ## Regenerating
 

@@ -165,7 +165,7 @@ pub fn classify_topics(channel_id: &str, events: &[NostrEvent]) -> Vec<TopicSumm
         let env = t.id.to_lowercase();
         if let Some(r) = by_id
             .get(&env)
-            .and_then(|e| nostr_bbs_core::sealed::parse_sealed(&e.tags))
+            .and_then(|e| nostr_bbs_sealed_original::parse_sealed(&e.tags))
         {
             if root_lower.contains(&r.inner_id) {
                 shadowed.insert(env, r.inner_id);
@@ -320,7 +320,7 @@ pub fn sealed_aliases(events: &[NostrEvent]) -> Vec<(String, String)> {
         .iter()
         .filter(|e| e.kind == 42)
         .filter_map(|e| {
-            nostr_bbs_core::sealed::parse_sealed(&e.tags).map(|r| (e.id.clone(), r.inner_id))
+            nostr_bbs_sealed_original::parse_sealed(&e.tags).map(|r| (e.id.clone(), r.inner_id))
         })
         .collect()
 }

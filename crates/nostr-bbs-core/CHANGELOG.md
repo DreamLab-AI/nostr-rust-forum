@@ -6,6 +6,61 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- `governance::agent_namespace_refusal`, `agent_namespace_applies`, `case_prefix_refusal`, `case_prefixes_overlap`,
+  `is_case_prefix_char`, `CasePrefixError`, `CASE_PREFIX_MAX_LEN`, `CASE_ID_OUTSIDE_AGENT_NAMESPACE`,
+  `AGENT_CASE_PREFIX_UNASSIGNED`: the per-agent case-id namespace rule (additive).
+- `governance::GOVERNANCE_EVENT_PROTECTED`, `PROJECTED_GOVERNANCE_KINDS`, `deletion_governance_addresses`: the relay's
+  kind-5 refusal for projected governance envelopes (KF-44; additive).
+- `kanban::create_card_approval_response_with_reasoning_signer` (re-exported at the crate root): a kanban 31403 that
+  carries the admin's rationale as `reasoning`, for a case the relay will gate under FR2.2. The existing
+  `create_card_approval_response_signer` delegates to it with no rationale; its output is byte-identical.
+- `tests/nip59_conformance.rs` and `contracts/nip59/v1/`: NIP-59 unwrap conformance vectors (test and data only).
+
+## [1.0.0-beta.24] — prepared 2026-12-20, not published
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
+**Breaking changes, both listed here first:** the `sealed` module is removed (below), and `KanbanError` gained
+`RequestWithoutCase` and `RequestOutsideKanbanNamespace` and is now `#[non_exhaustive]`, so a `match` on it needs a
+wildcard arm.
+
+### Removed
+
+- **Breaking: the sealed-original envelope is no longer part of this crate's public API** (owner ruling
+  2026-12-20). The `sealed` module and its root re-exports (`channel_of`, `has_sealed_tag`, `open_sealed`,
+  `parse_sealed`, `seal_original`, `SealError`, `SealedRef`, `SEALED_TAG`, `SEALED_VERSION`) moved unchanged to the
+  workspace crate `nostr-bbs-sealed-original`, which is `publish = false`: a bespoke encryption envelope is kept
+  private to the project rather than published as a reusable format. The wire format (ADR-2017) and every
+  function's behaviour are unchanged. No crate outside this workspace used the module; a consumer that did must
+  depend on the private crate by path or stop using the format.
+
+### Changed
+
+- **Wire bytes: `gift_wrap` serialises the sealed rumor in a fixed key order** (`id, pubkey, created_at, kind, tags,
+  content`, rust-nostr's `UnsignedEvent` order). The position of `id` in the seal plaintext used to depend on whether
+  `serde_json`'s `preserve_order` feature was unified into the build. The rumor id (NIP-01 array-form hash) is
+  unchanged; the plaintext bytes, and so the seal ciphertext, differ from builds that put `id` first.
+- **Wire bytes: a kanban approval decision (kind 31403) carries its request's `d`** instead of a random one, the
+  binding the governance contract's 31403 uses (KF-37), so it joins the request's case. `create_card_approval_response_signer`
+  refuses a request with no `d` with the new `KanbanError::RequestWithoutCase` (a new variant of a public enum).
+- **Breaking: `KanbanError` is `#[non_exhaustive]`** and gains `RequestWithoutCase` and
+  `RequestOutsideKanbanNamespace`. A `match` on it outside this crate needs a wildcard arm (one breaking change,
+  made once, so that later variants are not breaking).
+- `ontology_governance::parse_rfc3339_utc` returns `None` instead of panicking when a multibyte character falls inside
+  the date-time part.
+
+### Added
+
+- `governance::effective_tier_bound`, `governance::PanelAddress` and `governance::parse_panel_address` (ADR-2024
+  operator-bound escalation panels). `effective_tier` is unchanged.
+- `contracts/nip98/v1/`: a vendorable NIP-98 conformance corpus (17 signed presentations with expected outcomes and a
+  `MANIFEST.sha256`), generated and checked by `tests/nip98_conformance.rs`. The upstream fixture loader now fails
+  on a missing fixture instead of skipping.
+
+### Fixed
+
+- The rustdoc of `nip98::is_canonical_pubkey` no longer begins with the description of the private `get_tag`.
+
 ## [1.0.0-beta.22] — 2026-12-10
 
 ### Changed

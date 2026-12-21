@@ -1,0 +1,28 @@
+[package]
+name = "nostr-bbs-sealed-original"
+version = "0.1.0"
+# Private by owner ruling (2026-12-20): the sealed-original envelope is a
+# project-specific construction and is not part of any published crate's API.
+# The crates that need it depend on it by path.
+publish = false
+edition = "2021"
+description = "Sealed originals (ADR-2017): zone-encrypted envelopes carrying a complete signed kind-42 event. Private to this workspace."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
+rust-version = "1.85"
+
+[dependencies]
+nostr-bbs-core = { workspace = true }
+k256 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Insertion-ordered JSON objects in tests, as in nostr-bbs-core's own tests,
+# so the byte-for-byte round-trip tests exercise the --workspace build.
+serde_json = { workspace = true, features = ["preserve_order"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = { workspace = true }

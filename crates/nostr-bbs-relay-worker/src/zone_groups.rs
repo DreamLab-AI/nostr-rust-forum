@@ -20,6 +20,9 @@ pub(crate) const ZONE_GROUPS_ENABLED_VAR: &str = "ZONE_GROUPS_ENABLED";
 pub(crate) const REASON_GROUP_MISMATCH: &str = "blocked: zone group mismatch";
 /// Refusal for a second, different key claiming a stored (zone, epoch).
 pub(crate) const REASON_EPOCH_CONFLICT: &str = "blocked: zone epoch key conflict";
+/// Refusal for a `zk` naming an epoch above the owner's registry's current
+/// epoch + 1: nobody has handed that number out, so it cannot be claimed.
+pub(crate) const REASON_EPOCH_UNREGISTERED: &str = "blocked: zone epoch not registered";
 /// Refusal when the uniqueness store cannot be read or written.
 pub(crate) const REASON_EPOCH_UNAVAILABLE: &str = "error: zone epoch key check unavailable";
 
@@ -42,6 +45,80 @@ pub(crate) const INSERT_EPOCH_KEY_SQL: &str = "INSERT INTO zone_epoch_keys \
 /// The first key stored for a (zone, epoch).
 pub(crate) const SELECT_EPOCH_KEY_SQL: &str =
     "SELECT pubkey FROM zone_epoch_keys WHERE zone = ?1 AND epoch = ?2 LIMIT 1";
+
+/// The owner's registry as one `zk` claim sees it, in one round trip: the key
+/// the owner registered for (zone, epoch), if any, and the zone's highest
+/// registered epoch in any state (0 when the zone has never rotated). Reads
+/// ADR-2040's `zone_epoch_registry`, which `ensure_schema` creates whatever
+/// `ZONE_ROTATION_ENABLED` says. Binds: `?1` zone, `?2` epoch.
+pub(crate) const SELECT_REGISTRY_VIEW_SQL: &str = "SELECT \
+    (SELECT pubkey FROM zone_epoch_registry WHERE zone = ?1 AND epoch = ?2) AS pubkey, \
+    COALESCE((SELECT MAX(epoch) FROM zone_epoch_registry WHERE zone = ?1), 0) AS current";
+
+/// See [`SELECT_REGISTRY_VIEW_SQL`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegistryView {
+    /// The epoch key the owner registered for this epoch.
+    pub registered: Option<String>,
+    /// The zone's highest registered epoch, 0 if none.
+    pub current: u32,
+}
+
+/// Who decides a claim's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EpochAuthority {
+    /// The owner registered this epoch: its key is the only one accepted, and
+    /// `zone_epoch_keys` is neither read nor written for it.
+    Registry,
+    /// Not registered and at most current + 1: the first-writer rule of
+    /// `zone_epoch_keys` (decision 6) applies, as before.
+    FirstWriter,
+}
+
+/// Bind a `zk` claim to the owner's epoch registry.
+///
+/// - A registered epoch accepts only the registered key, whatever an earlier
+///   writer put in `zone_epoch_keys`. A member who squatted the next epoch
+///   with a junk key therefore cannot block the owner's rotation: once the
+///   rotation registers that epoch, the squat is the conflict.
+/// - An unregistered epoch above current + 1 is refused, so a member cannot
+///   reserve future epochs at all.
+/// - An unregistered epoch at or below current + 1 (the next rotation, epoch 1
+///   of a zone that has never rotated, or history from before the registry)
+///   keeps the first-writer rule.
+pub(crate) fn registry_verdict(
+    view: &RegistryView,
+    claim: &ZkClaim,
+) -> Result<EpochAuthority, &'static str> {
+    match &view.registered {
+        Some(k) if k.eq_ignore_ascii_case(&claim.pubkey) => Ok(EpochAuthority::Registry),
+        Some(_) => Err(REASON_EPOCH_CONFLICT),
+        None if claim.epoch > view.current.saturating_add(1) => Err(REASON_EPOCH_UNREGISTERED),
+        None => Ok(EpochAuthority::FirstWriter),
+    }
+}
+
+/// The owner's registry for one (zone, epoch). `Err` is a D1 failure.
+pub(crate) async fn lookup_registry_view(
+    db: &D1Database,
+    zone: &str,
+    epoch: u32,
+) -> Result<RegistryView, ()> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        pubkey: Option<String>,
+        current: f64,
+    }
+    let stmt = db
+        .prepare(SELECT_REGISTRY_VIEW_SQL)
+        .bind(&[JsValue::from_str(zone), JsValue::from_f64(f64::from(epoch))])
+        .map_err(|_| ())?;
+    let row = stmt.first::<Row>(None).await.map_err(|_| ())?.ok_or(())?;
+    Ok(RegistryView {
+        registered: row.pubkey.map(|k| k.to_ascii_lowercase()),
+        current: row.current as u32,
+    })
+}
 
 /// Whether the feature is on. Exact match on `"true"`.
 pub(crate) fn zone_groups_enabled_var(raw: Option<&str>) -> bool {
@@ -66,8 +143,8 @@ fn hex64(s: &str) -> bool {
 /// Most `zk` claims honoured on one event. A legitimate post carries exactly
 /// one; the cap bounds how many permanent `zone_epoch_keys` rows a single event
 /// can create, so a member cannot post hundreds of junk claims at once (Phase 4
-/// review finding 1, defence-in-depth; the real fix, an owner-only epoch
-/// binding, is the hard pre-flag-on blocker recorded in ADR-2028).
+/// review finding 1, defence-in-depth; the binding to the owner's epoch
+/// registry, [`registry_verdict`], is what stops a squat).
 pub(crate) const MAX_ZK_CLAIMS_PER_EVENT: usize = 8;
 
 /// The `zk` claims on `tags` that name `zone`. Tags for other zones, epoch 0,
@@ -304,6 +381,130 @@ mod tests {
         assert_eq!(stored, K1);
         assert_eq!(claim(&c, "family", 2, K2), Ok(()));
         assert_eq!(claim(&c, "friends", 1, K2), Ok(()));
+    }
+
+    // --- the owner's epoch registry (ADR-2040) binds the gate ------------
+
+    const SQUAT: &str = "99999999999999999999999999999999999999999999999999999999999999dd";
+    const ADMIN: &str = "44444444444444444444444444444444444444444444444444444444444444ee";
+
+    fn registry_db() -> Connection {
+        let c = db();
+        for sql in crate::zone_rotation::schema_statements() {
+            c.execute(sql, []).unwrap();
+        }
+        c
+    }
+
+    fn view(c: &Connection, zone: &str, epoch: u32) -> RegistryView {
+        c.query_row(SELECT_REGISTRY_VIEW_SQL, params![zone, epoch], |r| {
+            Ok(RegistryView {
+                registered: r.get::<_, Option<String>>(0)?,
+                current: r.get::<_, i64>(1)? as u32,
+            })
+        })
+        .unwrap()
+    }
+
+    fn one(epoch: u32, pk: &str) -> ZkClaim {
+        ZkClaim {
+            epoch,
+            pubkey: pk.to_string(),
+            hint: None,
+        }
+    }
+
+    /// The owner's rotation claim, exactly as the claim handler batches it.
+    fn owner_rotates(c: &Connection, zone: &str, pk: &str, floor: u32) {
+        c.execute_batch("BEGIN").unwrap();
+        for s in crate::zone_rotation::claim_stmts(zone, ADMIN, pk, 1_000, floor) {
+            let binds: Vec<rusqlite::types::Value> = s
+                .binds
+                .iter()
+                .map(|b| match b {
+                    crate::zone_rotation::Bind::Text(t) => rusqlite::types::Value::Text(t.clone()),
+                    crate::zone_rotation::Bind::Int(n) => rusqlite::types::Value::Integer(*n),
+                })
+                .collect();
+            c.execute(s.sql, rusqlite::params_from_iter(binds)).unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+    }
+
+    /// An epoch beyond the registry's current + 1 is refused outright, so a
+    /// member cannot reserve future epochs. Current + 1 (the next rotation's
+    /// number, or epoch 1 of a zone that has never rotated) keeps the
+    /// first-writer rule.
+    #[test]
+    fn an_unregistered_epoch_beyond_current_plus_one_is_refused() {
+        let c = registry_db();
+        assert_eq!(
+            registry_verdict(&view(&c, "family", 1), &one(1, K1)),
+            Ok(EpochAuthority::FirstWriter)
+        );
+        for e in [2, 3, 1_000] {
+            assert_eq!(
+                registry_verdict(&view(&c, "family", e), &one(e, SQUAT)),
+                Err(REASON_EPOCH_UNREGISTERED),
+                "epoch {e}"
+            );
+        }
+        owner_rotates(&c, "family", K1, 3); // registers epoch 4
+        assert_eq!(view(&c, "family", 4).current, 4);
+        assert_eq!(
+            registry_verdict(&view(&c, "family", 5), &one(5, SQUAT)),
+            Ok(EpochAuthority::FirstWriter)
+        );
+        assert_eq!(
+            registry_verdict(&view(&c, "family", 6), &one(6, SQUAT)),
+            Err(REASON_EPOCH_UNREGISTERED)
+        );
+        // Unregistered epochs below current (pre-registry history) keep the
+        // first-writer rule; they are not a reservation of the future.
+        assert_eq!(
+            registry_verdict(&view(&c, "family", 2), &one(2, K2)),
+            Ok(EpochAuthority::FirstWriter)
+        );
+        // Another zone's registry does not lift this one's ceiling.
+        assert_eq!(view(&c, "friends", 2).current, 0);
+    }
+
+    /// The squat the census describes: a member first-writes the next epoch
+    /// with a junk key. The owner's rotation still registers that epoch with
+    /// the real key, and from then the registry, not the squat, decides.
+    #[test]
+    fn a_squatted_epoch_cannot_block_rotation() {
+        let c = registry_db();
+        // Epoch 1 is current + 1 on a fresh zone: the squat is admitted under
+        // the first-writer rule and lands in zone_epoch_keys.
+        assert_eq!(
+            registry_verdict(&view(&c, "family", 1), &one(1, SQUAT)),
+            Ok(EpochAuthority::FirstWriter)
+        );
+        assert_eq!(claim(&c, "family", 1, SQUAT), Ok(()));
+
+        owner_rotates(&c, "family", K1, 0);
+        let v = view(&c, "family", 1);
+        assert_eq!(
+            v.registered.as_deref(),
+            Some(K1),
+            "the rotation took epoch 1"
+        );
+
+        // The owner's key is accepted despite the squat in zone_epoch_keys...
+        assert_eq!(
+            registry_verdict(&v, &one(1, K1)),
+            Ok(EpochAuthority::Registry)
+        );
+        assert_eq!(
+            registry_verdict(&v, &one(1, &K1.to_uppercase())),
+            Ok(EpochAuthority::Registry)
+        );
+        // ...and the squatter's key is now the conflict.
+        assert_eq!(
+            registry_verdict(&v, &one(1, SQUAT)),
+            Err(REASON_EPOCH_CONFLICT)
+        );
     }
 
     #[test]

@@ -681,7 +681,7 @@ pub fn ThreadPage() -> impl IntoView {
             let slug = topic_param();
             let named = held_events.with(|events| {
                 events.iter().find_map(|e| {
-                    nostr_bbs_core::sealed::reply_root_of(e)
+                    nostr_bbs_sealed_original::reply_root_of(e)
                         .filter(|r| matches_topic_slug(r, &slug))
                         .map(str::to_lowercase)
                 })
@@ -1265,7 +1265,7 @@ pub fn ThreadPage() -> impl IntoView {
         }
         let mut ids = vec![signed.id.to_ascii_lowercase()];
         ids.extend(
-            nostr_bbs_core::sealed::parse_sealed(&signed.tags)
+            nostr_bbs_sealed_original::parse_sealed(&signed.tags)
                 .map(|s| s.inner_id.to_ascii_lowercase()),
         );
         match store.topic_own_reply(&root, signed) {

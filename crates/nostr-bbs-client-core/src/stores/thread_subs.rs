@@ -887,7 +887,7 @@ pub(crate) fn newest_held_reply(
         .flat_map(|v| v.iter())
         .filter(|e| {
             e.created_at <= now_secs
-                && nostr_bbs_core::sealed::reply_root_of(e)
+                && nostr_bbs_sealed_original::reply_root_of(e)
                     .is_some_and(|r| r.eq_ignore_ascii_case(root))
         })
         .map(|e| e.created_at)
@@ -907,7 +907,7 @@ pub(crate) fn replies_upto(
         .flat_map(|v| v.iter())
         .filter(|e| {
             e.created_at <= upto
-                && nostr_bbs_core::sealed::reply_root_of(e)
+                && nostr_bbs_sealed_original::reply_root_of(e)
                     .is_some_and(|r| r.eq_ignore_ascii_case(root))
         })
         .map(|e| e.id.to_ascii_lowercase())
@@ -1916,7 +1916,7 @@ impl ThreadSubsStore {
                 None => find_held(deps.channels, &item.inner_id, item.created_at),
                 Some(raw) => deps.zone_keys.and_then(|z| {
                     let ev = z.prepare_incoming(raw.clone());
-                    let open = nostr_bbs_core::sealed::parse_sealed(&ev.tags).is_none();
+                    let open = nostr_bbs_sealed_original::parse_sealed(&ev.tags).is_none();
                     if !held_anywhere(deps.channels, &ev.id, ev.created_at) {
                         z.forget(std::slice::from_ref(&ev.id));
                     }
@@ -2219,7 +2219,7 @@ impl ThreadSubsStore {
         delivered: &Rc<RefCell<HashMap<String, (u64, u64)>>>,
         raw: NostrEvent,
     ) {
-        let raw_copy = nostr_bbs_core::sealed::parse_sealed(&raw.tags)
+        let raw_copy = nostr_bbs_sealed_original::parse_sealed(&raw.tags)
             .is_some()
             .then(|| raw.clone());
         let Some((list, ev)) = deps.channels.ingest(deps.zone_keys, raw, "") else {
@@ -3022,19 +3022,18 @@ impl ThreadSubsStore {
 /// it is one of `wanted` and shaped as a topic root (or a still-locked sealed
 /// root carrying the topic marker); otherwise drop its decrypt state.
 fn accept_root(deps: &Deps, wanted: &HashSet<String>, ev: NostrEvent) {
-    let inner = nostr_bbs_core::sealed::parse_sealed(&ev.tags).map(|s| s.inner_id);
+    let inner = nostr_bbs_sealed_original::parse_sealed(&ev.tags).map(|s| s.inner_id);
     let Some((cid, ev)) = deps.channels.ingest(deps.zone_keys, ev, "") else {
         return;
     };
     let id = ev.id.to_ascii_lowercase();
     let named = wanted.contains(&id) || inner.as_ref().is_some_and(|i| wanted.contains(i));
-    let sealed = nostr_bbs_core::sealed::parse_sealed(&ev.tags).is_some();
+    let sealed = nostr_bbs_sealed_original::parse_sealed(&ev.tags).is_some();
     let marked = sealed
-        && ev
-            .tags
-            .iter()
-            .any(|t| t.len() == 2 && t[0] == "t" && t[1] == nostr_bbs_core::sealed::TOPIC_MARKER);
-    let rooty = nostr_bbs_core::sealed::is_topic_root(&ev) || marked;
+        && ev.tags.iter().any(|t| {
+            t.len() == 2 && t[0] == "t" && t[1] == nostr_bbs_sealed_original::TOPIC_MARKER
+        });
+    let rooty = nostr_bbs_sealed_original::is_topic_root(&ev) || marked;
     if named && rooty {
         // Never into the section's root list: the topic board must not see it.
         deps.channels

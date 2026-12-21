@@ -47,11 +47,32 @@ const KIND_ACTION_REQUEST: u64 = 31402;
 const KIND_ACTION_RESPONSE: u64 = 31403;
 
 /// Resolved approval state of a pending move.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PendingState {
     Awaiting,
     Approved,
     Rejected,
+    /// Awaiting, but its request predates the `kanban-approval:` namespace:
+    /// the decision builder refuses it, so the requester must ask again.
+    Outdated,
+}
+
+/// What a card says when its pending request predates the namespace.
+const OUTDATED_REQUEST_NOTICE: &str = "This request predates the current format: ask again.";
+
+/// What a card shows for its pending move, from the shared evaluation and the
+/// request it names.
+fn pending_view_state(
+    state: Option<nostr_bbs_core::PendingMoveState>,
+    request: Option<&NostrEvent>,
+) -> Option<PendingState> {
+    let outdated = request.is_some_and(nostr_bbs_core::kanban_request_predates_namespace);
+    state.map(|s| match s {
+        nostr_bbs_core::PendingMoveState::Approved => PendingState::Approved,
+        nostr_bbs_core::PendingMoveState::Rejected => PendingState::Rejected,
+        nostr_bbs_core::PendingMoveState::Awaiting if outdated => PendingState::Outdated,
+        nostr_bbs_core::PendingMoveState::Awaiting => PendingState::Awaiting,
+    })
 }
 
 /// Board-page shared state, provided as context to card/form children so
@@ -679,11 +700,13 @@ pub fn BoardPage() -> impl IntoView {
                                                                         |_| true,
                                                                     )
                                                                 })
-                                                                .map(|s| match s {
-                                                                    nostr_bbs_core::PendingMoveState::Approved => PendingState::Approved,
-                                                                    nostr_bbs_core::PendingMoveState::Rejected => PendingState::Rejected,
-                                                                    nostr_bbs_core::PendingMoveState::Awaiting => PendingState::Awaiting,
-                                                                });
+                                                                ;
+                                                            let pending_state = pending_view_state(
+                                                                pending_state,
+                                                                card.pending_move
+                                                                    .as_ref()
+                                                                    .and_then(|(_, req)| requests_map.get(req)),
+                                                            );
                                                             view! {
                                                                 <CardView
                                                                     card=card
@@ -863,10 +886,11 @@ fn CardView(
         }
     };
 
-    // Admin decision on the pending request.
+    // Admin decision on the pending request. `reasoning` is the admin's
+    // rationale, sent when the relay will require one (see `needs_rationale`).
     let decide = {
         let relay = relay.clone();
-        move |request_id: String, approve: bool| {
+        move |request_id: String, approve: bool, reasoning: Option<String>| {
             let Some(request) = ctx
                 .approval_requests
                 .get_untracked()
@@ -876,16 +900,43 @@ fn CardView(
                 toasts.show("Request not found yet", ToastVariant::Error);
                 return;
             };
+            if nostr_bbs_core::kanban_request_predates_namespace(&request) {
+                toasts.show(OUTDATED_REQUEST_NOTICE, ToastVariant::Error);
+                return;
+            }
             let Some(signer) = auth.get_signer() else {
                 toasts.show("Not authenticated", ToastVariant::Error);
                 return;
             };
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match nostr_bbs_core::create_card_approval_response_signer(
+                // FR2.2: refuse here what the relay would refuse, and say why.
+                let required = nostr_bbs_client_core::relay::info::nip11()
+                    .await
+                    .is_ok_and(|doc| {
+                        nostr_bbs_client_core::utils::governance_view::request_needs_rationale(
+                            &doc, &request,
+                        )
+                    });
+                let reasoning = reasoning.filter(|r| !r.trim().is_empty());
+                if required
+                    && reasoning.as_deref().map_or(0, |r| r.trim().chars().count())
+                        < nostr_bbs_core::governance::MIN_HUMAN_RATIONALE_CHARS
+                {
+                    toasts.show(
+                        format!(
+                            "This decision needs a rationale of at least {} characters.",
+                            nostr_bbs_core::governance::MIN_HUMAN_RATIONALE_CHARS
+                        ),
+                        ToastVariant::Error,
+                    );
+                    return;
+                }
+                match nostr_bbs_core::create_card_approval_response_with_reasoning_signer(
                     signer.as_ref(),
                     &request,
                     approve,
+                    reasoning.as_deref(),
                 )
                 .await
                 {
@@ -1036,6 +1087,14 @@ fn CardView(
                             }
                                 .into_any(),
                         ),
+                        Some(PendingState::Outdated) => Some(
+                            view! {
+                                <span class="text-[10px] uppercase tracking-wide bg-gray-500/20 text-gray-300 rounded-full px-2 py-0.5 flex-shrink-0">
+                                    "ask again"
+                                </span>
+                            }
+                                .into_any(),
+                        ),
                         None => None,
                     }}
                 </div>
@@ -1124,19 +1183,56 @@ fn CardView(
                             let decide_a = decide.clone();
                             let decide_r = decide.clone();
                             let req_r = req.clone();
+                            // Ask for a rationale only when the relay will
+                            // require one: its NIP-11 says `enforce` and the
+                            // tier it will store is high or critical. With
+                            // `warn` (today's default) this stays false.
+                            let rationale = RwSignal::new(String::new());
+                            let needs_rationale = RwSignal::new(false);
+                            if is_admin {
+                                if let Some(request) =
+                                    ctx.approval_requests.get_untracked().get(&req).cloned()
+                                {
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Ok(doc) = nostr_bbs_client_core::relay::info::nip11().await {
+                                            let needed = nostr_bbs_client_core::utils::governance_view::request_needs_rationale(
+                                                &doc, &request,
+                                            );
+                                            let _ = needs_rationale.try_set(needed);
+                                        }
+                                    });
+                                }
+                            }
+                            let reasoning = move || {
+                                needs_rationale
+                                    .get_untracked()
+                                    .then(|| rationale.get_untracked())
+                            };
                             Some(
                                 view! {
                                     <div class="flex items-center gap-2 flex-wrap">
                                         <span class="text-[11px] text-amber-400">
                                             {format!("Awaiting approval \u{2192} {target}")}
                                         </span>
+                                        <Show when=move || is_admin && needs_rationale.get()>
+                                            <textarea
+                                                class="w-full text-[11px] bg-gray-900 border border-gray-600 rounded px-2 py-1 text-gray-100"
+                                                rows="2"
+                                                placeholder=format!(
+                                                    "Rationale (required at this tier, at least {} characters)",
+                                                    nostr_bbs_core::governance::MIN_HUMAN_RATIONALE_CHARS
+                                                )
+                                                prop:value=move || rationale.get()
+                                                on:input=move |ev| rationale.set(event_target_value(&ev))
+                                            />
+                                        </Show>
                                         <Show when=move || is_admin>
                                             <button
                                                 class="text-[11px] bg-emerald-600 hover:bg-emerald-500 text-white rounded px-2 py-1"
                                                 on:click={
                                                     let decide_a = decide_a.clone();
                                                     let req_a = req.clone();
-                                                    move |_| decide_a(req_a.clone(), true)
+                                                    move |_| decide_a(req_a.clone(), true, reasoning())
                                                 }
                                             >
                                                 "Approve"
@@ -1146,12 +1242,34 @@ fn CardView(
                                                 on:click={
                                                     let decide_r = decide_r.clone();
                                                     let req_r = req_r.clone();
-                                                    move |_| decide_r(req_r.clone(), false)
+                                                    move |_| decide_r(req_r.clone(), false, reasoning())
                                                 }
                                             >
                                                 "Reject"
                                             </button>
                                         </Show>
+                                    </div>
+                                }
+                                    .into_any(),
+                            )
+                        }
+                        (Some(PendingState::Outdated), _, Some(target)) => {
+                            let ask_again = move_to.clone();
+                            Some(
+                                view! {
+                                    <div class="flex items-center gap-2 flex-wrap">
+                                        <span class="text-[11px] text-gray-300">
+                                            {OUTDATED_REQUEST_NOTICE}
+                                        </span>
+                                        <button
+                                            class="text-[11px] text-gray-300 hover:text-white border border-gray-600 rounded px-2 py-1"
+                                            on:click={
+                                                let target = target.clone();
+                                                move |_| ask_again(target.clone())
+                                            }
+                                        >
+                                            {format!("Ask again \u{2192} {target}")}
+                                        </button>
                                     </div>
                                 }
                                     .into_any(),
@@ -1595,7 +1713,57 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::signs_as_admin;
+    use super::{pending_view_state, signs_as_admin, PendingState};
+    use nostr_bbs_core::event::NostrEvent;
+    use nostr_bbs_core::PendingMoveState;
+
+    fn request(d: &str) -> NostrEvent {
+        NostrEvent {
+            id: "11".repeat(32),
+            pubkey: "22".repeat(32),
+            created_at: 1,
+            kind: 31402,
+            tags: vec![vec!["d".into(), d.into()], vec!["k".into(), "30302".into()]],
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    /// A kanban request stored before the `kanban-approval:` namespace cannot
+    /// be decided from the card (the decision builder refuses it), so the card
+    /// says so instead of offering Approve and Reject that only fail.
+    #[test]
+    fn an_awaiting_request_from_before_the_namespace_shows_as_outdated() {
+        let legacy = request("3f2a9c");
+        assert_eq!(
+            pending_view_state(Some(PendingMoveState::Awaiting), Some(&legacy)),
+            Some(PendingState::Outdated)
+        );
+    }
+
+    #[test]
+    fn a_namespaced_request_and_decided_legacy_requests_are_unchanged() {
+        let current = request("kanban-approval:3f2a9c");
+        assert_eq!(
+            pending_view_state(Some(PendingMoveState::Awaiting), Some(&current)),
+            Some(PendingState::Awaiting)
+        );
+        let legacy = request("3f2a9c");
+        // A decision already made on a legacy request can still be finalised.
+        assert_eq!(
+            pending_view_state(Some(PendingMoveState::Approved), Some(&legacy)),
+            Some(PendingState::Approved)
+        );
+        assert_eq!(
+            pending_view_state(Some(PendingMoveState::Rejected), Some(&legacy)),
+            Some(PendingState::Rejected)
+        );
+        assert_eq!(pending_view_state(None, Some(&legacy)), None);
+        assert_eq!(
+            pending_view_state(Some(PendingMoveState::Awaiting), None),
+            Some(PendingState::Awaiting)
+        );
+    }
 
     #[test]
     fn admin_skips_the_request_flow_only_when_the_signer_is_the_account_key() {

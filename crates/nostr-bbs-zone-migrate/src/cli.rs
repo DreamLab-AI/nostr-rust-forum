@@ -583,8 +583,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Failure> {
                     .get(ch)
                     .and_then(|z| keys.get(z, offline::envelope_epoch(outer, z)?));
                 if let Some(k) = key {
-                    if let Ok(o) = nostr_bbs_core::sealed::open_sealed(outer, k.secret()) {
-                        if let Some(t) = nostr_bbs_core::sealed::reply_root_of(&o) {
+                    if let Ok(o) = nostr_bbs_sealed_original::open_sealed(outer, k.secret()) {
+                        if let Some(t) = nostr_bbs_sealed_original::reply_root_of(&o) {
                             topics.insert(t.to_string());
                         }
                     }

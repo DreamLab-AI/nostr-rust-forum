@@ -33,6 +33,16 @@ struct WhitelistRow {
     added_by: Option<String>,
     display_name: Option<String>,
     is_admin: Option<i32>,
+    trust_level: Option<f64>,
+    suspended_until: Option<f64>,
+    silenced: Option<f64>,
+}
+
+/// A 64-character hex pubkey in lower case, as every whitelist writer stores
+/// it (ADR-2014 phase 1), or `None` for anything else.
+fn normalise_pubkey(pk: Option<&str>) -> Option<String> {
+    pk.filter(|pk| pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
 }
 
 #[derive(Deserialize)]
@@ -205,6 +215,7 @@ const COUNT_MEMBERS: &str = "SELECT COUNT(*) AS count FROM whitelist w
     WHERE (w.expires_at IS NULL OR w.expires_at > ?1)
     AND (?2 IS NULL OR w.cohorts LIKE ?2 ESCAPE '\\')";
 const LIST_MEMBERS: &str = "SELECT w.pubkey, w.cohorts, w.added_at, w.added_by, w.is_admin,
+    w.trust_level, w.suspended_until, w.silenced,
     COALESCE(NULLIF(p.display_name, ''), p.name) AS display_name
     FROM whitelist w LEFT JOIN profiles p ON p.pubkey = w.pubkey
     WHERE (w.expires_at IS NULL OR w.expires_at > ?1)
@@ -306,6 +317,9 @@ pub async fn handle_whitelist_list(req: &Request, env: &Env) -> Result<Response>
                 "addedBy": row.added_by,
                 "displayName": row.display_name,
                 "isAdmin": row.is_admin.unwrap_or(0) == 1,
+                "trustLevel": row.trust_level.unwrap_or(0.0) as u8,
+                "suspendedUntil": row.suspended_until.map(|t| t as u64),
+                "silenced": row.silenced.unwrap_or(0.0) != 0.0,
             })
         })
         .collect();
@@ -347,9 +361,9 @@ pub async fn handle_whitelist_add(mut req: Request, env: &Env) -> Result<Respons
     let body: WhitelistAddBody =
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
-    let pubkey = match body.pubkey {
-        Some(ref pk) if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) => pk.clone(),
-        _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
+    let pubkey = match normalise_pubkey(body.pubkey.as_deref()) {
+        Some(pk) => pk,
+        None => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
 
     let cohorts = body.cohorts.unwrap_or_else(|| vec!["home".to_string()]);
@@ -422,9 +436,9 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
     let body: SetAdminBody =
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
-    let target_pubkey = match body.pubkey {
-        Some(ref pk) if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) => pk.clone(),
-        _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
+    let target_pubkey = match normalise_pubkey(body.pubkey.as_deref()) {
+        Some(pk) => pk,
+        None => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
 
     let new_admin_status = body.is_admin.unwrap_or(false);
@@ -555,6 +569,28 @@ pub async fn handle_reset_db(mut req: Request, env: &Env) -> Result<Response> {
     };
 
     let db = env.d1("DB")?;
+    // A reset is a deliberate operator act and is not blocked,
+    // but it says what it removes of the governance evidence. The governance
+    // tables are not reset: decision rows keep their signed events, and the
+    // envelope repair restores those envelopes on the next cron ticks.
+    #[derive(serde::Deserialize)]
+    struct N {
+        n: f64,
+    }
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.prepare(sql)
+                .first::<N>(None)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.n as u64)
+        }
+    };
+    let governance_envelopes_removed = count(crate::governance_evidence::COUNT_EVIDENCE_SQL).await;
+    let decision_envelopes_restorable =
+        count(crate::governance_evidence::COUNT_RESTORABLE_DECISIONS_SQL).await;
     let _ = db.prepare("DELETE FROM events").run().await;
     let _ = db.prepare("DELETE FROM whitelist").run().await;
     // A reset is a clean slate: earlier NIP-09 tombstones go with the events.
@@ -568,7 +604,14 @@ pub async fn handle_reset_db(mut req: Request, env: &Env) -> Result<Response> {
 
     json_response(
         env,
-        &json!({ "success": true, "message": "Database reset. First user to register will become admin." }),
+        &json!({
+            "success": true,
+            "message": "Database reset. First user to register will become admin. \
+                        Governance cases and decisions are kept; decision envelopes are \
+                        restored from their rows by the envelope repair.",
+            "governance_envelopes_removed": governance_envelopes_removed,
+            "decision_envelopes_restorable": decision_envelopes_restorable,
+        }),
         200,
     )
 }
@@ -608,9 +651,9 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
     let body: WhitelistUpdateCohortsBody =
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
-    let pubkey = match &body.pubkey {
-        Some(pk) if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) => pk.clone(),
-        _ => {
+    let pubkey = match normalise_pubkey(body.pubkey.as_deref()) {
+        Some(pk) => pk,
+        None => {
             return json_response(
                 env,
                 &json!({ "error": "Missing or invalid pubkey (64 hex chars required)" }),
@@ -722,9 +765,11 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(
             r#"CREATE TABLE whitelist(pubkey TEXT PRIMARY KEY, cohorts TEXT,
-            added_at INTEGER, added_by TEXT, is_admin INTEGER, expires_at INTEGER);
+            added_at INTEGER, added_by TEXT, is_admin INTEGER, expires_at INTEGER,
+            trust_level INTEGER NOT NULL DEFAULT 0, suspended_until INTEGER,
+            silenced INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE profiles(pubkey TEXT PRIMARY KEY, display_name TEXT, name TEXT);
-            INSERT INTO whitelist VALUES
+            INSERT INTO whitelist(pubkey, cohorts, added_at, added_by, is_admin, expires_at) VALUES
               ('b','["ab"]',5,NULL,0,NULL), ('a','["a_%"]',5,NULL,0,11),
               ('c','["a_%"]',7,NULL,1,10);
             INSERT INTO profiles VALUES ('a','','Ada');"#,
@@ -738,7 +783,10 @@ mod tests {
         assert_eq!(count(Some(cohort_pattern("a_%"))), 1);
         let page = |offset| {
             db.query_row(LIST_MEMBERS, (10, None::<String>, 1, offset), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(5)?))
+                Ok((
+                    r.get::<_, String>("pubkey")?,
+                    r.get::<_, Option<String>>("display_name")?,
+                ))
             })
             .unwrap()
         };
@@ -787,5 +835,54 @@ mod tests {
         let c = cohort_change(None, v(&["zone3", "zone3"]), None).unwrap();
         assert!(c.add.is_empty());
         assert_eq!(c.remove, ["zone3"]);
+    }
+
+    /// ADR-2014 phase 1: the admin list returns each member's trust level,
+    /// suspension and silence, read from the columns `0008_whitelist.sql`
+    /// already creates, so the member table no longer shows a fixed `TL0`.
+    #[test]
+    fn list_members_returns_trust_suspension_and_silence() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrations/0001_profiles.sql"))
+            .unwrap();
+        db.execute_batch(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL)
+            .unwrap();
+        db.execute(
+            "INSERT INTO whitelist (pubkey, cohorts, added_at, trust_level, suspended_until, silenced) \
+             VALUES ('aa', '[\"members\"]', 10, 2, 5000, 1)",
+            [],
+        )
+        .unwrap();
+        let mut stmt = db.prepare(LIST_MEMBERS).unwrap();
+        let names: Vec<String> = stmt.column_names().map(String::from).collect();
+        for col in ["trust_level", "suspended_until", "silenced"] {
+            assert!(
+                names.iter().any(|n| n == col),
+                "{col} not selected: {names:?}"
+            );
+        }
+        let row: (i64, Option<i64>, i64) = stmt
+            .query_row(rusqlite::params![0, Option::<String>::None, 20, 0], |r| {
+                Ok((
+                    r.get("trust_level")?,
+                    r.get("suspended_until")?,
+                    r.get("silenced")?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(row, (2, Some(5000), 1));
+    }
+
+    #[test]
+    fn whitelist_writers_store_lower_case_pubkeys() {
+        let mixed = "AbCd".repeat(16);
+        assert_eq!(normalise_pubkey(Some(&mixed)), Some("abcd".repeat(16)));
+        assert_eq!(
+            normalise_pubkey(Some(&"ab".repeat(32))),
+            Some("ab".repeat(32))
+        );
+        assert_eq!(normalise_pubkey(Some("xyz")), None);
+        assert_eq!(normalise_pubkey(Some(&"g".repeat(64))), None);
+        assert_eq!(normalise_pubkey(None), None);
     }
 }

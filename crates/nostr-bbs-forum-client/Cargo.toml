@@ -25,6 +25,7 @@ alloc-stats = ["nostr-bbs-client-core/alloc-stats"]
 [dependencies]
 nostr-bbs-client-core = { workspace = true }
 nostr-bbs-core = { workspace = true }
+nostr-bbs-sealed-original = { workspace = true }
 # Sealed per-zone search: manifest verification + key derivation only (no age,
 # no model: those live in the separate search Web Worker).
 nostr-bbs-sealed-search = { path = "../nostr-bbs-sealed-search", version = "0.1.0", default-features = false }

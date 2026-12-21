@@ -1,0 +1,237 @@
+{
+  "rule": "Who may open a case with a 31402: an active registered agent, with any d outside the kanban namespace; any whitelisted member, only with a kanban approval request (a k=30302 tag) whose d is \"kanban-approval:\" followed by at least one character. A kanban approval request with any other d is refused, and so is any other 31402 whose d starts with \"kanban-approval:\", whoever signs it. A relay refuses these at ingest, before storage, so a member cannot open a governance case id before the agent that needs it.",
+  "vectors": [
+    {
+      "admitted": true,
+      "author": "member",
+      "name": "member-kanban-request-in-the-namespace",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{\"card_d\":\"golden-card\"}}",
+        "created_at": 1790078430,
+        "id": "16f5b2947d3d1b211ea73c954f600638f4403b66cc1f6716e501a83a795a50f9",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "1ad616ccf47d00c175731b2535efd988139b2764387eb2339782749586ea24fc55777997b7482d50eed69355d755fb6e025b728cbdc5d8ab4f27b3dae586c289",
+        "tags": [
+          [
+            "d",
+            "kanban-approval:golden-0001"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "card_d",
+            "golden-card"
+          ],
+          [
+            "target_col",
+            "done"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": true,
+      "author": "registered-agent",
+      "name": "agent-request-for-a-governance-case",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{\"proposal_urn\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"propose_iri\":\"urn:ngm:class:golden-example\",\"score\":0.92,\"term\":\"Golden example\"},\"reasoning\":\"Three independent notes define the term identically.\",\"context_url\":\"urn:ngm:class:golden-example\",\"risk_tier\":\"high\",\"confidence\":0.75,\"task_properties\":{\"verifiability\":\"partial\",\"reversibility\":\"compensable\",\"stakes\":\"significant\"},\"probe\":null}",
+        "created_at": 1790078402,
+        "id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "54a43d9fbc195f538d086c11870e223f7aa833c94a5ee9ae18736d5bbbb4bbcf87a94fa05d84b9573573fb32cfb77b32b12e41d2c41cbc00bf2d1a032ae5d129",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "a",
+            "31400:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa:ontology-governance"
+          ],
+          [
+            "priority",
+            "high"
+          ],
+          [
+            "category",
+            "knowledge_enrichment"
+          ],
+          [
+            "subject-kind",
+            "opaque"
+          ],
+          [
+            "subject-id",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "title",
+            "Promote Golden example"
+          ],
+          [
+            "risk-tier",
+            "high"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "tp-verifiability",
+            "partial"
+          ],
+          [
+            "tp-reversibility",
+            "compensable"
+          ],
+          [
+            "tp-stakes",
+            "significant"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "member",
+      "name": "member-kanban-request-squatting-a-governance-case-id",
+      "refusal": "blocked: kanban_request_outside_namespace",
+      "request": {
+        "content": "{\"fields\":{\"card_d\":\"golden-card\"}}",
+        "created_at": 1790078430,
+        "id": "bb31b4a02df43d5d5e0019b0f70eafbc042ccb0ed043f68338f9470806d3b924",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "28c3add13ba18ee782dcab79fc6a6d1b47fd84bee0e59af6883a636a5bbf5fb1259398eac41910fd4f0a6eafb217aefcf6490baac88d70cce9e8f8b5043e7096",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "card_d",
+            "golden-card"
+          ],
+          [
+            "target_col",
+            "done"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "member",
+      "name": "member-kanban-request-with-the-bare-prefix",
+      "refusal": "blocked: kanban_request_outside_namespace",
+      "request": {
+        "content": "{\"fields\":{\"card_d\":\"golden-card\"}}",
+        "created_at": 1790078430,
+        "id": "851c847121593ac4282ce0090f5da1d36d0b8e89404356d2163045e9bb4c478a",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "72be1146a710d63c2f20624d8beb5b34e42b70d5c6a979f96bce05f95b099a0ab298c0a42a14fc1634c1a89c26dc935f9d2d13dc500569d673745d7c3aee904f",
+        "tags": [
+          [
+            "d",
+            "kanban-approval:"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "card_d",
+            "golden-card"
+          ],
+          [
+            "target_col",
+            "done"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "member",
+      "name": "member-kanban-request-with-a-differently-cased-prefix",
+      "refusal": "blocked: kanban_request_outside_namespace",
+      "request": {
+        "content": "{\"fields\":{\"card_d\":\"golden-card\"}}",
+        "created_at": 1790078430,
+        "id": "e1e7514103e7717c372b5be1e2c39e0b8c9174dc109a07b3a3a0a4120fa0b440",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "81f30fb6b52860233527262d804da5afd7d268e8530fba8af2f8f5fef8c2609c371b6ab23c5ac738886ebe3298b3ceb4152c74791e7adb7cc6b7135205a280cb",
+        "tags": [
+          [
+            "d",
+            "Kanban-Approval:golden-0001"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "card_d",
+            "golden-card"
+          ],
+          [
+            "target_col",
+            "done"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "registered-agent",
+      "name": "agent-request-in-the-kanban-namespace",
+      "refusal": "blocked: kanban_namespace_reserved",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078430,
+        "id": "59facbf2171f157eb6e30b8f1ba4cd628798002d749326863f304224748bd098",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "7b9d60246076a848dfebf27148df529a649957c393ad522c2a92666a67c85b65c91ff3cd4721edce9d6b438d1d1d95f698bef6ca2cd0d2215d422d07aea6d311",
+        "tags": [
+          [
+            "d",
+            "kanban-approval:golden-0001"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "member",
+      "name": "member-request-for-a-governance-case",
+      "refusal": "blocked: pubkey not in agent registry",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078430,
+        "id": "ce694ad8f9308552803ba8cc2923f872d5331276e597ba8c71db5504a5f05385",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "4f58ba8f2a87e03e9505165bb00235622415755149677b14eb0fb564341b5d8690d2e6b68169ec7ef7d263aabd00c93c9aa167e149bd4b7311e76d7106607ac7",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      }
+    }
+  ]
+}

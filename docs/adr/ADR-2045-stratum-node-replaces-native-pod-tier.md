@@ -2,18 +2,18 @@
 id: ADR-2045
 title: Private member storage on a Stratum node replaces the native pod tier
 date: 2026-12-09
-decision_status: proposed
-implementation_status: partial
-activation_status: inactive
+decision_status: accepted
+implementation_status: complete
+activation_status: staged
 supersedes: []
 superseded_by: []
-verified_commit: "11e7ba2c (the base this change was verified on)"
+verified_commit: "3537801d (worktree HEAD on fix/estate-audit-2026-12-20, three commits past 9b551c1d; read from source on 20 December 2026, nothing built or run). The 20 December note below is the check; the Verification section stands on its own base 11e7ba2c"
 owner: jjohare
-review_trigger: acceptance of this ADR (then record the supersession of ADR-093's native tier); the Stratum gate shipping cross-origin support; a stratum-node-core release past 0.1.0-alpha.16 (the client-core dependency pin moves with it); a Stratum release that publishes the steward route's types (they replace the local copies); Stratum gaining delegated invitation rights or device-key delegation; any proposal for a Worker to call a Stratum node
+review_trigger: acceptance of this ADR (then record the supersession of ADR-093's native tier); the Stratum gate shipping cross-origin support; a stratum-node-core release past 0.1.0-alpha.30 (the client-core dependency pin moves with it); a Stratum release that publishes the steward route's types (they replace the local copies); Stratum gaining delegated invitation rights or device-key delegation; any proposal for a Worker to call a Stratum node
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
-evidence_class:
-acceptance_boundary:
+evidence_class: source+test
+acceptance_boundary: Source on main shows decisions 1 to 6 built (removal of the native tier, the validated [stratum] section and its runtime projection, the signed storage card and join flow, steward invitations, the unchanged R2 tier), and the client-core and config tests listed in Verification exercise them natively. They do not establish a run in a browser, a run against a live Stratum gate or any deployment that sets [stratum]; activation stays staged, not live, until an operator configures a node and a member completes a join on it. Decision status stays proposed until the owner rules.
 ---
 
 # ADR-2045 — Private member storage on a Stratum node replaces the native pod tier
@@ -173,3 +173,46 @@ statements of the pin and of the member's card are brought up to date.
   review trigger stands.
 - **Review trigger, restated.** A `stratum-node-core` release past 0.1.0-alpha.16 (the client-core pin moves with it);
   the other triggers in the front matter stand.
+
+## Note, 20 December 2026
+
+No decision text changes. This note brings the header and the record of what is built up to date; it does not accept the
+record. **Acceptance is the owner's ruling and is still awaited:** `decision_status` stays `proposed`.
+
+- **What is built (read from source at `3537801d`, three commits past `9b551c1d`; nothing was built or run for this note).**
+  - Decision 1: the native tier is gone. Commit `ca256cca` ("Remove the dead native pod tier (ADR-2045, slice 1)")
+    deleted it; `git grep` finds no `NATIVE_POD`, `native-pod/provision` or `NativePod` under `crates/`, and
+    `scripts/anti-drift-lint.sh:187-198` fails the build if one returns. A leftover `[native_pod]` table still loads
+    (`crates/nostr-bbs-config/src/validate.rs:1839`).
+  - Decision 2: `[stratum]` has `origin` and `node` (`crates/nostr-bbs-config/src/schema.rs:655-670`), validated together
+    by `StratumNode` (`crates/nostr-bbs-config/src/stratum.rs:98`) and projected to the client as `STRATUM_ORIGIN` and
+    `STRATUM_NODE` (`crates/nostr-bbs-config/src/client_env.rs:137`). ADR-2046 later added `mesh_nodes` and
+    `default_delegated_pubkeys` to the same section (`schema.rs:665-669`).
+  - Decisions 3 and 4: the private storage card (`crates/nostr-bbs-forum-client/src/components/private_storage.rs`) and
+    the Stratum logic in `crates/nostr-bbs-client-core/src/stratum/` (`admission.rs`, `join.rs`, `files.rs`,
+    `membership.rs`, `transport.rs`) sign in the browser through `sign_nip98_token`
+    (`crates/nostr-bbs-client-core/src/auth/nip98.rs:226`); the invitation fragment key is `stratum-join`
+    (`stratum/admission.rs:22`).
+  - Decision 5: steward invitations are `POST /api/v1/steward/invitations` (`stratum/steward.rs:66`) behind
+    `components/steward_invite.rs`. The request and answer types are still local copies, so that review trigger stands.
+  - Decision 6: the R2 pod worker still binds `PODS` and `POD_META` (`crates/nostr-bbs-pod-worker/wrangler.toml:9,16`).
+- **Header corrected.** `implementation_status` is `complete` because every numbered decision is built. `activation_status`
+  is `staged`, not `inactive`: the code is on main and configuration-gated, but no deployment evidence exists, so it
+  is not `live`. `evidence_class` and `acceptance_boundary`, blank until now, are filled in as the contract requires for
+  a record that becomes complete.
+- **Pin.** The review trigger "a `stratum-node-core` release past 0.1.0-alpha.16" has fired and been followed:
+  `crates/nostr-bbs-client-core/Cargo.toml:25-26` pins `stratum-node-core` and `stratum-animation` at
+  `=0.1.0-alpha.30`. The Verification section's tests were written against alpha.14 and were not re-run for this note.
+- **`supersedes` left empty, on purpose.** The status contract does not forbid a proposed record from listing a supersession,
+  and ADR-2028 does. This record's own text, though, says "On acceptance this supersedes ADR-093's native tier", and the
+  supersession is partial (ADR-093's Workers pod tier stands), which the contract says needs a section-level mapping.
+  ADR-093 is also a frozen archive record (`docs/archive/adr/ADR-093-native-pod-mesh.md`) outside the ledger's scan, so
+  the generator would warn that the target is absent from the tree. The edge should be written when the owner accepts:
+  `supersedes: [ADR-093]`, mapped as ADR-093's native tier (hybrid two-tier mesh, the `[native_pod]` config, the
+  provision route) replaced here, and its Cloudflare R2 tier retained. ADR-093's own header already says
+  "native tier superseded by ADR-2045 (proposed)".
+- **Still true.** Nothing has run against a live gate or in a browser.
+
+## Owner ruling (2026-12-20)
+
+Accepted by the owner on 2026-12-20, on the coordinator's recommendation; `decision_status` moves from `proposed` to `accepted`. Implementation and activation fields are unchanged (`complete`, `staged`). As the Decision section states, acceptance supersedes ADR-093's native pod tier only; ADR-093's Workers pod tier stands. ADR-093 is a frozen archive record (`docs/archive/adr/ADR-093-native-pod-mesh.md`) and is not edited: this note is the section-level mapping (ADR-093 native tier -> this record; ADR-093 Workers tier -> unchanged). Nothing was deployed by this ruling.

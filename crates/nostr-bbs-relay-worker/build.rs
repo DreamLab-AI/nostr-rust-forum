@@ -5,6 +5,12 @@
 //! schema it also bootstraps. Any change yields a new fingerprint, so the first
 //! request after a deploy that changed the code re-runs the idempotent schema
 //! pass once; every other new isolate only reads the stored fingerprint.
+//!
+//! The fingerprint covers source only. The feature flags that decide which
+//! tables the pass creates (`PUSH_ENABLED`, `RECIPIENT_KEYS_ENABLED`,
+//! `ZONE_GROUPS_ENABLED`) are read at run time and joined to it by
+//! `schema_stamp` in `src/lib.rs`, so switching one at deploy time also
+//! re-runs the pass.
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -93,8 +93,10 @@ pub fn decision_content(outcome: &DecisionOutcome, typed_rationale: &str) -> Str
 ///
 /// Mirrors the relay's `resolve_panel_tags` resolution order exactly, so the
 /// client and the relay agree on which panel bounds a request: the NIP-33 `a`
-/// tag, then a plain `panel` tag naming the `d`, then the most recent panel the
-/// same agent published.
+/// tag (read by `nostr_bbs_core::coordinate::parse_coordinate`, as the relay
+/// reads it, so a non-canonical spelling is skipped by both), then a plain
+/// `panel` tag naming the `d`, then the most recent panel the same agent
+/// published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelRef {
     /// `a` = `31400:<pubkey>:<d>`.
@@ -107,13 +109,13 @@ pub enum PanelRef {
 
 /// Resolve the panel a request belongs to from its tags.
 pub fn resolve_panel_ref(request_tags: &[Vec<String>], request_pubkey: &str) -> PanelRef {
+    // Read by the one coordinate parser, as the relay reads it: an `a` not in canonical form is skipped, never read leniently.
     if let Some(a) = governance::extract_tag(request_tags, "a") {
-        let mut parts = a.splitn(3, ':');
-        if let (Some(kind), Some(pubkey), Some(d)) = (parts.next(), parts.next(), parts.next()) {
-            if kind.parse::<u64>().ok() == Some(governance::KIND_PANEL_DEFINITION) {
+        if let Ok(c) = nostr_bbs_core::coordinate::parse_coordinate(a) {
+            if c.kind == governance::KIND_PANEL_DEFINITION {
                 return PanelRef::Addressed {
-                    pubkey: pubkey.to_string(),
-                    d_tag: d.to_string(),
+                    pubkey: c.pubkey.to_string(),
+                    d_tag: c.d.to_string(),
                 };
             }
         }
@@ -232,6 +234,37 @@ pub fn compute_boundary(
     advertised_default: RiskTier,
     calibration_sample: bool,
 ) -> CaseBoundary {
+    compute_boundary_under(
+        PanelBinding::Warn,
+        request_pubkey,
+        request_tags,
+        request,
+        panel,
+        advertised_default,
+        calibration_sample,
+    )
+}
+
+/// [`compute_boundary`] under the relay's advertised panel-binding mode.
+///
+/// `Warn` is the legacy rule ([`governance::effective_tier`]), which is what
+/// a relay in `warn` stores. `Enforce` is ADR-2024's bound rule
+/// ([`governance::effective_tier_bound`]): with no operator properties the
+/// advertised default is a floor, so a request that cites no panel and
+/// declares `low` no longer sets its own boundary. The relay applies it with
+/// the panel the operator bound to the agent; the client has only the panel
+/// the request cites, so where an agent cites a panel other than its bound one
+/// the relay's stored tier ([`CaseBoundary::with_relay_tier`]) still corrects
+/// the preview.
+pub fn compute_boundary_under(
+    binding: PanelBinding,
+    request_pubkey: &str,
+    request_tags: &[Vec<String>],
+    request: &governance::ActionRequest,
+    panel: Option<&PanelContext>,
+    advertised_default: RiskTier,
+    calibration_sample: bool,
+) -> CaseBoundary {
     let panel_props = panel.and_then(|p| p.task_properties);
     // The triple may ride tags (agentbox) or the request body (this client).
     let request_props = TaskProperties::from_tags(request_tags).or(request.task_properties);
@@ -239,7 +272,11 @@ pub fn compute_boundary(
     let declared = governance::extract_tag(request_tags, "risk-tier")
         .map(RiskTier::parse)
         .or(request.risk_tier);
-    let effective = governance::effective_tier(
+    let tier_rule = match binding {
+        PanelBinding::Warn => governance::effective_tier,
+        PanelBinding::Enforce => governance::effective_tier_bound,
+    };
+    let effective = tier_rule(
         panel_props.as_ref(),
         request_props.as_ref(),
         declared,
@@ -590,14 +627,12 @@ pub fn panel_acknowledgement(
     let bound_to_panel = |d: &PanelDecision| {
         d.bound_event_id.as_deref() == Some(panel.event_id)
             || d.bound_address.as_deref().is_some_and(|a| {
-                let mut parts = a.splitn(3, ':');
-                matches!(
-                    (parts.next(), parts.next(), parts.next()),
-                    (Some(kind), Some(pk), Some(dt))
-                        if kind.parse::<u64>().ok() == Some(governance::KIND_PANEL_DEFINITION)
-                            && pk.eq_ignore_ascii_case(panel.agent_pubkey)
-                            && dt == panel.d_tag
-                )
+                // The one coordinate parser: canonical spelling only.
+                nostr_bbs_core::coordinate::parse_coordinate(a).is_ok_and(|c| {
+                    c.kind == governance::KIND_PANEL_DEFINITION
+                        && c.pubkey == panel.agent_pubkey.to_ascii_lowercase()
+                        && c.d == panel.d_tag
+                })
             })
     };
     decisions
@@ -724,19 +759,140 @@ pub fn has_proposal(fields: &serde_json::Value) -> bool {
     !matches!(fields, serde_json::Value::Null) && !pretty_fields(fields).is_empty()
 }
 
+/// The relay's ADR-2024 rollout mode, as it publishes it in NIP-11
+/// (`nostr_bbs.panel_binding.mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PanelBinding {
+    /// The relay stores the legacy boundary ([`governance::effective_tier`]).
+    /// Also what a relay that publishes no mode, or an unknown one, does.
+    #[default]
+    Warn,
+    /// The relay stores the operator-bound boundary
+    /// ([`governance::effective_tier_bound`]).
+    Enforce,
+}
+
+/// What the relay publishes in NIP-11 about how it computes a case's
+/// boundary: its `ESCALATION_DEFAULT_TIER` and its `GOVERNANCE_PANEL_BINDING`
+/// mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdvertisedBoundary {
+    /// `nostr_bbs.escalation_defaults.default_escalation_tier`, when present
+    /// and a tier this client models.
+    pub default_tier: Option<RiskTier>,
+    /// `nostr_bbs.panel_binding.mode`; `Warn` when absent or unrecognised.
+    pub binding: PanelBinding,
+}
+
+impl AdvertisedBoundary {
+    /// Read both from a NIP-11 document.
+    pub fn from_nip11(doc: &serde_json::Value) -> Self {
+        let block = &doc["nostr_bbs"];
+        let default_tier = block["escalation_defaults"]["default_escalation_tier"]
+            .as_str()
+            .and_then(|t| match t {
+                // The relay publishes `RiskTier::as_str` of a parsed tier.
+                "low" | "medium" | "high" | "critical" => Some(RiskTier::parse(t)),
+                _ => None,
+            });
+        let binding = match block["panel_binding"]["mode"].as_str() {
+            Some("enforce") => PanelBinding::Enforce,
+            _ => PanelBinding::Warn,
+        };
+        Self {
+            default_tier,
+            binding,
+        }
+    }
+}
+
+/// Whether the relay will refuse a decision (`action`) on this request
+/// without a human rationale (FR2.2, [`governance::check_rationale`]): the
+/// tier it will store for the case, under its advertised rule, is `high` or
+/// `critical`. `request_pubkey`, `request_tags` and `request` are the 31402's;
+/// a kanban card's request has no operator-bound panel, so none is passed.
+pub fn decision_needs_rationale(
+    binding: PanelBinding,
+    advertised_default: RiskTier,
+    request_pubkey: &str,
+    request_tags: &[Vec<String>],
+    request: &governance::ActionRequest,
+    action: &str,
+) -> bool {
+    let tier = compute_boundary_under(
+        binding,
+        request_pubkey,
+        request_tags,
+        request,
+        None,
+        advertised_default,
+        false,
+    )
+    .effective;
+    governance::check_rationale(tier, action, None).is_err()
+}
+
+/// [`decision_needs_rationale`] for a signed 31402 and a NIP-11 document, as
+/// the kanban card asks it. A request whose content is not an `ActionRequest`
+/// is judged on its tags alone.
+pub fn request_needs_rationale(
+    doc: &serde_json::Value,
+    request: &nostr_bbs_core::event::NostrEvent,
+) -> bool {
+    let advertised = AdvertisedBoundary::from_nip11(doc);
+    let parsed = serde_json::from_str::<governance::ActionRequest>(&request.content).unwrap_or(
+        governance::ActionRequest {
+            fields: serde_json::Value::Null,
+            reasoning: None,
+            context_url: None,
+            risk_tier: None,
+            confidence: None,
+            task_properties: None,
+            probe: None,
+        },
+    );
+    decision_needs_rationale(
+        advertised.binding,
+        advertised.default_tier.unwrap_or_default(),
+        &request.pubkey,
+        &request.tags,
+        &parsed,
+        "approve",
+    )
+}
+
 /// The relay's advertised `ESCALATION_DEFAULT_TIER` as this client understands
-/// it: a runtime `window.__ENV__` override, else `RiskTier`'s own default —
-/// which is what an unconfigured relay also falls back to, so the two agree.
+/// it: what the relay's NIP-11 document publishes, once it has been fetched;
+/// before that, a runtime `window.__ENV__` override; else `RiskTier`'s own
+/// default, which is what an unconfigured relay also falls back to.
 #[cfg(target_arch = "wasm32")]
 pub fn advertised_default_tier() -> RiskTier {
-    crate::utils::relay_url::env_override("ESCALATION_DEFAULT_TIER")
-        .map(|v| RiskTier::parse(&v))
+    crate::relay::info::cached()
+        .and_then(|doc| AdvertisedBoundary::from_nip11(&doc).default_tier)
+        .or_else(|| {
+            crate::utils::relay_url::env_override("ESCALATION_DEFAULT_TIER")
+                .map(|v| RiskTier::parse(&v))
+        })
         .unwrap_or_default()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn advertised_default_tier() -> RiskTier {
     RiskTier::default()
+}
+
+/// The relay's panel-binding mode from its NIP-11 document, once fetched;
+/// `Warn` before then and for a relay that publishes none.
+#[cfg(target_arch = "wasm32")]
+pub fn advertised_panel_binding() -> PanelBinding {
+    crate::relay::info::cached()
+        .map(|doc| AdvertisedBoundary::from_nip11(&doc).binding)
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn advertised_panel_binding() -> PanelBinding {
+    PanelBinding::Warn
 }
 
 #[cfg(test)]
@@ -894,19 +1050,64 @@ mod tests {
 
     #[test]
     fn panel_ref_prefers_the_addressed_a_tag() {
-        let tags = vec![tag("a", "31400:aaa:panel-1"), tag("panel", "panel-2")];
+        let pk = "aa".repeat(32);
+        let tags = vec![
+            tag("a", &format!("31400:{pk}:panel-1")),
+            tag("panel", "panel-2"),
+        ];
         assert_eq!(
             resolve_panel_ref(&tags, "agent"),
             PanelRef::Addressed {
-                pubkey: "aaa".into(),
+                pubkey: pk.clone(),
                 d_tag: "panel-1".into()
+            }
+        );
+    }
+
+    /// A request whose `a` names the panel in a spelling the relay does
+    /// not act on (`031400:`, an upper-case pubkey, a non-hex pubkey) and whose
+    /// `panel` tag names another: the relay skips the `a` and binds the
+    /// `panel` one, so the client must too, or members are shown a boundary
+    /// the relay does not enforce.
+    #[test]
+    fn client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way() {
+        let pk = "ab".repeat(32);
+        for a in [
+            format!("031400:{pk}:strict"),
+            format!("31400:{}:strict", pk.to_uppercase()),
+            "31400:aaa:strict".to_string(),
+            format!("31400.0:{pk}:strict"),
+        ] {
+            let tags = vec![tag("a", &a), tag("panel", "lenient")];
+            assert_eq!(
+                resolve_panel_ref(&tags, "agent"),
+                PanelRef::Named {
+                    pubkey: "agent".into(),
+                    d_tag: "lenient".into()
+                },
+                "{a}"
+            );
+        }
+        // The canonical spelling is still honoured first.
+        let tags = vec![
+            tag("a", &format!("31400:{pk}:strict")),
+            tag("panel", "lenient"),
+        ];
+        assert_eq!(
+            resolve_panel_ref(&tags, "agent"),
+            PanelRef::Addressed {
+                pubkey: pk.clone(),
+                d_tag: "strict".into()
             }
         );
     }
 
     #[test]
     fn panel_ref_ignores_an_a_tag_for_another_kind() {
-        let tags = vec![tag("a", "30023:aaa:article"), tag("panel", "panel-2")];
+        let tags = vec![
+            tag("a", &format!("30023:{}:article", "aa".repeat(32))),
+            tag("panel", "panel-2"),
+        ];
         assert_eq!(
             resolve_panel_ref(&tags, "agent"),
             PanelRef::Named {
@@ -1523,6 +1724,23 @@ mod tests {
         assert_eq!(alert_ack(1_000, &[d]), None);
     }
 
+    /// The client read a bound panel address leniently (a decimal kind
+    /// with a leading zero, a pubkey in any case) where the relay reads it by
+    /// `nostr_bbs_core::coordinate::parse_coordinate`, so the two could
+    /// disagree on whether an acknowledgement binds to a panel.
+    #[test]
+    fn an_ack_bound_by_a_noncanonical_address_binds_to_nothing() {
+        let mut d = ack("ack-1", ADMIN, 2_000, "an-older-panel-event");
+        for address in [
+            format!("031400:{AGENT}:dream-machine"),
+            format!("31400:{}:dream-machine", AGENT.to_uppercase()),
+            format!("+31400:{AGENT}:dream-machine"),
+        ] {
+            d.bound_address = Some(address.clone());
+            assert_eq!(alert_ack(1_000, &[d.clone()]), None, "{address}");
+        }
+    }
+
     #[test]
     fn an_ack_before_the_alert_does_not_acknowledge_it() {
         assert_eq!(
@@ -1735,7 +1953,10 @@ mod tests {
 
     #[test]
     fn the_panel_is_recognised_from_an_a_tag_or_the_resolved_panel() {
-        let addressed = vec![tag("a", "31400:agentpk:ontology-governance")];
+        let addressed = vec![tag(
+            "a",
+            &format!("31400:{}:ontology-governance", "ab".repeat(32)),
+        )];
         assert!(is_ontology_case(&addressed, None));
         // Neither tag: only the registry's resolution can say.
         assert!(is_ontology_case(&[], Some(PANEL_ONTOLOGY_GOVERNANCE)));
@@ -1837,5 +2058,138 @@ mod tests {
             assert!(is_settled(chain_is_decided(&chain), false));
             assert!(!is_decidable_by(&chain, Some("admin"), true));
         }
+    }
+}
+
+#[cfg(test)]
+mod advertised_boundary_tests {
+    //! The relay publishes how it computes a case's boundary in NIP-11
+    //! (`nostr_bbs.escalation_defaults.default_escalation_tier` and
+    //! `nostr_bbs.panel_binding.mode`). The client's preview and the kanban
+    //! card's rationale prompt follow what it publishes, so they do not
+    //! diverge from the relay once panel binding is enforced or the default
+    //! tier is raised. With `warn`, behaviour is unchanged.
+    use super::*;
+
+    fn doc(mode: Option<&str>, tier: Option<&str>) -> serde_json::Value {
+        let mut nostr_bbs = serde_json::json!({});
+        if let Some(t) = tier {
+            nostr_bbs["escalation_defaults"] = serde_json::json!({ "default_escalation_tier": t });
+        }
+        if let Some(m) = mode {
+            nostr_bbs["panel_binding"] = serde_json::json!({ "mode": m });
+        }
+        serde_json::json!({ "nostr_bbs": nostr_bbs })
+    }
+
+    /// The 31402 the kanban card raises: `risk_tier` medium, no properties,
+    /// and no operator-bound panel (members have none).
+    fn kanban_request() -> governance::ActionRequest {
+        governance::ActionRequest {
+            fields: serde_json::json!({ "card": "c1", "target_col": "done" }),
+            reasoning: None,
+            context_url: None,
+            risk_tier: Some(RiskTier::Medium),
+            confidence: None,
+            task_properties: None,
+            probe: None,
+        }
+    }
+
+    fn self_declared_low() -> governance::ActionRequest {
+        governance::ActionRequest {
+            risk_tier: Some(RiskTier::Low),
+            ..kanban_request()
+        }
+    }
+
+    #[test]
+    fn reads_what_the_relay_publishes() {
+        let a = AdvertisedBoundary::from_nip11(&doc(Some("enforce"), Some("high")));
+        assert_eq!(a.binding, PanelBinding::Enforce);
+        assert_eq!(a.default_tier, Some(RiskTier::High));
+    }
+
+    #[test]
+    fn an_older_relay_or_an_unknown_mode_means_warn() {
+        let old = AdvertisedBoundary::from_nip11(&doc(None, Some("medium")));
+        assert_eq!(old.binding, PanelBinding::Warn);
+        assert_eq!(old.default_tier, Some(RiskTier::Medium));
+        let odd = AdvertisedBoundary::from_nip11(&doc(Some("ENFORCE-ish"), Some("bogus")));
+        assert_eq!(odd.binding, PanelBinding::Warn);
+        assert_eq!(odd.default_tier, None);
+        assert_eq!(
+            AdvertisedBoundary::from_nip11(&serde_json::json!({})),
+            AdvertisedBoundary::default()
+        );
+    }
+
+    #[test]
+    fn warn_previews_exactly_as_before() {
+        let req = self_declared_low();
+        for default in [RiskTier::Low, RiskTier::Medium, RiskTier::High] {
+            assert_eq!(
+                compute_boundary_under(
+                    PanelBinding::Warn,
+                    "agent",
+                    &[],
+                    &req,
+                    None,
+                    default,
+                    false
+                ),
+                compute_boundary("agent", &[], &req, None, default, false),
+            );
+        }
+    }
+
+    #[test]
+    fn enforce_previews_the_bound_rule() {
+        // Legacy: a request citing no panel and declaring low sets its own
+        // boundary. Bound (ADR-2024 Decision 3): the default is a floor.
+        let req = self_declared_low();
+        let legacy = compute_boundary("agent", &[], &req, None, RiskTier::High, false);
+        let bound = compute_boundary_under(
+            PanelBinding::Enforce,
+            "agent",
+            &[],
+            &req,
+            None,
+            RiskTier::High,
+            false,
+        );
+        assert_eq!(legacy.effective, RiskTier::Low);
+        assert_eq!(bound.effective, RiskTier::High);
+    }
+
+    #[test]
+    fn kanban_decision_needs_a_rationale_only_when_the_relay_will_require_one() {
+        let req = kanban_request();
+        let needs = |binding, default| {
+            decision_needs_rationale(binding, default, "member", &[], &req, "approve")
+        };
+        // Today's deployments: warn, at any default tier.
+        for default in [
+            RiskTier::Low,
+            RiskTier::Medium,
+            RiskTier::High,
+            RiskTier::Critical,
+        ] {
+            assert!(!needs(PanelBinding::Warn, default), "warn at {default:?}");
+        }
+        // Enforce with the template default.
+        assert!(!needs(PanelBinding::Enforce, RiskTier::Medium));
+        // Enforce with the default raised: the relay refuses a bare approval.
+        assert!(needs(PanelBinding::Enforce, RiskTier::High));
+        assert!(needs(PanelBinding::Enforce, RiskTier::Critical));
+        // A precedent is never gated.
+        assert!(!decision_needs_rationale(
+            PanelBinding::Enforce,
+            RiskTier::Critical,
+            "member",
+            &[],
+            &req,
+            "precedent"
+        ));
     }
 }

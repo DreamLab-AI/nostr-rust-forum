@@ -265,3 +265,21 @@ around it. `verified_commit` above is not re-asserted; the points below were rea
   > Note 2026-11-23: kit PR #99 (`4a73a7a`) corrected both comments; they now name `tombstones::fold_deletion`
   > (`admin_events.rs:18`, `nip_handlers.rs:2941`). Checked at `4a73a7a` by
   > `grep -rn "fold_deletions" crates | wc -l` (returned `0`).
+
+## Re-verification note, 2026-12-20
+
+The "six checks" in Decision (Opening) and in Verification are now seven. `open_with` in `crates/nostr-bbs-core/src/sealed.rs:626-690`, the shared body of `open_sealed` and `open_sealed_with_conversation_key`, runs, after decryption and the strict seven-field inner parse (`MalformedInner`):
+
+1. `inner.kind == 42` (`WrongKind`);
+2. `verify_event(inner)`, id recomputed and BIP-340 signature valid (`InvalidSignature`);
+3. `inner.id` equals the `sealed` tag's inner id (`IdMismatch`);
+4. the inner event has no `zk` tag (`NestedZoneKey`);
+5. the inner event's channel equals the outer event's channel (`ChannelMismatch`);
+6. `inner.created_at == outer.created_at` (`CreatedAtMismatch`);
+7. thread placement and outer shape (all `ChannelMismatch`): the outer carries no `e` tag other than the channel and an optional topic tag and no `p` tag (`outer_shape_ok`); an outer topic tag equals the inner event's `reply` root; and a topic-root marker `t` tag appears only on a root-shaped inner event (`is_topic_root`). Envelopes sealed before the topic tag existed (no outer topic) still open.
+
+Check 7 was added with the outer topic and reply tags (see `crates/nostr-bbs-core/CHANGELOG.md`, "outer topic and reply tags on sealed envelopes with a stricter outer-shape check on open"). The rustdoc on `open_sealed` and `open_sealed_with_conversation_key`, which said "all six checks", now names all seven (same branch, 2026-12-20). The agentbox reader named above is retired; the "each of the six checks shown to be load-bearing" test claim describes the six checks that existed then.
+
+## Amendment, 2026-12-20 (owner ruling)
+
+Decision text above names `nostr_bbs_core::sealed` as the published home of the wire format. By owner ruling of 2026-12-20 the envelope is no longer public API of any published crate: the module moved unchanged into the private workspace crate `nostr-bbs-sealed-original` (`crates/nostr-bbs-sealed-original`, `publish = false`), and `nostr-bbs-core` from `1.0.0-beta.24` no longer exports it. The relay worker, `client-core`, both clients, `zone-migrate` and `search-build` depend on it by path. The wire format, the seven open checks and their tests are unchanged; it remains the single source of truth for building and opening envelopes inside this repository.

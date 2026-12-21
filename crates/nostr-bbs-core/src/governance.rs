@@ -582,6 +582,93 @@ pub fn effective_tier(
     }
 }
 
+/// The tier under ADR-2024's operator-bound rule (Decision 3).
+///
+/// Identical to [`effective_tier`] except where the operator has declared
+/// nothing: with no panel properties, the advertised default is a floor
+/// rather than a fallback, so an agent's own inputs (its `risk_tier` and any
+/// properties it restates on the request) can only raise the boundary.
+/// Under [`effective_tier`], a request that cites no panel and declares `low`
+/// sets its own boundary; under this rule it folds up to the default.
+///
+/// `panel_props` must come from the panel the operator bound to the agent,
+/// never from a panel the request chose; that binding is the relay's job.
+///
+/// Kept separate from [`effective_tier`] because that function is shared with
+/// the client's boundary view, and the relay computes both answers during the
+/// `warn` rollout phase while still storing the legacy one.
+pub fn effective_tier_bound(
+    panel_props: Option<&TaskProperties>,
+    request_props: Option<&TaskProperties>,
+    declared: Option<RiskTier>,
+    advertised_default: RiskTier,
+) -> RiskTier {
+    let tier = effective_tier(panel_props, request_props, declared, advertised_default);
+    if panel_props.is_some() {
+        tier
+    } else {
+        tier.max(advertised_default)
+    }
+}
+
+/// A parsed `31400:<author>:<d>` panel address (NIP-33), as an operator binds
+/// it to an agent under ADR-2024.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelAddress {
+    /// The panel author's x-only pubkey, lower-case hex.
+    pub pubkey: String,
+    /// The panel's `d` tag.
+    pub d: String,
+}
+
+impl PanelAddress {
+    /// ADR-2024 Decision 1: a panel is never authored by the agent it governs.
+    ///
+    /// ```
+    /// use nostr_bbs_core::governance::parse_panel_address;
+    /// let agent = "aa".repeat(32);
+    /// let own = parse_panel_address(&format!("31400:{agent}:p")).unwrap();
+    /// assert!(!own.may_govern(&agent));
+    /// ```
+    pub fn may_govern(&self, agent_pubkey: &str) -> bool {
+        !self.pubkey.eq_ignore_ascii_case(agent_pubkey)
+    }
+
+    /// The canonical address string, `31400:<lower-case author>:<d>`.
+    pub fn to_address(&self) -> String {
+        format!("{}:{}:{}", KIND_PANEL_DEFINITION, self.pubkey, self.d)
+    }
+}
+
+/// Parse a panel address. Only kind 31400, a 64-hex author and a non-empty
+/// `d` are accepted; the author is lower-cased, and `d` keeps any further
+/// colons (NIP-33 addresses split only twice).
+///
+/// ```
+/// use nostr_bbs_core::governance::parse_panel_address;
+/// let author = "BB".repeat(32);
+/// let a = parse_panel_address(&format!("31400:{author}:dream:machine")).unwrap();
+/// assert_eq!(a.pubkey, "bb".repeat(32));
+/// assert_eq!(a.d, "dream:machine");
+/// assert!(parse_panel_address(&format!("31402:{author}:p")).is_none());
+/// ```
+pub fn parse_panel_address(raw: &str) -> Option<PanelAddress> {
+    // An operator types this address; its hex is lower-cased first, and the
+    // result is then read by the one coordinate parser (canonical kind, 64
+    // lower-case hex pubkey), like every `a` value the relay acts on.
+    let (head, d) = raw.split_once(':')?;
+    let (pubkey, d) = d.split_once(':')?;
+    let normalised = format!("{head}:{}:{d}", pubkey.to_ascii_lowercase());
+    let c = crate::coordinate::parse_coordinate(&normalised).ok()?;
+    if c.kind != KIND_PANEL_DEFINITION || c.d.is_empty() {
+        return None;
+    }
+    Some(PanelAddress {
+        pubkey: c.pubkey.to_string(),
+        d: c.d.to_string(),
+    })
+}
+
 /// Whether the member surface may suppress this case (FR3.2, DDD §6).
 ///
 /// Suppression is a view filter over the *effective* tier, with two overrides
@@ -1309,6 +1396,625 @@ pub fn extract_supersedes_target(tags: &[Vec<String>]) -> Option<&str> {
 /// (`DDD-judgment-broker-context.md` §7a.2 — `appeal` marker).
 pub fn extract_appeal_target(tags: &[Vec<String>]) -> Option<&str> {
     extract_e_tag_with_marker(tags, "appeal")
+}
+
+// ── Which request a case holds ──────────────────────────────────────────────
+
+/// The reason a relay gives, in `["OK", <id>, false, <reason>]`, for a
+/// kind-31402 whose case it would not take: the case named by the request's
+/// `d` already exists and holds another request that this one may not replace.
+/// The request is not stored. A publisher must read this as a failed publish:
+/// decisions on that case bind to the request the case holds, not to this one.
+pub const REQUEST_CASE_HELD: &str = "blocked: case_held_by_another_request";
+
+/// Case states in which the request a case holds may still be replaced by a
+/// newer request from the case's author.
+pub const CASE_STATES_OPEN_TO_REPOST: [&str; 3] = ["open", "under_review", "reopened"];
+
+/// What a relay holds for the case a kind-31402 names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldCase<'a> {
+    /// The author of the request that opened the case.
+    pub created_by: &'a str,
+    /// The case's state (`open`, `approved`, ...).
+    pub state: &'a str,
+    /// The id of the request the case holds, if any.
+    pub request_id: Option<&'a str>,
+    /// That request's `created_at`, or `None` when the relay no longer stores
+    /// it (it then counts as oldest).
+    pub request_created_at: Option<u64>,
+}
+
+/// The case id a kind-31402 opens or re-posts: its `d`, or its own id when it
+/// has none (as the relay's projection keys it).
+pub fn request_case_id(request: &NostrEvent) -> &str {
+    extract_d_tag(&request.tags).unwrap_or(&request.id)
+}
+
+/// Whether a relay must refuse `request` because its case would not take it.
+///
+/// A case belongs to the first request that opens it. A later kind-31402 with
+/// the same `d` takes the case only when it is by the same author, the case is
+/// still undecided ([`CASE_STATES_OPEN_TO_REPOST`]) and it is strictly newer
+/// than the request the case holds; this is the condition of the relay's case
+/// upsert, checked before storage so that a request the case does not take is
+/// answered `OK false` with [`REQUEST_CASE_HELD`] instead of being stored and
+/// acknowledged while every decision binds to another request.
+///
+/// `held` is the case named by the request's `d`, or `None` when there is no
+/// such case (the request opens it). A request the case already holds is not
+/// refused (a repeat), and an appeal (`appeal`-marked `e`) is not a request
+/// for its `d`'s case and is not checked here.
+pub fn request_case_refusal(request: &NostrEvent, held: Option<&HeldCase>) -> Option<&'static str> {
+    if request.kind != KIND_ACTION_REQUEST || extract_appeal_target(&request.tags).is_some() {
+        return None;
+    }
+    let held = held?;
+    if held.request_id == Some(request.id.as_str()) {
+        return None;
+    }
+    let takes = held.created_by == request.pubkey
+        && CASE_STATES_OPEN_TO_REPOST.contains(&held.state)
+        && request.created_at > held.request_created_at.unwrap_or(0);
+    (!takes).then_some(REQUEST_CASE_HELD)
+}
+
+// ── Which supersession a decision takes ─────────────────────────────────────
+
+/// The reason a relay gives for a superseding kind-31403 whose `supersedes`
+/// `e` tag names no decision it holds.
+pub const SUPERSESSION_TARGET_MISSING: &str = "blocked: supersession_target_missing";
+
+/// The reason a relay gives for a superseding kind-31403 whose `supersedes`
+/// target is not a canonical event id (64 lower-case hex digits). A relay
+/// keys its decision rows by a short form of the id and matches the target
+/// against the full id of the decision it holds, so only the full canonical
+/// id names a decision. Refused before storage.
+pub const SUPERSESSION_TARGET_MALFORMED: &str = "invalid: supersession_target_malformed";
+
+/// The reason a relay gives for a superseding kind-31403 whose target decision
+/// belongs to another case than the one its `d` names.
+pub const SUPERSESSION_CASE_MISMATCH: &str = "blocked: supersession_case_mismatch";
+
+/// The reason a relay gives for a superseding kind-31403 whose target decision
+/// already has another successor: a decision is superseded at most once, and
+/// only the current effective decision of a case (the head of its chain) may
+/// be superseded. Also the answer to the loser of two supersessions of the
+/// same decision that arrive together. The event is not stored.
+pub const SUPERSESSION_TARGET_ALREADY_SUPERSEDED: &str =
+    "blocked: supersession_target_already_superseded";
+
+/// The reason a relay gives for a superseding kind-31403 whose signer is
+/// neither the target decision's signer nor of a strictly higher governance
+/// role (`DDD-judgment-broker-context.md` §7a.1).
+pub const SUPERSESSION_UNAUTHORISED: &str = "blocked: supersession_unauthorised";
+
+/// The decision id a relay derives from a decision event's id: `dec-` and the
+/// first 16 hex characters. A supersession names its target by event id; the
+/// relay's decision rows, and their `superseded_by` marks, use this id.
+pub fn decision_id_for_event(event_id: &str) -> String {
+    let end = event_id
+        .char_indices()
+        .nth(16)
+        .map_or(event_id.len(), |(i, _)| i);
+    format!("dec-{}", &event_id[..end])
+}
+
+/// What a relay holds for the decision a superseding kind-31403 names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupersededDecision<'a> {
+    /// Who signed the decision.
+    pub signer: &'a str,
+    /// The case the decision belongs to.
+    pub case_id: &'a str,
+    /// The decision id of its successor, if it has one already.
+    pub superseded_by: Option<&'a str>,
+}
+
+/// Whether a relay must refuse `response`, a superseding kind-31403, because
+/// of the decision it supersedes.
+///
+/// The target must be named by its full canonical id
+/// ([`SUPERSESSION_TARGET_MALFORMED`] otherwise). `target` is the decision
+/// named by the `supersedes`-marked `e` tag (`None` when the relay holds no
+/// decision whose full event id is that id); `original_rank` and
+/// `superseder_rank` are the governance-role ranks
+/// ([`broker::governance_role_rank`]) of its signer and of `response`'s
+/// signer. In this order the target must exist, belong to the case `d` names,
+/// have no successor other than `response` itself (a repeat of the successor
+/// is not refused), and the signer must be the target's signer or of a
+/// strictly higher role ([`broker::supersede_authority`]).
+///
+/// A relay checks this before storing the supersession, and takes the
+/// target's successor slot in the same step that checks it is free, so of two
+/// supersessions of one decision exactly one is stored; the other is refused
+/// with [`SUPERSESSION_TARGET_ALREADY_SUPERSEDED`]. Any event that is not a
+/// superseding kind-31403 is not checked here.
+pub fn supersession_refusal(
+    response: &NostrEvent,
+    target: Option<&SupersededDecision<'_>>,
+    original_rank: u8,
+    superseder_rank: u8,
+) -> Option<&'static str> {
+    if response.kind != KIND_ACTION_RESPONSE {
+        return None;
+    }
+    let named = extract_supersedes_target(&response.tags)?;
+    if !crate::coordinate::is_lower_hex64(named) {
+        return Some(SUPERSESSION_TARGET_MALFORMED);
+    }
+    let Some(target) = target else {
+        return Some(SUPERSESSION_TARGET_MISSING);
+    };
+    if extract_d_tag(&response.tags) != Some(target.case_id) {
+        return Some(SUPERSESSION_CASE_MISMATCH);
+    }
+    if target
+        .superseded_by
+        .is_some_and(|by| by != decision_id_for_event(&response.id))
+    {
+        return Some(SUPERSESSION_TARGET_ALREADY_SUPERSEDED);
+    }
+    let authority = broker::supersede_authority(
+        target.signer,
+        &response.pubkey,
+        original_rank,
+        superseder_rank,
+    );
+    (!authority.is_authorised()).then_some(SUPERSESSION_UNAUTHORISED)
+}
+
+// ── Which first-order decision a case takes ─────────────────────────────────
+
+/// The reason a relay gives for a first-order kind-31403 (no `supersedes` tag)
+/// on a case that has already been decided: its state is `decided`,
+/// `delegated`, `promoted`, `precedent`, `superseded` or `closed` (or a legacy
+/// `resolved` or `rejected`). The event is not stored, so it never replaces the
+/// signer's earlier 31403 on the case, which may be the decision in force. A
+/// decided case's outcome changes only through a supersession (an `e` tag
+/// marked `supersedes` naming the decision in force), or a fresh decision after
+/// an appeal has reopened the case. Also the answer to the loser of two
+/// first-order decisions on one open case that arrive together.
+pub const DECISION_CASE_ALREADY_DECIDED: &str = "blocked: case_already_decided";
+
+/// The reason a relay gives for a first-order kind-31403 on a case whose stored
+/// state it does not recognise. The case needs repair by an operator before
+/// anything can decide it; the event is not stored.
+pub const DECISION_CASE_STATE_UNKNOWN: &str = "blocked: case_state_unknown";
+
+/// The reason a relay gives for a kind-31403 whose content is not a recognised
+/// decision outcome (`{"action": ...}` with the fields that action needs).
+pub const DECISION_OUTCOME_MALFORMED: &str = "blocked: decision_outcome_malformed";
+
+/// The reason a relay gives for a first-order kind-31403 whose content names a
+/// `system:` decider (`decided_by`) on a case whose effective tier is `high` or
+/// `critical`: only a human decides such a case (ADR-2011).
+pub const DECISION_HUMAN_REQUIRED: &str = "blocked: decision_human_required";
+
+/// The reason a relay gives for a kind-31403 signed by the author of the
+/// request its case holds: nobody decides their own case.
+pub const DECISION_SELF_REVIEW: &str = "blocked: self_review";
+
+/// The reason a relay gives for a first-order kind-31403 whose outcome lacks
+/// the detail it needs: an `amend` with an empty `diff`, or a `delegate` with
+/// an empty `delegate_to`.
+pub const DECISION_OUTCOME_INCOMPLETE: &str = "blocked: decision_outcome_incomplete";
+
+/// The reason a relay gives for a first-order `approve` or `promote` on a
+/// `contributor_mesh_share` case whose share-state move is not forward.
+pub const DECISION_SHARE_TRANSITION_REJECTED: &str = "blocked: decision_share_transition_rejected";
+
+/// Case states in which a first-order decision may still be made. Every other
+/// known state is decided ([`DECISION_CASE_ALREADY_DECIDED`]).
+pub const CASE_STATES_OPEN_TO_DECISION: [&str; 3] = ["open", "under_review", "reopened"];
+
+/// Case states, including the legacy `resolved` and `rejected`, that already
+/// hold a decision.
+pub const CASE_STATES_DECIDED: [&str; 8] = [
+    "decided",
+    "delegated",
+    "promoted",
+    "precedent",
+    "superseded",
+    "closed",
+    "resolved",
+    "rejected",
+];
+
+/// What a relay holds for the case a first-order kind-31403 names, once it has
+/// established that the case exists and holds the request the decision cites
+/// (`response-binding-vectors.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecidableCase<'a> {
+    /// The case's state.
+    pub state: &'a str,
+    /// The author of the request the case holds.
+    pub created_by: &'a str,
+    /// The case's category (`manual_submission`, `contributor_mesh_share`, ...).
+    pub category: &'a str,
+    /// The ADR-2011 effective tier, absent on a case projected before it existed.
+    pub effective_tier: Option<&'a str>,
+    /// The share state a `contributor_mesh_share` case moves from.
+    pub from_share_state: Option<&'a str>,
+    /// The share state a `contributor_mesh_share` case moves to.
+    pub to_share_state: Option<&'a str>,
+    /// Whether the relay has already projected this very 31403 onto the case.
+    /// A repeat of a projected decision is acknowledged, whatever the state.
+    pub decided_by_this: bool,
+}
+
+/// Whether a relay must refuse `response`, a first-order kind-31403 (one with
+/// no `supersedes`-marked `e` tag), because of the case it decides.
+///
+/// In this order: a repeat of the decision the relay already projected is
+/// admitted; the case must be open to a decision
+/// ([`CASE_STATES_OPEN_TO_DECISION`]), or the answer is
+/// [`DECISION_CASE_ALREADY_DECIDED`] (or [`DECISION_CASE_STATE_UNKNOWN`]);
+/// the content must be a recognised outcome ([`DECISION_OUTCOME_MALFORMED`]);
+/// a `system:` decider may not decide a `high` or `critical` case
+/// ([`DECISION_HUMAN_REQUIRED`]); and the decision goes through the case
+/// aggregate itself ([`broker::DecisionOrchestrator::decide`]), which refuses
+/// the case's own requester ([`DECISION_SELF_REVIEW`]), an outcome without its
+/// detail ([`DECISION_OUTCOME_INCOMPLETE`]) and a share-state move that is not
+/// forward ([`DECISION_SHARE_TRANSITION_REJECTED`]).
+///
+/// A relay checks this before storing the decision, so a decision its
+/// projection would refuse is answered `OK false` and never stored: a stored
+/// 31403 replaces the signer's earlier 31403 with the same `d`, which can be
+/// the decision in force. Of two first-order decisions on one open case,
+/// sequential or concurrent, exactly one is stored; the other gets
+/// [`DECISION_CASE_ALREADY_DECIDED`]. Any event that is not a first-order
+/// kind-31403 is not checked here.
+pub fn first_order_decision_refusal(
+    response: &NostrEvent,
+    case: &DecidableCase<'_>,
+) -> Option<&'static str> {
+    use broker::{
+        CaseCategory, CaseError, CaseSnapshot, CaseState, DecisionOrchestrator, DecisionOutcome,
+        OrchestrationError, ShareState,
+    };
+    if response.kind != KIND_ACTION_RESPONSE || extract_supersedes_target(&response.tags).is_some()
+    {
+        return None;
+    }
+    if case.decided_by_this {
+        return None;
+    }
+    if !CASE_STATES_OPEN_TO_DECISION.contains(&case.state) {
+        return Some(if CASE_STATES_DECIDED.contains(&case.state) {
+            DECISION_CASE_ALREADY_DECIDED
+        } else {
+            DECISION_CASE_STATE_UNKNOWN
+        });
+    }
+    let Some(outcome) = DecisionOutcome::from_response_content(&response.content) else {
+        return Some(DECISION_OUTCOME_MALFORMED);
+    };
+    let machine_decider = serde_json::from_str::<serde_json::Value>(&response.content)
+        .ok()
+        .and_then(|v| {
+            v.get("decided_by")
+                .and_then(|d| d.as_str())
+                .map(|d| d.starts_with("system:"))
+        })
+        .unwrap_or(false);
+    let tier_needs_human = case
+        .effective_tier
+        .map(RiskTier::parse)
+        .is_some_and(|t| matches!(t, RiskTier::High | RiskTier::Critical));
+    if machine_decider && tier_needs_human {
+        return Some(DECISION_HUMAN_REQUIRED);
+    }
+    let snapshot = CaseSnapshot {
+        id: extract_d_tag(&response.tags)
+            .unwrap_or_default()
+            .to_string(),
+        category: CaseCategory::parse(case.category),
+        created_by: case.created_by.to_string(),
+        state: CaseState::parse(case.state),
+        from_state: case.from_share_state.and_then(ShareState::parse),
+        to_state: case.to_share_state.and_then(ShareState::parse),
+        latest_decision_id: None,
+    };
+    let mut aggregate = snapshot.hydrate(response.created_at);
+    match DecisionOrchestrator.decide(
+        &mut aggregate,
+        decision_id_for_event(&response.id),
+        outcome,
+        &response.pubkey,
+        "",
+        response.created_at,
+    ) {
+        Ok(_) => None,
+        Err(OrchestrationError::Case(CaseError::SelfReview { .. })) => Some(DECISION_SELF_REVIEW),
+        Err(OrchestrationError::Case(CaseError::AlreadyTerminal(_))) => {
+            Some(DECISION_CASE_ALREADY_DECIDED)
+        }
+        Err(OrchestrationError::Case(_)) => Some(DECISION_OUTCOME_INCOMPLETE),
+        Err(OrchestrationError::ShareTransitionRejected(_)) => {
+            Some(DECISION_SHARE_TRANSITION_REJECTED)
+        }
+    }
+}
+
+// ── Which appeal a case takes ────────────────────────────────────────────────
+
+/// Case states an appeal may reopen.
+pub const CASE_STATES_APPEALABLE: [&str; 5] = [
+    "decided",
+    "delegated",
+    "promoted",
+    "precedent",
+    "superseded",
+];
+
+/// The reason a relay gives for an appeal whose `case` tag names no case.
+pub const APPEAL_CASE_MISSING: &str = "blocked: case_missing";
+
+/// The reason a relay gives for an appeal whose own `d` is the id of a case.
+/// An appeal is a 31402, addressable by `(kind, appellant, d)`: stored at a
+/// case's id, it would replace the appellant's request that case holds
+/// The appeal names its case in the `case` tag; its `d`
+/// must be its own (for example `appeal:<case>:<n>`).
+pub const APPEAL_D_NAMES_A_CASE: &str = "blocked: appeal_d_names_a_case";
+
+/// The rule for an appeal's own `d` ([`APPEAL_D_NAMES_A_CASE`]):
+/// `Some(reason)` when `appeal` is an appeal and `d_is_a_case` (the relay
+/// holds a case whose id is the appeal's `d`). Any other event is `None`.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::governance::{appeal_d_refusal, APPEAL_D_NAMES_A_CASE};
+/// let appeal = NostrEvent {
+///     id: String::new(), pubkey: String::new(), created_at: 0, kind: 31402,
+///     tags: vec![
+///         vec!["d".into(), "other-case".into()],
+///         vec!["case".into(), "case-1".into()],
+///         vec!["e".into(), "ab".repeat(32), String::new(), "appeal".into()],
+///     ],
+///     content: String::new(), sig: String::new(),
+/// };
+/// assert_eq!(appeal_d_refusal(&appeal, true), Some(APPEAL_D_NAMES_A_CASE));
+/// assert_eq!(appeal_d_refusal(&appeal, false), None);
+/// ```
+pub fn appeal_d_refusal(appeal: &NostrEvent, d_is_a_case: bool) -> Option<&'static str> {
+    (appeal.kind == KIND_ACTION_REQUEST
+        && extract_appeal_target(&appeal.tags).is_some()
+        && d_is_a_case)
+        .then_some(APPEAL_D_NAMES_A_CASE)
+}
+
+/// The reason a relay gives for an appeal signed by anyone but the author of
+/// the request the case holds (compared case-insensitively).
+pub const APPEAL_NO_STANDING: &str = "blocked: appeal_no_standing";
+
+/// The reason a relay gives for an appeal whose `appeal`-marked `e` tag names
+/// no decision it holds.
+pub const APPEAL_TARGET_MISSING: &str = "blocked: appeal_target_missing";
+
+/// The reason a relay gives for an appeal whose `appeal`-marked target is not
+/// a canonical event id (64 lower-case hex digits): only the full id names a
+/// decision. Refused before storage.
+pub const APPEAL_TARGET_MALFORMED: &str = "invalid: appeal_target_malformed";
+
+/// The reason a relay gives for an appeal that cites a decision on another
+/// case than the one its `case` tag names.
+pub const APPEAL_TARGET_MISMATCH: &str = "blocked: appeal_target_mismatch";
+
+/// The prefix of the reason a relay gives for an appeal on a case that is not
+/// decided (it is open, under review, already reopened, or closed); the case's
+/// state follows the colon.
+pub const APPEAL_CASE_NOT_APPEALABLE_PREFIX: &str = "blocked: case_not_appealable:";
+
+/// What a relay holds for the case an appeal names in its `case` tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppealedCase<'a> {
+    /// The author of the request the case holds: the only party with standing.
+    pub created_by: &'a str,
+    /// The case's state.
+    pub state: &'a str,
+}
+
+/// Whether a relay must refuse `appeal`, a kind-31402 with an `appeal`-marked
+/// `e` tag, because of the case it names and the decision it cites.
+///
+/// `case` is the case named by the appeal's `case` tag (`None` when the relay
+/// holds no such case) and `cited_decision_case` the case of the decision the
+/// `appeal`-marked `e` tag names (`None` when the relay holds no decision
+/// whose full event id is that id). In this order the cited id must be
+/// canonical ([`APPEAL_TARGET_MALFORMED`]), the case must exist ([`APPEAL_CASE_MISSING`]), the appellant
+/// must be its requester of record ([`APPEAL_NO_STANDING`]), the cited decision
+/// must exist ([`APPEAL_TARGET_MISSING`]) and be on that case
+/// ([`APPEAL_TARGET_MISMATCH`]), and the case must be decided
+/// ([`CASE_STATES_APPEALABLE`]; otherwise [`APPEAL_CASE_NOT_APPEALABLE_PREFIX`]
+/// and the state). The shape (a `case` tag distinct from `d`) is checked
+/// separately (`blocked: appeal_shape`).
+///
+/// A relay checks this before storing the appeal and reopens the case in the
+/// same step that finds it decided, so of two appeals of one case exactly one
+/// is stored; the other gets `blocked: case_not_appealable:reopened`. Any event
+/// that is not an appeal is not checked here.
+pub fn appeal_refusal(
+    appeal: &NostrEvent,
+    case: Option<&AppealedCase<'_>>,
+    cited_decision_case: Option<&str>,
+) -> Option<String> {
+    if appeal.kind != KIND_ACTION_REQUEST {
+        return None;
+    }
+    let cited_id = extract_appeal_target(&appeal.tags)?;
+    if !crate::coordinate::is_lower_hex64(cited_id) {
+        return Some(APPEAL_TARGET_MALFORMED.to_string());
+    }
+    let Some(case) = case else {
+        return Some(APPEAL_CASE_MISSING.to_string());
+    };
+    if !case.created_by.eq_ignore_ascii_case(&appeal.pubkey) {
+        return Some(APPEAL_NO_STANDING.to_string());
+    }
+    let Some(cited) = cited_decision_case else {
+        return Some(APPEAL_TARGET_MISSING.to_string());
+    };
+    let named = appeal
+        .tags
+        .iter()
+        .find(|t| t.len() >= 2 && t[0] == "case")
+        .map(|t| t[1].as_str());
+    if named != Some(cited) {
+        return Some(APPEAL_TARGET_MISMATCH.to_string());
+    }
+    if !CASE_STATES_APPEALABLE.contains(&case.state) {
+        return Some(format!("{APPEAL_CASE_NOT_APPEALABLE_PREFIX}{}", case.state));
+    }
+    None
+}
+
+// ── Which case ids an agent may open (per-agent namespace) ──────────────────
+
+/// The reason a relay gives, under its `enforce` phase, for a non-kanban
+/// kind-31402 whose `d` does not start with the case-id prefix an admin
+/// assigned to its author's agent-registry row. The request is not stored.
+pub const CASE_ID_OUTSIDE_AGENT_NAMESPACE: &str = "blocked: case_id_outside_agent_namespace";
+
+/// The reason a relay gives, under its `enforce` phase, for a non-kanban
+/// kind-31402 from a registered agent that has no case-id prefix assigned. The
+/// request is not stored; an admin assigns the prefix, then the agent
+/// publishes again.
+pub const AGENT_CASE_PREFIX_UNASSIGNED: &str = "blocked: agent_case_prefix_unassigned";
+
+/// The longest case-id prefix an admin may assign.
+pub const CASE_PREFIX_MAX_LEN: usize = 32;
+
+/// Whether `c` may appear in a case-id prefix: lower-case ASCII letters,
+/// digits, `-`, `_`, `.` and `:`. Case ids are compared byte for byte, so a
+/// prefix is kept to characters that read the same everywhere they are shown
+/// and need no escaping in a URL, a SQL literal or a JSON string.
+pub fn is_case_prefix_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | ':')
+}
+
+/// Whether two prefixes claim a common case id: one is a prefix of the other
+/// (equal prefixes included).
+pub fn case_prefixes_overlap(a: &str, b: &str) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Why a case-id prefix may not be assigned.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CasePrefixError {
+    /// The prefix is empty, which would claim every case id.
+    #[error("case_prefix must not be empty")]
+    Empty,
+    /// The prefix is longer than [`CASE_PREFIX_MAX_LEN`].
+    #[error("case_prefix is longer than {CASE_PREFIX_MAX_LEN} characters")]
+    TooLong,
+    /// The prefix holds a character outside [`is_case_prefix_char`].
+    #[error("case_prefix may hold only a-z, 0-9, '-', '_', '.' and ':' (found {0:?})")]
+    Character(char),
+    /// The prefix overlaps the kanban namespace
+    /// ([`crate::KANBAN_APPROVAL_D_PREFIX`]), which belongs to members' kanban
+    /// approval requests.
+    #[error("case_prefix overlaps the kanban namespace \"kanban-approval:\"")]
+    KanbanNamespace,
+    /// The prefix overlaps another agent's prefix (the other prefix is named).
+    #[error("case_prefix overlaps another agent's prefix {0:?}")]
+    Overlaps(String),
+}
+
+/// Whether `prefix` may be assigned to an agent whose fellow agents hold
+/// `others` (their assigned prefixes; the agent's own current prefix is not
+/// among them). A prefix is refused when it is empty, too long, uses a
+/// character outside [`is_case_prefix_char`], overlaps the kanban namespace,
+/// or overlaps (is a prefix of, is prefixed by, or equals) another agent's.
+pub fn case_prefix_refusal(prefix: &str, others: &[&str]) -> Result<(), CasePrefixError> {
+    if prefix.is_empty() {
+        return Err(CasePrefixError::Empty);
+    }
+    if prefix.chars().count() > CASE_PREFIX_MAX_LEN {
+        return Err(CasePrefixError::TooLong);
+    }
+    if let Some(c) = prefix.chars().find(|c| !is_case_prefix_char(*c)) {
+        return Err(CasePrefixError::Character(c));
+    }
+    if case_prefixes_overlap(prefix, crate::kanban::KANBAN_APPROVAL_D_PREFIX) {
+        return Err(CasePrefixError::KanbanNamespace);
+    }
+    if let Some(other) = others
+        .iter()
+        .find(|o| !o.is_empty() && case_prefixes_overlap(prefix, o))
+    {
+        return Err(CasePrefixError::Overlaps((*other).to_string()));
+    }
+    Ok(())
+}
+
+/// Whether the per-agent namespace rule applies to `event`: a kind-31402 that
+/// opens or re-posts the case its `d` names. A kanban approval request keeps
+/// its own namespace rule ([`crate::kanban_namespace_refusal`]), and an appeal
+/// (an `e` tag marked `appeal`) reopens the case its `case` tag names rather
+/// than opening one, so neither is checked here.
+pub fn agent_namespace_applies(event: &NostrEvent) -> bool {
+    event.kind == KIND_ACTION_REQUEST
+        && !crate::kanban::is_kanban_approval_request(event)
+        && extract_appeal_target(&event.tags).is_none()
+}
+
+/// The per-agent namespace rule for a kind-31402: `Some(reason)` when its
+/// author's agent may not open the case its `d` names.
+///
+/// `prefix` is the case-id prefix assigned to the author's agent-registry
+/// row, or `None` when none is assigned (an empty string counts as none). A
+/// request the rule does not apply to ([`agent_namespace_applies`]) is never
+/// refused. The `d` is compared byte for byte, as everywhere else.
+///
+/// A relay runs this in two phases: under `warn` it admits the request and
+/// logs the reason; under `enforce` it refuses the request before storage with
+/// the reason ([`CASE_ID_OUTSIDE_AGENT_NAMESPACE`] or
+/// [`AGENT_CASE_PREFIX_UNASSIGNED`]).
+pub fn agent_namespace_refusal(event: &NostrEvent, prefix: Option<&str>) -> Option<&'static str> {
+    if !agent_namespace_applies(event) {
+        return None;
+    }
+    let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
+        return Some(AGENT_CASE_PREFIX_UNASSIGNED);
+    };
+    let d = extract_d_tag(&event.tags).unwrap_or("");
+    (!d.starts_with(prefix)).then_some(CASE_ID_OUTSIDE_AGENT_NAMESPACE)
+}
+
+// ── Governance envelopes a kind-5 may not delete ────────────────────────────
+
+/// The reason a relay gives for a kind-5 deletion that names a governance
+/// event the relay has projected: a 31402 a case holds, a 31403 with a
+/// decision row (a first-order decision or a supersession), or an appeal the
+/// relay admitted. The deletion is refused whole, before anything is deleted.
+/// Without this a signer (or a moderator) could delete the signed envelope of
+/// a decision in force while its decision row survived, and a consumer that
+/// verifies each 31403 itself could no longer fetch the evidence.
+pub const GOVERNANCE_EVENT_PROTECTED: &str = "blocked: governance_event_protected";
+
+/// The governance kinds whose events a relay projects into case and decision
+/// rows (31402 requests and appeals, 31403 decisions and supersessions). The
+/// other governance kinds (31400, 31401, 31404, 31405) have no projection row,
+/// so a kind-5 may delete them.
+pub const PROJECTED_GOVERNANCE_KINDS: [u64; 2] = [KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE];
+
+/// The addresses a kind-5 names with `a` tags (`<kind>:<pubkey>:<d>`) whose
+/// kind is one of [`PROJECTED_GOVERNANCE_KINDS`], as `(kind, pubkey, d)`. A
+/// relay looks up the stored versions at each (up to the deletion's
+/// `created_at`) before it lets the deletion run.
+///
+/// Each value is read by [`crate::coordinate::parse_coordinate`], the parser
+/// the relay's deleter also uses (the two used to differ,
+/// so `31403.0` passed this check and was then deleted as kind 31403). A
+/// value that is not canonical is not returned here; a relay refuses the
+/// whole kind-5 first ([`crate::coordinate::deletion_target_refusal`]).
+pub fn deletion_governance_addresses(deletion: &NostrEvent) -> Vec<(u64, &str, &str)> {
+    crate::coordinate::deletion_coordinates(deletion)
+        .into_iter()
+        .filter(|c| PROJECTED_GOVERNANCE_KINDS.contains(&c.kind))
+        .map(|c| (c.kind, c.pubkey, c.d))
+        .collect()
 }
 
 // ── Governance event validation (P2: authz / append-only audit log) ──────────
@@ -3340,6 +4046,63 @@ mod task_property_tests {
         }
     }
 
+    /// ADR-2024 Decision 3: with no operator panel declaration, the advertised
+    /// default is a floor. An agent that declares `low` and cites no panel no
+    /// longer sets its own boundary; under the legacy rule it did.
+    #[test]
+    fn declared_low_without_panel_folds_up_to_advertised_default() {
+        for default in [RiskTier::Low, RiskTier::Medium, RiskTier::High] {
+            let bound = effective_tier_bound(None, None, Some(RiskTier::Low), default);
+            assert_eq!(bound, default, "low folds up to the advertised {default:?}");
+        }
+        // The escape the decision closes, pinned so the difference is visible.
+        assert_eq!(
+            effective_tier(None, None, Some(RiskTier::Low), RiskTier::Medium),
+            RiskTier::Low
+        );
+        // A request's own restatement is agent input too: it may raise the
+        // boundary, never pull it under the floor.
+        let loose = TaskProperties::new(
+            Verifiability::Inspectable,
+            Reversibility::Reversible,
+            Stakes::Bounded,
+        );
+        assert_eq!(
+            effective_tier_bound(None, Some(&loose), Some(RiskTier::Low), RiskTier::Medium),
+            RiskTier::Medium
+        );
+        // Agent inputs still raise it.
+        assert_eq!(
+            effective_tier_bound(None, None, Some(RiskTier::Critical), RiskTier::Medium),
+            RiskTier::Critical
+        );
+    }
+
+    /// ADR-2024: an operator's panel declaration still governs under the
+    /// bound rule. A bound panel that declares low-risk work lets the agent's
+    /// `low` stand, exactly as the legacy rule does, over every triple.
+    #[test]
+    fn bound_rule_matches_legacy_whenever_the_operator_declares_properties() {
+        let tiers = [
+            None,
+            Some(RiskTier::Low),
+            Some(RiskTier::Medium),
+            Some(RiskTier::High),
+            Some(RiskTier::Critical),
+        ];
+        for props in all_triples() {
+            for declared in tiers {
+                for default in [RiskTier::Low, RiskTier::Medium, RiskTier::High] {
+                    assert_eq!(
+                        effective_tier_bound(Some(&props), None, declared, default),
+                        effective_tier(Some(&props), None, declared, default),
+                        "{props:?} declared={declared:?} default={default:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// FR3.3: an entirely unlabelled request folds to exactly the relay's
     /// advertised default, not to the accidental `Medium` of an absent tag.
     #[test]
@@ -3783,5 +4546,400 @@ mod receipt_stage_tests {
         assert!(ReceiptStage::Applied.is_applied());
         assert!(ReceiptStage::AppliedManually.is_applied());
         assert!(!ReceiptStage::ConsumerReceived.is_applied());
+    }
+}
+
+#[cfg(test)]
+mod request_case_tests {
+    use super::*;
+
+    const AGENT: &str = "aa";
+    const OTHER: &str = "bb";
+
+    fn request(pubkey: &str, at: u64, tags: Vec<Vec<String>>) -> NostrEvent {
+        NostrEvent {
+            id: format!("req-{pubkey}-{at}"),
+            pubkey: pubkey.into(),
+            created_at: at,
+            kind: KIND_ACTION_REQUEST,
+            tags,
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    fn d(case: &str) -> Vec<Vec<String>> {
+        vec![vec!["d".into(), case.into()]]
+    }
+
+    fn held<'a>(by: &'a str, state: &'a str, id: Option<&'a str>, at: Option<u64>) -> HeldCase<'a> {
+        HeldCase {
+            created_by: by,
+            state,
+            request_id: id,
+            request_created_at: at,
+        }
+    }
+
+    #[test]
+    fn a_request_opening_a_new_case_is_not_refused() {
+        assert_eq!(
+            request_case_refusal(&request(AGENT, 10, d("c")), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_request_for_a_case_another_author_holds_is_refused() {
+        let r = request(AGENT, 200, d("c"));
+        let h = held(OTHER, "open", Some("req-bb-100"), Some(100));
+        assert_eq!(request_case_refusal(&r, Some(&h)), Some(REQUEST_CASE_HELD));
+    }
+
+    #[test]
+    fn the_authors_newer_repost_on_an_undecided_case_is_taken() {
+        for state in CASE_STATES_OPEN_TO_REPOST {
+            let r = request(AGENT, 200, d("c"));
+            let h = held(AGENT, state, Some("req-aa-100"), Some(100));
+            assert_eq!(request_case_refusal(&r, Some(&h)), None, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_repost_on_a_decided_case_is_refused() {
+        for state in ["approved", "rejected", "closed", "expired"] {
+            let r = request(AGENT, 200, d("c"));
+            let h = held(AGENT, state, Some("req-aa-100"), Some(100));
+            assert_eq!(
+                request_case_refusal(&r, Some(&h)),
+                Some(REQUEST_CASE_HELD),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_or_same_second_repost_is_refused() {
+        let h = held(AGENT, "open", Some("an-earlier-version"), Some(100));
+        for at in [50, 100] {
+            let r = request(AGENT, at, d("c"));
+            assert_eq!(
+                request_case_refusal(&r, Some(&h)),
+                Some(REQUEST_CASE_HELD),
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_request_no_longer_stored_counts_as_oldest() {
+        let r = request(AGENT, 1, d("c"));
+        let h = held(AGENT, "open", Some("swept"), None);
+        assert_eq!(request_case_refusal(&r, Some(&h)), None);
+    }
+
+    #[test]
+    fn a_repeat_of_the_held_request_is_not_refused() {
+        let r = request(OTHER, 100, d("c"));
+        let h = held(OTHER, "approved", Some("req-bb-100"), Some(100));
+        assert_eq!(request_case_refusal(&r, Some(&h)), None);
+    }
+
+    #[test]
+    fn appeals_and_other_kinds_are_not_checked() {
+        let mut tags = d("c");
+        tags.push(vec![
+            "e".into(),
+            "dec".into(),
+            String::new(),
+            "appeal".into(),
+        ]);
+        let appeal = request(AGENT, 200, tags);
+        let h = held(OTHER, "approved", Some("x"), Some(100));
+        assert_eq!(request_case_refusal(&appeal, Some(&h)), None);
+        let mut response = request(AGENT, 200, d("c"));
+        response.kind = KIND_ACTION_RESPONSE;
+        assert_eq!(request_case_refusal(&response, Some(&h)), None);
+    }
+
+    #[test]
+    fn a_request_without_d_names_its_own_id() {
+        let r = request(AGENT, 1, vec![]);
+        assert_eq!(request_case_id(&r), r.id);
+        assert_eq!(request_case_id(&request(AGENT, 1, d("c"))), "c");
+    }
+}
+
+#[cfg(test)]
+mod supersession_tests {
+    use super::*;
+
+    const CASE: &str = "case-1";
+    const BOB: &str = "bob";
+    const CAROL: &str = "carol";
+    const ADMIN: u8 = 3;
+    const OWNER: u8 = 4;
+
+    fn response(id: &str, pubkey: &str, tags: Vec<Vec<String>>) -> NostrEvent {
+        NostrEvent {
+            id: id.into(),
+            pubkey: pubkey.into(),
+            created_at: 10,
+            kind: KIND_ACTION_RESPONSE,
+            tags,
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    fn superseding(id: &str, pubkey: &str, case: &str) -> NostrEvent {
+        response(
+            id,
+            pubkey,
+            vec![
+                vec!["d".into(), case.into()],
+                vec![
+                    "e".into(),
+                    "a".repeat(64),
+                    String::new(),
+                    "supersedes".into(),
+                ],
+            ],
+        )
+    }
+
+    fn target<'a>(signer: &'a str, case: &'a str, by: Option<&'a str>) -> SupersededDecision<'a> {
+        SupersededDecision {
+            signer,
+            case_id: case,
+            superseded_by: by,
+        }
+    }
+
+    #[test]
+    fn the_signer_or_a_higher_role_may_supersede_an_effective_decision() {
+        let t = target(BOB, CASE, None);
+        let own = superseding(&"b".repeat(64), BOB, CASE);
+        assert_eq!(supersession_refusal(&own, Some(&t), ADMIN, ADMIN), None);
+        let owner = superseding(&"c".repeat(64), CAROL, CASE);
+        assert_eq!(supersession_refusal(&owner, Some(&t), ADMIN, OWNER), None);
+    }
+
+    #[test]
+    fn each_refusal_has_its_reason_in_order() {
+        let e = superseding(&"c".repeat(64), CAROL, CASE);
+        assert_eq!(
+            supersession_refusal(&e, None, ADMIN, OWNER),
+            Some(SUPERSESSION_TARGET_MISSING)
+        );
+        assert_eq!(
+            supersession_refusal(&e, Some(&target(BOB, "case-2", None)), ADMIN, OWNER),
+            Some(SUPERSESSION_CASE_MISMATCH)
+        );
+        assert_eq!(
+            supersession_refusal(&e, Some(&target(BOB, CASE, Some("dec-x"))), ADMIN, OWNER),
+            Some(SUPERSESSION_TARGET_ALREADY_SUPERSEDED)
+        );
+        assert_eq!(
+            supersession_refusal(&e, Some(&target(BOB, CASE, None)), ADMIN, ADMIN),
+            Some(SUPERSESSION_UNAUTHORISED)
+        );
+    }
+
+    #[test]
+    fn a_repeat_of_the_successor_is_not_refused() {
+        let e = superseding(&"c".repeat(64), CAROL, CASE);
+        let own = decision_id_for_event(&e.id);
+        let t = target(BOB, CASE, Some(&own));
+        assert_eq!(supersession_refusal(&e, Some(&t), ADMIN, OWNER), None);
+    }
+
+    #[test]
+    fn a_first_order_decision_and_other_kinds_are_not_checked() {
+        let first_order = response("x", BOB, vec![vec!["d".into(), CASE.into()]]);
+        assert_eq!(supersession_refusal(&first_order, None, 0, 0), None);
+        let mut request = superseding("y", BOB, CASE);
+        request.kind = KIND_ACTION_REQUEST;
+        assert_eq!(supersession_refusal(&request, None, 0, 0), None);
+    }
+
+    #[test]
+    fn the_decision_id_is_the_first_sixteen_characters() {
+        assert_eq!(
+            decision_id_for_event(&format!("{}{}", "0123456789abcdef", "f".repeat(48))),
+            "dec-0123456789abcdef"
+        );
+        assert_eq!(decision_id_for_event("abc"), "dec-abc");
+    }
+
+    #[test]
+    fn the_reasons_are_the_documented_wire_strings() {
+        assert_eq!(
+            SUPERSESSION_TARGET_ALREADY_SUPERSEDED,
+            "blocked: supersession_target_already_superseded"
+        );
+        assert_eq!(
+            SUPERSESSION_TARGET_MISSING,
+            "blocked: supersession_target_missing"
+        );
+        assert_eq!(
+            SUPERSESSION_CASE_MISMATCH,
+            "blocked: supersession_case_mismatch"
+        );
+        assert_eq!(
+            SUPERSESSION_UNAUTHORISED,
+            "blocked: supersession_unauthorised"
+        );
+    }
+}
+
+#[cfg(test)]
+mod agent_namespace_tests {
+    //! The per-agent case-id namespace (ADR-2024 option 2): an admin-assigned
+    //! prefix per registered agent, checked against a non-kanban 31402's `d`.
+    use super::*;
+
+    fn request(d: &str, extra: &[&[&str]]) -> NostrEvent {
+        let mut tags = vec![vec!["d".to_string(), d.to_string()]];
+        tags.extend(
+            extra
+                .iter()
+                .map(|t| t.iter().map(|s| s.to_string()).collect()),
+        );
+        NostrEvent {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1,
+            kind: KIND_ACTION_REQUEST,
+            tags,
+            content: "{}".into(),
+            sig: "c".repeat(128),
+        }
+    }
+
+    /// VisionClaw's case ids (`vc-elev-<slug>`, `vc-decelev-<slug>` and the
+    /// re-proposal form `…--<n>`) all fall inside the prefix `vc-`.
+    #[test]
+    fn visionclaw_shaped_ids_are_inside_the_vc_prefix() {
+        for d in [
+            "vc-elev-golden-example",
+            "vc-decelev-golden-example",
+            "vc-elev-golden-example--2",
+            "vc-decelev-golden-example--12",
+        ] {
+            assert_eq!(
+                agent_namespace_refusal(&request(d, &[]), Some("vc-")),
+                None,
+                "{d}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_outside_the_prefix_and_an_unassigned_agent_are_refused_with_distinct_reasons() {
+        assert_eq!(
+            agent_namespace_refusal(&request("vc-elev-x", &[]), Some("jj-")),
+            Some(CASE_ID_OUTSIDE_AGENT_NAMESPACE)
+        );
+        // Byte-exact: a differently cased id is outside.
+        assert_eq!(
+            agent_namespace_refusal(&request("VC-elev-x", &[]), Some("vc-")),
+            Some(CASE_ID_OUTSIDE_AGENT_NAMESPACE)
+        );
+        assert_eq!(
+            agent_namespace_refusal(&request("vc-elev-x", &[]), None),
+            Some(AGENT_CASE_PREFIX_UNASSIGNED)
+        );
+        assert_eq!(
+            agent_namespace_refusal(&request("vc-elev-x", &[]), Some("")),
+            Some(AGENT_CASE_PREFIX_UNASSIGNED)
+        );
+        assert_ne!(
+            CASE_ID_OUTSIDE_AGENT_NAMESPACE,
+            AGENT_CASE_PREFIX_UNASSIGNED
+        );
+    }
+
+    #[test]
+    fn kanban_requests_appeals_and_other_kinds_are_not_this_rules_business() {
+        let kanban = request("kanban-approval:abc", &[&["k", "30302"]]);
+        assert!(!agent_namespace_applies(&kanban));
+        assert_eq!(agent_namespace_refusal(&kanban, None), None);
+        let appeal = request(
+            "elsewhere:appeal-1",
+            &[
+                &["case", "vc-elev-x"],
+                &["e", &"f".repeat(64), "", "appeal"],
+            ],
+        );
+        assert_eq!(agent_namespace_refusal(&appeal, Some("vc-")), None);
+        let mut decision = request("vc-elev-x", &[]);
+        decision.kind = KIND_ACTION_RESPONSE;
+        assert_eq!(agent_namespace_refusal(&decision, None), None);
+    }
+
+    #[test]
+    fn prefixes_are_validated_on_assignment() {
+        assert_eq!(case_prefix_refusal("vc-", &[]), Ok(()));
+        assert_eq!(case_prefix_refusal("urn:agentbox:", &["vc-"]), Ok(()));
+        assert_eq!(case_prefix_refusal("", &[]), Err(CasePrefixError::Empty));
+        assert_eq!(
+            case_prefix_refusal(&"a".repeat(CASE_PREFIX_MAX_LEN + 1), &[]),
+            Err(CasePrefixError::TooLong)
+        );
+        assert_eq!(
+            case_prefix_refusal("VC-", &[]),
+            Err(CasePrefixError::Character('V'))
+        );
+        assert_eq!(
+            case_prefix_refusal("vc %", &[]),
+            Err(CasePrefixError::Character(' '))
+        );
+        // The kanban namespace, either way round.
+        for p in ["kanban-approval:", "kanban", "k", "kanban-approval:x"] {
+            assert_eq!(
+                case_prefix_refusal(p, &[]),
+                Err(CasePrefixError::KanbanNamespace),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_prefixes_are_refused_either_way_round() {
+        for (new, other) in [("vc-", "vc-"), ("vc", "vc-"), ("vc-elev-", "vc-")] {
+            assert_eq!(
+                case_prefix_refusal(new, &[other]),
+                Err(CasePrefixError::Overlaps(other.to_string())),
+                "{new} against {other}"
+            );
+        }
+        assert_eq!(case_prefix_refusal("vd-", &["vc-"]), Ok(()));
+        assert!(case_prefixes_overlap("vc-", "vc-elev-"));
+        assert!(!case_prefixes_overlap("vc-", "vd-"));
+    }
+
+    #[test]
+    fn deletion_addresses_name_only_projected_governance_kinds() {
+        let mut deletion = request("unused", &[]);
+        deletion.kind = 5;
+        deletion.tags = vec![
+            vec!["a".into(), format!("31403:{}:vc-elev-x", "b".repeat(64))],
+            vec![
+                "a".into(),
+                format!("31402:{}:vc-elev-x:with-colon", "b".repeat(64)),
+            ],
+            vec!["a".into(), format!("31400:{}:panel", "b".repeat(64))],
+            vec!["a".into(), "30023:x:y".into()],
+            vec!["a".into(), "junk".into()],
+        ];
+        let b = "b".repeat(64);
+        assert_eq!(
+            deletion_governance_addresses(&deletion),
+            vec![
+                (31403, b.as_str(), "vc-elev-x"),
+                (31402, b.as_str(), "vc-elev-x:with-colon")
+            ]
+        );
     }
 }

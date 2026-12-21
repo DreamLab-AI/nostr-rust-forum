@@ -29,6 +29,7 @@ use super::calendar_projection;
 use super::filter::{self, NostrFilter};
 use super::kanban_gate;
 use super::nip42::{self, AuthMode};
+use super::panel_binding;
 use super::receipts::{self, ReceiptOutcome, ReceiptStore};
 use super::NostrRelayDO;
 
@@ -421,6 +422,38 @@ pub(crate) fn plan_request_boundary(
     advertised_default: RiskTier,
     calibration_key: &[u8],
 ) -> RequestBoundary {
+    plan_boundary_with(
+        governance::effective_tier,
+        case_id,
+        request_pubkey,
+        request_tags,
+        request_content,
+        panel_tags,
+        advertised_default,
+        calibration_key,
+    )
+}
+
+/// The rule that turns (panel properties, request properties, declared tier,
+/// advertised default) into the effective tier: [`governance::effective_tier`]
+/// for the legacy boundary, [`governance::effective_tier_bound`] for ADR-2024's.
+pub(crate) type TierRule =
+    fn(Option<&TaskProperties>, Option<&TaskProperties>, Option<RiskTier>, RiskTier) -> RiskTier;
+
+/// [`plan_request_boundary`] with the tier rule as a parameter, so the legacy
+/// and the operator-bound (ADR-2024) boundaries are derived by one body and
+/// cannot drift apart in anything but the rule.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_boundary_with(
+    tier_rule: TierRule,
+    case_id: &str,
+    request_pubkey: &str,
+    request_tags: &[Vec<String>],
+    request_content: &str,
+    panel_tags: Option<&[Vec<String>]>,
+    advertised_default: RiskTier,
+    calibration_key: &[u8],
+) -> RequestBoundary {
     let panel_props = panel_tags.and_then(TaskProperties::from_tags);
     // ADR-2013: an ontology proposal's `level` tag contributes a property floor
     // of its own — `schema` and `demotion` carry `stakes: critical`, whose
@@ -435,7 +468,7 @@ pub(crate) fn plan_request_boundary(
     );
     let merged = TaskProperties::merge_opt(panel_props.as_ref(), request_props.as_ref());
     let declared = declared_tier(request_tags, request_content);
-    let effective = governance::effective_tier(
+    let effective = tier_rule(
         panel_props.as_ref(),
         request_props.as_ref(),
         declared,
@@ -482,6 +515,12 @@ pub(crate) fn plan_request_boundary(
 }
 
 /// The `broker_cases` columns the 31403 projection reads to hydrate a case
+/// aggregate (COM-16). Binds `?1` case id; deserialises to [`BrokerCaseRow`].
+pub(crate) const BROKER_CASE_ROW_SQL: &str =
+    "SELECT category, state, effective_tier, nostr_event_id, created_by, \
+     from_share_state, to_share_state FROM broker_cases WHERE id = ?1 LIMIT 1";
+
+/// The `broker_cases` columns the 31403 projection reads to hydrate a case
 /// aggregate (COM-16). Deserialised straight from a D1 row.
 #[derive(serde::Deserialize)]
 pub(crate) struct BrokerCaseRow {
@@ -523,7 +562,7 @@ pub(crate) struct ResponseProjection {
 /// routes the parsed outcome through **`DecisionOrchestrator::decide`**, so a
 /// `delegate`/`promote`/`precedent` outcome reaches the matching `CaseState`
 /// instead of the former fixed `under_review` fallback. The `Env`/D1 read + write
-/// stay in [`NostrRelayDO::project_action_response`]; this pure seam is what makes
+/// stay in `decision_gate` (which runs it before storage); this pure seam is what makes
 /// the lifecycle unit-testable in the worker crate without a live D1.
 ///
 /// ADR-2011 / DDD §6 invariants 4 and 8: a case whose **effective** tier is
@@ -651,7 +690,7 @@ pub(crate) fn plan_action_response(
 /// `e`-tag; resolving that event id to its decision id is this same deterministic
 /// derivation, so the superseded row can be located without a second lookup.
 pub(crate) fn decision_id_for_event(event_id: &str) -> String {
-    format!("dec-{}", &event_id[..16.min(event_id.len())])
+    governance::decision_id_for_event(event_id)
 }
 
 /// The persistable result of projecting a *superseding* 31403 onto a case
@@ -737,7 +776,9 @@ pub(crate) struct SupersessionContext<'a> {
     pub case_id: &'a str,
     /// The case the superseded decision row belongs to.
     pub superseded_case_id: &'a str,
-    /// The superseded decision's `superseded_by`; `Some` means it is not effective.
+    /// The superseded decision's `superseded_by`: `None` while it is effective,
+    /// or the superseding event's own decision id once the relay has taken the
+    /// successor slot for it; any other value means another successor holds it.
     pub superseded_by: Option<&'a str>,
     /// The `d`-tag case's row; `None` when the case does not exist.
     pub case_row: Option<&'a BrokerCaseRow>,
@@ -758,54 +799,6 @@ pub(crate) struct SupersededDecisionRow {
     /// Its successor, if it has been superseded already.
     #[serde(default)]
     pub superseded_by: Option<String>,
-}
-
-/// Why a superseding 31403 is refused at ingest, before it is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SupersessionRefusal {
-    /// The `supersedes` `e` tag names no known decision.
-    TargetMissing,
-    /// The decision belongs to another case than the event's `d` tag.
-    CaseMismatch,
-    /// The decision already has a successor.
-    TargetAlreadySuperseded,
-    /// The signer is neither the original signer nor a higher governance role.
-    Unauthorised,
-}
-
-impl SupersessionRefusal {
-    /// The `OK false` reason sent to the signer.
-    pub(crate) fn reason(self) -> &'static str {
-        match self {
-            Self::TargetMissing => "blocked: supersession_target_missing",
-            Self::CaseMismatch => "blocked: supersession_case_mismatch",
-            Self::TargetAlreadySuperseded => "blocked: supersession_target_already_superseded",
-            Self::Unauthorised => "blocked: supersession_unauthorised",
-        }
-    }
-}
-
-/// The pure part of the ingest gate: the decision must exist, belong to the case
-/// the event names, and still be effective. Authority is checked after, because
-/// it needs the role ranks.
-pub(crate) fn supersession_ingest_refusal(
-    event_id: &str,
-    case_id: &str,
-    target: Option<&SupersededDecisionRow>,
-) -> std::result::Result<(), SupersessionRefusal> {
-    let target = target.ok_or(SupersessionRefusal::TargetMissing)?;
-    if target.case_id != case_id {
-        return Err(SupersessionRefusal::CaseMismatch);
-    }
-    // A redelivery of the very event that already superseded the target must
-    // pass: NIP-01 wants a duplicate accepted (`OK true`), and the projection
-    // reports it as `DuplicateIgnored`. Only a *different* successor refuses.
-    match target.superseded_by.as_deref() {
-        Some(by) if by != decision_id_for_event(event_id) => {
-            Err(SupersessionRefusal::TargetAlreadySuperseded)
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Why an appeal is refused (stage error `projection-failed`).
@@ -944,7 +937,14 @@ pub(crate) fn plan_supersession(
     if ctx.superseded_case_id != ctx.case_id {
         return Err(SupersessionError::CaseMismatch);
     }
-    if ctx.superseded_by.is_some() {
+    // The relay takes the target's successor slot for this event before
+    // storing it (`supersession_gate`), so a mark naming this very event is
+    // its own claim, not another successor.
+    let superseding_decision_id = decision_id_for_event(superseding_event_id);
+    if ctx
+        .superseded_by
+        .is_some_and(|by| by != superseding_decision_id)
+    {
         return Err(SupersessionError::TargetAlreadySuperseded);
     }
     if !state_supersedable(&row.state) {
@@ -976,7 +976,6 @@ pub(crate) fn plan_supersession(
         latest_decision_id: Some(superseded_decision_id.clone()),
     };
     let mut case = snapshot.hydrate(now);
-    let superseding_decision_id = decision_id_for_event(superseding_event_id);
 
     case.supersede(
         superseding_decision_id.clone(),
@@ -1437,6 +1436,20 @@ impl NostrRelayDO {
         // Admitting the *ask* is safe because the column ENTRY is checked
         // separately: `kanban_approval_gate` below refuses a card version that
         // enters an approval column without an admin-approved request.
+        //
+        // The exception is confined to the kanban namespace, checked first and
+        // for every author: a kanban request must have a `kanban-approval:` `d`,
+        // and no other 31402 may use that prefix. A case id belongs to the
+        // first request that opens it (`CASE_UPSERT_SQL`), so a member's kanban
+        // request with a governance case's `d` (predictable from public labels)
+        // used to take the case before its agent asked, after which every
+        // decision on the agent's request was refused before storage. Who may publish a 31402 at all: an active
+        // registered agent (any `d` outside the kanban namespace), or any
+        // whitelisted member (kanban namespace only).
+        if let Some(reason) = nostr_bbs_core::kanban_namespace_refusal(&event) {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
         if governance::is_governance_kind(event.kind)
             && event.kind != governance::KIND_ACTION_RESPONSE
             && !nostr_bbs_core::is_kanban_approval_request(&event)
@@ -1448,6 +1461,41 @@ impl NostrRelayDO {
                 false,
                 "blocked: pubkey not in agent registry",
             );
+            return;
+        }
+
+        // An event whose projection (or whose pre-storage
+        // governance gates) needs a table the schema pass has not completed
+        // is refused here, before storage, with a retryable error naming the
+        // table. Before, the projection failed after the event was stored and
+        // acknowledged, and a gate that read a missing column took the error
+        // for "nothing found" (the rationale check was skipped). See
+        // `projection_schema`.
+        if let Some(reason) = self.projection_schema_refusal(event.kind).await {
+            Self::send_ok(ws, &event.id, false, &reason);
+            return;
+        }
+
+        // ADR-2024 option 2: a non-kanban 31402 (not an appeal) opens or
+        // re-posts only a case id inside the prefix an admin assigned to its
+        // author's registry row. `GOVERNANCE_CASE_NAMESPACE=warn` (default)
+        // admits and logs a request outside it; `enforce` refuses it here,
+        // before storage, with `blocked: case_id_outside_agent_namespace` or
+        // `blocked: agent_case_prefix_unassigned`. See `case_namespace`.
+        if let Some(reason) = self.case_namespace_refusal(&event).await {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
+
+        // KF-44: a kind-5 that names a governance event the relay has
+        // projected (a request a case holds, a decision or supersession with a
+        // decision row, an admitted appeal) is refused whole, for every
+        // signer, before it is stored and so before anything is deleted or
+        // tombstoned: `blocked: governance_event_protected`. Before, deleting
+        // the decision in force left its row standing without the signed
+        // evidence. See `governance_deletion`.
+        if let Some(reason) = self.governance_deletion_refusal(&event).await {
+            Self::send_ok(ws, &event.id, false, reason);
             return;
         }
 
@@ -1473,6 +1521,23 @@ impl NostrRelayDO {
                 return;
             }
 
+            // A first-order decision must cite the request its case holds.
+            // Checked HERE, before `save_event`: storing a 31403 evicts the
+            // signer's earlier 31403 with the same `d`, so a decision whose
+            // `d` names one case and whose `e` cites another request (a
+            // member's kanban request reusing a live case's id) would replace
+            // the signer's real decision on that case even though its
+            // projection is then refused. See `decision_binding`.
+            if super::decision_binding::binds_by_request(&event) {
+                let held = self.case_request(case_id).await;
+                if let Some(reason) =
+                    super::decision_binding::response_binding_refusal(&event, &held)
+                {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
+            }
+
             // FR2.2: a decision on a consequential case must carry the human's
             // own words. Enforced HERE, before `save_event`, because a 31403 is
             // a signed event any client or script can publish straight to the
@@ -1495,25 +1560,49 @@ impl NostrRelayDO {
             }
         }
 
-        // F6 (DDD §7a.1): a *superseding* kind-31403 — one carrying an `e`-tag
-        // with the `supersedes` marker — is additionally authority-gated. Only
-        // the original decision's signer, or a human of a strictly higher
-        // governance role, may supersede a published decision. The
-        // `RelayGovernanceGate` rejects any other superseder here, exactly as it
-        // rejects an orphan response under Invariant 2 — before the event is
-        // saved or projected.
-        if event.kind == governance::KIND_ACTION_RESPONSE {
-            if let Some(superseded_event_id) = governance::extract_supersedes_target(&event.tags) {
-                let case_id = governance::extract_d_tag(&event.tags).unwrap_or("");
-                if let Err(refusal) = self
-                    .supersession_authorised(&event.pubkey, &event.id, case_id, superseded_event_id)
-                    .await
-                {
-                    Self::send_ok(ws, &event.id, false, refusal.reason());
-                    return;
-                }
-            }
+        // A 31403 whose content a moderator removed is refused before every
+        // other gate (`blocked: decision_removed_by_moderation`), read from
+        // the decision row's removal record, which outlives the tombstones: a
+        // database reset empties those, and before this check a removed
+        // orphan had none. A resend of the original is never stored again.
+        if let Err(reason) = super::decision_gate::removed_decision_refusal(self, &event).await {
+            Self::send_ok(ws, &event.id, false, &reason);
+            return;
         }
+
+        // F6 (DDD §7a): a *superseding* kind-31403 — one carrying an `e`-tag
+        // with the `supersedes` marker — is checked here, before storage, by
+        // everything its projection checks: the target exists, is on the same
+        // case and is the head of its chain; the signer is the target's signer
+        // or of a strictly higher governance role (§7a.1); and the plan
+        // (stated reason, supersedable state, human decider on a high case,
+        // no self-review) holds. Its successor slot is taken just before the
+        // save below, so two supersessions of one decision cannot both be
+        // stored. See `supersession_gate`.
+        let admitted_supersession = match super::supersession_gate::admit(self, &event).await {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
+            }
+        };
+
+        // A first-order kind-31403 (no `supersedes` tag) is checked here,
+        // before storage, by everything its projection checks: the case is
+        // open to a decision (otherwise `blocked: case_already_decided`), a
+        // recognised outcome, a human on a high case, no self-review, a
+        // complete outcome and a forward share move. It is then projected
+        // before it is stored (the projection batch is the claim on the
+        // case), so a decision on a decided case never replaces the signer's
+        // decision in force, and of two decisions racing on one open case
+        // only one is stored. See `decision_gate`.
+        let admitted_decision = match super::decision_gate::admit(self, &event).await {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
+            }
+        };
 
         // Appeal standing (DDD §7a.2): an appeal-marked 31402 must name its case in
         // a `case` tag distinct from its `d` tag, or it would replace the
@@ -1526,10 +1615,39 @@ impl NostrRelayDO {
             return;
         }
 
+        // An appeal is checked here, before storage, by everything its
+        // projection checks (DDD §7a.2): the case exists, the appellant is
+        // its requester of record, the cited decision exists and is on that
+        // case, and the case is decided. It reopens the case before it is
+        // stored, so of two appeals of one case only one is stored. A refused
+        // appeal is `OK false`, not stored and not broadcast. See
+        // `appeal_gate`.
+        let admitted_appeal = match super::appeal_gate::admit(self, &event).await {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
+            }
+        };
+
+        // A request its case would not take is refused before storage
+        // (`blocked: case_held_by_another_request`, governance contract v1):
+        // the case named by its `d` belongs to another author, is decided, or
+        // holds a newer request. Before, it was stored and acknowledged while
+        // the case kept the other request. See
+        // `case_holding`.
+        if super::case_holding::opens_or_reposts_case(&event) {
+            let held = self.case_holder(governance::request_case_id(&event)).await;
+            if let Some(reason) = super::case_holding::request_ingest_refusal(&event, &held) {
+                Self::send_ok(ws, &event.id, false, reason);
+                return;
+            }
+        }
+
         // A `sealed` tag belongs only on a kind-42 envelope (finding 1: any
         // other kind carrying one could steer sealed-target resolution), and
         // the topic marker only on a topic root, never beside a reply tag.
-        if event.kind != 42 && nostr_bbs_core::sealed::has_sealed_tag(&event.tags) {
+        if event.kind != 42 && nostr_bbs_sealed_original::has_sealed_tag(&event.tags) {
             Self::send_ok(
                 ws,
                 &event.id,
@@ -1539,9 +1657,9 @@ impl NostrRelayDO {
             return;
         }
         if event.kind == 42
-            && nostr_bbs_core::sealed::reply_root_of(&event).is_some()
+            && nostr_bbs_sealed_original::reply_root_of(&event).is_some()
             && event.tags.iter().any(|t| {
-                t.len() >= 2 && t[0] == "t" && t[1] == nostr_bbs_core::sealed::TOPIC_MARKER
+                t.len() >= 2 && t[0] == "t" && t[1] == nostr_bbs_sealed_original::TOPIC_MARKER
             })
         {
             Self::send_ok(ws, &event.id, false, "invalid: topic marker on a reply");
@@ -1611,7 +1729,7 @@ impl NostrRelayDO {
             // zones. They are exempt from the drift check in `validate_event`,
             // so this gate must reject every other shape, including a sealed
             // envelope into an unscoped channel from an admin.
-            let sealed = nostr_bbs_core::sealed::has_sealed_tag(&event.tags);
+            let sealed = nostr_bbs_sealed_original::has_sealed_tag(&event.tags);
             if sealed {
                 let zone_encrypted = zone
                     .as_deref()
@@ -1656,7 +1774,7 @@ impl NostrRelayDO {
                 }
             }
             // F2: a reply's topic must be a stored message in this channel.
-            if let Some(root) = nostr_bbs_core::sealed::reply_root_of(&event) {
+            if let Some(root) = nostr_bbs_sealed_original::reply_root_of(&event) {
                 let reply_target = self.reply_topic_channels(root).await;
                 if let Some(reason) =
                     channel_write_rejection(&channel_id, &channel_known, Some(&reply_target))
@@ -1858,12 +1976,11 @@ impl NostrRelayDO {
         // ADR-2028 decisions 4 and 6: the `zk` group hint and epoch uniqueness,
         // for the zone the event is bound to (the channel's bound zone for a
         // kind 42, the zone tag for kanban). A `zk` naming any other zone, or an
-        // unscoped channel, claims nothing. WARNING: within the bound zone a
-        // cohort member CAN still first-write-win future epochs (current+1..)
-        // with junk pubkeys and block the owner's later rotations; the claim cap
-        // bounds the blast radius but does not close it. The real fix is an
-        // owner-only epoch binding, the hard pre-flag-on blocker in ADR-2028.
-        // ZONE_GROUPS_ENABLED must stay off until that lands.
+        // unscoped channel, claims nothing. Claims are bound to the owner's
+        // epoch registry (ADR-2040's zone_epoch_registry): a registered epoch
+        // accepts only its registered key, and an epoch above current + 1 is
+        // refused, so a member can neither reserve future epochs nor block a
+        // rotation by squatting the next one.
         if self.zone_groups_enabled()
             && (event.kind == 42 || nostr_bbs_core::is_kanban_kind(event.kind))
         {
@@ -1962,8 +2079,29 @@ impl NostrRelayDO {
             }
         }
 
-        // Save to D1
-        let stored = self.save_event(&event, treatment).await;
+        // Save to D1. A supersession takes its target's successor slot first,
+        // and is projected before the OK; a projection that does not commit
+        // withdraws it. A first-order decision and an appeal are projected
+        // first and stored after; a store that fails undoes the projection.
+        // Either way `OK false` means the event is not stored, and `OK true`
+        // that it is stored and projected.
+        let governed = if let Some(admitted) = admitted_supersession.as_ref() {
+            Some(super::supersession_gate::store_and_project(self, &event, admitted).await)
+        } else if let Some(admitted) = admitted_decision.as_ref() {
+            Some(super::decision_gate::project_and_store(self, &event, admitted).await)
+        } else if let Some(admitted) = admitted_appeal.as_ref() {
+            Some(super::appeal_gate::project_and_store(self, &event, admitted).await)
+        } else {
+            None
+        };
+        let stored = match governed {
+            Some(Ok(stored)) => stored,
+            Some(Err(reason)) => {
+                Self::send_ok(ws, &event.id, false, &reason);
+                return;
+            }
+            None => self.save_event(&event, treatment).await,
+        };
         let saved = stored.is_saved();
         if !saved {
             if let Some(entry) = approved_entry.as_ref() {
@@ -1976,6 +2114,29 @@ impl NostrRelayDO {
                         .await;
                 }
             }
+        }
+        if saved && super::case_holding::opens_or_reposts_case(&event) {
+            // Project the request before acknowledging it, and read the case
+            // back: a request that raced another first request past the gate
+            // above and lost is withdrawn and refused, so `OK true` means the
+            // case holds this request and `OK false` means it is not stored.
+            let recorded = self.project_action_request(&event).await;
+            let held = self.case_holder(governance::request_case_id(&event)).await;
+            let refusal = if recorded {
+                super::case_holding::request_projection_refusal(&event, &held)
+            } else {
+                Some(super::case_holding::CASE_NOT_RECORDED)
+            };
+            if let Some(reason) = refusal {
+                if stored == super::storage::Stored::New {
+                    self.withdraw_request(&event).await;
+                }
+                Self::send_ok(ws, &event.id, false, reason);
+                return;
+            }
+            // The case now holds this request: the one it replaced is no
+            // longer protected from the prune, which the store skipped.
+            self.prune_replaced_requests(&event).await;
         }
         if saved {
             // ADR-2039: bring the topic-page memo up to date before the OK,
@@ -2038,56 +2199,10 @@ impl NostrRelayDO {
                 }
             }
 
-            // Agent Control Surface: project ActionRequest events (31402)
-            // into the broker_cases table for D1-queryable governance inbox.
-            // F6 (DDD §7a.2): an ActionRequest carrying an `appeal` `e`-tag
-            // marker is an *appeal* — it reopens the cited case rather than
-            // opening a fresh one.
-            if event.kind == governance::KIND_ACTION_REQUEST {
-                if governance::extract_appeal_target(&event.tags).is_some() {
-                    let receipt = self.project_appeal(&event).await;
-                    if !receipt.is_applied() {
-                        console_warn!(
-                            "governance appeal {} accepted but not applied: {:?}",
-                            &event.id,
-                            receipt
-                        );
-                    }
-                } else {
-                    self.project_action_request(&event).await;
-                }
-            }
-
-            // Agent Control Surface: project ActionResponse events (31403)
-            // into broker_decisions and update the broker_cases state. F6 (DDD
-            // §7a): a *superseding* response (with a `supersedes` `e`-tag) marks
-            // the superseded decision `Superseded` and chains forward, rather
-            // than recording a first-order decision.
-            if event.kind == governance::KIND_ACTION_RESPONSE {
-                if governance::extract_supersedes_target(&event.tags).is_some() {
-                    let receipt = self.project_supersession(&event).await;
-                    if !receipt.is_applied() {
-                        console_warn!(
-                            "governance supersession {} accepted but not applied: {:?}",
-                            &event.id,
-                            receipt
-                        );
-                    }
-                } else {
-                    // ADR-2010: the OK above certified storage only. If the
-                    // decision did not reach `projection-committed`, the
-                    // response is accepted but NOT applied — say so, rather
-                    // than letting the relay's OK stand as the last word.
-                    let receipt = self.project_action_response(&event).await;
-                    if !receipt.is_applied() {
-                        console_warn!(
-                            "governance response {} accepted but not applied: {:?}",
-                            &event.id,
-                            receipt
-                        );
-                    }
-                }
-            }
+            // Governance events (31402 requests and appeals, 31403 decisions
+            // and supersessions) were projected before the OK above
+            // (`case_holding`, `appeal_gate`, `decision_gate`,
+            // `supersession_gate`); nothing is projected after it.
 
             // ADR-2023: wake members whose app is closed. Last, so the DO's
             // own bookkeeping above never queues behind recipient lookups;
@@ -2158,11 +2273,11 @@ pub(crate) const SEALED_ENCRYPTED_ZONES_ONLY: &str =
 /// author is an admin writing into an encrypted zone.
 ///
 /// The exemption needs a **well-formed** marker
-/// ([`nostr_bbs_core::sealed::parse_sealed`]) while the write gate fires on
-/// **any** `sealed` tag ([`nostr_bbs_core::sealed::has_sealed_tag`]), so a
+/// ([`nostr_bbs_sealed_original::parse_sealed`]) while the write gate fires on
+/// **any** `sealed` tag ([`nostr_bbs_sealed_original::has_sealed_tag`]), so a
 /// malformed marker can never buy the exemption without also hitting the gate.
 pub(crate) fn sealed_drift_exempt(event: &NostrEvent) -> bool {
-    event.kind == 42 && nostr_bbs_core::sealed::parse_sealed(&event.tags).is_some()
+    event.kind == 42 && nostr_bbs_sealed_original::parse_sealed(&event.tags).is_some()
 }
 
 /// The `created_at` bound of `validate_event`, at wall-clock time `now`.
@@ -2182,7 +2297,7 @@ pub(crate) fn timestamp_drift_ok(event: &NostrEvent, now: u64) -> bool {
 /// through to the ordinary zone gate.
 ///
 /// - `sealed`: the event carries any `sealed` tag, well formed or not
-///   ([`nostr_bbs_core::sealed::has_sealed_tag`]).
+///   ([`nostr_bbs_sealed_original::has_sealed_tag`]).
 /// - `is_admin`: the author is a relay admin.
 /// - `zone_encrypted`: `None` when the channel is unscoped (no
 ///   `channel_zones` row), else whether its zone is encrypted.
@@ -3691,8 +3806,8 @@ impl NostrRelayDO {
         tags: &[Vec<String>],
     ) -> std::result::Result<(), &'static str> {
         use crate::zone_groups::{
-            claim_epoch_key, epoch_verdict, hint_verdict, lookup_epoch_key, zk_claims,
-            REASON_EPOCH_UNAVAILABLE,
+            claim_epoch_key, epoch_verdict, hint_verdict, lookup_epoch_key, lookup_registry_view,
+            registry_verdict, zk_claims, EpochAuthority, REASON_EPOCH_UNAVAILABLE,
         };
         let claims = zk_claims(zone, tags);
         if claims.is_empty() {
@@ -3701,7 +3816,18 @@ impl NostrRelayDO {
         hint_verdict(true, &ZoneConfig::load(&self.env), zone, &claims)?;
         let db = self.env.d1("DB").map_err(|_| REASON_EPOCH_UNAVAILABLE)?;
         let now = auth::js_now_secs();
+        // The owner's registry first: a registered epoch takes only its
+        // registered key, and an unregistered one above current + 1 is refused.
+        let mut first_writer = Vec::with_capacity(claims.len());
         for c in &claims {
+            let view = lookup_registry_view(&db, zone, c.epoch)
+                .await
+                .map_err(|_| REASON_EPOCH_UNAVAILABLE)?;
+            if registry_verdict(&view, c)? == EpochAuthority::FirstWriter {
+                first_writer.push(c);
+            }
+        }
+        for c in &first_writer {
             let ck = format!("{zone}/{}", c.epoch);
             let stored = match self.zone_epoch_cache.get(&ck, now) {
                 Some(s) => Some(s),
@@ -3711,7 +3837,7 @@ impl NostrRelayDO {
             };
             epoch_verdict(stored.as_deref(), &c.pubkey)?;
         }
-        for c in &claims {
+        for c in &first_writer {
             let winner = claim_epoch_key(&db, zone, c.epoch, &c.pubkey, now)
                 .await
                 .map_err(|_| REASON_EPOCH_UNAVAILABLE)?;
@@ -4054,22 +4180,29 @@ pub(crate) struct ARefTarget<'a> {
 /// An address only exists for (parameterised) replaceable kinds. For any other
 /// kind the reference is ignored entirely, neither deleted nor tombstoned:
 /// `kind = 1 AND pubkey = ? AND d_tag = ''` would otherwise match every kind-1
-/// that author ever posted, so one `["a","1:<pubkey>:"]` was a mass delete. A
-/// kind must be a non-negative integer (`-1.0 as u64` would saturate to kind 0),
-/// and without delete-any privilege the address must be the signer's own.
+/// that author ever posted, so one `["a","1:<pubkey>:"]` was a mass delete.
+/// The reference is read by [`nostr_bbs_core::coordinate::parse_coordinate`],
+/// the parser the KF-44 governance gate also uses: it used to be read here as
+/// a decimal number, so `31403.0` passed the gate (which read an integer) and
+/// was deleted here as kind 31403. A reference that is not
+/// canonical acts on nothing, and the handler refuses its kind-5 whole first.
+/// Without delete-any privilege the address must be the signer's own.
 pub(crate) fn a_ref_target<'a>(
     a_ref: &'a str,
     signer: &str,
     can_delete_any: bool,
 ) -> Option<ARefTarget<'a>> {
-    let (kind, pubkey, d_tag) = filter::split_a_ref(a_ref)?;
-    if !(kind >= 0.0 && kind.fract() == 0.0 && kind <= u32::MAX as f64) {
+    let nostr_bbs_core::coordinate::Coordinate {
+        kind,
+        pubkey,
+        d: d_tag,
+    } = nostr_bbs_core::coordinate::parse_coordinate(a_ref).ok()?;
+    if kind > u32::MAX as u64 {
         return None;
     }
     if !can_delete_any && pubkey != signer {
         return None;
     }
-    let kind = kind as u64;
     let treatment = event_treatment(kind);
     matches!(
         treatment,
@@ -4212,10 +4345,7 @@ pub(crate) fn deletion_e_targets(event: &NostrEvent) -> Vec<&str> {
 /// an uppercase rendering of someone else's id would find no row yet still
 /// hide the event on every client. Anything non-canonical is unknown.
 pub(crate) fn is_canonical_event_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    nostr_bbs_core::coordinate::is_lower_hex64(id)
 }
 
 /// One row of [`crate::DELETION_TARGETS_CLASSIFY_SQL`]: a target that is not
@@ -4751,16 +4881,19 @@ impl NostrRelayDO {
             // address, if replaceable, as the report route records), read from
             // the row before it goes. A claim naming the wrong author blocks
             // nothing: the id commits to its author.
-            let well_formed = target_id.len() == 64
-                && target_id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            // Every statement below carries the "has not
+            // taken effect" predicate itself, so whatever came to take effect
+            // since the gate ran is neither tombstoned nor deleted.
+            let well_formed = is_canonical_event_id(target_id);
             if well_formed {
-                if let Ok(ins) = db.prepare(crate::DELETED_EVENT_INSERT_SQL).bind(&[
-                    JsValue::from_str(target_id),
-                    JsValue::from_str(&deletion_event.pubkey),
-                    JsValue::from_f64(now as f64),
-                ]) {
+                if let Ok(ins) = db
+                    .prepare(super::governance_deletion::KIND5_TOMBSTONE_ID_SQL)
+                    .bind(&[
+                        JsValue::from_str(target_id),
+                        JsValue::from_str(&deletion_event.pubkey),
+                        JsValue::from_f64(now as f64),
+                    ])
+                {
                     let _ = ins.run().await;
                 }
             }
@@ -4768,24 +4901,31 @@ impl NostrRelayDO {
             // version cannot be stored again: any author's for a moderator, the
             // signer's own only otherwise (their DELETE is scoped the same way).
             if well_formed {
-                let target = if can_delete_any {
-                    crate::TombstoneTarget::Event(target_id)
+                if can_delete_any {
+                    let bound = db
+                        .prepare(super::governance_deletion::KIND5_TOMBSTONE_EVENT_ADDRESS_SQL)
+                        .bind(&[JsValue::from_str(target_id), JsValue::from_f64(now as f64)]);
+                    if let Ok(stmt) = bound {
+                        if let Err(e) = stmt.run().await {
+                            worker::console_error!("tombstone for {target_id} failed: {e}");
+                        }
+                    }
                 } else {
-                    crate::TombstoneTarget::OwnEventAddress {
+                    let target = crate::TombstoneTarget::OwnEventAddress {
                         id: target_id,
                         author: &deletion_event.pubkey,
-                    }
-                };
-                let _ = crate::tombstone_before_delete(&db, target, now).await;
+                    };
+                    let _ = crate::tombstone_before_delete(&db, target, now).await;
+                }
             }
             let result = if can_delete_any {
-                let stmt = db.prepare("DELETE FROM events WHERE id = ?1");
+                let stmt = db.prepare(super::governance_deletion::KIND5_DELETE_ANY_SQL);
                 match stmt.bind(&[JsValue::from_str(target_id)]) {
                     Ok(s) => s.run().await,
                     Err(_) => continue,
                 }
             } else {
-                let stmt = db.prepare("DELETE FROM events WHERE id = ?1 AND pubkey = ?2");
+                let stmt = db.prepare(super::governance_deletion::KIND5_DELETE_OWN_SQL);
                 match stmt.bind(&[
                     JsValue::from_str(target_id),
                     JsValue::from_str(&deletion_event.pubkey),
@@ -4873,12 +5013,15 @@ impl NostrRelayDO {
             // NIP-09: versions up to the deletion stay deleted, but never past
             // now (a kind-5 may be dated ahead within the drift allowance).
             let until = deletion_event.created_at.min(now);
-            if let Ok(ins) = db.prepare(crate::DELETED_ADDRESS_UPSERT_SQL).bind(&[
-                JsValue::from_f64(kind as f64),
-                JsValue::from_str(pubkey),
-                JsValue::from_str(crate::address_d_tag(kind, d_tag)),
-                JsValue::from_f64(until as f64),
-            ]) {
+            if let Ok(ins) = db
+                .prepare(super::governance_deletion::KIND5_TOMBSTONE_ADDRESS_SQL)
+                .bind(&[
+                    JsValue::from_f64(kind as f64),
+                    JsValue::from_str(pubkey),
+                    JsValue::from_str(crate::address_d_tag(kind, d_tag)),
+                    JsValue::from_f64(until as f64),
+                ])
+            {
                 let _ = ins.run().await;
             }
 
@@ -4890,15 +5033,11 @@ impl NostrRelayDO {
             let (kind_js, author_js) = (JsValue::from_f64(kind as f64), JsValue::from_str(pubkey));
             let until_js = JsValue::from_f64(deletion_event.created_at as f64);
             let bound = if treatment == EventTreatment::Replaceable {
-                db.prepare(
-                    "DELETE FROM events WHERE kind = ?1 AND pubkey = ?2 AND created_at <= ?3",
-                )
-                .bind(&[kind_js, author_js, until_js])
+                db.prepare(super::governance_deletion::KIND5_DELETE_REPLACEABLE_SQL)
+                    .bind(&[kind_js, author_js, until_js])
             } else {
-                db.prepare(
-                    "DELETE FROM events WHERE kind = ?1 AND pubkey = ?2 AND d_tag = ?3 AND created_at <= ?4",
-                )
-                .bind(&[kind_js, author_js, JsValue::from_str(d_tag), until_js])
+                db.prepare(super::governance_deletion::KIND5_DELETE_ADDRESS_SQL)
+                    .bind(&[kind_js, author_js, JsValue::from_str(d_tag), until_js])
             };
             let _ = match bound {
                 Ok(s) => s.run().await,
@@ -5065,14 +5204,12 @@ impl NostrRelayDO {
             tags: String,
         }
 
-        // `a` is `<kind>:<pubkey>:<d>`; we only honour a 31400 address.
+        // `a` is `<kind>:<pubkey>:<d>`, read by the one coordinate parser
+        //; we only honour a 31400 address in canonical form.
         let addressed = governance::extract_tag(&event.tags, "a").and_then(|a| {
-            let mut parts = a.splitn(3, ':');
-            let kind = parts.next()?;
-            let pubkey = parts.next()?;
-            let d = parts.next()?;
-            (kind.parse::<u64>().ok() == Some(governance::KIND_PANEL_DEFINITION))
-                .then(|| (pubkey.to_string(), d.to_string()))
+            let c = nostr_bbs_core::coordinate::parse_coordinate(a).ok()?;
+            (c.kind == governance::KIND_PANEL_DEFINITION)
+                .then(|| (c.pubkey.to_string(), c.d.to_string()))
         });
         let named = governance::extract_tag(&event.tags, "panel")
             .map(|d| (event.pubkey.clone(), d.to_string()));
@@ -5119,13 +5256,16 @@ impl NostrRelayDO {
     /// request by each consumer. That is what makes the boundary the operator's
     /// rather than the requesting agent's: every downstream surface reads
     /// `broker_cases.effective_tier` and there is nowhere else to look.
-    pub(crate) async fn project_action_request(&self, event: &NostrEvent) {
+    ///
+    /// Answers whether the case upsert ran without error (whether it took the
+    /// case is read back by the caller).
+    pub(crate) async fn project_action_request(&self, event: &NostrEvent) -> bool {
         let db = match self.env.d1("DB") {
             Ok(db) => db,
-            Err(_) => return,
+            Err(_) => return false,
         };
 
-        let d_tag = governance::extract_d_tag(&event.tags).unwrap_or(&event.id);
+        let d_tag = governance::request_case_id(event);
         let category =
             governance::extract_tag(&event.tags, "category").unwrap_or("manual_submission");
         let subject_kind = governance::extract_tag(&event.tags, "subject-kind").unwrap_or("opaque");
@@ -5148,15 +5288,43 @@ impl NostrRelayDO {
                 governance::ENV_CALIBRATION_SELECTION_KEY
             );
         }
-        let boundary = plan_request_boundary(
+        let advertised = self.advertised_default_tier();
+        let legacy = plan_request_boundary(
             d_tag,
             &event.pubkey,
             &event.tags,
             &event.content,
             panel_tags.as_deref(),
-            self.advertised_default_tier(),
+            advertised,
             &calibration_key,
         );
+        // ADR-2024: the operator-bound answer, from the panel bound to the
+        // requester rather than the one the request cites. `warn` (default)
+        // stores the legacy answer and logs the difference.
+        let mode = self.panel_binding_mode();
+        let bound_tags = self.bound_panel_tags(event).await;
+        let bound = panel_binding::plan_bound_request_boundary(
+            d_tag,
+            &event.pubkey,
+            &event.tags,
+            &event.content,
+            bound_tags.as_deref(),
+            advertised,
+            &calibration_key,
+        );
+        let choice = panel_binding::choose_boundary(mode, legacy, bound);
+        if let Some(div) = choice.divergence {
+            console_warn!(
+                "ADR-2024 {}: case {} by {} legacy tier {} bound tier {} (stored {})",
+                mode.as_str(),
+                d_tag,
+                event.pubkey,
+                div.legacy.as_str(),
+                div.bound.as_str(),
+                choice.stored.effective.as_str()
+            );
+        }
+        let boundary = choice.stored;
 
         let stmt = db.prepare(CASE_UPSERT_SQL);
         if let Ok(bound) = stmt.bind(&[
@@ -5198,7 +5366,15 @@ impl NostrRelayDO {
                 None => JsValue::NULL,
             },
         ]) {
-            let _ = bound.run().await;
+            match bound.run().await {
+                Ok(_) => true,
+                Err(e) => {
+                    console_error!("case upsert for request {} failed: {e}", event.id);
+                    false
+                }
+            }
+        } else {
+            false
         }
     }
 
@@ -5307,225 +5483,6 @@ impl NostrRelayDO {
         }
     }
 
-    /// Project a signed 31403 ActionResponse onto `broker_decisions` and the
-    /// case's state (COM-16 / F3).
-    ///
-    /// The parsed outcome — including the non-binary `delegate`/`promote`/
-    /// `precedent` forms — is routed through the tested `DecisionOrchestrator`
-    /// (via [`plan_action_response`], which calls `DecisionOrchestrator::decide`),
-    /// so the resulting `CaseState` matches the outcome instead of the former
-    /// projection's fixed `under_review` fallback. A malformed, terminal or
-    /// self-review response yields an error and persists nothing — the case is
-    /// left unchanged, never parked.
-    /// Project a 31403 ActionResponse, recording a durable receipt of the stage
-    /// the response actually reached (ADR-2010).
-    ///
-    /// The relay has already stored the envelope and sent `OK` by the time this
-    /// runs, so the acknowledgement the client saw certifies storage and nothing
-    /// more. What happens next is now recorded rather than assumed: a receipt is
-    /// written at `relay-accepted`, and the decision row, the case state and the
-    /// receipt's transition to `projection-committed` are submitted as a single
-    /// D1 batch — one implicit transaction, so a half-applied projection cannot
-    /// occur. A redelivery of the same signed event is recognised by its full
-    /// event id and never re-runs the mutation.
-    pub(crate) async fn project_action_response(&self, event: &NostrEvent) -> ReceiptOutcome {
-        let db = match self.env.d1("DB") {
-            Ok(db) => db,
-            Err(_) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: "DB binding missing".to_string(),
-                }
-            }
-        };
-
-        // Correlation first: an event we cannot join to a case gets no receipt
-        // and no projection. ADR-2010 keeps an uncorrelated request unresolved
-        // rather than absorbing it into a fallback case.
-        let correlation = match receipts::correlate(event) {
-            Some(c) => c,
-            None => return ReceiptOutcome::Uncorrelated,
-        };
-        let case_id = correlation.case_id.clone();
-        // Check completed receipts before hydrating a now-terminal case. A
-        // legitimate redelivery must report the prior result, not fail planning.
-        #[derive(serde::Deserialize)]
-        struct PriorReceipt {
-            stage: String,
-        }
-        let prior = match db
-            .prepare("SELECT stage FROM governance_receipts WHERE event_id = ?1")
-            .bind(&[JsValue::from_str(&event.id)])
-        {
-            Ok(stmt) => stmt.first::<PriorReceipt>(None).await,
-            Err(error) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: format!("receipt lookup bind: {error:?}"),
-                }
-            }
-        };
-        match prior {
-            Ok(Some(row)) if row.stage == "projection-committed" => {
-                let store = receipts::D1ReceiptStore::new(db);
-                return match store
-                    .record_accepted(&correlation, auth::js_now_secs())
-                    .await
-                {
-                    Ok(receipts::AcceptOutcome::Replay { replays, .. }) => {
-                        ReceiptOutcome::DuplicateIgnored { replays }
-                    }
-                    Ok(_) => ReceiptOutcome::NotRecorded {
-                        error: "committed receipt vanished".into(),
-                    },
-                    Err(error) => ReceiptOutcome::NotRecorded { error },
-                };
-            }
-            Err(error) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: format!("receipt lookup: {error:?}"),
-                }
-            }
-            _ => {}
-        }
-
-        // Hydrate the case aggregate from its D1 projection: the orchestrator
-        // reads category/state/created_by/share-states, and the latest decision
-        // id links the provenance chain.
-        let case_row = db
-            .prepare(
-                "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-                 from_share_state, to_share_state \
-                 FROM broker_cases WHERE id = ?1 LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
-            .ok();
-        let case_row = match case_row {
-            Some(stmt) => stmt.first::<BrokerCaseRow>(None).await.ok().flatten(),
-            None => None,
-        };
-
-        #[derive(serde::Deserialize)]
-        struct LatestDecisionRow {
-            decision_id: String,
-        }
-        let latest_stmt = db
-            .prepare(
-                "SELECT decision_id FROM broker_decisions \
-                 WHERE case_id = ?1 ORDER BY decided_at DESC, decision_id DESC LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
-            .ok();
-        let latest_decision_id = match latest_stmt {
-            Some(stmt) => stmt
-                .first::<LatestDecisionRow>(None)
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.decision_id),
-            None => None,
-        };
-
-        let proj = match plan_action_response(
-            &case_id,
-            case_row.as_ref(),
-            &event.id,
-            &event.content,
-            &event.pubkey,
-            latest_decision_id,
-            event.created_at,
-        ) {
-            Ok(proj) => proj,
-            Err(e) => {
-                // A malformed or unroutable response is a rejection, not a
-                // silent drop: the receipt records that it never projected.
-                let store = receipts::D1ReceiptStore::new(db);
-                let now = auth::js_now_secs();
-                let _ = store.record_accepted(&correlation, now).await;
-                let _ = store
-                    .mark_projection_failed(&event.id, &format!("{e:?}"), now)
-                    .await;
-                return ReceiptOutcome::ProjectionFailed {
-                    error: format!("{e:?}"),
-                };
-            }
-        };
-
-        // Captured before `proj` is consumed: an admin's `Delegate{to}` has to
-        // project a `case_delegations` row, which is what later admits the
-        // delegatee's own 31403 for this one case (FR6.2).
-        let delegate_target = if proj.outcome == "delegate" {
-            proj.outcome_detail.clone()
-        } else {
-            None
-        };
-        let delegating_decision_id = proj.decision_id.clone();
-        let delegated_case_id = case_id.clone();
-
-        let commit = receipts::ProjectionCommit {
-            event_id: event.id.clone(),
-            case_id,
-            request_event_id: case_row
-                .as_ref()
-                .and_then(|r| r.nostr_event_id.clone())
-                .unwrap_or_default(),
-            expected_state: case_row
-                .as_ref()
-                .map(|r| r.state.clone())
-                .unwrap_or_default(),
-            decision_id: proj.decision_id,
-            outcome: proj.outcome,
-            outcome_detail: proj.outcome_detail,
-            prior_decision_id: proj.prior_decision_id,
-            reasoning: proj.reasoning,
-            broker_pubkey: event.pubkey.clone(),
-            new_state: proj.new_state.as_str().to_string(),
-            decided_at: event.created_at,
-        };
-
-        let store = receipts::D1ReceiptStore::new(db);
-        let outcome = receipts::apply_with_receipt(
-            &store,
-            &correlation,
-            receipts::Commit::Response(&commit),
-            auth::js_now_secs(),
-        )
-        .await;
-
-        // FR6.2: only a delegation that actually COMMITTED opens the gate. A
-        // projection that failed leaves no delegation behind, so a reviewer can
-        // never be admitted on the strength of a decision that did not land.
-        if outcome.is_applied() {
-            if let Some(delegate) = delegate_target.as_deref().filter(|d| !d.trim().is_empty()) {
-                self.record_case_delegation(
-                    &delegated_case_id,
-                    delegate,
-                    &event.pubkey,
-                    &delegating_decision_id,
-                    event.created_at,
-                )
-                .await;
-            }
-        }
-
-        match &outcome {
-            ReceiptOutcome::ProjectionFailed { error } => {
-                console_warn!(
-                    "governance receipt {}: projection failed: {}",
-                    &event.id,
-                    error
-                );
-            }
-            ReceiptOutcome::NotRecorded { error } => {
-                console_warn!(
-                    "governance receipt {}: could not be recorded: {}",
-                    &event.id,
-                    error
-                );
-            }
-            _ => {}
-        }
-        outcome
-    }
-
     /// F6 (DDD §7a.1): the governance-role rank of a pubkey for the
     /// supersession-authority gradient.
     ///
@@ -5560,63 +5517,36 @@ impl NostrRelayDO {
         rank
     }
 
-    /// F6 (DDD §7a.1): whether `superseder` may supersede the decision published
-    /// on `superseded_event_id`, on the case named by the superseding event's own
-    /// `d` tag (`case_id`).
-    ///
-    /// Deny-by-default: if the superseded decision cannot be located (so its
-    /// original signer is unknown), authority cannot be established and the
-    /// supersession is refused. The decision must belong to `case_id` and still be
-    /// effective (`superseded_by IS NULL`); otherwise the pure
-    /// `governance::broker::supersede_authority` decides from the two role ranks.
-    pub(crate) async fn supersession_authorised(
-        &self,
-        superseder: &str,
-        event_id: &str,
-        case_id: &str,
-        superseded_event_id: &str,
-    ) -> std::result::Result<(), SupersessionRefusal> {
-        let db = self
-            .env
-            .d1("DB")
-            .map_err(|_| SupersessionRefusal::TargetMissing)?;
-        let target = Self::load_superseded_decision(&db, superseded_event_id).await;
-        supersession_ingest_refusal(event_id, case_id, target.as_ref())?;
-        let target = target.ok_or(SupersessionRefusal::TargetMissing)?;
-
-        let original_rank = self.governance_rank(&target.broker_pubkey).await;
-        let superseder_rank = self.governance_rank(superseder).await;
-        if governance::broker::supersede_authority(
-            &target.broker_pubkey,
-            superseder,
-            original_rank,
-            superseder_rank,
-        )
-        .is_authorised()
-        {
-            Ok(())
-        } else {
-            Err(SupersessionRefusal::Unauthorised)
-        }
+    /// The decision row `decision_id` names (a supersession's target), as the
+    /// ingest gate and the projection read it. `Err` when the database did not
+    /// answer, so a failed read is never taken for "no such decision".
+    pub(crate) async fn load_superseded_decision(
+        db: &worker::D1Database,
+        decision_id: &str,
+        named: Option<&str>,
+    ) -> std::result::Result<Option<SupersededDecisionRow>, ()> {
+        db.prepare(super::supersession_gate::SUPERSEDED_DECISION_SQL)
+            .bind(&[
+                JsValue::from_str(decision_id),
+                named.map_or(JsValue::NULL, JsValue::from_str),
+            ])
+            .map_err(|_| ())?
+            .first::<SupersededDecisionRow>(None)
+            .await
+            .map_err(|_| ())
     }
 
-    /// The decision row a `supersedes` `e`-tag names, by its derived decision id.
-    async fn load_superseded_decision(
+    /// The case row a governance projection hydrates its aggregate from.
+    pub(crate) async fn load_broker_case(
         db: &worker::D1Database,
-        superseded_event_id: &str,
-    ) -> Option<SupersededDecisionRow> {
-        db.prepare(
-            "SELECT broker_pubkey, case_id, superseded_by FROM broker_decisions \
-             WHERE decision_id = ?1 LIMIT 1",
-        )
-        .bind(&[JsValue::from_str(&decision_id_for_event(
-            superseded_event_id,
-        ))])
-        .ok()?
-        .first::<SupersededDecisionRow>(None)
-        .await
-        .ok()
-        .flatten()
+        case_id: &str,
+    ) -> std::result::Result<Option<BrokerCaseRow>, ()> {
+        db.prepare(BROKER_CASE_ROW_SQL)
+            .bind(&[JsValue::from_str(case_id)])
+            .map_err(|_| ())?
+            .first::<BrokerCaseRow>(None)
+            .await
+            .map_err(|_| ())
     }
 
     /// Replay check shared by the governance projections: a receipt already at
@@ -5720,10 +5650,12 @@ impl NostrRelayDO {
     /// (F6, `DDD-judgment-broker-context.md` §7a), through the ADR-2010 stage
     /// machine.
     ///
-    /// The authority was already enforced at ingest (`supersession_authorised`);
-    /// this re-derives it and adds the state checks of [`plan_supersession`]. A
-    /// refused plan leaves the receipt at `projection-failed` with a token and
-    /// writes nothing: the prior decision stands, unmutated. A good plan commits
+    /// Every check of [`plan_supersession`] already ran before storage, and the
+    /// target's successor slot is already this event's (`supersession_gate`);
+    /// the plan is re-derived here against the rows as they are now. A refused
+    /// plan leaves the receipt at `projection-failed` with a token and writes
+    /// nothing: the prior decision stands, unmutated, and the handler withdraws
+    /// the event and gives the slot back. A good plan commits
     /// the superseding decision row, the `superseded_by` mark, the case's move to
     /// `superseded` and the receipt together, in one batch whose every statement
     /// must change exactly one row (the Nostr event itself is never touched,
@@ -5748,24 +5680,35 @@ impl NostrRelayDO {
         }
         let case_id = correlation.case_id.clone();
 
-        let Some(target) = Self::load_superseded_decision(&db, superseded_event_id).await else {
-            return Self::refuse_projection(
-                &self.env,
-                &correlation,
-                SupersessionError::MissingSupersededDecision.token(),
-            )
-            .await;
-        };
-        let case_row = match db
-            .prepare(
-                "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-                 from_share_state, to_share_state \
-                 FROM broker_cases WHERE id = ?1 LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
+        let target = match Self::load_superseded_decision(
+            &db,
+            &decision_id_for_event(superseded_event_id),
+            Some(superseded_event_id),
+        )
+        .await
         {
-            Ok(stmt) => stmt.first::<BrokerCaseRow>(None).await.ok().flatten(),
-            Err(_) => None,
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                return Self::refuse_projection(
+                    &self.env,
+                    &correlation,
+                    SupersessionError::MissingSupersededDecision.token(),
+                )
+                .await
+            }
+            Err(()) => {
+                return ReceiptOutcome::NotRecorded {
+                    error: "superseded decision lookup failed".into(),
+                }
+            }
+        };
+        let case_row = match Self::load_broker_case(&db, &case_id).await {
+            Ok(row) => row,
+            Err(()) => {
+                return ReceiptOutcome::NotRecorded {
+                    error: "case lookup failed".into(),
+                }
+            }
         };
 
         let original_rank = self.governance_rank(&target.broker_pubkey).await;
@@ -5803,102 +5746,13 @@ impl NostrRelayDO {
             reasoning: proj.reasoning,
             broker_pubkey: event.pubkey.clone(),
             decided_at: event.created_at,
+            signed_event: receipts::signed_event_json(event),
         };
         let store = receipts::D1ReceiptStore::new(db);
         let outcome = receipts::apply_with_receipt(
             &store,
             &correlation,
             receipts::Commit::Supersession(&commit),
-            auth::js_now_secs(),
-        )
-        .await;
-        Self::log_receipt_outcome(&event.id, &outcome);
-        outcome
-    }
-
-    /// Project an *appeal* kind-31402 (F6, `DDD-judgment-broker-context.md`
-    /// §7a.2/§7a.3): reopen the cited case for a fresh human decision.
-    ///
-    /// An appeal reopens; it does not overturn. Standing is the case's requester
-    /// of record (`created_by`, case-insensitive) and the appeal must cite a
-    /// decision on that same case, which must be in a terminal state
-    /// ([`plan_appeal`]). A refusal parks the receipt at `projection-failed` with
-    /// a token; it is never a silent no-op. The overturning, if any, is a
-    /// subsequent authorised kind-31403 on the now-`reopened` case.
-    pub(crate) async fn project_appeal(&self, event: &NostrEvent) -> ReceiptOutcome {
-        let db = match self.env.d1("DB") {
-            Ok(db) => db,
-            Err(_) => {
-                return ReceiptOutcome::NotRecorded {
-                    error: "DB binding missing".to_string(),
-                }
-            }
-        };
-        let Some(correlation) = receipts::correlate(event) else {
-            return ReceiptOutcome::Uncorrelated;
-        };
-        let Some(cited_event_id) = governance::extract_appeal_target(&event.tags) else {
-            return ReceiptOutcome::Uncorrelated;
-        };
-        if let Some(done) = Self::committed_replay(&self.env, &db, &correlation).await {
-            return done;
-        }
-        // Ingest guarantees a `case` tag distinct from `d` (`appeal_shape_refusal`).
-        let case_id = filter::tag_value(event, "case").unwrap_or_default();
-        let cited_decision_id = decision_id_for_event(cited_event_id);
-
-        let case_row = match db
-            .prepare(
-                "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-                 from_share_state, to_share_state \
-                 FROM broker_cases WHERE id = ?1 LIMIT 1",
-            )
-            .bind(&[JsValue::from_str(&case_id)])
-        {
-            Ok(stmt) => stmt.first::<BrokerCaseRow>(None).await.ok().flatten(),
-            Err(_) => None,
-        };
-        #[derive(serde::Deserialize)]
-        struct CitedRow {
-            case_id: String,
-        }
-        let cited_case = match db
-            .prepare("SELECT case_id FROM broker_decisions WHERE decision_id = ?1 LIMIT 1")
-            .bind(&[JsValue::from_str(&cited_decision_id)])
-        {
-            Ok(stmt) => stmt
-                .first::<CitedRow>(None)
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.case_id),
-            Err(_) => None,
-        };
-
-        if let Err(refusal) = plan_appeal(
-            &event.pubkey,
-            &case_id,
-            case_row.as_ref(),
-            cited_case.as_deref(),
-        ) {
-            let outcome = Self::refuse_projection(&self.env, &correlation, refusal.token()).await;
-            Self::log_receipt_outcome(&event.id, &outcome);
-            return outcome;
-        }
-
-        let commit = receipts::AppealCommit {
-            event_id: event.id.clone(),
-            case_id,
-            appellant: event.pubkey.clone(),
-            cited_event_id: cited_event_id.to_string(),
-            cited_decision_id,
-            at: event.created_at,
-        };
-        let store = receipts::D1ReceiptStore::new(db);
-        let outcome = receipts::apply_with_receipt(
-            &store,
-            &correlation,
-            receipts::Commit::Appeal(&commit),
             auth::js_now_secs(),
         )
         .await;
@@ -6366,10 +6220,10 @@ mod governance_projection_tests {
     // These exercise the pure `plan_supersession` seam — the worker-side
     // authority computation + aggregate supersede — that the env-bound
     // `project_supersession` shell wraps. The ingest-time gate
-    // (`supersession_authorised`) is the same `supersede_authority` call over the
-    // same ranks, so an unauthorised supersession is rejected here exactly as the
-    // relay rejects it before save (canon §7a.4: "an unauthorised supersede
-    // rejected by RelayGovernanceGate").
+    // (`supersession_gate::admit`) runs the same plan over the same ranks
+    // before storage, so an unauthorised supersession is rejected here exactly
+    // as the relay rejects it before save (canon §7a.4: "an unauthorised
+    // supersede rejected by RelayGovernanceGate").
 
     /// admin-rank = 3 (`governance_role_rank("admin")`); owner-rank = 4.
     const ADMIN_RANK: u8 = 3;
@@ -6543,55 +6397,46 @@ mod governance_projection_tests {
             t(SupersessionError::TargetAlreadySuperseded),
             "supersession_target_already_superseded"
         );
+        // The ingest gate's reasons are these tokens behind `blocked: `.
         assert_eq!(
-            SupersessionRefusal::Unauthorised.reason(),
-            "blocked: supersession_unauthorised"
+            governance::SUPERSESSION_UNAUTHORISED,
+            format!(
+                "blocked: {}",
+                t(SupersessionError::Unauthorised {
+                    superseder: String::new()
+                })
+            )
+        );
+        assert_eq!(
+            governance::SUPERSESSION_TARGET_ALREADY_SUPERSEDED,
+            format!("blocked: {}", t(SupersessionError::TargetAlreadySuperseded))
+        );
+        assert_eq!(
+            governance::SUPERSESSION_CASE_MISMATCH,
+            format!("blocked: {}", t(SupersessionError::CaseMismatch))
+        );
+        assert_eq!(
+            governance::SUPERSESSION_TARGET_MISSING,
+            format!(
+                "blocked: {}",
+                t(SupersessionError::MissingSupersededDecision)
+            )
         );
     }
 
-    const EV: &str = "ev-new";
-
     #[test]
-    fn redelivered_superseding_event_passes_ingest() {
-        let done = SupersededDecisionRow {
-            broker_pubkey: "human-bob".into(),
-            case_id: "case-1".into(),
-            superseded_by: Some(decision_id_for_event(EV)),
-        };
-        // The same signed event again: accepted, projection ignores the duplicate.
+    fn a_mark_naming_the_superseding_event_itself_is_its_own_claim() {
+        // The relay takes the successor slot before storage, so at projection
+        // the target already names this event; only another successor refuses.
+        let row = decided_row();
+        let own = decision_id_for_event(&"b".repeat(64));
+        let mut c = ctx(&row);
+        c.superseded_by = Some(&own);
+        assert!(plan_bob(REASONED, &c).is_ok());
+        c.superseded_by = Some("dec-someone-else");
         assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&done)),
-            Ok(())
-        );
-        // A different event racing for the same target is still refused.
-        assert_eq!(
-            supersession_ingest_refusal("ev-other", "case-1", Some(&done)),
-            Err(SupersessionRefusal::TargetAlreadySuperseded)
-        );
-    }
-
-    #[test]
-    fn ingest_refuses_a_missing_foreign_or_spent_target() {
-        let row = |case: &str, by: Option<&str>| SupersededDecisionRow {
-            broker_pubkey: "human-bob".into(),
-            case_id: case.into(),
-            superseded_by: by.map(str::to_string),
-        };
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", None),
-            Err(SupersessionRefusal::TargetMissing)
-        );
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&row("case-2", None))),
-            Err(SupersessionRefusal::CaseMismatch)
-        );
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&row("case-1", Some("dec-x")))),
-            Err(SupersessionRefusal::TargetAlreadySuperseded)
-        );
-        assert_eq!(
-            supersession_ingest_refusal(EV, "case-1", Some(&row("case-1", None))),
-            Ok(())
+            plan_bob(REASONED, &c),
+            Err(SupersessionError::TargetAlreadySuperseded)
         );
     }
 
@@ -8445,7 +8290,7 @@ mod sealed_original_tests {
             assert!(!sealed_drift_exempt(&ev), "{bad:?}");
             assert!(!timestamp_drift_ok(&ev, NOW), "{bad:?}");
             // ...but the write gate still sees it and refuses a non-admin.
-            assert!(nostr_bbs_core::sealed::has_sealed_tag(&ev.tags));
+            assert!(nostr_bbs_sealed_original::has_sealed_tag(&ev.tags));
             assert_eq!(
                 sealed_write_rejection(true, false, Some(true)),
                 Some(SEALED_ADMIN_ONLY)
@@ -8519,8 +8364,8 @@ mod sealed_original_tests {
     #[test]
     fn real_envelope_passes_the_ciphertext_rule() {
         use nostr_bbs_core::keys::SecretKey;
-        use nostr_bbs_core::sealed::seal_original;
         use nostr_bbs_core::{sign_event, UnsignedEvent};
+        use nostr_bbs_sealed_original::seal_original;
 
         let author = SecretKey::from_bytes([0x11; 32]).unwrap();
         let migrator = SecretKey::from_bytes([0x22; 32]).unwrap();
@@ -9314,8 +9159,8 @@ mod topic_tag_gate_tests {
     use super::*;
     use crate::zone_config::ZoneConfig;
     use nostr_bbs_core::keys::SecretKey;
-    use nostr_bbs_core::sealed::{reply_root_of, seal_original};
     use nostr_bbs_core::{sign_event, UnsignedEvent};
+    use nostr_bbs_sealed_original::{reply_root_of, seal_original};
 
     fn tag(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

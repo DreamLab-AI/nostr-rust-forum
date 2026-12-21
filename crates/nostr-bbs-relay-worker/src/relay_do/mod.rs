@@ -17,20 +17,43 @@
 //! - `filter` -- NIP-01 filter type, SQL query builder, in-memory matching
 //! - `broadcast` -- Event broadcasting, NIP-16 treatment, wire protocol, rate limiting
 //! - `nip_handlers` -- NIP-01/09/42/45 protocol handlers, event storage, whitelist
+//! - `panel_binding` -- ADR-2024 operator-bound escalation panels (`GOVERNANCE_PANEL_BINDING`)
+//! - `governance_deletion` -- KF-44: a kind-5 may not delete a projected governance envelope
+//! - `case_namespace` -- per-agent case-id prefixes for kind-31402 (`GOVERNANCE_CASE_NAMESPACE`)
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
 //! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
 //! - `post_rules` -- the SQL tag readers `SECTION-STATS` builds its statements from
 //! - `single_flight` -- one computation per key at a time, for both verbs
 
+pub(crate) mod appeal_gate;
 mod broadcast;
 mod calendar_projection;
+pub(crate) mod case_holding;
+pub(crate) mod case_namespace;
+pub(crate) mod decision_binding;
+mod decision_evidence;
+pub(crate) mod decision_gate;
+pub(crate) mod envelope_repair;
 mod filter;
+mod governance_deletion;
+#[cfg(test)]
+pub(crate) mod governance_evidence_tests;
+#[cfg(test)]
+pub(crate) mod governance_harness;
 mod kanban_gate;
+#[cfg(test)]
+mod moderator_removal_tests;
+#[cfg(test)]
+mod removal_is_a_fact_tests;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
 mod mod_cache;
 mod nip42;
 mod nip_handlers;
+mod panel_binding;
+#[cfg(test)]
+mod panel_binding_tests;
 mod post_rules;
+pub(crate) mod projection_schema;
 mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
@@ -38,14 +61,25 @@ mod section_stats;
 mod session;
 mod single_flight;
 mod storage;
+pub(crate) mod supersession_gate;
 mod topic_groups;
 mod topic_page;
 mod visitors;
 mod writes_closed;
 
 use crate::auth::AdminCache;
+pub(crate) use case_namespace::{
+    case_namespace_mode_var, AGENT_CASE_PREFIX_ALTER_SQL, GOVERNANCE_CASE_NAMESPACE_VAR,
+};
 pub(crate) use mod_cache::ModCache;
+#[cfg(test)]
+pub(crate) use nip_handlers::CASE_UPSERT_SQL;
+pub(crate) use panel_binding::{
+    panel_binding_mode_var, AGENT_PANEL_ADDRESS_ALTER_SQL, GOVERNANCE_PANEL_BINDING_VAR,
+};
 use read_cache::{ActivityLedger, TtlCache, LOOKUP_TTL_SECS, NEGATIVE_LOOKUP_TTL_SECS};
+#[cfg(test)]
+pub(crate) use storage::ADDRESSABLE_INSERT_SQL;
 
 #[cfg(feature = "test-exports")]
 #[doc(hidden)]
@@ -66,6 +100,7 @@ pub mod test_exports {
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+pub(crate) use storage::EventRow;
 
 use nostr_bbs_core::event::NostrEvent;
 use worker::*;
@@ -233,6 +268,15 @@ impl DurableObject for NostrRelayDO {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
+        // The cron's envelope repair. The Worker forwards only
+        // WebSocket upgrades here, so a plain POST to this path can come only
+        // from its own `scheduled` handler.
+        if req.headers().get("Upgrade")?.as_deref() != Some("websocket")
+            && req.method() == Method::Post
+            && req.path() == envelope_repair::REPAIR_PATH
+        {
+            return self.handle_envelope_repair().await;
+        }
         if req.headers().get("Upgrade")?.as_deref() != Some("websocket") {
             return Response::error("Expected WebSocket", 426);
         }

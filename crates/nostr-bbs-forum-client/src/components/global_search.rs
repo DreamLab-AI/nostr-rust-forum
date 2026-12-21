@@ -343,7 +343,7 @@ fn topic_hits(
         .iter()
         .filter(|(_, ev)| {
             ev.kind == 42
-                && nostr_bbs_core::sealed::is_topic_root(ev)
+                && nostr_bbs_sealed_original::is_topic_root(ev)
                 && ev.content != crate::zone_crypto::PLACEHOLDER_MISSING_KEY
                 && ev.content != crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE
         })

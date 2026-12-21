@@ -99,12 +99,12 @@ pub(super) const SEALED_COLUMN: &str =
 /// The id of the original a sealed envelope wraps (ADR-2017), from the JSON
 /// array a [`SEALED_COLUMN`] column holds.
 ///
-/// Decided by `nostr_bbs_core::sealed::parse_sealed`, the one definition of
+/// Decided by `nostr_bbs_sealed_original::parse_sealed`, the one definition of
 /// a well-formed `sealed` tag, so the relay names the same original the
 /// clients open: lowercase, and `None` for a malformed marker.
 pub(super) fn sealed_inner(sealed_tags_json: Option<&str>) -> Option<String> {
     let tags: Vec<Vec<String>> = serde_json::from_str(sealed_tags_json?).ok()?;
-    nostr_bbs_core::sealed::parse_sealed(&tags).map(|s| s.inner_id)
+    nostr_bbs_sealed_original::parse_sealed(&tags).map(|s| s.inner_id)
 }
 
 #[cfg(test)]

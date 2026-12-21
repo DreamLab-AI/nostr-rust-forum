@@ -6,7 +6,7 @@
 //!
 //! - a live encrypted post keeps its id; only its ciphertext is remembered and
 //!   its content is swapped between placeholder and plaintext;
-//! - a sealed original (`nostr_bbs_core::sealed`) is shown under the
+//! - a sealed original (`nostr_bbs_sealed_original`) is shown under the
 //!   envelope's id while the key is missing, and becomes the *original* event
 //!   (the original's own id) once it opens. The whole envelope is remembered
 //!   so that swap can happen later, in place.
@@ -17,8 +17,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nostr_bbs_core::sealed::has_sealed_tag;
 use nostr_bbs_core::NostrEvent;
+use nostr_bbs_sealed_original::has_sealed_tag;
 
 use super::{display_text, read_outcome, resolve_event, ReadOutcome, ZoneKey};
 
@@ -246,8 +246,8 @@ mod tests {
     };
     use k256::schnorr::SigningKey;
     use nostr_bbs_core::keys::SecretKey;
-    use nostr_bbs_core::sealed::seal_original;
     use nostr_bbs_core::{sign_event_deterministic, UnsignedEvent};
+    use nostr_bbs_sealed_original::seal_original;
 
     const ALICE: [u8; 32] = [0x11; 32];
     const MIGRATOR: [u8; 32] = [0x22; 32];

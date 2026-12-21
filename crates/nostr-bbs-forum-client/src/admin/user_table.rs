@@ -783,6 +783,9 @@ fn UserRow(
     let pk_display = Abbrev::Long.apply(&pk);
     let cohorts = user.cohorts.clone();
     let is_admin_user = user.is_admin;
+    // ADR-2014 phase 1: trust level and silence come from the relay's list.
+    let trust_label = user.trust_label();
+    let silenced_now = user.silenced;
     // Admin-only real name (enriched from the auth-worker). Rendered on this
     // admin surface only so admins can provision the right person.
     let real_name = user.real_name.clone();
@@ -851,7 +854,7 @@ fn UserRow(
     let show_suspend_modal = RwSignal::new(false);
     let show_notes_modal = RwSignal::new(false);
     let show_delete_modal = RwSignal::new(false);
-    let is_silenced = RwSignal::new(false);
+    let is_silenced = RwSignal::new(silenced_now);
 
     // Delete callback (pubkey, also_delete_events).
     let delete_cb = on_delete_user.0;
@@ -1011,9 +1014,9 @@ fn UserRow(
             // Status column -- trust level, silenced indicator, cross-federation Stratum delegation checkbox
             <div class="col-span-3">
                 <div class="flex flex-wrap gap-2 items-center">
-                    // Trust level badge (default TL0 since we don't have trust_level on WhitelistUser yet)
+                    // Trust level badge, from the relay's list (TL0 for a relay that predates it).
                     <span class="inline-block text-xs rounded px-1.5 py-0.5 bg-gray-500/20 text-gray-300 border border-gray-500/30">
-                        "TL0"
+                        {trust_label}
                     </span>
                     <label
                         class="inline-flex items-center gap-1.5 text-xs text-amber-300 cursor-pointer select-none"

@@ -337,6 +337,10 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         .await;
 
     let mut events_purged = false;
+    // The purge keeps the user's governance events that have
+    // taken effect (a request a case holds, a decision with a decision row,
+    // an admitted appeal) and says how many; see `governance_evidence`.
+    let mut governance_events_kept: Option<u64> = None;
     // Reported, never acted on: a failed tombstone cannot be retried once the
     // rows are gone, so the admin must be told, but the purge still proceeds.
     // `None` when no purge was asked for: nothing was attempted, so the reply
@@ -356,11 +360,55 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
             )
             .await,
         );
-        let _ = db
-            .prepare("DELETE FROM events WHERE pubkey = ?1")
+        #[derive(Deserialize)]
+        struct N {
+            n: f64,
+        }
+        governance_events_kept = match db
+            .prepare(crate::governance_evidence::COUNT_AUTHOR_EVIDENCE_SQL)
+            .bind(&[js_str(&target)])?
+            .first::<N>(None)
+            .await
+        {
+            Ok(row) => Some(row.map_or(0, |r| r.n as u64)),
+            Err(e) => {
+                worker::console_warn!("purge of {target}: governance count failed: {e}");
+                None
+            }
+        };
+        let purged = db
+            .prepare(crate::governance_evidence::PURGE_AUTHOR_EVENTS_SQL)
             .bind(&[js_str(&target)])?
             .run()
             .await;
+        if let Err(e) = purged {
+            // Nothing was deleted (the statement is one write): say so
+            // rather than reporting a purge that did not happen.
+            worker::console_error!("purge of {target}: events not deleted: {e}");
+            tombstoned = Some(false);
+            let _ = audit::log_admin_action(
+                env,
+                &admin_pubkey,
+                "user_delete",
+                Some(&target),
+                None,
+                None,
+                Some(&json!({ "events_purge_error": e.to_string() }).to_string()),
+                body.reason.as_deref(),
+            )
+            .await;
+            return json_response(
+                env,
+                &json!({
+                    "success": true,
+                    "pubkey": target,
+                    "events_purged": false,
+                    "tombstoned": tombstoned,
+                    "error": format!("the user was removed but their events were not: {e}"),
+                }),
+                200,
+            );
+        }
         let _ = db
             .prepare("DELETE FROM profiles WHERE pubkey = ?1")
             .bind(&[js_str(&target)])?
@@ -381,7 +429,10 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         None,
         None,
         tombstoned
-            .map(|t| json!({ "tombstoned": t }).to_string())
+            .map(|t| {
+                json!({ "tombstoned": t, "governance_events_kept": governance_events_kept })
+                    .to_string()
+            })
             .as_deref(),
         body.reason.as_deref(),
     )
@@ -394,6 +445,7 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
     });
     if let Some(t) = tombstoned {
         reply["tombstoned"] = json!(t);
+        reply["governance_events_kept"] = json!(governance_events_kept);
     }
     json_response(env, &reply, 200)
 }

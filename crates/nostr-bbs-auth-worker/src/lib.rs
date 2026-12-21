@@ -14,6 +14,7 @@ mod admin;
 mod admins;
 mod auth;
 mod crypto;
+mod decision_records;
 mod devices;
 mod did;
 mod governance_api;
@@ -25,6 +26,8 @@ mod pod;
 mod rationale_check;
 mod recipient_keys;
 mod schema;
+#[cfg(test)]
+mod schema_tests;
 mod username;
 mod webauthn;
 mod welcome;
@@ -521,6 +524,11 @@ async fn route_sprint_api(
     if path == "/api/governance/agents/provision" && *method == Method::Post {
         let resp =
             governance_api::handle_provision_agent(body_bytes, auth_header, env, origin).await?;
+        return Ok(Some(resp));
+    }
+    if path == "/api/governance/agents/case-prefix" && *method == Method::Post {
+        let resp =
+            governance_api::handle_assign_case_prefix(body_bytes, auth_header, env, origin).await?;
         return Ok(Some(resp));
     }
     if path == "/api/governance/agents/revoke" && *method == Method::Post {

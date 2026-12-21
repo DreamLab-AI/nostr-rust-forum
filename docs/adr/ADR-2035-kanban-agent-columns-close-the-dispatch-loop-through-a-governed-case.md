@@ -48,3 +48,74 @@ acceptance_boundary:
 - From `3e66d40`, `create_agent_intent_signer` (`kanban.rs`) builds the intent tags `p`, `actor` (= the agent key), `a`, `board` and `card_d`; a unit test pins `actor` equal to `p` and never the card d-tag, which closes AB-INTENT-ACTOR-FROM-CARD-DTAG on the producer side. The `prompt` tag is not built. `board.rs:1316` accepts only a 64-character key.
 - `rg -n "30302|kanban" agentbox/mcp/nostr-bridge` returns nothing at agentbox `59b1aca1c`, so there is no return path.
 - `implementation_status: partial`: only the `actor` tag of Decision 2 is built. The agent column, registry, `prompt` tag and return path are not.
+
+## Re-verification note, 2026-12-20
+
+The Context statement that the approval-column gate "exists only in the client" is no longer true. The relay now checks every non-admin card version (kind 30302) that enters an approval column: the gate is `kanban_gate.rs` in `crates/nostr-bbs-relay-worker/src/relay_do/`, called from `nip_handlers.rs:1848-1873` (`kanban_approval_gate`), with the pure rules in `check_approved_entry` (`crates/nostr-bbs-core/src/kanban.rs`) and spent approvals in `kanban_move_approvals` (`migrations/0015_kanban_move_approvals.sql`). It is selected by `KANBAN_APPROVAL_GATE` (`crates/nostr-bbs-relay-worker/wrangler.toml:29`), which is `warn` as shipped: a refusal is logged and the event stored; only `enforce` rejects. So the gate is built but not yet enforcing, and Decision 5's activation condition on FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY closes when `enforce` is set. See KF-36 in `docs/security/known-findings.md`. KF-37 (a kanban 31403 joined no projected case, so the `applied` receipt this record promises was unreachable) is fixed on branch `fix/estate-audit-2026-12-20`: the decision now carries its request's `d`, as the governance contract's 31403 does (`create_card_approval_response_signer`, `crates/nostr-bbs-core/src/kanban.rs`; test `kf37_kanban_decision_joins_the_request_case`). Not deployed; decisions stored before it stay unprojected. No `applied` receipt has been observed.
+
+## Implementation note, 2026-12-21
+
+Since KF-37 was fixed (`a094d35e`) a kanban decision joins its request's case, so the relay's FR2.2 rationale gate
+(`governance::check_rationale`) applies to it. A kanban request declares `risk_tier: medium` and has no operator-bound
+panel, so under `GOVERNANCE_PANEL_BINDING=warn` its case stays `medium` and a bare decision is admitted; under `enforce`
+with `ESCALATION_DEFAULT_TIER` raised to `high` or `critical`, the relay would refuse a decision without a rationale of at
+least 20 characters (register FORUM-KANBAN-RATIONALE-UNDER-HIGH-TIER). On branch `fix/estate-audit-2026-12-20` the kanban
+card now reads the relay's NIP-11 (`nostr_bbs.panel_binding.mode` and the default tier) and, only when the relay will
+require one, shows a rationale field and refuses to send a decision without it; the rationale rides the 31403 as
+`reasoning` (`nostr-bbs-core` `create_card_approval_response_with_reasoning_signer`). With `warn`, the card is unchanged.
+Header fields are unchanged; not deployed. The relay gate itself still ships in `warn` (FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY).
+
+**Note, 2026-12-21 (review of `fix/estate-audit-2026-12-20`).** The KF-37 fix let a member choose the case an admin's
+kanban approval names: the decision copies the request's `d`, any member may write a kanban request, and a 31403 replaces
+the signer's earlier 31403 with the same `d` when it is stored, before projection refuses it (KF-38 in
+`docs/security/known-findings.md`). The relay now refuses, before storage, a first-order 31403 whose `e` does not cite the
+request its case holds (`relay_do/decision_binding.rs`), and kanban requests carry `d` = `kanban-approval:<random>`, the
+only form the decision builders accept. Pending kanban requests made before this change must be raised again. Header
+fields are unchanged; not deployed.
+
+**Note, 2026-12-21 (second review of `fix/estate-audit-2026-12-20`, finding 2).** The namespace in the note above was
+written only by the client's request builder; the relay still admitted a member's kanban request with any `d`. Because a
+case belongs to the first request that opens it, a member could open a governance case id before its agent did, and the
+binding gate then refused every decision on the agent's request (KF-39). The relay now enforces the namespace at ingest,
+for every author: a kanban request must have a `kanban-approval:` `d`, and no other 31402 may use that prefix
+(`nostr_bbs_core::kanban_namespace_refusal`, vectors `contracts/governance/v1/request-namespace-vectors.json`). Header
+fields are unchanged; not deployed.
+
+**Note, 2026-12-21 (third review of `fix/estate-audit-2026-12-20`, suspected S4).** Kanban requests stored before the
+namespace still exist; the decision builders refuse them, and the relay does not. The board now marks such a pending card
+"ask again" (`nostr_bbs_core::kanban_request_predates_namespace`) and offers an "Ask again" button that raises a new
+request in the namespace, instead of Approve and Reject that could only fail. Nothing is done to the stored requests or
+their cases; whether to close them is the owner's decision. Count query: `docs/runbooks/governance-case-ownership.md`.
+Header fields are unchanged; not deployed.
+
+## Note (2026-12-21, latest): withdrawing a kanban approval is open for the owner
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged. Since KF-42 a second first-order decision
+on a decided kanban case is refused, and since KF-44 (`4a5bcd38`) a kind-5 of a projected kanban 31403 is refused too, so
+an admin's approval now ends only by expiry (`KANBAN_APPROVAL_TTL_SECS`) or by a supersession. Whether an admin should be
+able to withdraw it otherwise is the owner's choice; the options are in the ADR-2010 note of the same date. Header fields
+are unchanged; not deployed.
+
+## Note (2026-12-21, after review 17): a kanban approval that admitted a move is evidence
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Not deployed.
+Review 17 listed kanban approvals among the residual gaps of "taken effect": a kanban 31403 from before KF-37 (a random
+`d`, so no decision row) whose approval admitted a card move, recorded in `kanban_move_approvals`, could be removed by
+kind-5, NIP-40 expiry and the user purge. Such an approval gates a board action that took effect (the relay's KF-36 gate
+admitted a card version into an approval column on it), so it is evidence in the same sense as a decision in force: the
+"taken effect" predicate (`governance_projected!`, `crates/nostr-bbs-relay-worker/src/lib.rs`) now covers a 31402 or 31403
+named by a `kanban_move_approvals` row (`request_event_id` or `decision_event_id`). A kanban approval made since KF-37
+carries its request's `d` and has a decision row, so it was covered already. The owner's open question above (how an
+admin withdraws an approval) is unchanged; a spent approval cannot be deleted by kind-5 either way. Test
+`a_kanban_approval_that_admitted_a_move_is_evidence` (failed at `7839fc7e`); commit `4224a711`.
+
+## Note (2026-12-21, after an independent review the same day): a spent legacy kanban approval can be removed again
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Not deployed.
+Making a spent kanban approval evidence (the previous note) left no route that could remove one from before kanban
+approvals joined their case for its content: it has no decision row to redact, so the report "delete" matched nothing
+and closed the report anyway. A moderator can now remove it with the same signed kind-30914 attestation a decision in
+force needs: the relay tombstones it under its author and deletes it, the `kanban_move_approvals` row stays as the record
+that the move was admitted, and the attestation is kept in the audit log, because that table has no column for a removal
+record and the schema is not changed. Commit `b668d8ed`; test
+`a_spent_legacy_kanban_approval_is_removable_with_an_attestation`.

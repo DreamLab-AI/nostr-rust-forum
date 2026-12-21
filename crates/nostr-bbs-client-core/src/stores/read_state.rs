@@ -61,7 +61,7 @@ impl State {
     }
 
     fn covered_by_topic(&self, event: &nostr_bbs_core::NostrEvent) -> bool {
-        let root = nostr_bbs_core::sealed::reply_root_of(event).unwrap_or(&event.id);
+        let root = nostr_bbs_sealed_original::reply_root_of(event).unwrap_or(&event.id);
         self.topics
             .get(root)
             .is_some_and(|at| *at >= event.created_at)

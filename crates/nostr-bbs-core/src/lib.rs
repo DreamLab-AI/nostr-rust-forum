@@ -6,8 +6,6 @@
 //! - **NIP-01** event creation, signing, and verification
 //! - **NIP-44** encrypted direct messages (ChaCha20-Poly1305)
 //! - **NIP-98** HTTP auth token creation and verification
-//! - **Sealed originals** ([`sealed`]) — zone-encrypted envelopes carrying a
-//!   complete signed plaintext event, for migrating encrypted-zone history (ADR-2017)
 //! - **DID:nostr** document generation (feature `did`; delegates to
 //!   `solid_pod_rs::did_nostr_types`, which is AGPL-3.0-only, so the feature is
 //!   off by default and a build that enables it is AGPL as a whole)
@@ -27,6 +25,7 @@
 //! forum-side Tier-1/Tier-3 conveniences and the conformance wiring.
 
 pub mod calendar;
+pub mod coordinate;
 pub mod deletion;
 pub mod event;
 pub mod gift_wrap;
@@ -39,7 +38,6 @@ pub mod nip44;
 pub mod nip98;
 pub mod ontology_governance;
 pub mod push;
-pub mod sealed;
 pub mod signer;
 pub mod thread;
 pub mod types;
@@ -114,12 +112,15 @@ pub use calendar::{
 pub use kanban::{
     board_coord, card_coord, check_approved_entry, create_agent_intent_signer, create_board,
     create_board_signer, create_card, create_card_approval_request_signer,
-    create_card_approval_response_signer, create_card_due_event_signer, create_card_signer,
-    decision_request_link, deletion_reveals_approval_entry, entry_requires_approval,
-    entry_requires_approval_at, evaluate_pending_move, fold_cards, is_kanban_approval_request,
-    is_kanban_kind, parse_approval_decision, parse_coord, ApprovalDecision, ApprovalFacts,
-    ApprovalRefusal, ApprovedEntry, BoardColumn, CardInput, DecisionFacts, KanbanBoard, KanbanCard,
-    KanbanError, PendingMoveState, APPROVAL_COL_TAG, COL_TAG, DUE_TAG, FUTURE_SKEW_SECS,
+    create_card_approval_response_signer, create_card_approval_response_with_reasoning_signer,
+    create_card_due_event_signer, create_card_signer, decision_request_link,
+    deletion_reveals_approval_entry, entry_requires_approval, entry_requires_approval_at,
+    evaluate_pending_move, fold_cards, is_kanban_approval_d, is_kanban_approval_request,
+    is_kanban_kind, kanban_namespace_refusal, kanban_request_predates_namespace,
+    parse_approval_decision, parse_coord, ApprovalDecision, ApprovalFacts, ApprovalRefusal,
+    ApprovedEntry, BoardColumn, CardInput, DecisionFacts, KanbanBoard, KanbanCard, KanbanError,
+    PendingMoveState, APPROVAL_COL_TAG, COL_TAG, DUE_TAG, FUTURE_SKEW_SECS,
+    KANBAN_APPROVAL_D_PREFIX, KANBAN_NAMESPACE_RESERVED, KANBAN_REQUEST_OUTSIDE_NAMESPACE,
     KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD, PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
 };
 
@@ -142,10 +143,6 @@ pub use nip19::{
     decode_naddr, decode_nevent, decode_note, decode_nprofile, decode_npub, decode_nsec,
     encode_naddr, encode_nevent, encode_note, encode_nprofile, encode_npub, encode_nsec, NAddr,
     NEvent, NProfile, Nip19Error,
-};
-pub use sealed::{
-    channel_of, has_sealed_tag, open_sealed, parse_sealed, seal_original, SealError, SealedRef,
-    SEALED_TAG, SEALED_VERSION,
 };
 pub use signer::{PrfSigner, Signer, SignerError};
 

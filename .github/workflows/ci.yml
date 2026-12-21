@@ -270,9 +270,11 @@ jobs:
   # Drift gates (TODO-unified ER-5b) — both scripts were in no workflow.
   #
   #   identity-vector-parity — ADR-2003 JavaScript half of the shared identity
-  #       sub-key vectors. Node-only, no npm dependencies. agentbox is checked
-  #       out read-only so the mirrored derivation is pinned to the real call
-  #       sites; without it the script still runs the vectors and says so.
+  #       sub-key vectors. Node-only, no npm dependencies: an independent
+  #       re-implementation of `derive_subkey` checked against the same fixture
+  #       as the Rust suite. (Until 2026-12-20 it also checked out the Agentbox
+  #       repository to pin Agentbox's JS mirror; Agentbox is retired and
+  #       private, so that checkout failed every run and was removed.)
   #   anti-drift-lint — ADR-077 P3 / ADR-085 lint, a hard step. Rule 3 (branded
   #       operator strings) exempts the kit's reference chain id
   #       `sidestr:dreamlab` (+ `-txbt4`), its chain JSON and repo; any other
@@ -287,18 +289,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: DreamLab-AI/agentbox
-          path: _agentbox
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
 
       - name: Identity-vector parity (ADR-2003)
-        env:
-          AGENTBOX_ROOT: ${{ github.workspace }}/_agentbox
         run: node scripts/identity-vector-parity.mjs
 
       - name: Anti-drift lint

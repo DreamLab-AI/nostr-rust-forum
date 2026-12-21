@@ -91,7 +91,40 @@ pub const DELETED_TAG: &str = "deleted";
 // -- Errors ---------------------------------------------------------------------
 
 /// Errors specific to kanban event creation.
+///
+/// The enum is `#[non_exhaustive]`: a later release may add a variant without
+/// a breaking change, so a `match` outside this crate needs a wildcard arm.
+///
+/// ```
+/// use nostr_bbs_core::kanban::KanbanError;
+/// fn is_input_error(e: &KanbanError) -> bool {
+///     match e {
+///         KanbanError::EmptyTitle | KanbanError::NoColumns => true,
+///         _ => false,
+///     }
+/// }
+/// assert!(is_input_error(&KanbanError::EmptyTitle));
+/// ```
+///
+/// A `match` that names every variant and has no wildcard does not compile:
+///
+/// ```compile_fail,E0004
+/// use nostr_bbs_core::kanban::KanbanError;
+/// fn name(e: &KanbanError) -> &'static str {
+///     match e {
+///         KanbanError::EmptyTitle => "empty title",
+///         KanbanError::NoColumns => "no columns",
+///         KanbanError::UnknownColumn(_) => "unknown column",
+///         KanbanError::InvalidCoord(_) => "invalid coordinate",
+///         KanbanError::InvalidKey(_) => "invalid key",
+///         KanbanError::SigningFailed(_) => "signing failed",
+///         KanbanError::RequestWithoutCase => "request without case",
+///         KanbanError::RequestOutsideKanbanNamespace => "outside namespace",
+///     }
+/// }
+/// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum KanbanError {
     /// The title is empty.
     #[error("title must not be empty")]
@@ -111,6 +144,18 @@ pub enum KanbanError {
     /// Signing the event failed.
     #[error("signing failed: {0}")]
     SigningFailed(String),
+    /// An approval request carries no `d` tag, so a decision has no case to
+    /// bind to.
+    #[error("approval request has no `d` tag (no case to decide)")]
+    RequestWithoutCase,
+    /// The request is not a kanban approval request, or its `d` is outside
+    /// the kanban namespace ([`KANBAN_APPROVAL_D_PREFIX`]). A decision copies
+    /// the request's `d`, and any member may write a kanban request, so a
+    /// foreign `d` could name a live governance case.
+    #[error(
+        "this is not a kanban approval request in the kanban namespace (an older or foreign request); ask for the move again"
+    )]
+    RequestOutsideKanbanNamespace,
 }
 
 // -- Helpers --------------------------------------------------------------------
@@ -158,15 +203,13 @@ pub fn card_coord(pubkey: &str, d_tag: &str) -> String {
 }
 
 /// Parse an addressable coordinate `<kind>:<pubkey>:<d>` into its parts.
+///
+/// Read by [`crate::coordinate::parse_coordinate`], the one parser for a
+/// coordinate (canonical kind, 64 lower-case hex pubkey), with a non-empty
+/// `d`, which every kanban board and card has.
 pub fn parse_coord(coord: &str) -> Option<(u64, &str, &str)> {
-    let mut parts = coord.splitn(3, ':');
-    let kind = parts.next()?.parse::<u64>().ok()?;
-    let pubkey = parts.next()?;
-    let d = parts.next()?;
-    if pubkey.is_empty() || d.is_empty() {
-        return None;
-    }
-    Some((kind, pubkey, d))
+    let c = crate::coordinate::parse_coordinate(coord).ok()?;
+    (!c.d.is_empty()).then_some((c.kind, c.pubkey, c.d))
 }
 
 // -- Parsed types -----------------------------------------------------------------
@@ -320,7 +363,11 @@ impl KanbanCard {
         let board = event
             .tags
             .iter()
-            .find(|t| t.len() >= 2 && t[0] == "a" && t[1].starts_with("30301:"))
+            .find(|t| {
+                t.len() >= 2
+                    && t[0] == "a"
+                    && parse_coord(&t[1]).is_some_and(|(k, _, _)| k == KIND_KANBAN_BOARD)
+            })
             .map(|t| t[1].clone())?;
 
         let pending_move = event
@@ -616,9 +663,79 @@ pub fn is_kanban_approval_request(event: &NostrEvent) -> bool {
             .any(|t| t.len() >= 2 && t[0] == "k" && t[1] == "30302")
 }
 
+/// Prefix of every kanban approval request's `d` tag (its case id).
+///
+/// A kanban decision (kind 31403) copies its request's `d`, and 31403 is
+/// addressable by `(kind, pubkey, d)`. Any member may publish a kanban
+/// request, so without a namespace a member could pick the id of a live
+/// governance case as the request's `d`, and an admin approving the card would
+/// sign a decision that replaces the admin's own earlier decision on that
+/// case. The request builder writes this prefix and the decision builders
+/// refuse any request without it. The relay independently refuses a decision
+/// that does not cite the request its case holds.
+pub const KANBAN_APPROVAL_D_PREFIX: &str = "kanban-approval:";
+
+/// Whether `d` is a kanban approval case id: the exact prefix followed by at
+/// least one character.
+pub fn is_kanban_approval_d(d: &str) -> bool {
+    d.strip_prefix(KANBAN_APPROVAL_D_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+/// Whether `request` is a kanban approval request (31402 tagged `k=30302`)
+/// made before the `kanban-approval:` namespace ([`is_kanban_approval_d`]).
+/// The decision builders refuse such a request
+/// ([`KanbanError::RequestOutsideKanbanNamespace`]); a client shows it as
+/// needing to be asked again. The relay neither refuses nor rewrites the ones
+/// it already holds.
+pub fn kanban_request_predates_namespace(request: &NostrEvent) -> bool {
+    is_kanban_approval_request(request)
+        && !is_kanban_approval_d(crate::governance::extract_d_tag(&request.tags).unwrap_or(""))
+}
+
+/// Refusal reason: a kanban approval request (31402 tagged `k=30302`) whose
+/// `d` is not a kanban approval case id ([`is_kanban_approval_d`]).
+pub const KANBAN_REQUEST_OUTSIDE_NAMESPACE: &str = "blocked: kanban_request_outside_namespace";
+
+/// Refusal reason: a 31402 that is not a kanban approval request but whose
+/// `d` starts with [`KANBAN_APPROVAL_D_PREFIX`].
+pub const KANBAN_NAMESPACE_RESERVED: &str = "blocked: kanban_namespace_reserved";
+
+/// The relay's namespace rule for kind-31402, which makes the kanban case ids
+/// and the governance case ids two disjoint sets: `Some(reason)` refuses the
+/// request at ingest, before it is stored or opens a case.
+///
+/// - A kanban approval request ([`is_kanban_approval_request`]) must carry a
+///   `d` in the kanban namespace. Any whitelisted member may publish one, and
+///   a case id belongs to the first request that opens it, so without this a
+///   member could open a governance case id (VisionClaw's are predictable
+///   from public labels) before its agent did, and every decision on the
+///   agent's real request would then be refused.
+/// - Any other 31402 may not use the namespace, so no request outside the
+///   member path can take a kanban case id either.
+///
+/// Every other kind is not this rule's business (`None`). The prefix is
+/// matched exactly and case-sensitively, as the builders write it; the first
+/// `d` tag is the case id, as everywhere else ([`crate::governance::extract_d_tag`]).
+pub fn kanban_namespace_refusal(event: &NostrEvent) -> Option<&'static str> {
+    if event.kind != crate::governance::KIND_ACTION_REQUEST {
+        return None;
+    }
+    let d = crate::governance::extract_d_tag(&event.tags).unwrap_or("");
+    if is_kanban_approval_request(event) {
+        (!is_kanban_approval_d(d)).then_some(KANBAN_REQUEST_OUTSIDE_NAMESPACE)
+    } else {
+        d.starts_with(KANBAN_APPROVAL_D_PREFIX)
+            .then_some(KANBAN_NAMESPACE_RESERVED)
+    }
+}
+
 fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>> {
     let mut tags = vec![
-        vec!["d".to_string(), random_d_tag()],
+        vec![
+            "d".to_string(),
+            format!("{KANBAN_APPROVAL_D_PREFIX}{}", random_d_tag()),
+        ],
         vec!["k".to_string(), KIND_KANBAN_CARD.to_string()],
         vec!["a".to_string(), card_coord(&card.pubkey, &card.d_tag)],
         vec!["board".to_string(), card.board.clone()],
@@ -677,15 +794,46 @@ pub async fn create_card_approval_request_signer(
 /// Build a kanban approval response (kind 31403) deciding request `request`,
 /// using a [`Signer`]. `approve: true` ⇒ content `"approve"`, else `"reject"`
 /// (parsed by [`crate::governance::broker::DecisionOutcome::from_response_content`]).
-/// The relay admits 31403 from admins only; the `e` tag references the request
-/// so the response is not an orphan.
+/// The relay admits 31403 from admins only.
+///
+/// The decision binds to its request as the governance contract's 31403 does
+/// (`contracts/governance/v1/31403-action-response.json`): its `d` is the
+/// request's `d`, which is the case id the request projects under, and its
+/// `e` is the request's event id. With a random `d` the decision named the
+/// right request but joined no case (KF-37). A request without a `d` names no
+/// case and is refused with [`KanbanError::RequestWithoutCase`]; a request
+/// that is not a kanban approval request, or whose `d` is outside the kanban
+/// namespace ([`KANBAN_APPROVAL_D_PREFIX`]), is refused with
+/// [`KanbanError::RequestOutsideKanbanNamespace`], so an approval can never
+/// carry another case's id.
 pub async fn create_card_approval_response_signer(
     signer: &dyn Signer,
     request: &NostrEvent,
     approve: bool,
 ) -> Result<NostrEvent, KanbanError> {
+    create_card_approval_response_with_reasoning_signer(signer, request, approve, None).await
+}
+
+/// [`create_card_approval_response_signer`] carrying the admin's rationale as
+/// the 31403's `reasoning` (`{"action":"approve","reasoning":"…"}`), which the
+/// relay's FR2.2 gate requires when the case's effective tier is `high` or
+/// `critical` ([`crate::governance::check_rationale`]). `None`, or a rationale
+/// that is blank after trimming, produces exactly the rationale-free content.
+/// The rationale is sent as written, never filled in or shortened.
+pub async fn create_card_approval_response_with_reasoning_signer(
+    signer: &dyn Signer,
+    request: &NostrEvent,
+    approve: bool,
+    reasoning: Option<&str>,
+) -> Result<NostrEvent, KanbanError> {
+    let case_id = crate::governance::extract_d_tag(&request.tags)
+        .filter(|d| !d.is_empty())
+        .ok_or(KanbanError::RequestWithoutCase)?;
+    if !is_kanban_approval_request(request) || !is_kanban_approval_d(case_id) {
+        return Err(KanbanError::RequestOutsideKanbanNamespace);
+    }
     let mut tags = vec![
-        vec!["d".to_string(), random_d_tag()],
+        vec!["d".to_string(), case_id.to_string()],
         vec!["e".to_string(), request.id.clone()],
         vec!["k".to_string(), KIND_KANBAN_CARD.to_string()],
     ];
@@ -705,13 +853,21 @@ pub async fn create_card_approval_response_signer(
         kind: crate::governance::KIND_ACTION_RESPONSE,
         tags,
         // Internally-tagged DecisionOutcome JSON, the format
-        // `DecisionOutcome::from_response_content` parses.
-        content: if approve {
-            r#"{"action":"approve"}"#
-        } else {
-            r#"{"action":"reject"}"#
-        }
-        .to_string(),
+        // `DecisionOutcome::from_response_content` parses; keys in a fixed
+        // order (`action`, then `reasoning`), whatever serde_json's features.
+        content: {
+            #[derive(serde::Serialize)]
+            struct Body<'a> {
+                action: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                reasoning: Option<&'a str>,
+            }
+            serde_json::to_string(&Body {
+                action: if approve { "approve" } else { "reject" },
+                reasoning: reasoning.filter(|r| !r.trim().is_empty()),
+            })
+            .map_err(|e| KanbanError::SigningFailed(e.to_string()))?
+        },
     };
     signer
         .sign_event(unsigned)
@@ -1466,6 +1622,234 @@ mod tests {
         });
     }
 
+    /// KF-37: a kanban decision binds to its request the way the governance
+    /// contract's 31403 does (`contracts/governance/v1/31403-action-response.json`
+    /// and the manifest's required `d` and `e`): its `d` is the request's `d`
+    /// (the case id) and its `e` is the request's event id.
+    #[test]
+    fn kanban_decision_binds_to_its_request_by_the_governance_contract() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            crate::governance::validate_governance_event(&request).unwrap();
+            let request_d = crate::governance::extract_d_tag(&request.tags).unwrap();
+
+            for approve in [true, false] {
+                let decision = create_card_approval_response_signer(&signer, &request, approve)
+                    .await
+                    .unwrap();
+                crate::governance::validate_governance_event(&decision).unwrap();
+                assert_eq!(
+                    crate::governance::extract_d_tag(&decision.tags),
+                    Some(request_d),
+                    "the decision's d is the request's case id"
+                );
+                assert_eq!(decision_request_link(&decision), Some(request.id.as_str()));
+                assert!(
+                    crate::governance::broker::DecisionOutcome::from_response_content(
+                        &decision.content
+                    )
+                    .is_some()
+                );
+            }
+
+            // A request with no `d` names no case: refuse rather than invent one.
+            let mut no_d = request.clone();
+            no_d.tags.retain(|t| t[0] != "d");
+            assert!(create_card_approval_response_signer(&signer, &no_d, true)
+                .await
+                .is_err());
+        });
+    }
+
+    /// A kanban decision copies its request's `d`, and any member may write
+    /// a kanban 31402, so the builder decides only a request whose `d` is in
+    /// the kanban namespace: otherwise a member could choose a live
+    /// governance case's id and have an admin's approval replace the admin's
+    /// own earlier decision on that case (31403 is addressable by `d`).
+    #[test]
+    fn kanban_decision_refuses_a_request_outside_the_kanban_namespace() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            let request_d = crate::governance::extract_d_tag(&request.tags).unwrap();
+            assert!(
+                request_d.starts_with(KANBAN_APPROVAL_D_PREFIX),
+                "the request builder writes a namespaced d: {request_d}"
+            );
+            assert!(request_d.len() > KANBAN_APPROVAL_D_PREFIX.len());
+
+            // The same request, re-signed with a governance case's id as `d`.
+            for foreign in [
+                "urn:agentbox:thing:golden:proposal-0123456789ab",
+                "0123456789abcdef0123456789abcdef",
+                KANBAN_APPROVAL_D_PREFIX,
+                "Kanban-Approval:0123",
+                " kanban-approval:0123",
+            ] {
+                let mut crafted = request.clone();
+                for t in crafted.tags.iter_mut().filter(|t| t[0] == "d") {
+                    t[1] = foreign.to_string();
+                }
+                for approve in [true, false] {
+                    let refused = create_card_approval_response_with_reasoning_signer(
+                        &signer,
+                        &crafted,
+                        approve,
+                        Some("Reviewed the card and the linked evidence."),
+                    )
+                    .await;
+                    assert!(
+                        matches!(refused, Err(KanbanError::RequestOutsideKanbanNamespace)),
+                        "{foreign:?} must be refused, got {refused:?}"
+                    );
+                }
+            }
+
+            // Not a kanban request at all (no `k=30302`): refused too.
+            let mut plain = request.clone();
+            plain.tags.retain(|t| t[0] != "k");
+            assert!(matches!(
+                create_card_approval_response_signer(&signer, &plain, true).await,
+                Err(KanbanError::RequestOutsideKanbanNamespace)
+            ));
+
+            // The genuine request still decides.
+            assert!(
+                create_card_approval_response_signer(&signer, &request, true)
+                    .await
+                    .is_ok()
+            );
+        });
+    }
+
+    /// The relay's ingest rule: a kanban request needs a kanban `d`, and no
+    /// other 31402 may use the prefix; other kinds are not its business.
+    #[test]
+    fn kanban_namespace_refusal_keeps_the_two_case_id_sets_disjoint() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            assert_eq!(kanban_namespace_refusal(&request), None);
+
+            let with_d = |event: &NostrEvent, d: Option<&str>| {
+                let mut e = event.clone();
+                e.tags.retain(|t| t[0] != "d");
+                if let Some(d) = d {
+                    e.tags.insert(0, vec!["d".into(), d.into()]);
+                }
+                e
+            };
+            for d in [
+                Some("urn:agentbox:thing:golden:proposal-0123456789ab"),
+                Some("vc-elev-some-label"),
+                Some(KANBAN_APPROVAL_D_PREFIX),
+                Some("Kanban-Approval:0123"),
+                Some(" kanban-approval:0123"),
+                Some(""),
+                None,
+            ] {
+                assert_eq!(
+                    kanban_namespace_refusal(&with_d(&request, d)),
+                    Some(KANBAN_REQUEST_OUTSIDE_NAMESPACE),
+                    "kanban request with d {d:?}"
+                );
+            }
+
+            let mut plain = request.clone();
+            plain.tags.retain(|t| t[0] != "k");
+            assert_eq!(
+                kanban_namespace_refusal(&plain),
+                Some(KANBAN_NAMESPACE_RESERVED),
+                "a non-kanban request may not take a kanban case id"
+            );
+            assert_eq!(
+                kanban_namespace_refusal(&with_d(&plain, Some(KANBAN_APPROVAL_D_PREFIX))),
+                Some(KANBAN_NAMESPACE_RESERVED)
+            );
+            for d in [
+                Some("urn:agentbox:thing:golden:proposal-0123456789ab"),
+                Some("Kanban-Approval:0123"),
+                Some(""),
+                None,
+            ] {
+                assert_eq!(kanban_namespace_refusal(&with_d(&plain, d)), None, "{d:?}");
+            }
+
+            // Not a 31402: a kanban decision copies the kanban `d`, and a
+            // card or any other kind is out of scope.
+            let decision = create_card_approval_response_signer(&signer, &request, true)
+                .await
+                .unwrap();
+            assert_eq!(kanban_namespace_refusal(&decision), None);
+            let mut other = request.clone();
+            other.kind = KIND_KANBAN_CARD;
+            assert_eq!(kanban_namespace_refusal(&other), None);
+        });
+    }
+
+    /// FR2.2 under a raised default tier: the admin's rationale rides the
+    /// 31403 as `reasoning`, where the relay's rationale gate and the
+    /// projection read it, and the decision still parses and binds as before.
+    #[test]
+    fn kanban_decision_carries_the_admins_rationale() {
+        block_on(async {
+            let signer = test_signer();
+            let board = KanbanBoard::from_event(&make_board()).unwrap();
+            let card = KanbanCard::from_event(&make_card(&board, None, "doing", 10)).unwrap();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "ready")
+                .await
+                .unwrap();
+            let why = "Reviewed the card and the linked evidence \"in full\".";
+            for approve in [true, false] {
+                let decision = create_card_approval_response_with_reasoning_signer(
+                    &signer,
+                    &request,
+                    approve,
+                    Some(why),
+                )
+                .await
+                .unwrap();
+                assert!(verify_event(&decision));
+                crate::governance::validate_governance_event(&decision).unwrap();
+                assert_eq!(
+                    parse_approval_decision(&decision).unwrap().approved,
+                    approve
+                );
+                let body: serde_json::Value = serde_json::from_str(&decision.content).unwrap();
+                assert_eq!(body["action"], if approve { "approve" } else { "reject" });
+                assert_eq!(body["reasoning"], why);
+                assert!(crate::governance::check_rationale(
+                    crate::governance::RiskTier::High,
+                    body["action"].as_str().unwrap(),
+                    body["reasoning"].as_str(),
+                )
+                .is_ok());
+            }
+            // None or blank: the same bytes as the rationale-free builder.
+            for blank in [None, Some(""), Some("   ")] {
+                let decision = create_card_approval_response_with_reasoning_signer(
+                    &signer, &request, true, blank,
+                )
+                .await
+                .unwrap();
+                assert_eq!(decision.content, r#"{"action":"approve"}"#);
+            }
+        });
+    }
+
     #[test]
     fn agent_intent_envelope() {
         block_on(async {
@@ -2142,6 +2526,84 @@ mod tests {
         ];
         for (r, t) in all {
             assert_eq!(r.token(), t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod predates_namespace_tests {
+    use super::*;
+
+    fn req(kind: u64, tags: &[(&str, &str)]) -> NostrEvent {
+        NostrEvent {
+            id: "00".repeat(32),
+            pubkey: "ab".repeat(32),
+            created_at: 0,
+            kind,
+            tags: tags
+                .iter()
+                .map(|(k, v)| vec![k.to_string(), v.to_string()])
+                .collect(),
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_kanban_request_outside_the_namespace_predates_it() {
+        assert!(kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "3f2a"), ("k", "30302")]
+        )));
+        assert!(kanban_request_predates_namespace(&req(
+            31402,
+            &[("k", "30302")]
+        )));
+        assert!(kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "kanban-approval:"), ("k", "30302")]
+        )));
+        assert!(!kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "kanban-approval:3f2a"), ("k", "30302")]
+        )));
+        // Not kanban requests at all: governance requests and other kinds.
+        assert!(!kanban_request_predates_namespace(&req(
+            31402,
+            &[("d", "vc-elev-x")]
+        )));
+        assert!(!kanban_request_predates_namespace(&req(
+            31403,
+            &[("d", "3f2a"), ("k", "30302")]
+        )));
+    }
+
+    /// The card's notice and the builder agree: what the notice marks, the
+    /// builder refuses.
+    #[test]
+    fn the_builder_refuses_exactly_what_predates_the_namespace() {
+        let secret = crate::keys::SecretKey::from_bytes([0x09; 32]).unwrap();
+        let public = secret.public_key();
+        let signer = crate::PrfSigner::new(crate::keys::Keypair { secret, public });
+        for d in ["3f2a", "kanban-approval:", "kanban-approval:3f2a"] {
+            let r = req(31402, &[("d", d), ("k", "30302")]);
+            let built =
+                futures_lite_block_on(create_card_approval_response_signer(&signer, &r, true));
+            assert_eq!(
+                kanban_request_predates_namespace(&r),
+                matches!(built, Err(KanbanError::RequestOutsideKanbanNamespace)),
+                "{d}"
+            );
+        }
+    }
+
+    fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
         }
     }
 }

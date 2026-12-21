@@ -26,7 +26,9 @@ pub(crate) const REASON_INELIGIBLE: &str = "blocked: gift-wrap recipient key not
 /// Refusal when the feature is off: the historical string, unchanged.
 pub(crate) const REASON_NOT_WHITELISTED: &str = "blocked: gift-wrap recipient not whitelisted";
 
-/// The `recipient_keys` table. Held identical to
+/// The `recipient_keys` table as migration 0012 creates it, without `proof`, which
+/// [`RECIPIENT_KEYS_ADD_PROOF_SQL`] (migration 0013) adds; `ensure_schema` runs both, in
+/// that order, as the two files run. Held identical to
 /// `migrations/0012_recipient_keys.sql` by a test.
 pub(crate) const RECIPIENT_KEYS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS recipient_keys (\
     key          TEXT PRIMARY KEY, \
@@ -34,8 +36,7 @@ pub(crate) const RECIPIENT_KEYS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS r
     zone         TEXT, \
     role         TEXT NOT NULL CHECK(role IN ('inbox','epoch')), \
     created_at   INTEGER NOT NULL, \
-    revoked      INTEGER NOT NULL DEFAULT 0,\
-    proof        TEXT\
+    revoked      INTEGER NOT NULL DEFAULT 0\
 )";
 
 /// Owner lookup index, created alongside the table.

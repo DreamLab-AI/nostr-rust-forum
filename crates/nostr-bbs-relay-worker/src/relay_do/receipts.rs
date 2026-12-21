@@ -182,18 +182,26 @@ fn tag_with_marker(event: &NostrEvent, name: &str, marker: &str) -> Option<Strin
 // Each following statement is conditional on its predecessor changing one row.
 // D1 batch serialises these statements in one transaction. The first statement
 // checks request identity, legal-state snapshot, latest decision and receipt.
-const PROJECTION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
- (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at)
- SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+pub(crate) const PROJECTION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
+ (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at, signed_event)
+ SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?12
  WHERE EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?9 AND nostr_event_id = ?10 AND state IN ('open', 'under_review', 'reopened'))
  AND (SELECT decision_id FROM broker_decisions WHERE case_id = ?2 ORDER BY decided_at DESC, decision_id DESC LIMIT 1) IS ?7
  AND EXISTS (SELECT 1 FROM governance_receipts WHERE event_id = ?11 AND case_id = ?2
  AND request_event_id = ?10 AND stage IN ('relay-accepted', 'projection-failed'))"#;
-const PROJECTION_CASE_SQL: &str = r#"UPDATE broker_cases SET state = ?1, assigned_to = ?2, updated_at = ?3
+pub(crate) const PROJECTION_CASE_SQL: &str = r#"UPDATE broker_cases SET state = ?1, assigned_to = ?2, updated_at = ?3
  WHERE id = ?4 AND changes() = 1"#;
-const PROJECTION_RECEIPT_SQL: &str = r#"UPDATE governance_receipts
+pub(crate) const PROJECTION_RECEIPT_SQL: &str = r#"UPDATE governance_receipts
  SET stage = ?1, projected_at = ?2, decision_id = ?3, stage_error = NULL
  WHERE event_id = ?4 AND changes() = 1"#;
+
+/// The signed event a decision row keeps (`broker_decisions.signed_event`):
+/// the NIP-01 event object as compact JSON, everything a subscriber needs to
+/// verify the signature offline (`id`, `pubkey`, `created_at`, `kind`, `tags`,
+/// `content`, `sig`).
+pub(crate) fn signed_event_json(event: &nostr_bbs_core::event::NostrEvent) -> String {
+    serde_json::to_string(event).unwrap_or_default()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionCommit {
@@ -210,6 +218,9 @@ pub struct ProjectionCommit {
     /// `broker_cases.state` after the decision.
     pub new_state: String,
     pub decided_at: u64,
+    /// The full signed 31403 as JSON text, kept in the decision row
+    /// (`broker_decisions.signed_event`, migration 0021).
+    pub signed_event: String,
 }
 
 /// Case states a supersession may act on (DDD §7a.3). `reopened` is the
@@ -229,19 +240,23 @@ pub const SUPERSEDABLE_STATES: [&str; 6] = [
 // its predecessor having changed exactly one row, so a stale snapshot writes
 // nothing at all. S1 appends the superseding decision only if the case is still
 // in the state the plan saw (and that state is supersedable), the superseded
-// decision still belongs to this case and is still effective, and the event's
-// own receipt is awaiting projection.
-const SUPERSESSION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
- (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at)
- SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+// decision still belongs to this case and has no other successor, and the
+// event's own receipt is awaiting projection. "No other successor" is a
+// `superseded_by` that is NULL or already this decision's id: the relay takes
+// the target's successor slot for the event before storing it
+// (`supersession_gate::SUPERSESSION_CLAIM_SQL`), and this batch completes it.
+pub(crate) const SUPERSESSION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
+ (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at, signed_event)
+ SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11
  WHERE EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?9
  AND state IN ('decided', 'delegated', 'promoted', 'precedent', 'superseded', 'reopened'))
- AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?7 AND case_id = ?2 AND superseded_by IS NULL)
+ AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?7 AND case_id = ?2
+ AND (superseded_by IS NULL OR superseded_by = ?1))
  AND EXISTS (SELECT 1 FROM governance_receipts WHERE event_id = ?10 AND case_id = ?2
  AND stage IN ('relay-accepted', 'projection-failed'))"#;
-const SUPERSESSION_MARK_SQL: &str = r#"UPDATE broker_decisions SET superseded_by = ?1
- WHERE decision_id = ?2 AND superseded_by IS NULL AND changes() = 1"#;
-const SUPERSESSION_CASE_SQL: &str = r#"UPDATE broker_cases
+pub(crate) const SUPERSESSION_MARK_SQL: &str = r#"UPDATE broker_decisions SET superseded_by = ?1
+ WHERE decision_id = ?2 AND (superseded_by IS NULL OR superseded_by = ?1) AND changes() = 1"#;
+pub(crate) const SUPERSESSION_CASE_SQL: &str = r#"UPDATE broker_cases
  SET state = 'superseded', assigned_to = ?1, updated_at = ?2
  WHERE id = ?3 AND changes() = 1"#;
 
@@ -273,6 +288,9 @@ pub struct SupersessionCommit {
     pub broker_pubkey: String,
     /// `event.created_at`.
     pub decided_at: u64,
+    /// The full signed superseding 31403 as JSON text, kept in the decision
+    /// row (`broker_decisions.signed_event`, migration 0021).
+    pub signed_event: String,
 }
 
 /// Reopen a terminal case for its requester of record (appeal standing, DDD
@@ -685,6 +703,7 @@ impl ReceiptStore for D1ReceiptStore {
                 JsValue::from_str(&c.expected_state),
                 JsValue::from_str(&c.request_event_id),
                 JsValue::from_str(&c.event_id),
+                JsValue::from_str(&c.signed_event),
             ])
             .map_err(|e| format!("decision bind: {e:?}"))?;
 
@@ -731,6 +750,7 @@ impl ReceiptStore for D1ReceiptStore {
                 JsValue::from_f64(c.decided_at as f64),
                 JsValue::from_str(&c.expected_state),
                 JsValue::from_str(&c.event_id),
+                JsValue::from_str(&c.signed_event),
             ])
             .map_err(|e| format!("supersession decision bind: {e:?}"))?;
         let mark = self
@@ -974,6 +994,8 @@ pub(crate) mod test_support {
             BROKER_DECISIONS_CREATE_SQL,
             GOVERNANCE_RECEIPTS_CREATE_SQL,
             "ALTER TABLE broker_cases ADD COLUMN effective_tier TEXT",
+            // Read by the "taken effect" predicate (spent kanban approvals).
+            crate::relay_do::KANBAN_MOVE_APPROVALS_CREATE_SQL,
         ] {
             conn.execute(ddl, []).unwrap();
         }
@@ -1244,6 +1266,7 @@ mod tests {
             broker_pubkey: "a".repeat(64),
             new_state: "approved".to_string(),
             decided_at: 1_700_000_000,
+            signed_event: r#"{"id":"plan"}"#.into(),
         }
     }
 
@@ -1730,6 +1753,7 @@ mod tests {
             reasoning: "revoked".into(),
             broker_pubkey: "human-bob".into(),
             decided_at: 10,
+            signed_event: r#"{"id":"plan"}"#.into(),
         }
     }
 
@@ -1891,7 +1915,8 @@ mod tests {
                     c.superseded_decision_id,
                     c.decided_at as i64,
                     c.expected_state,
-                    c.event_id
+                    c.event_id,
+                    c.signed_event
                 ],
             )
             .unwrap(),
@@ -2035,6 +2060,28 @@ mod tests {
         assert_eq!(
             one(&conn, "SELECT superseded_by FROM broker_decisions").as_deref(),
             Some("dec-other")
+        );
+    }
+
+    #[test]
+    fn supersession_batch_completes_the_claim_its_own_event_took() {
+        let (mut conn, plan) = seeded("decided");
+        conn.execute(
+            "UPDATE broker_decisions SET superseded_by = ?1",
+            [&plan.decision_id],
+        )
+        .unwrap();
+        assert_eq!(run_supersession(&mut conn, &plan), vec![1, 1, 1, 1]);
+        assert_eq!(
+            one(
+                &conn,
+                &format!(
+                    "SELECT superseded_by FROM broker_decisions WHERE decision_id = '{}'",
+                    plan.superseded_decision_id
+                )
+            )
+            .as_deref(),
+            Some(plan.decision_id.as_str())
         );
     }
 

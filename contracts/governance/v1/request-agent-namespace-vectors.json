@@ -1,0 +1,284 @@
+{
+  "prefix_assignment": [
+    {
+      "assignable": true,
+      "name": "visionclaw-prefix",
+      "other_agents_prefixes": [
+        "jj-"
+      ],
+      "prefix": "vc-",
+      "refusal": null
+    },
+    {
+      "assignable": true,
+      "name": "urn-prefix",
+      "other_agents_prefixes": [
+        "vc-"
+      ],
+      "prefix": "urn:agentbox:",
+      "refusal": null
+    },
+    {
+      "assignable": false,
+      "name": "empty",
+      "other_agents_prefixes": [],
+      "prefix": "",
+      "refusal": "case_prefix must not be empty"
+    },
+    {
+      "assignable": false,
+      "name": "too-long",
+      "other_agents_prefixes": [],
+      "prefix": "abcdefghijklmnopqrstuvwxyz0123456",
+      "refusal": "case_prefix is longer than 32 characters"
+    },
+    {
+      "assignable": false,
+      "name": "upper-case",
+      "other_agents_prefixes": [],
+      "prefix": "VC-",
+      "refusal": "case_prefix may hold only a-z, 0-9, '-', '_', '.' and ':' (found 'V')"
+    },
+    {
+      "assignable": false,
+      "name": "space",
+      "other_agents_prefixes": [],
+      "prefix": "vc -",
+      "refusal": "case_prefix may hold only a-z, 0-9, '-', '_', '.' and ':' (found ' ')"
+    },
+    {
+      "assignable": false,
+      "name": "kanban-namespace",
+      "other_agents_prefixes": [],
+      "prefix": "kanban-approval:",
+      "refusal": "case_prefix overlaps the kanban namespace \"kanban-approval:\""
+    },
+    {
+      "assignable": false,
+      "name": "prefix-of-the-kanban-namespace",
+      "other_agents_prefixes": [],
+      "prefix": "kanban",
+      "refusal": "case_prefix overlaps the kanban namespace \"kanban-approval:\""
+    },
+    {
+      "assignable": false,
+      "name": "equal-to-another-agents",
+      "other_agents_prefixes": [
+        "vc-"
+      ],
+      "prefix": "vc-",
+      "refusal": "case_prefix overlaps another agent's prefix \"vc-\""
+    },
+    {
+      "assignable": false,
+      "name": "prefix-of-another-agents",
+      "other_agents_prefixes": [
+        "vc-"
+      ],
+      "prefix": "vc",
+      "refusal": "case_prefix overlaps another agent's prefix \"vc-\""
+    },
+    {
+      "assignable": false,
+      "name": "prefixed-by-another-agents",
+      "other_agents_prefixes": [
+        "vc-"
+      ],
+      "prefix": "vc-elev-",
+      "refusal": "case_prefix overlaps another agent's prefix \"vc-\""
+    }
+  ],
+  "rule": "An admin assigns each registered agent a case-id prefix: non-empty, at most 32 characters of a-z, 0-9, '-', '_', '.' and ':', not overlapping the kanban namespace \"kanban-approval:\" and not overlapping (equal to, a prefix of, or prefixed by) another agent's prefix. A 31402 that is not a kanban approval request and not an appeal opens or re-posts only a case whose d starts with its author's prefix, compared byte for byte. Under the relay's enforce phase (NIP-11 nostr_bbs.case_namespace.mode) a request outside its author's prefix is refused before storage with \"blocked: case_id_outside_agent_namespace\", and a request from an agent with no prefix with \"blocked: agent_case_prefix_unassigned\"; under warn (the default) both are admitted as before and logged. Kanban approval requests keep their own namespace rule (request-namespace-vectors.json) and appeals open no case, so neither is checked. Existing cases keep their creator.",
+  "vectors": [
+    {
+      "admitted": true,
+      "author": "registered-agent",
+      "author_case_prefix": "vc-",
+      "name": "visionclaw-elevation-id",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078440,
+        "id": "58f0addb7e1637cf0023f44bddc26d40f5ec90e4455c2d3966aa6abae4d4699a",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "de42d1cc3975077fcce7b585486d96423d4b27be9387ae7fc4d233dab044285709ab8b92586def9e1f63805838c184d8eee8117c2a6f0251c548716a39b3e9cd",
+        "tags": [
+          [
+            "d",
+            "vc-elev-golden-example"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": true,
+      "author": "registered-agent",
+      "author_case_prefix": "vc-",
+      "name": "visionclaw-decision-elevation-id",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078440,
+        "id": "0dc7ae890b7320e98a716b38ea385aa57654383d08ceec29e306602cdacbc8ec",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "25c72fedb6134b8cfd4feb72471b64307afacfd138f802fddc01b971ff6a02feb95d5347524ec9321bf27743b8a747001470d9a53ef09555a0d1f4934094fedd",
+        "tags": [
+          [
+            "d",
+            "vc-decelev-golden-example"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": true,
+      "author": "registered-agent",
+      "author_case_prefix": "vc-",
+      "name": "visionclaw-re-proposal-id",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078440,
+        "id": "1c68cf1b076de083e06c371f8dcefc0ff33174c8d5f14f9366f6fa69ba6d8dd4",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "a9650ddf3ccd57833ba18094bff2630a5a73c6ca79b6eaa75b11662c055515a1e823a68463ee1f89e7570105ee7f5d5fc613d9236a6f8d677ff2f38204519d8f",
+        "tags": [
+          [
+            "d",
+            "vc-elev-golden-example--2"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": true,
+      "author": "member",
+      "author_case_prefix": null,
+      "name": "member-kanban-request-is-not-checked",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{\"card_d\":\"golden-card\"}}",
+        "created_at": 1790078440,
+        "id": "0656f2cb49d43b24b4540873457070ffb1e1d7df79a433469edf6cd06c94a870",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "64dda9d2284bf994905b9c792864db0a00f4d851c1ca65b29be710670eb34c7a5253538b209633a3652ef2f48a3e0fb6daaa7354b23345be21c8d02618433ffb",
+        "tags": [
+          [
+            "d",
+            "kanban-approval:golden-0002"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "card_d",
+            "golden-card"
+          ],
+          [
+            "target_col",
+            "done"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": true,
+      "author": "registered-agent",
+      "author_case_prefix": null,
+      "name": "appeal-is-not-checked",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{\"grounds\":\"Misread.\"}}",
+        "created_at": 1790078440,
+        "id": "d110606a53657a9ae48023fd95049cc2a50476a694889f764aa3fd1b0cb9c931",
+        "kind": 31402,
+        "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+        "sig": "ba81b55d1b416b49cd916ed117888066c13653fbf7cfb1353e2dab426c43e118df4567d3a1b2bfd4eead739663a470696e0947f14806b88e2faf16f1c92343fd",
+        "tags": [
+          [
+            "d",
+            "golden-appeal-1"
+          ],
+          [
+            "case",
+            "vc-elev-golden-example"
+          ],
+          [
+            "e",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "",
+            "appeal"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "registered-agent",
+      "author_case_prefix": "jj-",
+      "name": "second-agent-uses-visionclaws-id",
+      "refusal": "blocked: case_id_outside_agent_namespace",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078440,
+        "id": "0474890651dff8a500c5daad4bac9b63a1a439d222cd5f6966fbb54d9726bb10",
+        "kind": 31402,
+        "pubkey": "5ab4689e400a4a160cf01cd44730845a54768df8547dcdf073d964f109f18c30",
+        "sig": "59d940d0e4e6494fb4e871912abb6ed461271e75d28ded4b763e974a7c0861f44b711f5a81db2d0beedd47fef2728fa0b3b5d7d34ea09fb0983e34fcd8738548",
+        "tags": [
+          [
+            "d",
+            "vc-elev-golden-example"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "registered-agent",
+      "author_case_prefix": "vc-",
+      "name": "differently-cased-id-is-outside-the-prefix",
+      "refusal": "blocked: case_id_outside_agent_namespace",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078440,
+        "id": "92020b2d3184eb76ee98ccefef30df52f3428edefdfe424c348767dbb79fb7bf",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "75e5ebff8b371eeaa79ef2b52e4e823e2a08f933431c215d7ac97cce698118f6e879ec3b23f918b22e14b78b0f7b22f40239458582e82ff3a83f649351f26842",
+        "tags": [
+          [
+            "d",
+            "VC-elev-golden-example"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "author": "registered-agent",
+      "author_case_prefix": null,
+      "name": "agent-with-no-prefix-assigned",
+      "refusal": "blocked: agent_case_prefix_unassigned",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078440,
+        "id": "4631bfb22763a1738487ac2792424bebce70ef6b73d7264ac2134c04005793bf",
+        "kind": 31402,
+        "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+        "sig": "fba136cae6b312358372ac70cf685637f4a1f76b252e3f5ce5d7fbfc4f4e9ef26cbb0b8d68205f74d804430805f7f528da4faa717ff9d77ed6f415ad127b4d15",
+        "tags": [
+          [
+            "d",
+            "vc-elev-golden-example"
+          ]
+        ]
+      }
+    }
+  ]
+}

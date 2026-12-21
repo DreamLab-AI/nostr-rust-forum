@@ -124,8 +124,11 @@ pub fn AdminCalendar() -> impl IntoView {
             };
 
             if let Some(a_ref) = a_tag {
-                // a_ref format: "31923:<pubkey>:<d-tag>"
-                let d_tag = a_ref.split(':').nth(2).unwrap_or("").to_string();
+                // a_ref format: "31923:<pubkey>:<d-tag>", read by the one
+                // coordinate parser (a `d` may itself contain colons).
+                let d_tag = nostr_bbs_core::coordinate::parse_coordinate(&a_ref)
+                    .map(|c| c.d.to_string())
+                    .unwrap_or_default();
                 if !d_tag.is_empty() {
                     evts_for_rsvp.update(|list| {
                         if let Some(entry) = list.iter_mut().find(|e| e.d_tag == d_tag) {

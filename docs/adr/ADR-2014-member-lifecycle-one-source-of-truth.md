@@ -292,3 +292,28 @@ The owner brought the phase 1 slice above forward (decision of 2026-10-02, Q5: l
 DDL is checked in. `verified_commit` is re-anchored there; the D1 map stays the pre-phase-1
 record, with changed rows marked. It reaches the edge when the website's kit pin is bumped
 past `1a26e51`. The rest of phase 1 and phases 2–5 keep the P2 priority above.
+
+## Status note, 2026-12-21
+
+Re-read against branch `fix/estate-audit-2026-12-20` for register row FORUM-ADR-2014-NO-MEMBERS-TABLE ("phases 1 and 2
+are unbuilt; the relay has no `members` table").
+
+- **Phase 1 is not unbuilt; it was three items short, and is now one item short.** The 2026-10-02 slice (`1a26e51`:
+  checked-in `whitelist` DDL and merge-not-replace on the four writers) stands. Of the three items the Verification
+  section lists as owed: invite revoke by code was done since (`7852fe80`; `nostr-bbs-auth-worker/src/invites.rs`,
+  `SQL_FIND_INVITE_FOR_REVOKE` matches `id = ?1 OR code = ?1`); the admin list now returns trust level, suspension and
+  silence (`relay-worker` `whitelist.rs` `LIST_MEMBERS`; the forum client's member table shows them instead of a fixed
+  `TL0` and an always-off silence switch), and the relay's whitelist writers (`/api/whitelist/add`, `/set-admin`, `/update-cohorts`) store
+  lower-case pubkeys, both in the commit that appends this note. Still owed: lower-case pubkeys on the auth worker's
+  writers (`admins.rs` add and remove) and the case-collision merge of rows already stored in mixed case, which is D5
+  step 3 and belongs with phase 2's migration. No schema change was needed: the columns are in `0008_whitelist.sql`.
+- **Phase 2 is not built, and is not self-contained.** It creates `members` as the authoritative store that supersedes
+  `whitelist` (D3), retires auth `members` (phase 5), and gives the auth worker a hard dependency on a relay module. That
+  is the substance of this record, which is still `proposed`. Before building it the owner would have to decide: (1)
+  whether to accept this record at all, given that ADR-2045 moved private storage to Stratum nodes and the census of
+  2026-12-20 (a8 item 13) asks for it to be re-scoped against ADR-2045; (2) how the auth worker reaches the membership
+  module (service binding, or shared SQL over `RELAY_DB` as D3's interim step); and (3) whether `members` ships behind a
+  feature flag that defaults off, as this branch's migration contract requires of every schema change (`089db030`), with
+  D5's dual-write and reconciliation as the flag's later phases. Nothing for phase 2 was built.
+
+Header fields are unchanged.

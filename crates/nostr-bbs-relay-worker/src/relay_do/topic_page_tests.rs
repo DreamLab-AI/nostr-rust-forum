@@ -363,7 +363,7 @@ fn oracle(channel: &str, keys: &[String], all: &[NostrEvent]) -> Vec<String> {
         .iter()
         .filter(counts)
         .filter(|e| {
-            nostr_bbs_core::sealed::parse_sealed(&e.tags)
+            nostr_bbs_sealed_original::parse_sealed(&e.tags)
                 .is_none_or(|s| !counted.contains(s.inner_id.as_str()))
         })
         .collect();
@@ -2562,7 +2562,7 @@ fn the_memo_keeps_to_its_row_budget_by_dropping_the_least_recently_read() {
 fn after_the_save() -> String {
     let src = include_str!("nip_handlers.rs");
     let start = src
-        .find("let stored = self.save_event(&event, treatment).await;")
+        .find("None => self.save_event(&event, treatment).await,")
         .expect("handle_event saves the event");
     let end = src[start..]
         .find("fn validate_event")

@@ -736,7 +736,7 @@ async fn publish_topic_root(
         ],
         vec![
             "t".to_string(),
-            nostr_bbs_core::sealed::TOPIC_MARKER.to_string(),
+            nostr_bbs_sealed_original::TOPIC_MARKER.to_string(),
         ],
     ];
     // @handles typed into the topic title/body get ["p", pubkey] tags so

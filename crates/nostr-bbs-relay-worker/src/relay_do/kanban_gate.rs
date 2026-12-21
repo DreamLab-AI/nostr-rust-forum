@@ -115,7 +115,8 @@ pub(crate) const SELECT_CONSUMPTION_SQL: &str =
 
 /// Give a claim back when the card event could not be stored.
 pub(crate) const DELETE_CLAIM_SQL: &str =
-    "DELETE FROM kanban_move_approvals WHERE request_event_id = ?1 AND card_event_id = ?2";
+    "DELETE FROM kanban_move_approvals WHERE request_event_id = ?1 AND card_event_id = ?2 \
+     AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?2)";
 
 /// Judge a claim from the row [`SELECT_CONSUMPTION_SQL`] returns after the
 /// insert: the same card event is a repeat (fine), another is a lost race, and
@@ -341,10 +342,17 @@ impl NostrRelayDO {
             .filter(|t| t.len() >= 2 && t[0] == "a")
             .take(DELETION_TARGET_LIMIT)
         {
-            let Some((kind, pk, d)) = super::filter::split_a_ref(&t[1]) else {
+            // The one coordinate parser; the kind-5 was already
+            // refused whole if any `a` value is not canonical.
+            let Ok(nostr_bbs_core::coordinate::Coordinate {
+                kind,
+                pubkey: pk,
+                d,
+            }) = nostr_bbs_core::coordinate::parse_coordinate(&t[1])
+            else {
                 continue;
             };
-            if kind != KIND_KANBAN_CARD as f64 || pk != event.pubkey {
+            if kind != KIND_KANBAN_CARD || pk != event.pubkey {
                 continue;
             }
             match self
@@ -680,8 +688,11 @@ mod tests {
 
     // -- Fixtures ----------------------------------------------------------------
 
-    const BOARD_PK: &str = "aa";
-    const BOARD_COORD: &str = "30301:aa:board1";
+    // Coordinates are read by the one canonical parser: a 64-hex
+    // lower-case pubkey.
+    const BOARD_PK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BOARD_COORD: &str =
+        "30301:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:board1";
 
     fn norm(sql: &str) -> String {
         let stripped: String = sql
@@ -848,7 +859,13 @@ mod tests {
         insert(&conn, &card_event("c-real", "cc", 5, BOARD_COORD, "todo"));
         insert(
             &conn,
-            &card_event("c-fake", "cc", 6, "30301:ff:board1", "todo"),
+            &card_event(
+                "c-fake",
+                "cc",
+                6,
+                "30301:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:board1",
+                "todo",
+            ),
         );
         let prior = rows(
             &conn,
@@ -1178,6 +1195,13 @@ mod tests {
         let stored_after = Some(!rows(&conn, SELECT_EVENT_KNOWN_SQL, &[&"F"]).is_empty());
         assert!(!should_release_claim(stored_after));
         assert_eq!(consumed(&conn, "r1").as_deref(), Some("F"));
+        // And the release statement itself refuses while F is stored (the
+        // read-back can fail; the guard is in the same statement).
+        assert_eq!(
+            conn.execute(DELETE_CLAIM_SQL, params!["r1", "F"]).unwrap(),
+            0
+        );
+        assert_eq!(consumed(&conn, "r1").as_deref(), Some("F"));
 
         // A save that really failed (event absent) does release.
         assert_eq!(claim(&conn, "r2", "G", "enforce"), 1);
@@ -1338,21 +1362,13 @@ mod tests {
         nostr_bbs_core::PrfSigner::new(nostr_bbs_core::keys::Keypair { secret, public })
     }
 
-    /// KNOWN BUG (KF-37, docs/security/known-findings.md). This test documents
-    /// today's behaviour and is written to FAIL when someone fixes it.
-    ///
-    /// `create_card_approval_response_signer` gives the 31403 a fresh random `d`,
-    /// `receipts::correlate` uses that `d` as the case id, and the kanban 31402
-    /// projects a case keyed by its OWN `d`. So the decision cites the right
-    /// request but joins no case: every kanban case stays `open`, no decision
-    /// reaches `broker_decisions`, and the receipt stops at `projection-failed`
-    /// ("request case has not projected; retry after request").
-    ///
-    /// The fix is a wire change (the 31403 must carry the request's `d`) and
-    /// needs its own ADR. When it lands, delete this test and replace it with
-    /// one asserting the join.
+    /// KF-37 (fixed): a kanban 31403 carries its request's `d`, as the
+    /// governance contract's 31403 does, so `receipts::correlate` names the
+    /// case the kanban 31402 projected and the decision projects onto it.
+    /// Before the fix the decision had a random `d`, joined no case, and the
+    /// receipt stopped at `projection-failed`.
     #[test]
-    fn known_bug_kf37_kanban_decision_never_joins_the_request_case() {
+    fn kf37_kanban_decision_joins_the_request_case() {
         use super::super::nip_handlers::{plan_action_response, CASE_UPSERT_SQL};
         use super::super::receipts::test_support::governance_db;
 
@@ -1435,7 +1451,7 @@ mod tests {
         );
         assert_eq!(open_cases, vec![request_d.clone()], "the 31402 projects");
 
-        // The client-shaped 31403 cites the request but carries a random `d`.
+        // The client-shaped 31403 cites the request and carries its `d`.
         let response = block_on(nostr_bbs_core::create_card_approval_response_signer(
             &admin, &request, true,
         ))
@@ -1446,37 +1462,38 @@ mod tests {
             Some(request.id.as_str()),
             "the decision names the right request"
         );
-        // BUG: the case id is the 31403's own random `d`, not the request's.
-        assert_ne!(
-            corr.case_id, request_d,
-            "KF-37: decision does not join its case"
-        );
+        assert_eq!(corr.case_id, request_d, "the decision joins its case");
         let joined = rows(
             &conn,
-            "SELECT id FROM broker_cases WHERE id = ?1",
+            "SELECT nostr_event_id FROM broker_cases WHERE id = ?1",
             &[&corr.case_id],
         );
-        assert!(joined.is_empty(), "KF-37: no case row for the decision");
+        assert_eq!(
+            joined,
+            vec![request.id.clone()],
+            "the case row is the request's"
+        );
 
-        // So the projection plans against no case and refuses.
-        let err = plan_action_response(
+        // So the projection plans against that case and decides it.
+        let case_row = super::super::nip_handlers::BrokerCaseRow {
+            category: "manual_submission".into(),
+            state: "open".into(),
+            effective_tier: Some("medium".into()),
+            nostr_event_id: Some(request.id.clone()),
+            created_by: request.pubkey.clone(),
+            from_share_state: None,
+            to_share_state: None,
+        };
+        let projection = plan_action_response(
             &corr.case_id,
-            None,
+            Some(&case_row),
             &response.id,
             &response.content,
             &response.pubkey,
             None,
             response.created_at,
         )
-        .unwrap_err();
-        assert!(
-            format!("{err:?}").contains("request case has not projected"),
-            "KF-37: {err:?}"
-        );
-        // And the request's case is still open, with no decision recorded.
-        assert_eq!(
-            rows(&conn, "SELECT decision_id FROM broker_decisions", &[]),
-            Vec::<String>::new()
-        );
+        .expect("a kanban approval projects onto its case");
+        assert_eq!(projection.outcome, "approve");
     }
 }

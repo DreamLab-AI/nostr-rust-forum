@@ -7,8 +7,8 @@ mod common;
 use std::collections::HashMap;
 
 use common::*;
-use nostr_bbs_core::sealed::open_sealed;
 use nostr_bbs_core::NostrEvent;
+use nostr_bbs_sealed_original::open_sealed;
 use nostr_bbs_zone_migrate::channels::ChannelSpec;
 use nostr_bbs_zone_migrate::engine::{self, EngineError};
 use nostr_bbs_zone_migrate::keys::{KeyRing, KeySource};
@@ -302,7 +302,7 @@ fn offline_envelopes_match_online_envelopes_structurally() {
         })
         .unwrap();
     let a = &off.sealed[0].envelope;
-    let b = nostr_bbs_core::sealed::seal_original(&o, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
+    let b = nostr_bbs_sealed_original::seal_original(&o, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
         .unwrap();
     assert_eq!(a.tags, b.tags);
     assert_eq!(
@@ -348,7 +348,7 @@ fn offline_seal_keeps_the_anchor_check_and_adopts_online_envelopes() {
     store(&c, &o1);
     store(&c, &o2);
     let online =
-        nostr_bbs_core::sealed::seal_original(&o1, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
+        nostr_bbs_sealed_original::seal_original(&o1, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
             .unwrap();
     store(&c, &online);
     let mut st = State::new(RELAY_URL, &pk(MIGRATOR));
@@ -378,8 +378,9 @@ fn purge_sql_never_deletes_plaintext_whose_envelope_is_gone() {
     store(&c, &live_zk_post(CHANNEL, "zone3", 1, ZONE3_E1));
     let o = post(AUTHOR, CHANNEL, 1_600_000_000, "keep me");
     store(&c, &o);
-    let env = nostr_bbs_core::sealed::seal_original(&o, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
-        .unwrap();
+    let env =
+        nostr_bbs_sealed_original::seal_original(&o, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
+            .unwrap();
     store(&c, &env);
     let item = offline::PurgeItem {
         id: o.id.clone(),
@@ -535,7 +536,7 @@ fn legacy_fixture(c: &Connection) -> (NostrEvent, NostrEvent) {
     // A legacy envelope: the current one with the topic tag stripped (as the
     // earlier sealer wrote it), re-signed by the migrator.
     let current =
-        nostr_bbs_core::sealed::seal_original(&reply, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
+        nostr_bbs_sealed_original::seal_original(&reply, "zone3", 1, &pk(ZONE3_E1), &sk(MIGRATOR))
             .unwrap();
     let legacy = sign(
         MIGRATOR,
@@ -603,7 +604,7 @@ fn reseal_legacy_replaces_an_unrecorded_legacy_envelope_and_verify_passes() {
     );
     let new = offline::read_events_by_id(&c, std::slice::from_ref(&items[0].envelope.id)).unwrap();
     assert_eq!(
-        nostr_bbs_core::sealed::reply_root_of(&new[&items[0].envelope.id]),
+        nostr_bbs_sealed_original::reply_root_of(&new[&items[0].envelope.id]),
         Some(root.id.as_str())
     );
     assert_eq!(posts_created(&c), 1);

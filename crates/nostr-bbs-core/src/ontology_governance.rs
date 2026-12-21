@@ -285,8 +285,12 @@ pub fn parse_rfc3339_utc(s: &str) -> Option<i64> {
         return None;
     }
     let num = |a: usize, b: usize| -> Option<i64> { s.get(a..b)?.parse::<i64>().ok() };
+    // The date-time part is 19 ASCII characters. `get` refuses a split that
+    // falls inside a multibyte character instead of panicking, so input that
+    // is not ASCII there is refused like any other malformed shape.
+    let head = s.get(..19)?;
     // Reject sign-prefixed or space-padded numerics that `parse` would accept.
-    if !s[..19]
+    if !head
         .bytes()
         .enumerate()
         .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
@@ -310,7 +314,7 @@ pub fn parse_rfc3339_utc(s: &str) -> Option<i64> {
 
     // Offset suffix: `Z`, `z`, `+HH:MM`, `-HH:MM`, or absent (treated as UTC,
     // which is what an absent offset means for every producer we accept from).
-    let mut rest = &s[19..];
+    let mut rest = s.get(19..)?;
     if let Some(stripped) = rest.strip_prefix('.') {
         let digits = stripped.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
@@ -530,5 +534,24 @@ mod tests {
         assert_eq!(parse_rfc3339_utc("2026-09-22T12:00:00+1:00"), None);
         assert_eq!(parse_rfc3339_utc("2026-09-22T12:00:00."), None);
         assert_eq!(parse_rfc3339_utc("+026-09-22T12:00:00Z"), None);
+    }
+
+    /// A multibyte character straddling byte 19 (where the seconds end) or
+    /// anywhere in the first 19 bytes is refused, never a panic: the value
+    /// comes from a signed event any agent can author.
+    #[test]
+    fn rfc3339_refuses_multibyte_input_without_panicking() {
+        for raw in [
+            "2026-09-22T12:00:0é",
+            "2026-09-22T12:00:0éZ",
+            "2026-09-22T12:00:€0Z",
+            "２０２６-09-22T12:00:00Z",
+            "2026-09-22T12:00:00€",
+            "2026-09-22T12:00:00.1€",
+            "2026-09-22T12:00:00+0€:00",
+            "日本語日本語日本語日本語",
+        ] {
+            assert_eq!(parse_rfc3339_utc(raw), None, "{raw:?}");
+        }
     }
 }

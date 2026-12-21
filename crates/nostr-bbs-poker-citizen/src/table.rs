@@ -912,7 +912,7 @@ impl Citizen {
                 log_len,
             } => self.member_act(from, &commit, action, log_len, now),
             ToCitizen::Paid { root, txid, to } => {
-                if !fair::is_hex64(&root) || txid.len() != 64 {
+                if !fair::is_hex64(&root) || !fair::is_hex64(&txid) {
                     return Vec::new();
                 }
                 if self.ledger.claim(from, &root, &txid, to.as_deref(), now) {
@@ -3626,6 +3626,48 @@ mod tests {
         );
         assert!(
             matches!(&gone[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("not at the table"))
+        );
+    }
+
+    /// DW-POKER-CLAIM-NONHEX-TXID: a payment claim names a transaction id,
+    /// which is 64 hex characters. Sixty-four of anything else is not one, and
+    /// must not start the grace that lets a debtor sit before the chain shows
+    /// the payment.
+    #[test]
+    fn a_claim_with_a_non_hex_txid_is_ignored() {
+        let mut c = citizen();
+        c.ledger.owed.push(Owed {
+            hero: HERO_PK.into(),
+            to: "c".repeat(64),
+            root: "1".repeat(64),
+            amount: 40,
+            since: 900,
+            claimed: None,
+            group: false,
+        });
+        for txid in [
+            "z".repeat(64),
+            format!("{}é", "2".repeat(62)),
+            " ".repeat(64),
+        ] {
+            let out = c.handle(
+                HERO_PK,
+                ToCitizen::Paid {
+                    root: "1".repeat(64),
+                    txid,
+                    to: None,
+                },
+                1_000,
+                RICH,
+            );
+            assert!(out.is_empty(), "{out:?}");
+        }
+        assert!(c.ledger.owed[0].claimed.is_none());
+        let commit = offer_commit(&hello(&mut c, HERO_PK, 1_000));
+        let out = sit(&mut c, &commit, 20, &"ab".repeat(32), RICH);
+        assert!(
+            matches!(&out[0], Effect::Send(_, ToHero::Error { message, .. }) if message.contains("has not been paid")),
+            "{out:?}"
         );
     }
 

@@ -57,6 +57,9 @@ members = [
     # sealed-original envelopes, verify, then purge the plaintext (ADR-2017).
     # Pure library + native-only binary, so it still passes the wasm32 check.
     "crates/nostr-bbs-zone-migrate",
+    # Sealed originals (ADR-2017): the zone-encrypted envelope format, kept
+    # private (publish = false) by owner ruling 2026-12-20. Pure, wasm32.
+    "crates/nostr-bbs-sealed-original",
     # Operator CLI: offline bulk import of external chat archives (adapters,
     # identity plan, ingest-parity D1 build, sealing glue, upload plan).
     # Pure planning library + native-only binary (wasm32 check covers the lib).
@@ -211,16 +214,22 @@ wasm-bindgen-test = "0.3"
 solid-pod-rs = { version = "0.5.0-alpha.27", default-features = false, features = ["core"] }
 
 # Internal crates (workspace path deps). core, config, mesh and rate-limit are
-# published to crates.io together at 1.0.0-beta.23; ascii is published too.
+# published to crates.io together (latest release 1.0.0-beta.23; 1.0.0-beta.24 is
+# prepared on this branch and not published); ascii is published too.
 # Each `version` is that crate's own manifest version.
-nostr-bbs-core = { path = "crates/nostr-bbs-core", version = "1.0.0-beta.23" }
-nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.23" }
-nostr-bbs-mesh = { path = "crates/nostr-bbs-mesh", version = "1.0.0-beta.23" }
-nostr-bbs-rate-limit = { path = "crates/nostr-bbs-rate-limit", version = "1.0.0-beta.23" }
+nostr-bbs-core = { path = "crates/nostr-bbs-core", version = "1.0.0-beta.24" }
+nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.24" }
+nostr-bbs-mesh = { path = "crates/nostr-bbs-mesh", version = "1.0.0-beta.24" }
+nostr-bbs-rate-limit = { path = "crates/nostr-bbs-rate-limit", version = "1.0.0-beta.24" }
 nostr-bbs-jev = { path = "crates/nostr-bbs-jev", version = "1.0.0-beta.16" }
 nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.12" }
 nostr-bbs-poker = { path = "crates/nostr-bbs-poker", version = "1.0.0-beta.15" }
 nostr-bbs-client-core = { path = "crates/nostr-bbs-client-core", version = "1.0.0-beta.10" }
+# Private (publish = false): never a crates.io dependency. It still carries its
+# own manifest version, like every internal path dependency above, because
+# deny.toml sets `wildcards = "deny"` and a path dependency without a version
+# is a wildcard requirement to cargo-deny.
+nostr-bbs-sealed-original = { path = "crates/nostr-bbs-sealed-original", version = "0.1.0" }
 
 # Image decoders for server-side ASCII rendering (nostr-bbs-ascii `decode`
 # feature, enabled by the preview/pod workers). default-features off so no

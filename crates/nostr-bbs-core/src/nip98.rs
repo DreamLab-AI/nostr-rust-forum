@@ -597,7 +597,6 @@ pub async fn verify_nip98_with_replay(
     Ok(token)
 }
 
-/// Helper: extract the first value for a tag name from an event's tags.
 /// True when `pubkey` is exactly 64 LOWER-case hexadecimal characters, the
 /// only spelling NIP-01 allows for an x-only public key.
 ///
@@ -612,6 +611,7 @@ pub fn is_canonical_pubkey(pubkey: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Extract the first value for a tag name from an event's tags.
 fn get_tag(event: &NostrEvent, name: &str) -> Option<String> {
     event
         .tags

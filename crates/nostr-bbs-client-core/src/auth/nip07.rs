@@ -117,7 +117,10 @@ pub async fn nip07_get_pubkey() -> Result<String, String> {
 /// Passes the unsigned event fields to `window.nostr.signEvent()`, which
 /// computes the event ID, signs with the extension's private key, and
 /// returns a fully signed `NostrEvent`.
-pub async fn nip07_sign_event(event: &UnsignedEvent) -> Result<NostrEvent, String> {
+pub async fn nip07_sign_event(
+    event: &UnsignedEvent,
+    session_pubkey: &str,
+) -> Result<NostrEvent, String> {
     let window = web_sys::window().ok_or("No window object")?;
     let nostr =
         js_sys::Reflect::get(&window, &"nostr".into()).map_err(|_| "window.nostr not found")?;
@@ -154,8 +157,39 @@ pub async fn nip07_sign_event(event: &UnsignedEvent) -> Result<NostrEvent, Strin
         .as_string()
         .ok_or("Signed event is not a string")?;
 
-    serde_json::from_str::<NostrEvent>(&result_str)
-        .map_err(|e| format!("Failed to parse signed event: {e}"))
+    let signed = serde_json::from_str::<NostrEvent>(&result_str)
+        .map_err(|e| format!("Failed to parse signed event: {e}"))?;
+    check_extension_event(event, session_pubkey, &signed)?;
+    Ok(signed)
+}
+
+/// Accept an event returned by `window.nostr.signEvent()` only if it is the
+/// event that was asked for, signed by the session's key.
+///
+/// The extension is outside this app's trust boundary: a faulty or hostile
+/// one can return any JSON. The event must verify (id recomputed from its
+/// fields, BIP-340 signature against its pubkey, via
+/// [`nostr_bbs_core::event::verify_event_strict`]); its pubkey must be the
+/// session's `session_pubkey` (and the asked pubkey, when one was set); and
+/// its kind, tags and content must be exactly those asked for. `created_at`
+/// is not compared: an extension may restamp it, and the id covers it.
+pub(crate) fn check_extension_event(
+    asked: &UnsignedEvent,
+    session_pubkey: &str,
+    got: &NostrEvent,
+) -> Result<(), String> {
+    nostr_bbs_core::event::verify_event_strict(got)
+        .map_err(|e| format!("Extension returned an invalid signed event: {e}"))?;
+    if session_pubkey.is_empty() || !got.pubkey.eq_ignore_ascii_case(session_pubkey) {
+        return Err("Extension signed with a different key than this session's".to_string());
+    }
+    if !asked.pubkey.is_empty() && !got.pubkey.eq_ignore_ascii_case(&asked.pubkey) {
+        return Err("Extension signed with a different key than requested".to_string());
+    }
+    if got.kind != asked.kind || got.tags != asked.tags || got.content != asked.content {
+        return Err("Extension returned a different event than the one requested".to_string());
+    }
+    Ok(())
 }
 
 // ── Nip07Signer ──────────────────────────────────────────────────────────────
@@ -180,7 +214,7 @@ impl Signer for Nip07Signer {
     }
 
     async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<NostrEvent, SignerError> {
-        nip07_sign_event(&unsigned)
+        nip07_sign_event(&unsigned, &self.pubkey_hex)
             .await
             .map_err(SignerError::Backend)
     }
@@ -350,5 +384,90 @@ async fn nip07_nip04_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Resul
             );
             nip07_nip44_decrypt(sender_pubkey_hex, ciphertext).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_bbs_core::event::sign_event;
+
+    fn key(last: u8) -> [u8; 32] {
+        let mut sk = [0u8; 32];
+        sk[31] = last;
+        sk
+    }
+
+    fn asked(pubkey: &str) -> UnsignedEvent {
+        UnsignedEvent {
+            pubkey: pubkey.to_string(),
+            created_at: 1_790_000_000,
+            kind: 1,
+            tags: vec![vec!["t".into(), "forum".into()]],
+            content: "hello".into(),
+        }
+    }
+
+    fn signed_by(sk: &[u8; 32], event: UnsignedEvent) -> NostrEvent {
+        let signing = nostr_bbs_core::keys::signing_key_from_bytes(sk).expect("key");
+        sign_event(event, &signing).expect("sign")
+    }
+
+    #[test]
+    fn the_event_asked_for_signed_by_the_session_key_is_accepted() {
+        let pk = nostr_bbs_core::keys::pubkey_hex(&key(1)).unwrap();
+        let ask = asked(&pk);
+        let got = signed_by(&key(1), ask.clone());
+        assert_eq!(check_extension_event(&ask, &pk, &got), Ok(()));
+        assert_eq!(
+            check_extension_event(&ask, &pk.to_uppercase(), &got),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_tampered_event_is_refused() {
+        let pk = nostr_bbs_core::keys::pubkey_hex(&key(1)).unwrap();
+        let ask = asked(&pk);
+        let good = signed_by(&key(1), ask.clone());
+
+        // Content changed after signing: the id no longer matches.
+        let mut edited = good.clone();
+        edited.content = "goodbye".into();
+        assert!(check_extension_event(&ask, &pk, &edited).is_err());
+
+        // A forged signature over the right id.
+        let mut forged = good.clone();
+        forged.sig = "00".repeat(64);
+        assert!(check_extension_event(&ask, &pk, &forged).is_err());
+
+        // A validly signed event, but not the one asked for.
+        for change in 0..3 {
+            let mut other = ask.clone();
+            match change {
+                0 => other.kind = 4,
+                1 => other.tags.push(vec!["p".into(), "aa".repeat(32)]),
+                _ => other.content = "something else".into(),
+            }
+            let got = signed_by(&key(1), other);
+            assert!(
+                check_extension_event(&ask, &pk, &got).is_err(),
+                "change {change} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn an_event_signed_by_another_key_is_refused() {
+        let pk = nostr_bbs_core::keys::pubkey_hex(&key(1)).unwrap();
+        let other_pk = nostr_bbs_core::keys::pubkey_hex(&key(2)).unwrap();
+        let ask = asked(&pk);
+        // Valid signature, the same fields, but the extension's key is not
+        // the session's.
+        let got = signed_by(&key(2), asked(&other_pk));
+        assert!(check_extension_event(&ask, &pk, &got).is_err());
+        // Asked with an empty pubkey: the session key still decides.
+        let got = signed_by(&key(2), asked(&other_pk));
+        assert!(check_extension_event(&asked(""), &pk, &got).is_err());
     }
 }
