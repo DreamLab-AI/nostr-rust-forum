@@ -32,7 +32,8 @@ release, so read these first:
    carries the request's `d` instead of a random one. Raise an older request again.
 4. **`nostr_bbs_config::Stratum::validate` is stricter.** `[[stratum.mesh_nodes]]` entries that share an alias (after
    trimming and lowercasing) or an origin without being identical, or that name another DID at the storage origin, are
-   refused with the new `StratumError::MeshConflict`. The private storage pair alone no longer offers an interactive
+   refused with the new `StratumError::MeshConflict` (the numeric `as` value of the variants after it moves up by one).
+   The private storage pair alone no longer offers an interactive
    session: list the node in `[[stratum.mesh_nodes]]` to keep it (see the migration section of
    `crates/nostr-bbs-config/README.md`).
 5. **Gift-wrap plaintext bytes change.** The sealed rumor is serialised in one fixed key order. The rumor id does not
