@@ -7,6 +7,37 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A moderator's removal stays removed, and the report route says what it did (independent review of
+  21 December 2026), `nostr-bbs-relay-worker`, `nostr-bbs-core`, `nostr-bbs-forum-client`. No schema change.**
+  - Behaviour change: a 31403 whose decision row records a moderator's removal is refused at ingest, before storage,
+    with `blocked: decision_removed_by_moderation` (new `nostr_bbs_core::moderation_events::{DECISION_REMOVED_BY_MODERATION,
+    removed_decision_refusal}`), whatever the tombstones hold, so neither a resend by anyone who kept the original nor
+    a database reset brings a removed decision back. The removal batch now writes its tombstones from the row's removal
+    record, so a removed orphan (a decision in force whose envelope was not stored) is tombstoned too. Vectors
+    `contracts/governance/v1/removed-decision-vectors.json`.
+  - Behaviour change: a report "delete" that removed nothing (the redaction matched no row, or the relay holds no copy)
+    answers `409 {"error": "nothing_removed", ...}` and leaves the report pending; it used to answer `200
+    success: true` and close the report. A second removal of a decision already removed answers `200` with
+    `alreadyRemoved: true`, changes nothing, and resolves the report: the first removal's record and attestation
+    stand (they used to be overwritten).
+  - Behaviour change: a kanban approval from before kanban approvals joined their case (a 31403 with a random `d`, no
+    decision row) that admitted a card move can be removed by a report "delete" again: it needs the same signed
+    kind-30914 attestation, is tombstoned under its author and deleted, `kanban_move_approvals` keeps the move's
+    record, and the attestation is kept in the audit log (`admin_log.new_value`). Between review 17's pass and this
+    one no route could remove it, and the report was closed as if it had been.
+  - The envelope repair ignores an id tombstone written no later than the relay accepted the decision (a signer's
+    kind-5 that ran between the ingest's check and the projection), so it restores such a decision once its envelope
+    is lost.
+  - Behaviour change (from review 17's pass, not listed there): the forum client's calendar RSVP, badge and profile
+    readers read addressable coordinates with `nostr_bbs_core::coordinate` and ignore a non-canonical one; they used
+    to take everything after the last colon.
+  - The forum client's admin reports page can list and resolve reports again (it read the list with the wrong field
+    types and sent `action` where the route reads `resolution`, which predates this branch), and its "delete" builds
+    and signs the removal attestation with the moderator's session signer. Its "Warn" button is gone (the route has
+    no such resolution).
+  - The private `nostr-bbs-sealed-original` workspace dependency carries its version, so `cargo deny check` passes
+    (`wildcards = "deny"`).
+
 - **A deliberate removal is a fact (review 17), `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
   `nostr-bbs-client-core`, `nostr-bbs-forum-client`. No schema change** (one new `settings` key,
   `governance_envelope_repair_cursor`). Nothing automatic may bring back what a moderator removed or what a signer

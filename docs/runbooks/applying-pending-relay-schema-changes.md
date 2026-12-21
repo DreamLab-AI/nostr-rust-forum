@@ -21,6 +21,11 @@
 > 8 covers the backfill after a rollback; section 9 covers the kind-5 symptom of a missing `signed_event` column, the
 > removal route's new answers and the repair's silent restores. No schema change. Still never run against a live account.
 
+> Revised 2026-12-21 (after an independent review on 21 December 2026): section 0's step 2 now says which probes are
+> expected to fail before the deploy; step 9 covers removals the relay now refuses or acknowledges, legacy kanban
+> approvals and what the shipped client can do; steps 11 to 13 are new (never reset the live database, read every
+> report delete's reply, build with the pinned toolchain). No schema change. Still never run against a live account.
+
 For an operator at a shell with Cloudflare credentials for the account that holds the relay's D1 database. Placeholders are
 written `<LIKE_THIS>`; replace each before running. Nothing here needs the auth, pod or preview workers redeployed for the schema; the auth worker serves the new decision
 column (`signed_event`) and the case-prefix admin route only once it is redeployed from the same commit.
@@ -35,6 +40,9 @@ From review r13's deploy verdict. Each step points at the section that says how.
    (`SELECT <columns> FROM <table> LIMIT 0` for each of its tables), and `PRAGMA table_info` for `agent_registry`,
    `broker_decisions` and `broker_cases`. Confirm the database matches one of the two shapes in section 1 ("provisioned by
    `main`'s worker" or "also had the migration files applied"). If it matches neither, stop: this runbook does not describe it.
+   **Expected before the deploy:** three probes fail, and that is not "matches neither": `agent_registry`
+   (`panel_address`, `case_prefix`) and `broker_decisions` (`signed_event`). Those are exactly the columns this deploy's
+   schema pass adds (section 1). Any other failing probe is a reason to stop.
 3. **Confirm the flags in the overlay.** `PUSH_ENABLED = "true"` (the DreamLab overlay sets it), `RECIPIENT_KEYS_ENABLED` and
    `ZONE_GROUPS_ENABLED` absent or `"false"`, and `GOVERNANCE_CASE_NAMESPACE` unset or `"warn"` (`enforce` refuses every
    31402 outside its agent's prefix, and no prefix is assigned yet). Section 7.
@@ -82,6 +90,18 @@ From review r13's deploy verdict. Each step points at the section that says how.
      signed by the same key and the body `{"report_id": <number>, "resolution": "delete", "moderation_action": <signed
      event>}`).
 10. **If you ever roll back to `main` and later return to this build**, read section 8's note on the backfill.
+11. **Never call `POST /api/admin/reset-db` on the live database.** It empties `events` and every NIP-09 tombstone. A
+    decision a moderator removed stays refused afterwards (its decision row's removal record is read at ingest), but every
+    other deleted event becomes publishable again by anyone who kept it, and a removed request or appeal has no record to
+    refuse it by.
+12. **After every report "delete", read the reply's removal fields**: `removed` (the event deleted, or `null`),
+    `tombstoned`, `governanceEvidence`, `deleteError` and `alreadyRemoved`. A `409` with `"error": "nothing_removed"`
+    means nothing was removed and the report is still pending; dismiss it or remove the content by hand. A `400` naming
+    `removal_attestation_*` means the attestation was missing or refused, and nothing was removed.
+13. **Build the deployed workers with the pinned toolchain and `worker-build`** (Rust `1.90.0` with
+    `wasm32-unknown-unknown`, `worker-build` `0.8.4`, `wrangler` `3.114.17`, as section 5's deploy job pins them). The
+    branch's own checks built the release wasm with a newer compiler and `wasm-bindgen` directly; the shipped bundle as
+    `worker-build` produces it has not been built from this branch.
 
 ## 1. What will change, and why it is additive
 
@@ -420,7 +440,9 @@ bookmark.
 | `envelope repair: ... unverifiable=N` in `wrangler tail`, or a decision listed by section 6 step 9 for more than two cron intervals | a decision row keeps a signed event that does not verify, or the Durable Object did not answer the cron's repair request (`envelope repair request failed`) | Read the decision ids in the log line. An unverifiable row is not restored and needs an operator's look; a failed request retries on the next tick |
 | Every member's kind-5 by `e` refused with `error: could not look up the deletion's governance targets; retry` | before review 17 (R17-9): `broker_decisions.signed_event` missing. Since then the lookup falls back to one without that column, so this now means another table the lookup reads is missing (`broker_cases`, `governance_receipts`, `broker_decisions` or `kanban_move_approvals`) | `PRAGMA table_info(broker_decisions);` and check the tables exist; complete the schema pass (rows above) |
 | A report "delete" answers `503` "could not establish whether the target is governance evidence" or "the removal did not run" | a D1 read or the removal batch failed. Nothing was removed and the report is still pending (review 17, R17-1) | Retry. If it persists, read `report delete of <id>` lines in `wrangler tail` |
-| A report "delete" answers `400` with `invalid: removal_attestation_*` | the target is a governance decision in force and the body has no valid `moderation_action` (missing, unverified, not a removal, another key, another event, or more than 600 s from now) | Build and sign the attestation (section 0, step 9) with the moderator's key and send it again |
+| A report "delete" answers `400` with `invalid: removal_attestation_*` | the target is a governance decision in force and the body has no valid `moderation_action` (missing, unverified, not a removal, another key, another event, or more than 600 s from now) | From a forum client built from this branch, press "Delete" again (it signs the attestation with the session key); otherwise build and sign it by hand (section 0, step 9) |
+| A report "delete" answers `409` with `"error": "nothing_removed"` | the relay removed nothing: the decision row could not be redacted (its kept event is another event's), or the relay holds no copy and no stored event | The report is still pending. Dismiss it, or remove the content by hand after reading the decision row |
+| A resend of a decision is refused with `blocked: decision_removed_by_moderation` | its decision row records a moderator's removal | Expected: a removed decision is never stored again |
 | `envelope repair: ... restored_silently=N` | the repair restored decisions older than an hour without broadcasting them (after a database reset, typically) | Nothing: they are served to every REQ. Expected after a reset; after a normal deploy expect `restored=0` |
 | `duplicate column name: proof`, `: panel_address`, `: case_prefix` or `: signed_event` from wrangler | a migration file was run by hand (section 4) | Harmless to the data. Stop running files. Check `trg_event_tags_ai` is absent (verification 5) |
 | `trg_event_tags_ai` is present next to `trg_event_tags_ai_v3` | `0004` was run by hand after the worker had dropped it | Drop only the legacy trigger: `DROP TRIGGER IF EXISTS trg_event_tags_ai;`. Do not edit `event_tags` rows by hand (`disaster-recovery.md` section 3) |
