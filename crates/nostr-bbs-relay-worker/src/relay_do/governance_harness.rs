@@ -254,6 +254,36 @@ impl Relay {
     }
 }
 
+/// Run `statements` as D1 runs a batch: one transaction, rolled back whole
+/// at the first error. The rows each statement changed.
+pub(crate) fn d1_batch(
+    conn: &Connection,
+    statements: Vec<(&str, Vec<super::decision_gate::Bind>)>,
+) -> Result<Vec<usize>, String> {
+    use super::decision_gate::Bind;
+    let tx = conn.unchecked_transaction().unwrap();
+    let mut changed = Vec::new();
+    for (sql, binds) in statements {
+        let binds: Vec<rusqlite::types::Value> = binds
+            .into_iter()
+            .map(|b| match b {
+                Bind::Text(s) => rusqlite::types::Value::Text(s),
+                Bind::OptText(s) => {
+                    s.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text)
+                }
+                Bind::Number(n) => rusqlite::types::Value::Integer(n as i64),
+            })
+            .collect();
+        // An error drops the transaction unfinished: rolled back.
+        changed.push(
+            tx.execute(sql, rusqlite::params_from_iter(binds.iter()))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    tx.commit().unwrap();
+    Ok(changed)
+}
+
 fn text(s: &str) -> rusqlite::types::Value {
     rusqlite::types::Value::Text(s.to_string())
 }
@@ -470,14 +500,12 @@ impl GovernanceIo for Relay {
             .unwrap())
     }
 
-    async fn decision_case(&self, decision_id: &str) -> Result<Option<String>, ()> {
+    async fn decision_case(&self, event_id: &str) -> Result<Option<String>, ()> {
         Ok(self
             .conn
-            .query_row(
-                super::decision_gate::DECISION_CASE_SQL,
-                [decision_id],
-                |r| r.get(0),
-            )
+            .query_row(super::decision_gate::DECISION_CASE_SQL, [event_id], |r| {
+                r.get(0)
+            })
             .optional()
             .unwrap())
     }
@@ -597,12 +625,16 @@ impl GovernanceIo for Relay {
 /// run a supersession through its real gate after a first-order decision.
 #[async_trait(?Send)]
 impl SupersessionIo for Relay {
-    async fn read_decision(&self, decision_id: &str) -> Result<Option<SupersededDecisionRow>, ()> {
+    async fn read_decision(
+        &self,
+        decision_id: &str,
+        named: Option<&str>,
+    ) -> Result<Option<SupersededDecisionRow>, ()> {
         Ok(self
             .conn
             .query_row(
                 super::supersession_gate::SUPERSEDED_DECISION_SQL,
-                [decision_id],
+                params![decision_id, named],
                 |r| {
                     Ok(SupersededDecisionRow {
                         broker_pubkey: r.get(0)?,
@@ -658,11 +690,13 @@ impl SupersessionIo for Relay {
             return ReceiptOutcome::Uncorrelated;
         };
         let target_event = governance::extract_supersedes_target(&e.tags).unwrap();
-        let Some(target) =
-            SupersessionIo::read_decision(self, &decision_id_for_event(target_event))
-                .await
-                .unwrap()
-        else {
+        let Some(target) = SupersessionIo::read_decision(
+            self,
+            &decision_id_for_event(target_event),
+            Some(target_event),
+        )
+        .await
+        .unwrap() else {
             return ReceiptOutcome::ProjectionFailed {
                 error: "supersession_target_missing".into(),
             };

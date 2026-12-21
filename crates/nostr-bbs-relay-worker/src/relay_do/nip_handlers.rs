@@ -5514,9 +5514,13 @@ impl NostrRelayDO {
     pub(crate) async fn load_superseded_decision(
         db: &worker::D1Database,
         decision_id: &str,
+        named: Option<&str>,
     ) -> std::result::Result<Option<SupersededDecisionRow>, ()> {
         db.prepare(super::supersession_gate::SUPERSEDED_DECISION_SQL)
-            .bind(&[JsValue::from_str(decision_id)])
+            .bind(&[
+                JsValue::from_str(decision_id),
+                named.map_or(JsValue::NULL, JsValue::from_str),
+            ])
             .map_err(|_| ())?
             .first::<SupersededDecisionRow>(None)
             .await
@@ -5667,25 +5671,28 @@ impl NostrRelayDO {
         }
         let case_id = correlation.case_id.clone();
 
-        let target =
-            match Self::load_superseded_decision(&db, &decision_id_for_event(superseded_event_id))
+        let target = match Self::load_superseded_decision(
+            &db,
+            &decision_id_for_event(superseded_event_id),
+            Some(superseded_event_id),
+        )
+        .await
+        {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                return Self::refuse_projection(
+                    &self.env,
+                    &correlation,
+                    SupersessionError::MissingSupersededDecision.token(),
+                )
                 .await
-            {
-                Ok(Some(target)) => target,
-                Ok(None) => {
-                    return Self::refuse_projection(
-                        &self.env,
-                        &correlation,
-                        SupersessionError::MissingSupersededDecision.token(),
-                    )
-                    .await
+            }
+            Err(()) => {
+                return ReceiptOutcome::NotRecorded {
+                    error: "superseded decision lookup failed".into(),
                 }
-                Err(()) => {
-                    return ReceiptOutcome::NotRecorded {
-                        error: "superseded decision lookup failed".into(),
-                    }
-                }
-            };
+            }
+        };
         let case_row = match Self::load_broker_case(&db, &case_id).await {
             Ok(row) => row,
             Err(()) => {

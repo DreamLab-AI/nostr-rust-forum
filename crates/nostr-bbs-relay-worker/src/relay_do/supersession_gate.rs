@@ -56,9 +56,13 @@ use super::storage::Stored;
 use super::NostrRelayDO;
 
 /// The decision row a supersession names. Binds `?1` decision id.
-pub(crate) const SUPERSEDED_DECISION_SQL: &str =
-    "SELECT broker_pubkey, case_id, superseded_by FROM broker_decisions \
-     WHERE decision_id = ?1 LIMIT 1";
+pub(crate) const SUPERSEDED_DECISION_SQL: &str = concat!(
+    "SELECT d.broker_pubkey AS broker_pubkey, d.case_id AS case_id, \
+            d.superseded_by AS superseded_by FROM broker_decisions d \
+     WHERE d.decision_id = ?1 AND (?2 IS NULL OR ",
+    decision_row_names_event!("?2"),
+    ") LIMIT 1"
+);
 
 /// Take the target's successor slot for a supersession. Binds `?1` the
 /// superseding decision id, `?2` the target decision id, `?3` the case id. One
@@ -147,8 +151,14 @@ pub(crate) fn claim_verdict(
 /// it runs them is one piece of code for the relay and for its SQLite tests.
 #[async_trait(?Send)]
 pub(crate) trait SupersessionIo {
-    /// The decision row `decision_id`; `Err` when the database did not answer.
-    async fn read_decision(&self, decision_id: &str) -> Result<Option<SupersededDecisionRow>, ()>;
+    /// The decision row `decision_id`, when `named` is given only if the row
+    /// was projected from the event with that full id (R17-7); `Err` when the
+    /// database did not answer.
+    async fn read_decision(
+        &self,
+        decision_id: &str,
+        named: Option<&str>,
+    ) -> Result<Option<SupersededDecisionRow>, ()>;
     /// The case row `case_id`; `Err` when the database did not answer.
     async fn read_case(&self, case_id: &str) -> Result<Option<BrokerCaseRow>, ()>;
     /// The governance-role rank of `pubkey`.
@@ -182,7 +192,7 @@ pub(crate) async fn admit<I: SupersessionIo + ?Sized>(
     let case_id = governance::extract_d_tag(&event.tags).unwrap_or("");
     let superseded_decision_id = decision_id_for_event(target_event_id);
     let target = io
-        .read_decision(&superseded_decision_id)
+        .read_decision(&superseded_decision_id, Some(target_event_id))
         .await
         .map_err(|()| SUPERSESSION_LOOKUP_FAILED.to_string())?;
     let (original_rank, superseder_rank) = match &target {
@@ -248,7 +258,9 @@ pub(crate) async fn store_and_project<I: SupersessionIo + ?Sized>(
         .await
         .map_err(|()| SUPERSESSION_LOOKUP_FAILED.to_string())?;
     if changed != 1 {
-        let read_back = io.read_decision(&admitted.superseded_decision_id).await;
+        let read_back = io
+            .read_decision(&admitted.superseded_decision_id, None)
+            .await;
         let holder = read_back
             .as_ref()
             .map(|row| row.as_ref().and_then(|r| r.superseded_by.as_deref()))
@@ -285,9 +297,13 @@ pub(crate) async fn store_and_project<I: SupersessionIo + ?Sized>(
 /// store and projection.
 #[async_trait(?Send)]
 impl SupersessionIo for NostrRelayDO {
-    async fn read_decision(&self, decision_id: &str) -> Result<Option<SupersededDecisionRow>, ()> {
+    async fn read_decision(
+        &self,
+        decision_id: &str,
+        named: Option<&str>,
+    ) -> Result<Option<SupersededDecisionRow>, ()> {
         let db = self.env.d1("DB").map_err(|_| ())?;
-        Self::load_superseded_decision(&db, decision_id).await
+        Self::load_superseded_decision(&db, decision_id, named).await
     }
 
     async fn read_case(&self, case_id: &str) -> Result<Option<BrokerCaseRow>, ()> {
@@ -811,6 +827,7 @@ mod tests {
         async fn read_decision(
             &self,
             decision_id: &str,
+            _named: Option<&str>,
         ) -> Result<Option<SupersededDecisionRow>, ()> {
             Ok(self.target(decision_id))
         }

@@ -114,7 +114,7 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
         .map_err(|()| APPEAL_LOOKUP_FAILED.to_string())?;
     let cited_decision_id = decision_id_for_event(cited_event_id);
     let cited_case = io
-        .decision_case(&cited_decision_id)
+        .decision_case(cited_event_id)
         .await
         .map_err(|()| APPEAL_LOOKUP_FAILED.to_string())?;
     let held = case.as_ref().map(|c| governance::AppealedCase {
@@ -301,13 +301,14 @@ mod tests {
     #[test]
     fn an_appeal_on_a_case_that_is_not_decided_is_refused_and_not_stored() {
         let (relay, request) = Relay::with_case("open", None);
-        // A decision on another case, so the cited target exists.
+        // A decision on another case, so the cited target exists (its kept
+        // event names the full id the appeal cites, review 17 R17-7).
         relay
             .conn
             .execute(
                 "INSERT INTO broker_decisions (decision_id, case_id, outcome, broker_pubkey, \
-                 decided_at) VALUES ('dec-0000000000000000', ?1, 'approve', 'x', 1)",
-                [CASE],
+                 decided_at, signed_event) VALUES ('dec-0000000000000000', ?1, 'approve', 'x', 1, ?2)",
+                rusqlite::params![CASE, format!(r#"{{"id":"{:0>64}"}}"#, "0")],
             )
             .unwrap();
         let early = appeal(AGENT, 200, "appeal-1", CASE, &format!("{:0>64}", "0"));

@@ -1465,6 +1465,13 @@ pub fn request_case_refusal(request: &NostrEvent, held: Option<&HeldCase>) -> Op
 /// `e` tag names no decision it holds.
 pub const SUPERSESSION_TARGET_MISSING: &str = "blocked: supersession_target_missing";
 
+/// The reason a relay gives for a superseding kind-31403 whose `supersedes`
+/// target is not a canonical event id (64 lower-case hex digits). A relay
+/// keys its decision rows by a short form of the id and matches the target
+/// against the full id of the decision it holds, so only the full canonical
+/// id names a decision (review 17, R17-7). Refused before storage.
+pub const SUPERSESSION_TARGET_MALFORMED: &str = "invalid: supersession_target_malformed";
+
 /// The reason a relay gives for a superseding kind-31403 whose target decision
 /// belongs to another case than the one its `d` names.
 pub const SUPERSESSION_CASE_MISMATCH: &str = "blocked: supersession_case_mismatch";
@@ -1507,8 +1514,10 @@ pub struct SupersededDecision<'a> {
 /// Whether a relay must refuse `response`, a superseding kind-31403, because
 /// of the decision it supersedes.
 ///
-/// `target` is the decision named by the `supersedes`-marked `e` tag (`None`
-/// when the relay holds no such decision); `original_rank` and
+/// The target must be named by its full canonical id
+/// ([`SUPERSESSION_TARGET_MALFORMED`] otherwise). `target` is the decision
+/// named by the `supersedes`-marked `e` tag (`None` when the relay holds no
+/// decision whose full event id is that id); `original_rank` and
 /// `superseder_rank` are the governance-role ranks
 /// ([`broker::governance_role_rank`]) of its signer and of `response`'s
 /// signer. In this order the target must exist, belong to the case `d` names,
@@ -1527,9 +1536,14 @@ pub fn supersession_refusal(
     original_rank: u8,
     superseder_rank: u8,
 ) -> Option<&'static str> {
-    if response.kind != KIND_ACTION_RESPONSE || extract_supersedes_target(&response.tags).is_none()
-    {
+    let Some(named) = extract_supersedes_target(&response.tags) else {
         return None;
+    };
+    if response.kind != KIND_ACTION_RESPONSE {
+        return None;
+    }
+    if !crate::coordinate::is_lower_hex64(named) {
+        return Some(SUPERSESSION_TARGET_MALFORMED);
     }
     let Some(target) = target else {
         return Some(SUPERSESSION_TARGET_MISSING);
@@ -1780,6 +1794,11 @@ pub const APPEAL_NO_STANDING: &str = "blocked: appeal_no_standing";
 /// no decision it holds.
 pub const APPEAL_TARGET_MISSING: &str = "blocked: appeal_target_missing";
 
+/// The reason a relay gives for an appeal whose `appeal`-marked target is not
+/// a canonical event id (64 lower-case hex digits): only the full id names a
+/// decision (review 17, R17-7). Refused before storage.
+pub const APPEAL_TARGET_MALFORMED: &str = "invalid: appeal_target_malformed";
+
 /// The reason a relay gives for an appeal that cites a decision on another
 /// case than the one its `case` tag names.
 pub const APPEAL_TARGET_MISMATCH: &str = "blocked: appeal_target_mismatch";
@@ -1803,8 +1822,9 @@ pub struct AppealedCase<'a> {
 ///
 /// `case` is the case named by the appeal's `case` tag (`None` when the relay
 /// holds no such case) and `cited_decision_case` the case of the decision the
-/// `appeal`-marked `e` tag names (`None` when the relay holds no such decision).
-/// In this order the case must exist ([`APPEAL_CASE_MISSING`]), the appellant
+/// `appeal`-marked `e` tag names (`None` when the relay holds no decision
+/// whose full event id is that id). In this order the cited id must be
+/// canonical ([`APPEAL_TARGET_MALFORMED`]), the case must exist ([`APPEAL_CASE_MISSING`]), the appellant
 /// must be its requester of record ([`APPEAL_NO_STANDING`]), the cited decision
 /// must exist ([`APPEAL_TARGET_MISSING`]) and be on that case
 /// ([`APPEAL_TARGET_MISMATCH`]), and the case must be decided
@@ -1821,8 +1841,14 @@ pub fn appeal_refusal(
     case: Option<&AppealedCase<'_>>,
     cited_decision_case: Option<&str>,
 ) -> Option<String> {
-    if appeal.kind != KIND_ACTION_REQUEST || extract_appeal_target(&appeal.tags).is_none() {
+    let Some(cited_id) = extract_appeal_target(&appeal.tags) else {
         return None;
+    };
+    if appeal.kind != KIND_ACTION_REQUEST {
+        return None;
+    }
+    if !crate::coordinate::is_lower_hex64(cited_id) {
+        return Some(APPEAL_TARGET_MALFORMED.to_string());
     }
     let Some(case) = case else {
         return Some(APPEAL_CASE_MISSING.to_string());

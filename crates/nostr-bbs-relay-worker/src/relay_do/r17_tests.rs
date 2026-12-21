@@ -15,7 +15,9 @@ use rusqlite::params;
 
 use super::decision_gate::{self, GovernanceIo};
 use super::governance_evidence_tests::{appeal, decided, supersession, Repairer};
-use super::governance_harness::{block_on, decide, pubkey, sign, tag, Relay, AGENT, CASE, DECIDER};
+use super::governance_harness::{
+    block_on, d1_batch, decide, pubkey, sign, tag, Relay, AGENT, CASE, DECIDER,
+};
 use super::nip_handlers::decision_id_for_event;
 use super::{appeal_gate, supersession_gate};
 
@@ -156,35 +158,6 @@ fn r17_1_a_row_with_a_removal_record_or_cleared_content_is_never_restored() {
     }
 }
 
-/// Run `statements` as D1 runs a batch: one transaction, rolled back whole
-/// at the first error. The rows each statement changed.
-fn run_batch(
-    conn: &rusqlite::Connection,
-    statements: Vec<(&str, Vec<super::decision_gate::Bind>)>,
-) -> Result<Vec<usize>, String> {
-    use super::decision_gate::Bind;
-    let tx = conn.unchecked_transaction().unwrap();
-    let mut changed = Vec::new();
-    for (sql, binds) in statements {
-        let binds: Vec<rusqlite::types::Value> = binds
-            .into_iter()
-            .map(|b| match b {
-                Bind::Text(s) => rusqlite::types::Value::Text(s),
-                Bind::OptText(s) => {
-                    s.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text)
-                }
-                Bind::Number(n) => rusqlite::types::Value::Integer(n as i64),
-            })
-            .collect();
-        match tx.execute(sql, rusqlite::params_from_iter(binds.iter())) {
-            Ok(n) => changed.push(n),
-            Err(e) => return Err(e.to_string()), // dropped: rolled back
-        }
-    }
-    tx.commit().unwrap();
-    Ok(changed)
-}
-
 fn tombstones(relay: &Relay) -> (i64, i64) {
     let n = |sql: &str| relay.conn.query_row(sql, [], |r| r.get(0)).unwrap();
     (
@@ -212,7 +185,7 @@ fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
              BEGIN SELECT RAISE(ABORT, 'D1_ERROR: storage operation exceeded timeout'); END",
         )
         .unwrap();
-    assert!(run_batch(
+    assert!(d1_batch(
         &relay.conn,
         decision_removal_statements(&decision.id, &record, 900)
     )
@@ -251,7 +224,7 @@ fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
             params!["f".repeat(64), decision_id_for_event(&decision.id)],
         )
         .unwrap();
-    let changed = run_batch(
+    let changed = d1_batch(
         &relay.conn,
         decision_removal_statements(&decision.id, &record, 900),
     )
@@ -268,7 +241,7 @@ fn r17_1_a_decision_removal_is_one_batch_that_lands_whole_or_not_at_all() {
         .unwrap();
 
     // The removal lands whole.
-    let changed = run_batch(
+    let changed = d1_batch(
         &relay.conn,
         decision_removal_statements(&decision.id, &record, 900),
     )
@@ -445,4 +418,109 @@ fn r17_6_the_kind5_deleter_cannot_remove_evidence_whatever_happened_since_the_ga
         )
         .unwrap();
     assert_eq!((ids, addresses), (1, 1));
+}
+
+// ── R17-7: supersession and appeal targets are full canonical ids ───────────
+
+/// R17-7: a supersession's `supersedes` target was resolved by its first 16
+/// characters and never checked as a full id, so a target spelled as the
+/// decision's first 16 hex digits and 48 other characters was admitted and
+/// projected, naming no event.
+#[test]
+fn r17_7_a_supersession_target_must_be_the_full_canonical_id_of_the_decision() {
+    let (relay, _, decision) = decided();
+    let named = |target: &str| {
+        sign(
+            DECIDER,
+            governance::KIND_ACTION_RESPONSE,
+            200,
+            vec![tag(&["d", CASE]), tag(&["e", target, "", "supersedes"])],
+            r#"{"action":"reject","reasoning":"the grant was withdrawn"}"#,
+        )
+    };
+    let prefix = &decision.id[..16];
+    for target in [
+        format!("{prefix}{}", "f".repeat(48)), // canonical, but another id
+        format!("{prefix}{}", "Z".repeat(48)), // not hex
+        decision.id.to_uppercase(),            // not lower case
+        prefix.to_string(),                    // the short form
+    ] {
+        let answer = block_on(supersession_gate::admit(&relay, &named(&target)));
+        assert!(
+            answer.is_err(),
+            "a supersession naming {target} was admitted"
+        );
+    }
+    // The full id is admitted.
+    assert!(matches!(
+        block_on(supersession_gate::admit(&relay, &named(&decision.id))),
+        Ok(Some(_))
+    ));
+}
+
+/// R17-7: the same for an appeal's `appeal`-marked target.
+#[test]
+fn r17_7_an_appeal_target_must_be_the_full_canonical_id_of_the_decision() {
+    let (relay, _, decision) = decided();
+    let prefix = &decision.id[..16];
+    for target in [
+        format!("{prefix}{}", "f".repeat(48)),
+        decision.id.to_uppercase(),
+        prefix.to_string(),
+    ] {
+        let mut cited = decision.clone();
+        cited.id = target.clone();
+        let p = appeal(200, "appeal:one", &cited);
+        assert!(
+            block_on(appeal_gate::admit(&relay, &p)).is_err(),
+            "an appeal citing {target} was admitted"
+        );
+    }
+    let p = appeal(200, "appeal:one", &decision);
+    assert!(matches!(
+        block_on(appeal_gate::admit(&relay, &p)),
+        Ok(Some(_))
+    ));
+}
+
+/// R17-7 (the 64-bit row key): decision rows are keyed by `dec-` and the
+/// first 16 hex digits of the event id. A second decision whose id shares
+/// that prefix cannot overwrite the first: its projection fails (the key is
+/// taken), so it is refused and nothing changes. A characterisation of the
+/// residual risk recorded in ADR-2010, not a regression test.
+#[test]
+fn r17_7_a_decision_id_collision_is_refused_and_overwrites_nothing() {
+    let (relay, request) = Relay::with_case("open", None);
+    let decision = decide(DECIDER, 100, &request, APPROVE);
+    let admitted = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    // Another event's row already holds this key (a 64-bit collision).
+    relay
+        .conn
+        .execute(
+            "INSERT INTO broker_decisions (decision_id, case_id, outcome, broker_pubkey, decided_at) \
+             VALUES (?1, ?2, 'reject', ?3, 1)",
+            params![decision_id_for_event(&decision.id), CASE, pubkey(AGENT)],
+        )
+        .unwrap();
+    assert!(block_on(decision_gate::project_and_store(
+        &relay, &decision, &admitted
+    ))
+    .is_err());
+    assert!(!relay.stored(&decision.id));
+    assert_eq!(relay.state(), "open");
+    let (outcome, signer): (String, String) = relay
+        .conn
+        .query_row(
+            "SELECT outcome, broker_pubkey FROM broker_decisions WHERE decision_id = ?1",
+            [decision_id_for_event(&decision.id)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (outcome.as_str(), signer),
+        ("reject", pubkey(AGENT)),
+        "the colliding row was overwritten"
+    );
 }

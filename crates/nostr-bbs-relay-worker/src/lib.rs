@@ -44,6 +44,29 @@ macro_rules! governance_taken_effect {
     };
 }
 
+/// The SQL condition, on a `broker_decisions` row aliased `d`, that the row
+/// was projected from the event whose full id is bound at `$id` (review 17,
+/// R17-7). Rows are keyed by `dec-` and the first 16 hex digits of the id, a
+/// 64-bit prefix, so the key alone does not identify the event: the row's
+/// kept event names its full id; a row with none (written before migration
+/// `0021` and not backfilled) is matched by the receipt that projected it or,
+/// failing that, by the stored envelope.
+macro_rules! decision_row_names_event {
+    ($id:literal) => {
+        concat!(
+            "(CASE WHEN json_valid(d.signed_event) AND json_type(d.signed_event, '$.id') = 'text' \
+               THEN json_extract(d.signed_event, '$.id') = ",
+            $id,
+            " ELSE (EXISTS (SELECT 1 FROM governance_receipts rn WHERE rn.event_id = ",
+            $id,
+            " AND rn.decision_id = d.decision_id) \
+                  OR EXISTS (SELECT 1 FROM events xn WHERE xn.id = ",
+            $id,
+            " AND xn.kind = 31403)) END)"
+        )
+    };
+}
+
 mod admin_events;
 mod agent_disclosure;
 mod audit;

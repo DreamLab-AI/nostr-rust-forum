@@ -1251,6 +1251,140 @@ fn evidence_vectors() -> Value {
     })
 }
 
+/// File name of the supersession and appeal target vectors (review 17).
+const TARGET_ID_FILE: &str = "target-id-vectors.json";
+
+/// The rule the target vectors pin, repeated in the contract README.
+const TARGET_ID_RULE: &str = "A supersession names the decision it supersedes (its e tag marked supersedes), and an appeal the decision it appeals (its e tag marked appeal), by that decision's full event id: 64 lower-case hex digits. A relay keys its decision rows by a short form (dec- and the first 16 hex digits of the id), which is a display key only, and matches the named id against the full id of the decision it holds. A target in any other spelling (upper case, the 16-character short form, a non-hex character, whitespace) is refused before storage with \"invalid: supersession_target_malformed\" or \"invalid: appeal_target_malformed\", whoever signs it. A canonical id that is not the full id of a decision the relay holds, including one that shares only its first 16 digits with one, names no decision and is refused with \"blocked: supersession_target_missing\" or \"blocked: appeal_target_missing\".";
+
+/// Sign `tags` and `content` as `secret` without the governance validator,
+/// which a deliberately malformed vector may not pass.
+fn signed_raw(
+    secret: [u8; 32],
+    kind: u64,
+    created_at: u64,
+    tags: Vec<Vec<String>>,
+    content: String,
+) -> NostrEvent {
+    let sk = signing_key_from_bytes(&secret).expect("valid fixture secret");
+    let event = sign_event_deterministic(
+        UnsignedEvent {
+            pubkey: hex::encode(sk.verifying_key().to_bytes()),
+            created_at,
+            kind,
+            tags,
+            content,
+        },
+        &sk,
+    )
+    .expect("key matches pubkey");
+    assert!(verify_event(&event));
+    event
+}
+
+/// Supersessions and appeals naming their target decision in canonical and
+/// other spellings, with what the relay holds and its answer.
+fn target_id_vectors() -> Value {
+    let request = action_request();
+    let decision = action_response(&request.id);
+    let prefix = &decision.id[..16];
+    let spellings: Vec<(&str, String, bool)> = vec![
+        ("full-id", decision.id.clone(), true),
+        (
+            "shares-only-the-first-16-digits",
+            format!("{prefix}{}", "f".repeat(48)),
+            false,
+        ),
+        ("upper-case", decision.id.to_uppercase(), false),
+        ("short-form", prefix.to_string(), false),
+        (
+            "non-hex-character",
+            format!("{}z", &decision.id[..63]),
+            false,
+        ),
+        (
+            "leading-whitespace",
+            format!(" {}", &decision.id[1..]),
+            false,
+        ),
+    ];
+    let held = governance::SupersededDecision {
+        signer: &decision.pubkey,
+        case_id: CASE_ID,
+        superseded_by: None,
+    };
+    let supersessions: Vec<Value> = spellings
+        .iter()
+        .map(|(name, target, holds)| {
+            let ev = signed_raw(
+                HUMAN_SECRET,
+                governance::KIND_ACTION_RESPONSE,
+                NOW + 600,
+                vec![tag(&["d", CASE_ID]), tag(&["e", target, "", "supersedes"])],
+                canonical_json_string(&json!({
+                    "action": "reject",
+                    "reasoning": "The cited source was withdrawn after the decision was made.",
+                })),
+            );
+            let refusal = governance::supersession_refusal(&ev, holds.then_some(&held), 3, 3);
+            json!({
+                "name": name,
+                "relay_holds_a_decision_with_this_full_id": holds,
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "supersession": ev,
+            })
+        })
+        .collect();
+    let agent = pubkey_of(AGENT_SECRET);
+    let case = governance::AppealedCase {
+        created_by: &agent,
+        state: "decided",
+    };
+    let appeals: Vec<Value> = spellings
+        .iter()
+        .map(|(name, target, holds)| {
+            let ev = signed_raw(
+                AGENT_SECRET,
+                governance::KIND_ACTION_REQUEST,
+                NOW + 900,
+                vec![
+                    tag(&["d", &format!("{CASE_ID}:appeal-1")]),
+                    tag(&["case", CASE_ID]),
+                    tag(&["e", target, "", "appeal"]),
+                ],
+                canonical_json_string(
+                    &json!({ "fields": { "grounds": "The cited source was misread." } }),
+                ),
+            );
+            let refusal = governance::appeal_refusal(&ev, Some(&case), holds.then_some(CASE_ID));
+            json!({
+                "name": name,
+                "relay_holds_a_decision_with_this_full_id": holds,
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "appeal": ev,
+            })
+        })
+        .collect();
+    let admitted =
+        |vs: &[Value]| -> Vec<bool> { vs.iter().map(|v| v["admitted"] == true).collect() };
+    assert_eq!(
+        admitted(&supersessions),
+        [true, false, false, false, false, false]
+    );
+    assert_eq!(
+        admitted(&appeals),
+        [true, false, false, false, false, false]
+    );
+    json!({
+        "rule": TARGET_ID_RULE,
+        "decision": decision,
+        "supersessions": supersessions,
+        "appeals": appeals,
+    })
+}
+
 /// File name of the per-agent namespace vectors in the contract directory.
 const AGENT_NAMESPACE_FILE: &str = "request-agent-namespace-vectors.json";
 
@@ -1676,6 +1810,7 @@ fn governance_golden_files_match_the_crate() {
         render(&agent_namespace_vectors()),
     ));
     expected.push((EVIDENCE_FILE.into(), render(&evidence_vectors())));
+    expected.push((TARGET_ID_FILE.into(), render(&target_id_vectors())));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

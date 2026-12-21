@@ -76,8 +76,8 @@ impl GovernanceIo for Faulty<'_> {
     async fn latest_decision(&self, case_id: &str) -> Result<Option<String>, ()> {
         GovernanceIo::latest_decision(self.relay, case_id).await
     }
-    async fn decision_case(&self, decision_id: &str) -> Result<Option<String>, ()> {
-        GovernanceIo::decision_case(self.relay, decision_id).await
+    async fn decision_case(&self, event_id: &str) -> Result<Option<String>, ()> {
+        GovernanceIo::decision_case(self.relay, event_id).await
     }
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome {
         GovernanceIo::commit(self.relay, correlation, commit).await
@@ -119,8 +119,12 @@ impl GovernanceIo for Faulty<'_> {
 
 #[async_trait(?Send)]
 impl SupersessionIo for Faulty<'_> {
-    async fn read_decision(&self, decision_id: &str) -> Result<Option<SupersededDecisionRow>, ()> {
-        SupersessionIo::read_decision(self.relay, decision_id).await
+    async fn read_decision(
+        &self,
+        decision_id: &str,
+        named: Option<&str>,
+    ) -> Result<Option<SupersededDecisionRow>, ()> {
+        SupersessionIo::read_decision(self.relay, decision_id, named).await
     }
     async fn read_case(&self, case_id: &str) -> Result<Option<BrokerCaseRow>, ()> {
         SupersessionIo::read_case(self.relay, case_id).await

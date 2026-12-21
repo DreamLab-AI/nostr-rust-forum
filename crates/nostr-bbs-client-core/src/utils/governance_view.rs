@@ -93,8 +93,10 @@ pub fn decision_content(outcome: &DecisionOutcome, typed_rationale: &str) -> Str
 ///
 /// Mirrors the relay's `resolve_panel_tags` resolution order exactly, so the
 /// client and the relay agree on which panel bounds a request: the NIP-33 `a`
-/// tag, then a plain `panel` tag naming the `d`, then the most recent panel the
-/// same agent published.
+/// tag (read by `nostr_bbs_core::coordinate::parse_coordinate`, as the relay
+/// reads it, so a non-canonical spelling is skipped by both), then a plain
+/// `panel` tag naming the `d`, then the most recent panel the same agent
+/// published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelRef {
     /// `a` = `31400:<pubkey>:<d>`.
@@ -107,13 +109,14 @@ pub enum PanelRef {
 
 /// Resolve the panel a request belongs to from its tags.
 pub fn resolve_panel_ref(request_tags: &[Vec<String>], request_pubkey: &str) -> PanelRef {
+    // Read by the one coordinate parser, as the relay reads it (review 17,
+    // R17-7): an `a` not in canonical form is skipped, never read leniently.
     if let Some(a) = governance::extract_tag(request_tags, "a") {
-        let mut parts = a.splitn(3, ':');
-        if let (Some(kind), Some(pubkey), Some(d)) = (parts.next(), parts.next(), parts.next()) {
-            if kind.parse::<u64>().ok() == Some(governance::KIND_PANEL_DEFINITION) {
+        if let Ok(c) = nostr_bbs_core::coordinate::parse_coordinate(a) {
+            if c.kind == governance::KIND_PANEL_DEFINITION {
                 return PanelRef::Addressed {
-                    pubkey: pubkey.to_string(),
-                    d_tag: d.to_string(),
+                    pubkey: c.pubkey.to_string(),
+                    d_tag: c.d.to_string(),
                 };
             }
         }
@@ -625,14 +628,12 @@ pub fn panel_acknowledgement(
     let bound_to_panel = |d: &PanelDecision| {
         d.bound_event_id.as_deref() == Some(panel.event_id)
             || d.bound_address.as_deref().is_some_and(|a| {
-                let mut parts = a.splitn(3, ':');
-                matches!(
-                    (parts.next(), parts.next(), parts.next()),
-                    (Some(kind), Some(pk), Some(dt))
-                        if kind.parse::<u64>().ok() == Some(governance::KIND_PANEL_DEFINITION)
-                            && pk.eq_ignore_ascii_case(panel.agent_pubkey)
-                            && dt == panel.d_tag
-                )
+                // The one coordinate parser (R17-7): canonical spelling only.
+                nostr_bbs_core::coordinate::parse_coordinate(a).is_ok_and(|c| {
+                    c.kind == governance::KIND_PANEL_DEFINITION
+                        && c.pubkey == panel.agent_pubkey.to_ascii_lowercase()
+                        && c.d == panel.d_tag
+                })
             })
     };
     decisions
@@ -1050,19 +1051,64 @@ mod tests {
 
     #[test]
     fn panel_ref_prefers_the_addressed_a_tag() {
-        let tags = vec![tag("a", "31400:aaa:panel-1"), tag("panel", "panel-2")];
+        let pk = "aa".repeat(32);
+        let tags = vec![
+            tag("a", &format!("31400:{pk}:panel-1")),
+            tag("panel", "panel-2"),
+        ];
         assert_eq!(
             resolve_panel_ref(&tags, "agent"),
             PanelRef::Addressed {
-                pubkey: "aaa".into(),
+                pubkey: pk.clone(),
                 d_tag: "panel-1".into()
+            }
+        );
+    }
+
+    /// R17-7: a request whose `a` names the panel in a spelling the relay does
+    /// not act on (`031400:`, an upper-case pubkey, a non-hex pubkey) and whose
+    /// `panel` tag names another: the relay skips the `a` and binds the
+    /// `panel` one, so the client must too, or members are shown a boundary
+    /// the relay does not enforce.
+    #[test]
+    fn r17_7_client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way() {
+        let pk = "ab".repeat(32);
+        for a in [
+            format!("031400:{pk}:strict"),
+            format!("31400:{}:strict", pk.to_uppercase()),
+            "31400:aaa:strict".to_string(),
+            format!("31400.0:{pk}:strict"),
+        ] {
+            let tags = vec![tag("a", &a), tag("panel", "lenient")];
+            assert_eq!(
+                resolve_panel_ref(&tags, "agent"),
+                PanelRef::Named {
+                    pubkey: "agent".into(),
+                    d_tag: "lenient".into()
+                },
+                "{a}"
+            );
+        }
+        // The canonical spelling is still honoured first.
+        let tags = vec![
+            tag("a", &format!("31400:{pk}:strict")),
+            tag("panel", "lenient"),
+        ];
+        assert_eq!(
+            resolve_panel_ref(&tags, "agent"),
+            PanelRef::Addressed {
+                pubkey: pk.clone(),
+                d_tag: "strict".into()
             }
         );
     }
 
     #[test]
     fn panel_ref_ignores_an_a_tag_for_another_kind() {
-        let tags = vec![tag("a", "30023:aaa:article"), tag("panel", "panel-2")];
+        let tags = vec![
+            tag("a", &format!("30023:{}:article", "aa".repeat(32))),
+            tag("panel", "panel-2"),
+        ];
         assert_eq!(
             resolve_panel_ref(&tags, "agent"),
             PanelRef::Named {
@@ -1679,6 +1725,23 @@ mod tests {
         assert_eq!(alert_ack(1_000, &[d]), None);
     }
 
+    /// R17-7: the client read a bound panel address leniently (a decimal kind
+    /// with a leading zero, a pubkey in any case) where the relay reads it by
+    /// `nostr_bbs_core::coordinate::parse_coordinate`, so the two could
+    /// disagree on whether an acknowledgement binds to a panel.
+    #[test]
+    fn r17_7_an_ack_bound_by_a_noncanonical_address_binds_to_nothing() {
+        let mut d = ack("ack-1", ADMIN, 2_000, "an-older-panel-event");
+        for address in [
+            format!("031400:{AGENT}:dream-machine"),
+            format!("31400:{}:dream-machine", AGENT.to_uppercase()),
+            format!("+31400:{AGENT}:dream-machine"),
+        ] {
+            d.bound_address = Some(address.clone());
+            assert_eq!(alert_ack(1_000, &[d.clone()]), None, "{address}");
+        }
+    }
+
     #[test]
     fn an_ack_before_the_alert_does_not_acknowledge_it() {
         assert_eq!(
@@ -1891,7 +1954,10 @@ mod tests {
 
     #[test]
     fn the_panel_is_recognised_from_an_a_tag_or_the_resolved_panel() {
-        let addressed = vec![tag("a", "31400:agentpk:ontology-governance")];
+        let addressed = vec![tag(
+            "a",
+            &format!("31400:{}:ontology-governance", "ab".repeat(32)),
+        )];
         assert!(is_ontology_case(&addressed, None));
         // Neither tag: only the registry's resolution can say.
         assert!(is_ontology_case(&[], Some(PANEL_ONTOLOGY_GOVERNANCE)));

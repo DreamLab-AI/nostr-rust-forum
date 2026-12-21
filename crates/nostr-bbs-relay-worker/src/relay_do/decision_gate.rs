@@ -69,9 +69,15 @@ pub(crate) const GATE_CASE_SQL: &str =
 pub(crate) const LATEST_DECISION_SQL: &str = "SELECT decision_id FROM broker_decisions \
      WHERE case_id = ?1 ORDER BY decided_at DESC, decision_id DESC LIMIT 1";
 
-/// The case a decision belongs to. Binds `?1` decision id.
-pub(crate) const DECISION_CASE_SQL: &str =
-    "SELECT case_id FROM broker_decisions WHERE decision_id = ?1 LIMIT 1";
+/// The case of the decision projected from the event whose full id is `?1`
+/// (an appeal's cited decision; review 17, R17-7: the row key is a 64-bit
+/// prefix of the id, so the full id is checked against the row).
+pub(crate) const DECISION_CASE_SQL: &str = concat!(
+    "SELECT d.case_id AS case_id FROM broker_decisions d \
+     WHERE d.decision_id = 'dec-' || substr(?1, 1, 16) AND ",
+    decision_row_names_event!("?1"),
+    " LIMIT 1"
+);
 
 /// The delegatee a projected `delegate` decision names. Binds `?1` decision id.
 pub(crate) const DECISION_DELEGATE_SQL: &str = "SELECT outcome_detail FROM broker_decisions \
@@ -282,8 +288,9 @@ pub(crate) trait GovernanceIo {
     async fn read_case(&self, case_id: &str) -> Result<Option<GateCaseRow>, ()>;
     /// The case's latest decision id ([`LATEST_DECISION_SQL`]).
     async fn latest_decision(&self, case_id: &str) -> Result<Option<String>, ()>;
-    /// The case a decision belongs to ([`DECISION_CASE_SQL`]).
-    async fn decision_case(&self, decision_id: &str) -> Result<Option<String>, ()>;
+    /// The case of the decision projected from the event `event_id`
+    /// ([`DECISION_CASE_SQL`]).
+    async fn decision_case(&self, event_id: &str) -> Result<Option<String>, ()>;
     /// Run the ADR-2010 stage machine with this commit.
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome;
     /// Run an undo batch: whether its first statement changed a row.
@@ -609,14 +616,14 @@ impl GovernanceIo for NostrRelayDO {
             .map_err(|_| ())
     }
 
-    async fn decision_case(&self, decision_id: &str) -> Result<Option<String>, ()> {
+    async fn decision_case(&self, event_id: &str) -> Result<Option<String>, ()> {
         #[derive(serde::Deserialize)]
         struct Row {
             case_id: String,
         }
         let db = self.env.d1("DB").map_err(|_| ())?;
         db.prepare(DECISION_CASE_SQL)
-            .bind(&[JsValue::from_str(decision_id)])
+            .bind(&[JsValue::from_str(event_id)])
             .map_err(|_| ())?
             .first::<Row>(None)
             .await

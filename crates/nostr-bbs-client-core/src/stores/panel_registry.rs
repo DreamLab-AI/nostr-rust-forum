@@ -765,32 +765,35 @@ mod tests {
 
     #[test]
     fn a_request_resolves_its_panel_by_address_then_name_then_latest() {
+        // Canonical pubkeys: an `a` tag is read by the one coordinate parser.
+        let agent = &"aa".repeat(32);
         let panels = panel_map(vec![
-            panel("p-old", "agent", 100, vec![]),
-            panel("p-new", "agent", 200, vec![]),
+            panel("p-old", agent, 100, vec![]),
+            panel("p-new", agent, 200, vec![]),
         ]);
         // Addressed.
         assert_eq!(
-            resolve_panel_for(&panels, &[tag("a", "31400:agent:p-old")], "agent")
+            resolve_panel_for(&panels, &[tag("a", &format!("31400:{agent}:p-old"))], agent)
                 .unwrap()
                 .d_tag,
             "p-old"
         );
         // Named.
         assert_eq!(
-            resolve_panel_for(&panels, &[tag("panel", "p-old")], "agent")
+            resolve_panel_for(&panels, &[tag("panel", "p-old")], agent)
                 .unwrap()
                 .d_tag,
             "p-old"
         );
         // Neither: the agent's most recently updated panel.
         assert_eq!(
-            resolve_panel_for(&panels, &[], "agent").unwrap().d_tag,
+            resolve_panel_for(&panels, &[], agent).unwrap().d_tag,
             "p-new"
         );
         // An address naming another agent's panel does not resolve — one agent
         // must not borrow another operator's declaration.
-        assert!(resolve_panel_for(&panels, &[tag("a", "31400:other:p-old")], "agent").is_none());
+        let other = format!("31400:{}:p-old", "bb".repeat(32));
+        assert!(resolve_panel_for(&panels, &[tag("a", &other)], agent).is_none());
         // An agent with no panels at all.
         assert!(resolve_panel_for(&panels, &[], "stranger").is_none());
     }
@@ -957,11 +960,14 @@ mod tests {
 
     #[test]
     fn panels_are_addressed_by_author_and_d_tag_so_one_agent_cannot_clobber_another() {
+        // Canonical pubkeys: an `a` tag is read by the one coordinate parser.
+        let operator = &"0e".repeat(32);
+        let attacker = &"a7".repeat(32);
         // Since ADR-2011 a panel carries the operator's task-property
         // declaration, so a `d`-tag collision would be a way to lower another
         // operator's escalation boundary.
-        let honest = panel("p-1", "operator", 100, vec![tag("tp-stakes", "critical")]);
-        let hostile = panel("p-1", "attacker", 200, vec![tag("tp-stakes", "bounded")]);
+        let honest = panel("p-1", operator, 100, vec![tag("tp-stakes", "critical")]);
+        let hostile = panel("p-1", attacker, 200, vec![tag("tp-stakes", "bounded")]);
         let mut panels = HashMap::new();
         panels.insert(honest.address(), honest);
         panels.insert(hostile.address(), hostile);
@@ -973,7 +979,11 @@ mod tests {
 
         // A request against the operator's panel still resolves the operator's
         // declaration, and so still floors at `high`.
-        let item = action("case-1", "operator", vec![tag("a", "31400:operator:p-1")]);
+        let item = action(
+            "case-1",
+            operator,
+            vec![tag("a", &format!("31400:{operator}:p-1"))],
+        );
         let ctx = resolve_panel_for(&panels, &item.tags, &item.agent_pubkey)
             .map(|p| p.context())
             .expect("the operator's panel resolves");
@@ -984,9 +994,9 @@ mod tests {
 
         // And an unaddressed request from the attacker resolves the
         // attacker's own panel, never the operator's.
-        let theirs = action("case-2", "attacker", vec![]);
+        let theirs = action("case-2", attacker, vec![]);
         let resolved = resolve_panel_for(&panels, &theirs.tags, &theirs.agent_pubkey).unwrap();
-        assert_eq!(resolved.agent_pubkey, "attacker");
+        assert_eq!(&resolved.agent_pubkey, attacker);
     }
 
     #[test]
