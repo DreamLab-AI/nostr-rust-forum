@@ -344,6 +344,12 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                 Ok(stmt) => stmt.first::<StoredEventRow>(None).await.ok().flatten(),
                 Err(_) => None,
             };
+            // Review r13 (R13-8): a decision in force keeps a redacted record
+            // in its row (no content), written before the row goes; a held
+            // request or admitted appeal goes with no copy. Either way the
+            // reply says so. See `governance_evidence`.
+            let governance =
+                self_evidence(&db, &report.reported_event_id, &admin_pubkey, now).await;
             // A moderator's decision that the content goes: tombstone it under
             // that real author, so it cannot be published again. Fails open.
             let tombstoned = crate::tombstone_before_delete(
@@ -363,6 +369,7 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                 stored: stored.map(|r| (r.pubkey, r.kind as u64)),
                 tombstoned,
                 delete_error: run.err().map(|e| e.to_string()),
+                governance,
             });
         }
         _ => {
@@ -410,6 +417,74 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
     json_response(env, &body, 200)
 }
 
+/// Before a report deletion: what governance evidence `event_id` is, and for
+/// a decision with a decision row, redact the row's kept envelope (R13-8).
+/// Fails open (logged): the moderator's deletion goes ahead.
+async fn self_evidence(
+    db: &worker::D1Database,
+    event_id: &str,
+    admin: &str,
+    now: u64,
+) -> Option<&'static str> {
+    use crate::governance_evidence as ge;
+    #[derive(Deserialize)]
+    struct What {
+        what: String,
+    }
+    #[derive(Deserialize)]
+    struct Found {
+        found: f64,
+    }
+    let what = db
+        .prepare(ge::EVIDENCE_KIND_SQL)
+        .bind(&[js_str(event_id)])
+        .ok()?
+        .first::<What>(None)
+        .await
+        .ok()
+        .flatten()
+        .map(|w| w.what);
+    // An orphan (a decision in force not stored) has a row but no `events` row.
+    let decision = match what.as_deref() {
+        Some("decision") => true,
+        Some(_) => return Some(ge::EVIDENCE_REQUEST_REMOVED),
+        None => db
+            .prepare(ge::HAS_DECISION_ROW_SQL)
+            .bind(&[js_str(event_id)])
+            .ok()?
+            .first::<Found>(None)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|f| f.found != 0.0),
+    };
+    if !decision {
+        return None;
+    }
+    let source = match db
+        .prepare(
+            "SELECT id, pubkey, created_at, kind, tags, content, sig FROM events WHERE id = ?1",
+        )
+        .bind(&[js_str(event_id)])
+    {
+        Ok(stmt) => stmt
+            .first::<crate::relay_do::EventRow>(None)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.into_nostr_event()),
+        Err(_) => None,
+    };
+    match ge::redact_decision(db, event_id, source.as_ref(), admin, now).await {
+        Ok(true) => Some(ge::EVIDENCE_DECISION_REDACTED),
+        Ok(false) => None,
+        Err(e) => {
+            worker::console_error!("report delete of {event_id}: decision row not redacted: {e}");
+            None
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct StoredEventRow {
     pubkey: String,
@@ -427,6 +502,8 @@ struct DeletionRecord {
     tombstoned: bool,
     /// The DELETE's error, when it failed.
     delete_error: Option<String>,
+    /// What governance evidence the target was, and what is kept of it.
+    governance: Option<&'static str>,
 }
 
 impl DeletionRecord {
@@ -449,6 +526,9 @@ impl DeletionRecord {
         fields.insert("tombstoned".into(), json!(self.tombstoned));
         if let Some(e) = &self.delete_error {
             fields.insert("deleteError".into(), json!(e));
+        }
+        if let Some(g) = self.governance {
+            fields.insert("governanceEvidence".into(), json!(g));
         }
         fields
     }
@@ -474,6 +554,7 @@ mod deletion_record_tests {
             stored: Some(("real".into(), 30023)),
             tombstoned: true,
             delete_error: None,
+            governance: None,
         };
         assert_eq!(
             d.removed_json(),
@@ -497,6 +578,7 @@ mod deletion_record_tests {
             stored: None,
             tombstoned: false,
             delete_error: None,
+            governance: None,
         };
         assert!(d.removed_json().is_null());
         assert_eq!(
@@ -513,6 +595,7 @@ mod deletion_record_tests {
             stored: Some(("real".into(), 1)),
             tombstoned: true,
             delete_error: Some("D1_ERROR: busy".into()),
+            governance: None,
         };
         assert!(d.removed_json().is_null());
         assert_eq!(

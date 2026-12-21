@@ -1015,3 +1015,400 @@ fn r13_6_an_ordinary_repost_replaces_the_request_once_the_case_takes_it() {
     assert!(!relay.stored(&r1.id), "the replaced request lingers");
     assert!(relay.stored(&r2.id));
 }
+
+// ── The exits table (brief item 2) ──────────────────────────────────────────
+
+/// A relay holding one of each governance event that has taken effect: the
+/// request its case holds, the decision the appeal cited, the admitted appeal,
+/// the decision on the reopened case, and its supersession by the owner; plus
+/// an ordinary note by the agent. Every one carries a passed `expiration`.
+struct Fixture {
+    relay: Relay,
+    request: NostrEvent,
+    first: NostrEvent,
+    appeal: NostrEvent,
+    second: NostrEvent,
+    successor: NostrEvent,
+    note: NostrEvent,
+}
+
+fn fixture() -> Fixture {
+    let relay = Relay::new();
+    with_event_tags(&relay);
+    let request = expiring(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        50,
+        vec![tag(&["d", CASE])],
+        r#"{"fields":{}}"#,
+    );
+    block_on(GovernanceIo::store_event(&relay, &request));
+    relay
+        .conn
+        .execute(
+            "INSERT INTO broker_cases (id, category, subject_kind, subject_id, title, state, \
+             created_by, nostr_event_id, created_at, updated_at) \
+             VALUES (?1, 'manual_submission', 'opaque', 'x', 't', 'open', ?2, ?3, 50, 50)",
+            params![CASE, request.pubkey, request.id],
+        )
+        .unwrap();
+    let decide_ = |e: &NostrEvent| {
+        let a = block_on(decision_gate::admit(&relay, e)).unwrap().unwrap();
+        block_on(decision_gate::project_and_store(&relay, e, &a)).unwrap();
+    };
+    let first = expiring(
+        DECIDER,
+        governance::KIND_ACTION_RESPONSE,
+        100,
+        vec![tag(&["d", CASE]), tag(&["e", &request.id])],
+        APPROVE,
+    );
+    decide_(&first);
+    let appeal = expiring(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        150,
+        vec![
+            tag(&["d", "appeal:one"]),
+            tag(&["case", CASE]),
+            tag(&["e", &first.id, "", "appeal"]),
+        ],
+        r#"{"fields":{"grounds":"misread"}}"#,
+    );
+    let a = block_on(appeal_gate::admit(&relay, &appeal))
+        .unwrap()
+        .unwrap();
+    block_on(appeal_gate::project_and_store(&relay, &appeal, &a)).unwrap();
+    let second = expiring(
+        OTHER_ADMIN,
+        governance::KIND_ACTION_RESPONSE,
+        200,
+        vec![tag(&["d", CASE]), tag(&["e", &request.id])],
+        REJECT,
+    );
+    decide_(&second);
+    let successor = expiring(
+        OWNER,
+        governance::KIND_ACTION_RESPONSE,
+        300,
+        vec![tag(&["d", CASE]), tag(&["e", &second.id, "", "supersedes"])],
+        REJECT,
+    );
+    let a = block_on(supersession_gate::admit(&relay, &successor))
+        .unwrap()
+        .unwrap();
+    block_on(supersession_gate::store_and_project(&relay, &successor, &a)).unwrap();
+    let note = expiring(AGENT, 1, 10, vec![], "a note");
+    block_on(GovernanceIo::store_event(&relay, &note));
+    Fixture {
+        relay,
+        request,
+        first,
+        appeal,
+        second,
+        successor,
+        note,
+    }
+}
+
+impl Fixture {
+    fn evidence(&self) -> [&NostrEvent; 5] {
+        [
+            &self.request,
+            &self.first,
+            &self.appeal,
+            &self.second,
+            &self.successor,
+        ]
+    }
+    fn all_evidence_stored(&self) -> bool {
+        self.evidence().iter().all(|e| self.relay.stored(&e.id))
+    }
+}
+
+/// Every way an event row leaves the relay's store or stops being served,
+/// against every governance event that has taken effect. The table is in the
+/// ADR-2010 note of 2026-12-21 (review r13); one row per block here.
+#[test]
+fn exits_table_every_way_out_of_the_store_leaves_evidence_in_force() {
+    let gate = super::governance_deletion::tests::gate;
+
+    // 1-3. kind-5 by `e`, by `a`, and with a malformed target: refused for
+    // every signer (KF-44, R13-1, R13-4).
+    let f = fixture();
+    for e in f.evidence() {
+        let by_id = kind5(DECIDER, vec![tag(&["e", &e.id])]);
+        assert_eq!(
+            gate(&f.relay.conn, &by_id),
+            Some(governance::GOVERNANCE_EVENT_PROTECTED)
+        );
+        let d = governance::extract_d_tag(&e.tags).unwrap();
+        let by_a = kind5(
+            DECIDER,
+            vec![tag(&["a", &format!("{}:{}:{d}", e.kind, e.pubkey)])],
+        );
+        assert!(
+            gate(&f.relay.conn, &by_a).is_some(),
+            "kind {} by address",
+            e.kind
+        );
+        let bad = kind5(
+            DECIDER,
+            vec![tag(&["a", &format!("{}.0:{}:{d}", e.kind, e.pubkey)])],
+        );
+        assert!(gate(&f.relay.conn, &bad).unwrap().starts_with("invalid:"));
+    }
+    assert_eq!(
+        gate(&f.relay.conn, &kind5(AGENT, vec![tag(&["e", &f.note.id])])),
+        None
+    );
+
+    // 4. Addressable replacement of a 31402: never evicts the held request or
+    // the admitted appeal (R13-6).
+    for (d, at) in [(CASE, 60), ("appeal:one", 160)] {
+        let newer = sign(
+            AGENT,
+            governance::KIND_ACTION_REQUEST,
+            at,
+            vec![tag(&["d", d])],
+            "{}",
+        );
+        block_on(GovernanceIo::store_event(&f.relay, &newer));
+    }
+    assert!(f.all_evidence_stored());
+
+    // 5. Replacement of a 31403 by its signer's newer 31403 on the case: by
+    // design. The envelope goes; the row keeps the signed event, and the
+    // repair never restores a replaced one.
+    let f = fixture();
+    let own_successor = sign(
+        OWNER,
+        governance::KIND_ACTION_RESPONSE,
+        400,
+        vec![
+            tag(&["d", CASE]),
+            tag(&["e", &f.successor.id, "", "supersedes"]),
+        ],
+        r#"{"action":"approve","reasoning":"the owner reconsidered the grant"}"#,
+    );
+    let a = block_on(supersession_gate::admit(&f.relay, &own_successor))
+        .unwrap()
+        .unwrap();
+    block_on(supersession_gate::store_and_project(
+        &f.relay,
+        &own_successor,
+        &a,
+    ))
+    .unwrap();
+    assert!(!f.relay.stored(&f.successor.id));
+    let kept: String = f
+        .relay
+        .conn
+        .query_row(
+            "SELECT signed_event FROM broker_decisions WHERE decision_id = ?1",
+            [super::nip_handlers::decision_id_for_event(&f.successor.id)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<NostrEvent>(&kept).unwrap().id,
+        f.successor.id
+    );
+    assert_eq!(Repairer::new(&f.relay).run(10_000).restored, 0);
+
+    // 6-7. NIP-40 expiry, the sweep and the read path (R13-3).
+    let f = fixture();
+    assert_eq!(sweep_candidates(&f.relay, NOW), vec![f.note.id.clone()]);
+    for e in f.evidence() {
+        assert_eq!(
+            f.relay
+                .conn
+                .execute(crate::cron::SWEEP_DELETE_SQL, [&e.id])
+                .unwrap(),
+            0
+        );
+        assert!(!super::storage::hidden_at_read(e, NOW, true));
+    }
+    // Retention windows: no finite window covers kinds 30000-39999.
+    for rule in crate::nip11::RETENTION_POLICY {
+        if rule.time.is_some() {
+            let covers = match &rule.kinds {
+                crate::nip11::RetentionKinds::Range(lo, hi) => (*lo..=*hi).contains(&31_402),
+                crate::nip11::RetentionKinds::List(ks) => {
+                    ks.contains(&31_402) || ks.contains(&31_403)
+                }
+            };
+            assert!(!covers, "a retention window deletes governance kinds");
+        }
+    }
+
+    // 8-9. The user purge: tombstones and deletes the user's other events,
+    // keeps (and counts) their governance events that have taken effect.
+    let f = fixture();
+    let n: i64 = f
+        .relay
+        .conn
+        .query_row(
+            crate::governance_evidence::COUNT_AUTHOR_EVIDENCE_SQL,
+            [pubkey(AGENT)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2, "the held request and the admitted appeal");
+    f.relay
+        .conn
+        .execute_batch(&format!(
+            "{};{}",
+            crate::DELETED_EVENTS_CREATE_SQL,
+            crate::DELETED_ADDRESSES_CREATE_SQL
+        ))
+        .unwrap();
+    for sql in [
+        crate::TOMBSTONE_AUTHOR_ROWS_SQL,
+        crate::TOMBSTONE_AUTHOR_ROWS_ADDRESS_SQL,
+    ] {
+        f.relay
+            .conn
+            .execute(sql, params![pubkey(AGENT), 1_000])
+            .unwrap();
+    }
+    let tombstoned: Vec<String> = f
+        .relay
+        .conn
+        .prepare("SELECT id FROM deleted_events")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(tombstoned, vec![f.note.id.clone()]);
+    f.relay
+        .conn
+        .execute(
+            crate::governance_evidence::PURGE_AUTHOR_EVENTS_SQL,
+            [pubkey(AGENT)],
+        )
+        .unwrap();
+    assert!(!f.relay.stored(&f.note.id));
+    assert!(f.all_evidence_stored());
+
+    // 10. A moderator's report "delete" of a decision for its content: the
+    // event goes, the row keeps a redacted record (no content), the API
+    // serves none, and the repair does not bring it back (R13-8).
+    let f = fixture();
+    let what: String = f
+        .relay
+        .conn
+        .query_row(
+            crate::governance_evidence::EVIDENCE_KIND_SQL,
+            [&f.successor.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(what, "decision");
+    let record =
+        crate::governance_evidence::redacted_envelope(&f.successor, "admin", 900, "report-delete");
+    assert_eq!(
+        f.relay
+            .conn
+            .execute(
+                crate::governance_evidence::REDACT_DECISION_SQL,
+                params![f.successor.id, record]
+            )
+            .unwrap(),
+        1
+    );
+    f.relay
+        .conn
+        .execute("DELETE FROM events WHERE id = ?1", [&f.successor.id])
+        .unwrap();
+    let (kept, reasoning): (String, String) = f
+        .relay
+        .conn
+        .query_row(
+            "SELECT signed_event, reasoning FROM broker_decisions WHERE decision_id = ?1",
+            [super::nip_handlers::decision_id_for_event(&f.successor.id)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(!kept.contains("the grant was withdrawn") && reasoning.is_empty());
+    let v: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(v["sig"], f.successor.sig);
+    assert_eq!(v["removed"]["by"], "admin");
+    assert_eq!(Repairer::new(&f.relay).run(10_000).scanned, 0);
+    // A held request removed this way has no copy anywhere: the reply says so.
+    let what: String = f
+        .relay
+        .conn
+        .query_row(
+            crate::governance_evidence::EVIDENCE_KIND_SQL,
+            [&f.request.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(what, "request");
+
+    // 11. The database reset: removes every event and says how many were
+    // governance evidence; the decision rows keep their signed events and the
+    // repair restores them.
+    let f = fixture();
+    let removed: i64 = f
+        .relay
+        .conn
+        .query_row(crate::governance_evidence::COUNT_EVIDENCE_SQL, [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        removed, 5,
+        "the request, the appeal and the three decisions"
+    );
+    f.relay.conn.execute("DELETE FROM events", []).unwrap();
+    let restorable: i64 = f
+        .relay
+        .conn
+        .query_row(
+            crate::governance_evidence::COUNT_RESTORABLE_DECISIONS_SQL,
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(restorable, 3);
+    let report = Repairer::new(&f.relay).run(10_000);
+    assert_eq!(
+        report.restored, 3,
+        "every decision in the chain, each a different signer"
+    );
+
+    // 12-13. The withdraws and undos this branch added: each refuses, in its
+    // own statement, while what it undoes has taken effect (item 3).
+    let f = fixture();
+    let n = f
+        .relay
+        .conn
+        .execute(
+            super::supersession_gate::WITHDRAW_RESPONSE_SQL,
+            params![f.successor.id, f.successor.pubkey],
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+    let n = f
+        .relay
+        .conn
+        .execute(
+            case_holding::WITHDRAW_REQUEST_SQL,
+            params![f.request.id, f.request.pubkey],
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(f.all_evidence_stored());
+
+    // 14. Paths that delete only other kinds: the sealed-envelope purge
+    // (kind 42) and the recipient's gift-wrap deletion (kind 1059).
+    assert!(crate::SEALED_ENVELOPE_DELETE_SQL.contains("kind = 42"));
+
+    // 15. "Hide" and the three-report auto-hide write `hidden_events`, which
+    // the REQ path does not read: nothing stops being served.
+    assert!(!include_str!("storage.rs").contains("hidden_events"));
+    assert!(!include_str!("nip_handlers.rs").contains("hidden_events"));
+}

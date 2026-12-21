@@ -50,6 +50,7 @@ mod audit;
 mod auth;
 mod case_audit;
 mod cron;
+mod governance_evidence;
 mod ingress;
 mod mesh;
 mod moderation;
@@ -1353,22 +1354,29 @@ pub const TOMBSTONE_OWN_EVENT_ROW_ADDRESS_SQL: &str =
     WHERE excluded.deleted_until > deleted_addresses.deleted_until";
 
 /// Tombstone every stored event by author `?1` (`?2` deletion time). Only
-/// well-formed ids are recorded.
-pub const TOMBSTONE_AUTHOR_ROWS_SQL: &str =
+/// well-formed ids are recorded, and never a governance event that has taken
+/// effect, which the user purge keeps (`governance_evidence`).
+pub const TOMBSTONE_AUTHOR_ROWS_SQL: &str = concat!(
     "INSERT OR IGNORE INTO deleted_events (id, pubkey, deleted_at) \
-    SELECT id, pubkey, ?2 FROM events \
-    WHERE pubkey = ?1 AND length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*'";
+    SELECT e.id, e.pubkey, ?2 FROM events e \
+    WHERE e.pubkey = ?1 AND length(e.id) = 64 AND e.id NOT GLOB '*[^0-9a-f]*' AND NOT ",
+    governance_taken_effect!()
+);
 
 /// Address tombstones for every (parameterised) replaceable address author
-/// `?1` holds (`?2` now, the clamp), at the newest stored version of each.
-pub const TOMBSTONE_AUTHOR_ROWS_ADDRESS_SQL: &str =
+/// `?1` holds (`?2` now, the clamp), at the newest stored version of each,
+/// leaving out governance events that have taken effect (kept by the purge).
+pub const TOMBSTONE_AUTHOR_ROWS_ADDRESS_SQL: &str = concat!(
     "INSERT INTO deleted_addresses (kind, pubkey, d_tag, deleted_until) \
-    SELECT kind, pubkey, CASE WHEN kind >= 30000 THEN d_tag ELSE '' END AS addr_d, MIN(MAX(created_at), ?2) FROM events \
-    WHERE pubkey = ?1 \
-      AND (kind IN (0, 3) OR kind BETWEEN 10000 AND 19999 OR kind BETWEEN 30000 AND 39999) \
-    GROUP BY kind, pubkey, addr_d \
+    SELECT e.kind, e.pubkey, CASE WHEN e.kind >= 30000 THEN e.d_tag ELSE '' END AS addr_d, MIN(MAX(e.created_at), ?2) FROM events e \
+    WHERE e.pubkey = ?1 \
+      AND (e.kind IN (0, 3) OR e.kind BETWEEN 10000 AND 19999 OR e.kind BETWEEN 30000 AND 39999) \
+      AND NOT ",
+    governance_taken_effect!(),
+    " GROUP BY e.kind, e.pubkey, addr_d \
     ON CONFLICT (kind, pubkey, d_tag) DO UPDATE SET deleted_until = excluded.deleted_until \
-    WHERE excluded.deleted_until > deleted_addresses.deleted_until";
+    WHERE excluded.deleted_until > deleted_addresses.deleted_until"
+);
 
 /// Backfill event-id tombstones from stored kind-5s, for deletions honoured
 /// before the tombstone tables existed. Own-deletion semantics only (the
@@ -2849,6 +2857,15 @@ mod tombstone_tests {
         c.execute_batch(EVENTS_CREATE_SQL).unwrap();
         c.execute_batch(DELETED_EVENTS_CREATE_SQL).unwrap();
         c.execute_batch(DELETED_ADDRESSES_CREATE_SQL).unwrap();
+        // The author purge's tombstones leave governance evidence out, which
+        // reads the governance tables.
+        for ddl in [
+            BROKER_CASES_CREATE_SQL,
+            BROKER_DECISIONS_CREATE_SQL,
+            GOVERNANCE_RECEIPTS_CREATE_SQL,
+        ] {
+            c.execute_batch(ddl).unwrap();
+        }
         c
     }
 

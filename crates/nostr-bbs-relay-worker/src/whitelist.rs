@@ -569,6 +569,28 @@ pub async fn handle_reset_db(mut req: Request, env: &Env) -> Result<Response> {
     };
 
     let db = env.d1("DB")?;
+    // Review r13: a reset is a deliberate operator act and is not blocked,
+    // but it says what it removes of the governance evidence. The governance
+    // tables are not reset: decision rows keep their signed events, and the
+    // envelope repair restores those envelopes on the next cron ticks.
+    #[derive(serde::Deserialize)]
+    struct N {
+        n: f64,
+    }
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.prepare(sql)
+                .first::<N>(None)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.n as u64)
+        }
+    };
+    let governance_envelopes_removed = count(crate::governance_evidence::COUNT_EVIDENCE_SQL).await;
+    let decision_envelopes_restorable =
+        count(crate::governance_evidence::COUNT_RESTORABLE_DECISIONS_SQL).await;
     let _ = db.prepare("DELETE FROM events").run().await;
     let _ = db.prepare("DELETE FROM whitelist").run().await;
     // A reset is a clean slate: earlier NIP-09 tombstones go with the events.
@@ -582,7 +604,14 @@ pub async fn handle_reset_db(mut req: Request, env: &Env) -> Result<Response> {
 
     json_response(
         env,
-        &json!({ "success": true, "message": "Database reset. First user to register will become admin." }),
+        &json!({
+            "success": true,
+            "message": "Database reset. First user to register will become admin. \
+                        Governance cases and decisions are kept; decision envelopes are \
+                        restored from their rows by the envelope repair.",
+            "governance_envelopes_removed": governance_envelopes_removed,
+            "decision_envelopes_restorable": decision_envelopes_restorable,
+        }),
         200,
     )
 }

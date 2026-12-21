@@ -18,8 +18,19 @@
 //! `signed_event.id`.
 //!
 //! Rows written before that change (or by a relay that has not applied
-//! migration `0021`) have no signed event: `signed_event` is `null` for them,
-//! and their envelopes are available only while the relay still stores them.
+//! migration `0021`) have no signed event until the relay's one-time backfill
+//! fills them from envelopes it still stores: `signed_event` is `null` for
+//! them meanwhile.
+//!
+//! A decision whose envelope a moderator removed for its content (the relay's
+//! report "delete" route; review r13, R13-8) keeps a redacted record in its
+//! row instead: the fields that bind the envelope (`id`, `pubkey`,
+//! `created_at`, `kind`, `tags`, `sig`), `content_sha256`, and `removed`
+//! (`by`, `at`, `route`). It is served as `envelope_removed`, and
+//! `signed_event` is `null`: the content is served to no one, since no one can
+//! see the original any more. A NIP-01 id commits to the content, so that
+//! link is no longer verifiable from this response; anyone holding the
+//! original can check it against the hash, the id and the signature.
 //!
 //! This file has no dependency beyond `serde` and `serde_json`; the relay
 //! worker's tests include it by path to check a chain its projection wrote
@@ -63,12 +74,16 @@ pub(crate) struct DecisionRow {
 /// `signed_event` as an event object (or `null` when the row has none, or its
 /// text does not parse).
 pub(crate) fn decision_json(row: &DecisionRow) -> Value {
-    let signed_event = row
+    let kept = row
         .signed_event
         .as_deref()
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .filter(Value::is_object)
-        .unwrap_or(Value::Null);
+        .filter(Value::is_object);
+    let (signed_event, envelope_removed) = match kept {
+        Some(record) if record.get("removed").is_some() => (Value::Null, record),
+        Some(event) => (event, Value::Null),
+        None => (Value::Null, Value::Null),
+    };
     json!({
         "decision_id": row.decision_id,
         "case_id": row.case_id,
@@ -80,6 +95,7 @@ pub(crate) fn decision_json(row: &DecisionRow) -> Value {
         "superseded_by": row.superseded_by,
         "decided_at": row.decided_at,
         "signed_event": signed_event,
+        "envelope_removed": envelope_removed,
     })
 }
 
@@ -142,6 +158,21 @@ mod tests {
             decision_json(&row(Some("[1]")))["signed_event"],
             Value::Null
         );
+    }
+
+    /// R13-8: a decision a moderator removed for its content serves no
+    /// content: `signed_event` is null and the redacted record is served as
+    /// `envelope_removed`; the row's reasoning was cleared by the relay.
+    #[test]
+    fn r13_8_a_redacted_envelope_serves_no_content() {
+        let record = r#"{"id":"x","pubkey":"p","created_at":1,"kind":31403,"tags":[],"sig":"s","content_sha256":"ab","removed":{"by":"admin","at":5,"route":"report-delete"}}"#;
+        let v = decision_json(&row(Some(record)));
+        assert_eq!(v["signed_event"], Value::Null);
+        assert_eq!(v["envelope_removed"]["removed"]["by"], "admin");
+        assert!(v["envelope_removed"].get("content").is_none());
+        let v = decision_json(&row(Some(r#"{"id":"x","content":"c","sig":"y"}"#)));
+        assert_eq!(v["envelope_removed"], Value::Null);
+        assert_eq!(v["signed_event"]["content"], "c");
     }
 
     #[test]

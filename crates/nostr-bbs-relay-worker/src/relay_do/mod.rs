@@ -96,6 +96,7 @@ pub mod test_exports {
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+pub(crate) use storage::EventRow;
 
 use nostr_bbs_core::event::NostrEvent;
 use worker::*;
