@@ -110,5 +110,5 @@ projected like any other. The relay now refuses it. In source and tested; not de
 - **Still open.** An expiry exists only on a request that carries a `level` tag (decision 5), so an agent that leaves the
   tag out gets a case that never expires.
 - **The verification script is out of date.** `scripts/e2e-ontology-promotion.sh`, named in `verified_paths` and the
-  review trigger, drives the apply path of Agentbox, which is retired. Its relay half (projection and expiry SQL) still
+  review trigger, drives the apply path of the retired agent runtime. Its relay half (projection and expiry SQL) still
   describes this repository; its apply half proves nothing about the consumer in use. It was not run for this note.

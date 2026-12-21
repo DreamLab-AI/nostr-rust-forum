@@ -215,7 +215,7 @@ Receipts: `.claude/evidence/m4-2026-10-02/` (one JSON per probe, summaries, stdo
 
 ## Note 2026-12-21: who publishes panels, and what an agent can still set
 
-- **The publisher.** "Known limits (client)", item 3, says panels are published "today" by agentbox. Agentbox is retired.
+- **The publisher.** "Known limits (client)", item 3, says panels are published "today" by an agent runtime that is now retired.
   No code in this repository publishes a panel for a deployment; whoever operates the publishing agent declares the triple,
   and the README's governance tags remain the requirement.
 - **An agent can still set its own tier.** The title is not yet true of every request. A 31402 that cites no panel and

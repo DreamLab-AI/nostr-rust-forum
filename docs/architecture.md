@@ -156,7 +156,7 @@ graph TD
 |-------|---------|
 | `nostr-bbs-core` | Nostr protocol primitives shared by all workers and the client. Event creation, signing, validation, filter matching, NIP-44 encryption, NIP-98 HTTP auth, bech32 encoding, WASM bridge. **Includes `governance` module**: Agent Control Surface types (kinds 31400-31405), `BrokerCase` aggregate root with `DecisionOrchestrator`, `RegisteredAgent`, tag-extraction helpers. |
 | `nostr-bbs-config` | Operator configuration schema. Zone definitions, deployment topology, branding overlay points. Consumed by `forum-config/` packages. |
-| `nostr-bbs-mesh` | **Scaffold only** (ADR-073 — upstream/historical kit record, not filed in `docs/adr/`; deferred). Defines the `MeshTransport` trait and `PeerSession` state for a future NIP-42-gated relay federation. No concrete transport, peer discovery, or IS-Envelope routing exists in code, and the crate is **not** a dependency of `nostr-bbs-relay-worker`. Standalone is the supported deployment mode. |
+| `nostr-bbs-mesh` | Transport, envelope and delegation types for relay federation (ADR-073, an upstream historical record not filed in `docs/adr/`). `nostr-bbs-relay-worker` depends on it, but its outbound socket (`PeerConnector`) has no implementation, so no live federation runs from the workers. Standalone is the supported deployment mode. |
 | `nostr-bbs-setup-skill` | Provider-abstracted AI configurator. Guides operators through initial deployment setup with LLM backend independence. |
 | `nostr-bbs-rate-limit` | Shared application-layer rate limiting via Cloudflare KV, consumed by all workers. |
 
@@ -314,7 +314,7 @@ sequenceDiagram
     Human->>Client: clicks Approve
     Client->>Client: sign kind 31403 ActionResponse
     Client->>Relay: EVENT kind 31403
-    Relay->>Relay: admin-only gate (governance_response_blocked)
+    Relay->>Relay: admit an admin, or a reviewer the case is delegated to
     Relay->>D1: store event + project to broker_decisions,<br/>update broker_cases state
     Relay-->>Agent: subscription push on kind 31403
 ```
@@ -400,8 +400,8 @@ stateDiagram-v2
 |-------|------------|------|
 | Agent (registered) | Publish PanelDefinition, PanelState, ActionRequest, PanelUpdate, PanelRetired | `agent_registry` D1 table (admin-approved) |
 | Agent (unregistered) | None | Rejected at relay ingress |
-| Human (admin) | Publish kind-31403 ActionResponses | `governance_response_blocked` admin-only gate at relay ingress |
-| Human (broker role) | Read cases/roles via the governance REST API | `broker_roles` D1 table (REST surface only — not consulted at relay ingress) |
+| Human (admin) | Publish kind-31403 ActionResponses | admin check at relay ingress |
+| Human (broker role) | Read cases and roles over REST; a `reviewer` may publish a 31403 on a case delegated to them | `broker_roles` and `case_delegations`, consulted at relay ingress |
 | Human (member) | View panels | Standard forum membership |
 | Admin | Register/deregister agents, grant broker roles | `whitelist.is_admin` |
 

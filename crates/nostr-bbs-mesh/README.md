@@ -60,27 +60,13 @@ Tailscale admin console under **DNS**).
 
 ### Discovery
 
-Agentbox exposes its Nostr relay on `:7777` via its tailnet hostname.
-The mesh crate connects over a standard WebSocket — no Tailscale SDK or
-library dependency is required. Any node on the same tailnet can reach
-the relay without port-forwarding or TLS certificate provisioning
-(Tailscale's WireGuard tunnel handles encryption).
+A peer is any Nostr relay reachable over a standard WebSocket. On a tailnet, give its hostname and port in `peer_relays`;
+no Tailscale SDK or library is needed, and WireGuard encrypts the link.
 
 ### Cross-network federation
 
-The forum itself runs on Cloudflare Workers and cannot join a tailnet
-directly. The mesh relay bridge handles cross-network federation:
-
-```text
-CF Workers relay ↔ public wss:// ↔ agentbox relay
-                                        ↑
-                                  also reachable over
-                                  tailnet by other
-                                  agentbox instances
-```
-
-Agentbox relays are therefore dual-homed: reachable from CF Workers over
-the public internet *and* from sibling agentboxes over the tailnet.
+The forum runs on Cloudflare Workers and cannot join a tailnet. A bridge from the Worker relay to a public `wss://` peer
+is designed but not implemented: the worker's `PeerConnector` has no implementation.
 
 ## License
 

@@ -112,10 +112,10 @@ In order, for an operator:
    ```
 
    `200` stores it; `409` names another agent whose prefix overlaps; `404` means the key is not registered.
-3. Assign every other agent that publishes 31402s a prefix covering its ids (for example `urn:agentbox:` for the
-   ontology proposals). List the agents and their prefixes with `GET /api/governance/agents`. An agent whose ids share no
-   prefix (VisionClaw's `vault propose` uses a bare hex digest as `d`) cannot be covered: raise it with the owner before
-   step 5.
+3. Assign every other agent that publishes 31402s a prefix covering its ids. List the agents and their
+   prefixes with `GET /api/governance/agents`. The key that runs VisionClaw's `vault propose` depends on its build: a build
+   whose ids start `vault-` gets the prefix `vault-`; an earlier build uses a bare hex digest as `d`. An agent whose ids
+   share no prefix cannot be covered: raise it with the owner before step 5.
 4. Watch the `warn` phase: `wrangler tail` lines `case namespace (warn): would refuse ...`, and the `namespace` block of
    `GET /api/admin/governance/unregistered-cases` (`counts.unassigned`, `counts.outside`, `counts.squatted`, with the rows).
    New warnings should stop once every publishing agent has a prefix. A `squatted` row (a case inside an agent's prefix

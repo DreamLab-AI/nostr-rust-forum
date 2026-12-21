@@ -18,10 +18,10 @@ lineage: distils legacy ADR-094 (deterministic subkey derivation) and the ADR-10
 # ADR-2003 — Derive purpose-scoped subkeys with raw HMAC-SHA256, not HKDF, for byte-for-byte JS parity
 
 > **Note 2026-12-21.** The decision stands and is tested (`crates/nostr-bbs-core/src/keys.rs`, `derive_subkey`;
-> `tests/identity_subkey_vectors.rs`). Its counterpart does not exist any more: Agentbox, whose JavaScript this record
-> matches byte for byte, is retired. `scripts/identity-vector-parity.mjs` no longer reads Agentbox's files; it checks its own
+> `tests/identity_subkey_vectors.rs`). Its counterpart does not exist any more: the agent runtime whose JavaScript this record
+> matches byte for byte, is retired. `scripts/identity-vector-parity.mjs` no longer reads that runtime's files; it checks its own
 > JavaScript implementation against the shared vectors, in the CI job `drift-gates`. Do not wait for, or look for, an
-> Agentbox derivation. Any other implementation must match the vectors.
+> derivation of that runtime. Any other implementation must match the vectors.
 
 ## External review qualification — 2026-11-02
 

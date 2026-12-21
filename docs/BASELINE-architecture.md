@@ -85,20 +85,14 @@ canary is built, but the absorption itself is unfinished. Legacy upstream ADR-07
 (status *Proposed*) understates this: the dependency and canary are live work; the
 deletion is not done.
 
-### Two-tier native pod mesh
+### Pod storage
 
 > Mesh note: kind 30033 has one constant, `KIND_MESH_SERVICES` (`crates/nostr-bbs-mesh/src/envelope.rs:74`), used for two meanings: the service list (`envelope.rs`) and the mesh anchor broadcast (`transport.rs:278`, `broadcast_kind30033`). Names are unchanged; separate them only by decision.
 
-Pods are served by two tiers (legacy ADR-093, which superseded ADR-089):
-
-- **CF-Workers tier** (`nostr-bbs-pod-worker`) — pods as R2 prefixes; no
-  filesystem, no `tokio::process`, no git. Non-git by design.
-- **agentbox native tier** — the git-capable pod, resolving the git-pods gap that
-  ADR-089 had deferred. (Note 2026-12-20: agentbox is retired and the agent runtime is
-  now Stratum; nothing in this repository builds or deploys this tier, so read it as
-  historical. The pod-worker's storage is as stated for the CF-Workers tier: R2 bucket
-  `nostr-bbs-pods` as `PODS`, KV `POD_META`, and D1 `REPLAY_DB` and `RELAY_DB`, per
-  `crates/nostr-bbs-pod-worker/wrangler.toml`.)
+The kit serves pods from one tier, `nostr-bbs-pod-worker`: R2 bucket `nostr-bbs-pods` (`PODS`), KV `POD_META`, and D1
+`REPLAY_DB` and `RELAY_DB` (`crates/nostr-bbs-pod-worker/wrangler.toml`). It has no filesystem and no git. The self-hosted
+native tier of legacy ADR-093 was removed by ADR-2045: a member's private storage is a Stratum node that the browser
+reaches directly, when `[stratum]` is configured.
 
 ACL is Web Access Control absorbed over `solid_pod_rs::wac`
 (`crates/nostr-bbs-pod-worker/src/acl.rs:1`). The escalation guard
@@ -330,7 +324,7 @@ See the [forum review](../../VisionFlow/docs/estate-review/forum-decisions.md) f
 
 ## Proposed durable governance receipts — ADR-2010
 
-[ADR-2010](adr/ADR-2010-durable-governance-outcome-receipts.md) proposes distinct signed, relay-accepted, projection-committed, consumer-received and applied/rejected states. Current relay OK establishes acceptance only. The complete receipt contract remains proposed; its relay half is deployed and was observed live on a signed journey on 2026-10-02 (a refused projection recorded as `projection-failed`), so its activation is `staged`. Adoption requires agreement with the authority consumer and mutation owner, plus failure/restart evidence; acceptance waits on the owner's first high-tier 31403 reaching `projection-committed` (procedure in ADR-2010). Historical ADR-106 supplies rationale, not proof of this contract.
+[ADR-2010](adr/ADR-2010-durable-governance-outcome-receipts.md) proposes distinct signed, relay-accepted, projection-committed, consumer-received and applied/rejected states. For a 31403, `OK true` means the decision is stored and projected and `OK false` that it is not stored; it says nothing about whether the decision was applied. The complete receipt contract remains proposed; its relay half is deployed and was observed live on a signed journey on 2026-10-02 (a refused projection recorded as `projection-failed`), so its activation is `staged`. Adoption requires agreement with the authority consumer and mutation owner, plus failure/restart evidence; acceptance waits on the owner's first high-tier 31403 reaching `projection-committed` (procedure in ADR-2010). Historical ADR-106 supplies rationale, not proof of this contract.
 
 ## Operator task properties set the escalation boundary — ADR-2011
 

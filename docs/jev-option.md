@@ -18,7 +18,7 @@ Shared adapter: `crates/nostr-bbs-jev` (pure request/response core, injectable t
 
 1. `JEV_ENDPOINT` (+ `JEV_MODEL`, and `JEV_API_KEY_NAME` naming the **secret** that holds the key).
 2. `AGENTBOX_SYSTEM_ONE_ENDPOINT` + `AGENTBOX_SYSTEM_ONE_MODEL` when `AGENTBOX_SYSTEM_ONE_PROXY=1`
-   (agentbox loopback, no Authorization header; only reachable from `wrangler dev` on the same host).
+   (a loopback proxy, no Authorization header; only reachable from `wrangler dev` on the same host; the names are historical).
 3. `https://api.typesafe.ai/v1/systemone`, model `jev-latest`, `Authorization: Bearer` from the
    `TYPESAFE_API_KEY` **secret** (`wrangler secret put TYPESAFE_API_KEY`). Never put the key in
    `[vars]`; it is held in a redacting config type and never logged.
@@ -77,7 +77,7 @@ uses Typesafe Jev (`jev-latest`) and requires a `TYPESAFE_API_KEY` Worker secret
 The auth route now uses Typesafe Jev like the others (needs `TYPESAFE_API_KEY`). To keep it
 private, set `JEV_RATIONALE_CHECK_LOCAL_ONLY=1`; it then returns unavailable until an
 authenticated, Worker-reachable sovereign inference ingress is configured. Cloudflare cannot
-reach agentbox loopback or Docker DNS; no false locality declaration is supplied.
+reach a host's loopback or Docker DNS; no false locality declaration is supplied.
 
 The relay deployment must retain its five-minute cron trigger, otherwise moderation triage never runs.
 

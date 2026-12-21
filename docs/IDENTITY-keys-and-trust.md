@@ -178,10 +178,10 @@ notification previews are scoped the same way. The decision is recorded in ADR-2
 
 ## Invariants (must not silently change)
 
-1. **`derive_subkey` is a byte-for-byte cross-stack contract** with agentbox's JS
-   mirror derivation — the JS-parity known-answer vector (`keys.rs:478-486`) must
-   keep passing; changing the HKDF construction silently forks every derived
-   identity across both stacks.
+1. **`derive_subkey` is a byte-for-byte contract**: the known-answer vector that the Rust
+   suite and an independent Node implementation (`scripts/identity-vector-parity.mjs`) both check must
+   keep passing; changing the HMAC construction silently forks every derived
+   identity.
 2. **`derive_from_prf` and `derive_subkey` are distinct** and must never be
    substituted for one another — different inputs, different security properties.
 3. **`DEVICE_KEYS_ENABLED` enables only on exact `"true"`** and is checked
@@ -245,8 +245,8 @@ relay key whose pubkey is the home identity of every space it homes. The propose
 - **Coherence (decision 10).** For a zone-backed group the home signs 39002 only while the
   projection is coherent with the cohort authority (`["proj", <cohort-rev>]`); on lag or failure
   it stops signing, so a removed cohort member cannot be kept fresh.
-- **One key per role.** The group-signing key is not the VisionClaw node federation key, which
-  agentbox holds (round-2 C5), and VisionClaw holds no group-signing key.
+- **One key per role.** The group-signing key is not the VisionClaw node federation key, whose
+  holder since the agent runtime was retired is not recorded here, and VisionClaw holds no group-signing key.
 - **Bridge read grant (ADR-2030 decision 5).** VisionClaw's bridge key reads private groups under
   a forum-issued grant that is separate from membership: it confers no write, never appears in
   39002, and is revoked by the forum.

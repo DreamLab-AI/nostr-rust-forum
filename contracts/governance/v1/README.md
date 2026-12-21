@@ -161,15 +161,10 @@ A panel's button (a 31400 `actions` entry, for example `acknowledge-alerts`) pub
 
 ## Who consumes it
 
-Consumers that cannot link the Rust crate copy this directory verbatim. The
-agent runtime that used to do so, agentbox (JavaScript, via
-`management-api/lib/governance-contract.js`), is retired, and nothing in the
-committed Stratum code loads this directory yet. Stratum's design documents
-(`docs/design/knowledge-and-history.md` in the Stratum repository) say it will
-consume v1 and pin `patch_digest` and `base_revision` inside the signed 31402
-`fields`; treat that as planned, not built. Rust consumers such as VisionClaw
-(`Cargo.toml` depends on `nostr-bbs-core`) and Stratum's `vault` crate depend on
-`nostr-bbs-core` directly instead and need no copy.
+Rust consumers depend on `nostr-bbs-core` directly and need no copy; VisionClaw's server and its `vault` command line do.
+A consumer that cannot link the crate copies this directory verbatim. None does today: the JavaScript agent runtime that
+did is retired. Stratum's design documents (`docs/design/knowledge-and-history.md` in the Stratum repository) say it will
+consume v1 and pin `patch_digest` and `base_revision` inside the signed 31402 `fields`; treat that as planned, not built.
 
 ## Regenerating
 
