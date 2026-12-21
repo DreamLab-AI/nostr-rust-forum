@@ -656,7 +656,7 @@ pub fn parse_panel_address(raw: &str) -> Option<PanelAddress> {
     // An operator types this address; its hex is lower-cased first, and the
     // result is then read by the one coordinate parser (canonical kind, 64
     // lower-case hex pubkey), like every `a` value the relay acts on.
-    let (head, d) = raw.split_once(':').map(|(k, rest)| (k, rest))?;
+    let (head, d) = raw.split_once(':')?;
     let (pubkey, d) = d.split_once(':')?;
     let normalised = format!("{head}:{}:{d}", pubkey.to_ascii_lowercase());
     let c = crate::coordinate::parse_coordinate(&normalised).ok()?;
