@@ -7,6 +7,28 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Videos and EPUB books can be attached to messages, and a refused file says why**, `nostr-bbs-core`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-pod-worker`. Client half of the pod worker's zone
+  media. No schema change.
+  - In a zone channel or topic the composer takes MP4, WebM and QuickTime video (40 MB, removed after 14 days) and
+    EPUB (20 MB, kept), with progress, cancel and retry. A video plays in place through a short-lived ticket; an EPUB
+    is only ever a download. The file is hashed 2 MiB at a time and streamed, so it is never in memory whole.
+  - The accepted types, limits, name grammar and content checks are one table, `nostr_bbs_core::attachment`, read by
+    the pod worker and the client. The kind is decided by the extension and then by the file's first bytes, never by
+    the browser's MIME type, which is often empty for EPUB.
+  - Picking, pasting and dropping share one check, and every refusal names its rule: type not accepted here, too
+    large (with the limit), contents that do not match the name, several files at once, an upload in progress, a file
+    that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
+  - Videos and EPUB files are refused, with the reason, in end-to-end encrypted zones: an attachment is stored as it
+    is, readable by whoever runs the server. Pictures are still accepted there, now with a note that says so.
+  - An upload cancelled or cut off after its last byte removes the file the server may have stored, so it does not
+    use up the member's storage. Text can no longer be lost by typing while a file uploads.
+
+- **Reactions load without one database query each**, `nostr-bbs-relay-worker`. No schema change, no new index, no
+  change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
+  most four statements per 1000 targets, before the per-event read gate; it used to run one or two for each, in
+  series, whenever the 60-second memo was cold (new `relay_do::reference_lookup`).
+
 - **A moderator's removal stays removed, and the report route says what it did (independent review of
   21 December 2026), `nostr-bbs-relay-worker`, `nostr-bbs-core`, `nostr-bbs-forum-client`. No schema change.**
   - Behaviour change: a 31403 whose decision row records a moderator's removal is refused at ingest, before storage,
