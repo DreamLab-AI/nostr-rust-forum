@@ -225,8 +225,11 @@ nostr-bbs-jev = { path = "crates/nostr-bbs-jev", version = "1.0.0-beta.16" }
 nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.12" }
 nostr-bbs-poker = { path = "crates/nostr-bbs-poker", version = "1.0.0-beta.15" }
 nostr-bbs-client-core = { path = "crates/nostr-bbs-client-core", version = "1.0.0-beta.10" }
-# Private (publish = false): path only, never a crates.io dependency.
-nostr-bbs-sealed-original = { path = "crates/nostr-bbs-sealed-original" }
+# Private (publish = false): never a crates.io dependency. It still carries its
+# own manifest version, like every internal path dependency above, because
+# deny.toml sets `wildcards = "deny"` and a path dependency without a version
+# is a wildcard requirement to cargo-deny.
+nostr-bbs-sealed-original = { path = "crates/nostr-bbs-sealed-original", version = "0.1.0" }
 
 # Image decoders for server-side ASCII rendering (nostr-bbs-ascii `decode`
 # feature, enabled by the preview/pod workers). default-features off so no
