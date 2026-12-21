@@ -14,15 +14,13 @@ use crate::components::mention_autocomplete::{
     NETWORK_SEARCH_MIN_LEN,
 };
 use crate::utils::attachment::{
-    check_attachment, format_size, AttachmentKind, AttachmentRefusal, ACCEPT_IMAGES_ONLY,
-    ACCEPT_ZONE,
+    check_contents, format_size, judge_file, Accepted, AttachmentKind, AttachmentRefusal, Place,
+    MAGIC_HEAD_BYTES, SEALED_PICTURE_NOTE,
 };
-use crate::utils::image_compress::{
-    compress_image_default, generate_thumbnail, is_accepted_image, MAX_FILE_SIZE,
-};
+use crate::utils::image_compress::{compress_image_default, generate_thumbnail};
 use crate::utils::pod_client::{
-    attachment_upload_url, upload_file_xhr, upload_image_with_thumbnail_signer, UploadError,
-    UploadHandle,
+    attachment_upload_url, read_file_head, upload_file_xhr, upload_image_with_thumbnail_signer,
+    UploadError, UploadHandle,
 };
 
 /// The line the composer shows under a staged video.
@@ -41,45 +39,72 @@ struct ImageAttachment {
     size: u64,
 }
 
-/// The message for a picked file that is neither an accepted picture nor a
-/// video or EPUB, or a picture over the composer's size limit: said aloud
-/// where it used to be dropped without a word. What counts as an accepted
-/// picture is unchanged: the browser's MIME type decides (`is_accepted_image`).
-fn picture_refusal(mime_ok: bool, size: u64) -> Option<&'static str> {
-    if !mime_ok {
-        return Some(AttachmentRefusal::WrongType.message());
-    }
-    if size > MAX_FILE_SIZE {
-        return Some("Pictures can be up to 5 MB.");
-    }
-    None
+/// What a paste or a drop carried, as far as attaching goes.
+#[derive(Clone, Debug)]
+pub(crate) enum Incoming<F> {
+    /// No file: leave the event to the browser.
+    Nothing,
+    /// One file to judge.
+    File(F),
+    /// More than one file.
+    Several,
 }
 
-/// The image on a paste event's clipboard, when the paste is an image and
-/// nothing else. Office and Docs copies carry the text AND a rendering of it
-/// as an image, and the text is what was meant, so an image is only taken
-/// when no plain text came with it. `items()` is read first (Safari exposes a
-/// pasted image reliably only there), `files()` as the fallback.
-pub(crate) fn pasted_image(ev: &web_sys::ClipboardEvent) -> Option<web_sys::File> {
-    let dt = ev.clipboard_data()?;
+/// Choose from the files of a paste or drop, given as `(is_image, file)`.
+///
+/// On paste (`has_text` is whether plain text came with it), Office and Docs
+/// copies carry the text AND a rendering of it as an image, and the text is
+/// what was meant, so an image that came with text is not a file to attach.
+/// Any other file is taken even so: copying a file in a file manager also puts
+/// its name on the clipboard as text.
+pub(crate) fn choose_file<F>(files: Vec<(bool, F)>, has_text: bool) -> Incoming<F> {
+    let mut wanted = files
+        .into_iter()
+        .filter(|(is_image, _)| !(has_text && *is_image))
+        .map(|(_, f)| f);
+    match (wanted.next(), wanted.next()) {
+        (None, _) => Incoming::Nothing,
+        (Some(f), None) => Incoming::File(f),
+        (Some(_), Some(_)) => Incoming::Several,
+    }
+}
+
+/// The files a `DataTransfer` holds. `items()` is read first (Safari exposes a
+/// pasted image reliably only there), `files()` as the fallback. A dropped
+/// folder has no `File` behind it and is not listed.
+fn transfer_files(dt: &web_sys::DataTransfer) -> Vec<(bool, web_sys::File)> {
+    let tagged = |f: web_sys::File| (f.type_().starts_with("image/"), f);
+    let items = dt.items();
+    let from_items: Vec<_> = (0..items.length())
+        .filter_map(|i| items.get(i))
+        .filter(|it| it.kind() == "file")
+        .filter_map(|it| it.get_as_file().ok().flatten())
+        .map(tagged)
+        .collect();
+    if !from_items.is_empty() {
+        return from_items;
+    }
+    dt.files()
+        .map(|files| {
+            (0..files.length())
+                .filter_map(|i| files.get(i))
+                .map(tagged)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a paste carried (see [`choose_file`]). Whatever its type, a pasted
+/// file is returned, so the caller can say why it is refused.
+pub(crate) fn pasted_file(ev: &web_sys::ClipboardEvent) -> Incoming<web_sys::File> {
+    let Some(dt) = ev.clipboard_data() else {
+        return Incoming::Nothing;
+    };
     let has_text = dt
         .get_data("text/plain")
         .map(|t| !t.trim().is_empty())
         .unwrap_or(false);
-    if has_text {
-        return None;
-    }
-    let items = dt.items();
-    let from_items = (0..items.length())
-        .filter_map(|i| items.get(i))
-        .filter(|it| it.kind() == "file" && it.type_().starts_with("image/"))
-        .find_map(|it| it.get_as_file().ok().flatten());
-    from_items.or_else(|| {
-        let files = dt.files()?;
-        (0..files.length())
-            .filter_map(|i| files.get(i))
-            .find(|f| f.type_().starts_with("image/"))
-    })
+    choose_file(transfer_files(&dt), has_text)
 }
 
 /// Maximum message length in characters.
@@ -266,15 +291,21 @@ pub(crate) fn MessageInput(
             h.take().abort();
         }
     });
-    // Videos and EPUB files go to zone containers only: DMs and `media/public`
-    // stay image-only.
-    let zone_target = move || {
+    // What may be attached here: everything in a plain zone, pictures only in
+    // an end-to-end encrypted zone and outside zones (see `Place`).
+    let place = Memo::new(move |_| {
         media_target
             .and_then(|t| {
-                t.try_with(|t| matches!(t, crate::utils::restricted_media::MediaTarget::Zone(_)))
+                t.try_with(|t| {
+                    Place::of(
+                        t,
+                        &crate::stores::zones::load_zones(),
+                        crate::zone_crypto::encryption_enabled(),
+                    )
+                })
             })
-            .unwrap_or(false)
-    };
+            .unwrap_or(Place::PicturesOnly)
+    });
     // Auth store captured in the component's reactive scope (Copy) so the send
     // callback can read pubkey/signer without re-entering context.
     let auth = use_auth();
@@ -656,6 +687,16 @@ pub(crate) fn MessageInput(
             if let Some(a) = att {
                 let file = a.file.clone();
                 let kind = a.kind;
+                // Staging refused this already; checked again here so nothing
+                // is ever uploaded in clear to an encrypted zone.
+                if kind.is_some() && place.get_untracked() != Place::Zone {
+                    let refusal = match place.get_untracked() {
+                        Place::SealedZone => AttachmentRefusal::SealedZone,
+                        _ => AttachmentRefusal::NotHere,
+                    };
+                    upload_error.set(Some(refusal.message()));
+                    return;
+                }
                 let pk = match auth.pubkey().get_untracked() {
                     Some(p) if !p.is_empty() => p,
                     _ => {
@@ -681,7 +722,6 @@ pub(crate) fn MessageInput(
                 }
                 upload_error.set(None);
                 uploading.set(true);
-                let base_text = text.clone();
                 if let (Some(kind), Some(container)) = (kind, target.container_path()) {
                     // Video or EPUB: PUT the File as it is, with progress. The
                     // name is stamped now, so a retry after a cancel or a
@@ -714,12 +754,7 @@ pub(crate) fn MessageInput(
                         match result {
                             Ok(url) => {
                                 attachment.try_set(None);
-                                let combined = if base_text.trim().is_empty() {
-                                    url
-                                } else {
-                                    format!("{}\n{}", base_text.trim_end(), url)
-                                };
-                                finalize_send.run(combined);
+                                finalize_send.run(with_link(&content.get_untracked(), &url));
                             }
                             // Cancel keeps the draft and the staged file.
                             Err(UploadError::Cancelled) => {}
@@ -760,12 +795,7 @@ pub(crate) fn MessageInput(
                         Ok((image_url, _thumb_url)) => {
                             uploading.set(false);
                             attachment.set(None);
-                            let combined = if base_text.trim().is_empty() {
-                                image_url
-                            } else {
-                                format!("{}\n{}", base_text.trim_end(), image_url)
-                            };
-                            finalize_send.run(combined);
+                            finalize_send.run(with_link(&content.get_untracked(), &image_url));
                         }
                         Err(e) => {
                             uploading.set(false);
@@ -843,71 +873,120 @@ pub(crate) fn MessageInput(
         }
     };
 
-    // Stage a file as the pending attachment: validated, then uploaded on
-    // send. A picture is previewed through a data URL; a video or EPUB is
-    // staged as it is (`check_attachment`). One path for the file picker and
-    // paste, and a refusal is shown rather than dropped.
-    let stage_image = move |file: web_sys::File| {
-        let fname = file.name();
-        let size = file.size() as u64;
-        match check_attachment(&fname, size, zone_target()) {
-            Some(Err(refusal)) => {
-                upload_error.set(Some(refusal.message().to_string()));
-                return;
-            }
-            Some(Ok(kind)) => {
-                upload_error.set(None);
-                attachment.set(Some(ImageAttachment {
-                    file,
-                    data_url: String::new(),
-                    name: fname,
-                    kind: Some(kind),
-                    size,
-                }));
-                return;
-            }
-            None => {}
-        }
-        if let Some(msg) = picture_refusal(is_accepted_image(&file), size) {
-            upload_error.set(Some(msg.to_string()));
+    let refuse = move |refusal: AttachmentRefusal| {
+        upload_error.try_set(Some(refusal.message()));
+    };
+    // Bumped by every pick, so a slow read never replaces a later choice.
+    let pick = StoredValue::new(0_u32);
+
+    // Stage a file as the pending attachment: judged, then uploaded on send.
+    // One path for the file picker, paste and drag-and-drop, and every refusal
+    // is shown. A picture is previewed through a data URL; a video or EPUB is
+    // staged once its first bytes are what its name says.
+    let stage_file = move |file: web_sys::File| {
+        if uploading.get_untracked() {
+            refuse(AttachmentRefusal::Busy);
             return;
         }
+        let this_pick = pick.get_value().wrapping_add(1);
+        pick.set_value(this_pick);
+        let is_current = move || pick.try_get_value() == Some(this_pick);
+        let fname = file.name();
+        let size = file.size() as u64;
+        let accepted = match judge_file(&fname, &file.type_(), size, place.get_untracked()) {
+            Ok(a) => a,
+            Err(refusal) => {
+                refuse(refusal);
+                return;
+            }
+        };
         upload_error.set(None);
-        let file_clone = file.clone();
-        if let Ok(reader) = web_sys::FileReader::new() {
-            let onload = wasm_bindgen::closure::Closure::wrap(Box::new(move |ev: web_sys::Event| {
-                let r: web_sys::FileReader = ev.target().unwrap().unchecked_into();
-                if let Ok(res) = r.result() {
-                    if let Some(url) = res.as_string() {
-                        // The composer may have gone while the file was read.
-                        attachment.try_set(Some(ImageAttachment {
-                            file: file_clone.clone(),
-                            data_url: url,
-                            name: fname.clone(),
-                            kind: None,
-                            size,
-                        }));
-                    }
+        if let Accepted::File(kind) = accepted {
+            spawn_local(async move {
+                let head = read_file_head(&file, MAGIC_HEAD_BYTES).await;
+                if !is_current() {
+                    return;
                 }
-            })
-                as Box<dyn FnMut(web_sys::Event)>);
-            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-            let _ = reader.read_as_data_url(&file);
-            onload.forget();
+                match head {
+                    Err(message) => {
+                        upload_error.try_set(Some(message));
+                    }
+                    Ok(head) => match check_contents(kind, &head) {
+                        Err(refusal) => refuse(refusal),
+                        Ok(()) => {
+                            attachment.try_set(Some(ImageAttachment {
+                                file,
+                                data_url: String::new(),
+                                name: fname,
+                                kind: Some(kind),
+                                size,
+                            }));
+                        }
+                    },
+                }
+            });
+            return;
+        }
+        let Ok(reader) = web_sys::FileReader::new() else {
+            refuse(AttachmentRefusal::Unreadable);
+            return;
+        };
+        let file_clone = file.clone();
+        let onload = wasm_bindgen::closure::Closure::once_into_js(move |ev: web_sys::Event| {
+            if !is_current() {
+                return;
+            }
+            let data_url = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::FileReader>().ok())
+                .and_then(|r| r.result().ok())
+                .and_then(|v| v.as_string());
+            match data_url {
+                // `try_set`: the composer may have gone while the file was read.
+                Some(data_url) => {
+                    attachment.try_set(Some(ImageAttachment {
+                        file: file_clone,
+                        data_url,
+                        name: fname,
+                        kind: None,
+                        size,
+                    }));
+                }
+                None => refuse(AttachmentRefusal::Unreadable),
+            }
+        });
+        // `loadend` fires after a success and after a failure alike.
+        reader.set_onloadend(Some(onload.unchecked_ref()));
+        if reader.read_as_data_url(&file).is_err() {
+            refuse(AttachmentRefusal::Unreadable);
+        }
+    };
+
+    // Take what a paste or drop carried; `true` when it was a file.
+    let take_incoming = move |incoming: Incoming<web_sys::File>| match incoming {
+        Incoming::Nothing => false,
+        Incoming::File(file) => {
+            stage_file(file);
+            true
+        }
+        Incoming::Several => {
+            refuse(AttachmentRefusal::SeveralFiles);
+            true
         }
     };
 
     let on_image_selected = move |ev: leptos::ev::Event| {
         let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
         if let Some(file) = input.files().and_then(|files| files.get(0)) {
-            stage_image(file);
+            stage_file(file);
         }
         input.set_value("");
     };
 
-    // Paste-to-attach: an image on the clipboard (a screenshot, a copied
-    // picture) becomes the pending attachment. A text paste is left to the
-    // browser, so the default is only cancelled when an image was taken.
+    // Paste-to-attach: a file on the clipboard (a screenshot, a copied
+    // picture, a copied book) becomes the pending attachment, or is refused
+    // aloud. A text paste is left to the browser, so the default is only
+    // cancelled when there was a file.
     let on_paste = move |ev: web_sys::Event| {
         if !has_image_support {
             return;
@@ -917,9 +996,32 @@ pub(crate) fn MessageInput(
         let Some(ev) = ev.dyn_ref::<web_sys::ClipboardEvent>() else {
             return;
         };
-        if let Some(file) = pasted_image(ev) {
+        if take_incoming(pasted_file(ev)) {
             ev.prevent_default();
-            stage_image(file);
+        }
+    };
+
+    // Drag-and-drop onto the composer. Without the `dragover` cancel the
+    // browser opens a dropped file in place of the page. Dragged text is left
+    // to the textarea.
+    let drags_files = |ev: &web_sys::DragEvent| {
+        ev.data_transfer()
+            .is_some_and(|dt| dt.types().includes(&"Files".into(), 0))
+    };
+    let on_dragover = move |ev: web_sys::DragEvent| {
+        if has_image_support && drags_files(&ev) {
+            ev.prevent_default();
+        }
+    };
+    let on_drop = move |ev: web_sys::DragEvent| {
+        if !has_image_support || !drags_files(&ev) {
+            return;
+        }
+        ev.prevent_default();
+        let files = ev.data_transfer().map(|dt| transfer_files(&dt));
+        if !take_incoming(choose_file(files.unwrap_or_default(), false)) {
+            // A folder, or a file the browser would not hand over.
+            refuse(AttachmentRefusal::Unreadable);
         }
     };
 
@@ -931,6 +1033,8 @@ pub(crate) fn MessageInput(
     };
 
     let clear_attachment = move |_| {
+        // A read still in progress must not bring the file back.
+        pick.update_value(|p| *p = p.wrapping_add(1));
         attachment.set(None);
     };
 
@@ -962,7 +1066,7 @@ pub(crate) fn MessageInput(
     };
 
     view! {
-        <div class="glass-card p-3 rounded-2xl relative">
+        <div class="glass-card p-3 rounded-2xl relative" on:dragover=on_dragover on:drop=on_drop>
             // Edit-mode banner with a cancel affordance.
             {is_editing.then(|| view! {
                 <div class="mb-2 flex items-center justify-between gap-2 px-1">
@@ -986,7 +1090,7 @@ pub(crate) fn MessageInput(
 
             // Upload error (self-contained photo upload path).
             {move || upload_error.get().map(|e| view! {
-                <div class="mb-2 px-3 py-2 bg-red-500/10 border border-red-500/30 rounded-lg text-xs text-red-400">
+                <div role="alert" class="mb-2 px-3 py-2 bg-red-500/10 border border-red-500/30 rounded-lg text-xs text-red-400">
                     {e}
                 </div>
             })}
@@ -997,7 +1101,7 @@ pub(crate) fn MessageInput(
                     <input
                         node_ref=file_input_ref
                         type="file"
-                        accept=move || if zone_target() { ACCEPT_ZONE } else { ACCEPT_IMAGES_ONLY }
+                        accept=move || place.get().accept()
                         class="hidden"
                         on:change=on_image_selected
                     />
@@ -1049,6 +1153,9 @@ pub(crate) fn MessageInput(
                                 {match kind {
                                     None => view! {
                                         <p class="text-[10px] text-gray-600">"Will be compressed & uploaded"</p>
+                                        {move || (place.get() == Place::SealedZone).then(|| view! {
+                                            <p class="text-[10px] text-amber-400">{SEALED_PICTURE_NOTE}</p>
+                                        })}
                                     }
                                     .into_any(),
                                     Some(k) => view! {
@@ -1125,6 +1232,9 @@ pub(crate) fn MessageInput(
                         class="w-full bg-transparent text-white placeholder-gray-500 resize-none focus:outline-none focus:ring-1 focus:ring-amber-400 rounded-xl p-3 text-sm leading-relaxed min-h-[44px] max-h-[200px]"
                         placeholder=placeholder
                         prop:value=move || content.get()
+                        // Read-only while a file uploads: the message is sent,
+                        // and the box cleared, when the upload ends.
+                        readonly=move || uploading.get()
                         on:input=move |ev| on_input.run(ev)
                         on:keydown=move |ev| on_keydown.run(ev)
                         on:paste=on_paste
@@ -1226,7 +1336,8 @@ pub(crate) fn MessageInput(
                             <button
                                 class="p-1.5 rounded-lg text-gray-500 hover:text-gray-300 hover:bg-gray-700/50 transition-colors"
                                 on:click=open_file_picker
-                                aria-label="Attach image"
+                                aria-label="Attach a file"
+                                title="Attach a file"
                             >
                                 // Photo glyph (frame + sun + mountain) — the universal
                                 // "insert image" affordance. Replaces the paperclip,
@@ -1298,6 +1409,17 @@ pub(crate) fn MessageInput(
 }
 
 // -- Tests --------------------------------------------------------------------
+
+/// The message to send once its attachment is stored: the text with the link
+/// on a line of its own.
+fn with_link(text: &str, url: &str) -> String {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        url.to_string()
+    } else {
+        format!("{text}\n{url}")
+    }
+}
 
 /// Whether a keydown in the composer should send the message.
 ///
@@ -1469,22 +1591,73 @@ mod tests {
 
 #[cfg(test)]
 mod attach_tests {
-    use super::picture_refusal;
-    use crate::utils::image_compress::MAX_FILE_SIZE;
+    use super::{choose_file, with_link, Incoming};
+
+    fn chosen(files: &[(bool, &'static str)], has_text: bool) -> Result<Option<&'static str>, ()> {
+        match choose_file(files.to_vec(), has_text) {
+            Incoming::Nothing => Ok(None),
+            Incoming::File(f) => Ok(Some(f)),
+            Incoming::Several => Err(()),
+        }
+    }
 
     #[test]
-    fn pictures_are_accepted_exactly_as_before_and_refusals_are_spoken() {
-        // An accepted MIME type within the limit is staged, as it always was.
-        assert_eq!(picture_refusal(true, 1), None);
-        assert_eq!(picture_refusal(true, MAX_FILE_SIZE), None);
-        // A file the old code dropped silently now says why. In particular a
-        // `.png` with an empty MIME type is still refused, not newly staged.
-        assert!(picture_refusal(false, 1)
-            .unwrap()
-            .contains("cannot be attached"));
+    fn any_pasted_file_reaches_the_judge_not_only_pictures() {
+        assert_eq!(chosen(&[(true, "shot.png")], false), Ok(Some("shot.png")));
+        assert_eq!(chosen(&[(false, "b.epub")], false), Ok(Some("b.epub")));
+        assert_eq!(chosen(&[(false, "b.pdf")], false), Ok(Some("b.pdf")));
+        // A file manager puts the file's name on the clipboard as text too.
+        assert_eq!(chosen(&[(false, "b.epub")], true), Ok(Some("b.epub")));
+    }
+
+    #[test]
+    fn a_text_paste_stays_a_text_paste() {
+        assert_eq!(chosen(&[], true), Ok(None));
+        // Office copies carry a picture of the text.
+        assert_eq!(chosen(&[(true, "render.png")], true), Ok(None));
+    }
+
+    #[test]
+    fn several_files_are_refused_not_cut_to_the_first() {
         assert_eq!(
-            picture_refusal(true, MAX_FILE_SIZE + 1),
-            Some("Pictures can be up to 5 MB.")
+            chosen(&[(false, "a.epub"), (true, "b.png")], false),
+            Err(())
         );
+    }
+
+    #[test]
+    fn the_link_goes_on_its_own_line() {
+        assert_eq!(with_link("", "https://u"), "https://u");
+        assert_eq!(with_link(" \n", "https://u"), "https://u");
+        assert_eq!(with_link("Try this \n", "https://u"), "Try this\nhttps://u");
+    }
+
+    /// The composer clears its text when the message goes. The text must be
+    /// read when the upload ENDS, and the box closed to typing until then, or
+    /// what was typed during a long upload is lost.
+    #[test]
+    fn text_typed_during_an_upload_is_not_lost() {
+        let code = include_str!("message_input.rs");
+        let code = &code[..code.find("mod attach_tests").unwrap()];
+        assert_eq!(
+            code.matches("with_link(&content.get_untracked()").count(),
+            2
+        );
+        assert!(code.contains("readonly=move || uploading.get()"));
+    }
+
+    /// Picker, paste and drop all end in the one judged path.
+    #[test]
+    fn every_way_in_is_judged() {
+        let code = include_str!("message_input.rs");
+        let code = &code[..code.find("mod attach_tests").unwrap()];
+        assert_eq!(code.matches("judge_file(&").count(), 1);
+        for handler in [
+            "on:change=on_image_selected",
+            "on:paste=on_paste",
+            "on:drop=on_drop",
+        ] {
+            assert!(code.contains(handler), "{handler}");
+        }
     }
 }

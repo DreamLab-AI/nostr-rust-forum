@@ -1,192 +1,204 @@
-//! Video and EPUB attachments: the canonical types, size caps, object-name
-//! grammar and the 14-day video lifetime, as the pod worker enforces them.
+//! Attachments in the composer: whether a picked, pasted or dropped file may
+//! be attached here, and what to tell the user when it may not.
 //!
 //! Everything here is pure (no DOM, no clock), so it is covered by native
-//! tests. The pod worker (`nostr-bbs-pod-worker` `media_types.rs`) is the
-//! authority: a name this module accepts is one the worker accepts, and the
-//! grammar below is deliberately a line-for-line mirror of its `parse_name`:
+//! tests. The accepted types, size limits, object-name grammar and content
+//! checks are `nostr_bbs_core::attachment`, the table the pod worker enforces.
 //!
-//! `^[0-9]{13}-[0-9a-f]{4}-[A-Za-z0-9._-]{1,48}\.(mp4|m4v|webm|mov|epub)$`
-//!
-//! Only zone containers (`media/zones/<zone>/`) hold these types; DMs and
-//! `media/public/` stay image-only.
+//! Only zone containers (`media/zones/<zone>/`) hold videos and EPUB files;
+//! DMs and `media/public/` stay picture-only, and so do end-to-end encrypted
+//! zones (see [`Place::SealedZone`]).
 
-use crate::utils::restricted_media::{is_restricted_media_url_for, is_valid_zone_segment};
+use crate::stores::zones::Zone;
+use crate::utils::restricted_media::{
+    is_restricted_media_url_for, is_valid_zone_segment, MediaTarget,
+};
 
-/// Largest video accepted: 40 MiB.
-pub const VIDEO_MAX_BYTES: u64 = 40 * 1024 * 1024;
-
-/// Largest EPUB accepted: 20 MiB.
-pub const EPUB_MAX_BYTES: u64 = 20 * 1024 * 1024;
+pub use nostr_bbs_core::attachment::{
+    kind_for_name as kind_for_filename, magic_matches, parse_name, Kind as AttachmentKind,
+    NameParts, Video as VideoType, COMPOSER_PICTURE_TYPES, EPUB_MAX_BYTES, MAGIC_HEAD_BYTES, MIB,
+    PICTURE_MAX_BYTES, VIDEO_LIFETIME_SECS, VIDEO_MAX_BYTES,
+};
 
 /// A video is removed this long after the time in its name: 14 days.
-pub const VIDEO_LIFETIME_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+pub const VIDEO_LIFETIME_MS: u64 = VIDEO_LIFETIME_SECS * 1000;
 
 /// The `accept` list of the composer's file picker for a zone target.
 pub const ACCEPT_ZONE: &str = "image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov,application/epub+zip,.epub";
 
-/// The `accept` list for a target that stays image-only (`media/public`).
+/// The `accept` list for a target that takes pictures only.
 pub const ACCEPT_IMAGES_ONLY: &str = "image/jpeg,image/png,image/webp,image/gif";
 
-/// A video container the pod accepts.
+/// What a place takes as an attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoType {
-    /// `.mp4` and `.m4v`: `video/mp4`.
-    Mp4,
-    /// `.webm`: `video/webm`.
-    WebM,
-    /// `.mov`: `video/quicktime`.
-    QuickTime,
+pub enum Place {
+    /// A zone whose messages are not end-to-end encrypted: pictures, videos
+    /// and EPUB files.
+    Zone,
+    /// An end-to-end encrypted zone (ADR-2016): pictures only. An attached
+    /// file is stored as it is on the author's pod, readable by zone members
+    /// and by whoever runs the server; the zone promises that the server
+    /// cannot read what is posted. Nothing encrypts a file to the zone key
+    /// yet, so videos and books are refused here, with the reason.
+    SealedZone,
+    /// DMs, deployments without zones, sections in no zone: pictures only.
+    PicturesOnly,
 }
 
-/// An attachment kind beyond raster images.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttachmentKind {
-    /// A video file.
-    Video(VideoType),
-    /// An EPUB book.
-    Epub,
-}
-
-impl AttachmentKind {
-    /// The one `Content-Type` the pod accepts and serves for this kind.
-    pub fn canonical_type(self) -> &'static str {
-        match self {
-            Self::Video(VideoType::Mp4) => "video/mp4",
-            Self::Video(VideoType::WebM) => "video/webm",
-            Self::Video(VideoType::QuickTime) => "video/quicktime",
-            Self::Epub => "application/epub+zip",
+impl Place {
+    /// The place a composer posts to: its media target, the configured zones
+    /// and the deployment's encryption gate. A zone id the configuration does
+    /// not name counts as encrypted while the gate is on.
+    pub fn of(target: &MediaTarget, zones: &[Zone], encryption_on: bool) -> Self {
+        let MediaTarget::Zone(id) = target else {
+            return Self::PicturesOnly;
+        };
+        let flag = zones.iter().find(|z| z.id == *id).map(|z| z.encrypted);
+        if encryption_on && flag.unwrap_or(true) {
+            Self::SealedZone
+        } else {
+            Self::Zone
         }
     }
 
-    /// Size cap in bytes.
-    pub fn max_bytes(self) -> u64 {
+    /// The `accept` list of the file picker. An encrypted zone's picker still
+    /// lists videos and books: greying them out would hide the reason that
+    /// choosing one shows.
+    pub fn accept(self) -> &'static str {
         match self {
-            Self::Video(_) => VIDEO_MAX_BYTES,
-            Self::Epub => EPUB_MAX_BYTES,
-        }
-    }
-
-    /// Object-name stem used when a file name leaves nothing usable.
-    pub fn default_stem(self) -> &'static str {
-        match self {
-            Self::Video(_) => "video",
-            Self::Epub => "book",
-        }
-    }
-
-    /// Whether this is a video.
-    pub fn is_video(self) -> bool {
-        matches!(self, Self::Video(_))
-    }
-
-    /// The message shown when a file of this kind is over its cap.
-    pub fn too_large_message(self) -> &'static str {
-        match self {
-            Self::Video(_) => "Videos can be up to 40 MB.",
-            Self::Epub => "EPUB files can be up to 20 MB.",
+            Self::Zone | Self::SealedZone => ACCEPT_ZONE,
+            Self::PicturesOnly => ACCEPT_IMAGES_ONLY,
         }
     }
 }
 
-/// The kind named by the extension of `name` (case-insensitive), if any.
-///
-/// The extension decides, not the browser's MIME type: browsers report `.m4v`
-/// as `video/x-m4v` and `.epub` often as empty.
-pub fn kind_for_filename(name: &str) -> Option<AttachmentKind> {
-    let (_, ext) = name.rsplit_once('.')?;
-    match ext.to_ascii_lowercase().as_str() {
-        "mp4" | "m4v" => Some(AttachmentKind::Video(VideoType::Mp4)),
-        "webm" => Some(AttachmentKind::Video(VideoType::WebM)),
-        "mov" => Some(AttachmentKind::Video(VideoType::QuickTime)),
-        "epub" => Some(AttachmentKind::Epub),
-        _ => None,
-    }
+/// The line shown with a picture staged in an encrypted zone.
+pub const SEALED_PICTURE_NOTE: &str =
+    "Not end-to-end encrypted: zone members and the server can see this picture.";
+
+/// The limit of `kind` as the user reads it ("Videos can be up to 40 MB.").
+pub fn too_large_message(kind: AttachmentKind) -> String {
+    let what = if kind.is_video() {
+        "Videos"
+    } else {
+        "EPUB files"
+    };
+    format!("{what} can be up to {} MB.", kind.max_bytes() / MIB)
 }
 
-/// Why a picked file cannot be attached.
+/// Why a file cannot be attached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentRefusal {
-    /// Neither an accepted image, video nor EPUB.
-    WrongType,
-    /// Over the kind's cap.
+    /// Not a type this place takes.
+    WrongType(Place),
+    /// A video or EPUB over its limit.
     TooLarge(AttachmentKind),
-    /// A video or EPUB picked for a target that stays image-only.
+    /// A picture over the composer's limit.
+    PictureTooLarge,
+    /// A video or EPUB in a place that takes pictures only.
     NotHere,
+    /// A video or EPUB in an end-to-end encrypted zone.
+    SealedZone,
+    /// The contents are not what the extension says.
+    ContentMismatch(AttachmentKind),
+    /// More than one file at once.
+    SeveralFiles,
+    /// An upload is running; the staged file cannot be replaced under it.
+    Busy,
+    /// The browser could not read the file.
+    Unreadable,
 }
 
 impl AttachmentRefusal {
-    /// The visible message for this refusal.
-    pub fn message(self) -> &'static str {
+    /// The visible message for this refusal: it names the rule, and the limit
+    /// where there is one.
+    pub fn message(self) -> String {
         match self {
-            Self::WrongType => {
-                "That file type cannot be attached. Use a picture, an MP4, WebM or MOV video, or an EPUB."
+            Self::WrongType(Place::Zone) => "That file type cannot be attached. Use a picture \
+                 (JPEG, PNG, WebP or GIF), a video (.mp4, .m4v, .webm or .mov) or a book (.epub)."
+                .into(),
+            Self::WrongType(_) => "That file type cannot be attached here. Use a picture \
+                 (JPEG, PNG, WebP or GIF)."
+                .into(),
+            Self::TooLarge(kind) => too_large_message(kind),
+            Self::PictureTooLarge => {
+                format!("Pictures can be up to {} MB.", PICTURE_MAX_BYTES / MIB)
             }
-            Self::TooLarge(kind) => kind.too_large_message(),
-            Self::NotHere => "Videos and EPUB files can only be attached in zone channels.",
+            Self::NotHere => "Videos and EPUB files can only be attached in zone channels.".into(),
+            Self::SealedZone => "Videos and EPUB files cannot be attached in this zone. Its \
+                 messages are end-to-end encrypted, but an attached file would be stored \
+                 unencrypted on the server."
+                .into(),
+            Self::ContentMismatch(kind) if kind.is_video() => {
+                "That file's contents do not match its name, so it cannot be attached as a video."
+                    .into()
+            }
+            Self::ContentMismatch(_) => "That file is named .epub but is not a standard EPUB \
+                 inside. Export it again from your e-book software and retry."
+                .into(),
+            Self::SeveralFiles => "Attach one file at a time.".into(),
+            Self::Busy => "Wait for the current upload to finish, or cancel it first.".into(),
+            Self::Unreadable => "Could not read that file. Please choose it again.".into(),
         }
     }
 }
 
-/// Decide whether a picked file may be attached as a video or EPUB.
+/// What an accepted file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accepted {
+    /// A picture: re-encoded by the composer before upload.
+    Picture,
+    /// A video or EPUB: uploaded as it is, once [`check_contents`] has seen
+    /// its first bytes.
+    File(AttachmentKind),
+}
+
+/// Judge a file by its name, browser media type and size. The one decision
+/// for the picker, paste and drag-and-drop.
 ///
-/// `None` means "not a video or EPUB" (the image path judges it); `Some(Ok)`
-/// is an accepted attachment; `Some(Err)` is a refusal to show the user.
-/// `zone_target` is whether the composer's target is a zone container.
-pub fn check_attachment(
+/// The extension decides what a video or EPUB is; `mime` decides pictures
+/// only, because browsers report `.epub` as anything from the right type to
+/// nothing at all.
+///
+/// # Errors
+///
+/// The refusal to show the user.
+pub fn judge_file(
     name: &str,
+    mime: &str,
     size: u64,
-    zone_target: bool,
-) -> Option<Result<AttachmentKind, AttachmentRefusal>> {
-    let kind = kind_for_filename(name)?;
-    if !zone_target {
-        return Some(Err(AttachmentRefusal::NotHere));
+    place: Place,
+) -> Result<Accepted, AttachmentRefusal> {
+    if let Some(kind) = kind_for_filename(name) {
+        return match place {
+            Place::PicturesOnly => Err(AttachmentRefusal::NotHere),
+            Place::SealedZone => Err(AttachmentRefusal::SealedZone),
+            Place::Zone if size > kind.max_bytes() => Err(AttachmentRefusal::TooLarge(kind)),
+            Place::Zone if size < kind.min_bytes() => Err(AttachmentRefusal::ContentMismatch(kind)),
+            Place::Zone => Ok(Accepted::File(kind)),
+        };
     }
-    if size > kind.max_bytes() {
-        return Some(Err(AttachmentRefusal::TooLarge(kind)));
+    if !COMPOSER_PICTURE_TYPES.contains(&mime) {
+        return Err(AttachmentRefusal::WrongType(place));
     }
-    Some(Ok(kind))
+    if size > PICTURE_MAX_BYTES {
+        return Err(AttachmentRefusal::PictureTooLarge);
+    }
+    Ok(Accepted::Picture)
 }
 
-/// The parts of a well-formed video or EPUB object name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NameParts {
-    /// Upload time in milliseconds since the epoch.
-    pub ms: u64,
-    /// The kind its extension names.
-    pub kind: AttachmentKind,
-    /// The stem between the nonce and the extension.
-    pub stem: String,
-}
-
-/// Parse an object name against the grammar in the module docs (the extension
-/// must be lower-case, exactly as the worker requires).
-pub fn parse_name(name: &str) -> Option<NameParts> {
-    let (rest, ext) = name.rsplit_once('.')?;
-    if !matches!(ext, "mp4" | "m4v" | "webm" | "mov" | "epub") {
-        return None;
+/// Check the first [`MAGIC_HEAD_BYTES`] of a video or EPUB, exactly as the pod
+/// worker will, before offering to upload it.
+///
+/// # Errors
+///
+/// [`AttachmentRefusal::ContentMismatch`].
+pub fn check_contents(kind: AttachmentKind, head: &[u8]) -> Result<(), AttachmentRefusal> {
+    if magic_matches(kind, head) {
+        Ok(())
+    } else {
+        Err(AttachmentRefusal::ContentMismatch(kind))
     }
-    let kind = kind_for_filename(name)?;
-    let (ms, rest) = rest.split_at_checked(13)?;
-    let rest = rest.strip_prefix('-')?;
-    let (nonce, rest) = rest.split_at_checked(4)?;
-    let stem = rest.strip_prefix('-')?;
-    let ms_ok = ms.bytes().all(|c| c.is_ascii_digit());
-    let nonce_ok = nonce
-        .bytes()
-        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    let stem_ok = (1..=48).contains(&stem.len())
-        && stem
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
-    if !(ms_ok && nonce_ok && stem_ok) {
-        return None;
-    }
-    Some(NameParts {
-        ms: ms.parse().ok()?,
-        kind,
-        stem: stem.to_string(),
-    })
 }
 
 /// The object name of a zone object URL on THIS deployment's pod
@@ -254,12 +266,14 @@ pub fn video_life_for(url: &str, pod_base: &str, now_ms: u64) -> VideoLife {
 /// underscores become spaces, runs of spaces collapse. Falls back to the whole
 /// file name when the name does not parse.
 pub fn epub_title(file_name: &str) -> String {
-    let stem = parse_name(file_name).map(|p| p.stem).unwrap_or_else(|| {
-        file_name
-            .rsplit_once('.')
-            .map(|(s, _)| s.to_string())
-            .unwrap_or_else(|| file_name.to_string())
-    });
+    let stem = parse_name(file_name)
+        .map(|p| p.stem.to_string())
+        .unwrap_or_else(|| {
+            file_name
+                .rsplit_once('.')
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_else(|| file_name.to_string())
+        });
     let spaced: String = stem
         .chars()
         .map(|c| if c == '-' || c == '_' { ' ' } else { c })
@@ -333,80 +347,119 @@ mod tests {
         }
     }
 
-    #[test]
-    fn caps_and_default_stems_per_kind() {
-        let v = kind_for_filename("a.mp4").unwrap();
-        let e = kind_for_filename("a.epub").unwrap();
-        assert_eq!(v.max_bytes(), 41_943_040);
-        assert_eq!(e.max_bytes(), 20_971_520);
-        assert_eq!(v.default_stem(), "video");
-        assert_eq!(e.default_stem(), "book");
-        assert_eq!(VIDEO_LIFETIME_MS, 1_209_600_000);
+    /// The refusal message, or `None` when accepted.
+    fn said(name: &str, mime: &str, size: u64, place: Place) -> Option<String> {
+        judge_file(name, mime, size, place)
+            .err()
+            .map(AttachmentRefusal::message)
     }
 
     #[test]
-    fn checks_give_visible_messages() {
-        assert_eq!(check_attachment("a.png", 10, true), None);
-        assert_eq!(check_attachment("a.txt", 10, true), None);
-        assert_eq!(
-            check_attachment("a.mp4", VIDEO_MAX_BYTES, true),
-            Some(Ok(kind_for_filename("a.mp4").unwrap()))
-        );
-        let over = check_attachment("a.mov", VIDEO_MAX_BYTES + 1, true)
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(over.message(), "Videos can be up to 40 MB.");
-        let over = check_attachment("a.epub", EPUB_MAX_BYTES + 1, true)
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(over.message(), "EPUB files can be up to 20 MB.");
-        // A target that stays image-only refuses both kinds.
-        assert_eq!(
-            check_attachment("a.mp4", 1, false),
-            Some(Err(AttachmentRefusal::NotHere))
-        );
-        assert_eq!(
-            check_attachment("a.epub", 1, false),
-            Some(Err(AttachmentRefusal::NotHere))
-        );
-    }
-
-    #[test]
-    fn names_parse_exactly_as_the_worker_does() {
-        let ok = parse_name("1700000000000-00af-my-clip.mp4").unwrap();
-        assert_eq!(ok.ms, 1_700_000_000_000);
-        assert_eq!(ok.stem, "my-clip");
-        assert!(ok.kind.is_video());
-        assert_eq!(
-            parse_name("1700000000000-00af-b.epub").unwrap().kind,
-            AttachmentKind::Epub
-        );
-        assert!(parse_name("1700000000000-00af-a.b_c-d.mov").is_some());
-        for bad in [
-            "1700000000000-00af-x.MP4",   // upper-case extension
-            "170000000000-00af-x.mp4",    // 12-digit stamp
-            "17000000000000-00af-x.mp4",  // 14-digit stamp
-            "1700000000000-00AF-x.mp4",   // upper-case nonce
-            "1700000000000-00ag-x.mp4",   // not hex
-            "1700000000000-00a-x.mp4",    // short nonce
-            "1700000000000-00af-.mp4",    // empty stem
-            "1700000000000-00af-x y.mp4", // space in stem
-            "1700000000000-00af-x.png",   // not a video or book
-            "1700000000000_00af_x.mp4",   // wrong separators
-            "x.mp4",
+    fn an_epub_is_taken_whatever_the_browser_calls_it() {
+        for mime in [
+            "application/epub+zip",
+            "application/octet-stream",
             "",
+            "application/zip",
         ] {
-            assert_eq!(parse_name(bad), None, "{bad}");
+            assert_eq!(
+                judge_file("Book.EPUB", mime, 1000, Place::Zone),
+                Ok(Accepted::File(AttachmentKind::Epub)),
+                "{mime:?}"
+            );
         }
-        let stem48 = "a".repeat(48);
-        assert!(parse_name(&format!("1700000000000-00af-{stem48}.mp4")).is_some());
+    }
+
+    #[test]
+    fn every_refusal_names_its_rule() {
+        let z = Place::Zone;
         assert_eq!(
-            parse_name(&format!("1700000000000-00af-{}.mp4", "a".repeat(49))),
-            None
+            said("a.mov", "", VIDEO_MAX_BYTES + 1, z).unwrap(),
+            "Videos can be up to 40 MB."
         );
-        // Multi-byte input must not panic the fixed-width splits.
-        assert_eq!(parse_name("ééééééééééééé-00af-x.mp4"), None);
-        assert_eq!(parse_name("é.mp4"), None);
+        assert!(judge_file("a.mov", "", VIDEO_MAX_BYTES, z).is_ok());
+        assert_eq!(
+            said("a.epub", "", EPUB_MAX_BYTES + 1, z).unwrap(),
+            "EPUB files can be up to 20 MB."
+        );
+        assert!(judge_file("a.epub", "", EPUB_MAX_BYTES, z).is_ok());
+        for place in [Place::Zone, Place::SealedZone, Place::PicturesOnly] {
+            assert_eq!(
+                said("a.png", "image/png", PICTURE_MAX_BYTES + 1, place).unwrap(),
+                "Pictures can be up to 5 MB."
+            );
+            assert_eq!(
+                judge_file("a.png", "image/png", PICTURE_MAX_BYTES, place),
+                Ok(Accepted::Picture)
+            );
+            for (name, mime) in [
+                ("notes.pdf", "application/pdf"),
+                ("a.svg", "image/svg+xml"),
+                ("page.html", "text/html"),
+                ("a.epub.zip", "application/zip"),
+                ("blob", ""),
+            ] {
+                let m = said(name, mime, 10, place).unwrap();
+                assert!(m.contains("cannot be attached"), "{m}");
+                // Only a place that takes them offers videos and books.
+                assert_eq!(m.contains(".epub"), place == Place::Zone, "{m}");
+            }
+        }
+        for name in ["a.mp4", "a.epub"] {
+            assert_eq!(
+                said(name, "", 5000, Place::PicturesOnly).unwrap(),
+                "Videos and EPUB files can only be attached in zone channels."
+            );
+        }
+        assert!(AttachmentRefusal::SeveralFiles
+            .message()
+            .contains("one file"));
+    }
+
+    #[test]
+    fn an_encrypted_zone_refuses_files_stored_in_clear_and_says_why() {
+        for name in ["a.mp4", "a.epub"] {
+            let m = said(name, "", 5000, Place::SealedZone).unwrap();
+            assert!(m.contains("end-to-end encrypted"), "{m}");
+            assert!(m.contains("unencrypted on the server"), "{m}");
+        }
+        // The picker must let one be chosen, or the reason is never seen.
+        assert!(Place::SealedZone.accept().contains(".epub"));
+    }
+
+    #[test]
+    fn the_place_follows_the_zone_flag_and_the_deployment_gate() {
+        let zone = |id: &str, encrypted: bool| -> Zone {
+            serde_json::from_value(serde_json::json!({ "id": id, "encrypted": encrypted })).unwrap()
+        };
+        let zones = [zone("zone1", false), zone("zone2", true)];
+        let at = |id: &str, on: bool| Place::of(&MediaTarget::Zone(id.into()), &zones, on);
+        assert_eq!(at("zone1", true), Place::Zone);
+        assert_eq!(at("zone2", true), Place::SealedZone);
+        assert_eq!(at("zone2", false), Place::Zone);
+        assert_eq!(at("zone9", true), Place::SealedZone);
+        for t in [MediaTarget::Public, MediaTarget::Unzoned] {
+            assert_eq!(Place::of(&t, &zones, true), Place::PicturesOnly);
+        }
+    }
+
+    #[test]
+    fn contents_must_be_what_the_name_says() {
+        let zip = b"PK\x03\x04 a renamed archive, long enough to be read as a first entry";
+        let e = check_contents(AttachmentKind::Epub, zip).unwrap_err();
+        assert!(
+            e.message().contains("not a standard EPUB"),
+            "{}",
+            e.message()
+        );
+        let mp4 = kind_for_filename("a.mp4").unwrap();
+        assert!(check_contents(mp4, b"\0\0\0\x18ftypisom").is_ok());
+        assert!(check_contents(mp4, b"<html><script>").is_err());
+        // Smaller than the worker's floor: refused before any upload.
+        assert_eq!(
+            judge_file("a.mp4", "video/mp4", 1023, Place::Zone),
+            Err(AttachmentRefusal::ContentMismatch(mp4))
+        );
     }
 
     #[test]
@@ -494,5 +547,8 @@ mod tests {
         assert!(ACCEPT_ZONE.contains(".m4v"));
         assert!(!ACCEPT_IMAGES_ONLY.contains("video"));
         assert!(!ACCEPT_IMAGES_ONLY.contains("epub"));
+        for t in COMPOSER_PICTURE_TYPES {
+            assert!(ACCEPT_ZONE.contains(t) && ACCEPT_IMAGES_ONLY.contains(t));
+        }
     }
 }

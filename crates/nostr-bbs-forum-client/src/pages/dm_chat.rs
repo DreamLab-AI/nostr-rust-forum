@@ -187,7 +187,11 @@ pub fn DmChatPage() -> impl IntoView {
         let Some(cev) = ev.dyn_ref::<web_sys::ClipboardEvent>() else {
             return;
         };
-        let Some(file) = crate::components::message_input::pasted_image(cev) else {
+        // Any file is staged: the panel says why it cannot take one that is
+        // not a picture.
+        let crate::components::message_input::Incoming::File(file) =
+            crate::components::message_input::pasted_file(cev)
+        else {
             return;
         };
         ev.prevent_default();

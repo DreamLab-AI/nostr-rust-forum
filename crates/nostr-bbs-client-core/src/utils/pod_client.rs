@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Blob;
 
-use crate::utils::attachment::AttachmentKind;
+use crate::utils::attachment::{too_large_message, AttachmentKind, AttachmentRefusal};
 use crate::utils::restricted_media::MediaTarget;
 
 /// Default pod API URL (overridden by VITE_POD_API_URL at compile time).
@@ -269,7 +269,7 @@ pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> St
         .and_then(|v| v.get("reason").and_then(|r| r.as_str().map(str::to_owned)));
     let what = if kind.is_video() { "video" } else { "EPUB" };
     match (status, reason.as_deref()) {
-        (413, Some("too_large")) => kind.too_large_message().to_string(),
+        (413, Some("too_large")) => too_large_message(kind),
         (413, _) => "Your storage is full.".to_string(),
         (415, Some("media_type_disabled")) => {
             "Video and EPUB uploads are switched off for now.".to_string()
@@ -277,9 +277,15 @@ pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> St
         (415, Some("zone_only")) => {
             "Videos and EPUB files can only be attached in zone channels.".to_string()
         }
-        (415, _) => format!("That file does not look like a valid {what}."),
+        (415, Some("content_mismatch")) => AttachmentRefusal::ContentMismatch(kind).message(),
+        (415, _) => format!("The server did not accept that file as a valid {what}."),
         (400, Some("bad_object_name")) => {
             "The upload was refused. Check that your device clock is correct and try again."
+                .to_string()
+        }
+        (409, Some("upload_cancelled")) => "The upload was cancelled.".to_string(),
+        (401, Some(r)) if r.to_ascii_lowercase().contains("expired") => {
+            "The upload took too long, or your device clock is wrong. Check both and try again."
                 .to_string()
         }
         (401, _) => "Sign-in expired, or your device clock is wrong. Sign in again.".to_string(),
@@ -309,6 +315,9 @@ pub struct UploadHandle {
 
 struct UploadState {
     cancelled: std::cell::Cell<bool>,
+    /// Every byte of the running attempt has left the browser, so the server
+    /// may store the file even though no answer is read.
+    all_sent: std::cell::Cell<bool>,
     xhr: std::cell::RefCell<Option<web_sys::XmlHttpRequest>>,
 }
 
@@ -325,28 +334,62 @@ impl UploadHandle {
     }
 }
 
-/// SHA-256 of a file as lower-case hex, computed by the browser
-/// (`crypto.subtle.digest`) so the file's bytes stay in the JS heap and never
-/// enter wasm memory.
-pub async fn sha256_file_hex(file: &Blob) -> Result<String, String> {
-    let read_err = |e: wasm_bindgen::JsValue| {
+/// How much of a file is held in memory at once while it is hashed: 2 MiB.
+const HASH_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The `[start, end)` byte ranges a file of `size` bytes is read in.
+fn chunk_ranges(size: u64, chunk: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..size.div_ceil(chunk)).map(move |i| (i * chunk, ((i + 1) * chunk).min(size)))
+}
+
+/// Read `[start, end)` of a file into `buf` (resized to fit).
+async fn read_range(file: &Blob, start: u64, end: u64, buf: &mut Vec<u8>) -> Result<(), String> {
+    let failed = |e: wasm_bindgen::JsValue| {
         web_sys::console::error_1(&e);
-        "Could not read the selected file. Please choose it again.".to_string()
+        AttachmentRefusal::Unreadable.message()
     };
-    let buffer = JsFuture::from(file.array_buffer())
-        .await
-        .map_err(read_err)?;
-    let subtle = web_sys::window()
-        .ok_or("No window")?
-        .crypto()
-        .map_err(|e| format!("{e:?}"))?
-        .subtle();
-    let promise = subtle
-        .digest_with_str_and_buffer_source("SHA-256", buffer.unchecked_ref::<js_sys::Object>())
-        .map_err(|e| format!("{e:?}"))?;
-    let digest = JsFuture::from(promise).await.map_err(read_err)?;
-    let bytes = js_sys::Uint8Array::new(&digest).to_vec();
-    Ok(hex::encode(bytes))
+    let part = file
+        .slice_with_f64_and_f64(start as f64, end as f64)
+        .map_err(failed)?;
+    let bytes =
+        js_sys::Uint8Array::new(&JsFuture::from(part.array_buffer()).await.map_err(failed)?);
+    buf.resize(bytes.length() as usize, 0);
+    bytes.copy_to(buf);
+    Ok(())
+}
+
+/// The first `len` bytes of a file (all of it when it is shorter).
+///
+/// # Errors
+///
+/// A message fit to show the user when the browser cannot read the file.
+pub async fn read_file_head(file: &Blob, len: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    read_range(file, 0, (len as u64).min(file.size() as u64), &mut buf).await?;
+    Ok(buf)
+}
+
+/// SHA-256 of a file as lower-case hex, read [`HASH_CHUNK_BYTES`] at a time so
+/// a 40 MiB video is never in memory whole (`crypto.subtle.digest` needs all of
+/// it in one buffer). `None` when `cancelled` turned true part-way.
+async fn sha256_file_hex(
+    file: &Blob,
+    cancelled: &std::cell::Cell<bool>,
+) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buf = Vec::new();
+    for (start, end) in chunk_ranges(file.size() as u64, HASH_CHUNK_BYTES) {
+        if cancelled.get() {
+            return Ok(None);
+        }
+        read_range(file, start, end, &mut buf).await?;
+        if buf.len() as u64 != end - start {
+            return Err(AttachmentRefusal::Unreadable.message());
+        }
+        hasher.update(&buf);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
 }
 
 /// Event handlers kept alive while an XHR is in flight.
@@ -433,8 +476,10 @@ async fn xhr_attempt(
         keep.borrow_mut().extend([on_load, on_error, on_abort]);
         if let Ok(upload) = xhr.upload() {
             let on_progress = on_progress.clone();
+            let state = state.clone();
             let cb = Closure::wrap(Box::new(move |ev: web_sys::ProgressEvent| {
                 if ev.length_computable() {
+                    state.all_sent.set(ev.loaded() >= ev.total());
                     on_progress(ev.loaded(), ev.total());
                 }
             }) as Box<dyn FnMut(web_sys::ProgressEvent)>);
@@ -443,6 +488,7 @@ async fn xhr_attempt(
         }
     });
 
+    state.all_sent.set(false);
     *state.xhr.borrow_mut() = Some(xhr.clone());
     // `abort()` between the cancelled-check in the caller and here would find
     // no request to stop: check once more now that it is registered.
@@ -480,9 +526,9 @@ async fn xhr_attempt(
 /// future does nothing until polled. `on_progress(loaded, total)` is called
 /// with byte counts while the body is sent.
 ///
-/// The payload hash is the file's SHA-256 from `crypto.subtle.digest`
-/// ([`sha256_file_hex`]) and the body is the `File` itself, so a 40 MiB video
-/// is never copied into wasm memory. The token is signed after the hash and
+/// The payload hash is computed 2 MiB at a time and the body is the `File`
+/// itself, which the browser streams from disk, so a 40 MiB video is never in
+/// memory whole. The token is signed after the hash and
 /// immediately before the request; a retry (one, after a 503) signs a fresh
 /// token, because the worker's replay guard refuses a repeated one.
 ///
@@ -501,6 +547,7 @@ pub fn upload_file_xhr(
 ) {
     let state = std::rc::Rc::new(UploadState {
         cancelled: std::cell::Cell::new(false),
+        all_sent: std::cell::Cell::new(false),
         xhr: std::cell::RefCell::new(None),
     });
     let handle = UploadHandle {
@@ -512,7 +559,12 @@ pub fn upload_file_xhr(
     let on_progress: std::rc::Rc<dyn Fn(f64, f64)> = std::rc::Rc::new(on_progress);
     let fut = async move {
         let failed = |m: String| UploadError::Failed(m);
-        let hash = sha256_file_hex(&file).await.map_err(failed)?;
+        let Some(hash) = sha256_file_hex(&file, &state.cancelled)
+            .await
+            .map_err(failed)?
+        else {
+            return Err(UploadError::Cancelled);
+        };
         let mut attempt = 0;
         loop {
             if state.cancelled.get() {
@@ -542,6 +594,19 @@ pub fn upload_file_xhr(
                 web_sys::console::error_1(&e.clone().into());
                 failed("Could not start the upload.".to_string())
             })?;
+            // The answer was not read but the whole file was sent: the server
+            // may have stored it, under a name no post will ever link, and it
+            // would hold the owner's quota. Remove it if it is there.
+            if state.all_sent.get() && matches!(end, AttemptEnd::Aborted | AttemptEnd::Network) {
+                let (url, signer) = (url.clone(), signer.clone());
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = crate::utils::restricted_media::delete_restricted_object(
+                        &url,
+                        signer.as_ref(),
+                    )
+                    .await;
+                });
+            }
             match end {
                 AttemptEnd::Aborted => return Err(UploadError::Cancelled),
                 AttemptEnd::Network => {
@@ -798,6 +863,47 @@ mod object_name_tests {
         assert_eq!(retry_delay_secs(Some("999")), 10);
         assert_eq!(retry_delay_secs(Some("0")), 2);
         assert_eq!(retry_delay_secs(Some("soon")), 2);
+    }
+
+    #[test]
+    fn a_refused_file_says_what_was_wrong_with_it() {
+        use super::upload_error_message;
+        use crate::utils::attachment::kind_for_filename;
+        let book = kind_for_filename("a.epub").unwrap();
+        // The server's content check reads the same as the composer's own.
+        assert!(
+            upload_error_message(415, r#"{"reason":"content_mismatch"}"#, book)
+                .contains("not a standard EPUB")
+        );
+        assert_eq!(
+            upload_error_message(409, r#"{"reason":"upload_cancelled"}"#, book),
+            "The upload was cancelled."
+        );
+        assert!(
+            upload_error_message(401, r#"{"reason":"timestamp expired"}"#, book)
+                .contains("too long")
+        );
+        assert!(upload_error_message(401, "", book).contains("Sign in again"));
+    }
+
+    #[test]
+    fn a_file_is_hashed_in_chunks_that_cover_it_exactly() {
+        use super::chunk_ranges;
+        use sha2::{Digest, Sha256};
+        let data: Vec<u8> = (0..10_007u32).map(|i| i as u8).collect();
+        for (len, chunk) in [(0, 4), (1, 4), (4, 4), (5, 4), (10_007, 1000)] {
+            let whole = &data[..len];
+            let mut hasher = Sha256::new();
+            let mut at = 0;
+            for (start, end) in chunk_ranges(len as u64, chunk) {
+                assert_eq!(start, at);
+                assert!(end > start && end - start <= chunk);
+                hasher.update(&whole[start as usize..end as usize]);
+                at = end;
+            }
+            assert_eq!(at, len as u64);
+            assert_eq!(hasher.finalize(), Sha256::digest(whole));
+        }
     }
 
     #[test]

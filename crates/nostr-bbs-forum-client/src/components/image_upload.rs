@@ -7,7 +7,8 @@ use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-const MAX_SIZE: u64 = 5 * 1024 * 1024;
+/// The composer's picture limit, from the shared attachment table.
+const MAX_SIZE: u64 = crate::utils::attachment::PICTURE_MAX_BYTES;
 
 #[derive(Clone, Debug, PartialEq)]
 enum State {
