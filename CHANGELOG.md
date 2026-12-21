@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Pubkeys are stored and matched in lower case (ADR-2014), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: the relay refuses an event whose author is not lower-case hex (NIP-01).
+  - Fix: admin, web-of-trust and moderation routes store the key they are given in lower case, and removals match a row
+    stored in any case. Removing an admin by another spelling used to answer `ok` and change nothing.
+  - New operator steps, not run by any deploy, to fold rows already stored:
+    `docs/runbooks/normalising-mixed-case-pubkeys.md`. New `nostr_bbs_core::nip98::normalise_pubkey`.
 - **NIP-17 overlay: the adoption tests and restore drill ADR-2027 asks for, `nostr-bbs-relay-worker`,
   `nostr-bbs-client-core`. `RECIPIENT_KEYS_ENABLED` stays off and nothing changes with it off.**
   - The recipient gate's decision is now `recipient_keys::admit_recipient`, run by the relay and by the tests.

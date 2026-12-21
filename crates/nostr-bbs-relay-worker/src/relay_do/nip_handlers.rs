@@ -2225,7 +2225,7 @@ impl NostrRelayDO {
     }
 
     fn validate_event(event: &NostrEvent) -> bool {
-        if event.id.len() != 64 || event.pubkey.len() != 64 || event.sig.len() != 128 {
+        if !identifiers_ok(event) {
             return false;
         }
 
@@ -2251,6 +2251,84 @@ impl NostrRelayDO {
         }
 
         timestamp_drift_ok(event, auth::js_now_secs())
+    }
+}
+
+/// The key a moderation event acts on, in lower case: `load_state` looks a
+/// member up by their own key, which [`identifiers_ok`] holds to that spelling.
+pub(crate) fn moderation_target(event: &NostrEvent) -> Option<String> {
+    filter::tag_value(event, "p").map(|p| p.to_ascii_lowercase())
+}
+
+/// Whether the id, author and signature have the shape NIP-01 gives them.
+///
+/// The author must be lower-case hex. The signature check alone does not see
+/// to that: the event id is a hash over the author as written, so an event
+/// whose author is spelled in upper case verifies, and every table here would
+/// then hold one key under two names (a ban or a removal on one spelling would
+/// not reach the other).
+pub(crate) fn identifiers_ok(event: &NostrEvent) -> bool {
+    event.id.len() == 64
+        && event.sig.len() == 128
+        && nostr_bbs_core::nip98::is_canonical_pubkey(&event.pubkey)
+}
+
+#[cfg(test)]
+mod key_spelling_tests {
+    use super::*;
+    use nostr_bbs_core::event::{compute_event_id, UnsignedEvent};
+    use nostr_bbs_core::keys::signing_key_from_bytes;
+
+    /// An event signed over its author as spelled, which is what a client that
+    /// wanted a second identity for one key would send.
+    fn signed_as(author: &str) -> NostrEvent {
+        let key = signing_key_from_bytes(&[7; 32]).unwrap();
+        let unsigned = UnsignedEvent {
+            pubkey: author.to_string(),
+            created_at: 1,
+            kind: 1,
+            tags: vec![vec!["p".into(), "AB".repeat(32)]],
+            content: String::new(),
+        };
+        let id = compute_event_id(&unsigned);
+        let sig = key.sign_raw(&id, &[0; 32]).unwrap();
+        NostrEvent {
+            id: hex::encode(id),
+            pubkey: unsigned.pubkey,
+            created_at: unsigned.created_at,
+            kind: unsigned.kind,
+            tags: unsigned.tags,
+            content: unsigned.content,
+            sig: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    #[test]
+    fn an_author_spelled_in_upper_case_verifies_but_is_refused() {
+        let author = hex::encode(
+            signing_key_from_bytes(&[7; 32])
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+        );
+        let plain = signed_as(&author);
+        assert!(nostr_bbs_core::verify_event_strict(&plain).is_ok());
+        assert!(identifiers_ok(&plain));
+
+        let shouted = signed_as(&author.to_ascii_uppercase());
+        assert!(
+            nostr_bbs_core::verify_event_strict(&shouted).is_ok(),
+            "the signature check does not catch it"
+        );
+        assert!(!identifiers_ok(&shouted));
+    }
+
+    #[test]
+    fn a_ban_is_recorded_against_the_lower_case_key() {
+        assert_eq!(
+            moderation_target(&signed_as(&"ab".repeat(32))),
+            Some("ab".repeat(32))
+        );
     }
 }
 
@@ -5888,7 +5966,7 @@ impl NostrRelayDO {
             _ => return,
         };
 
-        let Some(target) = filter::tag_value(event, "p") else {
+        let Some(target) = moderation_target(event) else {
             return;
         };
 

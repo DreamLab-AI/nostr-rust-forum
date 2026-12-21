@@ -41,8 +41,7 @@ struct WhitelistRow {
 /// A 64-character hex pubkey in lower case, as every whitelist writer stores
 /// it (ADR-2014 phase 1), or `None` for anything else.
 fn normalise_pubkey(pk: Option<&str>) -> Option<String> {
-    pk.filter(|pk| pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
+    pk.and_then(nostr_bbs_core::nip98::normalise_pubkey)
 }
 
 #[derive(Deserialize)]

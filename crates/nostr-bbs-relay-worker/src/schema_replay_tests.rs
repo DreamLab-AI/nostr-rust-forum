@@ -40,6 +40,7 @@ use nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL;
 mod check;
 use check::Migration;
 
+mod mixed_case_pubkeys;
 mod restore_drill;
 
 /// How `ensure_schema` treats the outcome of a statement.
