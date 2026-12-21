@@ -28,6 +28,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   The client's tier preview follows it (the bound rule under `enforce`) and takes the default tier from the relay's
   document; the kanban card asks for a rationale, and sends it as the 31403's `reasoning`, only when the relay will require
   one. With `GOVERNANCE_PANEL_BINDING=warn` (the default) nothing a member or admin sees changes.
+- **`nostr-bbs-poker-citizen`:** a payment claim whose transaction id is 64 characters but not hex is ignored, so it no
+  longer starts the grace that lets a debtor sit before the chain shows the payment (DW-POKER-CLAIM-NONHEX-TXID).
 
 ## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
 
