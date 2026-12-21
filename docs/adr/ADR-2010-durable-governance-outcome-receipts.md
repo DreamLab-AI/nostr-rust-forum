@@ -186,3 +186,32 @@ What the relay does now, for a superseding 31403 (KF-41): every check the projec
 
 Still open under this record: a first-order 31403 and an appeal 31402 are still projected after the `OK`, so a first-order decision the projection refuses (for example a second decision on a decided case) is stored, broadcast and evicts its signer's earlier decision on the case; and a stored supersession evicts its signer's earlier 31403 on the case, so the relay serves the chain's history through `broker_decisions`, not through the superseded envelopes. Contract: `contracts/governance/v1/supersession-vectors.json`.
 
+
+## Note — 2026-12-21: first-order decisions and appeals are checked and projected before storage
+
+Re-verified against branch `fix/estate-audit-2026-12-20` (forum); not deployed. This note changes no header field.
+
+The note above left two forms on the old order. Both now follow the supersession's rule: every check the projection makes runs before storage, `OK false` means not stored, and the event is projected before it is acknowledged and broadcast.
+
+**First-order 31403 (no `supersedes` tag; KF-42).** At `9bc816f7` a decision on an already-decided case was stored and broadcast, and, because a 31403 is addressable by `(kind, pubkey, d)` and `d` is the case, it deleted its signer's earlier 31403 on the case: the decision in force, whose row survived. Two decisions racing on an open case were both stored, one projected. Now `relay_do/decision_gate.rs` runs, before storage, the binding (unchanged), the core rule `nostr_bbs_core::governance::first_order_decision_refusal` and the projection's own `plan_action_response`. The checks the projection makes, and where each now runs:
+
+| Projection check | Token | Before storage at |
+|---|---|---|
+| case named by `d` exists | `blocked: decision_case_missing` | handler binding gate; `decision_gate::admit` |
+| decision cites the request the case holds | `blocked: decision_cites_no_request`, `blocked: decision_request_not_case_request` | handler binding gate; `decision_gate::admit` |
+| case open to a decision (`open`, `under_review`, `reopened`) | `blocked: case_already_decided`, `blocked: case_state_unknown` | `first_order_decision_refusal` (new) |
+| recognised outcome | `blocked: decision_outcome_malformed` | `first_order_decision_refusal` (new) |
+| a `system:` decider never closes a `high`/`critical` case | `blocked: decision_human_required` | `first_order_decision_refusal` (new) |
+| FR2.2 rationale on a consequential case | the rationale reasons, unchanged | handler, unchanged |
+| no self-review | `blocked: self_review` | `first_order_decision_refusal` via the case aggregate (new) |
+| `amend` has a diff, `delegate` a delegatee | `blocked: decision_outcome_incomplete` | as above (new) |
+| forward share move on `contributor_mesh_share` | `blocked: decision_share_transition_rejected` | as above (new) |
+| case still in the planned state, holds the request, no newer decision | the loser's reason, re-derived | the projection batch, now run before the store |
+
+No schema change: the projection batch (`PROJECTION_DECISION_SQL` and the case update conditional on it) is itself the claim. It already wrote only while the case was in the state the plan saw with no newer decision, and D1 runs a batch as one transaction; it now runs before the store, so of two racing decisions exactly one changes a row, and the loser is re-checked and refused with the sequential loser's reason (`blocked: case_already_decided`) without being stored. A store that fails undoes the projection (`DECISION_UNDO_*_SQL`, all or nothing, guarded so a decision something has since built on is never taken back). A repeat of a projected decision is recognised by its committed receipt and acknowledged. A delegation (FR6.2) is recorded only once its decision is stored.
+
+**Appeals (31402 with an `appeal` tag; KF-43).** Standing, the cited decision and the case state ran after the `OK`, so a refused appeal was stored and broadcast. `relay_do/appeal_gate.rs` now runs `nostr_bbs_core::governance::appeal_refusal` and `plan_appeal` before storage (`blocked: appeal_no_standing`, `appeal_target_missing`, `appeal_target_mismatch`, `case_not_appealable:<state>`, `case_missing`), reopens the case before the store (the loser of two appeals gets `blocked: case_not_appealable:reopened`) and undoes the reopening if the store fails.
+
+So for every governance form the relay projects, `OK true` now certifies `projection-committed`. What the ordering costs: for a few milliseconds a receipt can read `projection-committed` before the envelope is stored; an isolate lost between the batch and the store leaves a projected decision with no stored envelope until the same signed event is sent again (`admit` recognises it and stores it). Signed history: a 31403 still replaces its signer's earlier 31403 on the case, so an appealed decision's envelope is replaced when the same signer decides the reopened case, and a superseded one when its signer supersedes it; the decision in force is never replaced, and `broker_decisions` (served by `GET /api/governance/decisions`) keeps the whole chain, with full event ids in `GET /api/governance/receipts`. A kind-5 deletion can still remove any 31403 or 31402 envelope, including the one in force (KF-44). Contracts: `contracts/governance/v1/first-order-decision-vectors.json`, `appeal-vectors.json`.
+
+What a publisher will notice: a second first-order decision on a decided case is refused, including an admin flipping a kanban approval to a rejection (the kanban gate reads the latest stored admin 31403, so before this the flip took effect while the projection refused it; it now has to be a supersession, which the kanban gate does not read, so a kanban approval can no longer be withdrawn once given); and a delegated reviewer's decision on a `delegated` case is refused with `blocked: case_already_decided`, because `delegated` is terminal and that decision never projected (KF-45, needs a ruling).

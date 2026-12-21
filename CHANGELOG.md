@@ -7,6 +7,24 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** a first-order kind-31403 (no `supersedes` tag) is now checked before
+  storage by everything its projection checks and projected before it is stored, so a decision on an already-decided
+  case is refused with `OK false` and `blocked: case_already_decided` and never replaces its signer's decision in force,
+  and of two decisions racing on one open case exactly one is stored (the loser gets the same reason). Other new
+  refusals, all before storage: `blocked: case_state_unknown`, `decision_outcome_malformed`, `decision_human_required`,
+  `self_review`, `decision_outcome_incomplete`, `decision_share_transition_rejected`. A failed store undoes the
+  projection; a repeat of a projected decision is `OK true`. No schema change: the existing projection batch is the claim
+  (KF-42). Behaviour a publisher will notice: a second decision on a decided case, including a kanban approval flipped to
+  a rejection, is now refused; change a decided outcome with a supersession. A delegated reviewer's decision on a
+  `delegated` case is refused too (it never projected; KF-45). New core rule
+  `nostr_bbs_core::governance::first_order_decision_refusal` and vectors
+  `contracts/governance/v1/first-order-decision-vectors.json`.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** an appeal (a 31402 with an `appeal` tag) is now checked before storage
+  for standing, the cited decision and the case state, and reopens the case before it is stored: a refused appeal is
+  `OK false` (`blocked: appeal_no_standing`, `appeal_target_missing`, `appeal_target_mismatch`,
+  `case_not_appealable:<state>`, `case_missing`) and is neither stored nor broadcast; of two appeals of one case one is
+  stored (KF-43). New core rule `nostr_bbs_core::governance::appeal_refusal` and vectors
+  `contracts/governance/v1/appeal-vectors.json`; no existing golden file changed.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** a decision is superseded at most once, and the relay stores at most one
   successor per decision. A superseding kind-31403 is now checked before storage by everything its projection checks
   (target, case, chain head, authority, stated reason, supersedable state, human decider on a high case, self-review) and
