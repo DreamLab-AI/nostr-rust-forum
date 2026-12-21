@@ -7,6 +7,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **An automatic promotion never overwrites a concurrent admin change (ADR-2006, KF-66), `nostr-bbs-relay-worker`.** The
+  promotion applies only to the row it read, and its audit row is written only with it, as for demotions. Both are now
+  tested with the production SQL.
 - **A `.meta` file is decided by the ACL of the resource it describes (ADR-2009, KF-65), `nostr-bbs-pod-worker`.**
   - Behaviour change: `Control` of a folder no longer gives access to `x.meta` when `x` has its own ACL that does not
     give it. Without an ACL of its own, `x.meta` still follows the folder's.
