@@ -459,3 +459,31 @@ on D1 were not exercised; the wasm32 build of the workers was not built here. A 
 existed binds its request only through the case, so a request such a row cites is evidence only while its case holds it.
 The removal of a held request or admitted appeal by a moderator still keeps no copy (unchanged). Requests are still not
 restorable after a database reset.
+
+## Note (2026-12-21, after an independent review the same day): a removal stays removed
+
+Recorded on branch `fix/estate-audit-2026-12-20`; the text above is unchanged and no header field changes. Nothing is
+deployed. An independent review of the previous note's pass found that a moderator's removal could still be undone or
+misreported in four ways, and that no shipped tool could perform one. What is fixed, and how each is tested (every test
+failed at `d4702f65`, or, where it needs a new function, failed there with the old statement substituted):
+
+| Finding | Fix | Commit | Test |
+|---|---|---|---|
+| A removed decision whose envelope was not stored (an orphan) got no tombstone, because both removal tombstones selected from `events`; a resend was admitted as a repeat and stored; a database reset emptied the tombstones of every earlier removal | The removal batch writes both tombstones from the decision row's removal record (id, signer, kind 31403, the case `d`, `created_at`). Every 31403 is refused at ingest, before storage and before every other gate, when its row records a removal (`blocked: decision_removed_by_moderation`), whatever the tombstones hold. Either alone suffices | `9b20dc90` | `removing_an_orphan_decision_tombstones_it_and_refuses_its_resend`; `a_removed_decision_resent_after_a_reset_is_refused` |
+| A spent kanban approval from before kanban approvals joined their case (no decision row) was planned as a decision, matched nothing, and the report was closed; and whenever the redaction matched nothing the route answered `200` | The plan checks the decision row; such an approval needs the same attestation and is tombstoned and deleted (`kanban_move_approvals` has no column for a removal record, so the attestation is kept in the audit row's `admin_log.new_value`); a removal that removed nothing answers `409` `nothing_removed` and leaves the report pending | `b668d8ed` | `a_spent_legacy_kanban_approval_is_removable_with_an_attestation`; `a_report_delete_that_removed_nothing_is_not_a_success` |
+| A signer's kind-5 tombstone written before its decision took effect left the decision unrestorable; two moderators' removals overwrote each other | The repair ignores an id tombstone written no later than the relay accepted the decision. The redaction skips a row that records a removal, and the rest of the batch acts only on the record this batch wrote; the route answers `alreadyRemoved` | `d40270d5` | `a_kind5_tombstone_written_before_the_decision_took_effect_does_not_block_its_repair`; `a_second_removal_of_the_same_decision_changes_nothing`; `a_second_delete_is_acknowledged_as_already_removed` |
+| No shipped tool could build the attestation; the client's report page could not list or resolve any report (older than this branch) | The page uses the route's request and response shapes and signs the attestation with the session signer | `12e66054` | the four `admin::reports::tests` |
+
+**Schema: none changed.** No table, column, index, trigger or migration was added or altered; no `settings` key is new.
+
+**What the first principle now means at ingest.** A removal record in a decision row is a refusal of that very event for
+as long as the row exists. The kind-5 tombstone statements already carried the "has not taken effect" condition; the
+residual was a tombstone written before the effect, which that condition cannot see, so it is handled where the
+tombstone is read (the repair). An address tombstone records no write time and still always stands, and a resend of a
+decision with such a pre-effect id tombstone is still refused (the repair makes it unnecessary).
+
+**Still open or known.** What a consumer may do with a moderator-attested removed link stays the owner's choice
+(unchanged). The redaction accepting a row with no kept copy by its 64-bit key alone is recorded as KF-55, unchanged.
+A removed kanban approval of the legacy kind has no decision row, so after a database reset (which empties its
+tombstones) it could be sent again and stored; it would not take effect again (its approval is spent). Not run on D1 or
+Cloudflare; the client page was not run in a browser.

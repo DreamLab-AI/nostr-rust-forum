@@ -1464,6 +1464,79 @@ fn removal_vectors() -> Value {
     })
 }
 
+/// File name of the vectors for a removed decision sent again.
+const REMOVED_DECISION_FILE: &str = "removed-decision-vectors.json";
+
+/// The rule the removed-decision vectors pin, repeated in the contract README.
+const REMOVED_DECISION_RULE: &str = "A moderator's removal of a decision (removal-vectors.json) replaces the relay's kept copy of it with a redacted record carrying a removed object. From then on the relay refuses, before storage and before every other check, any kind-31403 whose id is that decision's id, with \"blocked: decision_removed_by_moderation\", whatever its NIP-09 tombstones hold (a database reset empties them). A record that still holds the full signed event, a removal record of another event, or no record refuses nothing by this rule, and no other kind is refused by it. The removal's route answers HTTP 409 {\"error\": \"nothing_removed\"} and leaves the report pending when it removed nothing, and HTTP 200 with alreadyRemoved: true, changing nothing, when an earlier removal already removed the decision; the first removal's record and attestation stand.";
+
+/// A removed decision sent again: the record the relay keeps for it, and
+/// whether the relay refuses the event.
+fn removed_decision_vectors() -> Value {
+    use nostr_bbs_core::moderation_events::removed_decision_refusal;
+    use sha2::{Digest, Sha256};
+    let request = action_request();
+    let decision = action_response(&request.id);
+    let moderator = pubkey_of([0x44; 32]);
+    let record = |of: &NostrEvent, id: &str| {
+        json!({
+            "id": id,
+            "pubkey": of.pubkey,
+            "created_at": of.created_at,
+            "kind": of.kind,
+            "tags": of.tags,
+            "sig": of.sig,
+            "content_sha256": hex::encode(Sha256::digest(of.content.as_bytes())),
+            "removed": { "by": moderator, "at": NOW + 2_000, "route": "report-delete" },
+        })
+    };
+    let other_id = "f".repeat(64);
+    let cases: Vec<(&str, &NostrEvent, Option<Value>)> = vec![
+        (
+            "removed-decision-sent-again",
+            &decision,
+            Some(record(&decision, &decision.id)),
+        ),
+        (
+            "record-keeps-the-full-signed-event",
+            &decision,
+            Some(serde_json::to_value(&decision).expect("event serialises")),
+        ),
+        (
+            "removal-record-of-another-event",
+            &decision,
+            Some(record(&decision, &other_id)),
+        ),
+        ("no-record", &decision, None),
+        (
+            "a-request-is-never-refused-by-this-rule",
+            &request,
+            Some(record(&request, &request.id)),
+        ),
+    ];
+    let vectors: Vec<Value> = cases
+        .iter()
+        .map(|(name, event, kept)| {
+            let text = kept.as_ref().map(Value::to_string);
+            let refusal = removed_decision_refusal(event, text.as_deref());
+            json!({
+                "name": name,
+                "event": event,
+                "kept_record": kept,
+                "accepted": refusal.is_none(),
+                "refusal": refusal,
+            })
+        })
+        .collect();
+    let accepted: Vec<bool> = vectors.iter().map(|v| v["accepted"] == true).collect();
+    assert_eq!(accepted, [false, true, true, true, true]);
+    json!({
+        "rule": REMOVED_DECISION_RULE,
+        "refusal": nostr_bbs_core::moderation_events::DECISION_REMOVED_BY_MODERATION,
+        "vectors": vectors,
+    })
+}
+
 /// File name of the per-agent namespace vectors in the contract directory.
 const AGENT_NAMESPACE_FILE: &str = "request-agent-namespace-vectors.json";
 
@@ -1891,6 +1964,10 @@ fn governance_golden_files_match_the_crate() {
     expected.push((EVIDENCE_FILE.into(), render(&evidence_vectors())));
     expected.push((TARGET_ID_FILE.into(), render(&target_id_vectors())));
     expected.push((REMOVAL_FILE.into(), render(&removal_vectors())));
+    expected.push((
+        REMOVED_DECISION_FILE.into(),
+        render(&removed_decision_vectors()),
+    ));
 
     if update {
         std::fs::create_dir_all(&dir).expect("create contracts dir");

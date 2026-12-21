@@ -18,6 +18,7 @@ these files are generated from it and never edited by hand.
 | `evidence-vectors.json` | Governance events that have taken effect are evidence (review r13). `deletions`: a kind-5 naming its targets in canonical form (an `e` id of 64 lower-case hex; an `a` coordinate `<kind>:<pubkey>:<d>` with the kind in plain decimal digits and the pubkey 64 lower-case hex) is well formed; the same deletion with a kind written `31403.0`, `3.1403e4`, `31403e0`, `31403.000`, `031403`, `+31403`, ` 31403` or `0x7aab`, a pubkey in upper case, or an id in upper case or with whitespace is refused before storage with `invalid: deletion_target_malformed`, whoever signs it. `appeals`: an appeal whose own `d` is the id of a case the relay holds is refused before storage with `blocked: appeal_d_names_a_case`; an appeal with its own `d` (for example `<case>:appeal-1`) is not. |
 | `target-id-vectors.json` | Review 17 (R17-7): a supersession and an appeal name their target decision by its full event id, 64 lower-case hex digits. The same supersession and appeal with the target written in full, sharing only its first 16 digits with the decision, in upper case, as the 16-digit short form, with a non-hex character and with leading whitespace: the first is admitted; the second is refused as unknown (`blocked: supersession_target_missing`, `blocked: appeal_target_missing`), because a relay matches the whole id against the decision it holds; the rest with `invalid: supersession_target_malformed` or `invalid: appeal_target_malformed`, before storage, whoever signs it. A relay's `dec-` decision id is a display key only. |
 | `removal-vectors.json` | Review 17 (R17-3): removing the content of a governance decision in force needs the moderator's signed attestation, a kind-30914 moderation action (`d` = `remove-content:<event id>`, `e` = the event id, `p` = its author, `action` = `remove-content`, signed by the moderator who asks, within 600 seconds of the relay's clock). One accepted attestation, then one refused for each reason: `invalid: removal_attestation_unverified`, `_not_a_removal`, `_wrong_signer`, `_wrong_target`, `_stale`; with none, `invalid: removal_attestation_missing`. Nothing is removed on a refusal. |
+| `removed-decision-vectors.json` | A decision a moderator removed, sent again. The relay refuses a 31403 whose id is a removed decision's (its kept record carries a `removed` object) with `blocked: decision_removed_by_moderation`, before storage and whatever its tombstones hold; a record that still holds the full event, a removal record of another event, no record, or another kind refuses nothing by this rule. Each vector gives the event, the record the relay keeps, and the answer. |
 | `manifest.json` | The kinds and names, required and optional tags and content fields, every enum string the contract uses, and the numeric rules a producer must respect (for example `min_human_rationale_chars`). |
 
 Fixed test keys and timestamps are used, so the files are reproducible.
@@ -114,6 +115,20 @@ what a signer replaced. What a consumer can rely on:
   like the events listed above.
 - A decision the relay restores is broadcast only if it was signed within the last hour; an older one is stored and
   served to every REQ without a live broadcast.
+
+## A removal stays removed (added 2026-12-21, after an independent review)
+
+New refusal and route answers, with their reason strings:
+
+- `blocked: decision_removed_by_moderation` (`OK false`, event not stored): a kind-31403 whose id is a decision a
+  moderator removed. Read from the relay's decision record, so it holds after a database reset empties the tombstones
+  and for a removed decision whose envelope was never stored. Vectors: `removed-decision-vectors.json`.
+- `POST /api/reports/resolve` with `"resolution": "delete"` answers `409` with `"error": "nothing_removed"` when it
+  removed nothing (the report stays pending), and `200` with `"alreadyRemoved": true` when an earlier removal already
+  removed the decision (nothing changes; the first removal's record and attestation stand; the report is resolved).
+- A kanban approval decision from before kanban approvals joined their case (no decision record) that admitted a card
+  move is removed with the same attestation as a decision in force; the relay deletes and tombstones it, and keeps the
+  attestation in its audit log rather than in a decision record.
 
 ## Who consumes it
 
