@@ -299,6 +299,48 @@ fn r17_2_removing_a_newer_decision_never_resurrects_the_superseded_one() {
     assert_eq!(Repairer::new(&relay).run(LATER).restored, 0);
 }
 
+// ── R17-4: every request a decision cites is evidence ──────────────────────
+
+/// R17-4: a case decided on R1 is reopened by an appeal; its author re-posts
+/// R2, which the case takes. The prune then removed R1, the request the
+/// standing first-order decision cites (its `e` tag).
+#[test]
+fn r17_4_a_repost_on_a_reopened_case_never_prunes_the_request_the_decisions_cite() {
+    let (relay, r1, decision) = decided();
+    let p = appeal(200, "appeal:one", &decision);
+    let admitted = block_on(appeal_gate::admit(&relay, &p)).unwrap().unwrap();
+    block_on(appeal_gate::project_and_store(&relay, &p, &admitted)).unwrap();
+    assert_eq!(relay.state(), "reopened");
+    let r2 = sign(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        300,
+        vec![tag(&["d", CASE])],
+        r#"{"fields":{"v":2}}"#,
+    );
+    block_on(GovernanceIo::store_event(&relay, &r2));
+    // The upsert takes R2; the handler prunes again (the store's own prune).
+    relay
+        .conn
+        .execute(
+            "UPDATE broker_cases SET nostr_event_id = ?1 WHERE id = ?2",
+            params![r2.id, CASE],
+        )
+        .unwrap();
+    block_on(GovernanceIo::store_event(&relay, &r2));
+    assert!(
+        relay.stored(&r1.id),
+        "the request a standing decision cites was pruned"
+    );
+    assert!(relay.stored(&r2.id));
+    // And no kind-5 may remove it either.
+    let gate = super::governance_deletion::tests::gate;
+    assert_eq!(
+        gate(&relay.conn, &kind5(AGENT, vec![tag(&["e", &r1.id])])),
+        Some(governance::GOVERNANCE_EVENT_PROTECTED)
+    );
+}
+
 // ── R17-6: the deleter's statements carry the predicate ─────────────────────
 
 /// R17-6: the kind-5 protection ran in the gate, and `process_deletion`'s
@@ -522,5 +564,117 @@ fn r17_7_a_decision_id_collision_is_refused_and_overwrites_nothing() {
         (outcome.as_str(), signer),
         ("reject", pubkey(AGENT)),
         "the colliding row was overwritten"
+    );
+}
+
+// ── R17-9: a missing column degrades only what needs it ─────────────────────
+
+/// R17-9: the kind-5 gate's lookup by id read `broker_decisions.signed_event`,
+/// so on a database where that column was never added every kind-5 by `e`
+/// was refused relay-wide with a retryable error. It now falls back to a
+/// lookup without the column (a decision row is then matched by its key).
+#[test]
+fn r17_9_without_the_signed_event_column_a_kind5_by_id_is_still_judged() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for ddl in [
+        crate::BROKER_CASES_CREATE_SQL,
+        // `0002`'s table: no `superseded_by`, no `signed_event`.
+        "CREATE TABLE broker_decisions (decision_id TEXT PRIMARY KEY NOT NULL, \
+         case_id TEXT NOT NULL, outcome TEXT NOT NULL, outcome_detail TEXT, \
+         broker_pubkey TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', \
+         prior_decision_id TEXT, decided_at INTEGER NOT NULL)",
+        crate::GOVERNANCE_RECEIPTS_CREATE_SQL,
+        crate::EVENTS_CREATE_SQL,
+        super::KANBAN_MOVE_APPROVALS_CREATE_SQL,
+    ] {
+        conn.execute(ddl, []).unwrap();
+    }
+    let note = sign(AGENT, 1, 10, vec![], "a note");
+    conn.execute(
+        "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) \
+         VALUES (?1, ?2, 10, 1, '[]', 'a note', ?3)",
+        params![note.id, note.pubkey, note.sig],
+    )
+    .unwrap();
+    let gate = super::governance_deletion::tests::gate;
+    assert_eq!(
+        gate(&conn, &kind5(AGENT, vec![tag(&["e", &note.id])])),
+        None,
+        "a member's deletion of their own note was refused"
+    );
+    // A decision row (not stored) is still protected, by its key.
+    let decision_event = "ab".repeat(32);
+    conn.execute(
+        "INSERT INTO broker_decisions (decision_id, case_id, outcome, broker_pubkey, decided_at) \
+         VALUES (?1, ?2, 'approve', ?3, 1)",
+        params![
+            decision_id_for_event(&decision_event),
+            CASE,
+            pubkey(DECIDER)
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        gate(&conn, &kind5(DECIDER, vec![tag(&["e", &decision_event])])),
+        Some(governance::GOVERNANCE_EVENT_PROTECTED)
+    );
+}
+
+// ── Item 8: a kanban approval that admitted a move is evidence ──────────────
+
+/// A kanban 31403 from before KF-37 (a random `d`, so no decision row) whose
+/// approval admitted a card move, recorded in `kanban_move_approvals`, could
+/// be removed by kind-5, NIP-40 expiry and the purge. It gates a board action
+/// that took effect, so it is evidence like any decision in force; so is the
+/// request it approved.
+#[test]
+fn item8_a_kanban_approval_that_admitted_a_move_is_evidence() {
+    let relay = Relay::new();
+    let request = sign(
+        AGENT,
+        governance::KIND_ACTION_REQUEST,
+        50,
+        vec![tag(&["d", "kanban-legacy-req"]), tag(&["k", "30302"])],
+        "{}",
+    );
+    let approval = sign(
+        DECIDER,
+        governance::KIND_ACTION_RESPONSE,
+        60,
+        vec![tag(&["d", "kanban-random-7f3a"]), tag(&["e", &request.id])],
+        APPROVE,
+    );
+    let unspent = sign(
+        DECIDER,
+        governance::KIND_ACTION_RESPONSE,
+        61,
+        vec![tag(&["d", "kanban-random-8e4b"]), tag(&["e", &request.id])],
+        APPROVE,
+    );
+    for e in [&request, &approval, &unspent] {
+        block_on(GovernanceIo::store_event(&relay, e));
+    }
+    relay
+        .conn
+        .execute(
+            "INSERT INTO kanban_move_approvals (request_event_id, board, card_d, target_col, \
+             decision_event_id, card_event_id, gate_mode, consumed_at) \
+             VALUES (?1, 'board', 'card', 'done', ?2, ?3, 'enforce', 70)",
+            params![request.id, approval.id, "c".repeat(64)],
+        )
+        .unwrap();
+    let gate = super::governance_deletion::tests::gate;
+    for e in [&approval, &request] {
+        assert_eq!(
+            gate(&relay.conn, &kind5(DECIDER, vec![tag(&["e", &e.id])])),
+            Some(governance::GOVERNANCE_EVENT_PROTECTED),
+            "kind {} that admitted a move",
+            e.kind
+        );
+    }
+    // An approval that admitted nothing is not evidence.
+    assert_eq!(
+        gate(&relay.conn, &kind5(DECIDER, vec![tag(&["e", &unspent.id])])),
+        None
     );
 }

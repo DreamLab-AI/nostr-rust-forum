@@ -118,12 +118,10 @@ impl Relay {
     pub(crate) fn new() -> Self {
         let conn = receipts::test_support::governance_db();
         conn.execute(crate::EVENTS_CREATE_SQL, []).unwrap();
-        // The NIP-09 tombstones and the spent kanban approvals, which the
-        // repair and the "taken effect" predicate read.
+        // The NIP-09 tombstones, which the repair reads (the spent kanban
+        // approvals the predicate reads come with the governance tables).
         conn.execute(crate::DELETED_EVENTS_CREATE_SQL, []).unwrap();
         conn.execute(crate::DELETED_ADDRESSES_CREATE_SQL, [])
-            .unwrap();
-        conn.execute(super::KANBAN_MOVE_APPROVALS_CREATE_SQL, [])
             .unwrap();
         conn.execute(
             "CREATE TABLE case_delegations (case_id TEXT NOT NULL, delegate_pubkey TEXT NOT NULL, \

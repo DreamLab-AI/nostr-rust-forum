@@ -61,6 +61,33 @@ pub(crate) const PROTECTED_BY_ID_SQL: &str = concat!(
      OR EXISTS (SELECT 1 FROM broker_decisions d \
                 WHERE d.decision_id = 'dec-' || substr(j.value, 1, 16) \
                   AND json_valid(d.signed_event) AND json_extract(d.signed_event, '$.id') = j.value) \
+     OR EXISTS (SELECT 1 FROM governance_receipts q WHERE q.request_event_id = j.value \
+                AND q.kind = 31403 AND q.projected_at IS NOT NULL) \
+     OR EXISTS (SELECT 1 FROM kanban_move_approvals k \
+                WHERE k.request_event_id = j.value OR k.decision_event_id = j.value) \
+     LIMIT 1"
+);
+
+/// [`PROTECTED_BY_ID_SQL`] for a database without `broker_decisions.signed_event`
+/// (review 17, R17-9: an `ALTER` that never landed). The gate runs it when the
+/// first lookup fails, so a missing column degrades only the one clause that
+/// needs it: a decision row is then matched by its key (`dec-` and the first
+/// 16 hex digits), which may protect an unrelated id that shares the prefix
+/// (a 64-bit collision) but never lets evidence through. Same bind.
+pub(crate) const PROTECTED_BY_ID_WITHOUT_COPY_SQL: &str = concat!(
+    "SELECT j.value AS id FROM json_each(?1) j \
+     WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = j.value AND ",
+    governance_taken_effect!(),
+    ") \
+     OR EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = j.value) \
+     OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = j.value \
+                AND r.kind IN (31402, 31403) AND r.projected_at IS NOT NULL) \
+     OR EXISTS (SELECT 1 FROM broker_decisions d \
+                WHERE d.decision_id = 'dec-' || substr(j.value, 1, 16)) \
+     OR EXISTS (SELECT 1 FROM governance_receipts q WHERE q.request_event_id = j.value \
+                AND q.kind = 31403 AND q.projected_at IS NOT NULL) \
+     OR EXISTS (SELECT 1 FROM kanban_move_approvals k \
+                WHERE k.request_event_id = j.value OR k.decision_event_id = j.value) \
      LIMIT 1"
 );
 
@@ -121,7 +148,11 @@ macro_rules! governance_id_taken_effect {
              OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = ?1 \
                         AND r.kind IN (31402, 31403) AND r.projected_at IS NOT NULL) \
              OR EXISTS (SELECT 1 FROM broker_decisions d \
-                        WHERE d.decision_id = 'dec-' || substr(?1, 1, 16)))"
+                        WHERE d.decision_id = 'dec-' || substr(?1, 1, 16)) \
+             OR EXISTS (SELECT 1 FROM governance_receipts q WHERE q.request_event_id = ?1 \
+                        AND q.kind = 31403 AND q.projected_at IS NOT NULL) \
+             OR EXISTS (SELECT 1 FROM kanban_move_approvals k \
+                        WHERE k.request_event_id = ?1 OR k.decision_event_id = ?1))"
         )
     };
 }
@@ -262,20 +293,28 @@ impl NostrRelayDO {
         let mut answers: Vec<Found> = Vec::new();
         if !ids.is_empty() {
             let answer = match serde_json::to_string(&ids) {
-                Ok(json) => match db
-                    .prepare(PROTECTED_BY_ID_SQL)
-                    .bind(&[JsValue::from_str(&json)])
-                {
-                    Ok(stmt) => stmt
-                        .first::<serde_json::Value>(None)
-                        .await
-                        .map(|row| row.is_some())
-                        .map_err(|e| logged(&e)),
-                    Err(e) => {
-                        logged(&e);
-                        Err(())
+                Ok(json) => {
+                    // R17-9: the full lookup, then the one without the
+                    // `signed_event` column if that failed.
+                    let mut answer = Err(());
+                    for sql in [PROTECTED_BY_ID_SQL, PROTECTED_BY_ID_WITHOUT_COPY_SQL] {
+                        answer = match db.prepare(sql).bind(&[JsValue::from_str(&json)]) {
+                            Ok(stmt) => stmt
+                                .first::<serde_json::Value>(None)
+                                .await
+                                .map(|row| row.is_some())
+                                .map_err(|e| logged(&e)),
+                            Err(e) => {
+                                logged(&e);
+                                Err(())
+                            }
+                        };
+                        if answer.is_ok() {
+                            break;
+                        }
                     }
-                },
+                    answer
+                }
                 Err(_) => Err(()),
             };
             answers.push(answer);
@@ -326,15 +365,17 @@ pub(crate) mod tests {
         let ids = deletion_e_ids(deletion);
         let mut answers: Vec<Found> = Vec::new();
         if !ids.is_empty() {
+            // As the relay: the full lookup, then the one without the
+            // `signed_event` column if that failed (R17-9).
+            let json = serde_json::to_string(&ids).unwrap();
+            let by_id = |sql: &str| {
+                conn.query_row(sql, [&json], |r| r.get::<_, String>(0))
+                    .optional()
+                    .map(|r| r.is_some())
+                    .map_err(|_| ())
+            };
             answers.push(
-                conn.query_row(
-                    PROTECTED_BY_ID_SQL,
-                    [serde_json::to_string(&ids).unwrap()],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map(|r| r.is_some())
-                .map_err(|_| ()),
+                by_id(PROTECTED_BY_ID_SQL).or_else(|()| by_id(PROTECTED_BY_ID_WITHOUT_COPY_SQL)),
             );
         }
         for (kind, author, d) in governance::deletion_governance_addresses(deletion) {

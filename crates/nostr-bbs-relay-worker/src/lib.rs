@@ -24,11 +24,24 @@
 /// evidence that every exit (kind-5, NIP-40 expiry, the admin purge) must
 /// leave in place for as long as its effect stands. One definition, used by
 /// the KF-44 deletion gate, the expiry sweep and the read-time expiry filter.
+///
+/// Review 17 added two arms:
+/// - a request a projected decision cites (its receipt's `request_event_id`),
+///   whether or not its case still holds it (R17-4: a re-post on a reopened
+///   case moves the case to a newer request; the standing decisions still
+///   cite the older one);
+/// - a kanban approval request or decision that admitted a card move
+///   (`kanban_move_approvals`, item 8): a board action took effect on it, and
+///   a pre-KF-37 kanban 31403 (a random `d`) has no decision row.
 macro_rules! governance_projected {
     () => {
         "(EXISTS (SELECT 1 FROM broker_cases c WHERE c.nostr_event_id = e.id) \
          OR EXISTS (SELECT 1 FROM broker_decisions d WHERE d.decision_id = 'dec-' || substr(e.id, 1, 16)) \
-         OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = e.id AND r.projected_at IS NOT NULL))"
+         OR EXISTS (SELECT 1 FROM governance_receipts r WHERE r.event_id = e.id AND r.projected_at IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM governance_receipts q WHERE q.request_event_id = e.id \
+                    AND q.kind = 31403 AND q.projected_at IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM kanban_move_approvals k WHERE k.request_event_id = e.id) \
+         OR EXISTS (SELECT 1 FROM kanban_move_approvals k WHERE k.decision_event_id = e.id))"
     };
 }
 
@@ -2892,6 +2905,7 @@ mod tombstone_tests {
             BROKER_CASES_CREATE_SQL,
             BROKER_DECISIONS_CREATE_SQL,
             GOVERNANCE_RECEIPTS_CREATE_SQL,
+            relay_do::KANBAN_MOVE_APPROVALS_CREATE_SQL,
         ] {
             c.execute_batch(ddl).unwrap();
         }
