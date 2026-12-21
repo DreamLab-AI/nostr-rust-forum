@@ -36,6 +36,10 @@ pub(crate) const CASE_HOLDER_SQL: &str = "SELECT c.created_by, c.state, c.nostr_
 pub(crate) const WITHDRAW_REQUEST_SQL: &str =
     "DELETE FROM events WHERE id = ?1 AND pubkey = ?2 AND kind = 31402";
 
+/// The reason sent when the case upsert itself failed (the request is withdrawn).
+pub(crate) const CASE_NOT_RECORDED: &str =
+    "error: the relay could not record the request's case; retry";
+
 /// The reason sent when the case could not be read.
 pub(crate) const CASE_LOOKUP_FAILED: &str = "error: could not look up the request's case; retry";
 

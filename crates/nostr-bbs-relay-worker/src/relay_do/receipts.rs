@@ -191,7 +191,7 @@ pub(crate) const PROJECTION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
  AND request_event_id = ?10 AND stage IN ('relay-accepted', 'projection-failed'))"#;
 pub(crate) const PROJECTION_CASE_SQL: &str = r#"UPDATE broker_cases SET state = ?1, assigned_to = ?2, updated_at = ?3
  WHERE id = ?4 AND changes() = 1"#;
-const PROJECTION_RECEIPT_SQL: &str = r#"UPDATE governance_receipts
+pub(crate) const PROJECTION_RECEIPT_SQL: &str = r#"UPDATE governance_receipts
  SET stage = ?1, projected_at = ?2, decision_id = ?3, stage_error = NULL
  WHERE event_id = ?4 AND changes() = 1"#;
 
@@ -231,7 +231,7 @@ pub const SUPERSEDABLE_STATES: [&str; 6] = [
 // in the state the plan saw (and that state is supersedable), the superseded
 // decision still belongs to this case and is still effective, and the event's
 // own receipt is awaiting projection.
-const SUPERSESSION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
+pub(crate) const SUPERSESSION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
  (decision_id, case_id, outcome, outcome_detail, broker_pubkey, reasoning, prior_decision_id, decided_at)
  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
  WHERE EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?9
@@ -239,9 +239,9 @@ const SUPERSESSION_DECISION_SQL: &str = r#"INSERT INTO broker_decisions
  AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?7 AND case_id = ?2 AND superseded_by IS NULL)
  AND EXISTS (SELECT 1 FROM governance_receipts WHERE event_id = ?10 AND case_id = ?2
  AND stage IN ('relay-accepted', 'projection-failed'))"#;
-const SUPERSESSION_MARK_SQL: &str = r#"UPDATE broker_decisions SET superseded_by = ?1
+pub(crate) const SUPERSESSION_MARK_SQL: &str = r#"UPDATE broker_decisions SET superseded_by = ?1
  WHERE decision_id = ?2 AND superseded_by IS NULL AND changes() = 1"#;
-const SUPERSESSION_CASE_SQL: &str = r#"UPDATE broker_cases
+pub(crate) const SUPERSESSION_CASE_SQL: &str = r#"UPDATE broker_cases
  SET state = 'superseded', assigned_to = ?1, updated_at = ?2
  WHERE id = ?3 AND changes() = 1"#;
 

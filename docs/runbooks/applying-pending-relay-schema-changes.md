@@ -264,6 +264,7 @@ bookmark.
 |---|---|---|
 | Export is empty or `sqlite3` does not load it | the export failed or the wrong database was named | Stop. Do not deploy. Re-check `<RELAY_DB_NAME>` against the overlay |
 | `/health` returns non-200 or times out | cold start, build problem, or the schema pass failing | Retry once after a few seconds (a Durable Object is cold after a deploy). Then `wrangler tail <WORKER_NAME>` and look for `schema_gate:` and `ensure_schema:` lines. If the worker is broken, redeploy the previous commit (section 8) |
+| Clients get `error: relay schema incomplete (<table>); retry later` for some kinds | the schema pass has not completed for that table, and the relay refuses events it could store but not project | Read the `projection schema: <table> is missing or incomplete` and `schema_gate:` lines in `wrangler tail`, fix the failing statement and deploy again; the first event after that in a new isolate probes again |
 | `schema_fingerprint` unchanged after a successful `/health` | the pass did not complete, so its stamp was not recorded. Each isolate retries it at most five times, 30 s, 1, 2 and 4 minutes after each failure, and serves requests meanwhile with the schema the database has | `wrangler tail <WORKER_NAME>` and read the one `schema_gate: schema pass failed (attempt N of 5) ...; failed: <statement>: <error>` line per attempt. A transient error (for example D1 `overloaded`) clears on a later attempt: the line stops and the stamp changes. The same statement failing on every attempt is not transient: fix its cause (for example a missing table), then deploy again, which starts every isolate afresh. After the fifth failure an isolate logs `no further attempt in this isolate` and stops trying until it is recycled or the next deploy. Nothing is lost meanwhile |
 | A `schema_gate` line names an `ADD COLUMN` whose column `PRAGMA table_info(<table>);` shows present | cannot happen with this build: after a failed `ALTER` the worker probes, and a present column counts as done. If it is seen, the probe itself failed (read its error in the same line) | Treat as a transient failure (the row above) |
 | `panel_address` missing but the stamp changed | on a database with no `agent_registry` table yet, an older build ran this `ALTER` before the table existed; the build in this runbook runs it after | Confirm the column is absent with `PRAGMA table_info(agent_registry);`, then run `ALTER TABLE agent_registry ADD COLUMN panel_address TEXT;` once |
@@ -306,3 +307,15 @@ bookmark.
   (`SchemaGateState::begin`), requests that find it claimed skip the gate and are served with the schema the database has,
   and the claim is released when the pass is recorded or its request is dropped mid-pass (an abandoned pass is not counted
   as an attempt). Separate isolates still each make their own attempt, as above.
+- (Added 2026-12-21, third review, S3.) While the pass has not completed, an event whose projection needs an incomplete
+  table is refused before storage instead of being stored without its projection. Before, with
+  `broker_cases.stale_after` missing (for example), a 31402 was stored and acknowledged and its case upsert failed
+  silently; with `broker_cases.effective_tier` missing, a 31403's rationale check read the error as "no tier" and was
+  skipped. Now the relay probes, once per isolate, every column the pass gives each projection table
+  (`relay_do/projection_schema.rs`) and answers `OK false` with `error: relay schema incomplete (<table>); retry later`:
+  31402 and 31403 need `broker_cases`, `broker_decisions`, `governance_receipts`, `case_delegations` and `broker_roles`;
+  1984 needs `reports`; 30910, 30911, 30915 and 30916 need `moderation_actions`; kind 0 needs `profiles`; kind 40 needs
+  `channel_creators`. Every other kind is stored as before. The flag-gated tables (`push_subscriptions`, `push_prefs`,
+  `recipient_keys`, `zone_epoch_keys`) back no projection of a stored event; with `PUSH_ENABLED` on and the push tables
+  missing, a stored event is delivered and only its push notification fails (logged). Clients see the refusal; complete
+  the pass (section 9) and they can publish again.

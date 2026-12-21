@@ -1079,3 +1079,266 @@ fn a_request_dropped_mid_pass_releases_the_claim() {
     assert_eq!(started.get(), 2);
     assert!(GATE.with(|c| c.get().is_ready()));
 }
+
+// ---------------------------------------------------------------------------
+// Review r3 S3: requests that need a table or column after the pass has given up
+// ---------------------------------------------------------------------------
+
+use crate::relay_do::projection_schema::{self as ps, ProjectionTable};
+
+/// A database a pass left without `skip`'s effect: every other statement runs, and a failure
+/// that follows from the skipped one (an index on a table never created) is passed over, as
+/// `ensure_schema` collects failures and carries on.
+fn without(skip: &str) -> Connection {
+    let db = fresh();
+    // `event_tags` comes from file `0004`, never from the pass, and the pass's trigger writes
+    // it; every live database has it. Nothing else from the numbered files is applied, so a
+    // column only the pass adds is really absent when its statement is skipped.
+    db.execute_batch(
+        "CREATE TABLE event_tags (event_id TEXT NOT NULL, name TEXT NOT NULL, \
+         value TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)",
+    )
+    .unwrap();
+    for (_, sql) in replay(all_on(), false) {
+        if sql != skip {
+            let _ = db.execute_batch(sql);
+        }
+    }
+    db
+}
+
+/// A database the pass left without the one `ADD COLUMN` that `alter` names. `None` when that
+/// column exists anyway (a numbered file or the table's `CREATE` already has it).
+fn missing(alter: &str) -> Option<Connection> {
+    assert!(add_column_statements(all_on()).contains(&alter));
+    let db = without(alter);
+    let probe = super::column_probe_sql(alter).expect("every ADD COLUMN has a probe");
+    let absent = db.prepare(&probe).is_err();
+    absent.then_some(db)
+}
+
+fn alter_for(table: &str, column: &str) -> &'static str {
+    add_column_statements(all_on())
+        .into_iter()
+        .find(|s| {
+            let s = squeeze(s);
+            s.contains(&format!("ALTER TABLE {table} ADD COLUMN {column} "))
+                || s.ends_with(&format!("ALTER TABLE {table} ADD COLUMN {column}"))
+        })
+        .expect("the pass adds this column")
+}
+
+fn probe_ok(db: &Connection, t: &ProjectionTable) -> bool {
+    db.prepare(&ps::probe_sql(t)).is_ok()
+}
+
+/// What the EVENT handler does before storage: the reason it refuses `kind` with, if any.
+fn refusal(db: &Connection, kind: u64) -> Option<String> {
+    ps::projection_tables(kind)
+        .iter()
+        .find(|t| !probe_ok(db, t))
+        .map(|t| ps::schema_incomplete(t.table))
+}
+
+/// Every statement a governance projection or gate runs, by name.
+fn governance_statements() -> Vec<(&'static str, &'static str)> {
+    use crate::relay_do::receipts as r;
+    vec![
+        ("CASE_UPSERT_SQL", crate::relay_do::CASE_UPSERT_SQL),
+        (
+            "CASE_HOLDER_SQL",
+            crate::relay_do::case_holding::CASE_HOLDER_SQL,
+        ),
+        (
+            "CASE_REQUEST_SQL",
+            crate::relay_do::decision_binding::CASE_REQUEST_SQL,
+        ),
+        ("PROJECTION_DECISION_SQL", r::PROJECTION_DECISION_SQL),
+        ("PROJECTION_CASE_SQL", r::PROJECTION_CASE_SQL),
+        ("PROJECTION_RECEIPT_SQL", r::PROJECTION_RECEIPT_SQL),
+        ("SUPERSESSION_DECISION_SQL", r::SUPERSESSION_DECISION_SQL),
+        ("SUPERSESSION_MARK_SQL", r::SUPERSESSION_MARK_SQL),
+        ("SUPERSESSION_CASE_SQL", r::SUPERSESSION_CASE_SQL),
+        ("APPEAL_REOPEN_SQL", r::APPEAL_REOPEN_SQL),
+    ]
+}
+
+/// The probe lists exactly the columns the pass gives each table, so a column added later
+/// without updating the probe fails here.
+#[test]
+fn projection_probes_name_every_column_the_pass_creates() {
+    let db = fresh();
+    ensure(&db, all_on());
+    for t in ps::ALL {
+        let mut st = db
+            .prepare(&format!(
+                "SELECT name FROM pragma_table_info('{}')",
+                t.table
+            ))
+            .unwrap();
+        let mut have: Vec<String> = st
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut want: Vec<String> = t.columns.iter().map(|c| c.to_string()).collect();
+        have.sort();
+        want.sort();
+        assert_eq!(have, want, "{}", t.table);
+        assert!(probe_ok(&db, t), "{}", t.table);
+    }
+    for kind in [0, 1, 5, 7, 40, 1984, 30910, 31402, 31403] {
+        assert_eq!(refusal(&db, kind), None, "kind {kind} on a complete schema");
+    }
+}
+
+/// The review's case. With `broker_cases.stale_after` missing, the case upsert cannot run, but
+/// the event insert can: before, a 31402 was stored and acknowledged with no case (a partial
+/// write). Now the probe refuses governance kinds before storage, naming the table, and leaves
+/// every other kind alone.
+#[test]
+fn a_database_missing_stale_after_refuses_governance_events_before_storage() {
+    let db = missing(alter_for("broker_cases", "stale_after")).expect("stale_after is absent");
+    // The partial write the handler could make: the event row lands...
+    if let Err(e) = db.prepare(crate::relay_do::ADDRESSABLE_INSERT_SQL) {
+        panic!("the event insert prepares: {e}");
+    }
+    // ...and its projection cannot.
+    assert!(db.prepare(crate::relay_do::CASE_UPSERT_SQL).is_err());
+    let reason = "error: relay schema incomplete (broker_cases); retry later".to_string();
+    assert_eq!(refusal(&db, 31402), Some(reason.clone()));
+    assert_eq!(refusal(&db, 31403), Some(reason));
+    for kind in [0, 1, 5, 40, 1984, 30910] {
+        assert_eq!(
+            refusal(&db, kind),
+            None,
+            "kind {kind} does not need broker_cases"
+        );
+    }
+}
+
+/// Every column the pass adds, taken away in turn: whenever a governance projection or gate
+/// statement cannot be prepared, the governance probe refuses before storage (so no stored
+/// event can be left without its projection), and the probe never refuses when nothing it
+/// guards is affected.
+#[test]
+fn every_missing_column_that_breaks_a_projection_is_refused_before_storage() {
+    let mut exercised = 0;
+    for alter in add_column_statements(all_on()) {
+        let Some(db) = missing(alter) else {
+            continue;
+        };
+        exercised += 1;
+        let broken: Vec<&str> = governance_statements()
+            .into_iter()
+            .filter(|(_, sql)| db.prepare(sql).is_err())
+            .map(|(name, _)| name)
+            .collect();
+        let refused = refusal(&db, 31402).is_some();
+        assert_eq!(refused, refusal(&db, 31403).is_some());
+        if !broken.is_empty() {
+            assert!(
+                refused,
+                "{broken:?} broken by {} yet not refused",
+                squeeze(alter)
+            );
+        }
+        let guarded = ps::ALL
+            .iter()
+            .any(|t| squeeze(alter).contains(&format!("ALTER TABLE {} ", t.table)));
+        assert_eq!(
+            ps::ALL.iter().any(|t| !probe_ok(&db, t)),
+            guarded,
+            "{}",
+            squeeze(alter)
+        );
+    }
+    assert!(
+        exercised >= 10,
+        "only {exercised} columns could be taken away"
+    );
+}
+
+/// A whole table missing (its `CREATE` failed): the kind that projects into it is refused, and
+/// only that kind.
+#[test]
+fn a_missing_projection_table_refuses_only_its_kinds() {
+    for (create, kinds, others) in [
+        (
+            "CREATE TABLE IF NOT EXISTS reports",
+            vec![1984u64],
+            vec![0u64, 1, 31402],
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS moderation_actions",
+            vec![30910, 30911, 30915, 30916],
+            vec![1, 1984],
+        ),
+        ("CREATE TABLE IF NOT EXISTS profiles", vec![0], vec![1, 40]),
+        (
+            "CREATE TABLE IF NOT EXISTS governance_receipts",
+            vec![31402, 31403],
+            vec![0, 1, 1984],
+        ),
+    ] {
+        let stmt = replay(all_on(), false)
+            .into_iter()
+            .map(|(_, s)| s)
+            .find(|s| s.trim_start().starts_with(create))
+            .unwrap_or_else(|| panic!("the pass runs {create}"));
+        let db = without(stmt);
+        for k in kinds {
+            assert!(refusal(&db, k).is_some(), "{create}: kind {k}");
+        }
+        for k in others {
+            assert_eq!(refusal(&db, k), None, "{create}: kind {k}");
+        }
+    }
+}
+
+/// The flag-gated tables (`push_subscriptions`, `push_prefs`, `recipient_keys`,
+/// `zone_epoch_keys`) back no projection of a stored event: with every flag off, or with a
+/// flag on and its table missing, no kind is refused. Push fan-out reads them after the `OK`
+/// and is notification, not projection (see the runbook).
+#[test]
+fn a_missing_flag_gated_table_refuses_no_event() {
+    let off = SchemaFlags {
+        push: false,
+        recipient_keys: false,
+        zone_groups: false,
+    };
+    let db = fresh();
+    ensure(&db, off);
+    for t in [
+        "push_subscriptions",
+        "push_prefs",
+        "recipient_keys",
+        "zone_epoch_keys",
+    ] {
+        assert!(
+            db.prepare(&format!("SELECT 1 FROM {t}")).is_err(),
+            "{t} is flag-gated"
+        );
+        assert!(ps::ALL.iter().all(|p| p.table != t));
+    }
+    for kind in [0, 1, 4, 7, 40, 42, 1059, 1984, 30910, 31402, 31403] {
+        assert_eq!(refusal(&db, kind), None, "kind {kind} with every flag off");
+    }
+
+    let push = replay(all_on(), false)
+        .into_iter()
+        .map(|(_, s)| s)
+        .find(|s| {
+            s.trim_start()
+                .starts_with("CREATE TABLE IF NOT EXISTS push_subscriptions")
+        })
+        .expect("the pass creates push_subscriptions with PUSH_ENABLED");
+    let db = without(push);
+    for kind in [1, 42, 1059, 31402, 31403] {
+        assert_eq!(
+            refusal(&db, kind),
+            None,
+            "kind {kind} with push_subscriptions missing"
+        );
+    }
+}

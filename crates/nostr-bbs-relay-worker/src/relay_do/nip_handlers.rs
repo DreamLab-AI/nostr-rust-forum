@@ -1499,6 +1499,18 @@ impl NostrRelayDO {
             return;
         }
 
+        // Review r3 S3: an event whose projection (or whose pre-storage
+        // governance gates) needs a table the schema pass has not completed
+        // is refused here, before storage, with a retryable error naming the
+        // table. Before, the projection failed after the event was stored and
+        // acknowledged, and a gate that read a missing column took the error
+        // for "nothing found" (the rationale check was skipped). See
+        // `projection_schema`.
+        if let Some(reason) = self.projection_schema_refusal(event.kind).await {
+            Self::send_ok(ws, &event.id, false, &reason);
+            return;
+        }
+
         // P1-6 + FR6.2: kind-31403 ActionResponse is admin-only, EXCEPT for a
         // `reviewer`-role pubkey deciding a case an admin explicitly delegated
         // to it. That exception is what lets a junior reviewer do substantive
@@ -2060,9 +2072,14 @@ impl NostrRelayDO {
             // back: a request that raced another first request past the gate
             // above and lost is withdrawn and refused, so `OK true` means the
             // case holds this request and `OK false` means it is not stored.
-            self.project_action_request(&event).await;
+            let recorded = self.project_action_request(&event).await;
             let held = self.case_holder(governance::request_case_id(&event)).await;
-            if let Some(reason) = super::case_holding::request_projection_refusal(&event, &held) {
+            let refusal = if recorded {
+                super::case_holding::request_projection_refusal(&event, &held)
+            } else {
+                Some(super::case_holding::CASE_NOT_RECORDED)
+            };
+            if let Some(reason) = refusal {
                 if stored == super::storage::Stored::New {
                     self.withdraw_request(&event).await;
                 }
@@ -5222,10 +5239,13 @@ impl NostrRelayDO {
     /// request by each consumer. That is what makes the boundary the operator's
     /// rather than the requesting agent's: every downstream surface reads
     /// `broker_cases.effective_tier` and there is nowhere else to look.
-    pub(crate) async fn project_action_request(&self, event: &NostrEvent) {
+    ///
+    /// Answers whether the case upsert ran without error (whether it took the
+    /// case is read back by the caller).
+    pub(crate) async fn project_action_request(&self, event: &NostrEvent) -> bool {
         let db = match self.env.d1("DB") {
             Ok(db) => db,
-            Err(_) => return,
+            Err(_) => return false,
         };
 
         let d_tag = governance::request_case_id(event);
@@ -5329,7 +5349,15 @@ impl NostrRelayDO {
                 None => JsValue::NULL,
             },
         ]) {
-            let _ = bound.run().await;
+            match bound.run().await {
+                Ok(_) => true,
+                Err(e) => {
+                    console_error!("case upsert for request {} failed: {e}", event.id);
+                    false
+                }
+            }
+        } else {
+            false
         }
     }
 

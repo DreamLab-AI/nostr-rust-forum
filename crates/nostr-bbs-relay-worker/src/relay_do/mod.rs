@@ -25,8 +25,8 @@
 
 mod broadcast;
 mod calendar_projection;
-mod case_holding;
-mod decision_binding;
+pub(crate) mod case_holding;
+pub(crate) mod decision_binding;
 mod filter;
 mod kanban_gate;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
@@ -37,6 +37,7 @@ mod panel_binding;
 #[cfg(test)]
 mod panel_binding_tests;
 mod post_rules;
+pub(crate) mod projection_schema;
 mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
@@ -51,10 +52,14 @@ mod writes_closed;
 
 use crate::auth::AdminCache;
 pub(crate) use mod_cache::ModCache;
+#[cfg(test)]
+pub(crate) use nip_handlers::CASE_UPSERT_SQL;
 pub(crate) use panel_binding::{
     panel_binding_mode_var, AGENT_PANEL_ADDRESS_ALTER_SQL, GOVERNANCE_PANEL_BINDING_VAR,
 };
 use read_cache::{ActivityLedger, TtlCache, LOOKUP_TTL_SECS, NEGATIVE_LOOKUP_TTL_SECS};
+#[cfg(test)]
+pub(crate) use storage::ADDRESSABLE_INSERT_SQL;
 
 #[cfg(feature = "test-exports")]
 #[doc(hidden)]

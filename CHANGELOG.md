@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`nostr-bbs-relay-worker`:** an event whose projection needs a table the schema pass has not completed is refused
+  before storage with `error: relay schema incomplete (<table>); retry later`, instead of being stored and acknowledged
+  without its projection (review r3, suspected S3, confirmed for `broker_cases.stale_after`: the event insert ran and the
+  case upsert failed, its error discarded). Applies to 31402, 31403, 1984, the moderation kinds, kind 0 and kind 40; each
+  table is probed once per isolate with every column the pass gives it. A 31402 whose case upsert fails after storage is
+  now withdrawn and refused (`error: the relay could not record the request's case; retry`). Tests take every column the
+  pass adds away in turn, and whole projection and flag-gated tables.
 - **`nostr-bbs-relay-worker`:** an isolate runs one schema pass at a time. Requests that arrive while a pass is awaiting
   skip the gate (served with the schema the database has) instead of each starting another pass, so the five-attempt cap
   and the backoff now hold under concurrent requests (review r3 finding 13). A request dropped mid-pass releases the claim
