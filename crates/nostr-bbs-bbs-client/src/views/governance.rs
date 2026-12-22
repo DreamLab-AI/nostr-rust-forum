@@ -19,7 +19,6 @@ use nostr_bbs_client_core::stores::case_projection::{
 };
 use nostr_bbs_client_core::stores::kanban_cases::{
     decision_tags, is_kanban_case, may_sign, CaseCard, KanbanCases, KANBAN_CASE_TITLE,
-    REQUESTER_TEXT_LABEL,
 };
 use nostr_bbs_client_core::stores::panel_registry::{
     chain_steps, resolve_panel_for, use_panel_registry, ActionEntry,
@@ -32,6 +31,7 @@ use nostr_bbs_client_core::utils::governance_view::{
     rationale_remaining, rationale_required, rationale_satisfied, safe_context_url,
     DecisionControls, REJECT_ONLY_NOTE,
 };
+use nostr_bbs_client_core::utils::untrusted_text::{move_view, requester_words};
 use nostr_bbs_core::event::UnsignedEvent;
 use nostr_bbs_core::governance::{
     broker::DecisionOutcome, canonical_json_string, RiskTier, KIND_ACTION_RESPONSE,
@@ -58,22 +58,9 @@ fn kanban_body(cases: KanbanCases, act: &ActionEntry) -> AnyView {
             {move || match cases.card(&asked) {
                 CaseCard::Loading => view! { <span class="tui-muted">"Loading the card…"</span> }.into_any(),
                 CaseCard::Refused(why) => view! { <span class="bbs-badge bbs-badge-warn">{why}</span> }.into_any(),
-                CaseCard::Shown(shown) => view! {
-                    <div class="tui-stack">
-                        <div><span class="tui-muted">"Card: "</span><strong><bdi>{shown.title}</bdi></strong></div>
-                        <div style="white-space:pre-wrap;overflow-wrap:anywhere">
-                            <span class="tui-muted">"Description: "</span><bdi>{shown.description}</bdi>
-                        </div>
-                        <div><span class="tui-muted">"Move to column: "</span><bdi>{shown.target}</bdi></div>
-                    </div>
-                }.into_any(),
+                CaseCard::Shown(shown) => move_view(&shown).into_any(),
             }}
-            {words.map(|w| view! {
-                <details open=true>
-                    <summary class="tui-muted">{REQUESTER_TEXT_LABEL}</summary>
-                    <div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:0.82rem"><bdi>{w}</bdi></div>
-                </details>
-            })}
+            {words.map(|w| requester_words(&w))}
         </div>
     }
     .into_any()
@@ -545,6 +532,8 @@ mod tests {
             r"may_sign(&asked, &kanban.card(&asked), &DecisionOutcome::Approve)",
             r"move |outcome: DecisionOutcome| { if !may_sign(&asked, &untrack(|| kanban.card(&asked)), &outcome) {",
             r#"{(!is_kanban).then(|| view! { <button type="button" class="bbs-btn bbs-btn-sm" on:click=move |_| show_delegate"#,
+            r"CaseCard::Shown(shown) => move_view(&shown).into_any(),",
+            r"{words.map(|w| requester_words(&w))}",
             r"disabled=move || submitting.get() || !may_approve.get()",
             r"let title_str = if is_kanban { KANBAN_CASE_TITLE.to_string() }",
             r"let pretty = if is_kanban { String::new() }",

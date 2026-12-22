@@ -20,7 +20,6 @@ use crate::relay::RelayConnection;
 use crate::stores::case_projection::use_case_projection_store;
 use crate::stores::kanban_cases::{
     decision_tags, is_kanban_case, may_sign, CaseCard, KanbanCases, KANBAN_CASE_TITLE,
-    REQUESTER_TEXT_LABEL,
 };
 use crate::stores::panel_registry::{use_panel_registry, ActionEntry, DecisionView, PanelEntry};
 use crate::stores::receipts::use_receipt_store;
@@ -30,6 +29,7 @@ use crate::utils::governance_view::{
     self, CardSection, CaseBoundary, DecisionControls, PanelAck, ACK_ALERTS_ACTION,
     MIN_RATIONALE_LEN,
 };
+use crate::utils::untrusted_text::{move_view, requester_words};
 use nostr_bbs_core::governance::broker::DecisionOutcome;
 use wasm_bindgen_futures::spawn_local;
 
@@ -642,26 +642,9 @@ fn kanban_body(item: &ActionEntry) -> AnyView {
                     <p class="text-amber-400">{why}</p>
                 }
                 .into_any(),
-                CaseCard::Shown(shown) => view! {
-                    <dl class="space-y-1">
-                        <dt class="text-xs uppercase tracking-wide text-gray-500">"Card"</dt>
-                        <dd class="text-white font-medium break-words"><bdi>{shown.title}</bdi></dd>
-                        <dt class="text-xs uppercase tracking-wide text-gray-500">"Description"</dt>
-                        <dd class="text-gray-200 whitespace-pre-wrap break-words max-h-96 overflow-auto">
-                            <bdi>{shown.description}</bdi>
-                        </dd>
-                        <dt class="text-xs uppercase tracking-wide text-gray-500">"Move to column"</dt>
-                        <dd class="text-white break-words"><bdi>{shown.target}</bdi></dd>
-                    </dl>
-                }
-                .into_any(),
+                CaseCard::Shown(shown) => move_view(&shown).into_any(),
             }}
-            {words.map(|w| view! {
-                <details class="border-l-2 border-gray-600 pl-2 text-xs text-gray-400" open=true>
-                    <summary>{REQUESTER_TEXT_LABEL}</summary>
-                    <p class="whitespace-pre-wrap break-words"><bdi>{w}</bdi></p>
-                </details>
-            })}
+            {words.map(|w| requester_words(&w))}
         </div>
     }
     .into_any()
@@ -1547,6 +1530,8 @@ mod tests {
             r"let publish = { move |outcome: DecisionOutcome| { if !asked.with_value(|a| may_sign(a, &untrack(|| cases.card(a)), &outcome)) { return; }",
             r#"{(!is_kanban).then(|| view! { <button class=format!("{btn} bg-blue-500/10"#,
             r"{move || (!is_kanban && is_admin.get()).then(|| view! {",
+            r"CaseCard::Shown(shown) => move_view(&shown).into_any(),",
+            r"{words.map(|w| requester_words(&w))}",
             r"disabled=move || blocked() || !may_approve.get() on:click=move |_| { if may_approve.get_untracked() { (publish.get_value())(outcome.clone()) } }",
             r".filter(|r| !is_kanban && !r.trim().is_empty())",
             r"if !is_kanban && governance_view::has_proposal(&item.fields)",

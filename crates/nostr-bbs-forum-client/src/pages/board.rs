@@ -44,6 +44,7 @@ use crate::relay::{ConnectionState, Filter, RelayConnection};
 use crate::stores::kanban_cases::{shown_move, ShownMove};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param, ZoneVisibility};
+use crate::utils::untrusted_text::move_view;
 
 const KIND_ACTION_REQUEST: u64 = 31402;
 const KIND_ACTION_RESPONSE: u64 = 31403;
@@ -285,16 +286,7 @@ fn in_page_zone(event: &NostrEvent, zone: &str) -> bool {
 /// or why the request may not be approved.
 fn approver_view(shown: Result<ShownMove, nostr_bbs_core::ApproveRefusal>) -> AnyView {
     match shown {
-        Ok(shown) => view! {
-            <div class="w-full text-[11px] text-gray-300 border-l-2 border-amber-500/40 pl-2 break-words">
-                <div>"Card: "<bdi class="text-white">{shown.title}</bdi></div>
-                <div class="whitespace-pre-wrap max-h-48 overflow-auto">
-                    "Description: "<bdi>{shown.description}</bdi>
-                </div>
-                <div>"Move to column: "<bdi>{shown.target}</bdi></div>
-            </div>
-        }
-        .into_any(),
+        Ok(shown) => move_view(&shown).into_any(),
         Err(refusal) => view! {
             <div class="w-full text-[11px] text-amber-400">{refusal.message()}</div>
         }
@@ -1894,6 +1886,7 @@ mod tests {
         for lines in [
             r"if approve { let shown = untrack(|| to_approve.with_value(|f| f(&request_id))); if let Some(Err(refusal)) = shown { toasts.show(refusal.message(), ToastVariant::Error); return; } }",
             r"to_approve.with_value(|f| f(&req)).map(approver_view)",
+            r"Ok(shown) => move_view(&shown).into_any(),",
         ] {
             assert!(page.contains(lines), "{lines}");
         }
