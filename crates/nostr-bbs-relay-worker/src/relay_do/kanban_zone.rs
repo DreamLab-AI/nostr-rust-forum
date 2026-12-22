@@ -39,7 +39,7 @@ pub(crate) enum StoredBoard {
 
 impl StoredBoard {
     /// From the answer to a board lookup (`Err` is a storage failure).
-    pub(crate) fn from_lookup(found: Result<Option<&NostrEvent>, ()>) -> Self {
+    pub(crate) fn from_lookup(found: &Result<Option<NostrEvent>, ()>) -> Self {
         match found {
             Err(()) => Self::Unknown,
             Ok(None) => Self::Absent,
@@ -156,8 +156,7 @@ impl NostrRelayDO {
     }
 
     async fn stored_board(&self, pubkey: &str, d: &str) -> StoredBoard {
-        let found = self.kanban_board_event(pubkey, d).await;
-        StoredBoard::from_lookup(found.as_ref().map(Option::as_ref).map_err(|()| ()))
+        StoredBoard::from_lookup(&self.kanban_board_event(pubkey, d).await)
     }
 }
 
@@ -245,7 +244,7 @@ mod tests {
             e.tags = serde_json::from_str(&t).unwrap();
             e
         });
-        StoredBoard::from_lookup(Ok(found.as_ref()))
+        StoredBoard::from_lookup(&Ok(found))
     }
 
     #[test]
@@ -295,7 +294,7 @@ mod tests {
     fn a_failed_board_lookup_refuses_the_write() {
         for e in [card(Some("family")), card(None), board(Some("family"))] {
             assert_eq!(
-                write_zone(&e, &StoredBoard::from_lookup(Err(())), false),
+                write_zone(&e, &StoredBoard::from_lookup(&Err(())), false),
                 Err(BOARD_LOOKUP_REFUSAL)
             );
         }
