@@ -25,8 +25,8 @@ With default features the crate pulls no copyleft dependency. **A build with
 acceptable (the forum's own workers do).
 
 ```toml
-nostr-bbs-core = "1.0.0-beta.24"                         # permissive
-nostr-bbs-core = { version = "1.0.0-beta.24", features = ["did"] }  # AGPL build
+nostr-bbs-core = "1.0.0-beta.25"                         # permissive
+nostr-bbs-core = { version = "1.0.0-beta.25", features = ["did"] }  # AGPL build
 ```
 
 ## Cryptography
