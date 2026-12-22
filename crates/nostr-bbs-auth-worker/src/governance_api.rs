@@ -1085,6 +1085,24 @@ mod tests {
         }
     }
 
+    /// The routes need the Workers runtime: hold that each asks.
+    #[test]
+    fn each_case_route_asks_who_is_served() {
+        let body = |src: &'static str, name: &str| {
+            let from = src.find(&format!("pub async fn {name}(")).unwrap();
+            let len = src[from..].find("\n}\n").unwrap();
+            &src[from..from + len]
+        };
+        let here = include_str!("governance_api.rs");
+        assert!(body(here, "handle_list_cases").contains(".filter(|row| case_is_served("));
+        assert!(body(here, "handle_get_case").contains(".filter(|row| case_is_served("));
+        assert!(
+            body(here, "handle_list_decisions").contains("rows.retain(|row| decision_is_served(")
+        );
+        let check = body(include_str!("rationale_check.rs"), "handle_check");
+        assert!(check.contains("if !crate::governance_api::case_is_served("));
+    }
+
     #[test]
     fn a_kanban_decision_is_served_to_admins() {
         let kanban = r#"{"tags":[["d","3f2a"],["k","30302"]]}"#;

@@ -858,6 +858,16 @@ mod tests {
             quoted(&e),
             Some(vec![(30301, OWNER.into(), "board1".into())])
         );
+        // A kanban request or decision naming none is its author's.
+        for (kind, tag) in [
+            (31402, t(&["k", "30302"])),
+            (31403, t(&["k", "30302"])),
+            (31403, t(&["d", "kanban-approval:1"])),
+        ] {
+            let e = event(kind, MEMBER, None, vec![tag]);
+            assert_eq!(quoted(&e), Some(vec![]));
+            assert!(!reads(&e, &[], &viewer(Some(OTHER), &["family"])));
+        }
         // An intent naming none is its author's and its agent's.
         let bare = event(KIND_AGENT_INTENT, MEMBER, None, vec![t(&["p", AGENT])]);
         assert!(reads(&bare, &[], &viewer(Some(AGENT), &[])));
@@ -929,7 +939,7 @@ mod tests {
             plain,
         ]);
         let mut query = conn.prepare(QUERY).unwrap();
-        let rows: Vec<(u64, String, u64, u64)> = query
+        let rows: Vec<(i64, String, i64, i64)> = query
             .query_map([], |r| {
                 Ok((
                     r.get("kind")?,
