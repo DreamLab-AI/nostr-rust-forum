@@ -140,9 +140,9 @@ The implemented `forum` profile uses the existing channel dialect. Consult [depl
 
 ## Working status
 
-**Checked 23 November 2026 against main `4a73a7a`; library versions updated 22 December 2026 for 1.0.0-beta.25; the private-storage, search and dormant-flag statements above were re-checked on 20 December 2026 against the worktree HEAD `3537801d` (not a full re-check of this page).** The
-four published library crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) are at **1.0.0-beta.25** on
-crates.io, released together on 22 December. The newest kit tag is `v1.0.0-beta.25`; the workers and the
+**Checked 23 November 2026 against main `4a73a7a`; library versions updated 22 December 2026 for 1.0.0-beta.26; the private-storage, search and dormant-flag statements above were re-checked on 20 December 2026 against the worktree HEAD `3537801d` (not a full re-check of this page).** The
+four published library crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) are at **1.0.0-beta.26** on
+crates.io, released together on 22 December. The newest kit tag is `v1.0.0-beta.26`; the workers and the
 forum and BBS clients are not published and are built from source at a kit commit, and the other crates keep their own
 manifest versions. The upgrade branch `feat/upgrade-phase-0-1` merged at `a80c572` (16 November); its NIP-17 overlay and
 NIP-171 zone key plane ship switched off (see below).
@@ -152,7 +152,7 @@ deleter-scoped deletion sync in the client, per-identity zone keys, drafts and b
 report "not found" only after an authenticated relay answer and, in an encrypted zone, after the zone keys arrive, and
 the gated cross-federation Stratum BBS text, capybara voice and graphical telemetry workspace (ADR-2046). The
 [changelog](CHANGELOG.md) `[1.0.0-beta.21]` through `[1.0.0-beta.23]` sections list them with the rest of those releases, `[1.0.0-beta.24]`
-lists breaking library changes, and `[1.0.0-beta.25]` the current release; open follow-ups are in
+lists breaking library changes, and `[1.0.0-beta.26]` the current release; open follow-ups are in
 [known findings](docs/security/known-findings.md). The operator has exercised the encrypted-zone cold link live on a
 deployment of `fd31193`; the rest of that work has not been re-verified live for this page. The [decision
 ledger](docs/adr/README.md) records decisions, implementation and activation on independent axes.
