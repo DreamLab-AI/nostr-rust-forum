@@ -47,6 +47,7 @@ use nostr_bbs_core::governance;
 use wasm_bindgen::JsValue;
 
 use super::broadcast::EventTreatment;
+use super::decision_gate::level_refusal;
 use super::nip_handlers::{
     decision_id_for_event, plan_supersession, BrokerCaseRow, SupersededDecisionRow,
     SupersessionContext,
@@ -59,7 +60,9 @@ use super::NostrRelayDO;
 pub(crate) const SUPERSEDED_DECISION_SQL: &str = concat!(
     "SELECT d.broker_pubkey AS broker_pubkey, d.case_id AS case_id, \
             d.superseded_by AS superseded_by, \
-            (SELECT c.stale_after FROM broker_cases c WHERE c.id = d.case_id) AS stale_after \
+            (SELECT c.stale_after FROM broker_cases c WHERE c.id = d.case_id) AS stale_after, \
+            (SELECT e.tags FROM broker_cases c JOIN events e ON e.id = c.nostr_event_id \
+             WHERE c.id = d.case_id) AS request_tags \
      FROM broker_decisions d \
      WHERE d.decision_id = ?1 AND (?2 IS NULL OR ",
     decision_row_names_event!("?2"),
@@ -241,10 +244,14 @@ pub(crate) async fn admit<I: SupersessionIo + ?Sized>(
     .map_err(|e| format!("blocked: {}", e.token()))?;
     // A target already marked with this very event was superseded by it: a
     // repeat, or a delivery to complete. Otherwise an expired proposal can
-    // still be rejected, but not adopted (ADR-2013).
+    // still be rejected, but not adopted, and the verb must be the
+    // proposal's own (ADR-2013).
     if target.superseded_by.as_deref() != Some(plan.decision_id.as_str()) {
         let stale_after = target.stale_after.map(|t| t as i64);
         if let Some(reason) = governance::expired_proposal_refusal(event, stale_after) {
+            return Err(reason.to_string());
+        }
+        if let Some(reason) = level_refusal(event, target.request_tags.as_deref()) {
             return Err(reason.to_string());
         }
     }
@@ -543,6 +550,7 @@ mod tests {
                             case_id: r.get(1)?,
                             superseded_by: r.get(2)?,
                             stale_after: r.get::<_, Option<i64>>(3)?.map(|t| t as f64),
+                            request_tags: r.get(4)?,
                         })
                     },
                 )

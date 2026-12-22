@@ -802,6 +802,10 @@ pub(crate) struct SupersededDecisionRow {
     /// When the proposal on that case expires (ADR-2013); `None` for never.
     #[serde(default)]
     pub stale_after: Option<f64>,
+    /// The tags (JSON) of the request that case holds; `None` when it is not
+    /// stored.
+    #[serde(default)]
+    pub request_tags: Option<String>,
 }
 
 /// Why an appeal is refused (stage error `projection-failed`).
@@ -1153,6 +1157,10 @@ impl NostrRelayDO {
         // Validate event structure
         if !Self::validate_event(&event) {
             Self::send_ok(ws, &event.id, false, "invalid: event validation failed");
+            return;
+        }
+        if let Some(reason) = unnamed_event_refusal(&event) {
+            Self::send_ok(ws, &event.id, false, reason);
             return;
         }
 
@@ -2214,6 +2222,23 @@ fn event_shape_ok(event: &NostrEvent, now: u64) -> bool {
     timestamp_drift_ok(event, now)
 }
 
+/// Why an event is refused for having no name, or `None`. Applies to the kinds
+/// whose events are found by their `d`: application data, boards and cards,
+/// moderation, governance and calendar. Its FIRST `d` tag must hold the name,
+/// since that is the one it is stored under.
+pub(crate) fn unnamed_event_refusal(event: &NostrEvent) -> Option<&'static str> {
+    use nostr_bbs_core::{governance, kanban, moderation_events::MOD_KINDS};
+    let named = matches!(event.kind, 30078 | 31922..=31925)
+        || matches!(
+            event.kind,
+            kanban::KIND_KANBAN_BOARD | kanban::KIND_KANBAN_CARD
+        )
+        || MOD_KINDS.contains(&event.kind)
+        || governance::is_governance_kind(event.kind);
+    (named && filter::d_tag_value(event).is_empty())
+        .then_some("invalid: event_unnamed (the first d tag of this kind must hold a name)")
+}
+
 /// Record a moderation event. Binds: id, action, target, admin, reason,
 /// expiry, event id and the event's signed `created_at` (not the time of
 /// receipt: the newest action wins, in the order the admin signed them).
@@ -2303,7 +2328,7 @@ mod key_spelling_tests {
     }
 
     #[test]
-    fn an_author_spelled_in_upper_case_verifies_but_is_refused() {
+    fn an_author_spelled_in_upper_case_is_refused() {
         let author = hex::encode(
             signing_key_from_bytes(&[7; 32])
                 .unwrap()
@@ -2316,10 +2341,7 @@ mod key_spelling_tests {
         assert!(event_shape_ok(&plain, 1));
 
         let shouted = signed_as(&author.to_ascii_uppercase());
-        assert!(
-            nostr_bbs_core::verify_event_strict(&shouted).is_ok(),
-            "the signature check does not catch it"
-        );
+        assert!(nostr_bbs_core::verify_event_strict(&shouted).is_err());
         assert!(!identifiers_ok(&shouted));
         assert!(!event_shape_ok(&shouted, 1));
     }

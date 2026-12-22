@@ -356,6 +356,38 @@ pub fn allowlist_denial_reason(mode: AuthMode, session_authed: bool) -> &'static
 mod tests {
     use super::*;
 
+    /// One key, one session identity: the signer's own key in capitals, with
+    /// an id and signature made over that spelling, does not log in.
+    #[test]
+    fn a_login_must_spell_the_key_in_lower_case() {
+        let key = nostr_bbs_core::keys::signing_key_from_bytes(&[7; 32]).unwrap();
+        let pubkey = hex::encode(key.verifying_key().to_bytes());
+        let url = canonical_relay_url("wss://relay.example");
+        let login = |pubkey: String| {
+            let mut e = NostrEvent {
+                id: String::new(),
+                pubkey,
+                created_at: 100,
+                kind: KIND_AUTH,
+                tags: vec![
+                    vec!["challenge".into(), "c1".into()],
+                    vec!["relay".into(), url.clone()],
+                ],
+                content: String::new(),
+                sig: String::new(),
+            };
+            let id = nostr_bbs_core::event::recompute_event_id(&e);
+            e.id = hex::encode(id);
+            e.sig = hex::encode(key.sign_raw(&id, &[0; 32]).unwrap().to_bytes());
+            evaluate_auth_event(&e, Some("c1"), std::slice::from_ref(&url), 100, 600)
+        };
+        assert!(!matches!(login(pubkey.clone()), AuthVerdict::Rejected(_)));
+        assert!(matches!(
+            login(pubkey.to_uppercase()),
+            AuthVerdict::Rejected("invalid: signature verification failed")
+        ));
+    }
+
     #[test]
     fn empty_allowlist_in_nip42_is_flagged_as_unconfigured() {
         let empty: Vec<String> = Vec::new();

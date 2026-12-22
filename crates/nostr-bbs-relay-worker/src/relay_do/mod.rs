@@ -30,9 +30,13 @@ mod broadcast;
 mod calendar_projection;
 pub(crate) mod case_holding;
 pub(crate) mod case_namespace;
+#[cfg(test)]
+mod d_tag_tests;
 pub(crate) mod decision_binding;
 mod decision_evidence;
 pub(crate) mod decision_gate;
+#[cfg(test)]
+mod decision_level_tests;
 pub(crate) mod envelope_repair;
 mod filter;
 mod governance_deletion;

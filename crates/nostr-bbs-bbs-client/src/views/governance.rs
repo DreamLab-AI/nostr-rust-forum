@@ -26,7 +26,7 @@ use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_client_core::utils::governance_view::{
     decision_content, decision_controls, is_decidable_by, normalise_delegate_pubkey, pretty_fields,
     rationale_remaining, rationale_required, rationale_satisfied, safe_context_url,
-    DecisionControls,
+    DecisionControls, REJECT_ONLY_NOTE,
 };
 use nostr_bbs_core::event::UnsignedEvent;
 use nostr_bbs_core::governance::{
@@ -394,6 +394,15 @@ pub fn AgentsView() -> impl IntoView {
                                                                 >"✗ Reject"</button>
                                                             }.into_any()
                                                         }
+                                                        DecisionControls::RejectOnly => view! {
+                                                            <span class="bbs-muted">{REJECT_ONLY_NOTE}</span>
+                                                            <button
+                                                                type="button"
+                                                                class="bbs-btn bbs-btn-danger bbs-btn-sm"
+                                                                disabled=move || submitting.get()
+                                                                on:click=move |_| submit_reject(DecisionOutcome::Reject)
+                                                            >"✗ Reject"</button>
+                                                        }.into_any(),
                                                         DecisionControls::ApproveReject => view! {
                                                             <button
                                                                 type="button"

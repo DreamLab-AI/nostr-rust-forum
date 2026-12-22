@@ -151,12 +151,23 @@ impl Relay {
     /// A relay holding [`CASE`], opened by [`AGENT`]'s stored request, in
     /// `state`. Returns the relay and the request.
     pub(crate) fn with_case(state: &str, tier: Option<&str>) -> (Self, NostrEvent) {
+        Self::with_request(state, tier, &[])
+    }
+
+    /// [`Relay::with_case`] whose request carries `more` tags.
+    pub(crate) fn with_request(
+        state: &str,
+        tier: Option<&str>,
+        more: &[&[&str]],
+    ) -> (Self, NostrEvent) {
         let relay = Self::new();
+        let mut tags = vec![tag(&["d", CASE])];
+        tags.extend(more.iter().map(|t| tag(t)));
         let request = sign(
             AGENT,
             governance::KIND_ACTION_REQUEST,
             50,
-            vec![tag(&["d", CASE])],
+            tags,
             r#"{"fields":{}}"#,
         );
         assert_eq!(
@@ -489,6 +500,7 @@ impl GovernanceIo for Relay {
                     assigned_to: r.get(7)?,
                     updated_at: r.get::<_, i64>(8)? as f64,
                     stale_after: r.get::<_, Option<i64>>(9)?.map(|t| t as f64),
+                    request_tags: r.get(10)?,
                 })
             })
             .optional()
@@ -709,6 +721,7 @@ impl SupersessionIo for Relay {
                         case_id: r.get(1)?,
                         superseded_by: r.get(2)?,
                         stale_after: r.get::<_, Option<i64>>(3)?.map(|t| t as f64),
+                        request_tags: r.get(4)?,
                     })
                 },
             )

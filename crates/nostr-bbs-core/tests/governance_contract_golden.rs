@@ -1010,7 +1010,7 @@ fn first_order_vectors() -> Value {
 const EXPIRED_FILE: &str = "expired-proposal-vectors.json";
 
 /// The rule the expired-proposal vectors pin, repeated in the contract README.
-const EXPIRED_RULE: &str = "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule. The requests list pins which expiry a relay accepts on a new 31402: with a level tag, a stale_after that is not a whole number of unix seconds or an RFC 3339 date and time with an offset, or that appears only inside fields, is refused with proposal_expiry_unreadable; a stale_after without a level tag is refused with proposal_level_missing. A proposal without a stale_after is admitted and never expires, and this contract sets no upper bound on an expiry.";
+const EXPIRED_RULE: &str = "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule. The requests list pins which expiry a relay accepts on a new 31402: with a level tag, a stale_after that is not a whole number of unix seconds or an RFC 3339 date and time with an offset, and an expiry given only inside fields or only as staleAfter, are refused with proposal_expiry_unreadable; content that is not a JSON object is refused with proposal_content_unreadable; an expiry in any of those places without a level tag is refused with proposal_level_missing. A proposal without an expiry is admitted and never expires, and this contract sets no upper bound on an expiry.";
 
 /// The expired-proposal vectors: events either side of the expiry, and the
 /// relay's answer under [`EXPIRED_RULE`].
@@ -1159,6 +1159,26 @@ fn expiry_request_vectors() -> Vec<Value> {
             json!({ "fields": { "stale_after": "2026-09-22T13:00:00Z" } }),
         ),
         (
+            "expiry-without-an-offset",
+            true,
+            json!({ "stale_after": "2026-09-22T13:00:00" }),
+        ),
+        (
+            "expiry-only-as-staleafter",
+            true,
+            json!({ "staleAfter": "2026-09-22T13:00:00Z" }),
+        ),
+        (
+            "expiry-inside-fields-without-a-level",
+            false,
+            json!({ "fields": { "stale_after": "2026-09-22T13:00:00Z" } }),
+        ),
+        (
+            "content-that-is-not-an-object",
+            true,
+            json!([{ "stale_after": "2026-09-22T13:00:00Z" }]),
+        ),
+        (
             "expiry-without-a-level",
             false,
             json!({ "stale_after": "2026-09-22T13:00:00Z" }),
@@ -1167,7 +1187,9 @@ fn expiry_request_vectors() -> Vec<Value> {
     let vectors: Vec<Value> = cases
         .into_iter()
         .map(|(name, level, mut content)| {
-            content["iri"] = json!(IRI);
+            if let Some(fields) = content.as_object_mut() {
+                fields.insert("iri".into(), json!(IRI));
+            }
             let mut tags = vec![
                 tag(&["d", &format!("vault-{}", "0f".repeat(32))]),
                 tag(&["context_url", IRI]),
@@ -1195,7 +1217,7 @@ fn expiry_request_vectors() -> Vec<Value> {
     let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
     assert_eq!(
         admitted,
-        [true, true, true, true, true, false, false, false, false, false, false]
+        [[true; 5].as_slice(), [false; 10].as_slice()].concat()
     );
     vectors
 }
@@ -1204,32 +1226,41 @@ fn expiry_request_vectors() -> Vec<Value> {
 const PROPOSAL_DECISION_FILE: &str = "proposal-decision-vectors.json";
 
 /// The rule the proposal-decision vectors pin, repeated in the contract README.
-const PROPOSAL_DECISION_RULE: &str = "Which decision lets a consumer apply an ontology proposal, a 31402 on the ontology-governance panel whose level is content, schema or demotion. approve adopts what was proposed, whatever its level. promote adopts a content or schema proposal, never a demotion. demote adopts a demotion, never a content or schema proposal. promote and demote carry the proposal's iri in the signed content; with another iri they adopt nothing, and an iri on approve must also be the proposal's. reject, amend, delegate and precedent adopt nothing, and nothing adopts a proposal of any other level. This is the consumer's rule: a relay stores each of these decisions when the other vector files allow it.";
+const PROPOSAL_DECISION_RULE: &str = "Which decision lets a consumer apply an ontology proposal, a 31402 on the ontology-governance panel whose level is content, schema or demotion. approve adopts what was proposed, whatever its level. promote adopts a content or schema proposal, never a demotion. demote adopts a demotion, never a content or schema proposal. promote and demote carry the proposal's iri in the signed content; with another iri they adopt nothing, with none they are no decision at all, and an iri on approve must also be the proposal's. reject, amend, delegate and precedent adopt nothing, and nothing adopts a proposal of any other level or with no level tag. This is the consumer's rule (adopts). A relay refuses before storage, with \"blocked: decision_level_mismatch\", a promote or demote, first-order or superseding, on a case whose request has a level tag that the verb does not adopt; it stores each other decision when the other vector files allow it (refusal is its answer to the decision on the open case, null when it stores it). A relay may hold decisions it took before that, so a consumer applies the rule itself.";
 
 /// Every verb on a proposal of each level, and whether a consumer may apply it
 /// under [`PROPOSAL_DECISION_RULE`].
 fn proposal_decision_vectors() -> Value {
-    let request = |level: &str| {
+    // A request with no level tag declares no expiry either: a relay refuses
+    // one that does (`expiry_request_vectors`).
+    let request = |level: Option<&str>| {
+        let mut tags = vec![
+            tag(&["d", &format!("vault-{}", "0f".repeat(32))]),
+            tag(&["context_url", IRI]),
+        ];
+        let mut content = json!({ "kind": "amend", "iri": IRI, "page": "Golden Example" });
+        if let Some(level) = level {
+            tags.push(tag(&["level", level]));
+            content["level"] = json!(level);
+            content["stale_after"] = json!("2026-10-06T12:00:00Z");
+        }
+        tags.push(tag(&["panel", PANEL_ID]));
         signed(
             AGENT_SECRET,
             governance::KIND_ACTION_REQUEST,
             NOW,
-            vec![
-                tag(&["d", &format!("vault-{}", "0f".repeat(32))]),
-                tag(&["context_url", IRI]),
-                tag(&["level", level]),
-                tag(&["panel", PANEL_ID]),
-            ],
-            canonical_json_string(&json!({
-                "level": level,
-                "kind": "amend",
-                "iri": IRI,
-                "page": "Golden Example",
-                "stale_after": "2026-10-06T12:00:00Z",
-            })),
+            tags,
+            canonical_json_string(&content),
         )
     };
-    let requests = ["content", "schema", "demotion", "retirement"].map(|l| (l, request(l)));
+    let requests = [
+        ("content", Some("content")),
+        ("schema", Some("schema")),
+        ("demotion", Some("demotion")),
+        ("retirement", Some("retirement")),
+        ("no-level", None),
+    ]
+    .map(|(name, level)| (name, level, request(level)));
     let other = "urn:ngm:class:another-example";
     let decisions = [
         ("approve", json!({ "action": "approve" })),
@@ -1257,10 +1288,13 @@ fn proposal_decision_vectors() -> Value {
             "demote-of-another-subject",
             json!({ "action": "demote", "iri": other }),
         ),
+        ("promote-without-an-iri", json!({ "action": "promote" })),
+        ("demote-without-an-iri", json!({ "action": "demote" })),
     ];
     let mut vectors = Vec::new();
     let mut adopting = Vec::new();
-    for (level, request) in &requests {
+    let mut refused = Vec::new();
+    for (request_name, level, request) in &requests {
         for (name, content) in &decisions {
             let mut content = content.clone();
             content["reasoning"] = json!(HUMAN_RATIONALE);
@@ -1274,16 +1308,41 @@ fn proposal_decision_vectors() -> Value {
                 ],
                 canonical_json_string(&content),
             );
-            let adopts =
-                ontology_governance::decision_adopts_proposal(level, IRI, &decision.content);
-            let name = format!("{level}-{name}");
+            let adopts = ontology_governance::decision_adopts_proposal(
+                level.unwrap_or_default(),
+                IRI,
+                &decision.content,
+            );
+            let case = governance::DecidableCase {
+                state: "open",
+                created_by: &request.pubkey,
+                category: "manual_submission",
+                effective_tier: None,
+                from_share_state: None,
+                to_share_state: None,
+                decided_by_this: false,
+            };
+            let refusal =
+                governance::first_order_decision_refusal(&decision, &case).or_else(|| {
+                    ontology_governance::decision_level_refusal(&request.tags, &decision.content)
+                });
+            assert!(
+                !adopts || refusal.is_none(),
+                "an adopting decision is stored"
+            );
+            let name = format!("{request_name}-{name}");
+            if refusal == Some(ontology_governance::DECISION_LEVEL_MISMATCH) {
+                refused.push(name.clone());
+            }
             if adopts {
                 adopting.push(name.clone());
             }
             vectors.push(json!({
                 "name": name,
+                "request": request_name,
                 "level": level,
                 "adopts": adopts,
+                "refusal": refusal,
                 "decision": decision,
             }));
         }
@@ -1299,9 +1358,24 @@ fn proposal_decision_vectors() -> Value {
             "demotion-demote",
         ]
     );
+    assert_eq!(
+        refused,
+        [
+            "content-demote",
+            "content-demote-of-another-subject",
+            "schema-demote",
+            "schema-demote-of-another-subject",
+            "demotion-promote",
+            "demotion-promote-of-another-subject",
+            "retirement-promote",
+            "retirement-demote",
+            "retirement-promote-of-another-subject",
+            "retirement-demote-of-another-subject",
+        ]
+    );
     let requests: serde_json::Map<String, Value> = requests
         .into_iter()
-        .map(|(level, event)| (level.to_string(), json!(event)))
+        .map(|(name, _, event)| (name.to_string(), json!(event)))
         .collect();
     json!({ "rule": PROPOSAL_DECISION_RULE, "requests": requests, "vectors": vectors })
 }
@@ -2139,6 +2213,7 @@ fn manifest(files: &[(u64, &str, &str)]) -> Value {
     json!({
         "contract": "governance",
         "version": 1,
+        "revision": "1.1",
         "kind_range": { "min": *governance::GOVERNANCE_KIND_RANGE.start(), "max": *governance::GOVERNANCE_KIND_RANGE.end() },
         "kinds": kinds,
         "enums": {
