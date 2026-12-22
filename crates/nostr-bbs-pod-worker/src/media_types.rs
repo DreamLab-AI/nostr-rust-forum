@@ -264,9 +264,9 @@ pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
     if is_sealed_file(c.name) {
         return check_sealed_upload(c);
     }
-    // Pictures too. With the switch off no encrypted file is taken either, so
-    // the rule is off with it.
-    if c.enabled && c.encrypted_zone {
+    // Pictures too, and whatever the switch says: with it off nothing at all
+    // can be attached in an encrypted zone.
+    if c.encrypted_zone {
         return Err(Refusal::EncryptionRequired);
     }
     let by_name = kind_for_name(c.name);
@@ -305,8 +305,8 @@ pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
 }
 
 /// The rules for an encrypted file: the switch, the opaque type, the name, its
-/// size class, and that it starts as an age file. What it holds cannot be
-/// checked here; the clients check it before encrypting and after decrypting.
+/// size class, and that it has the form of an age file. Whether it really is
+/// one, and what it holds, cannot be checked here; the clients check it before encrypting and after decrypting.
 /// The switch stops all of them, because a picture cannot be told from a book.
 fn check_sealed_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
     if !c.enabled {
@@ -320,7 +320,7 @@ fn check_sealed_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
     if c.declared_len.is_some_and(|n| n > cap) || c.body.len() as u64 > cap {
         return Err(Refusal::TooLarge);
     }
-    if !c.body.starts_with(AGE_MAGIC) {
+    if !has_age_form(c.body) {
         return Err(Refusal::ContentMismatch);
     }
     let expires_at = name.expires_at();
@@ -432,7 +432,9 @@ mod tests {
     }
 
     fn sealed(len: usize) -> Vec<u8> {
+        let line = "Q".repeat(43);
         let mut v = AGE_MAGIC.to_vec();
+        v.extend(format!("-> X25519 {line}\n{line}\n--- {line}\n").bytes());
         v.resize(len, 0x5A);
         v
     }
@@ -575,18 +577,23 @@ mod tests {
             (BOOK, "application/epub+zip", epub(0)),
         ];
         for (name, ct, body) in &clear {
-            assert_eq!(
-                put(name, ct, body, true),
-                Err(Refusal::EncryptionRequired),
-                "{name}"
-            );
-            assert_ne!(
-                put(name, ct, body, false),
-                Err(Refusal::EncryptionRequired),
-                "off with the switch: {name}"
-            );
+            // The kill switch does not let them in again.
+            for enabled in [true, false] {
+                assert_eq!(
+                    put(name, ct, body, enabled),
+                    Err(Refusal::EncryptionRequired),
+                    "{name} {enabled}"
+                );
+            }
         }
-        // Calling a clear file encrypted does not get it in.
+        // Calling a clear file encrypted does not get it in, nor does the first
+        // line of an age file put before one.
+        let mut dressed = AGE_MAGIC.to_vec();
+        dressed.extend(b"<!doctype html><p>readable</p>".repeat(20));
+        assert_eq!(
+            put("1700000000000-0a1b-keep.age", SEALED_TYPE, &dressed, true),
+            Err(Refusal::ContentMismatch)
+        );
         assert_eq!(
             put("1700000000000-0a1b-keep.age", SEALED_TYPE, &epub(0), true),
             Err(Refusal::ContentMismatch)
