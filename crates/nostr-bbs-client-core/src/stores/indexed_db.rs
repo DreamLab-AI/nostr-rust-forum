@@ -1230,4 +1230,32 @@ mod tests {
             "a flag-off legacy row is already where it belongs: never moved"
         );
     }
+
+    /// Storing a key deletes the row without an owner it takes over. That row
+    /// may hold another account's DIFFERENT key, its only copy, so the delete
+    /// must see only a row [`key_owner::claimable`] has accepted (same secret,
+    /// tested there). The transaction needs a browser, so its text is checked.
+    #[test]
+    fn storing_a_key_deletes_no_ownerless_row_that_holds_another_key() {
+        let src: String = include_str!("indexed_db.rs")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .collect();
+        let body = src
+            .split_once("pub async fn put_zone_key_unless_conflicting(")
+            .and_then(|(_, rest)| rest.split_once("pub async fn "))
+            .expect("the function")
+            .0;
+        let taken = "let ownerless = row_in(&store, &store_id).await?\
+                     .filter(|r| key_owner::claimable(r, key));";
+        assert_eq!(body.matches(taken).count(), 1, "only a row with this key");
+        assert_eq!(body.matches("let ownerless").count(), 1, "never rebound");
+        assert_eq!(body.matches(".delete(").count(), 1);
+        let guarded = "if ownerless.is_some() {idb_request_result(&store.delete(";
+        assert!(body.contains(guarded), "no such row, no delete");
+        // A conflict with the account's own key returns before the delete.
+        let conflict = body.find("return Ok(ZoneKeyPut::Conflict(held));");
+        assert!(conflict.expect("the guard") < body.find(guarded).unwrap());
+    }
 }
