@@ -18,6 +18,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   description, and a move with other text is refused (`kanban_approval_text_changed`). `KANBAN_APPROVAL_GATE` still ships
   as `warn`; ask again for moves already pending before setting `enforce`.
 - **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
+- The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
 
 ## [1.0.0-beta.26] — 2026-12-22
 
