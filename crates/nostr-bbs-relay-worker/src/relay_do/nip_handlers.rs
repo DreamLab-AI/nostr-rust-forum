@@ -2595,6 +2595,9 @@ impl NostrRelayDO {
         // event withheld by zone access was never read, so we tally survivors and
         // batch a single `posts_read` increment at EOSE for the TL0→TL1 promotion.
         let mut delivered: i32 = 0;
+        // Together, before the per-event gate: one D1 round trip per reaction
+        // took seconds on a cold relay.
+        self.prefetch_reference_targets(&events).await;
         for event in &events {
             let readable = match &read_set {
                 Some(set) => gift_wrap_readable_by_any(event, set),
@@ -2900,6 +2903,10 @@ pub(crate) fn is_reference_kind(kind: u64) -> bool {
     matches!(kind, 7 | 1111 | 1984)
 }
 
+/// The stored event with id `?1`.
+pub(crate) const TARGET_BY_ID_SQL: &str =
+    "SELECT id, pubkey, created_at, kind, tags, content, sig FROM events WHERE id = ?1";
+
 /// Sealed envelopes wrapping the original whose id is `?1`, by their whole
 /// wire shape (kind 42, a well-formed `sealed` tag naming `?1` with a decimal
 /// version, a `zk` tag) and a TRUSTED sealer. A bare `sealed` tag on any other
@@ -2916,7 +2923,7 @@ pub(crate) fn is_reference_kind(kind: u64) -> bool {
 /// an old topic). INGEST stays strict: `sealed_write_rejection` still admits
 /// envelopes from current admins alone, and moderator deletion of envelopes
 /// still requires a current admin author.
-const SEALED_TARGET_SQL: &str =
+pub(crate) const SEALED_TARGET_SQL: &str =
     "SELECT s.id AS id, s.pubkey AS pubkey, s.created_at AS created_at, \
      s.kind AS kind, s.tags AS tags, s.content AS content, s.sig AS sig \
      FROM event_tags t JOIN events s ON s.id = t.event_id AND s.kind = 42 \
@@ -3441,9 +3448,7 @@ impl NostrRelayDO {
         use TargetLookupError::Unavailable as U;
         let db = self.env.d1("DB").map_err(|_| U)?;
         let by_id: Vec<super::storage::EventRow> = db
-            .prepare(
-                "SELECT id, pubkey, created_at, kind, tags, content, sig FROM events WHERE id = ?1",
-            )
+            .prepare(TARGET_BY_ID_SQL)
             .bind(&[JsValue::from_str(id)])
             .map_err(|_| U)?
             .all()
@@ -3493,63 +3498,40 @@ impl NostrRelayDO {
     /// to a comment) contributes the channels of ALL its own targets, one hop
     /// deep (review finding 2). Several envelope matches that disagree on
     /// their channel, an unknown target at any depth, or a D1 failure ->
-    /// `Err`. Only direct resolutions are memoised (60 s positive, 5 s
-    /// unknown), so a result never depends on the hop budget left.
+    /// `Err`. Only direct resolutions are memoised here (60 s positive, 5 s
+    /// unknown), so a result never depends on the hop budget left. A REQ or
+    /// COUNT resolves its whole answer's targets first, in a few statements
+    /// (`reference_lookup`), and then finds them in the memos.
     pub(crate) async fn reference_target_channels(
         &self,
         id: &str,
         hops: u8,
     ) -> Result<Vec<String>, ()> {
+        use super::reference_lookup::Resolution;
         let now = auth::js_now_secs();
-        if let Some(hit) = self.ref_target_cache.get(id, now) {
-            return Ok(hit);
-        }
-        if self.ref_unknown_cache.get(id, now).is_some() {
-            return Err(());
+        if let Some(answer) = self.ref_memos.get(id, hops, now) {
+            return answer;
         }
         let targets = match self.lookup_target_events(id).await {
             Ok(t) => t,
             Err(()) => {
-                self.ref_unknown_cache.insert(id, (), now);
+                self.ref_memos.remember(id, Resolution::Missing, now);
                 return Err(());
             }
         };
-        let mut channels: Vec<String> = Vec::new();
-        let mut direct = true;
-        let mut direct_channels: Vec<Option<String>> = Vec::new();
-        for target in &targets {
-            if is_reference_kind(target.kind) {
-                direct = false;
-                if hops == 0 {
-                    return Err(());
-                }
-                let next_targets = reference_targets(target);
-                if next_targets.is_empty() || next_targets.len() > MAX_REFERENCE_TARGETS {
-                    return Err(());
-                }
-                for next in next_targets {
-                    for c in Box::pin(self.reference_target_channels(&next, hops - 1)).await? {
-                        if !channels.contains(&c) {
-                            channels.push(c);
-                        }
-                    }
-                }
-            } else {
-                let c = stored_target_channel(target);
-                direct_channels.push(c.clone());
-                if let Some(c) = c {
-                    if !channels.contains(&c) {
-                        channels.push(c);
-                    }
+        let shape = super::reference_lookup::target_shape(&targets)?.within(hops)?;
+        if shape.next.is_empty() {
+            self.ref_memos
+                .remember(id, Resolution::Direct(shape.channels.clone()), now);
+            return Ok(shape.channels);
+        }
+        let mut channels = shape.channels;
+        for next in shape.next {
+            for c in Box::pin(self.reference_target_channels(&next, hops - 1)).await? {
+                if !channels.contains(&c) {
+                    channels.push(c);
                 }
             }
-        }
-        // Several envelopes for one original must agree on where it lives.
-        if direct_channels.windows(2).any(|w| w[0] != w[1]) {
-            return Err(());
-        }
-        if direct {
-            self.ref_target_cache.insert(id, channels.clone(), now);
         }
         Ok(channels)
     }
@@ -3563,7 +3545,7 @@ impl NostrRelayDO {
     async fn stored_channel_known(&self, channel_id: &str) -> Result<(), TargetLookupError> {
         use TargetLookupError::Unavailable as U;
         let now = auth::js_now_secs();
-        if let Some(hit) = self.ref_target_cache.get(channel_id, now) {
+        if let Some(hit) = self.ref_memos.direct.get(channel_id, now) {
             return if hit.len() == 1 && hit[0] == channel_id {
                 Ok(())
             } else {
@@ -3584,7 +3566,8 @@ impl NostrRelayDO {
             .map_err(|_| U)?;
         match row {
             Some(r) if r.id == channel_id => {
-                self.ref_target_cache
+                self.ref_memos
+                    .direct
                     .insert(channel_id, vec![channel_id.to_string()], now);
                 Ok(())
             }
@@ -4233,6 +4216,7 @@ impl NostrRelayDO {
         };
 
         let mut count: u64 = 0;
+        self.prefetch_reference_targets(&events).await;
         for event in &events {
             let readable = match &read_set {
                 Some(set) => gift_wrap_readable_by_any(event, set),

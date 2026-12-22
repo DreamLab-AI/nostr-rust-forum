@@ -34,6 +34,8 @@ use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
 use nostr_bbs_client_core::stores::reactions::use_reaction_store;
 use nostr_bbs_client_core::stores::thread_subs::use_thread_subs;
 use nostr_bbs_client_core::stores::topic_read::{read_mark_for, use_topic_read};
+#[cfg(target_arch = "wasm32")]
+use nostr_bbs_client_core::stores::zones::media_target_for_section;
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_client_core::topics::pages::{scroll_target, PageCard, PageSelector, TopicPageState};
@@ -44,6 +46,7 @@ use nostr_bbs_client_core::topics::{
     topic_title, updated_accessible_name, updated_label, with_topic_stats, BoardInputs,
     FrozenBoard, ReplyView, TopicSummary, FIRST_PAINT_TIMEOUT_MS, FREEZE_CAP_MS,
 };
+use nostr_bbs_client_core::utils::attachment::ACCEPT_IMAGES_ONLY;
 use nostr_bbs_client_core::utils::lookup::{deadline_for, key_state_memo, zone_is_gated};
 use nostr_bbs_client_core::utils::scroll_anchor;
 use nostr_bbs_client_core::utils::{format_relative_time, set_timeout_once, shorten_pubkey};
@@ -578,7 +581,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
             <Show when=move || show_new_topic.try_get().unwrap_or(false) fallback=|| ()>
                 <PostComposer
                     channel_id=cid.get_value()
-                    zone_id=zone_id.clone()
                     topic=None
                     reply_to=RwSignal::new(None)
                     placeholder="Start a new topic (Markdown supported · paste or attach images)…"
@@ -893,10 +895,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
 
     let zones = load_zones();
     let resolved_zone = resolve_zone_param(&zone, &zones).cloned();
-    let zone_id = resolved_zone
-        .as_ref()
-        .map(|z| z.id.clone())
-        .unwrap_or_else(|| zone.clone());
     let is_enc = encryption_enabled() && resolved_zone.as_ref().is_some_and(|z| z.encrypted);
     let gated = zone_is_gated(&zone, &zones);
     let cid = StoredValue::new(channel_id.clone());
@@ -1567,7 +1565,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
 
             <PostComposer
                 channel_id=channel_id.clone()
-                zone_id=zone_id
                 topic=Some(topic_sig)
                 reply_to=reply_to
                 placeholder="Write a reply (Markdown · @mention · paste/attach image)…"
@@ -2152,7 +2149,6 @@ fn PostImage(src: String, forum_href: String) -> impl IntoView {
 #[component]
 fn PostComposer(
     channel_id: String,
-    zone_id: String,
     topic: Option<Signal<Option<NostrEvent>>>,
     reply_to: RwSignal<Option<(String, String)>>,
     placeholder: &'static str,
@@ -2170,6 +2166,7 @@ fn PostComposer(
     let relay = expect_context::<RelayConnection>();
     let toasts = use_toasts();
     let cfg = use_context::<StoredValue<BbsConfig>>().expect("BbsConfig");
+    let channels = use_channel_store();
 
     let initial_draft = load_draft(auth.pubkey().get_untracked().as_deref(), &channel_id);
     let text = RwSignal::new(initial_draft);
@@ -2307,7 +2304,7 @@ fn PostComposer(
     };
 
     let on_pick_file = {
-        let zid = zone_id.clone();
+        let cid = channel_id.clone();
         move |ev: web_sys::Event| {
             #[cfg(target_arch = "wasm32")]
             {
@@ -2322,13 +2319,31 @@ fn PostComposer(
                     return;
                 };
                 inp.set_value("");
+                // The board's own section decides, as in the forum; one not
+                // loaded yet is in no zone, so nothing is uploaded.
+                let section = channels.channels.with_untracked(|cs| {
+                    cs.iter().find(|c| c.id == cid).map(|c| c.section.clone())
+                });
+                let container = match crate::upload::plan_upload(
+                    &file.name(),
+                    &file.type_(),
+                    file.size() as u64,
+                    &media_target_for_section(section.as_deref()),
+                    &load_zones(),
+                    encryption_enabled(),
+                ) {
+                    Ok(container) => container,
+                    Err(refusal) => {
+                        toasts.show(refusal, ToastVariant::Warning);
+                        return;
+                    }
+                };
                 let Some(signer) = auth.get_signer() else {
                     toasts.show("Sign in to upload images", ToastVariant::Warning);
                     return;
                 };
                 let pk = signer.public_key().to_string();
                 let pod_api = cfg.with_value(|c| c.pod_api.clone());
-                let zid = zid.clone();
                 uploading.set(true);
                 wasm_bindgen_futures::spawn_local(async move {
                     let effective_pod = if !pod_api.is_empty() {
@@ -2336,12 +2351,12 @@ fn PostComposer(
                     } else {
                         nostr_bbs_client_core::utils::relay_url::pod_api_base()
                     };
-                    let _ = zid;
                     let res = crate::upload::compress_and_upload(
                         &file,
                         &pk,
                         signer.as_ref(),
                         &effective_pod,
+                        &container,
                     )
                     .await;
                     match res {
@@ -2360,7 +2375,7 @@ fn PostComposer(
                 });
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = (ev, &zid, &cfg);
+            let _ = (ev, &cid, &cfg, channels);
         }
     };
 
@@ -2424,7 +2439,7 @@ fn PostComposer(
                             <input
                                 node_ref=file_ref
                                 type="file"
-                                accept="image/*"
+                                accept=ACCEPT_IMAGES_ONLY
                                 class="bbs-file-input"
                                 on:change=op
                             />

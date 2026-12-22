@@ -6,6 +6,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- `attachment`: the types, size limits, object-name grammar and content checks for files attached to messages, shared
+  by the pod worker and the forum client, and the `for` parameter that says what a public upload is for (additive).
 - New `ontology_governance::{proposal_expiry_refusal, PROPOSAL_EXPIRY_UNREADABLE, PROPOSAL_LEVEL_MISSING}` and
   `ontology_governance::decision_adopts_proposal` (ADR-2013).
 - New `governance::{panel_action_would_evict, PANEL_ACTION_REPLACES_RESPONSE}`. `panel_action` compares decision words

@@ -2,12 +2,15 @@
 //! to the pod-api. Glass card with dashed amber border.
 
 use crate::auth::use_auth;
+use crate::components::message_input::{choose_file, transfer_files, Incoming};
+use crate::utils::attachment::AttachmentRefusal;
 use crate::utils::image_compress::{compress_image_default, generate_thumbnail};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-const MAX_SIZE: u64 = 5 * 1024 * 1024;
+/// The composer's picture limit, from the shared attachment table.
+const MAX_SIZE: u64 = crate::utils::attachment::PICTURE_MAX_BYTES;
 
 #[derive(Clone, Debug, PartialEq)]
 enum State {
@@ -25,11 +28,11 @@ enum State {
 pub(crate) fn ImageUpload(
     on_upload: Callback<String>,
     #[prop(default = "image/*")] accept: &'static str,
-    /// A file handed in from outside (a paste in the host page): it is taken
+    /// What a paste carried, handed in from outside (a paste in the host page): it is taken
     /// into the preview state exactly as a dropped file is, and the signal
     /// is cleared, so the host can stage the next one.
     #[prop(optional)]
-    staged: Option<RwSignal<Option<web_sys::File>>>,
+    staged: Option<RwSignal<Option<Incoming<web_sys::File>>>>,
 ) -> impl IntoView {
     let state = RwSignal::new(State::Idle);
     let drag = RwSignal::new(false);
@@ -78,6 +81,13 @@ pub(crate) fn ImageUpload(
         onload.forget();
     };
 
+    // One file is taken; several are refused aloud.
+    let take = move |incoming: Incoming<web_sys::File>| match incoming {
+        Incoming::Nothing => {}
+        Incoming::File(file) => process(file),
+        Incoming::Several => state.set(State::Err(AttachmentRefusal::SeveralFiles.message())),
+    };
+
     let on_zone_click = move |_| {
         if let Some(el) = input_ref.get() {
             let el: web_sys::HtmlElement = el.into();
@@ -86,9 +96,9 @@ pub(crate) fn ImageUpload(
     };
     if let Some(staged) = staged {
         Effect::new(move |_| {
-            if let Some(file) = staged.get() {
+            if let Some(incoming) = staged.get() {
                 staged.set(None);
-                process(file);
+                take(incoming);
             }
         });
     }
@@ -112,11 +122,7 @@ pub(crate) fn ImageUpload(
         ev.prevent_default();
         drag.set(false);
         if let Some(dt) = ev.data_transfer() {
-            if let Some(files) = dt.files() {
-                if let Some(f) = files.get(0) {
-                    process(f);
-                }
-            }
+            take(choose_file(transfer_files(&dt), false));
         }
     };
 
@@ -170,7 +176,7 @@ pub(crate) fn ImageUpload(
                 signer.as_ref(),
                 // DM attachments only: DMs are not zones, so they keep the
                 // public media container (zone media is for zone channels).
-                &crate::utils::restricted_media::MediaTarget::Public,
+                &crate::utils::restricted_media::MediaTarget::DirectMessage,
             )
             .await
             {

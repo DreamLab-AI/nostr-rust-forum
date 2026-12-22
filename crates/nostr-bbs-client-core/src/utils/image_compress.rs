@@ -151,15 +151,3 @@ fn scale_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     let new_h = (height as f64 * ratio).round().max(1.0) as u32;
     (new_w, new_h)
 }
-
-/// Check if a file's MIME type is an accepted image format.
-pub fn is_accepted_image(file: &web_sys::File) -> bool {
-    let t = file.type_();
-    matches!(
-        t.as_str(),
-        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
-    )
-}
-
-/// Maximum pre-compression file size in bytes (5 MB).
-pub const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;

@@ -3,6 +3,7 @@
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::emoji::COMPOSER_QUICK;
+use std::future::Future;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -13,45 +14,167 @@ use crate::components::mention_autocomplete::{
     local_candidates, merge_candidates, search_profiles, MentionAutocomplete, MentionCandidate,
     NETWORK_SEARCH_MIN_LEN,
 };
-use crate::utils::image_compress::{
-    compress_image_default, generate_thumbnail, is_accepted_image, MAX_FILE_SIZE,
+use crate::utils::attachment::{
+    check_contents, format_size, judge_file, Accepted, AttachmentKind, AttachmentRefusal, Place,
+    MAGIC_HEAD_BYTES, SEALED_PICTURE_NOTE,
 };
-use crate::utils::pod_client::upload_image_with_thumbnail_signer;
+use crate::utils::image_compress::{compress_image_default, generate_thumbnail};
+use crate::utils::pod_client::{
+    attachment_upload_url, read_file_head, upload_file_xhr, upload_image_with_thumbnail_signer,
+    UploadError, UploadHandle,
+};
+use crate::utils::restricted_media::{discard_upload, MediaTarget};
 
-/// Pending image attachment for preview before sending.
+/// The line the composer shows under a staged video.
+const VIDEO_LIFETIME_NOTE: &str = "Videos are removed after 14 days";
+
+/// Pending attachment for preview before sending: a picture (previewed
+/// through a data URL, compressed on send) or a video or EPUB (`kind` set,
+/// uploaded as is on send).
 #[derive(Clone, Debug)]
 struct ImageAttachment {
     file: web_sys::File,
     data_url: String,
     name: String,
+    /// `Some` for a video or EPUB; `None` for a picture.
+    kind: Option<AttachmentKind>,
+    size: u64,
 }
 
-/// The image on a paste event's clipboard, when the paste is an image and
-/// nothing else. Office and Docs copies carry the text AND a rendering of it
-/// as an image, and the text is what was meant, so an image is only taken
-/// when no plain text came with it. `items()` is read first (Safari exposes a
-/// pasted image reliably only there), `files()` as the fallback.
-pub(crate) fn pasted_image(ev: &web_sys::ClipboardEvent) -> Option<web_sys::File> {
-    let dt = ev.clipboard_data()?;
+/// What a paste or a drop carried, as far as attaching goes.
+#[derive(Clone, Debug)]
+pub(crate) enum Incoming<F> {
+    /// No file: leave the event to the browser.
+    Nothing,
+    /// One file to judge.
+    File(F),
+    /// More than one file.
+    Several,
+}
+
+/// Choose from the files of a paste or drop, given as `(is_image, file)`.
+///
+/// On paste (`has_text` is whether plain text came with it), Office and Docs
+/// copies carry the text AND a rendering of it as an image, and the text is
+/// what was meant, so an image that came with text is not a file to attach.
+/// Any other file is taken even so: copying a file in a file manager also puts
+/// its name on the clipboard as text.
+pub(crate) fn choose_file<F>(files: Vec<(bool, F)>, has_text: bool) -> Incoming<F> {
+    let mut wanted = files
+        .into_iter()
+        .filter(|(is_image, _)| !(has_text && *is_image))
+        .map(|(_, f)| f);
+    match (wanted.next(), wanted.next()) {
+        (None, _) => Incoming::Nothing,
+        (Some(f), None) => Incoming::File(f),
+        (Some(_), Some(_)) => Incoming::Several,
+    }
+}
+
+/// The files a `DataTransfer` holds. `items()` is read first (Safari exposes a
+/// pasted image reliably only there), `files()` as the fallback. A dropped
+/// folder has no `File` behind it and is not listed.
+pub(crate) fn transfer_files(dt: &web_sys::DataTransfer) -> Vec<(bool, web_sys::File)> {
+    let tagged = |f: web_sys::File| (f.type_().starts_with("image/"), f);
+    let items = dt.items();
+    let from_items: Vec<_> = (0..items.length())
+        .filter_map(|i| items.get(i))
+        .filter(|it| it.kind() == "file")
+        .filter_map(|it| it.get_as_file().ok().flatten())
+        .map(tagged)
+        .collect();
+    if !from_items.is_empty() {
+        return from_items;
+    }
+    dt.files()
+        .map(|files| {
+            (0..files.length())
+                .filter_map(|i| files.get(i))
+                .map(tagged)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a paste carried (see [`choose_file`]). Whatever its type, a pasted
+/// file is returned, so the caller can say why it is refused.
+pub(crate) fn pasted_file(ev: &web_sys::ClipboardEvent) -> Incoming<web_sys::File> {
+    let Some(dt) = ev.clipboard_data() else {
+        return Incoming::Nothing;
+    };
     let has_text = dt
         .get_data("text/plain")
         .map(|t| !t.trim().is_empty())
         .unwrap_or(false);
-    if has_text {
-        return None;
-    }
-    let items = dt.items();
-    let from_items = (0..items.length())
-        .filter_map(|i| items.get(i))
-        .filter(|it| it.kind() == "file" && it.type_().starts_with("image/"))
-        .find_map(|it| it.get_as_file().ok().flatten());
-    from_items.or_else(|| {
-        let files = dt.files()?;
-        (0..files.length())
-            .filter_map(|i| files.get(i))
-            .find(|f| f.type_().starts_with("image/"))
-    })
+    choose_file(transfer_files(&dt), has_text)
 }
+
+/// Where a message goes: what the page shows and the media container of its
+/// zone. Taken when Send is pressed; an upload can outlast the page it began on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Destination {
+    page: String,
+    target: MediaTarget,
+}
+
+/// Whether a message begun for `started` may be sent now that its upload is
+/// done. `None`: the composer is gone.
+fn still_there(started: &Destination, now: Option<&Destination>) -> bool {
+    now == Some(started)
+}
+
+/// What a finished upload leaves the composer to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Finished {
+    /// Post the message with this link.
+    Post(String),
+    /// Post nothing, and say so; the draft and the staged file stay.
+    Keep(Option<String>),
+}
+
+/// Wait for an upload begun for `started`, whose files are at the URLs it
+/// yields (the one to post first), and decide what becomes of it. If the
+/// composer is somewhere else by then nothing is posted, and the files are
+/// removed again.
+async fn finish_upload(
+    started: Destination,
+    upload: impl Future<Output = Result<Vec<String>, UploadError>>,
+    here: impl Fn() -> Option<Destination>,
+    remove: impl AsyncFn(&str),
+) -> Finished {
+    let result = upload.await;
+    let stayed = still_there(&started, here().as_ref());
+    match result {
+        Ok(urls) if !stayed => {
+            for url in &urls {
+                remove(url).await;
+            }
+            Finished::Keep(Some(MOVED_AWAY.into()))
+        }
+        Ok(urls) => match urls.into_iter().next() {
+            Some(url) => Finished::Post(url),
+            None => Finished::Keep(None),
+        },
+        Err(UploadError::Cancelled) => Finished::Keep((!stayed).then(|| MOVED_AWAY.into())),
+        Err(UploadError::Failed(message)) => Finished::Keep(Some(message)),
+    }
+}
+
+/// Run `cancel` whenever `destination` becomes another one.
+fn cancel_on_move(destination: Signal<String>, cancel: impl Fn() + Send + Sync + 'static) {
+    let before = StoredValue::new(destination.get_untracked());
+    Effect::new_isomorphic(move |_| {
+        let now = destination.get();
+        if before.try_get_value().is_some_and(|b| b != now) {
+            before.try_set_value(now);
+            cancel();
+        }
+    });
+}
+
+/// Shown when it may not.
+const MOVED_AWAY: &str = "The upload was cancelled because you opened another page. Nothing was \
+     posted; your text and file are still here.";
 
 /// Maximum message length in characters.
 const MAX_CHARS: usize = 4096;
@@ -191,6 +314,12 @@ pub(crate) fn MessageInput(
     /// refused on one with zones (never silently public).
     #[prop(optional, into)]
     media_target: Option<Signal<crate::utils::restricted_media::MediaTarget>>,
+    /// The topic or section a message goes to, as the page's route names it.
+    /// The router keeps a page mounted when only its parameters change, so an
+    /// upload can outlive the topic it was started in: it is cancelled when
+    /// this changes, and its message is never sent anywhere else.
+    #[prop(optional, into)]
+    destination: Option<Signal<String>>,
     /// Optional initial textarea content. Used by the edit flow to pre-fill the
     /// composer with the post being edited. Existing call sites omit it and the
     /// composer opens empty (then restores any saved draft).
@@ -225,6 +354,53 @@ pub(crate) fn MessageInput(
     // `upload_error`). Disables the send button while a photo is in flight.
     let uploading = RwSignal::new(false);
     let upload_error: RwSignal<Option<String>> = RwSignal::new(None);
+    // Bytes sent / total of a running video or EPUB upload, 0.0..=1.0.
+    let progress = RwSignal::new(0.0_f64);
+    // The running upload's cancel handle (`SendWrapper`: `!Send` Rc inside).
+    let upload_handle: StoredValue<Option<send_wrapper::SendWrapper<UploadHandle>>> =
+        StoredValue::new(None);
+    on_cleanup(move || {
+        // Leaving mid-upload cancels it: nothing may land on a composer that
+        // is gone, and an abandoned file must not stay on the pod.
+        if let Some(Some(h)) = upload_handle.try_update_value(Option::take) {
+            h.take().abort();
+        }
+    });
+    // Where a message sent now would go.
+    let here = move || -> Option<Destination> {
+        Some(Destination {
+            page: match destination {
+                Some(d) => d.try_get_untracked()?,
+                None => String::new(),
+            },
+            target: match media_target {
+                Some(t) => t.try_get_untracked()?,
+                None => crate::stores::zones::media_target_for_section(None),
+            },
+        })
+    };
+    if let Some(destination) = destination {
+        cancel_on_move(destination, move || {
+            if let Some(h) = upload_handle.try_get_value().flatten() {
+                h.abort();
+            }
+        });
+    }
+    // What may be attached here: everything in a plain zone, pictures only in
+    // an end-to-end encrypted zone and outside zones (see `Place`).
+    let place = Memo::new(move |_| {
+        media_target
+            .and_then(|t| {
+                t.try_with(|t| {
+                    Place::of(
+                        t,
+                        &crate::stores::zones::load_zones(),
+                        crate::zone_crypto::encryption_enabled(),
+                    )
+                })
+            })
+            .unwrap_or(Place::PicturesOnly)
+    });
     // Auth store captured in the component's reactive scope (Copy) so the send
     // callback can read pubkey/signer without re-entering context.
     let auth = use_auth();
@@ -587,6 +763,22 @@ pub(crate) fn MessageInput(
         }
     });
 
+    let settle = move |finished: Finished| {
+        uploading.try_set(false);
+        match finished {
+            Finished::Post(url) => {
+                attachment.try_set(None);
+                if let Some(text) = content.try_get_untracked() {
+                    finalize_send.run(with_link(&text, &url));
+                }
+            }
+            Finished::Keep(Some(message)) => {
+                upload_error.try_set(Some(message));
+            }
+            Finished::Keep(None) => {}
+        }
+    };
+
     let do_send = Callback::new(move |()| {
         let att = attachment.get_untracked();
 
@@ -605,6 +797,17 @@ pub(crate) fn MessageInput(
         if enable_image_upload {
             if let Some(a) = att {
                 let file = a.file.clone();
+                let kind = a.kind;
+                // Staging refused this already; checked again here so nothing
+                // is ever uploaded in clear to an encrypted zone.
+                if kind.is_some() && place.get_untracked() != Place::Zone {
+                    let refusal = match place.get_untracked() {
+                        Place::SealedZone => AttachmentRefusal::SealedZone,
+                        _ => AttachmentRefusal::NotHere,
+                    };
+                    upload_error.set(Some(refusal.message()));
+                    return;
+                }
                 let pk = match auth.pubkey().get_untracked() {
                     Some(p) if !p.is_empty() => p,
                     _ => {
@@ -619,9 +822,10 @@ pub(crate) fn MessageInput(
                         return;
                     }
                 };
-                let target = media_target
-                    .map(|t| t.get_untracked())
-                    .unwrap_or_else(|| crate::stores::zones::media_target_for_section(None));
+                let Some(started) = here() else {
+                    return;
+                };
+                let target = started.target.clone();
                 if target.container_path().is_none() {
                     upload_error.set(Some(
                         "This section is not in a zone, so images cannot be attached here".into(),
@@ -630,49 +834,66 @@ pub(crate) fn MessageInput(
                 }
                 upload_error.set(None);
                 uploading.set(true);
-                let base_text = text.clone();
+                if let (Some(kind), Some(container)) = (kind, target.container_path()) {
+                    // Video or EPUB: PUT the File as it is, with progress. The
+                    // name is stamped now, so a retry after a cancel or a
+                    // failure never reuses a name the first try may have made.
+                    progress.set(0.0);
+                    let url = attachment_upload_url(&a.name, kind, &pk, &container, None);
+                    let (handle, upload) = upload_file_xhr(
+                        &file,
+                        &url,
+                        kind.canonical_type(),
+                        kind,
+                        signer.clone(),
+                        move |loaded, total| {
+                            if total > 0.0 {
+                                progress.try_set((loaded / total).clamp(0.0, 1.0));
+                            }
+                        },
+                    );
+                    upload_handle.set_value(Some(send_wrapper::SendWrapper::new(handle)));
+                    spawn_local(async move {
+                        let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
+                        let upload = async { upload.await.map(|url| vec![url]) };
+                        let finished = finish_upload(started, upload, here, discard).await;
+                        // A composer that unmounted meanwhile has aborted the
+                        // request; nothing below may touch it.
+                        if attachment.try_get_untracked().is_none() {
+                            return;
+                        }
+                        upload_handle.try_set_value(None);
+                        progress.try_set(0.0);
+                        settle(finished);
+                    });
+                    return;
+                }
                 spawn_local(async move {
-                    let compressed = match compress_image_default(&file).await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            uploading.set(false);
-                            upload_error.set(Some(format!("Compression failed: {e}")));
-                            return;
-                        }
+                    let upload = async {
+                        let failed = |what: &str, e: String| {
+                            UploadError::Failed(format!("{what} failed: {e}"))
+                        };
+                        let compressed = compress_image_default(&file)
+                            .await
+                            .map_err(|e| failed("Compression", e))?;
+                        let thumbnail = generate_thumbnail(&file)
+                            .await
+                            .map_err(|e| failed("Thumbnail", e))?;
+                        let (image_url, thumb_url) = upload_image_with_thumbnail_signer(
+                            &compressed,
+                            &thumbnail,
+                            &file.name(),
+                            &pk,
+                            signer.as_ref(),
+                            &target,
+                        )
+                        .await
+                        .map_err(|e| failed("Upload", e))?;
+                        Ok(vec![image_url, thumb_url])
                     };
-                    let thumbnail = match generate_thumbnail(&file).await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            uploading.set(false);
-                            upload_error.set(Some(format!("Thumbnail failed: {e}")));
-                            return;
-                        }
-                    };
-                    match upload_image_with_thumbnail_signer(
-                        &compressed,
-                        &thumbnail,
-                        &file.name(),
-                        &pk,
-                        signer.as_ref(),
-                        &target,
-                    )
-                    .await
-                    {
-                        Ok((image_url, _thumb_url)) => {
-                            uploading.set(false);
-                            attachment.set(None);
-                            let combined = if base_text.trim().is_empty() {
-                                image_url
-                            } else {
-                                format!("{}\n{}", base_text.trim_end(), image_url)
-                            };
-                            finalize_send.run(combined);
-                        }
-                        Err(e) => {
-                            uploading.set(false);
-                            upload_error.set(Some(format!("Upload failed: {e}")));
-                        }
-                    }
+                    // Only zone objects can be removed; a public one stays.
+                    let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
+                    settle(finish_upload(started, upload, here, discard).await);
                 });
                 return;
             }
@@ -744,48 +965,120 @@ pub(crate) fn MessageInput(
         }
     };
 
-    // Stage an image as the pending attachment: validated, previewed through
-    // a data URL, uploaded on send. One path for the file picker and paste.
-    let stage_image = move |file: web_sys::File| {
-        if !is_accepted_image(&file) {
+    let refuse = move |refusal: AttachmentRefusal| {
+        upload_error.try_set(Some(refusal.message()));
+    };
+    // Bumped by every pick, so a slow read never replaces a later choice.
+    let pick = StoredValue::new(0_u32);
+
+    // Stage a file as the pending attachment: judged, then uploaded on send.
+    // One path for the file picker, paste and drag-and-drop, and every refusal
+    // is shown. A picture is previewed through a data URL; a video or EPUB is
+    // staged once its first bytes are what its name says.
+    let stage_file = move |file: web_sys::File| {
+        if uploading.get_untracked() {
+            refuse(AttachmentRefusal::Busy);
             return;
         }
-        if file.size() as u64 > MAX_FILE_SIZE {
-            return;
-        }
+        let this_pick = pick.get_value().wrapping_add(1);
+        pick.set_value(this_pick);
+        let is_current = move || pick.try_get_value() == Some(this_pick);
         let fname = file.name();
-        let file_clone = file.clone();
-        if let Ok(reader) = web_sys::FileReader::new() {
-            let onload = wasm_bindgen::closure::Closure::wrap(Box::new(move |ev: web_sys::Event| {
-                let r: web_sys::FileReader = ev.target().unwrap().unchecked_into();
-                if let Ok(res) = r.result() {
-                    if let Some(url) = res.as_string() {
-                        attachment.set(Some(ImageAttachment {
-                            file: file_clone.clone(),
-                            data_url: url,
-                            name: fname.clone(),
-                        }));
-                    }
+        let size = file.size() as u64;
+        let accepted = match judge_file(&fname, &file.type_(), size, place.get_untracked()) {
+            Ok(a) => a,
+            Err(refusal) => {
+                refuse(refusal);
+                return;
+            }
+        };
+        upload_error.set(None);
+        if let Accepted::File(kind) = accepted {
+            spawn_local(async move {
+                let head = read_file_head(&file, MAGIC_HEAD_BYTES).await;
+                if !is_current() {
+                    return;
                 }
-            })
-                as Box<dyn FnMut(web_sys::Event)>);
-            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-            let _ = reader.read_as_data_url(&file);
-            onload.forget();
+                match head {
+                    Err(message) => {
+                        upload_error.try_set(Some(message));
+                    }
+                    Ok(head) => match check_contents(kind, &head) {
+                        Err(refusal) => refuse(refusal),
+                        Ok(()) => {
+                            attachment.try_set(Some(ImageAttachment {
+                                file,
+                                data_url: String::new(),
+                                name: fname,
+                                kind: Some(kind),
+                                size,
+                            }));
+                        }
+                    },
+                }
+            });
+            return;
+        }
+        let Ok(reader) = web_sys::FileReader::new() else {
+            refuse(AttachmentRefusal::Unreadable);
+            return;
+        };
+        let file_clone = file.clone();
+        let onload = wasm_bindgen::closure::Closure::once_into_js(move |ev: web_sys::Event| {
+            if !is_current() {
+                return;
+            }
+            let data_url = ev
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::FileReader>().ok())
+                .and_then(|r| r.result().ok())
+                .and_then(|v| v.as_string());
+            match data_url {
+                // `try_set`: the composer may have gone while the file was read.
+                Some(data_url) => {
+                    attachment.try_set(Some(ImageAttachment {
+                        file: file_clone,
+                        data_url,
+                        name: fname,
+                        kind: None,
+                        size,
+                    }));
+                }
+                None => refuse(AttachmentRefusal::Unreadable),
+            }
+        });
+        // `loadend` fires after a success and after a failure alike.
+        reader.set_onloadend(Some(onload.unchecked_ref()));
+        if reader.read_as_data_url(&file).is_err() {
+            refuse(AttachmentRefusal::Unreadable);
+        }
+    };
+
+    // Take what a paste or drop carried; `true` when it was a file.
+    let take_incoming = move |incoming: Incoming<web_sys::File>| match incoming {
+        Incoming::Nothing => false,
+        Incoming::File(file) => {
+            stage_file(file);
+            true
+        }
+        Incoming::Several => {
+            refuse(AttachmentRefusal::SeveralFiles);
+            true
         }
     };
 
     let on_image_selected = move |ev: leptos::ev::Event| {
         let input: web_sys::HtmlInputElement = ev.target().unwrap().unchecked_into();
         if let Some(file) = input.files().and_then(|files| files.get(0)) {
-            stage_image(file);
+            stage_file(file);
         }
         input.set_value("");
     };
 
-    // Paste-to-attach: an image on the clipboard (a screenshot, a copied
-    // picture) becomes the pending attachment. A text paste is left to the
-    // browser, so the default is only cancelled when an image was taken.
+    // Paste-to-attach: a file on the clipboard (a screenshot, a copied
+    // picture, a copied book) becomes the pending attachment, or is refused
+    // aloud. A text paste is left to the browser, so the default is only
+    // cancelled when there was a file.
     let on_paste = move |ev: web_sys::Event| {
         if !has_image_support {
             return;
@@ -795,9 +1088,32 @@ pub(crate) fn MessageInput(
         let Some(ev) = ev.dyn_ref::<web_sys::ClipboardEvent>() else {
             return;
         };
-        if let Some(file) = pasted_image(ev) {
+        if take_incoming(pasted_file(ev)) {
             ev.prevent_default();
-            stage_image(file);
+        }
+    };
+
+    // Drag-and-drop onto the composer. Without the `dragover` cancel the
+    // browser opens a dropped file in place of the page. Dragged text is left
+    // to the textarea.
+    let drags_files = |ev: &web_sys::DragEvent| {
+        ev.data_transfer()
+            .is_some_and(|dt| dt.types().includes(&"Files".into(), 0))
+    };
+    let on_dragover = move |ev: web_sys::DragEvent| {
+        if has_image_support && drags_files(&ev) {
+            ev.prevent_default();
+        }
+    };
+    let on_drop = move |ev: web_sys::DragEvent| {
+        if !has_image_support || !drags_files(&ev) {
+            return;
+        }
+        ev.prevent_default();
+        let files = ev.data_transfer().map(|dt| transfer_files(&dt));
+        if !take_incoming(choose_file(files.unwrap_or_default(), false)) {
+            // A folder, or a file the browser would not hand over.
+            refuse(AttachmentRefusal::Unreadable);
         }
     };
 
@@ -809,7 +1125,17 @@ pub(crate) fn MessageInput(
     };
 
     let clear_attachment = move |_| {
+        // A read still in progress must not bring the file back.
+        pick.update_value(|p| *p = p.wrapping_add(1));
         attachment.set(None);
+    };
+
+    // Cancel a running upload: aborts the request and keeps the draft text and
+    // the staged file, so Send can be pressed again.
+    let cancel_upload = move |_| {
+        if let Some(h) = upload_handle.try_get_value().flatten() {
+            h.abort();
+        }
     };
 
     let preview_html = move || {
@@ -832,7 +1158,7 @@ pub(crate) fn MessageInput(
     };
 
     view! {
-        <div class="glass-card p-3 rounded-2xl relative">
+        <div class="glass-card p-3 rounded-2xl relative" on:dragover=on_dragover on:drop=on_drop>
             // Edit-mode banner with a cancel affordance.
             {is_editing.then(|| view! {
                 <div class="mb-2 flex items-center justify-between gap-2 px-1">
@@ -856,7 +1182,7 @@ pub(crate) fn MessageInput(
 
             // Upload error (self-contained photo upload path).
             {move || upload_error.get().map(|e| view! {
-                <div class="mb-2 px-3 py-2 bg-red-500/10 border border-red-500/30 rounded-lg text-xs text-red-400">
+                <div role="alert" class="mb-2 px-3 py-2 bg-red-500/10 border border-red-500/30 rounded-lg text-xs text-red-400">
                     {e}
                 </div>
             })}
@@ -867,7 +1193,7 @@ pub(crate) fn MessageInput(
                     <input
                         node_ref=file_input_ref
                         type="file"
-                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        accept=move || place.get().accept()
                         class="hidden"
                         on:change=on_image_selected
                     />
@@ -878,28 +1204,105 @@ pub(crate) fn MessageInput(
 
             // Image attachment preview
             {move || {
-                attachment.get().map(|att| view! {
-                    <div class="mb-2 flex items-start gap-2 p-2 bg-gray-800/60 rounded-xl border border-gray-700/50">
-                        <img
-                            src=att.data_url.clone()
-                            alt="Attachment preview"
-                            class="w-16 h-16 object-cover rounded-lg border border-gray-600/50"
-                        />
-                        <div class="flex-1 min-w-0">
-                            <p class="text-xs text-gray-400 truncate">{att.name.clone()}</p>
-                            <p class="text-[10px] text-gray-600">"Will be compressed & uploaded"</p>
+                attachment.get().map(|att| {
+                    let kind = att.kind;
+                    let size_text = format_size(att.size);
+                    let name = att.name.clone();
+                    let data_url = att.data_url.clone();
+                    view! {
+                        <div class="mb-2 flex items-start gap-2 p-2 bg-gray-800/60 rounded-xl border border-gray-700/50">
+                            {match kind {
+                                None => view! {
+                                    <img
+                                        src=data_url
+                                        alt="Attachment preview"
+                                        class="w-16 h-16 object-cover rounded-lg border border-gray-600/50"
+                                    />
+                                }
+                                .into_any(),
+                                Some(k) => view! {
+                                    <div
+                                        class="w-16 h-16 flex items-center justify-center rounded-lg border border-gray-600/50 text-amber-400 flex-shrink-0"
+                                        aria-hidden="true"
+                                    >
+                                        <svg class="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                                            {if k.is_video() {
+                                                view! { <path d="M8 5v14l11-7z" stroke-linejoin="round"/> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <path d="M4 19.5A2.5 2.5 0 016.5 17H20" stroke-linecap="round" stroke-linejoin="round"/>
+                                                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z" stroke-linecap="round" stroke-linejoin="round"/>
+                                                }
+                                                .into_any()
+                                            }}
+                                        </svg>
+                                    </div>
+                                }
+                                .into_any(),
+                            }}
+                            <div class="flex-1 min-w-0">
+                                <p class="text-xs text-gray-400 truncate">{name}</p>
+                                {match kind {
+                                    None => view! {
+                                        <p class="text-[10px] text-gray-600">"Will be compressed & uploaded"</p>
+                                        {move || (place.get() == Place::SealedZone).then(|| view! {
+                                            <p class="text-[10px] text-amber-400">{SEALED_PICTURE_NOTE}</p>
+                                        })}
+                                    }
+                                    .into_any(),
+                                    Some(k) => view! {
+                                        <p class="text-[10px] text-gray-500">{size_text}</p>
+                                        {k.is_video().then(|| view! {
+                                            <p class="text-[10px] text-gray-500">{VIDEO_LIFETIME_NOTE}</p>
+                                        })}
+                                        <Show when=move || uploading.try_get().unwrap_or(false)>
+                                            <div
+                                                class="mt-1 h-1.5 w-full rounded bg-gray-700 overflow-hidden"
+                                                role="progressbar"
+                                                aria-valuemin="0"
+                                                aria-valuemax="100"
+                                                aria-valuenow=move || (progress.try_get().unwrap_or(0.0) * 100.0).round() as i32
+                                            >
+                                                <div
+                                                    class="h-full bg-amber-500"
+                                                    style=move || format!("width: {:.0}%", progress.try_get().unwrap_or(0.0) * 100.0)
+                                                ></div>
+                                            </div>
+                                        </Show>
+                                    }
+                                    .into_any(),
+                                }}
+                            </div>
+                            {move || {
+                                if uploading.try_get().unwrap_or(false) && kind.is_some() {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="px-2 py-1 text-xs text-gray-300 hover:text-red-400 border border-gray-600/50 rounded-md flex-shrink-0"
+                                            on:click=cancel_upload
+                                        >
+                                            "Cancel"
+                                        </button>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <button
+                                            class="p-1 text-gray-500 hover:text-red-400 transition-colors flex-shrink-0"
+                                            on:click=clear_attachment
+                                            title="Remove attachment"
+                                        >
+                                            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                                <line x1="18" y1="6" x2="6" y2="18" stroke-linecap="round"/>
+                                                <line x1="6" y1="6" x2="18" y2="18" stroke-linecap="round"/>
+                                            </svg>
+                                        </button>
+                                    }
+                                    .into_any()
+                                }
+                            }}
                         </div>
-                        <button
-                            class="p-1 text-gray-500 hover:text-red-400 transition-colors flex-shrink-0"
-                            on:click=clear_attachment
-                            title="Remove attachment"
-                        >
-                            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <line x1="18" y1="6" x2="6" y2="18" stroke-linecap="round"/>
-                                <line x1="6" y1="6" x2="18" y2="18" stroke-linecap="round"/>
-                            </svg>
-                        </button>
-                    </div>
+                    }
                 })
             }}
 
@@ -921,6 +1324,9 @@ pub(crate) fn MessageInput(
                         class="w-full bg-transparent text-white placeholder-gray-500 resize-none focus:outline-none focus:ring-1 focus:ring-amber-400 rounded-xl p-3 text-sm leading-relaxed min-h-[44px] max-h-[200px]"
                         placeholder=placeholder
                         prop:value=move || content.get()
+                        // Read-only while a file uploads: the message is sent,
+                        // and the box cleared, when the upload ends.
+                        readonly=move || uploading.get()
                         on:input=move |ev| on_input.run(ev)
                         on:keydown=move |ev| on_keydown.run(ev)
                         on:paste=on_paste
@@ -1022,7 +1428,8 @@ pub(crate) fn MessageInput(
                             <button
                                 class="p-1.5 rounded-lg text-gray-500 hover:text-gray-300 hover:bg-gray-700/50 transition-colors"
                                 on:click=open_file_picker
-                                aria-label="Attach image"
+                                aria-label="Attach a file"
+                                title="Attach a file"
                             >
                                 // Photo glyph (frame + sun + mountain) — the universal
                                 // "insert image" affordance. Replaces the paperclip,
@@ -1055,7 +1462,7 @@ pub(crate) fn MessageInput(
                         disabled=move || is_empty() || is_over_limit() || uploading.get()
                         aria-label=move || {
                             if uploading.get() {
-                                "Uploading photo"
+                                "Uploading attachment"
                             } else if is_editing {
                                 "Save edit"
                             } else {
@@ -1065,7 +1472,7 @@ pub(crate) fn MessageInput(
                     >
                         {move || {
                             if uploading.get() {
-                                // Spinner while the photo uploads to the pod.
+                                // Spinner while the attachment uploads to the pod.
                                 view! {
                                     <svg class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                                         <path d="M12 2v4m0 12v4m-7.07-3.93l2.83-2.83m8.48-8.48l2.83-2.83M2 12h4m12 0h4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83" stroke-linecap="round"/>
@@ -1095,6 +1502,17 @@ pub(crate) fn MessageInput(
 
 // -- Tests --------------------------------------------------------------------
 
+/// The message to send once its attachment is stored: the text with the link
+/// on a line of its own.
+fn with_link(text: &str, url: &str) -> String {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        url.to_string()
+    } else {
+        format!("{text}\n{url}")
+    }
+}
+
 /// Whether a keydown in the composer should send the message.
 ///
 /// Enter alone inserts a new line, as in any multi-line text box; only
@@ -1108,6 +1526,104 @@ pub(crate) fn is_send_shortcut(key: &str, ctrl: bool, meta: bool, composing: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_is_posted_only_where_it_was_started() {
+        let at = |page: &str, zone: &str| Destination {
+            page: page.into(),
+            target: MediaTarget::Zone(zone.into()),
+        };
+        let started = at("lobby/chat/topic-a", "lobby");
+        assert!(still_there(&started, Some(&started.clone())));
+        for moved in [
+            at("lobby/chat/topic-b", "lobby"),
+            at("family/chat/topic-a", "family"),
+            // The same page, but its board moved to another zone meanwhile.
+            at("lobby/chat/topic-a", "family"),
+        ] {
+            assert!(!still_there(&started, Some(&moved)), "{moved:?}");
+        }
+        assert!(!still_there(&started, None));
+    }
+
+    #[test]
+    fn a_finished_upload_is_posted_or_removed_by_where_the_composer_is() {
+        use std::cell::RefCell;
+        let at = |page: &str| Destination {
+            page: page.into(),
+            target: MediaTarget::Zone("lobby".into()),
+        };
+        let run = |result: Result<Vec<String>, UploadError>, now: Option<Destination>| {
+            let place = RefCell::new(Some(at("topic-a")));
+            let removed = RefCell::new(Vec::new());
+            // The member moves while the upload runs.
+            let upload = async {
+                *place.borrow_mut() = now;
+                result
+            };
+            let finished = futures::executor::block_on(finish_upload(
+                at("topic-a"),
+                upload,
+                || place.borrow().clone(),
+                async |url: &str| removed.borrow_mut().push(url.to_string()),
+            ));
+            (finished, removed.into_inner())
+        };
+        let stored = || Ok(vec!["file".to_string(), "thumb".to_string()]);
+        let moved = || Finished::Keep(Some(MOVED_AWAY.into()));
+        let both = vec!["file".to_string(), "thumb".to_string()];
+        assert_eq!(
+            run(stored(), Some(at("topic-a"))),
+            (Finished::Post("file".into()), vec![])
+        );
+        assert_eq!(run(stored(), Some(at("topic-b"))), (moved(), both.clone()));
+        assert_eq!(run(stored(), None), (moved(), both));
+        let cancelled = || Err(UploadError::Cancelled);
+        assert_eq!(
+            run(cancelled(), Some(at("topic-a"))),
+            (Finished::Keep(None), vec![])
+        );
+        assert_eq!(run(cancelled(), Some(at("topic-b"))), (moved(), vec![]));
+    }
+
+    #[tokio::test]
+    async fn moving_cancels_a_running_upload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _ = any_spawner::Executor::init_tokio();
+        let owner = Owner::new();
+        owner.set();
+        let page = RwSignal::new("topic-a".to_string());
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let count = cancels.clone();
+        cancel_on_move(page.into(), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        settle().await;
+        assert_eq!(cancels.load(Ordering::SeqCst), 0);
+        page.set("topic-b".into());
+        settle().await;
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        page.set("topic-b".into());
+        settle().await;
+        assert_eq!(cancels.load(Ordering::SeqCst), 1, "the same page");
+    }
+
+    /// Every composer on a page the router can reuse names its destination.
+    #[test]
+    fn the_page_composers_name_their_destination() {
+        for (page, src) in [
+            ("thread", include_str!("../pages/thread.rs")),
+            ("section", include_str!("../pages/section.rs")),
+            ("channel", include_str!("../pages/channel.rs")),
+        ] {
+            let composers = src.matches("<MessageInput").count();
+            let edits = src.matches("is_editing=true").count();
+            let pinned = src.matches("destination=").count();
+            assert_eq!(pinned, composers - edits, "{page}");
+        }
+    }
 
     #[test]
     fn plain_enter_inserts_a_new_line() {
@@ -1260,5 +1776,81 @@ mod tests {
         assert!(is_mention_char('@'));
         assert!(!is_mention_char(' '));
         assert!(!is_mention_char('!'));
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::{choose_file, with_link, Incoming};
+
+    fn chosen(files: &[(bool, &'static str)], has_text: bool) -> Result<Option<&'static str>, ()> {
+        match choose_file(files.to_vec(), has_text) {
+            Incoming::Nothing => Ok(None),
+            Incoming::File(f) => Ok(Some(f)),
+            Incoming::Several => Err(()),
+        }
+    }
+
+    #[test]
+    fn any_pasted_file_reaches_the_judge_not_only_pictures() {
+        assert_eq!(chosen(&[(true, "shot.png")], false), Ok(Some("shot.png")));
+        assert_eq!(chosen(&[(false, "b.epub")], false), Ok(Some("b.epub")));
+        assert_eq!(chosen(&[(false, "b.pdf")], false), Ok(Some("b.pdf")));
+        // A file manager puts the file's name on the clipboard as text too.
+        assert_eq!(chosen(&[(false, "b.epub")], true), Ok(Some("b.epub")));
+    }
+
+    #[test]
+    fn a_text_paste_stays_a_text_paste() {
+        assert_eq!(chosen(&[], true), Ok(None));
+        // Office copies carry a picture of the text.
+        assert_eq!(chosen(&[(true, "render.png")], true), Ok(None));
+    }
+
+    #[test]
+    fn several_files_are_refused_not_cut_to_the_first() {
+        assert_eq!(
+            chosen(&[(false, "a.epub"), (true, "b.png")], false),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn the_link_goes_on_its_own_line() {
+        assert_eq!(with_link("", "https://u"), "https://u");
+        assert_eq!(with_link(" \n", "https://u"), "https://u");
+        assert_eq!(with_link("Try this \n", "https://u"), "Try this\nhttps://u");
+    }
+
+    /// The composer clears its text when the message goes. The text must be
+    /// read when the upload ENDS, and the box closed to typing until then, or
+    /// what was typed during a long upload is lost.
+    #[test]
+    fn text_typed_during_an_upload_is_not_lost() {
+        let code = include_str!("message_input.rs");
+        let code = &code[..code.find("mod attach_tests").unwrap()];
+        let settle = &code[code.find("let settle = ").unwrap()..];
+        let read = settle.find("content.try_get_untracked()").unwrap();
+        assert!(read < settle.find("with_link(&text, &url)").unwrap());
+        assert_eq!(
+            code.matches(" with_link(").count() + code.matches("(with_link(").count(),
+            2
+        );
+        assert!(code.contains("readonly=move || uploading.get()"));
+    }
+
+    /// Picker, paste and drop all end in the one judged path.
+    #[test]
+    fn every_way_in_is_judged() {
+        let code = include_str!("message_input.rs");
+        let code = &code[..code.find("mod attach_tests").unwrap()];
+        assert_eq!(code.matches("judge_file(&").count(), 1);
+        for handler in [
+            "on:change=on_image_selected",
+            "on:paste=on_paste",
+            "on:drop=on_drop",
+        ] {
+            assert!(code.contains(handler), "{handler}");
+        }
     }
 }

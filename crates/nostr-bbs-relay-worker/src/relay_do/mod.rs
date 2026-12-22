@@ -63,6 +63,7 @@ pub(crate) mod projection_schema;
 mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
+pub(crate) mod reference_lookup;
 mod section_stats;
 mod session;
 mod single_flight;
@@ -185,12 +186,8 @@ pub struct NostrRelayDO {
     pub(crate) admin_cache: AdminCache,
     /// ADR-2018: 60s-TTL memo of channel → zone (positive results only).
     pub(crate) channel_zone_cache: TtlCache<String>,
-    /// F4: 60s-TTL memo of a referenced event id -> its channel (`None`: the
-    /// target is stored but not channel-scoped). Unknown targets are not
-    /// cached (they may arrive later).
-    pub(crate) ref_target_cache: TtlCache<Vec<String>>,
-    /// F4: short-TTL memo of referenced ids that resolved to nothing stored.
-    pub(crate) ref_unknown_cache: TtlCache<()>,
+    /// F4: memos of the channels referenced event ids belong to.
+    pub(crate) ref_memos: reference_lookup::TargetMemos,
     /// Short-TTL memo of channels with no channel_zones row (finding 4).
     pub(crate) channel_zone_none_cache: TtlCache<()>,
     /// Memory copy of message-count snapshots per `(value, since)`; the
@@ -250,8 +247,10 @@ impl DurableObject for NostrRelayDO {
             mod_cache: ModCache::new(),
             admin_cache: AdminCache::new(),
             channel_zone_cache: TtlCache::new(LOOKUP_TTL_SECS),
-            ref_target_cache: TtlCache::new(LOOKUP_TTL_SECS),
-            ref_unknown_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
+            ref_memos: reference_lookup::TargetMemos::new(
+                LOOKUP_TTL_SECS,
+                NEGATIVE_LOOKUP_TTL_SECS,
+            ),
             channel_zone_none_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
             count_cache: TtlCache::new(read_cache::COUNT_CACHE_TTL_SECS),
             count_inflight: RefCell::new(std::collections::HashSet::new()),
