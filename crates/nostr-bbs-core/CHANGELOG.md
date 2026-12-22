@@ -6,6 +6,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.26] — 2026-12-22
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
 Governance contract amendment 1.1 is new here; 1.0.0-beta.25 implements revision 1.0.
 
 - **Behaviour change: `verify_event` and `verify_event_strict` refuse a public key or signature that is not lower-case

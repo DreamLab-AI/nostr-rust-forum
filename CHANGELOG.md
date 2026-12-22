@@ -7,6 +7,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.26] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed
+below; `-mesh` and `-rate-limit` are re-released without change, to keep one version across the four.
+
 None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
 
 - **A locked signing extension is asked once, not at every reconnect, and members-only pages fill once it is unlocked**,
@@ -121,6 +126,13 @@ None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the govern
     value still counts as on.
   - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
   - No value set in the shipped `wrangler.toml` changes meaning.
+
+**Known in this release**
+
+- The BBS shows an encrypted attachment as a link to the forum, and cannot attach files in end-to-end encrypted zones.
+- "Switch to this account" keeps the earlier account's relay socket until the next connection.
+- A signing extension that answers in upper-case hex is refused, with a message that does not give that reason.
+- The passkey buttons in the BBS do not sign in.
 
 ## [1.0.0-beta.25] — 2026-12-22
 

@@ -1,6 +1,6 @@
 [package]
 name = "nostr-bbs-mesh"
-version = "1.0.0-beta.25"
+version = "1.0.0-beta.26"
 edition = "2021"
 description = "Relay-to-relay federation library for nostr-bbs: message schema, NIP-59 delivery and NIP-26 delegation checks"
 license = "AGPL-3.0-only"
