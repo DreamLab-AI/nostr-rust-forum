@@ -11,7 +11,7 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_core::governance::{extract_tag, KIND_ACTION_REQUEST};
 use nostr_bbs_core::{
-    approval_response_tags, card_to_approve, is_kanban_approval_d, is_kanban_approval_request,
+    approval_response_tags, card_to_approve, is_kanban_approval_request, is_kanban_case_d,
     parse_coord, ApproveRefusal, KanbanBoard, KanbanCard, NostrEvent, KIND_KANBAN_BOARD,
     KIND_KANBAN_CARD,
 };
@@ -61,9 +61,7 @@ pub fn shown_move(
 /// Whether a listed request is about a kanban card, in the shared builder's form
 /// or the retro client's earlier one.
 pub fn is_kanban_case(entry: &ActionEntry) -> bool {
-    is_kanban_approval_request(&request_event(entry))
-        || is_kanban_approval_d(&entry.d_tag)
-        || entry.d_tag.starts_with("kanban-move-")
+    is_kanban_approval_request(&request_event(entry)) || is_kanban_case_d(&entry.d_tag)
 }
 
 /// The tags of a decision on `entry`. A kanban request's carry its board, card

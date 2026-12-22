@@ -16,7 +16,7 @@
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::governance::{KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE};
 use nostr_bbs_core::{
-    decision_request_link, is_kanban_approval_d, is_kanban_approval_request, is_kanban_kind,
+    decision_request_link, is_kanban_approval_request, is_kanban_case_d, is_kanban_kind,
     parse_coord, read_zone_tag, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
 };
 
@@ -188,7 +188,7 @@ pub(crate) fn quoted(event: &NostrEvent) -> Option<Vec<(u64, String, String)>> {
             .tags
             .iter()
             .any(|t| t.len() >= 2 && t[0] == "k" && t[1] == KIND_KANBAN_CARD.to_string())
-            || is_kanban_approval_d(&super::filter::d_tag_value(event)));
+            || is_kanban_case_d(&super::filter::d_tag_value(event)));
     let is_about_a_card =
         event.kind == KIND_AGENT_INTENT || is_kanban_approval_request(event) || is_kanban_decision;
     if named.is_empty() && !is_about_a_card {
@@ -1308,6 +1308,58 @@ mod tests {
             ready(store.at(0).quote_readers(&bare)),
             Some(Readers::Everyone)
         );
+    }
+
+    /// A decision on a request in the retro client's earlier form: its author's and
+    /// the admins', with or without the request.
+    #[test]
+    fn a_decision_on_an_earlier_retro_request_is_not_for_everyone() {
+        let d = "kanban-move-card1-1766400000";
+        let mut request = event(
+            31402,
+            MEMBER,
+            None,
+            vec![t(&["d", d]), t(&["a", &format!("30301:{OWNER}:board1")])],
+        );
+        request.id = "7".repeat(64);
+        let tags = vec![t(&["d", d]), t(&["e", &request.id])];
+        let decision = event(31403, OWNER, None, tags);
+        for stored in [vec![], vec![board(None), request]] {
+            for v in outsiders() {
+                assert!(!sent(&stored, &decision, &v));
+            }
+            assert!(sent(&stored, &decision, &viewer(Some(OWNER), &[])));
+        }
+    }
+
+    /// What an author-only request, or one read by several zones, says of a
+    /// decision on it, and that the answer is remembered by case.
+    #[test]
+    fn a_request_not_for_one_zone_keeps_its_decision_with_the_author() {
+        let member = viewer(Some(OTHER), &["family"]);
+        let (request, mut bare) = request_and_bare_decision(Some("public"));
+        let of = |boards: &[StoredBoard]| board_of_request(&bare, &request, boards);
+        for boards in [
+            vec![StoredBoard::Unknown],
+            vec![StoredBoard::Zone(Some("family".into()))],
+        ] {
+            assert_eq!(of(&boards), StoredBoard::Unknown, "{boards:?}");
+        }
+        bare.tags.push(t(&["zone", "family"]));
+        let stored = [board(Some("family")), request.clone()];
+        assert!(!sent(&stored, &bare, &member));
+
+        let (request, bare) = request_and_bare_decision(None);
+        let mut other_case = bare.clone();
+        other_case.tags[0] = t(&["d", "kanban-approval:2"]);
+        let store = Stored::new(&[board(None), request]);
+        for (decision, readers) in [
+            (&bare, Readers::Everyone),
+            (&other_case, Readers::AuthorOnly),
+            (&bare, Readers::Everyone),
+        ] {
+            assert_eq!(ready(store.at(0).quote_readers(decision)), Some(readers));
+        }
     }
 
     /// Governance decisions that are not about a card go to everyone as before,

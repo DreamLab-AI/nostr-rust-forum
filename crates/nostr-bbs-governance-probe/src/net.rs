@@ -97,7 +97,13 @@ pub struct Http {
 
 impl Http {
     pub fn new() -> Result<Self, String> {
+        Self::with_headers(Default::default())
+    }
+
+    /// A client that sends `headers` with every request.
+    pub fn with_headers(headers: reqwest::header::HeaderMap) -> Result<Self, String> {
         let client = reqwest::Client::builder()
+            .default_headers(headers)
             .timeout(OP_TIMEOUT)
             .user_agent(concat!(
                 "nostr-bbs-governance-probe/",

@@ -129,7 +129,6 @@ fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
         ("STRANGER", false, false),
     ];
     on_one_thread(async {
-        let http = Http::new().unwrap();
         let ids = |answer: &HttpAnswer, list: &str, key: &str| -> Vec<String> {
             assert_eq!(answer.status, 200, "{}", answer.body);
             let rows = answer.body[list].as_array().unwrap().iter();
@@ -137,7 +136,12 @@ fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
             ids.sort();
             ids
         };
-        for (name, cases, decisions) in callers {
+        for (n, (name, cases, decisions)) in callers.into_iter().enumerate() {
+            // The worker allows 20 requests a minute from one address.
+            let mut headers = reqwest::header::HeaderMap::new();
+            let address = format!("192.0.2.{}", n + 1);
+            headers.insert("CF-Connecting-IP", address.parse().unwrap());
+            let http = Http::with_headers(headers).unwrap();
             let caller = Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
             let mut served = vec![PANEL];
             if cases {

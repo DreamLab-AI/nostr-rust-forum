@@ -5,8 +5,9 @@
 #
 # Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
 # KV under a throwaway directory, no remote binding, no credentials) and
-# throwaway keys. The auth worker's rationale check is off, so no model is asked. It only ever starts its own workers on 127.0.0.1, and the tests
-# refuse any other address.
+# throwaway keys. The auth worker's rationale check is held to a local model and
+# given none, so none is asked. It only ever starts its own workers on 127.0.0.1,
+# and the tests refuse any other address.
 #
 # Needs: wrangler, worker-build 0.8.4 (as grant-paging-local-relay.sh), openssl,
 # curl. Env: PORT (default 8797), SKIP_BUILD=1 to reuse build/worker.
@@ -115,7 +116,7 @@ stop
 cd "$auth"
 store="$state/auth"
 wrangle d1 execute nostr-bbs-auth --command "$replay"
-for migration in 0002_governance 0005_governance_receipts 0006_augmentation_conditions \
+for migration in 0009_events 0004_event_tags 0002_governance 0005_governance_receipts 0006_augmentation_conditions \
   0007_ontology_governance 0008_whitelist 0021_decision_signed_event; do
   wrangle d1 execute nostr-bbs-relay --file "$root/crates/nostr-bbs-relay-worker/migrations/$migration.sql"
 done
@@ -134,7 +135,7 @@ INSERT INTO broker_decisions (decision_id, case_id, outcome, broker_pubkey, reas
   ('d3', 'panel-1', 'approve', '$admin_pk', 'open', 3, '{"tags":[["k","31400"]]}');
 SQL
 wrangle d1 execute nostr-bbs-relay --file "$state/cases.sql"
-start /health --var "JEV_RATIONALE_CHECK:0"
+start /health --var "JEV_RATIONALE_CHECK:1" --var "JEV_RATIONALE_CHECK_LOCAL_ONLY:1"
 log "running the auth test"
 run_test a_kanban_case_is_served_to_admins_and_whoever_asked
 log "passed"

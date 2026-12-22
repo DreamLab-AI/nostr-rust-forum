@@ -62,6 +62,7 @@ fn print_the_keys() {
         ("ADMIN_PK", "RELAY_ADMIN_SK"),
         ("MEMBER_PK", "RELAY_MEMBER_SK"),
         ("WRITER_PK", "RELAY_WRITER_SK"),
+        ("READER_PK", "RELAY_READER_SK"),
     ] {
         println!("{name}={}", Identity::from_env(var).unwrap().pubkey());
     }
@@ -79,11 +80,12 @@ fn the_handlers_ask_the_rules() {
     let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
     let member = Identity::from_env("RELAY_MEMBER_SK").unwrap();
     let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    let reader = Identity::from_env("RELAY_READER_SK").unwrap();
     let run = async {
         let base = url.replacen("ws://", "http://", 1);
         document(&base).await;
         events(&url, &admin, &member).await;
-        cards(&url, &admin, &member, &writer).await;
+        cards(&url, [&admin, &member, &writer, &reader]).await;
         removals(&url, &base, &admin, &member).await;
         routes(&base, &admin, &member).await;
     };
@@ -161,8 +163,9 @@ async fn events(url: &str, admin: &Identity, member: &Identity) {
 }
 
 /// A card is written by its board's zone, and what is about a card is read by
-/// it. The writer may write to the zone `plain`; the member only to `other`.
-async fn cards(url: &str, admin: &Identity, member: &Identity, writer: &Identity) {
+/// it. The writer and the reader have the cohort of the zone `plain`; the member
+/// only that of `other`.
+async fn cards(url: &str, [admin, member, writer, reader]: [&Identity; 4]) {
     let now = now_secs();
     let mut a = RelaySession::connect(url, admin).await.unwrap();
     let mut m = RelaySession::connect(url, member).await.unwrap();
@@ -246,10 +249,12 @@ async fn cards(url: &str, admin: &Identity, member: &Identity, writer: &Identity
         "authors": [writer.pubkey()],
         "kinds": [30301, 30302, 31402, 38000],
     });
+    let mut r = RelaySession::connect(url, reader).await.unwrap();
     let mut outside = RelaySession::open(url).await.unwrap();
     for (session, who, reads) in [
         (&mut a, "admin", 5),
         (&mut w, "writer", 5),
+        (&mut r, "reader", 5),
         // The intent addressed to it, and nothing else of the board.
         (&mut m, "member", 1),
         (&mut outside, "not signed in", 0),
@@ -266,36 +271,37 @@ async fn cards(url: &str, admin: &Identity, member: &Identity, writer: &Identity
             .unwrap();
         let answer = until(session, |m| m[0] == "COUNT" && m[1] == "n").await;
         assert_eq!(answer.unwrap()[2]["count"], reads, "{who}");
-        let live = json!({ "authors": [writer.pubkey()], "since": now, "limit": 0 });
+        let live =
+            json!({ "authors": [writer.pubkey(), admin.pubkey()], "since": now, "limit": 0 });
         session.send(json!(["REQ", "live", live])).await.unwrap();
         until(session, |m| m[0] == "EOSE" && m[1] == "live")
             .await
             .unwrap();
     }
+    // An intent about the board, and a decision signed with its case and request
+    // alone, which is read as the request is: live, then stored.
     let later = about(writer, 38000, "later", admin.pubkey(), Some("plain"));
-    let open = signed(writer, 1, now, &[], "to everyone");
-    for event in [&later, &open] {
-        w.send(json!(["EVENT", event])).await.unwrap();
-        let answer = until(&mut w, |m| m[0] == "OK" && m[1] == event.id.as_str()).await;
-        assert_eq!(answer.unwrap()[2], true);
-    }
-    for (session, who, hears) in [(&mut m, "member", false), (&mut outside, "outside", false)] {
-        // The note was sent after the intent, so the intent would be here first.
-        let first = until(session, |m| m[0] == "EVENT" && m[1] == "live").await;
-        assert_eq!(first.unwrap()[2]["id"] == later.id.as_str(), hears, "{who}");
-    }
-    let first = until(&mut a, |m| m[0] == "EVENT" && m[1] == "live").await;
-    assert_eq!(first.unwrap()[2]["id"], later.id.as_str());
-
-    // A decision signed with its case and request alone is read as the request is.
+    accepted(&w.publish(&later, writer).await.unwrap());
     let bare: &[&[&str]] = &[&["d", &request_d], &["e", &request.id]];
     let body = json!({ "action": "reject", "reasoning": "not this one, and here is why" });
     let decision = signed(admin, 31403, now + 1, bare, &body.to_string());
     accepted(&a.publish(&decision, admin).await.unwrap());
-    let ask = json!({ "ids": [decision.id] });
-    assert_eq!(w.query(ask.clone()).await.unwrap().len(), 1);
-    assert_eq!(m.query(ask.clone()).await.unwrap().len(), 0);
-    assert_eq!(outside.query(ask).await.unwrap().len(), 0);
+    let note = signed(writer, 1, now, &[], "to everyone");
+    accepted(&w.publish(&note, writer).await.unwrap());
+    // Each hears them in this order, so the note first means neither was sent.
+    for (session, who, hears) in [
+        (&mut r, "reader", vec![&later, &decision, &note]),
+        (&mut m, "member", vec![&note]),
+        (&mut outside, "not signed in", vec![&note]),
+    ] {
+        for event in hears {
+            let next = until(session, |m| m[0] == "EVENT" && m[1] == "live").await;
+            assert_eq!(next.unwrap()[2]["id"], event.id.as_str(), "{who}");
+        }
+        let ask = json!({ "ids": [decision.id] });
+        let read = session.query(ask).await.unwrap().len();
+        assert_eq!(read, usize::from(who == "reader"), "{who}");
+    }
 }
 
 /// The next message `wanted`, passing over the others.

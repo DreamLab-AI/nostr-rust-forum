@@ -19,6 +19,7 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   (`is_refused_request_char` lists them, `KanbanError::UnsafeText` names the one found). The list includes tag characters, so
   the flags of England, Scotland and Wales are refused. Title and column are written as JSON strings
   (`quoted_request_text`).
+- New `is_kanban_case_d`: whether a case id is a kanban request's, in the namespace or in the retro client's earlier form.
 - New `approval_response_tags`: the tags of a decision on a kanban request, for a client that signs its own.
 - New `governance::{CONTRACT_VERSION, CONTRACT_REVISION}`: the governance contract this crate implements.
 

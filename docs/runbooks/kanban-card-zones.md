@@ -42,24 +42,29 @@ The file names members' keys and private zones: delete it afterwards.
 
 An agent intent (38000), a kanban approval request (31402) or decision (31403), and any other event that names a board or
 card is read by the zone of that board: by those who may read it, the event's author and admins. The agent an intent names
-in `p` reads that intent and nothing else by it. To let an agent read the board and its cards,
-add its key to the allow-list with a cohort that may read the zone.
+in `p` reads that intent and nothing else by it. To let an agent read the board and its cards, add its key to the
+allow-list with a cohort that may read the zone.
 
 A decision that names no board, as the governance pages sign one, is read as the request it answers is; if that request is
 not found, by its author and admins.
 
-There is nothing to migrate. To count these events by board zone (no names, no
-text; `other_tag` is how many carry another zone tag or none):
+There is nothing to migrate. To count these events by board zone (no names, no text; `other_tag` is how many carry another
+zone tag or none; events that name no stored board are not counted, so the totals are a lower bound):
 
 ```
 wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
   --command "$(grep -v '^--' scripts/sql/kanban-requests-by-board-zone.sql)"
 ```
 
-Agents and bridges read intents over an authenticated connection (NIP-42). In the auth worker's governance routes, kanban
-cases go to admins and to whoever asked, and kanban decisions to admins; the board reads its requests from the relay.
-Every other case is served as before. The retro client's approval requests made before it used the shared builder cannot
-approve a move: cancel the move and ask again.
+Agents and bridges read intents over an authenticated connection (NIP-42), with a key the intent names in `p` or one that
+may read the board's zone. An intent that names no board and has no zone is for its author, that key and admins. Before
+deploying, check that every service that reads intents signs in on the subscription that asks for them.
+
+In the auth worker's governance routes, kanban cases go to admins and to whoever asked, and kanban decisions to admins; the
+board reads its requests from the relay. Every other case is served as before.
+
+The retro client's approval requests made before it used the shared builder cannot approve a move. At deployment, cancel any still pending and ask again: a decision on one is read only by its author and
+admins.
 
 ## Approvals
 

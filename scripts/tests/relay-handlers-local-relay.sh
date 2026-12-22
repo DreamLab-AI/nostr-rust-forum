@@ -4,7 +4,7 @@
 # decision gate, a card's zone, the admin routes' 404s, epoch recording).
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
-# under a throwaway directory, no remote binding, no credentials) and three
+# under a throwaway directory, no remote binding, no credentials) and four
 # throwaway keys. Triage is off, so nothing is sent to a model. Never point this
 # at a deployed relay: it only ever starts its own on 127.0.0.1, and the test
 # refuses any other address.
@@ -53,12 +53,14 @@ fi
 RELAY_ADMIN_SK="$(openssl rand -hex 32)"
 RELAY_MEMBER_SK="$(openssl rand -hex 32)"
 RELAY_WRITER_SK="$(openssl rand -hex 32)"
-export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_WRITER_SK RELAY_HANDLERS_LOCAL="$url"
+RELAY_READER_SK="$(openssl rand -hex 32)"
+export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_WRITER_SK RELAY_READER_SK RELAY_HANDLERS_LOCAL="$url"
 keys="$(run_test print_the_keys)"
 admin_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*ADMIN_PK=//p')"
 member_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*MEMBER_PK=//p')"
 writer_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*WRITER_PK=//p')"
-[ ${#writer_pk} -eq 64 ] || { log "no writer pubkey: $keys"; exit 1; }
+reader_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*READER_PK=//p')"
+[ ${#writer_pk} -eq 64 ] && [ ${#reader_pk} -eq 64 ] || { log "no writer or reader pubkey: $keys"; exit 1; }
 [ ${#member_pk} -eq 64 ] && [ ${#admin_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
 
 cd "$worker"
@@ -86,7 +88,8 @@ done
 
 now="$(date +%s)"
 d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', $now, 1, '[]'), \
-  ('$member_pk', $now, 0, '[\"b\"]'), ('$writer_pk', $now, 0, '[\"a\"]'); \
+  ('$member_pk', $now, 0, '[\"b\"]'), ('$writer_pk', $now, 0, '[\"a\"]'), \
+  ('$reader_pk', $now, 0, '[\"a\"]'); \
   INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now);"
 
 log "running the test"

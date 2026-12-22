@@ -724,6 +724,14 @@ pub fn is_kanban_approval_d(d: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
+/// Whether `d` is the case id of any kanban request: one in the namespace
+/// ([`is_kanban_approval_d`]), or `kanban-move-…`, as the retro client named its
+/// requests before it used the shared builder. For deciding who reads a case;
+/// only the namespace is accepted for a new decision.
+pub fn is_kanban_case_d(d: &str) -> bool {
+    is_kanban_approval_d(d) || d.starts_with("kanban-move-")
+}
+
 /// Whether `request` is a kanban approval request (31402 tagged `k=30302`)
 /// made before the `kanban-approval:` namespace ([`is_kanban_approval_d`]).
 /// The decision builders refuse such a request
