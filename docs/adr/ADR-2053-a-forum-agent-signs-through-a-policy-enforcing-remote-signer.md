@@ -74,7 +74,7 @@ connection secret, and it stops serving when a message is not valid JSON.
 
 **Where it lives.** This repository, because the policy is about this forum's kinds, tags and sections, and the event,
 thread and encryption code it reuses (`nostr-bbs-core`) is here. Stratum already depends on `nostr-bbs-core` from
-crates.io and can take this crate the same way if it is published. `sidestr-estate` holds deployment files and no Rust.
+crates.io and can take this crate the same way if it is published. A private deployment repository would not fit: it holds no Rust.
 Extending `stratum-signer` would have broken its central rule, that no method signs an arbitrary event.
 
 ## Threat model
