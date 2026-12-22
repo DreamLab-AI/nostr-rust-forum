@@ -666,3 +666,30 @@ fn the_switch_allows_invisible_characters_but_no_controls() {
     draft.tags[2][1] = "\u{200b}".into();
     assert_eq!(verdict(&rig, &draft), "bad_tags");
 }
+
+/// The signer looks for answers while the owner's command writes one. It must
+/// see no approval or a whole one.
+#[test]
+fn an_approval_is_never_seen_half_written() {
+    let rig = Rig::new(
+        "",
+        "[rate]\nper_minute = 1000\nper_hour = 1000\nper_day = 1000",
+    );
+    let mut engine = rig.start(NOW);
+    let peer = rig.client("drafts", Grant::default(), None, NOW);
+    peer.connect(&mut engine, NOW);
+    for n in 0..300 {
+        let now = NOW + 2 * n;
+        let draft = reply(&format!("post {n}"), now);
+        assert!(peer
+            .sign(&mut engine, &n.to_string(), &draft, now)
+            .is_none());
+        let id = waiting(&rig)[0].clone();
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| approve(&rig, &id, now));
+            while !owner.is_finished() && engine.poll(now).is_empty() {}
+        });
+        engine.poll(now);
+        assert!(waiting(&rig).is_empty(), "approval {n} was lost");
+    }
+}

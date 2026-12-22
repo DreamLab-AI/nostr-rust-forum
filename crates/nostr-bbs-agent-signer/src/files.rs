@@ -244,21 +244,18 @@ pub fn read_trusted(path: &Path) -> Result<String, Error> {
     read_all(file, &meta, path)
 }
 
-/// Create a 0600 file that must not exist yet, and sync it.
+/// Create a 0600 file that must not exist yet, and sync it. Another process
+/// sees no file or the whole one, never a part.
 ///
 /// # Errors
 ///
 /// If it exists already or cannot be written.
 pub fn create_private(path: &Path, contents: &str) -> Result<(), Error> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| Error::io("create", path, e))?;
-    file.write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| Error::io("write", path, e))?;
+    let tmp = write_temporary(path, contents)?;
+    // Unlike a rename, a link never replaces what is there.
+    let linked = std::fs::hard_link(&tmp, path).map_err(|e| Error::io("create", path, e));
+    let _ = std::fs::remove_file(&tmp);
+    linked?;
     sync_parent(path)
 }
 
@@ -268,11 +265,25 @@ pub fn create_private(path: &Path, contents: &str) -> Result<(), Error> {
 ///
 /// If any step fails; the old file is then still in place.
 pub fn replace_private(path: &Path, contents: &str) -> Result<(), Error> {
-    let tmp = temporary(path);
-    let _ = std::fs::remove_file(&tmp);
-    create_private(&tmp, contents)?;
+    let tmp = write_temporary(path, contents)?;
     std::fs::rename(&tmp, path).map_err(|e| Error::io("replace", path, e))?;
     sync_parent(path)
+}
+
+/// Write and sync a new 0600 file beside `path`.
+fn write_temporary(path: &Path, contents: &str) -> Result<PathBuf, Error> {
+    let tmp = temporary(path);
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| Error::io("create", &tmp, e))?;
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| Error::io("write", &tmp, e))?;
+    Ok(tmp)
 }
 
 fn temporary(path: &Path) -> PathBuf {

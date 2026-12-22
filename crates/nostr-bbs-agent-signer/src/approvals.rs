@@ -138,8 +138,14 @@ pub fn list(state_dir: &Path) -> Result<Vec<Waiting>, Error> {
     for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
         let path = entry.map_err(|e| Error::io("read", &dir, e))?.path();
         if path.extension().is_some_and(|e| e == "json") {
+            let text = match files::read_private(&path) {
+                Ok(text) => text,
+                // Answered or revoked since the directory was read.
+                Err(_) if !path.exists() => continue,
+                Err(e) => return Err(e),
+            };
             out.push(
-                serde_json::from_str(&files::read_private(&path)?)
+                serde_json::from_str(&text)
                     .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?,
             );
         }
