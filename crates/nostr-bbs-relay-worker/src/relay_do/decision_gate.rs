@@ -18,7 +18,9 @@
 //!    core rule [`governance::first_order_decision_refusal`] (the case is open
 //!    to a decision, a recognised outcome, a human on a high case, no
 //!    self-review, a complete outcome, a forward share move) against the case
-//!    as it is, then the projection's own plan [`plan_action_response`]. A
+//!    as it is, then that the decision was signed before the proposal expired
+//!    ([`governance::expired_proposal_refusal`], ADR-2013), then the
+//!    projection's own plan [`plan_action_response`]. A
 //!    refusal is `OK false` with a `blocked:` reason, and nothing is stored.
 //!    A repeat of a decision the relay has already projected is admitted.
 //! 2. [`claim`] projects the decision BEFORE storing it. The projection batch
@@ -61,7 +63,7 @@ use super::NostrRelayDO;
 /// The case row the gates read. Binds `?1` case id.
 pub(crate) const GATE_CASE_SQL: &str =
     "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-     from_share_state, to_share_state, assigned_to, updated_at \
+     from_share_state, to_share_state, assigned_to, updated_at, stale_after \
      FROM broker_cases WHERE id = ?1 LIMIT 1";
 
 /// The case's latest decision, as the projection batch orders them. Binds
@@ -101,13 +103,19 @@ pub(crate) const RECEIPT_STAGE_SQL: &str =
 /// case open, so a second decision could be projected and stored on it
 /// (the double-failure case). An undo is conditional on the
 /// thing it undoes not having taken effect.
+///
+/// Nor is a decision undone whose content a moderator removed before it could
+/// be stored: it stands as the case's outcome, and its row is the only record
+/// of the removal.
 pub(crate) const DECISION_UNDO_RECEIPT_SQL: &str = "DELETE FROM governance_receipts \
      WHERE event_id = ?1 AND stage = 'projection-committed' AND decision_id = ?3 \
      AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?1) \
      AND EXISTS (SELECT 1 FROM broker_cases WHERE id = ?2 AND state = ?4) \
      AND (SELECT decision_id FROM broker_decisions WHERE case_id = ?2 \
           ORDER BY decided_at DESC, decision_id DESC LIMIT 1) = ?3 \
-     AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?3 AND superseded_by IS NULL)";
+     AND EXISTS (SELECT 1 FROM broker_decisions WHERE decision_id = ?3 AND superseded_by IS NULL \
+         AND json_extract(CASE WHEN json_valid(signed_event) THEN signed_event ELSE '{}' END, \
+                          '$.removed') IS NULL)";
 
 /// Then the case's previous state, only if the receipt went. Binds `?1`
 /// state, `?2` assigned_to, `?3` updated_at, `?4` case id.
@@ -169,9 +177,17 @@ pub(crate) struct GateCaseRow {
     #[serde(default)]
     pub(crate) assigned_to: Option<String>,
     pub(crate) updated_at: f64,
+    /// When the proposal the case holds expires (ADR-2013); `None` for never.
+    #[serde(default)]
+    pub(crate) stale_after: Option<f64>,
 }
 
 impl GateCaseRow {
+    /// [`governance::expired_proposal_refusal`] for `event` on this case.
+    pub(crate) fn expiry_refusal(&self, event: &NostrEvent) -> Option<&'static str> {
+        governance::expired_proposal_refusal(event, self.stale_after.map(|t| t as i64))
+    }
+
     /// The projection's view of the row.
     pub(crate) fn as_broker_row(&self) -> BrokerCaseRow {
         BrokerCaseRow {
@@ -296,6 +312,9 @@ pub(crate) trait GovernanceIo {
     /// or the redacted record a moderator's removal left; `Ok(None)` for no
     /// row or no copy, `Err` when the database did not answer.
     async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()>;
+    /// The content of the kind-31400 held at `(pubkey, d)`
+    /// ([`PANEL_DEFINITION_SQL`]).
+    async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()>;
     /// Run the ADR-2010 stage machine with this commit.
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome;
     /// Run an undo batch: whether its first statement changed a row.
@@ -320,6 +339,11 @@ pub(crate) trait GovernanceIo {
         at: u64,
     );
 }
+
+/// The panel definition held at an address. Binds `?1` pubkey, `?2` d.
+pub(crate) const PANEL_DEFINITION_SQL: &str =
+    "SELECT content FROM events WHERE kind = 31400 AND pubkey = ?1 AND d_tag = ?2 \
+     ORDER BY created_at DESC, id LIMIT 1";
 
 /// Whether a receipt stage means the projection already committed.
 fn committed(stage: Option<&str>) -> bool {
@@ -351,7 +375,7 @@ pub(crate) struct FreshDecision {
 }
 
 impl FreshDecision {
-    fn undo(&self) -> Undo {
+    pub(super) fn undo(&self) -> Undo {
         Undo::Decision {
             event_id: self.commit.event_id.clone(),
             case_id: self.commit.case_id.clone(),
@@ -365,7 +389,9 @@ impl FreshDecision {
 }
 
 /// The checks before storage. `Ok(None)` for an event that is not a
-/// first-order kind-31403; `Err(reason)` refuses it with `OK false`.
+/// first-order kind-31403, and for a panel's own action
+/// ([`governance::panel_action`]), which is stored and projects nothing;
+/// `Err(reason)` refuses it with `OK false`.
 pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     io: &I,
     event: &NostrEvent,
@@ -385,6 +411,20 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
         .read_case(&case_id)
         .await
         .map_err(|()| DECISION_LOOKUP_FAILED.to_string())?;
+    // A panel's button answers the panel and names no case. With a case of
+    // that id it stays under the decision rules, because storing it would
+    // replace the signer's decision there.
+    if case.is_none() {
+        if let Some(action) = governance::panel_action(event) {
+            let definition = io
+                .panel_definition(action.panel.pubkey, action.panel.d)
+                .await
+                .map_err(|()| DECISION_LOOKUP_FAILED.to_string())?;
+            let refusal =
+                governance::panel_action_refusal(&action, &event.pubkey, definition.as_deref());
+            return refusal.map_or(Ok(None), |reason| Err(reason.to_string()));
+        }
+    }
     // The projection's view of the row: the plan below reads it, and the
     // binding reads the request it holds.
     let row = case.as_ref().map(GateCaseRow::as_broker_row);
@@ -413,6 +453,12 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     }
     if decided_by_this {
         return Ok(Some(AdmittedDecision::Repeat));
+    }
+    // The case can be past its expiry and still open: the sweep that closes it
+    // runs on a timer. A re-posted request changes the expiry together with
+    // the request the case holds, which the projection batch checks.
+    if let Some(reason) = case.expiry_refusal(event) {
+        return Err(reason.to_string());
     }
 
     // The projection's own plan, against the same row: it must agree with the
@@ -536,6 +582,12 @@ pub(crate) async fn store<I: GovernanceIo + ?Sized>(
         _ => None,
     };
     if !stored.is_saved() {
+        // A moderator removed it between the checks and the store, and the
+        // store refused it. The projection stands (as does the undo's guard).
+        let removed = nostr_bbs_core::moderation_events::DECISION_REMOVED_BY_MODERATION;
+        if removed_decision_refusal(io, event).await == Err(removed.to_string()) {
+            return Err(removed.to_string());
+        }
         if let Some(fresh) = fresh {
             // An undo its guards refuse (something has since built on the
             // decision) leaves the projection; sending the same signed event
@@ -643,6 +695,21 @@ impl GovernanceIo for NostrRelayDO {
             .first::<Row>(None)
             .await
             .map(|row| row.map(|r| r.decision_id))
+            .map_err(|_| ())
+    }
+
+    async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            content: String,
+        }
+        let db = self.env.d1("DB").map_err(|_| ())?;
+        db.prepare(PANEL_DEFINITION_SQL)
+            .bind(&[JsValue::from_str(pubkey), JsValue::from_str(d)])
+            .map_err(|_| ())?
+            .first::<Row>(None)
+            .await
+            .map(|row| row.map(|r| r.content))
             .map_err(|_| ())
     }
 
@@ -1165,6 +1232,53 @@ mod tests {
         assert_eq!(ingest(&relay, &d), Ok(Stored::New));
         assert_eq!(delegations(&relay), 1);
         assert_eq!(relay.state(), "delegated");
+    }
+
+    /// KF-45, pinned as it is until the owner rules what delegation is for
+    /// (ADR-2010, note of 2026-12-21): the reviewer gate admits the delegatee
+    /// for the case (FR6.2), but `delegated` is a decided state, so their
+    /// decision is refused before storage and nothing of it is kept. Whichever
+    /// option is chosen changes this test on purpose.
+    #[test]
+    fn kf45_pending_owner_ruling_a_delegatees_decision_on_a_delegated_case_is_refused() {
+        const DELEGATEE: [u8; 32] = [0x77; 32];
+        let content = format!(
+            r#"{{"action":"delegate","delegate_to":"{}","reasoning":"over to the reviewer"}}"#,
+            pubkey(DELEGATEE)
+        );
+        let (relay, request) = Relay::with_case("open", None);
+        let handover = decide(DECIDER, 100, &request, &content);
+        assert_eq!(ingest(&relay, &handover), Ok(Stored::New));
+
+        // The reviewer gate lets the delegatee through for this case...
+        let delegated: bool = relay
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM case_delegations \
+                 WHERE case_id = ?1 AND lower(delegate_pubkey) = ?2)",
+                [CASE, &pubkey(DELEGATEE)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(delegated);
+        assert_eq!(
+            crate::relay_do::nip_handlers::response_admission(false, true, delegated),
+            crate::relay_do::nip_handlers::ResponseAdmission::Admit
+        );
+
+        // ...and the case's state refuses what they decide, either way.
+        for (at, verdict) in [(200, APPROVE), (300, REJECT)] {
+            let decision = decide(DELEGATEE, at, &request, verdict);
+            assert_eq!(
+                ingest(&relay, &decision),
+                Err(governance::DECISION_CASE_ALREADY_DECIDED.to_string())
+            );
+            assert!(!relay.stored(&decision.id));
+            assert_eq!(relay.receipt(&decision.id), None);
+        }
+        assert_eq!(relay.state(), "delegated");
+        assert_eq!(relay.decisions(), vec![dec(&handover)]);
+        assert!(relay.stored(&handover.id));
     }
 
     #[test]

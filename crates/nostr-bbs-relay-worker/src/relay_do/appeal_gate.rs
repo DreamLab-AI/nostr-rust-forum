@@ -132,6 +132,10 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     let Some(case) = case else {
         return Err(governance::APPEAL_CASE_MISSING.to_string());
     };
+    // Reopened after its proposal expired, the case could take no decision.
+    if let Some(reason) = case.expiry_refusal(event) {
+        return Err(reason.to_string());
+    }
     Ok(Some(AdmittedAppeal::Fresh {
         correlation: Box::new(correlation),
         commit: AppealCommit {

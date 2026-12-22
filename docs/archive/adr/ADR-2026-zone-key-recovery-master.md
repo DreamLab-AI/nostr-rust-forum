@@ -15,6 +15,8 @@ repo: nostr-rust-forum
 
 # ADR-2026 — Derive zone epoch keys from a 12-word recovery master so a lost admin device does not lose a zone
 
+> **Archived 2026-12-21:** nothing of it was built; recovery follows [ADR-2028](../../adr/ADR-2028-zones-adopt-nip171-key-plane.md). The original text is kept.
+
 ## Context
 
 ADR-2016 makes each `(zone, epoch)` keypair random and keeps it only in key-holders' IndexedDB;

@@ -611,6 +611,24 @@ pub fn is_canonical_pubkey(pubkey: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// `pubkey` in the one spelling the stores are keyed by: 64 lower-case hex
+/// characters. `None` for anything that is not 64 hex characters.
+///
+/// For keys an operator typed or pasted. A key taken from a signed request
+/// needs [`is_canonical_pubkey`] instead: there another spelling is refused,
+/// not corrected.
+///
+/// ```
+/// use nostr_bbs_core::nip98::normalise_pubkey;
+///
+/// assert_eq!(normalise_pubkey(&"AB".repeat(32)), Some("ab".repeat(32)));
+/// assert_eq!(normalise_pubkey("npub1xyz"), None);
+/// ```
+pub fn normalise_pubkey(pubkey: &str) -> Option<String> {
+    let lower = pubkey.to_ascii_lowercase();
+    is_canonical_pubkey(&lower).then_some(lower)
+}
+
 /// Extract the first value for a tag name from an event's tags.
 fn get_tag(event: &NostrEvent, name: &str) -> Option<String> {
     event

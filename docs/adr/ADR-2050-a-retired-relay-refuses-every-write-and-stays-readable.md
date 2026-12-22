@@ -12,7 +12,7 @@ owner: jjohare
 review_trigger: the first relay that is retired with WRITES_CLOSED; a decision on whether the administrative HTTP write routes of a retired relay should also refuse; any change to the NIP-01 OK reason format
 repo: nostr-rust-forum
 evidence_class: source
-acceptance_boundary: Source on main shows the variable, the guard at the top of EVENT handling, the same guard on topic-group changes and three unit tests of the message rule. It does not establish that any relay has been retired this way, that a client shows the reason, or that the HTTP administrative routes (whitelist, suspend, delete and the like, relay-worker lib.rs:404-530) refuse writes in this mode; no code read for this record makes them do so, so implementation_status is partial against the stated intent of retiring the relay. No test was run. Decision status stays proposed until the owner ratifies a decision recorded after the fact.
+acceptance_boundary: Source on main shows the variable, the guard at the top of EVENT handling, the same guard on topic-group changes and three unit tests of the message rule. It does not establish that any relay has been retired this way, that a client shows the reason, or that the HTTP administrative routes (whitelist, suspend, delete and the like, relay-worker lib.rs:404-530) refuse writes in this mode; no code read for this record makes them do so, so implementation_status is partial against the stated intent of retiring the relay. No test was run. The owner accepted the decision on 2026-12-20.
 ---
 
 # ADR-2050 — A retired relay refuses every write with a clear reason and stays readable

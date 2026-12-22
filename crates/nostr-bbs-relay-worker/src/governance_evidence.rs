@@ -102,34 +102,6 @@ pub(crate) const REDACT_DECISION_SQL: &str = "UPDATE broker_decisions \
             OR (json_extract(signed_event, '$.id') = ?1 \
                 AND json_type(signed_event, '$.removed') IS NULL))";
 
-/// The condition, on a `broker_decisions` row aliased `rd` and the id bound
-/// as `?1`, that it is the row this event projected and records its removal
-/// (a redacted record with `removed`, whose `id` is the event's).
-macro_rules! removal_recorded_row {
-    () => {
-        "rd.decision_id = 'dec-' || substr(?1, 1, 16) \
-           AND json_valid(rd.signed_event) \
-           AND json_extract(rd.signed_event, '$.id') = ?1 \
-           AND json_type(rd.signed_event, '$.removed') = 'object'"
-    };
-}
-
-/// The condition, on the id bound as `?1`, that the decision row this event
-/// projected records its removal by the record bound as `$record`: the one
-/// this batch's redaction wrote. The removal's delete runs only under it, so
-/// a second removal whose redaction changed nothing changes nothing else.
-macro_rules! removal_recorded {
-    ($record:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM broker_decisions rd WHERE ",
-            removal_recorded_row!(),
-            " AND rd.signed_event = ",
-            $record,
-            ")"
-        )
-    };
-}
-
 /// Whether the decision row the 31403 `?1` projected already records a
 /// moderator's removal (by anyone). Binds `?1` the event id.
 pub(crate) const ALREADY_REMOVED_SQL: &str = concat!(
@@ -168,18 +140,22 @@ pub(crate) const DECISION_REMOVAL_ADDRESS_TOMBSTONE_SQL: &str = concat!(
      WHERE excluded.deleted_until > deleted_addresses.deleted_until"
 );
 
-/// Delete a decision's stored envelope, only once its row records this
-/// removal: a redaction that did not land leaves the event stored, whatever
-/// else ran. Binds `?1` the event id, `?2` the record.
+/// Delete a decision's stored envelope, only once its row records a removal of
+/// it: a redaction that did not land leaves the event stored, whatever else
+/// ran. Any removal, not only this batch's: a copy stored after an earlier one
+/// (a delivery that was under way while it ran) must stay removable. Binds
+/// `?1` the event id.
 pub(crate) const DECISION_REMOVAL_DELETE_SQL: &str = concat!(
-    "DELETE FROM events WHERE id = ?1 AND ",
-    removal_recorded!("?2")
+    "DELETE FROM events WHERE id = ?1 AND EXISTS (SELECT 1 FROM broker_decisions rd WHERE ",
+    removal_recorded_row!(),
+    ")"
 );
 
 /// The one D1 batch that removes a decision for its content: redact the row,
 /// tombstone the id and the address, delete the envelope. D1 runs a batch as
 /// one transaction, so it lands whole or not at all, and each statement after
-/// the redaction acts only if the redaction is there. `record` is
+/// the redaction acts only if the redaction is there (the delete, if any
+/// removal is recorded). `record` is
 /// [`redacted_envelope`] of the event.
 pub(crate) fn decision_removal_statements(
     event_id: &str,
@@ -199,7 +175,7 @@ pub(crate) fn decision_removal_statements(
             DECISION_REMOVAL_ADDRESS_TOMBSTONE_SQL,
             vec![id(), Bind::Number(now as f64), rec()],
         ),
-        (DECISION_REMOVAL_DELETE_SQL, vec![id(), rec()]),
+        (DECISION_REMOVAL_DELETE_SQL, vec![id()]),
     ]
 }
 
@@ -215,6 +191,11 @@ pub(crate) const EVIDENCE_DECISION_KEPT: &str =
 pub(crate) const EVIDENCE_DECISION_ALREADY_REMOVED: &str =
     "a decision whose content a moderator had already removed: the first removal's record \
      and attestation stand; nothing changed";
+/// A decision removed before whose envelope was stored again: the copy is
+/// deleted; the first removal's record and attestation stand.
+pub(crate) const EVIDENCE_DECISION_COPY_REMOVED: &str =
+    "a decision whose content a moderator had already removed, stored again since: the copy \
+     was deleted; the first removal's record and attestation stand";
 /// A decision row with no copy of the content and no stored envelope: there
 /// was nothing to redact or delete.
 pub(crate) const EVIDENCE_DECISION_NO_COPY: &str =

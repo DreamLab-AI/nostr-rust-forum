@@ -6,6 +6,11 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- New `governance::{panel_action, panel_action_refusal, PanelAction, PANEL_ACTION_UNKNOWN, DECISION_ACTIONS}`: a panel's
+  own action, which decides no case.
+- New `governance::{expired_proposal_refusal, PROPOSAL_EXPIRED}` (ADR-2013).
+- New `nip98::normalise_pubkey` (ADR-2014).
+
 ## [1.0.0-beta.24] — 2026-12-21
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
