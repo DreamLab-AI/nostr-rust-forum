@@ -125,3 +125,19 @@ fn a_failed_index_is_shown_with_a_way_to_try_again() {
         search.contains("failure.with(Option::is_some) || search_error.with(Option::is_some))>")
     );
 }
+
+#[test]
+fn the_key_check_is_offered_with_a_button_that_starts_it() {
+    let view = code(include_str!("components/sign_in_notice.rs"));
+    let view = view.split_once("fn SignInNotice()").unwrap().1;
+    let view = between(
+        view,
+        "<Show when=move || keys.shown.with(Option::is_some)>",
+        "</Show>",
+    );
+    assert!(view.contains("{move || keys.shown.get().map(|s| s.text)}"));
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| keys.check()"));
+    assert!(button.contains("keys.shown.get().map(|s| s.button)"));
+    assert!(!button.contains(" disabled="), "it would drop the focus");
+}

@@ -7,6 +7,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
+  `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
+  - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored
+    key names that account as its granter (`zone_crypto::key_owner::{claimable, granted_by_owner}`). Before, the next
+    account to sign in on a shared browser could read encrypted posts with it.
+  - To find those grants, a device that still has such keys looks at every grant once more. With a signing extension this is
+    offered ("Check my keys"), with an estimate of the requests it may cost, and stops at the first message the extension does
+    not open. Until then the posts stay closed (`zone_crypto::key_check`).
+  - A grant from someone who is no longer an admin is refused when it is looked at again. Such a key stays on the device, and
+    the posts it opened stay closed until a current admin sends the key again.
+  - With an extension, a post whose key is missing no longer starts a run of decryption requests by itself; the same offer
+    is shown instead.
+  - Each stored key records the gift wrap that delivered it.
 - **Board cards: a version's zone must match its board's**, relay, both clients and `nostr-bbs-core` (KF-76, ADR-2035). No
   schema change.
   - The relay checks write access to a card against its stored board's zone and refuses a version tagged otherwise
