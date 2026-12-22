@@ -17,6 +17,7 @@ use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::governance;
 use rusqlite::params;
 
+use super::decision_binding::CaseRequest;
 use super::decision_gate::{self, GateCaseRow, GovernanceIo, Undo};
 use super::governance_harness::{
     block_on, decide, pubkey, sign, tag, Relay, AGENT, CASE, DECIDER, OTHER_ADMIN, OWNER,
@@ -87,6 +88,25 @@ impl GovernanceIo for Faulty<'_> {
     }
     async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()> {
         GovernanceIo::panel_definition(self.relay, pubkey, d).await
+    }
+    async fn held_responses(
+        &self,
+        pubkey: &str,
+        d: &str,
+    ) -> Result<Vec<decision_gate::HeldResponse>, ()> {
+        GovernanceIo::held_responses(self.relay, pubkey, d).await
+    }
+    async fn reviewer(&self, pubkey: &str) -> bool {
+        GovernanceIo::reviewer(self.relay, pubkey).await
+    }
+    async fn delegated(&self, case_id: &str, pubkey: &str) -> bool {
+        GovernanceIo::delegated(self.relay, case_id, pubkey).await
+    }
+    async fn held_request(&self, case_id: &str) -> CaseRequest {
+        GovernanceIo::held_request(self.relay, case_id).await
+    }
+    async fn effective_tier(&self, case_id: &str) -> Option<nostr_bbs_core::governance::RiskTier> {
+        GovernanceIo::effective_tier(self.relay, case_id).await
     }
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome {
         GovernanceIo::commit(self.relay, correlation, commit).await

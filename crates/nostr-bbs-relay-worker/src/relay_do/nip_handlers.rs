@@ -1509,60 +1509,11 @@ impl NostrRelayDO {
         // the delegation is scoped to one case and the delegating admin stays
         // on the row. Everyone else is refused exactly as before.
         if event.kind == governance::KIND_ACTION_RESPONSE {
-            let case_id = governance::extract_d_tag(&event.tags).unwrap_or_default();
-            // A panel's own action names no case, so no delegation covers it:
-            // only an admin's is taken. `decision_gate::admit` checks the rest.
-            let panel_action = governance::panel_action(&event).is_some();
-            let (is_reviewer, delegated) = if is_admin || case_id.is_empty() || panel_action {
-                (false, false)
-            } else {
-                (
-                    self.is_reviewer(&event.pubkey).await,
-                    self.is_delegated_for_case(case_id, &event.pubkey).await,
-                )
-            };
-            let admission = response_admission(is_admin, is_reviewer, delegated);
-            if !admission.is_admitted() {
-                Self::send_ok(ws, &event.id, false, admission.reason());
+            if let Some(reason) =
+                super::decision_gate::response_ingest_refusal(self, &event, is_admin).await
+            {
+                Self::send_ok(ws, &event.id, false, reason);
                 return;
-            }
-
-            // A first-order decision must cite the request its case holds.
-            // Checked HERE, before `save_event`: storing a 31403 evicts the
-            // signer's earlier 31403 with the same `d`, so a decision whose
-            // `d` names one case and whose `e` cites another request (a
-            // member's kanban request reusing a live case's id) would replace
-            // the signer's real decision on that case even though its
-            // projection is then refused. See `decision_binding`.
-            if !panel_action && super::decision_binding::binds_by_request(&event) {
-                let held = self.case_request(case_id).await;
-                if let Some(reason) =
-                    super::decision_binding::response_binding_refusal(&event, &held)
-                {
-                    Self::send_ok(ws, &event.id, false, reason);
-                    return;
-                }
-            }
-
-            // FR2.2: a decision on a consequential case must carry the human's
-            // own words. Enforced HERE, before `save_event`, because a 31403 is
-            // a signed event any client or script can publish straight to the
-            // relay — a rule that lives only in the forum UI is a suggestion,
-            // and the point of FR2.2 is that a signed decision represents a
-            // judgement a human actually formed. A refusal never fills the
-            // rationale in; absence is refused, not papered over.
-            if !case_id.is_empty() {
-                if let Some(effective) = self.case_effective_tier(case_id).await {
-                    let (action, reasoning) = response_action_and_reasoning(&event.content);
-                    if let Some(action) = action {
-                        if let Err(e) =
-                            governance::check_rationale(effective, &action, reasoning.as_deref())
-                        {
-                            Self::send_ok(ws, &event.id, false, e.reason());
-                            return;
-                        }
-                    }
-                }
             }
         }
 
