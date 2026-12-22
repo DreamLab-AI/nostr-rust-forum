@@ -252,10 +252,12 @@ pub const STALE_AFTER_DEFAULT_HOURS: u32 = 14 * 24;
 /// adopts the other's, because the signer would be agreeing to the opposite of
 /// the change. Both name their subject, which must be the proposal's; an `iri`
 /// on `approve` must be too. Nothing else adopts a proposal, and nothing adopts
-/// one of an unknown level.
+/// one of an unknown level, or of none (pass `""`).
 ///
-/// The relay records every such decision: this is the rule for the consumer
-/// that applies it, and for a client choosing which button to offer.
+/// This is the rule for the consumer that applies a decision, and for a client
+/// choosing which button to offer. A relay refuses part of what adopts nothing
+/// ([`decision_level_refusal`]) and records the rest; it may also hold
+/// decisions it took before it refused any.
 ///
 /// ```
 /// use nostr_bbs_core::ontology_governance::decision_adopts_proposal as adopts;
@@ -284,6 +286,46 @@ pub fn decision_adopts_proposal(level: &str, subject_iri: &str, response_content
         .ok()
         .and_then(|c| c.get("iri").cloned());
     verb && named.is_none_or(|iri| iri == subject_iri)
+}
+
+/// The reason a relay gives for a `promote` or `demote` that the case's
+/// proposal, by its level, cannot be adopted by ([`decision_level_refusal`]).
+/// The decision is not stored.
+pub const DECISION_LEVEL_MISMATCH: &str = "blocked: decision_level_mismatch";
+
+/// Whether a relay must refuse a kind-31403 with `response_content`, first
+/// order or superseding, on a case whose request has `request_tags`.
+///
+/// A `promote` of a `demotion` proposal, a `demote` of a `content` or `schema`
+/// one, and either on an unknown level adopt nothing
+/// ([`decision_adopts_proposal`]). Stored, they would close the case all the
+/// same. A request with no `level` tag is not an ontology proposal, and its
+/// decisions are not judged here; nor is any other outcome, or the decision's
+/// `iri`.
+///
+/// ```
+/// use nostr_bbs_core::ontology_governance::{decision_level_refusal, DECISION_LEVEL_MISMATCH};
+///
+/// let level = |l: &str| vec![vec!["level".to_string(), l.to_string()]];
+/// let promote = r#"{"action":"promote","iri":"urn:ngm:class:x"}"#;
+/// assert_eq!(decision_level_refusal(&level("schema"), promote), None);
+/// assert_eq!(
+///     decision_level_refusal(&level("demotion"), promote),
+///     Some(DECISION_LEVEL_MISMATCH)
+/// );
+/// assert_eq!(decision_level_refusal(&[], promote), None);
+/// ```
+pub fn decision_level_refusal(
+    request_tags: &[Vec<String>],
+    response_content: &str,
+) -> Option<&'static str> {
+    use crate::governance::broker::DecisionOutcome as Outcome;
+    let level = crate::governance::extract_tag(request_tags, TAG_LEVEL)?;
+    let iri = match Outcome::from_response_content(response_content)? {
+        Outcome::Promote { iri } | Outcome::Demote { iri } => iri,
+        _ => return None,
+    };
+    (!decision_adopts_proposal(level, &iri, response_content)).then_some(DECISION_LEVEL_MISMATCH)
 }
 
 // ── Proposal expiry ─────────────────────────────────────────────────────────

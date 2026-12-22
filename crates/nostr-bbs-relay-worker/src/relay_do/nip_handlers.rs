@@ -802,6 +802,10 @@ pub(crate) struct SupersededDecisionRow {
     /// When the proposal on that case expires (ADR-2013); `None` for never.
     #[serde(default)]
     pub stale_after: Option<f64>,
+    /// The tags (JSON) of the request that case holds; `None` when it is not
+    /// stored.
+    #[serde(default)]
+    pub request_tags: Option<String>,
 }
 
 /// Why an appeal is refused (stage error `projection-failed`).

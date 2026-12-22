@@ -33,6 +33,8 @@ pub(crate) mod case_namespace;
 pub(crate) mod decision_binding;
 mod decision_evidence;
 pub(crate) mod decision_gate;
+#[cfg(test)]
+mod decision_level_tests;
 pub(crate) mod envelope_repair;
 mod filter;
 mod governance_deletion;

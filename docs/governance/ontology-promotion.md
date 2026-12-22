@@ -97,8 +97,9 @@ to decided, and the page is deprecated once an apply command that follows the co
 today (see the status note above).
 
 Each proposal has one adopting verb, so a signature cannot mean the opposite of the change it was given for. `promote` on
-a demotion, or `demote` on any other proposal, is recorded by the relay and must be applied by nobody. `approve`, which a
-script may sign, adopts either. The rule and its vectors: `contracts/governance/v1/proposal-decision-vectors.json`.
+a demotion, or `demote` on any other proposal, is refused by the relay (`blocked: decision_level_mismatch`) and the case stays
+open. A relay may hold one it took before 2026-12-22; it must be applied by nobody. `approve`, which a script may sign,
+adopts either. A proposal whose level is missing or unknown can be adopted by nothing, so its card offers **Reject** alone. The rule and its vectors: `contracts/governance/v1/proposal-decision-vectors.json`.
 
 ### Do nothing
 

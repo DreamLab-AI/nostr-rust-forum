@@ -50,7 +50,7 @@
 
 use async_trait::async_trait;
 use nostr_bbs_core::event::NostrEvent;
-use nostr_bbs_core::governance;
+use nostr_bbs_core::{governance, ontology_governance};
 use wasm_bindgen::JsValue;
 
 use super::broadcast::EventTreatment;
@@ -65,7 +65,8 @@ use super::NostrRelayDO;
 /// The case row the gates read. Binds `?1` case id.
 pub(crate) const GATE_CASE_SQL: &str =
     "SELECT category, state, effective_tier, nostr_event_id, created_by, \
-     from_share_state, to_share_state, assigned_to, updated_at, stale_after \
+     from_share_state, to_share_state, assigned_to, updated_at, stale_after, \
+     (SELECT e.tags FROM events e WHERE e.id = broker_cases.nostr_event_id) AS request_tags \
      FROM broker_cases WHERE id = ?1 LIMIT 1";
 
 /// The case's latest decision, as the projection batch orders them. Binds
@@ -182,6 +183,21 @@ pub(crate) struct GateCaseRow {
     /// When the proposal the case holds expires (ADR-2013); `None` for never.
     #[serde(default)]
     pub(crate) stale_after: Option<f64>,
+    /// The tags (JSON) of the request the case holds; `None` when it is not
+    /// stored.
+    #[serde(default)]
+    pub(crate) request_tags: Option<String>,
+}
+
+/// [`ontology_governance::decision_level_refusal`] for `event` on a case whose
+/// request has `request_tags` (JSON). A request the relay no longer stores has
+/// no level to compare: the consumer's own rule still stands.
+pub(crate) fn level_refusal(
+    event: &NostrEvent,
+    request_tags: Option<&str>,
+) -> Option<&'static str> {
+    let tags: Vec<Vec<String>> = serde_json::from_str(request_tags?).ok()?;
+    ontology_governance::decision_level_refusal(&tags, &event.content)
 }
 
 impl GateCaseRow {
@@ -548,6 +564,9 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
     // runs on a timer. A re-posted request changes the expiry together with
     // the request the case holds, which the projection batch checks.
     if let Some(reason) = case.expiry_refusal(event) {
+        return Err(reason.to_string());
+    }
+    if let Some(reason) = level_refusal(event, case.request_tags.as_deref()) {
         return Err(reason.to_string());
     }
 
