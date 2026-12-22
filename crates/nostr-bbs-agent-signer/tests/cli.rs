@@ -23,6 +23,14 @@ fn run(args: &[&str], input: &str) -> Output {
         .take()
         .expect("stdin")
         .write_all(input.as_bytes());
+    // A signer that should have refused to start would run for ever.
+    for _ in 0..600 {
+        if child.try_wait().expect("wait").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.kill();
     child.wait_with_output().expect("wait")
 }
 
@@ -232,6 +240,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        // After a failed assertion it would wait for a line nobody types.
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -347,7 +357,6 @@ fn a_running_signer_cannot_be_dumped() {
     let process = format!("/proc/{}/environ", screen.child.id());
     let owner = std::fs::metadata(process).expect("process").uid();
     let mine = std::fs::metadata("/proc/self/environ").expect("self").uid();
-    screen.child.kill().expect("stop");
     assert_ne!(owner, mine);
 }
 

@@ -240,13 +240,13 @@ fn state_files_others_can_change_are_refused() {
         assert!(!audit().0, "{name} is writable by others");
         chmod(&path, mode);
     }
-    let queue = rig.state().join("pending");
-    chmod(&queue, 0o770);
+    let log = rig.state().join("audit.jsonl");
+    chmod(&log, 0o620);
     let keys = keys::AgentKeys::open(rig.state(), common::PASSPHRASE).expect("unlock");
     let started =
         nostr_bbs_agent_signer::engine::Engine::start(rig.state(), rig.policy.clone(), keys, NOW);
     assert!(started.is_err(), "the engine checks too");
-    chmod(&queue, 0o700);
+    chmod(&log, 0o600);
     std::os::unix::fs::symlink("/dev/null", rig.state().join("pending/x.json")).expect("link");
     assert!(!audit().0, "a link in the queue");
 }
@@ -399,6 +399,7 @@ fn an_unused_connection_secret_expires() {
 fn weak_passphrases_are_refused() {
     let secret = nostr::Keys::generate().secret_key().clone();
     for weak in [
+        "k7#Qz!m2Wp9xTv", // fourteen characters, and nothing else wrong
         "123456789012",
         "123456789012345",
         "aaaaaaaaaaaaaaaaaaaa",
@@ -692,4 +693,17 @@ fn an_approval_is_never_seen_half_written() {
         engine.poll(now);
         assert!(waiting(&rig).is_empty(), "approval {n} was lost");
     }
+}
+
+#[test]
+fn a_permission_that_ends_while_a_request_waits_stops_it() {
+    let rig = Rig::new("", "");
+    let mut engine = rig.start(NOW);
+    let peer = rig.client("drafts", Grant::default(), Some(NOW + 60), NOW);
+    peer.connect(&mut engine, NOW);
+    assert!(peer.sign(&mut engine, "1", &reply("x", NOW), NOW).is_none());
+    approve(&rig, &waiting(&rig)[0], NOW + 60);
+    let answers = engine.poll(NOW + 60);
+    let answer = peer.read(&answers[0], NOW + 60);
+    assert_eq!(refused(Some(answer)), "client_expired");
 }
