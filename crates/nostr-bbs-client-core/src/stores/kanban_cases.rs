@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use nostr_bbs_core::governance::{extract_tag, KIND_ACTION_REQUEST};
+use nostr_bbs_core::governance::{broker::DecisionOutcome, extract_tag, KIND_ACTION_REQUEST};
 use nostr_bbs_core::{
-    approval_response_tags, card_to_approve, is_kanban_approval_request, is_kanban_case_d,
-    parse_coord, ApproveRefusal, KanbanBoard, KanbanCard, NostrEvent, KIND_KANBAN_BOARD,
+    approval_response_tags, card_to_approve, is_kanban_case_d, is_kanban_case_tags, parse_coord,
+    ApproveRefusal, KanbanBoard, KanbanCard, MoveToApprove, NostrEvent, KIND_KANBAN_BOARD,
     KIND_KANBAN_CARD,
 };
 
@@ -32,24 +32,22 @@ pub struct ShownMove {
     pub title: String,
     /// The card's description, from the board.
     pub description: String,
-    /// The board's name for the column the request's `target_col` tag gives, or
-    /// the tag itself for a column the board does not have.
+    /// The board's name for the column the approval will name, and its id.
     pub target: String,
 }
 
-/// The move `request` asks for, if an approver may sign for it. The card is the
-/// one [`card_to_approve`] returns.
+/// The move `request` asks for, if an approver may sign for it. The card and the
+/// column are those [`card_to_approve`] returns.
 pub fn shown_move(
     board: &KanbanBoard,
     versions: &[KanbanCard],
     request: &NostrEvent,
 ) -> Result<ShownMove, ApproveRefusal> {
-    let card = card_to_approve(board, versions.iter().cloned(), request)?;
-    let column = extract_tag(&request.tags, "target_col").unwrap_or_default();
-    let target = match board.columns.iter().find(|c| c.id == column) {
-        Some(c) if c.name != c.id => format!("{} ({})", c.name, c.id),
-        Some(c) => c.id.clone(),
-        None => format!("{column:?}, which this board does not have"),
+    let MoveToApprove { card, column } = card_to_approve(board, versions.iter().cloned(), request)?;
+    let target = if column.name == column.id {
+        column.id
+    } else {
+        format!("{} ({})", column.name, column.id)
     };
     Ok(ShownMove {
         title: card.title,
@@ -61,7 +59,18 @@ pub fn shown_move(
 /// Whether a listed request is about a kanban card, in the shared builder's form
 /// or the retro client's earlier one.
 pub fn is_kanban_case(entry: &ActionEntry) -> bool {
-    is_kanban_approval_request(&request_event(entry)) || is_kanban_case_d(&entry.d_tag)
+    is_kanban_case_tags(&entry.tags) || is_kanban_case_d(&entry.d_tag)
+}
+
+/// Whether a page may sign `outcome` on `entry`, shown as `card`. A kanban
+/// request is approved, as shown, or rejected; no other decision moves a card.
+pub fn may_sign(entry: &ActionEntry, card: &CaseCard, outcome: &DecisionOutcome) -> bool {
+    !is_kanban_case(entry)
+        || match outcome {
+            DecisionOutcome::Reject => true,
+            DecisionOutcome::Approve => matches!(card, CaseCard::Shown(_)),
+            _ => false,
+        }
 }
 
 /// The tags of a decision on `entry`. A kanban request's carry its board, card
@@ -243,6 +252,9 @@ mod tests {
     const BOARD: &str =
         "30301:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:board1";
 
+    const CARD: &str =
+        "30302:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:card1";
+
     fn event(kind: u64, id: &str, at: u64, tags: &[&[&str]], content: &str) -> NostrEvent {
         NostrEvent {
             id: id.into(),
@@ -300,12 +312,15 @@ mod tests {
 
     fn asking_for(title: &str, text: &str, column: &str) -> ActionEntry {
         entry(&[
+            &["d", "kanban-approval:1"],
             &["k", "30302"],
+            &["a", CARD],
             &["title", "Claimed"],
             &["board", BOARD],
             &["card_d", "card1"],
             &["target_col", column],
             &["card_text", &card_text_digest(title, text)],
+            &["zone", "family"],
         ])
     }
 
@@ -321,10 +336,6 @@ mod tests {
                 target: "Done (done)".into(),
             })
         );
-        let CaseCard::Shown(odd) = shown(&asking_for("Real", "text", "a\nb")) else {
-            panic!()
-        };
-        assert_eq!(odd.target, "\"a\\nb\", which this board does not have");
     }
 
     #[test]
@@ -356,6 +367,115 @@ mod tests {
             answer(&earlier, &[board()]),
             refused(ApproveRefusal::NotForThisBoard)
         );
+    }
+
+    /// What is shown is what an approval signs: a request that says one thing
+    /// twice, or leaves it blank, is not to be approved.
+    #[test]
+    fn a_request_that_can_be_read_two_ways_is_not_to_be_approved() {
+        let versions = [card("1", 1, "Real", "text")];
+        let refused = |e: &ActionEntry| {
+            matches!(
+                case_card(e, &[board()], &versions, true),
+                CaseCard::Refused(_)
+            )
+        };
+        let good = asking_for("Real", "text", "done");
+        assert!(!refused(&good));
+        for name in [
+            "d",
+            "k",
+            "a",
+            "board",
+            "card_d",
+            "target_col",
+            "card_text",
+            "zone",
+            "e",
+        ] {
+            for at in [0, good.tags.len()] {
+                for extra in [vec![name], vec![name, ""], vec![name, "other"]] {
+                    let mut asked = good.clone();
+                    let mut extra: Vec<String> = extra.into_iter().map(Into::into).collect();
+                    if name == "e" && extra.len() == 2 && !extra[1].is_empty() {
+                        // One reference is no contradiction; two are.
+                        asked.tags.push(extra.clone());
+                        extra[1] = "another".into();
+                    }
+                    let at = at.min(asked.tags.len());
+                    asked.tags.insert(at, extra.clone());
+                    assert!(refused(&asked), "{extra:?} at {at}");
+                }
+            }
+        }
+        // A column the board does not have.
+        assert!(refused(&asking_for("Real", "text", "gone")));
+        // Another zone than the board's.
+        let mut asked = good.clone();
+        asked.tags.iter_mut().find(|t| t[0] == "zone").unwrap()[1] = "other".into();
+        assert!(refused(&asked));
+    }
+
+    /// A kanban request that also claims to be another panel's gets a card
+    /// move's buttons, and may not be approved.
+    #[test]
+    fn a_kanban_request_that_claims_another_panel_is_not_to_be_approved() {
+        use crate::utils::governance_view::{decision_controls, DecisionControls};
+        let versions = [card("1", 1, "Real", "text")];
+        let panel = format!("31400:{KEY}:ontology-governance");
+        let fields = serde_json::json!({ "iri": "urn:ngm:class:x" });
+        let good = asking_for("Real", "text", "done");
+        for claim in [["panel", "ontology-governance"], ["a", &panel]] {
+            let mut asked = good.clone();
+            let claim: Vec<String> = claim.iter().map(|p| p.to_string()).collect();
+            asked.tags.retain(|t| t[0] != claim[0]);
+            asked.tags.push(claim.clone());
+            asked.tags.push(vec!["level".into(), "content".into()]);
+            assert_eq!(
+                decision_controls(&asked.tags, &fields, None),
+                DecisionControls::ApproveReject,
+                "{claim:?}"
+            );
+            let shown = case_card(&asked, &[board()], &versions, true);
+            assert!(matches!(shown, CaseCard::Refused(_)), "{claim:?}");
+        }
+        // The panel its author last published does not change the buttons either.
+        let resolved = Some("ontology-governance");
+        let mut leveled = good.clone();
+        leveled.tags.push(vec!["level".into(), "content".into()]);
+        let mut by_id = leveled.clone();
+        by_id.tags.retain(|t| t[0] != "k");
+        for asked in [leveled, by_id] {
+            let controls = decision_controls(&asked.tags, &fields, resolved);
+            assert_eq!(controls, DecisionControls::ApproveReject);
+        }
+    }
+
+    #[test]
+    fn a_kanban_request_is_approved_as_shown_or_rejected() {
+        use DecisionOutcome::{Approve, Delegate, Promote, Reject};
+        let kanban = asking_for("T", "", "done");
+        let mut other = entry(&[]);
+        other.d_tag = "vc-elev-x".into();
+        let shown = CaseCard::Shown(ShownMove {
+            title: "T".into(),
+            description: String::new(),
+            target: "done".into(),
+        });
+        let refused = CaseCard::Refused("no");
+        let iri = "urn:ngm:class:x".to_string();
+        let delegate_to = KEY.to_string();
+        let amend = DecisionOutcome::Amend { diff: "x".into() };
+        for outcome in [Promote { iri }, Delegate { delegate_to }, amend] {
+            assert!(!may_sign(&kanban, &shown, &outcome), "{outcome:?}");
+            assert!(may_sign(&other, &CaseCard::Loading, &outcome));
+        }
+        assert!(may_sign(&kanban, &shown, &Approve));
+        for card in [&refused, &CaseCard::Loading] {
+            assert!(!may_sign(&kanban, card, &Approve));
+            assert!(may_sign(&kanban, card, &Reject));
+            assert!(may_sign(&other, card, &Approve));
+        }
     }
 
     #[test]

@@ -18,7 +18,8 @@ use nostr_bbs_client_core::stores::case_projection::{
     effective_tier_in, is_calibration_sample_in, use_case_projection_store,
 };
 use nostr_bbs_client_core::stores::kanban_cases::{
-    decision_tags, is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
+    decision_tags, is_kanban_case, may_sign, CaseCard, KanbanCases, KANBAN_CASE_TITLE,
+    REQUESTER_TEXT_LABEL,
 };
 use nostr_bbs_client_core::stores::panel_registry::{
     chain_steps, resolve_panel_for, use_panel_registry, ActionEntry,
@@ -273,13 +274,7 @@ pub fn AgentsView() -> impl IntoView {
                                 let relay = relay.clone();
                                 let asked = act.clone();
                                 move |outcome: DecisionOutcome| {
-                                    if matches!(outcome, DecisionOutcome::Approve)
-                                        && is_kanban_case(&asked)
-                                        && !matches!(
-                                            untrack(|| kanban.card(&asked)),
-                                            CaseCard::Shown(_)
-                                        )
-                                    {
+                                    if !may_sign(&asked, &untrack(|| kanban.card(&asked)), &outcome) {
                                         toasts.show("This request cannot be approved as it stands", ToastVariant::Error);
                                         return;
                                     }
@@ -340,7 +335,7 @@ pub fn AgentsView() -> impl IntoView {
                             }
                             let asked = act.clone();
                             let may_approve = Memo::new(move |_| {
-                                !is_kanban || matches!(kanban.card(&asked), CaseCard::Shown(_))
+                                may_sign(&asked, &kanban.card(&asked), &DecisionOutcome::Approve)
                             });
                             let kanban_view = is_kanban.then(|| kanban_body(kanban, &act));
                             let ctx_url = act
@@ -486,11 +481,13 @@ pub fn AgentsView() -> impl IntoView {
                                                                 disabled=move || submitting.get()
                                                                 on:click=move |_| submit_reject(DecisionOutcome::Reject)
                                                             >"✗ Reject"</button>
+                                                            {(!is_kanban).then(|| view! {
                                                             <button
                                                                 type="button"
                                                                 class="bbs-btn bbs-btn-sm"
                                                                 on:click=move |_| show_delegate.update(|v| *v = !*v)
                                                             >"↳ Delegate"</button>
+                                                            })}
                                                         }.into_any(),
                                                     }}
                                                 </div>
@@ -545,11 +542,12 @@ mod tests {
         let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
         for lines in [
             r"let mut tags = decision_tags(&asked);",
-            r"!is_kanban || matches!(kanban.card(&asked), CaseCard::Shown(_))",
+            r"may_sign(&asked, &kanban.card(&asked), &DecisionOutcome::Approve)",
+            r"move |outcome: DecisionOutcome| { if !may_sign(&asked, &untrack(|| kanban.card(&asked)), &outcome) {",
+            r#"{(!is_kanban).then(|| view! { <button type="button" class="bbs-btn bbs-btn-sm" on:click=move |_| show_delegate"#,
             r"disabled=move || submitting.get() || !may_approve.get()",
             r"let title_str = if is_kanban { KANBAN_CASE_TITLE.to_string() }",
             r"let pretty = if is_kanban { String::new() }",
-            r"&& !matches!( untrack(|| kanban.card(&asked)), CaseCard::Shown(_) ) {",
         ] {
             assert!(page.contains(lines), "{lines}");
         }

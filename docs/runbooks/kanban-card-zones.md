@@ -76,10 +76,12 @@ made again. If a card's title or
 description is edited while a request is pending, cancel it and ask again.
 
 Both clients show the approver the card as its board has it now, with the column asked for, and offer Approve only when
-the request names that text; Reject always works. The requester's own words are shown apart and marked as theirs. A request
-made before it named the text, or before the shared builder, is listed with the reason it cannot be approved: reject it and
-ask again. A request is not made for a card whose title or id, or a column whose id, is over
-200 characters, shows nothing, or holds a control, separator, text-direction or invisible character. The message gives that
+the request names that text; Reject always works. A request that says something twice or leaves it blank, that also
+names another panel or case, or that names a column the board does not have is listed with that reason and cannot be
+approved. A kanban request is never amended, delegated or promoted. The requester's own words are shown apart and marked
+as theirs. A request made before it named the text, or before the shared builder, is listed with the reason it cannot be
+approved: reject it and ask again. A request is not made for a card whose title or id, or a column whose id, is over 200
+characters, shows nothing, or holds a control, separator, text-direction or invisible character. The message gives that
 character's code point: change the title. The flags of England, Scotland and Wales are built from such characters.
 
 ## Deleting

@@ -19,7 +19,8 @@ use crate::components::copy_key::{CopyKey, KeyName};
 use crate::relay::RelayConnection;
 use crate::stores::case_projection::use_case_projection_store;
 use crate::stores::kanban_cases::{
-    decision_tags, is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
+    decision_tags, is_kanban_case, may_sign, CaseCard, KanbanCases, KANBAN_CASE_TITLE,
+    REQUESTER_TEXT_LABEL,
 };
 use crate::stores::panel_registry::{use_panel_registry, ActionEntry, DecisionView, PanelEntry};
 use crate::stores::receipts::use_receipt_store;
@@ -948,8 +949,15 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     let relay_stored = StoredValue::new_local(expect_context::<RelayConnection>());
 
     let decision_tags = StoredValue::new(decision_tags(&card.item));
+    // A kanban request is approved only as shown, or rejected.
+    let cases = expect_context::<KanbanCases>();
+    let is_kanban = is_kanban_case(&card.item);
+    let asked = StoredValue::new(card.item.clone());
     let publish = {
         move |outcome: DecisionOutcome| {
+            if !asked.with_value(|a| may_sign(a, &untrack(|| cases.card(a)), &outcome)) {
+                return;
+            }
             let label = outcome.action_str().to_string();
             pending.set(Some(label));
             response_rejected.set(false);
@@ -1027,11 +1035,8 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     // control block would fail to compile.
     let publish = StoredValue::new_local(Rc::new(publish) as Rc<dyn Fn(DecisionOutcome)>);
 
-    // A kanban request is approved only for the card shown.
-    let cases = expect_context::<KanbanCases>();
-    let asked = card.item.clone();
     let may_approve = Memo::new(move |_| {
-        !is_kanban_case(&asked) || matches!(cases.card(&asked), CaseCard::Shown(_))
+        asked.with_value(|asked| may_sign(asked, &cases.card(asked), &DecisionOutcome::Approve))
     });
     let on_reject = move |_| (publish.get_value())(DecisionOutcome::Reject);
     // ADR-2013: on an ontology case the signed decision names its subject in
@@ -1161,14 +1166,16 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 }
                                 .into_any()
                             }}
+                            {(!is_kanban).then(|| view! {
                             <button
                                 class=format!("{btn} bg-blue-500/10 text-blue-400 border-blue-500/20 hover:bg-blue-500/20")
                                 disabled=blocked
                                 on:click=move |_| amend_open.update(|o| *o = !*o)
                             >"Amend…"</button>
+                            })}
                             // FR6.2: delegation is an ADMIN act. A delegatee
                             // deciding their own case cannot re-delegate it.
-                            {move || is_admin.get().then(|| view! {
+                            {move || (!is_kanban && is_admin.get()).then(|| view! {
                                 <button
                                     class=format!("{btn} bg-purple-500/10 text-purple-400 border-purple-500/20 hover:bg-purple-500/20")
                                     disabled=blocked
@@ -1536,7 +1543,10 @@ mod tests {
         let page = &page[..page.find("#[cfg(test)]").unwrap()];
         let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
         for lines in [
-            r"!is_kanban_case(&asked) || matches!(cases.card(&asked), CaseCard::Shown(_))",
+            r"may_sign(asked, &cases.card(asked), &DecisionOutcome::Approve)",
+            r"let publish = { move |outcome: DecisionOutcome| { if !asked.with_value(|a| may_sign(a, &untrack(|| cases.card(a)), &outcome)) { return; }",
+            r#"{(!is_kanban).then(|| view! { <button class=format!("{btn} bg-blue-500/10"#,
+            r"{move || (!is_kanban && is_admin.get()).then(|| view! {",
             r"disabled=move || blocked() || !may_approve.get() on:click=move |_| { if may_approve.get_untracked() { (publish.get_value())(outcome.clone()) } }",
             r".filter(|r| !is_kanban && !r.trim().is_empty())",
             r"if !is_kanban && governance_view::has_proposal(&item.fields)",

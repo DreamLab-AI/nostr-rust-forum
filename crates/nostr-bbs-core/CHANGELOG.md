@@ -12,7 +12,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   about** (new `ApprovalRefusal::TextChanged`; a `match` on the enum needs the new arm). Requests built by this crate name
   the text in a `card_text` tag (`CARD_TEXT_TAG`, `card_text_digest`); one without it approves no move.
 - New `card_to_approve` and `ApproveRefusal`: the card an approval request is about, as its board shows it, if an approver
-  may sign for it. A client calls it before signing an approval and shows the card it returns.
+  may sign for it. A client calls it before signing an approval and shows the card and column it returns (`MoveToApprove`).
+  It refuses a request that says something twice or leaves it blank, that also claims another case or panel, or that names a
+  column the board does not have.
+- New `is_kanban_case_tags`: whether a request or decision is about a kanban card, by its tags.
 - **Behaviour change: `create_card_approval_request_signer` refuses a title, card id or column** over 200 characters
   (`MAX_REQUEST_TEXT_CHARS`, `KanbanError::TextTooLong`), with no visible character (`has_visible_text`,
   `KanbanError::NoVisibleText`), or holding a control, separator, text-direction or invisible character

@@ -732,6 +732,16 @@ pub fn is_kanban_case_d(d: &str) -> bool {
     is_kanban_approval_d(d) || d.starts_with("kanban-move-")
 }
 
+/// Whether a request or decision with these tags is about a kanban card: by its
+/// case id ([`is_kanban_case_d`]) or by any `k` tag of `30302`. Such a case is
+/// decided as a card move, whatever else its tags claim.
+pub fn is_kanban_case_tags(tags: &[Vec<String>]) -> bool {
+    crate::governance::extract_d_tag(tags).is_some_and(is_kanban_case_d)
+        || tags
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == "k" && t[1] == "30302")
+}
+
 /// Whether `request` is a kanban approval request (31402 tagged `k=30302`)
 /// made before the `kanban-approval:` namespace ([`is_kanban_approval_d`]).
 /// The decision builders refuse such a request
@@ -1315,8 +1325,15 @@ impl ApprovalRefusal {
 /// Why an approver's client must not sign an approval ([`card_to_approve`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApproveRefusal {
-    /// The event is not a kanban approval request about this board.
+    /// The event is not a kanban approval request about this board, in its zone.
     NotForThisBoard,
+    /// The request carries this tag more than once, or with no value, so it can
+    /// be read in more than one way.
+    UnclearTag(&'static str),
+    /// The request also claims another case or panel than a card move's.
+    OtherCase,
+    /// The board has no such column, or two of that id.
+    ColumnNotShown,
     /// The board shows no such card (never stored, in another zone, or deleted).
     CardNotShown,
     /// The request does not name the text it asks about ([`CARD_TEXT_TAG`]).
@@ -1330,6 +1347,13 @@ impl ApproveRefusal {
     pub fn message(&self) -> &'static str {
         match self {
             Self::NotForThisBoard => "This request is not about a card on this board.",
+            Self::UnclearTag(_) => {
+                "This request says something twice or leaves it blank. Ask for the move again."
+            }
+            Self::OtherCase => {
+                "This request also claims to be about something other than a card move."
+            }
+            Self::ColumnNotShown => "The column this request names is not on the board.",
             Self::CardNotShown => "The card this request is about is not on the board.",
             Self::TextNotNamed => {
                 "This request does not name the card's text. Ask for the move again."
@@ -1341,35 +1365,120 @@ impl ApproveRefusal {
     }
 }
 
-/// The card `request` asks to move, as `board` shows it, if an approver may sign
-/// for it: the request must name the text of that card.
+/// A move an approver may sign for ([`card_to_approve`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoveToApprove {
+    /// The card, as its board shows it.
+    pub card: KanbanCard,
+    /// The column the approval will name, as the board has it.
+    pub column: BoardColumn,
+}
+
+/// The tags an approval depends on: what it copies from its request, what the
+/// relay holds the move to, and what says which case the request is.
+const APPROVAL_TAGS: [&str; 9] = [
+    "d",
+    "e",
+    "k",
+    "a",
+    "board",
+    "card_d",
+    "target_col",
+    CARD_TEXT_TAG,
+    crate::calendar::ZONE_TAG,
+];
+
+/// The value of the one tag `name`, `None` without one. Every reader of a tag
+/// that is there once, with a value, reads the same.
+fn only_value<'a>(
+    request: &'a NostrEvent,
+    name: &'static str,
+) -> Result<Option<&'a str>, ApproveRefusal> {
+    let mut named = request
+        .tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == name));
+    let Some(tag) = named.next() else {
+        return Ok(None);
+    };
+    match tag.get(1) {
+        Some(value) if !value.is_empty() && named.next().is_none() => Ok(Some(value)),
+        _ => Err(ApproveRefusal::UnclearTag(name)),
+    }
+}
+
+/// Whether a request claims a case or panel besides its card move: a case id
+/// outside the namespace, an `a` that is not the card's, a `panel`, or an appeal
+/// or supersession of a decision.
+fn claims_other_case(request: &NostrEvent, card_d: Option<&str>) -> bool {
+    let is_the_card = |a: &str| {
+        parse_coord(a).is_some_and(|(kind, _, d)| kind == KIND_KANBAN_CARD && Some(d) == card_d)
+    };
+    !tag_value(request, "d").is_some_and(is_kanban_approval_d)
+        || tag_value(request, "a").is_some_and(|a| !is_the_card(a))
+        || request.tags.iter().any(|t| {
+            t.first().is_some_and(|n| n == "panel")
+                || (t.first().is_some_and(|n| n == "e")
+                    && t.get(3).is_some_and(|m| m == "appeal" || m == "supersedes"))
+        })
+}
+
+/// The move `request` asks for, as `board` shows it, if an approver may sign for
+/// it: the request must be about one card move and nothing else, say each thing
+/// once, and name the text the card shows.
 ///
 /// The [`CARD_TEXT_TAG`] is the requester's own claim, and the relay holds the
 /// move to it, so an approver's client calls this before it signs an approving
-/// 31403 and shows the approver the card returned. `versions` are the stored
-/// versions of the board's cards, in any order; they are folded here
+/// 31403 and shows the approver the card and column returned. Those are what the
+/// approval's tags will name ([`approval_response_tags`]). `versions` are the
+/// stored versions of the board's cards, in any order; they are folded here
 /// ([`fold_board_cards`]). A rejection needs no such check.
+///
+/// # Errors
+///
+/// The first reason not to approve, as [`ApproveRefusal`] lists them.
 pub fn card_to_approve<I: IntoIterator<Item = KanbanCard>>(
     board: &KanbanBoard,
     versions: I,
     request: &NostrEvent,
-) -> Result<KanbanCard, ApproveRefusal> {
-    if !is_kanban_approval_request(request)
-        || tag_value(request, "board") != Some(board.coord().as_str())
+) -> Result<MoveToApprove, ApproveRefusal> {
+    if !is_kanban_approval_request(request) {
+        return Err(ApproveRefusal::NotForThisBoard);
+    }
+    for name in APPROVAL_TAGS {
+        only_value(request, name)?;
+    }
+    let card_d = only_value(request, "card_d")?;
+    if claims_other_case(request, card_d) {
+        return Err(ApproveRefusal::OtherCase);
+    }
+    if only_value(request, "board")? != Some(board.coord().as_str())
+        || only_value(request, crate::calendar::ZONE_TAG)? != board.zone.as_deref()
     {
         return Err(ApproveRefusal::NotForThisBoard);
     }
     let card = fold_board_cards(board, versions)
         .into_iter()
-        .find(|c| !c.deleted && tag_value(request, "card_d") == Some(c.d_tag.as_str()))
+        .find(|c| !c.deleted && card_d == Some(c.d_tag.as_str()))
         .ok_or(ApproveRefusal::CardNotShown)?;
-    if tag_value(request, CARD_TEXT_TAG).is_none() {
+    if only_value(request, CARD_TEXT_TAG)?.is_none() {
         return Err(ApproveRefusal::TextNotNamed);
     }
     if !request_covers_text(request, &card) {
         return Err(ApproveRefusal::TextDiffers);
     }
-    Ok(card)
+    let target = only_value(request, "target_col")?;
+    let mut columns = board
+        .columns
+        .iter()
+        .filter(|c| target == Some(c.id.as_str()));
+    match (columns.next(), columns.next()) {
+        (Some(column), None) => Ok(MoveToApprove {
+            card,
+            column: column.clone(),
+        }),
+        _ => Err(ApproveRefusal::ColumnNotShown),
+    }
 }
 
 /// Decide whether a card version that enters an approval column carries a
@@ -2570,11 +2679,29 @@ mod tests {
 
     #[test]
     fn an_approval_is_signed_only_for_the_text_the_board_shows() {
-        let board = gate_board(&["done"]);
-        let request = gate_request(R, BOARD_COORD, "card1", "done", true);
+        let mut board = gate_board(&["done"]);
+        let column = |id: &str, name: &str| BoardColumn {
+            id: id.into(),
+            name: name.into(),
+            order: 0,
+        };
+        board.columns = vec![column("todo", "To do"), column("done", "Done")];
+        // As the builder tags it.
+        let ask = |board: &str, card_d: &str, k: bool| {
+            let mut r = gate_request(R, board, card_d, "done", k);
+            r.tags[0][1] = "kanban-approval:1".into();
+            r.tags[4][1] = format!("30302:{}:{card_d}", "cc".repeat(32));
+            r.tags.push(vec!["zone".into(), "family".into()]);
+            r
+        };
+        let request = ask(BOARD_COORD, "card1", true);
         let asked = gate_card("a", "todo", Some(("done", R)));
         let sign = |versions: &[KanbanCard], request: &NostrEvent| {
-            card_to_approve(&board, versions.to_vec(), request)
+            let asked = card_to_approve(&board, versions.to_vec(), request)?;
+            assert_eq!(asked.column.name, "Done");
+            let signed = approval_response_tags(request).unwrap();
+            assert!(signed.contains(&vec!["target_col".into(), asked.column.id]));
+            Ok(asked.card)
         };
         assert_eq!(
             sign(std::slice::from_ref(&asked), &request),
@@ -2601,7 +2728,7 @@ mod tests {
         for shown in [vec![], vec![asked.clone(), edited]] {
             assert_eq!(sign(&shown, &request), Err(ApproveRefusal::CardNotShown));
         }
-        let other_card = gate_request(R, BOARD_COORD, "card2", "done", true);
+        let other_card = ask(BOARD_COORD, "card2", true);
         assert_eq!(
             sign(std::slice::from_ref(&asked), &other_card),
             Err(ApproveRefusal::CardNotShown)
@@ -2614,14 +2741,76 @@ mod tests {
             Err(ApproveRefusal::TextNotNamed)
         );
         for other in [
-            gate_request(R, "30301:aa:other-board", "card1", "done", true),
-            gate_request(R, BOARD_COORD, "card1", "done", false),
+            ask("30301:aa:other-board", "card1", true),
+            ask(BOARD_COORD, "card1", false),
         ] {
             assert_eq!(
                 sign(std::slice::from_ref(&asked), &other),
                 Err(ApproveRefusal::NotForThisBoard)
             );
         }
+
+        // Said twice or left blank, before or after the real one.
+        for name in APPROVAL_TAGS {
+            for extra in [vec![name], vec![name, ""], vec![name, "x"]] {
+                for first in [true, false] {
+                    let mut asks = request.clone();
+                    if name == "e" {
+                        asks.tags.push(vec!["e".into(), "one".into()]);
+                    }
+                    let extra: Vec<String> = extra.iter().map(|p| p.to_string()).collect();
+                    let at = if first { 0 } else { asks.tags.len() };
+                    asks.tags.insert(at, extra);
+                    let refusal = sign(std::slice::from_ref(&asked), &asks);
+                    assert_eq!(refusal, Err(ApproveRefusal::UnclearTag(name)));
+                }
+            }
+        }
+
+        // About something else as well.
+        let changed = |name: &str, value: &str| {
+            let mut asks = request.clone();
+            asks.tags.retain(|t| t[0] != name);
+            asks.tags.push(vec![name.into(), value.into()]);
+            sign(std::slice::from_ref(&asked), &asks)
+        };
+        for (name, value) in [
+            ("panel", "ontology-governance"),
+            (
+                "a",
+                &format!("31400:{}:ontology-governance", "cc".repeat(32)),
+            ),
+            ("a", &format!("30302:{}:card2", "cc".repeat(32))),
+            ("d", "vc-elev-1"),
+            ("d", "kanban-move-card1-1"),
+        ] {
+            assert_eq!(
+                changed(name, value),
+                Err(ApproveRefusal::OtherCase),
+                "{name} {value}"
+            );
+        }
+        for (marker, refused) in [("appeal", true), ("supersedes", true), ("", false)] {
+            let mut asks = request.clone();
+            asks.tags
+                .push(["e", "one", "", marker].map(str::to_string).to_vec());
+            let answer = sign(std::slice::from_ref(&asked), &asks);
+            assert_eq!(answer.is_err(), refused, "{marker}");
+        }
+        assert_eq!(
+            changed("zone", "other"),
+            Err(ApproveRefusal::NotForThisBoard)
+        );
+        assert_eq!(
+            changed("target_col", "gone"),
+            Err(ApproveRefusal::ColumnNotShown)
+        );
+        let mut twice = board.clone();
+        twice.columns.push(column("done", "To do"));
+        assert_eq!(
+            card_to_approve(&twice, vec![asked.clone()], &request),
+            Err(ApproveRefusal::ColumnNotShown)
+        );
     }
 
     #[test]
