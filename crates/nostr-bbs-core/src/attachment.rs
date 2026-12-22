@@ -253,6 +253,66 @@ pub const SEALED_TYPE: &str = "application/octet-stream";
 /// How every age v1 file starts.
 pub const AGE_MAGIC: &[u8] = b"age-encryption.org/v1\n";
 
+/// Whether `body` has the outer form of an age v1 file for an X25519
+/// recipient: the header line by line, then a payload of a length age writes.
+///
+/// For a server that has no key. It turns away a file that was not encrypted
+/// at all, by mistake or by a client that does not know how; it proves nothing
+/// about one made to look like this.
+pub fn has_age_form(body: &[u8]) -> bool {
+    let Some(mut rest) = body.strip_prefix(AGE_MAGIC) else {
+        return false;
+    };
+    let is_base64 = |l: &[u8]| {
+        l.iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    };
+    let mut line = || -> Option<&[u8]> {
+        // The header of our files stays well under 1 KiB (`sealed_size_limit`).
+        let end = rest.iter().take(1024).position(|b| *b == b'\n')?;
+        let (line, after) = rest.split_at(end);
+        rest = &after[1..];
+        Some(line)
+    };
+    let mut to_x25519 = false;
+    loop {
+        let Some(head) = line() else {
+            return false;
+        };
+        if let Some(mac) = head.strip_prefix(b"--- ") {
+            if mac.len() != 43 || !is_base64(mac) {
+                return false;
+            }
+            break;
+        }
+        let Some(args) = head.strip_prefix(b"-> ") else {
+            return false;
+        };
+        if !args.iter().all(|b| (b' '..=b'~').contains(b)) {
+            return false;
+        }
+        to_x25519 |= args.starts_with(b"X25519 ");
+        // The stanza's body ends with its first line short of 64.
+        loop {
+            match line() {
+                Some(l) if l.len() <= 64 && is_base64(l) => {
+                    if l.len() < 64 {
+                        break;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    // A 16-byte nonce, then chunks of 64 KiB, each with a 16-byte tag. Only an
+    // empty file has an empty chunk.
+    let Some(chunks) = rest.len().checked_sub(16) else {
+        return false;
+    };
+    let last = chunks % (64 * 1024 + 16);
+    to_x25519 && chunks >= 16 && (last == 0 || last > 16 || chunks == 16)
+}
+
 /// How long an encrypted file is kept: all the server is told about what it
 /// holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,9 +413,44 @@ impl SealedName {
 /// Longest file name carried in an encrypted attachment's link, in characters.
 const NAME_MAX_CHARS: usize = 80;
 
-/// The start of the fragment of an encrypted attachment's link, which carries
-/// the file's key.
-const KEY_FRAGMENT_START: &str = "#age=AGE-SECRET-KEY-1";
+/// How every age secret key starts, in lower case. The key is Bech32, so it may
+/// be written in either case.
+const KEY_START: &[u8] = b"age-secret-key-1";
+
+/// The fragment of an encrypted attachment's link (ADR-2052): `name=value`
+/// fields joined by `&`, in any order, unknown ones ignored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SealedFragment<'a> {
+    /// The file's age secret key, as written. Its checksum is not verified
+    /// here.
+    pub identity: &'a str,
+    /// SHA-256 of the stored bytes, as written.
+    pub sha256: &'a str,
+    /// The file's name, percent-encoded.
+    pub name: &'a str,
+}
+
+impl<'a> SealedFragment<'a> {
+    /// Read the part of a link after `#`. This is the only reader of such a
+    /// fragment, and it accepts none that [`carries_key`] would miss: it asks.
+    pub fn parse(fragment: &'a str) -> Option<Self> {
+        let (mut identity, mut sha256, mut name) = (None, None, None);
+        for part in fragment.split('&') {
+            match part.split_once('=')? {
+                ("age", v) => identity = Some(v),
+                ("sha256", v) => sha256 = Some(v),
+                ("name", v) => name = Some(v),
+                // Room for a later field without breaking this reader.
+                _ => {}
+            }
+        }
+        Some(Self {
+            identity: identity.filter(|k| carries_key(k))?,
+            sha256: sha256?,
+            name: name?,
+        })
+    }
+}
 
 /// A file name fit to show and save under: no path, control or
 /// direction-changing characters, at most 80 characters with the
@@ -383,9 +478,37 @@ pub fn clean_name(name: &str) -> String {
     }
 }
 
-/// Whether `text` holds a link that carries an attachment's key.
+/// Whether `text` holds an attachment's key: an age secret key, however the
+/// link around it is written, or with no link at all.
 pub fn carries_key(text: &str) -> bool {
-    text.contains(KEY_FRAGMENT_START)
+    text.as_bytes()
+        .windows(KEY_START.len())
+        .any(|w| w.eq_ignore_ascii_case(KEY_START))
+}
+
+/// The ways to write `link`, a whole link as this client builds it, that a
+/// reader accepts just as well: for tests of what text leaves the message.
+#[doc(hidden)]
+pub fn link_spellings(link: &str) -> Vec<String> {
+    let (object, fragment) = link.split_once('#').unwrap_or((link, ""));
+    let fields: Vec<&str> = fragment.split('&').collect();
+    let mut out = vec![link.to_string()];
+    let lower: Vec<String> = fields
+        .iter()
+        .map(|f| match f.strip_prefix("age=") {
+            Some(key) => format!("age={}", key.to_ascii_lowercase()),
+            None => f.to_string(),
+        })
+        .collect();
+    for fields in [fields.iter().map(|f| f.to_string()).collect(), lower] {
+        let mut turned: Vec<String> = fields;
+        for _ in 0..turned.len() {
+            turned.rotate_left(1);
+            out.push(format!("{object}#{}", turned.join("&")));
+            out.push(format!("{object}#v=2&{}", turned.join("&")));
+        }
+    }
+    out
 }
 
 /// `text` with every link that carries a key replaced by the file's name in
@@ -400,7 +523,7 @@ pub fn name_sealed_links(text: &str) -> String {
         let word = piece.trim_end();
         if carries_key(word) {
             let name = word
-                .split('&')
+                .split(['#', '&'])
                 .find_map(|p| p.strip_prefix("name="))
                 .and_then(|n| percent_encoding::percent_decode_str(n).decode_utf8().ok())
                 .map(|n| clean_name(&n))
@@ -441,17 +564,20 @@ mod tests {
             "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=My%20book.epub",
             "Q".repeat(58)
         );
-        assert!(carries_key(&link));
-        assert_eq!(name_sealed_links(&link), "[My book.epub]");
+        for link in link_spellings(&link) {
+            assert!(carries_key(&link), "{link}");
+            assert_eq!(name_sealed_links(&link), "[My book.epub]");
+        }
         // Glued to other text, in markdown, or cut short, it still goes.
         for text in [
+            format!("age-secret-key-1{}", "q".repeat(58)),
             format!("see:{link}"),
             format!("[read]({link})"),
             format!("\"{link}\",next"),
             link[..100].to_string(),
         ] {
             let shown = name_sealed_links(&text);
-            assert!(!shown.contains("AGE-SECRET-KEY"), "{shown}");
+            assert!(!carries_key(&shown), "{shown}");
         }
         assert_eq!(name_sealed_links("a  b\n"), "a  b\n");
     }

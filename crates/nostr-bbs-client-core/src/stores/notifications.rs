@@ -2011,8 +2011,9 @@ mod tests {
 
     #[test]
     fn an_encrypted_post_body_never_carries_its_text() {
-        let link = crate::utils::sealed_attachment::test_link("a.epub");
-        assert_eq!(post_body("bob", &link, "Lobby", false), "bob: [a.epub]");
+        for link in crate::utils::sealed_attachment::test_links("a.epub") {
+            assert_eq!(post_body("bob", &link, "Lobby", false), "bob: [a.epub]");
+        }
         let body = post_body("alice", "the family secret", "Family", true);
         assert!(!body.contains("family secret"), "{body}");
         assert!(

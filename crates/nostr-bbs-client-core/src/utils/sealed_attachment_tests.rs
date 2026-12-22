@@ -5,7 +5,7 @@ use futures::executor::block_on;
 use futures::io::Cursor;
 
 use super::*;
-use nostr_bbs_core::attachment::AGE_MAGIC;
+use nostr_bbs_core::attachment::{has_age_form, link_spellings, AGE_MAGIC};
 
 const POD: &str = "https://pods.example.com";
 const PK: &str = "75876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
@@ -55,6 +55,7 @@ fn any_size_comes_back_whole_from_the_link_in_the_message() {
         let plain: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let (stored, sealed) = seal(&plain, 100_000);
         assert!(stored.starts_with(AGE_MAGIC));
+        assert!(has_age_form(&stored), "{len}");
         let link = sealed.link(&object("keep"), "a.epub", POD).unwrap();
         // As a reader gets it: from the text of the message.
         let link = SealedLink::parse(&link.to_url(), POD).unwrap();
@@ -308,4 +309,114 @@ fn text_views_show_the_name_and_never_the_key() {
         "see [attachment] ok"
     );
     assert_eq!(name_sealed_links("plain  text\n"), "plain  text\n");
+}
+
+/// The pod's check of the form takes what the `age` crate writes, whose headers
+/// vary at random, and nothing that was not encrypted.
+#[test]
+fn the_pods_form_check_knows_age_files_from_others() {
+    let mut stored = Vec::new();
+    for _ in 0..200 {
+        stored = seal(b"some text", 9).0;
+        assert!(has_age_form(&stored));
+    }
+    let header = stored.windows(4).position(|w| w == b"--- ").unwrap() + 48;
+    for cut in [0, 10, AGE_MAGIC.len(), header - 10, header, header + 31] {
+        assert!(!has_age_form(&stored[..cut]), "{cut}");
+    }
+    for clear in [&b"plain text"[..], b"\n<html>", &[b'\n'; 400], &[0; 400]] {
+        let dressed = [AGE_MAGIC, clear].concat();
+        assert!(!has_age_form(&dressed));
+    }
+}
+
+#[test]
+fn a_file_over_its_limit_is_not_opened() {
+    // Named as a picture, which is opened on sight, but longer than any.
+    let plain = vec![0u8; PICTURE_MAX_BYTES as usize + 200_000];
+    let (stored, sealed) = seal(&plain, CHUNK_BYTES);
+    let as_picture = sealed.link(&object("keep"), "a.jpg", POD).unwrap();
+    assert_eq!(
+        opened(&stored, &as_picture),
+        Err("over its size limit".to_string())
+    );
+    let as_book = sealed.link(&object("keep"), "a.epub", POD).unwrap();
+    assert!(opened(&stored, &as_book).is_ok());
+}
+
+#[test]
+fn every_spelling_of_a_link_opens_and_is_guarded() {
+    for link in link_spellings(&test_link("a book.epub")) {
+        assert!(SealedLink::parse(&link, POD).is_some(), "{link}");
+        guarded(&link);
+    }
+}
+
+/// Every place that must not show the key of `link` does not.
+fn guarded(link: &str) {
+    assert!(carries_key(link), "{link}");
+    let around = format!("see {link} and [this]({link})");
+    for shown in [
+        name_sealed_links(link),
+        name_sealed_links(&around),
+        crate::topics::thread::first_line(link),
+        crate::topics::board::topic_title(link),
+        crate::utils::sanitize::sanitize_markdown(&around),
+        crate::utils::sanitize::sanitize_markdown_inline(&around),
+    ] {
+        assert!(!carries_key(&shown), "{shown}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// One field of a fragment: a real one in some spelling, or anything.
+    fn field(key: String) -> impl Strategy<Value = String> {
+        let other = key.to_ascii_lowercase();
+        let mixed: String = key
+            .char_indices()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        prop_oneof![
+            4 => prop::sample::select(vec![key, other, mixed]).prop_map(|k| format!("age={k}")),
+            3 => Just(format!("sha256={}", "0a".repeat(32))),
+            3 => "[a-z%0-9 .]{0,12}".prop_map(|n| format!("name={n}")),
+            1 => "[A-Za-z0-9]{0,6}=[ -~]{0,20}",
+            1 => "[ -~]{0,20}",
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4000))]
+
+        /// Whatever the reader accepts, the guard catches.
+        #[test]
+        fn nothing_the_reader_accepts_gets_past_the_guard(
+            fields in prop::collection::vec(field(KEY.with(Clone::clone)), 0..6),
+        ) {
+            let link = format!("{}#{}", object("keep"), fields.join("&"));
+            if SealedLink::parse(&link, POD).is_some() {
+                guarded(&link);
+            }
+        }
+    }
+
+    thread_local! {
+        static KEY: String = {
+            let link = test_link("a.epub");
+            link.split("age=AGE").nth(1)
+                .and_then(|k| k.split('&').next())
+                .map(|k| format!("AGE{k}"))
+                .unwrap()
+        };
+    }
 }

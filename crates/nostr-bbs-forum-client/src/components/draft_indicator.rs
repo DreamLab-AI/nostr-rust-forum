@@ -108,8 +108,9 @@ mod tests {
 
     #[test]
     fn a_stored_draft_holds_no_attachment_key() {
-        let link = crate::utils::sealed_attachment::test_link("a book.epub");
-        assert_eq!(draft_text(&format!("Read\n{link}")), "Read\n[a book.epub]");
+        for link in crate::utils::sealed_attachment::test_links("a book.epub") {
+            assert_eq!(draft_text(&format!("Read\n{link}")), "Read\n[a book.epub]");
+        }
         assert_eq!(draft_text("Read this "), "Read this ");
     }
 

@@ -65,10 +65,12 @@ mod tests {
             "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=a.epub",
             "Q".repeat(58)
         );
-        for text in [link.clone(), format!("[open]({link})"), format!("<{link}>")] {
-            for html in [sanitize_markdown(&text), sanitize_markdown_inline(&text)] {
-                assert!(!html.contains("AGE-SECRET-KEY"), "{html}");
-                assert!(!html.contains("href"), "{html}");
+        for link in nostr_bbs_core::attachment::link_spellings(&link) {
+            for text in [link.clone(), format!("[open]({link})"), format!("<{link}>")] {
+                for html in [sanitize_markdown(&text), sanitize_markdown_inline(&text)] {
+                    assert!(!nostr_bbs_core::attachment::carries_key(&html), "{html}");
+                    assert!(!html.contains("href"), "{html}");
+                }
             }
         }
     }

@@ -177,7 +177,7 @@ mod tests {
         let msg = MessageData {
             id: "id".into(),
             pubkey: "pk".into(),
-            content: crate::utils::sealed_attachment::test_link("a.epub"),
+            content: crate::utils::sealed_attachment::test_links("a.epub").join("\n"),
             created_at: 1,
             channel_id: "c".into(),
             reply_to_id: None,
@@ -189,7 +189,10 @@ mod tests {
         for format in [ExportFormat::Json, ExportFormat::Csv] {
             let (text, _, _) = export_file(std::slice::from_ref(&msg), format);
             assert!(text.contains("[a.epub]"), "{text}");
-            assert!(!text.contains("AGE-SECRET-KEY"), "{text}");
+            assert!(
+                !crate::utils::sealed_attachment::carries_key(&text),
+                "{text}"
+            );
         }
     }
 }

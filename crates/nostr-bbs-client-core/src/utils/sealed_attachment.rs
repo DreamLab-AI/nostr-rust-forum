@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use nostr_bbs_core::attachment::{
     clean_name, kind_for_name, magic_matches, picture_type_of, sealed_size_limit, Kind, Retention,
-    SealedName, PICTURE_MAX_BYTES,
+    SealedFragment, SealedName, PICTURE_MAX_BYTES,
 };
 
 use crate::utils::attachment::zone_object_name;
@@ -77,23 +77,17 @@ impl SealedLink {
     pub fn parse(url: &str, pod_base: &str) -> Option<Self> {
         let (object_url, fragment) = url.split_once('#')?;
         let object = SealedName::parse(zone_object_name(object_url, pod_base)?)?;
-        let (mut identity, mut sha256, mut name) = (None, None, None);
-        for part in fragment.split('&') {
-            match part.split_once('=')? {
-                ("age", v) => identity = Some(v),
-                ("sha256", v) => sha256 = Some(v),
-                ("name", v) => name = Some(v),
-                // Room for a later field without breaking this reader.
-                _ => {}
-            }
-        }
-        let (identity, sha256) = (identity?, sha256?);
+        let SealedFragment {
+            identity,
+            sha256,
+            name,
+        } = SealedFragment::parse(fragment)?;
         age::x25519::Identity::from_str(identity).ok()?;
         let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
         if sha256.len() != 64 || !sha256.bytes().all(hex) {
             return None;
         }
-        let name = clean_name(&percent_decode_str(name?).decode_utf8().ok()?);
+        let name = clean_name(&percent_decode_str(name).decode_utf8().ok()?);
         (!name.is_empty()).then(|| Self {
             object_url: object_url.to_string(),
             object,
@@ -300,13 +294,18 @@ pub async fn open<R: AsyncRead + Unpin>(
         .decrypt_async(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|e| format!("cannot open: {e}"))?;
     let mut piece = vec![0u8; CHUNK_BYTES];
-    let mut filled = 0;
+    let (mut filled, mut total) = (0, 0u64);
     loop {
         let n = plain
             .read(&mut piece[filled..])
             .await
             .map_err(|e| format!("damaged: {e}"))?;
         filled += n;
+        total += n as u64;
+        // The stored size was checked too; nothing larger is ever handed on.
+        if total > link.max_stored_bytes() {
+            return Err("over its size limit".into());
+        }
         if n == 0 || filled == piece.len() {
             sink(&piece[..filled])?;
             filled = 0;
@@ -467,6 +466,12 @@ pub async fn open_blob(stored: web_sys::Blob, link: &SealedLink) -> Result<web_s
         .opened_type(&head)
         .ok_or("its contents are not what its name says")?;
     join_parts(&parts, media_type)
+}
+
+/// [`test_link`] in every spelling that a reader accepts.
+#[doc(hidden)]
+pub fn test_links(file_name: &str) -> Vec<String> {
+    nostr_bbs_core::attachment::link_spellings(&test_link(file_name))
 }
 
 /// A whole link with a fresh key, for tests of what text leaves the message.

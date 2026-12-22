@@ -181,5 +181,6 @@ futures = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+proptest = { workspace = true }
 # WHATWG URL parser, a native stand-in for the browser's, for URL round trips.
 url = "2.5"

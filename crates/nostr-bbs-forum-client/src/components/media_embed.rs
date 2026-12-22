@@ -1434,15 +1434,16 @@ mod tests {
             ("keep", "My book.epub", MediaType::Epub),
             ("keep", "photo.jpg", MediaType::Image),
         ] {
-            let url = sealed_url(token, name);
-            assert_eq!(detect_media_on(&url, POD), want, "{name}");
-            let link = SealedLink::parse(&url, POD);
-            let (object, shown) = object_and_name(&url, link.as_ref());
-            assert_eq!(shown, name);
-            assert!(
-                !object.contains('#') && object.ends_with(".age"),
-                "{object}"
-            );
+            for url in nostr_bbs_core::attachment::link_spellings(&sealed_url(token, name)) {
+                assert_eq!(detect_media_on(&url, POD), want, "{name}");
+                let link = SealedLink::parse(&url, POD);
+                let (object, shown) = object_and_name(&url, link.as_ref());
+                assert_eq!(shown, name);
+                assert!(
+                    !object.contains('#') && object.ends_with(".age"),
+                    "{object}"
+                );
+            }
         }
         // Kept from view and from every request even when it cannot be read.
         let cut = sealed_url("keep", "a.epub").replace("&sha256=", "&x=");

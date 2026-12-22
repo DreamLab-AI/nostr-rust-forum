@@ -295,7 +295,8 @@ fn truncate_content(content: &str, max: usize) -> String {
 mod attachment_key_tests {
     #[test]
     fn a_pinned_preview_shows_no_attachment_key() {
-        let link = crate::utils::sealed_attachment::test_link("a.epub");
-        assert_eq!(super::truncate_content(&link, 120), "[a.epub]");
+        for link in crate::utils::sealed_attachment::test_links("a.epub") {
+            assert_eq!(super::truncate_content(&link, 120), "[a.epub]");
+        }
     }
 }

@@ -1383,12 +1383,16 @@ fn an_attachments_key_never_reaches_the_index() {
         "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=My%20book.epub",
         "Q".repeat(58)
     );
-    f.relay.insert(native(
-        ALICE,
-        T0 + 200,
-        &format!("Read this\n{link}"),
-        vec![],
-    ));
+    // However the link is written.
+    let links = nostr_bbs_core::attachment::link_spellings(&link);
+    for (i, link) in links.iter().enumerate() {
+        f.relay.insert(native(
+            ALICE,
+            T0 + 200 + i as u64,
+            &format!("Read this\n{link}"),
+            vec![],
+        ));
+    }
     let h = block_on(harvest(
         &mut f.relay,
         ZONE,
@@ -1399,10 +1403,10 @@ fn an_attachments_key_never_reaches_the_index() {
         &mut Default::default(),
     ))
     .unwrap();
-    assert_eq!(h.rows.len(), 116);
-    assert!(h.rows.iter().all(|r| !r.text.contains("AGE-SECRET-KEY")));
-    assert!(h
-        .rows
-        .iter()
-        .any(|r| r.text.as_str() == "Read this\n[My book.epub]"));
+    assert_eq!(h.rows.len(), 115 + links.len());
+    let is_key = |t: &str| nostr_bbs_core::attachment::carries_key(t);
+    assert!(h.rows.iter().all(|r| !is_key(r.text.as_str())));
+    let named = |t: &str| t == "Read this\n[My book.epub]";
+    let found = h.rows.iter().filter(|r| named(r.text.as_str())).count();
+    assert_eq!(found, links.len());
 }

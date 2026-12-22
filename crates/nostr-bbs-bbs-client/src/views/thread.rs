@@ -2485,13 +2485,14 @@ fn PostComposer(
 mod tests {
     #[test]
     fn no_bbs_text_shows_or_stores_an_attachment_key() {
-        let link = nostr_bbs_client_core::utils::sealed_attachment::test_link("a.epub");
-        assert_eq!(super::snippet(&link, 160), "[a.epub]");
-        assert_eq!(super::draft_text(&link), "[a.epub]");
-        assert!(super::extract_image_urls(&super::name_sealed_links(
-            &nostr_bbs_client_core::utils::sealed_attachment::test_link("a.png")
-        ))
-        .is_empty());
+        use nostr_bbs_client_core::utils::sealed_attachment::test_links;
+        for link in test_links("a.epub") {
+            assert_eq!(super::snippet(&link, 160), "[a.epub]");
+            assert_eq!(super::draft_text(&link), "[a.epub]");
+        }
+        for link in test_links("a.png") {
+            assert!(super::extract_image_urls(&super::name_sealed_links(&link)).is_empty());
+        }
     }
 
     /// The sheet's text with comments removed, for rule checks.

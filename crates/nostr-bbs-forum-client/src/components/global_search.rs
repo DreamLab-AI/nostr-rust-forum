@@ -993,8 +993,9 @@ mod tests {
 
     #[test]
     fn a_pasted_attachment_key_is_not_searched_for() {
-        let link = crate::utils::sealed_attachment::test_link("a.epub");
-        assert_eq!(super::search_text(&link), "[a.epub]");
+        for link in crate::utils::sealed_attachment::test_links("a.epub") {
+            assert_eq!(super::search_text(&link), "[a.epub]");
+        }
     }
 
     #[test]

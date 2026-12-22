@@ -640,8 +640,8 @@ mod tests {
 
     #[test]
     fn a_link_with_an_attachment_key_never_gets_a_card() {
-        let link = crate::utils::sealed_attachment::test_link("a.epub");
-        let links = vec![link, "https://www.theverge.com/a".to_string()];
+        let mut links = crate::utils::sealed_attachment::test_links("a.epub");
+        links.push("https://www.theverge.com/a".to_string());
         assert_eq!(previewable(links), vec!["https://www.theverge.com/a"]);
     }
 

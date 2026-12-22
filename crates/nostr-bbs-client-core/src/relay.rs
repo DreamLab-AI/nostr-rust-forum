@@ -1098,13 +1098,13 @@ impl RelayConnection {
     /// Publish a signed event to the relay. One that carries an attachment's
     /// key in clear is dropped.
     pub fn publish(&self, event: &NostrEvent) {
-        if shows_attachment_key(event) {
-            web_sys::console::error_1(&KEY_IN_CLEAR.into());
-            return;
+        match event_frame(event) {
+            Ok(frame) => self.send_or_defer_write(&frame),
+            Err(_why) => {
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::error_1(&_why.into());
+            }
         }
-        let msg = serde_json::json!(["EVENT", event]);
-        let serialized = serde_json::to_string(&msg).unwrap_or_default();
-        self.send_or_defer_write(&serialized);
     }
 
     /// Send an EVENT (write) frame, or DEFER it until NIP-42 AUTH completes.
@@ -1147,20 +1147,24 @@ impl RelayConnection {
         event: &NostrEvent,
         on_ok: Option<PublishCallback>,
     ) -> Result<(), String> {
-        if shows_attachment_key(event) {
+        let frame = match event_frame(event) {
+            Ok(frame) => frame,
             // Answered as a refusal by the relay is, which every caller shows.
-            if let Some(cb) = on_ok {
-                cb(false, KEY_IN_CLEAR.to_string());
+            Err(why) if why == KEY_IN_CLEAR => {
+                if let Some(cb) = on_ok {
+                    cb(false, why);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
+            Err(why) => return Err(why),
+        };
         let event_id = event.id.clone();
         self.with_inner(|rc| {
             rc.borrow_mut()
                 .pending_publishes
                 .insert(event_id, PendingPublish { on_ok });
         });
-        self.send_or_defer_write(&event_frame(event)?);
+        self.send_or_defer_write(&frame);
         Ok(())
     }
 
@@ -1335,7 +1339,15 @@ pub async fn publish_to(url: &str, event: &NostrEvent, timeout_ms: i32) -> Resul
 
 /// The wire frame that publishes `event`. A function of the event alone, so
 /// every relay it is sent to receives the same bytes.
+///
+/// # Errors
+///
+/// An event that would show a relay the key of an encrypted attachment has no
+/// frame, so there is nothing to send.
 pub fn event_frame(event: &NostrEvent) -> Result<String, String> {
+    if shows_attachment_key(event) {
+        return Err(KEY_IN_CLEAR.to_string());
+    }
     serde_json::to_string(&serde_json::json!(["EVENT", event]))
         .map_err(|e| format!("serialize error: {e}"))
 }
@@ -2753,14 +2765,18 @@ mod attachment_key_tests {
             sig: "c".repeat(128),
         };
         for kind in [0, 1, 41, 42, 1984, 31923] {
-            assert!(shows_attachment_key(&event(kind, &format!("x {link}"), "")));
-            assert!(shows_attachment_key(&event(kind, "", &link)));
-            assert!(!shows_attachment_key(&event(
-                kind,
-                "https://x.test/a.png",
-                "spam"
-            )));
+            for link in nostr_bbs_core::attachment::link_spellings(&link) {
+                let refused = Err(KEY_IN_CLEAR.to_string());
+                assert_eq!(event_frame(&event(kind, &format!("x {link}"), "")), refused);
+                assert_eq!(event_frame(&event(kind, "", &link)), refused);
+            }
+            assert!(event_frame(&event(kind, "https://x.test/a.png", "spam")).is_ok());
         }
+        let quiet = RelayConnection::to_url("wss://relay.example.com");
+        quiet.publish(&event(1, &link, ""));
+        assert_eq!(quiet.queued_frames(), 0);
+        quiet.publish(&event(1, "hello", ""));
+        assert_eq!(quiet.queued_frames(), 1);
         let answer = Rc::new(RefCell::new(None));
         let seen = answer.clone();
         let relay = RelayConnection::to_url("wss://relay.example.com");

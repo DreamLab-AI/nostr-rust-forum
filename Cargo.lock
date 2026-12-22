@@ -3354,6 +3354,7 @@ dependencies = [
  "nostr-bbs-sealed-original",
  "nostr-bbs-sealed-search",
  "percent-encoding",
+ "proptest",
  "qrcode",
  "rqrr",
  "send_wrapper",
