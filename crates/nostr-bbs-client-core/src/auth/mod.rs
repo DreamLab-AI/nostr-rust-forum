@@ -920,7 +920,7 @@ impl AuthStore {
         // The installed-app boot trigger goes now (the async unbake below
         // deletes it too, then the key): a tab closed before that finishes
         // must not boot into this account.
-        LocalStorage::delete(nostr_bbs_core::BOOTPROFILE_KEY);
+        LocalStorage::delete(crate::boot_profile::BOOTPROFILE_KEY);
         // Signing out also forgets the installed-app bake: otherwise the next
         // `?pwa=1` launch would silently adopt this account again (a shared
         // phone would open someone else's account).

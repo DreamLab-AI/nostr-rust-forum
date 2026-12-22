@@ -800,7 +800,7 @@ pub async fn create_card_approval_request_signer(
 /// (`contracts/governance/v1/31403-action-response.json`): its `d` is the
 /// request's `d`, which is the case id the request projects under, and its
 /// `e` is the request's event id. With a random `d` the decision named the
-/// right request but joined no case (KF-37). A request without a `d` names no
+/// right request but joined no case. A request without a `d` names no
 /// case and is refused with [`KanbanError::RequestWithoutCase`]; a request
 /// that is not a kanban approval request, or whose `d` is outside the kanban
 /// namespace ([`KANBAN_APPROVAL_D_PREFIX`]), is refused with
@@ -1622,7 +1622,7 @@ mod tests {
         });
     }
 
-    /// KF-37: a kanban decision binds to its request the way the governance
+    /// A kanban decision binds to its request the way the governance
     /// contract's 31403 does (`contracts/governance/v1/31403-action-response.json`
     /// and the manifest's required `d` and `e`): its `d` is the request's `d`
     /// (the case id) and its `e` is the request's event id.

@@ -3099,7 +3099,7 @@ mod tests {
 
     #[test]
     fn governance_kinds_are_pairwise_distinct() {
-        // Regression guard for KF-8 / ER-21: KIND_PANEL_RETIRED once collided
+        // Regression guard: KIND_PANEL_RETIRED once collided
         // with a second constant on 31405. Every governance kind must be unique
         // and inside GOVERNANCE_KIND_RANGE.
         let kinds = [

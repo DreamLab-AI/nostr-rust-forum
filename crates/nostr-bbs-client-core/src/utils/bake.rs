@@ -1,6 +1,6 @@
 //! Durable key "bake" for the zone-bound BBS PWA install (ADR-109, Decision #2).
 //!
-//! WRITE side of the shared contract in [`nostr_bbs_core::boot_profile`]. When a
+//! WRITE side of the shared contract in [`crate::boot_profile`]. When a
 //! single-locked-zone member consents to installing the BBS as a home-screen app,
 //! this module persists their existing secp256k1 secret into **origin storage**,
 //! encrypted at rest, so the installed app can adopt it on launch without a
@@ -33,7 +33,7 @@ use web_sys::{
     IdbDatabase, IdbObjectStoreParameters, IdbOpenDbRequest, IdbRequest, IdbTransactionMode,
 };
 
-use nostr_bbs_core::{
+use crate::boot_profile::{
     BootProfile, WrappedKeyEnvelope, AES_ALG, AES_IV_LEN, AES_KEY_BITS, BAKED_DB, BAKED_RECORD_ID,
     BAKED_STORE, BOOTPROFILE_KEY,
 };
@@ -175,7 +175,7 @@ pub async fn unbake() -> Result<(), BakeError> {
 pub async fn is_baked() -> bool {
     LocalStorage::get::<String>(BOOTPROFILE_KEY)
         .ok()
-        .and_then(|json| nostr_bbs_core::parse_boot_profile(&json))
+        .and_then(|json| crate::boot_profile::parse_boot_profile(&json))
         .is_some()
 }
 
@@ -184,7 +184,7 @@ pub async fn is_baked() -> bool {
 pub fn baked_pubkey() -> Option<String> {
     LocalStorage::get::<String>(BOOTPROFILE_KEY)
         .ok()
-        .and_then(|json| nostr_bbs_core::parse_boot_profile(&json))
+        .and_then(|json| crate::boot_profile::parse_boot_profile(&json))
         .and_then(|p| p.pubkey)
 }
 
@@ -406,6 +406,6 @@ mod tests {
         assert_eq!(p.zone, "minimoonoir");
         // Round-trips through the same serde the bake writes to localStorage.
         let json = serde_json::to_string(&p).unwrap();
-        assert_eq!(nostr_bbs_core::parse_boot_profile(&json), Some(p));
+        assert_eq!(crate::boot_profile::parse_boot_profile(&json), Some(p));
     }
 }

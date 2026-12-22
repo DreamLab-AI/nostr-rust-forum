@@ -1,73 +1,44 @@
 # nostr-bbs-mesh
 
-Federation mesh kit for nostr-bbs deployments. Implements ADR-073: per-peer
-connection state, NIP-42 AUTH session management, and kind-30033 federated-
-broadcast event emission.
+Relay-to-relay federation library for
+[nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum): the
+message schema, its NIP-59 delivery, NIP-26 delegation checks and the `[mesh]`
+configuration.
 
 ## Status
 
-**Scaffold only** — the mesh feature is gated by `[mesh] mode = "federated"`
-in `forum.toml` (default `standalone`), and the relay-worker's runtime
-continues to short-circuit when in standalone mode. Full implementation
-lands in Sprint v12+ per the PRD-012 Phase X3 plan.
+**The library is implemented and tested; no forum deployment federates yet.**
+
+- Implemented: the envelope schema and its validation, JSON canonicalisation,
+  delegation verification, configuration, the relay-backed transport, peer
+  and loop-avoidance bookkeeping, and an in-memory relay used by the tests.
+- Not implemented here: a network socket. `RelayTransport` works over the
+  `MeshSocket` trait, and the only implementation in this repository is the
+  in-memory `MockSocket`.
+- The forum's relay worker reads its `MESH_*` settings and checks events from
+  allowed peers, but it opens no connection to a peer. The default mode is
+  `standalone`.
 
 ## Architecture
 
-This crate provides the *substrate* — abstract traits + state machines — that
-concrete worker implementations plug into. The reference Cloudflare Worker
-implementation lives alongside `nostr-bbs-relay-worker`; alternative
-deployment targets (libp2p, HTTP/3, Tailscale) implement [`MeshTransport`]
-themselves.
+A message is an `Envelope` (JSON). It is canonicalised, gift-wrapped under
+NIP-59 as a kind-1059 event, and published to a peer relay as an ordinary
+`["EVENT", ...]` frame. The receiver unwraps it, validates the envelope and
+checks that the signer is the claimed author or holds a valid delegation.
+Encryption is NIP-59 as implemented by `nostr-bbs-core`; this crate adds none
+of its own.
 
-```text
-    [PeerRelay A]                         [Local Relay]
-        │                                       │
-        │ wss://A/.well-known/nostr.json#mesh   │
-        │◀──────────────────────────────────────│
-        │                                       │
-        │   ["AUTH", <NIP-42 challenge>]        │
-        │──────────────────────────────────────▶│
-        │   ["AUTH", <signed challenge>]        │
-        │◀──────────────────────────────────────│
-        │   ["EVENT", <kind-30033 mesh anchor>] │
-        │──────────────────────────────────────▶│
-        │                                       │
-```
-
-## Tailscale Transport
-
-### Alternative to public relays
-
-The mesh crate's peer relay connections can traverse a
-[Tailscale](https://tailscale.com) tailnet instead of the public internet.
-This keeps relay traffic private between your own infrastructure nodes —
-no NIP-42 challenge is exposed to the open web, and latency drops to
-single-digit ms on the same tailnet.
-
-### Configuration
-
-In `forum.toml`, point `peer_relays` at Tailscale
-MagicDNS hostnames:
+To use it on a network, implement `MeshSocket` over your WebSocket client.
 
 ```toml
 [mesh]
-mode = "federated"
-peer_relays = ["ws://node.tailnet-name.ts.net:7777"]
+mode = "federated"                          # default: "standalone"
+peer_relays = ["wss://relay.example.org"]
 ```
 
-Replace `tailnet-name` with your actual tailnet domain (visible in the
-Tailscale admin console under **DNS**).
+Peer addresses can be on a private network, such as a tailnet, when the host
+running the crate can reach it. Cloudflare Workers cannot join one.
 
-### Discovery
-
-A peer is any Nostr relay reachable over a standard WebSocket. On a tailnet, give its hostname and port in `peer_relays`;
-no Tailscale SDK or library is needed, and WireGuard encrypts the link.
-
-### Cross-network federation
-
-The forum runs on Cloudflare Workers and cannot join a tailnet. A bridge from the Worker relay to a public `wss://` peer
-is designed but not implemented: the worker's `PeerConnector` has no implementation.
-
-## License
+## Licence
 
 AGPL-3.0-only.
