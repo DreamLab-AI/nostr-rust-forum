@@ -43,6 +43,9 @@ card is read by the zone of that board: by those who may read it, the event's au
 in `p` reads that intent, on a signed-in connection, and nothing else by it. To let an agent read the board and its cards,
 add its key to the allow-list with a cohort that may read the zone.
 
+A decision that names no board, as the governance pages sign one, is read as the request it answers is; if that request is
+not found, by its author and admins.
+
 This applies at once to events already stored; there is nothing to migrate. To count them by board zone (no names, no
 text; `other_tag` is how many carry another zone tag or none):
 

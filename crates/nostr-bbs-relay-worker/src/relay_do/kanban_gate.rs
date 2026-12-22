@@ -325,6 +325,17 @@ impl NostrRelayDO {
         Ok(rows.into_iter().next())
     }
 
+    /// The stored kanban approval request `id`.
+    pub(super) async fn kanban_request_event(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<NostrEvent>, ()> {
+        let rows = self
+            .kanban_query_events(SELECT_REQUEST_SQL, &[JsValue::from_str(id)])
+            .await?;
+        Ok(rows.into_iter().next())
+    }
+
     /// The card version `pubkey` holds at `d`.
     pub(super) async fn kanban_card_event(
         &self,

@@ -16,8 +16,8 @@
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::governance::{KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE};
 use nostr_bbs_core::{
-    is_kanban_approval_d, is_kanban_approval_request, is_kanban_kind, parse_coord, read_zone_tag,
-    KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
+    decision_request_link, is_kanban_approval_d, is_kanban_approval_request, is_kanban_kind,
+    parse_coord, read_zone_tag, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
 };
 
 use super::nip_handlers::ViewerContext;
@@ -201,6 +201,37 @@ pub(crate) fn quoted(event: &NostrEvent) -> Option<Vec<(u64, String, String)>> {
     Some(named)
 }
 
+/// The id of the request a kanban decision answers, when the decision names no
+/// board or card itself (`named` is what [`quoted`] found). The governance pages
+/// sign such a decision: only its case (`d`) and its request (`e`).
+pub(crate) fn request_to_ask<'a>(
+    event: &'a NostrEvent,
+    named: &[(u64, String, String)],
+) -> Option<&'a str> {
+    (event.kind == KIND_ACTION_RESPONSE && named.is_empty())
+        .then(|| decision_request_link(event))
+        .flatten()
+}
+
+/// What stands for the board of a decision that names none: whatever its stored
+/// request is read by. `boards` are those the request names. A request that is
+/// not of the decision's own case says nothing, as if none were stored.
+pub(crate) fn board_of_request(
+    decision: &NostrEvent,
+    request: &NostrEvent,
+    boards: &[StoredBoard],
+) -> StoredBoard {
+    let case = super::filter::d_tag_value(decision);
+    if !is_kanban_approval_request(request) || super::filter::d_tag_value(request) != case {
+        return StoredBoard::Absent;
+    }
+    match quote_readers(request, boards) {
+        Readers::Everyone => StoredBoard::Zone(None),
+        Readers::Zones(mut zones) if zones.len() == 1 => StoredBoard::Zone(zones.pop()),
+        Readers::Zones(_) | Readers::AuthorOnly => StoredBoard::Unknown,
+    }
+}
+
 fn is_calendar_event(kind: u64) -> bool {
     matches!(
         kind,
@@ -209,7 +240,8 @@ fn is_calendar_event(kind: u64) -> bool {
 }
 
 /// Who may read an event that quotes a card, given each board it names: readers
-/// of the event's own zone and of every such board's. With no tag and no board
+/// of the event's own zone and of every such board's (for a decision naming
+/// none, [`board_of_request`]). With no tag and no board
 /// found, or a failed lookup, its author and admins.
 ///
 /// A calendar event in its board's zone is left to the calendar projection,
@@ -299,7 +331,38 @@ impl NostrRelayDO {
         for (kind, pubkey, d) in &named {
             boards.push(self.remembered_board(*kind, pubkey, d).await);
         }
+        if let Some(id) = request_to_ask(event, &named) {
+            boards.push(self.remembered_request_board(event, id).await);
+        }
         Some(quote_readers(event, &boards))
+    }
+
+    /// [`board_of_request`] of the stored request `id`, remembered as
+    /// [`Self::remembered_board`] is.
+    async fn remembered_request_board(&self, decision: &NostrEvent, id: &str) -> StoredBoard {
+        let case = super::filter::d_tag_value(decision);
+        let key = format!("{KIND_ACTION_REQUEST}:{id}:{case}");
+        let now = crate::auth::js_now_secs();
+        if let Some(board) = self.board_zone_cache.get(&key, now) {
+            return board;
+        }
+        let board = match self.kanban_request_event(id).await {
+            Err(()) => StoredBoard::Unknown,
+            Ok(None) => StoredBoard::Absent,
+            Ok(Some(request)) => {
+                let named = quoted(&request).unwrap_or_default();
+                if named.len() > MAX_QUOTED {
+                    return StoredBoard::Unknown;
+                }
+                let mut boards = Vec::with_capacity(named.len());
+                for (kind, pubkey, d) in &named {
+                    boards.push(self.remembered_board(*kind, pubkey, d).await);
+                }
+                board_of_request(decision, &request, &boards)
+            }
+        };
+        self.remember_board(&key, &board, now);
+        board
     }
 
     /// Why `event` is refused for the zone of a card it quotes, or `None`.
@@ -342,14 +405,19 @@ impl NostrRelayDO {
             return board;
         }
         let board = self.quoted_board(kind, pubkey, d).await;
-        if board != StoredBoard::Unknown {
-            // An event may name any board, stored or not: keep the memo small.
-            if self.board_zone_cache.len() >= BOARD_ZONE_CACHE_MAX {
-                self.board_zone_cache.clear();
-            }
-            self.board_zone_cache.insert(&key, board.clone(), now);
-        }
+        self.remember_board(&key, &board, now);
         board
+    }
+
+    fn remember_board(&self, key: &str, board: &StoredBoard, now: u64) {
+        if *board == StoredBoard::Unknown {
+            return;
+        }
+        // An event may name any board, stored or not: keep the memo small.
+        if self.board_zone_cache.len() >= BOARD_ZONE_CACHE_MAX {
+            self.board_zone_cache.clear();
+        }
+        self.board_zone_cache.insert(key, board.clone(), now);
     }
 
     /// The board at a coordinate, or the board of the card there. A card whose
@@ -802,6 +870,156 @@ mod tests {
                 admin.viewer_is_admin = true;
                 assert!(reads(&e, &family, &admin));
             }
+        }
+    }
+
+    /// Whether `v` is sent `e` from a database holding `stored`, looked up as the
+    /// handler does.
+    fn sent(stored: &[NostrEvent], e: &NostrEvent, v: &ViewerContext) -> bool {
+        let lookups = |e: &NostrEvent| -> Vec<StoredBoard> {
+            let named = quoted(e).unwrap_or_default();
+            named.iter().map(|_| lookup(stored, &board(None))).collect()
+        };
+        let mut boards = lookups(e);
+        if let Some(id) = request_to_ask(e, &quoted(e).unwrap_or_default()) {
+            boards.push(match stored.iter().find(|r| r.id == id) {
+                Some(request) => board_of_request(e, request, &lookups(request)),
+                None => StoredBoard::Absent,
+            });
+        }
+        reads(e, &boards, v)
+    }
+
+    /// A stored request, and a decision on it that names nothing but its `d` and
+    /// `e`, as the governance pages sign one.
+    fn request_and_bare_decision(zone: Option<&str>) -> (NostrEvent, NostrEvent) {
+        let mut request = result_request(zone);
+        request.id = format!("{:064}", 1);
+        let e = t(&["e", &request.id]);
+        let decision = event(31403, OWNER, None, vec![t(&["d", "kanban-approval:1"]), e]);
+        (request, decision)
+    }
+
+    /// Whether a bare decision on a request in a board's `zone` is sent to `v`.
+    fn sent_bare(zone: Option<&str>, v: &ViewerContext) -> bool {
+        let (request, decision) = request_and_bare_decision(zone);
+        sent(&[board(zone), request], &decision, v)
+    }
+
+    #[test]
+    fn a_bare_decision_on_an_open_board_reaches_the_requester() {
+        assert!(sent_bare(None, &viewer(Some(AGENT), &[])));
+    }
+
+    #[test]
+    fn a_bare_decision_on_an_open_board_reaches_everyone() {
+        for v in outsiders() {
+            assert!(sent_bare(None, &v));
+        }
+    }
+
+    #[test]
+    fn a_bare_decision_in_a_zone_reaches_the_requester() {
+        assert!(sent_bare(Some("family"), &viewer(Some(AGENT), &["family"])));
+    }
+
+    #[test]
+    fn a_bare_decision_in_a_zone_reaches_its_readers() {
+        assert!(sent_bare(Some("family"), &viewer(Some(OTHER), &["family"])));
+    }
+
+    #[test]
+    fn a_bare_decision_in_a_zone_reaches_no_one_outside_it() {
+        assert!(!sent_bare(Some("family"), &viewer(Some(AGENT), &[])));
+        for v in outsiders() {
+            assert!(!sent_bare(Some("family"), &v));
+        }
+    }
+
+    /// A decision may not take a wider audience than its own board or tag gives
+    /// it by pointing at another request.
+    #[test]
+    fn a_request_never_widens_a_decision_that_says_more() {
+        let family = viewer(Some(OTHER), &["family"]);
+        let (open, bare) = request_and_bare_decision(None);
+        let closed = [board(Some("family")), open.clone()];
+        // Its board is closed and its request untagged: the board decides.
+        assert!(sent(&closed, &bare, &family));
+        let on_open_board = [board(None), open.clone()];
+        // The decision's own tag.
+        let mut tagged = bare.clone();
+        tagged.tags.push(t(&["zone", "family"]));
+        assert!(sent(&on_open_board, &tagged, &family));
+        // A request of another case, one that is not stored, and a request of
+        // another kind of case.
+        let mut other_case = bare.clone();
+        other_case.tags[0] = t(&["d", "kanban-approval:2"]);
+        let mut not_stored = bare.clone();
+        not_stored.tags[1] = t(&["e", &"9".repeat(64)]);
+        let mut panel = open.clone();
+        panel.tags.retain(|t| t[0] != "k");
+        for v in outsiders() {
+            assert!(!sent(&closed, &bare, &v));
+            assert!(!sent(&on_open_board, &tagged, &v));
+            assert!(!sent(&on_open_board, &other_case, &v));
+            assert!(!sent(&on_open_board, &not_stored, &v));
+            assert!(!sent(&[board(None), panel.clone()], &bare, &v));
+        }
+        assert!(sent(&on_open_board, &other_case, &viewer(Some(OWNER), &[])));
+        // A decision that names its board is not asked for its request.
+        let mut names_board = decision(None);
+        names_board.tags.push(t(&["e", &open.id]));
+        let named = quoted(&names_board).unwrap();
+        assert_eq!(request_to_ask(&names_board, &named), None);
+        assert!(!sent(&closed, &names_board, &viewer(Some(OTHER), &[])));
+    }
+
+    #[test]
+    fn a_failed_lookup_keeps_a_bare_decision_with_its_author() {
+        let (request, bare) = request_and_bare_decision(None);
+        for boards in [
+            vec![StoredBoard::Unknown],
+            vec![StoredBoard::Absent],
+            vec![],
+            vec![
+                StoredBoard::Zone(Some("family".into())),
+                StoredBoard::Zone(Some("other".into())),
+            ],
+        ] {
+            let stands_for = [board_of_request(&bare, &request, &boards)];
+            assert!(!reads(
+                &bare,
+                &stands_for,
+                &viewer(Some(OTHER), &["family"])
+            ));
+            assert!(reads(&bare, &stands_for, &viewer(Some(OWNER), &[])));
+        }
+        // The lookup itself: only in the Workers runtime, so by its text.
+        let src = include_str!("kanban_zone.rs");
+        let body = &src[src.find("async fn remembered_request_board(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        for line in [
+            "Err(()) => StoredBoard::Unknown,",
+            "Ok(None) => StoredBoard::Absent,",
+            "return StoredBoard::Unknown;",
+            "board_of_request(decision, &request, &boards)",
+        ] {
+            assert!(body.contains(line), "{line}");
+        }
+        let readers = &src[src.find("fn kanban_quote_readers(").unwrap()..];
+        let asked = readers.find("if let Some(id) = request_to_ask(event, &named) {");
+        assert!(asked.unwrap() < readers.find("Some(quote_readers(event, &boards))").unwrap());
+    }
+
+    /// Governance decisions that are not about a card go to everyone as before,
+    /// and no request is looked up for them.
+    #[test]
+    fn other_decisions_are_not_judged_by_their_request() {
+        for d in ["panel-case-1", "vc-elev-1", "vault-proposal-1"] {
+            let tags = vec![t(&["d", d]), t(&["e", &"1".repeat(64)])];
+            let e = event(31403, OWNER, None, tags);
+            assert_eq!(quoted(&e), None, "{d}");
+            assert!(sent(&[], &e, &viewer(None, &[])), "{d}");
         }
     }
 
