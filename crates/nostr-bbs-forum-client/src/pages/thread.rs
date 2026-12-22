@@ -2090,7 +2090,7 @@ fn PostBody(
             {media_urls
                 .into_iter()
                 .enumerate()
-                .map(|(position, u)| view! { <MediaEmbed url=u position=position /> })
+                .map(|(position, u)| view! { <MediaEmbed url=u position=position encrypted_zone=zone_encrypted /> })
                 .collect_view()}
             {first_link.map(|u| view! { <LinkPreview url=u /> })}
         </>

@@ -15,12 +15,12 @@ use crate::components::mention_autocomplete::{
 };
 use crate::utils::attachment::{
     check_contents, format_size, judge_file, Accepted, AttachmentKind, AttachmentRefusal, Place,
-    MAGIC_HEAD_BYTES, SEALED_PICTURE_NOTE,
+    ENCRYPTED_ATTACHMENT_NOTE, MAGIC_HEAD_BYTES, PICTURE_MAX_BYTES,
 };
 use crate::utils::image_compress::{compress_image_default, generate_thumbnail};
 use crate::utils::pod_client::{
     attachment_upload_url, read_file_head, upload_file_xhr, upload_image_with_thumbnail_signer,
-    UploadError, UploadHandle,
+    upload_sealed_xhr, UploadError, UploadHandle,
 };
 
 /// The line the composer shows under a staged video.
@@ -291,8 +291,9 @@ pub(crate) fn MessageInput(
             h.take().abort();
         }
     });
-    // What may be attached here: everything in a plain zone, pictures only in
-    // an end-to-end encrypted zone and outside zones (see `Place`).
+    // What may be attached here (see `Place`). Whether the zone's key is held is
+    // tracked, so a key that arrives while the composer is open counts.
+    let zone_keys = crate::zone_crypto::store::try_use_zone_key_store();
     let place = Memo::new(move |_| {
         media_target
             .and_then(|t| {
@@ -301,6 +302,12 @@ pub(crate) fn MessageInput(
                         t,
                         &crate::stores::zones::load_zones(),
                         crate::zone_crypto::encryption_enabled(),
+                        |zone| {
+                            zone_keys.is_some_and(|k| {
+                                k.latest_tracked(zone).is_some()
+                                    && matches!(k.current_send_key(zone), Ok(Some(_)))
+                            })
+                        },
                     )
                 })
             })
@@ -689,11 +696,13 @@ pub(crate) fn MessageInput(
                 let kind = a.kind;
                 // Staging refused this already; checked again here so nothing
                 // is ever uploaded in clear to an encrypted zone.
-                if kind.is_some() && place.get_untracked() != Place::Zone {
-                    let refusal = match place.get_untracked() {
-                        Place::SealedZone => AttachmentRefusal::SealedZone,
-                        _ => AttachmentRefusal::NotHere,
-                    };
+                let here = place.get_untracked();
+                let refusal = match here {
+                    Place::SealedZone => Some(AttachmentRefusal::SealedZone),
+                    Place::PicturesOnly if kind.is_some() => Some(AttachmentRefusal::NotHere),
+                    _ => None,
+                };
+                if let Some(refusal) = refusal {
                     upload_error.set(Some(refusal.message()));
                     return;
                 }
@@ -722,46 +731,76 @@ pub(crate) fn MessageInput(
                 }
                 upload_error.set(None);
                 uploading.set(true);
+                // Where a video, an EPUB or any encrypted upload ends.
+                let on_uploaded = move |result: Result<String, UploadError>| {
+                    // A composer that unmounted meanwhile has aborted the
+                    // request; nothing below may touch it.
+                    if attachment.try_get_untracked().is_none() {
+                        return;
+                    }
+                    upload_handle.try_set_value(None);
+                    uploading.try_set(false);
+                    progress.try_set(0.0);
+                    match result {
+                        Ok(url) => {
+                            attachment.try_set(None);
+                            finalize_send.run(with_link(&content.get_untracked(), &url));
+                        }
+                        // Cancel keeps the draft and the staged file.
+                        Err(UploadError::Cancelled) => {}
+                        Err(UploadError::Failed(m)) => {
+                            upload_error.try_set(Some(m));
+                        }
+                    }
+                };
+                let on_progress = move |loaded: f64, total: f64| {
+                    if total > 0.0 {
+                        progress.try_set((loaded / total).clamp(0.0, 1.0));
+                    }
+                };
+                if let (Place::EncryptedZone, Some(container)) = (here, target.container_path()) {
+                    progress.set(0.0);
+                    spawn_local(async move {
+                        // A picture is still resized, which also drops the
+                        // camera's metadata, and is a JPEG afterwards.
+                        let (body, name) = if kind.is_some() {
+                            (web_sys::Blob::from(file), a.name)
+                        } else {
+                            match compress_image_default(&file).await {
+                                Ok(b) if b.size() as u64 > PICTURE_MAX_BYTES => {
+                                    return on_uploaded(Err(UploadError::Failed(
+                                        AttachmentRefusal::PictureTooLarge.message(),
+                                    )));
+                                }
+                                Ok(b) => (b, jpeg_name(&a.name)),
+                                Err(e) => {
+                                    return on_uploaded(Err(UploadError::Failed(format!(
+                                        "Compression failed: {e}"
+                                    ))));
+                                }
+                            }
+                        };
+                        if attachment.try_get_untracked().is_none() {
+                            return;
+                        }
+                        let to = (pk.as_str(), container.as_str());
+                        let (handle, upload) =
+                            upload_sealed_xhr(&body, &name, kind, to, signer, on_progress);
+                        upload_handle.try_set_value(Some(send_wrapper::SendWrapper::new(handle)));
+                        on_uploaded(upload.await);
+                    });
+                    return;
+                }
                 if let (Some(kind), Some(container)) = (kind, target.container_path()) {
                     // Video or EPUB: PUT the File as it is, with progress. The
                     // name is stamped now, so a retry after a cancel or a
                     // failure never reuses a name the first try may have made.
                     progress.set(0.0);
                     let url = attachment_upload_url(&a.name, kind, &pk, &container, None);
-                    let (handle, upload) = upload_file_xhr(
-                        &file,
-                        &url,
-                        kind.canonical_type(),
-                        kind,
-                        signer,
-                        move |loaded, total| {
-                            if total > 0.0 {
-                                progress.try_set((loaded / total).clamp(0.0, 1.0));
-                            }
-                        },
-                    );
+                    let (handle, upload) = upload_file_xhr(&file, &url, kind, signer, on_progress);
                     upload_handle.set_value(Some(send_wrapper::SendWrapper::new(handle)));
                     spawn_local(async move {
-                        let result = upload.await;
-                        // A composer that unmounted meanwhile has aborted the
-                        // request; nothing below may touch it.
-                        if attachment.try_get_untracked().is_none() {
-                            return;
-                        }
-                        upload_handle.try_set_value(None);
-                        uploading.try_set(false);
-                        progress.try_set(0.0);
-                        match result {
-                            Ok(url) => {
-                                attachment.try_set(None);
-                                finalize_send.run(with_link(&content.get_untracked(), &url));
-                            }
-                            // Cancel keeps the draft and the staged file.
-                            Err(UploadError::Cancelled) => {}
-                            Err(UploadError::Failed(m)) => {
-                                upload_error.try_set(Some(m));
-                            }
-                        }
+                        on_uploaded(upload.await);
                     });
                     return;
                 }
@@ -1114,6 +1153,13 @@ pub(crate) fn MessageInput(
             {move || {
                 attachment.get().map(|att| {
                     let kind = att.kind;
+                    // A video, an EPUB and any encrypted upload report progress
+                    // and can be cancelled.
+                    let cancellable = move || {
+                        uploading.try_get().unwrap_or(false)
+                            && (kind.is_some()
+                                || place.try_get() == Some(Place::EncryptedZone))
+                    };
                     let size_text = format_size(att.size);
                     let name = att.name.clone();
                     let data_url = att.data_url.clone();
@@ -1153,9 +1199,6 @@ pub(crate) fn MessageInput(
                                 {match kind {
                                     None => view! {
                                         <p class="text-[10px] text-gray-600">"Will be compressed & uploaded"</p>
-                                        {move || (place.get() == Place::SealedZone).then(|| view! {
-                                            <p class="text-[10px] text-amber-400">{SEALED_PICTURE_NOTE}</p>
-                                        })}
                                     }
                                     .into_any(),
                                     Some(k) => view! {
@@ -1163,7 +1206,13 @@ pub(crate) fn MessageInput(
                                         {k.is_video().then(|| view! {
                                             <p class="text-[10px] text-gray-500">{VIDEO_LIFETIME_NOTE}</p>
                                         })}
-                                        <Show when=move || uploading.try_get().unwrap_or(false)>
+                                    }
+                                    .into_any(),
+                                }}
+                                {move || (place.get() == Place::EncryptedZone).then(|| view! {
+                                    <p class="text-[10px] text-gray-500">{ENCRYPTED_ATTACHMENT_NOTE}</p>
+                                })}
+                                        <Show when=move || cancellable()>
                                             <div
                                                 class="mt-1 h-1.5 w-full rounded bg-gray-700 overflow-hidden"
                                                 role="progressbar"
@@ -1177,12 +1226,9 @@ pub(crate) fn MessageInput(
                                                 ></div>
                                             </div>
                                         </Show>
-                                    }
-                                    .into_any(),
-                                }}
                             </div>
                             {move || {
-                                if uploading.try_get().unwrap_or(false) && kind.is_some() {
+                                if cancellable() {
                                     view! {
                                         <button
                                             type="button"
@@ -1409,6 +1455,17 @@ pub(crate) fn MessageInput(
 }
 
 // -- Tests --------------------------------------------------------------------
+
+/// The name a picture goes out under once it has been resized to a JPEG.
+fn jpeg_name(name: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = if stem.trim().is_empty() {
+        "photo"
+    } else {
+        stem
+    };
+    format!("{stem}.jpg")
+}
 
 /// The message to send once its attachment is stored: the text with the link
 /// on a line of its own.

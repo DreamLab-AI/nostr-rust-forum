@@ -40,10 +40,12 @@ dependencies = [
  "bech32 0.9.1",
  "chacha20poly1305",
  "cookie-factory",
+ "futures",
  "hmac 0.12.1",
  "i18n-embed",
  "i18n-embed-fl",
  "lazy_static",
+ "memchr",
  "nom",
  "pin-project",
  "rand 0.8.8",
@@ -3328,6 +3330,7 @@ dependencies = [
 name = "nostr-bbs-client-core"
 version = "1.0.0-beta.10"
 dependencies = [
+ "age",
  "async-trait",
  "base64 0.22.1",
  "bech32 0.11.1",
@@ -3349,6 +3352,7 @@ dependencies = [
  "nostr-bbs-poker",
  "nostr-bbs-sealed-original",
  "nostr-bbs-sealed-search",
+ "percent-encoding",
  "qrcode",
  "rqrr",
  "send_wrapper",

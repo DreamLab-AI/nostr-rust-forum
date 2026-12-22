@@ -615,6 +615,41 @@ pub async fn fetch_restricted_attachment(
         .map_err(|e| RestrictedFetchError::Failed(format!("{e:?}")))
 }
 
+/// Download and open an encrypted attachment (ADR-2052). The stored object is
+/// fetched like any other zone object; what comes back is the decrypted file,
+/// typed by what it is. Nothing of it is returned unless all of it is right.
+pub async fn fetch_sealed_attachment(
+    link: &crate::utils::sealed_attachment::SealedLink,
+    signer: &dyn nostr_bbs_core::signer::Signer,
+) -> Result<web_sys::Blob, RestrictedFetchError> {
+    let resp = fetch_restricted_response(&link.object_url, signer).await?;
+    let served = resp.headers().get("content-type").ok().flatten();
+    if !is_sealed_object_type(served.as_deref()) {
+        return Err(RestrictedFetchError::Failed(
+            "not an encrypted attachment".into(),
+        ));
+    }
+    let cap = link.max_stored_bytes();
+    let declared = size_from_header(
+        resp.headers()
+            .get("content-length")
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+    let over = || RestrictedFetchError::Failed("attachment over its cap".into());
+    if declared.is_some_and(|n| n > cap) {
+        return Err(over());
+    }
+    let stored = response_blob(&resp).await?;
+    if stored.size() as u64 > cap {
+        return Err(over());
+    }
+    crate::utils::sealed_attachment::open_blob(stored, link)
+        .await
+        .map_err(RestrictedFetchError::Failed)
+}
+
 /// The size in bytes of a zone object, from a NIP-98 signed `HEAD`
 /// (`Content-Length`, a CORS-safelisted header).
 pub async fn head_restricted_size(

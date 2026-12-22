@@ -264,9 +264,7 @@ impl std::fmt::Display for UploadError {
 /// `too_large` is the type's size cap, a 413 without a reason is the owner's
 /// storage quota.
 pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> String {
-    let reason = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("reason").and_then(|r| r.as_str().map(str::to_owned)));
+    let reason = refusal_reason(body);
     let what = if kind.is_video() { "video" } else { "EPUB" };
     match (status, reason.as_deref()) {
         (413, Some("too_large")) => too_large_message(kind),
@@ -294,6 +292,36 @@ pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> St
         (503, _) => "Storage is busy. Try again in a moment.".to_string(),
         (s, _) => format!("Upload failed (HTTP {s})."),
     }
+}
+
+/// [`upload_error_message`] for an encrypted attachment (ADR-2052); `kind` is
+/// what was encrypted, `None` for a picture. A pod worker from before encrypted
+/// attachments answers 415 without a reason.
+pub fn sealed_upload_error_message(
+    status: u16,
+    body: &str,
+    kind: Option<AttachmentKind>,
+) -> String {
+    let reason = refusal_reason(body);
+    match (status, reason.as_deref()) {
+        (413, Some("too_large")) => kind.map_or_else(
+            || AttachmentRefusal::PictureTooLarge.message(),
+            too_large_message,
+        ),
+        (415, Some("media_type_disabled")) => {
+            "Attachments in encrypted zones are switched off for now.".to_string()
+        }
+        (415, _) => "This server does not take encrypted attachments yet, so the file was not \
+             sent."
+            .to_string(),
+        _ => upload_error_message(status, body, kind.unwrap_or(AttachmentKind::Epub)),
+    }
+}
+
+/// The `reason` of a refusal's JSON body.
+fn refusal_reason(body: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    v.get("reason")?.as_str().map(str::to_owned)
 }
 
 /// Seconds to wait before the one retry of a 503: the `Retry-After` value when
@@ -343,7 +371,12 @@ fn chunk_ranges(size: u64, chunk: u64) -> impl Iterator<Item = (u64, u64)> {
 }
 
 /// Read `[start, end)` of a file into `buf` (resized to fit).
-async fn read_range(file: &Blob, start: u64, end: u64, buf: &mut Vec<u8>) -> Result<(), String> {
+pub(crate) async fn read_range(
+    file: &Blob,
+    start: u64,
+    end: u64,
+    buf: &mut Vec<u8>,
+) -> Result<(), String> {
     let failed = |e: wasm_bindgen::JsValue| {
         web_sys::console::error_1(&e);
         AttachmentRefusal::Unreadable.message()
@@ -520,7 +553,8 @@ async fn xhr_attempt(
     result
 }
 
-/// PUT `file` to `url` by XHR with a NIP-98 token and progress reporting.
+/// PUT `file` to `url` by XHR, as `kind`'s media type, with a NIP-98 token and
+/// progress reporting.
 ///
 /// Returns a handle to cancel it and the future that performs the upload; the
 /// future does nothing until polled. `on_progress(loaded, total)` is called
@@ -537,7 +571,6 @@ async fn xhr_attempt(
 pub fn upload_file_xhr(
     file: &web_sys::File,
     url: &str,
-    content_type: &str,
     kind: AttachmentKind,
     signer: std::rc::Rc<dyn nostr_bbs_core::signer::Signer>,
     on_progress: impl Fn(f64, f64) + 'static,
@@ -545,6 +578,72 @@ pub fn upload_file_xhr(
     UploadHandle,
     impl std::future::Future<Output = Result<String, UploadError>>,
 ) {
+    let (state, handle) = new_upload();
+    let file = file.clone();
+    let url = url.to_string();
+    let on_progress: std::rc::Rc<dyn Fn(f64, f64)> = std::rc::Rc::new(on_progress);
+    let fut = async move {
+        let Some(hash) = sha256_file_hex(&file, &state.cancelled)
+            .await
+            .map_err(UploadError::Failed)?
+        else {
+            return Err(UploadError::Cancelled);
+        };
+        let refused = |status, body: &str| upload_error_message(status, body, kind);
+        let body = (&*file, kind.canonical_type(), hash.as_str());
+        put_with_progress(&state, body, &url, signer, on_progress, refused).await?;
+        Ok(url)
+    };
+    (handle, fut)
+}
+
+/// Encrypt `file` under a key of its own (ADR-2052) and PUT the result to a
+/// fresh object in `container`, as [`upload_file_xhr`] does. `file_name` and
+/// `kind` (`None`: a picture) go no further than the link this resolves to,
+/// which holds the key and belongs only in an encrypted message.
+pub fn upload_sealed_xhr(
+    file: &Blob,
+    file_name: &str,
+    kind: Option<AttachmentKind>,
+    (pubkey, container): (&str, &str),
+    signer: std::rc::Rc<dyn nostr_bbs_core::signer::Signer>,
+    on_progress: impl Fn(f64, f64) + 'static,
+) -> (
+    UploadHandle,
+    impl std::future::Future<Output = Result<String, UploadError>>,
+) {
+    use nostr_bbs_core::attachment::{Retention, SealedName, SEALED_TYPE};
+    let (state, handle) = new_upload();
+    let (file, file_name) = (file.clone(), file_name.to_string());
+    let folder = format!("{POD_API}/pods/{pubkey}/{container}");
+    let on_progress: std::rc::Rc<dyn Fn(f64, f64)> = std::rc::Rc::new(on_progress);
+    let fut = async move {
+        let Some((stored, sealed)) =
+            crate::utils::sealed_attachment::seal_blob(&file, &state.cancelled)
+                .await
+                .map_err(UploadError::Failed)?
+        else {
+            return Err(UploadError::Cancelled);
+        };
+        let object = SealedName {
+            ms: js_sys::Date::now() as u64,
+            retention: Retention::of(kind),
+        };
+        let nonce = (js_sys::Math::random() * 65536.0) as u16;
+        let url = format!("{folder}/{}", object.with_nonce(nonce));
+        let link = sealed.link(&url, &file_name, POD_API).ok_or_else(|| {
+            UploadError::Failed("Encrypted attachments can only be sent in a zone.".into())
+        })?;
+        let refused = |status, body: &str| sealed_upload_error_message(status, body, kind);
+        let body = (&stored, SEALED_TYPE, sealed.sha256.as_str());
+        put_with_progress(&state, body, &url, signer, on_progress, refused).await?;
+        Ok(link.to_url())
+    };
+    (handle, fut)
+}
+
+/// The state and the cancel handle of a new upload.
+fn new_upload() -> (std::rc::Rc<UploadState>, UploadHandle) {
     let state = std::rc::Rc::new(UploadState {
         cancelled: std::cell::Cell::new(false),
         all_sent: std::cell::Cell::new(false),
@@ -553,85 +652,88 @@ pub fn upload_file_xhr(
     let handle = UploadHandle {
         state: state.clone(),
     };
-    let file = file.clone();
-    let url = url.to_string();
-    let content_type = content_type.to_string();
-    let on_progress: std::rc::Rc<dyn Fn(f64, f64)> = std::rc::Rc::new(on_progress);
-    let fut = async move {
-        let failed = |m: String| UploadError::Failed(m);
-        let Some(hash) = sha256_file_hex(&file, &state.cancelled)
-            .await
-            .map_err(failed)?
-        else {
+    (state, handle)
+}
+
+/// PUT a body, given as `(bytes, content type, SHA-256 hex)`, with a NIP-98
+/// token signed immediately before each attempt. `refused` words a refusal
+/// from its status and body.
+async fn put_with_progress(
+    state: &std::rc::Rc<UploadState>,
+    (body, content_type, hash): (&Blob, &str, &str),
+    url: &str,
+    signer: std::rc::Rc<dyn nostr_bbs_core::signer::Signer>,
+    on_progress: std::rc::Rc<dyn Fn(f64, f64)>,
+    refused: impl Fn(u16, &str) -> String,
+) -> Result<(), UploadError> {
+    let failed = UploadError::Failed;
+    let mut attempt = 0;
+    loop {
+        if state.cancelled.get() {
             return Err(UploadError::Cancelled);
-        };
-        let mut attempt = 0;
-        loop {
-            if state.cancelled.get() {
-                return Err(UploadError::Cancelled);
+        }
+        let token = crate::auth::nip98::create_nip98_token_with_signer_hash(
+            signer.as_ref(),
+            url,
+            "PUT",
+            hash,
+        )
+        .await
+        .map_err(|e| failed(format!("Could not sign the upload: {e}")))?;
+        if state.cancelled.get() {
+            return Err(UploadError::Cancelled);
+        }
+        let end = xhr_attempt(
+            body,
+            url,
+            content_type,
+            &format!("Nostr {token}"),
+            state,
+            &on_progress,
+        )
+        .await
+        .map_err(|e| {
+            web_sys::console::error_1(&e.clone().into());
+            failed("Could not start the upload.".to_string())
+        })?;
+        // The answer was not read but the whole file was sent: the server
+        // may have stored it, under a name no post will ever link, and it
+        // would hold the owner's quota. Remove it if it is there.
+        if state.all_sent.get() && matches!(end, AttemptEnd::Aborted | AttemptEnd::Network) {
+            let (url, signer) = (url.to_string(), signer.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ =
+                    crate::utils::restricted_media::delete_restricted_object(&url, signer.as_ref())
+                        .await;
+            });
+        }
+        match end {
+            AttemptEnd::Aborted => return Err(UploadError::Cancelled),
+            AttemptEnd::Network => {
+                return Err(failed(
+                    "Could not reach the media server. Check your connection.".into(),
+                ))
             }
-            let token = crate::auth::nip98::create_nip98_token_with_signer_hash(
-                signer.as_ref(),
-                &url,
-                "PUT",
-                &hash,
-            )
-            .await
-            .map_err(|e| failed(format!("Could not sign the upload: {e}")))?;
-            if state.cancelled.get() {
-                return Err(UploadError::Cancelled);
+            AttemptEnd::Done { status, .. } if (200..300).contains(&status) => {
+                return Ok(());
             }
-            let end = xhr_attempt(
-                &file,
-                &url,
-                &content_type,
-                &format!("Nostr {token}"),
-                &state,
-                &on_progress,
-            )
-            .await
-            .map_err(|e| {
-                web_sys::console::error_1(&e.clone().into());
-                failed("Could not start the upload.".to_string())
-            })?;
-            // The answer was not read but the whole file was sent: the server
-            // may have stored it, under a name no post will ever link, and it
-            // would hold the owner's quota. Remove it if it is there.
-            if state.all_sent.get() && matches!(end, AttemptEnd::Aborted | AttemptEnd::Network) {
-                let (url, signer) = (url.clone(), signer.clone());
-                wasm_bindgen_futures::spawn_local(async move {
-                    let _ = crate::utils::restricted_media::delete_restricted_object(
-                        &url,
-                        signer.as_ref(),
-                    )
-                    .await;
-                });
+            AttemptEnd::Done {
+                status: 503,
+                retry_after,
+                ..
+            } if attempt == 0 => {
+                attempt += 1;
+                sleep_ms((retry_delay_secs(retry_after.as_deref()) * 1000) as i32).await;
             }
-            match end {
-                AttemptEnd::Aborted => return Err(UploadError::Cancelled),
-                AttemptEnd::Network => {
-                    return Err(failed(
-                        "Could not reach the media server. Check your connection.".into(),
-                    ))
-                }
-                AttemptEnd::Done { status, .. } if (200..300).contains(&status) => {
-                    return Ok(url);
-                }
-                AttemptEnd::Done {
-                    status: 503,
-                    retry_after,
-                    ..
-                } if attempt == 0 => {
-                    attempt += 1;
-                    sleep_ms((retry_delay_secs(retry_after.as_deref()) * 1000) as i32).await;
-                }
-                AttemptEnd::Done { status, body, .. } => {
-                    return Err(failed(upload_error_message(status, &body, kind)));
-                }
+            AttemptEnd::Done {
+                status,
+                body: answer,
+                ..
+            } => {
+                return Err(failed(refused(status, &answer)));
             }
         }
-    };
-    (handle, fut)
+    }
 }
 
 /// Upload both a compressed image and its thumbnail via `Signer`, returning (image_url, thumb_url).
@@ -884,6 +986,23 @@ mod object_name_tests {
                 .contains("too long")
         );
         assert!(upload_error_message(401, "", book).contains("Sign in again"));
+    }
+
+    #[test]
+    fn an_encrypted_upload_that_is_refused_says_why() {
+        use super::sealed_upload_error_message as said;
+        use crate::utils::attachment::kind_for_filename;
+        let video = kind_for_filename("a.mp4");
+        let too_large = r#"{"reason":"too_large"}"#;
+        assert_eq!(said(413, too_large, video), "Videos can be up to 40 MB.");
+        assert_eq!(said(413, too_large, None), "Pictures can be up to 5 MB.");
+        assert_eq!(said(413, "", None), "Your storage is full.");
+        // A worker from before ADR-2052 names no reason; nothing is ever sent
+        // unencrypted instead.
+        let old = r#"{"error":"Zone media accepts image/jpeg"}"#;
+        assert!(said(415, old, None).contains("does not take encrypted attachments yet"));
+        assert!(said(415, r#"{"reason":"media_type_disabled"}"#, video).contains("switched off"));
+        assert!(said(403, "", None).contains("not allowed"));
     }
 
     #[test]
