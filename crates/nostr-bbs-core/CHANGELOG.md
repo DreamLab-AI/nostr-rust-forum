@@ -6,6 +6,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+Governance contract amendment 1.1 is new here; 1.0.0-beta.25 implements revision 1.0.
+
 - **Behaviour change: `verify_event` and `verify_event_strict` refuse a public key or signature that is not lower-case
   hex** (`EventError::InvalidPubkey`, `EventError::InvalidSignature`), as NIP-01 spells them. An event signed over an
   upper-case spelling of its author's key used to verify. The id already had to be lower case.
@@ -15,6 +17,11 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 - `ontology_governance::proposal_expiry_refusal` also refuses content that is not a JSON object
   (`PROPOSAL_CONTENT_UNREADABLE`), an expiry only inside `fields` with no `level` tag, a misspelt `staleAfter`, and a time
   with no UTC offset, which was read as UTC.
+
+## [1.0.0-beta.25] — 2026-12-22
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`. Additive only.
+
 - `attachment`: the types, size limits, object-name grammar and content checks for files attached to messages, shared
   by the pod worker and the forum client, and the `for` parameter that says what a public upload is for (additive).
 - New `ontology_governance::{proposal_expiry_refusal, PROPOSAL_EXPIRY_UNREADABLE, PROPOSAL_LEVEL_MISSING}` and

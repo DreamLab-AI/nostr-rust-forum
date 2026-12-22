@@ -7,6 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
+
 - **The relay refuses a verb opposite to the proposal (ADR-2013, KF-74), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
   Behaviour change, governance contract amendment 1.1: a `promote` of a demotion proposal, or a `demote` of any other,
   first-order or superseding, answers `blocked: decision_level_mismatch` and is not stored. It used to close the case.
@@ -31,6 +33,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   Folding a row left behind by a removal makes that person a member again, and folding a ban or its lifting changes who may
   post. So every member row, ban and unban needs a recorded review of the row as it was read, a read-only plan prints them,
   and each change is logged. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+## [1.0.0-beta.25] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. The library changes are additive;
+`-mesh` and `-rate-limit` are re-released without change, to keep one version across the four. Deploying the workers from
+this release applies relay migrations `0019` to `0021` through the relay's own schema pass, unless 1.0.0-beta.24 already
+did: read `docs/runbooks/applying-pending-relay-schema-changes.md` first.
+
 - **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
   `nostr-bbs-client-core`. No worker change.
   - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
@@ -91,6 +101,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
   most four statements per 1000 targets, before the per-event read gate; it used to run one or two for each, in
   series, whenever the 60-second memo was cold (new `relay_do::reference_lookup`).
+
+- **The upper-case key fold covers the relay's bans, and folds only reviewed member rows (KF-62). Operator SQL, not run.**
+  Folding a row left behind by a removal makes that person a member again, so each member row now needs a recorded review.
+  Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 - **Admin routes match a member in any spelling (KF-62), `nostr-bbs-relay-worker`, `nostr-bbs-forum-client`.**
   - Behaviour change: delete, suspend, silence and notes answer `404` when no member has the key. They answered success and
     changed nothing. The delete reply gains `member_removed`.

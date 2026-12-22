@@ -139,8 +139,8 @@ In source and tested; not deployed.
 - **Changed from the note above.** The relay no longer records either verb. A `promote` of a `demotion` proposal, a
   `demote` of a `content` or `schema` one, and either on an unknown level are refused before storage with
   `blocked: decision_level_mismatch`, first-order and superseding alike. Stored, such a decision closed the case although
-  nothing was applied, and the right decision was then refused. This is amendment 1.1 of `contracts/governance/v1`. No
-  producer that sends one was found in the repositories that could be read.
+  nothing was applied, and the right decision was then refused. This is amendment 1.1 of `contracts/governance/v1`,
+  which is not in kit 1.0.0-beta.25. No producer that sends one was found in the repositories that could be read.
 - **What did not change.** The consumer keeps its own check: a relay may hold decisions from before. A request with no
   `level` tag is not judged, because other panels use `promote` with their own meaning. `approve` is always recorded.
 - **The panel.** With a missing or unknown level the card offers **Reject** alone and says why. It offered **Promote**.

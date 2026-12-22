@@ -165,8 +165,9 @@ one a century away is admitted too.
 
 ## Amendment 1.1 (2026-12-22): a verb opposite to the proposal is refused
 
-`manifest.json` gives the contract's `revision`. The text before this amendment is revision 1.0. The version stays 1: no
-event that applied a proposal before is refused now, and no producer known to this repository sends the ones that are.
+`manifest.json` gives the contract's `revision`. The text before this amendment is revision 1.0, and that is what the
+kit implements up to and including 1.0.0-beta.25. The version stays 1: no event that applied a proposal under
+revision 1.0 is refused now, and no producer known to this repository sends the ones that are.
 
 - **Changed:** a relay used to store a `promote` or `demote` whatever the proposal's level, and left it to the consumer to
   apply nothing. The case was then closed as `promoted` or `decided` though nothing changed, and the right decision was
