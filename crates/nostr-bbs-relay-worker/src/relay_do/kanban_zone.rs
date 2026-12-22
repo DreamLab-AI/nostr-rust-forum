@@ -254,6 +254,16 @@ pub(crate) fn is_quote_checked_on_write(event: &NostrEvent) -> bool {
     matches!(event.kind, KIND_AGENT_INTENT | KIND_ACTION_REQUEST) || is_calendar_event(event.kind)
 }
 
+/// Whether an author with `cohorts` may store an event of `kind` about a board in
+/// `zone`. An intent sends work off a board, so it takes write access; an
+/// approval request asks for a move, so read access is enough. A calendar event
+/// has its own write gate.
+fn may_quote(kind: u64, zone: &str, cohorts: &[String], zones: &ZoneConfig) -> bool {
+    is_calendar_event(kind)
+        || zones.cohorts_can_write(zone, cohorts)
+        || (kind == KIND_ACTION_REQUEST && zones.can_read(zone, cohorts, false))
+}
+
 impl NostrRelayDO {
     /// [`write_zone`] of an incoming kanban event, its board read from storage.
     pub(crate) async fn kanban_write_zone(
@@ -293,8 +303,7 @@ impl NostrRelayDO {
     }
 
     /// Why `event` is refused for the zone of a card it quotes, or `None`.
-    /// Beyond its tag: an intent sends work off a board, so its author needs
-    /// write access there; a request asks for a move, so read access is enough.
+    /// Beyond its tag, its author must have the access [`may_quote`] asks for.
     pub(crate) async fn kanban_quote_refusal(
         &self,
         event: &NostrEvent,
@@ -316,14 +325,12 @@ impl NostrRelayDO {
             return Some(reason);
         }
         let zone = read_zone_tag(event)?;
-        if is_admin || is_calendar_event(event.kind) {
+        if is_admin {
             return None;
         }
         let (cohorts, _) = self.cached_viewer_cohorts(principal).await;
         let zones = ZoneConfig::load(&self.env);
-        let allowed = zones.cohorts_can_write(zone, &cohorts)
-            || (event.kind != KIND_AGENT_INTENT && zones.can_read(zone, &cohorts, false));
-        (!allowed).then_some("blocked: zone access denied")
+        (!may_quote(event.kind, zone, &cohorts, &zones)).then_some("blocked: zone access denied")
     }
 
     /// [`Self::quoted_board`], remembered for a few seconds, so a page of cards
@@ -953,6 +960,45 @@ mod tests {
             .collect();
         let family = || "family".to_string();
         assert_eq!(rows, [(31402, family(), 1, 1), (38000, family(), 2, 1)]);
+    }
+
+    #[test]
+    fn an_intent_takes_write_access_and_a_request_read_access() {
+        let zones = ZoneConfig::from_json(
+            r#"[{"id":"family","visibility":"locked","required_cohorts":["family"],
+                 "write_cohorts":["editors"]}]"#,
+        );
+        let may = |kind, cohort: &str| may_quote(kind, "family", &[cohort.to_string()], &zones);
+        assert!(may(KIND_AGENT_INTENT, "editors"));
+        assert!(!may(KIND_AGENT_INTENT, "family"));
+        assert!(may(31402, "family"));
+        for kind in [KIND_AGENT_INTENT, 31402] {
+            assert!(!may(kind, "friends"), "{kind}");
+        }
+        assert!(may(31923, "friends"));
+    }
+
+    #[test]
+    fn an_event_that_names_too_many_boards_is_not_looked_up() {
+        let src = include_str!("kanban_zone.rs");
+        for (asks, answer) in [
+            (
+                "fn kanban_quote_readers(",
+                "return Some(Readers::AuthorOnly)",
+            ),
+            (
+                "fn kanban_quote_refusal(",
+                "return Some(QUOTE_ZONE_REFUSAL)",
+            ),
+        ] {
+            let body = &src[src.find(asks).unwrap()..];
+            let bound = body.find("if named.len() > MAX_QUOTED {").unwrap();
+            let lookup = body.find("Vec::with_capacity").unwrap();
+            assert!(
+                bound < lookup && body[bound..lookup].contains(answer),
+                "{asks}"
+            );
+        }
     }
 
     #[test]
