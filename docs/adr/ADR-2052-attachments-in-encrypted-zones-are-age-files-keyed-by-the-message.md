@@ -7,7 +7,7 @@ implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: 66c4e0a2 (branch feat/encrypted-attachments-2026-12-22, built on feat/uploads-client-2026-12-21 b77b4c6b)
+verified_commit: 5cbe4ba0 (branch feat/encrypted-attachments-2026-12-22, built on feat/uploads-client-2026-12-21 d3a8b5e5)
 owner: jjohare
 review_trigger: the owner ratifying or reversing this record; a change to how zone messages are encrypted (ADR-2016, ADR-2028); the pod worker being given a way to refuse unencrypted files in an encrypted zone; an age format v2
 repo: nostr-rust-forum
