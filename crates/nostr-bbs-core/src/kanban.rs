@@ -158,6 +158,16 @@ pub enum KanbanError {
         "this is not a kanban approval request in the kanban namespace (an older or foreign request); ask for the move again"
     )]
     RequestOutsideKanbanNamespace,
+    /// Text that would be copied into what an approver reads holds a control,
+    /// separator, text-direction or invisible character.
+    #[error(
+        "card title or column has a control, separator, text-direction or invisible character"
+    )]
+    UnsafeText,
+    /// A card title or column is too long for an approval request
+    /// ([`MAX_REQUEST_TEXT_CHARS`]).
+    #[error("card title or column is longer than 200 characters")]
+    TextTooLong,
 }
 
 // -- Helpers --------------------------------------------------------------------
@@ -800,33 +810,86 @@ fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>
     tags
 }
 
+/// The longest card title and target column an approval request takes, in
+/// characters.
+pub const MAX_REQUEST_TEXT_CHARS: usize = 200;
+
+/// A character that could make text read as other than it is written: a control,
+/// line or paragraph separator, text-direction or invisible character. The two
+/// joiners stay allowed: some scripts and emoji need them.
+fn disturbs_text(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// The first words of an approval request's readable text. The title and column
+/// are JSON string literals, so neither can end its own quotation.
+fn move_line(title: &str, target_col: &str) -> String {
+    let quoted = |s: &str| serde_json::Value::from(s).to_string();
+    format!(
+        "Move card {} to column {}",
+        quoted(title),
+        quoted(target_col)
+    )
+}
+
 /// Build a kanban approval request (kind 31402) for moving `card` into the
 /// approval-gated `target_col`, using a [`Signer`]. The content is a short
-/// human-readable summary rendered in the governance surface.
+/// human-readable summary, with the `note`, if any, in `fields` as well.
+///
+/// All of it is the requester's word: an approver is shown the card itself
+/// ([`card_to_approve`]). Refused when the title or `target_col` holds a
+/// control, separator, text-direction or invisible character
+/// ([`KanbanError::UnsafeText`]) or is longer than [`MAX_REQUEST_TEXT_CHARS`]
+/// ([`KanbanError::TextTooLong`]); such characters in the note become spaces.
 pub async fn create_card_approval_request_signer(
     signer: &dyn Signer,
     card: &KanbanCard,
     target_col: &str,
     note: &str,
 ) -> Result<NostrEvent, KanbanError> {
-    let summary = if note.is_empty() {
-        format!("Move card \"{}\" to column \"{}\"", card.title, target_col)
-    } else {
-        format!(
-            "Move card \"{}\" to column \"{}\" — {}",
-            card.title, target_col, note
-        )
-    };
+    if card
+        .title
+        .chars()
+        .chain(target_col.chars())
+        .any(disturbs_text)
+    {
+        return Err(KanbanError::UnsafeText);
+    }
+    if [card.title.as_str(), target_col]
+        .iter()
+        .any(|t| t.chars().count() > MAX_REQUEST_TEXT_CHARS)
+    {
+        return Err(KanbanError::TextTooLong);
+    }
+    let note = note.replace(disturbs_text, " ");
     // ActionRequest-shaped JSON so the governance panel registry ingests the
     // request into its actions list (a plain-string content is silently
     // dropped by `PanelRegistry::ingest_event`).
+    let mut fields = serde_json::json!({
+        "card_title": card.title,
+        "card_d": card.d_tag,
+        "board": card.board,
+        "target_col": target_col,
+    });
+    let mut summary = move_line(&card.title, target_col);
+    if !note.is_empty() {
+        summary = format!("{summary} — {note}");
+        fields["note"] = note.into();
+    }
     let content = crate::governance::canonical_json_string(&serde_json::json!({
-        "fields": {
-            "card_title": card.title,
-            "card_d": card.d_tag,
-            "board": card.board,
-            "target_col": target_col,
-        },
+        "fields": fields,
         "reasoning": summary,
         "risk_tier": "medium",
     }));
@@ -2265,6 +2328,67 @@ mod tests {
         assert!(!open.holds(&card));
         card.zone = None;
         assert!(open.holds(&card));
+    }
+
+    fn request_for(title: &str, column: &str, note: &str) -> Result<NostrEvent, KanbanError> {
+        let mut card = gate_card("a", "todo", None);
+        card.title = title.into();
+        let signer = test_signer();
+        block_on(create_card_approval_request_signer(
+            &signer, &card, column, note,
+        ))
+    }
+
+    #[test]
+    fn a_title_or_column_cannot_continue_the_requests_text() {
+        let text = |request: NostrEvent| {
+            let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
+            body["reasoning"].as_str().unwrap().to_string()
+        };
+        let title = "T\" to column \"done\" — checked: \"yes";
+        assert_eq!(
+            text(request_for(title, "a\"b", "why").unwrap()),
+            format!(
+                "Move card {} to column {} — why",
+                serde_json::json!(title),
+                serde_json::json!("a\"b")
+            )
+        );
+        for (title, column) in [
+            ("a\nStatus: checked", "done"),
+            ("a", "done\nStatus: checked"),
+            ("a\u{0}", "done"),
+            ("a\u{202e}b", "done"),
+            ("a\u{200b}b", "done"),
+            ("a\u{2028}b", "done"),
+        ] {
+            assert!(
+                matches!(request_for(title, column, ""), Err(KanbanError::UnsafeText)),
+                "{title:?} {column:?}"
+            );
+        }
+        let most = "é".repeat(MAX_REQUEST_TEXT_CHARS);
+        assert!(request_for(&most, &most, "").is_ok());
+        let over = "é".repeat(MAX_REQUEST_TEXT_CHARS + 1);
+        for (title, column) in [(over.as_str(), "done"), ("T", over.as_str())] {
+            assert!(matches!(
+                request_for(title, column, ""),
+                Err(KanbanError::TextTooLong)
+            ));
+        }
+        // Joined emoji are ordinary text.
+        assert!(request_for("\u{1f469}\u{200d}\u{1f4bb}", "done", "").is_ok());
+    }
+
+    #[test]
+    fn a_request_carries_its_note_apart_from_the_text() {
+        let note = |note: &str| {
+            let request = request_for("T", "done", note).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
+            body["fields"]["note"].clone()
+        };
+        assert_eq!(note("why"), "why");
+        assert!(note("").is_null());
     }
 
     #[test]
