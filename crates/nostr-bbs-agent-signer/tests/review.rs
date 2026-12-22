@@ -707,3 +707,68 @@ fn a_permission_that_ends_while_a_request_waits_stops_it() {
     let answer = peer.read(&answers[0], NOW + 60);
     assert_eq!(refused(Some(answer)), "client_expired");
 }
+
+// Safeguards a removal showed to have no test.
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).expect("metadata");
+    meta.permissions().mode() & 0o777
+}
+
+#[test]
+fn an_approval_file_is_private_and_leaves_nothing_beside_it() {
+    // What most systems start with; a stricter one would hide a mistake.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    let rig = Rig::new("", "");
+    let (_engine, _peer, id) = one_waiting(&rig);
+    let dir = rig.state().join("pending");
+    let names = || {
+        let entries = std::fs::read_dir(&dir).expect("dir");
+        let name = |e: std::io::Result<std::fs::DirEntry>| {
+            e.expect("entry").file_name().into_string().expect("utf-8")
+        };
+        let mut names: Vec<_> = entries.map(name).collect();
+        names.sort();
+        names
+    };
+    let wanted = [format!("{id}.approve"), format!("{id}.json")];
+    approve(&rig, &id, NOW);
+    assert_eq!(names(), wanted);
+    let file = dir.join(&wanted[0]);
+    assert_eq!(mode(&file), 0o600);
+    assert!(files::create_private(&file, "again").is_err());
+    assert_eq!(names(), wanted, "nor after a failure");
+}
+
+#[test]
+fn an_approval_others_can_read_or_change_is_not_honoured() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new("", "");
+    let (mut engine, _peer, id) = one_waiting(&rig);
+    let file = rig.state().join(format!("pending/{id}.approve"));
+    for bits in [0o644, 0o602, 0o666] {
+        approve(&rig, &id, NOW);
+        let open = std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(&file, open).expect("chmod");
+        assert!(engine.poll(NOW).is_empty(), "{bits:o}");
+        assert_eq!(last_verdict(&rig), Verdict::Lapsed);
+    }
+    approve(&rig, &id, NOW);
+    assert_eq!(engine.poll(NOW).len(), 1);
+}
+
+#[test]
+fn a_policy_cannot_allow_longer_tag_values_than_the_ceiling() {
+    let load = |bytes: u32| {
+        let agent = "aa".repeat(32);
+        nostr_bbs_agent_signer::policy::Policy::parse(&format!(
+            "version = 1\nagent_pubkey = \"{agent}\"\n\
+             transport_relays = [\"ws://127.0.0.1:1\"]\nextra_kinds = [31402]\n\
+             [limits]\nmax_tag_value_bytes = {bytes}\n"
+        ))
+    };
+    load(1_024).expect("the ceiling itself");
+    let why = load(1_025).expect_err("over it").to_string();
+    assert!(why.contains("max_tag_value_bytes"), "{why}");
+}

@@ -72,6 +72,11 @@ impl Relay {
         panic!("too few subscriptions");
     }
 
+    /// How many subscriptions were opened so far.
+    pub fn subscriptions(&self) -> usize {
+        *self.shared.subscribers.lock().expect("lock")
+    }
+
     /// How many events with this id were stored.
     pub fn stored(&self, id: &str) -> usize {
         let events = self.shared.events.lock().expect("lock");

@@ -343,3 +343,27 @@ async fn a_wss_address_is_reached_over_tls() {
     assert_eq!(hello, 0x16, "a TLS handshake record, not plain HTTP");
     opening.abort();
 }
+
+/// The signer hangs up on a relay that sends a frame over its limit, and comes
+/// back. It does not hold the frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_over_the_limit_ends_the_connection() {
+    let relay = Relay::run(0, false).await;
+    let rig = Rig::on(&relay.url, "", "");
+    let running = Running::start(&rig);
+    relay.subscribers(1).await;
+    let mut wire = Wire::connect(&relay.url).await;
+    let event = |bytes: usize| {
+        serde_json::json!(["EVENT", {
+            "id": "00".repeat(32), "pubkey": "00".repeat(32), "sig": "00".repeat(64),
+            "kind": 24133, "created_at": now_secs(), "content": "x".repeat(bytes),
+            "tags": [["p", rig.transport.clone()]],
+        }])
+    };
+    wire.send(&event(400 * 1024).to_string()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(relay.subscriptions(), 1, "under the limit");
+    wire.send(&event(600 * 1024).to_string()).await;
+    relay.subscribers(2).await;
+    running.stop().await;
+}
