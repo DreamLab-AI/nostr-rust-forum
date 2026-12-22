@@ -23,7 +23,8 @@
 //!    equals the manifest's `zone_pk` (never by `lookup(zone, epoch)`;
 //!    pending keys skipped) and hand only `okm` to the search worker.
 //!
-//! Loading starts at sign-in ([`autoload`]), a few shards at a time, and each
+//! Loading starts at sign-in ([`autoload`]), or at the first search in a
+//! session that signs with a NIP-07 extension, a few shards at a time, and each
 //! shard is searchable as soon as it is in the worker: [`readiness`] says how
 //! far it is ([`Readiness`]), and a search UI re-runs its query as it moves
 //! and does not say "no results" while it is loading. The worker lives as long
@@ -73,7 +74,7 @@ pub mod cache;
 pub mod state;
 
 use state::{aggregate, ZoneLoad};
-pub use state::{Readiness, Unavailable};
+pub use state::{preparing_notice, Readiness, Unavailable};
 
 /// IndexedDB database for sealed objects and the model (deleted by [`wipe`]).
 const DB_NAME: &str = "nostr-bbs-sealed-search";
@@ -1263,9 +1264,11 @@ async fn prune(gen: u64) -> Result<(), String> {
 /// short delay so the page paints first, loads every sealed zone they hold
 /// a key for ([`load_all`]): from this device's cache when it has the
 /// objects, else from the pod. Publishes [`readiness`] throughout, including
-/// before a load can start. When the browser asks to save data, the load
-/// waits for the first search instead. Runs again for another identity, or
-/// when a key for another sealed zone arrives.
+/// before a load can start. The load waits for the first search ([`start`])
+/// instead when the session signs with a NIP-07 extension, since each index
+/// read is then a signature request the member may have to approve, or when
+/// the browser asks to save data. Runs again for another identity, or when a
+/// key for another sealed zone arrives.
 pub fn autoload() {
     let Some(store) = crate::zone_crypto::store::try_use_zone_key_store() else {
         return;
@@ -1273,7 +1276,6 @@ pub fn autoload() {
     let Some(auth) = use_context::<crate::auth::AuthStore>() else {
         return;
     };
-    let relay_authed = use_context::<RelayConnection>().map(|r| r.authenticated());
     Effect::new(move |_| {
         let Some((authed, pubkey)) = auth
             .state
@@ -1287,7 +1289,7 @@ pub fn autoload() {
         let held = if keys_ready {
             zones
                 .iter()
-                .filter(|z| !store.all_for_zone(z).is_empty())
+                .filter(|z| store.latest_tracked(z).is_some())
                 .count()
         } else {
             0
@@ -1303,25 +1305,14 @@ pub fn autoload() {
         if AUTOLOADED.with(|a| a.borrow().as_deref() == Some(sig.as_str())) {
             return;
         }
-        // Every index read is signed. An extension may take these one at a
-        // time, or show an approval for each: the relay sign-in, which the
-        // page itself needs, goes first.
-        let extension = auth.state.with_untracked(|s| s.is_nip07);
-        if state::waits_for_sign_in(extension, relay_authed.map(|s| s.get())) {
-            if ZONES.with(|m| m.borrow().is_empty()) {
-                publish(Readiness::Loading {
-                    loaded: 0,
-                    total: 0,
-                });
-            }
-            return;
-        }
         let Some(signer) = auth.get_signer() else {
             return;
         };
         AUTOLOADED.with(|a| *a.borrow_mut() = Some(sig));
-        if save_data() {
-            debug("the browser asks to save data: the index loads at the first search");
+        let extension = auth.state.with_untracked(|s| s.is_nip07);
+        let searched = ZONES.with(|m| !m.borrow().is_empty());
+        if state::waits_for_first_search(extension, save_data(), searched) {
+            debug("the index loads at the first search");
             publish(Readiness::Idle);
             return;
         }
@@ -1338,8 +1329,8 @@ pub fn autoload() {
     });
 }
 
-/// Start [`load_all`] in the background (a search UI opening, say, when
-/// [`autoload`] waited because the browser asks to save data). Zones loading
+/// Start [`load_all`] in the background (the first search, say, when
+/// [`autoload`] left the load to it). Zones loading
 /// already are joined, not loaded twice; loaded ones return at once.
 pub fn start(store: ZoneKeyStore, signer: Rc<dyn nostr_bbs_core::signer::Signer>) {
     wasm_bindgen_futures::spawn_local(async move {

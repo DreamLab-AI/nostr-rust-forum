@@ -22,6 +22,7 @@ use web_sys::WebSocket;
 pub mod info;
 mod receipt;
 pub mod sign_in;
+pub mod sign_in_line;
 mod verified;
 use receipt::{
     classify_auth_ok, explain_write_refusal, logical_id, release_held_writes, req_watch_delay,

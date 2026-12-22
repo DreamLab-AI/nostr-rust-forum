@@ -33,6 +33,7 @@ use nostr_bbs_client_core::wallet::provide_wallet;
 use nostr_bbs_client_core::zone_crypto;
 use nostr_bbs_core::NostrEvent;
 
+use crate::components::SignInNotice;
 use crate::config::BbsConfig;
 use crate::prefs::{provide_bbs_prefs, BbsPrefs};
 use crate::pwa;
@@ -122,7 +123,8 @@ pub fn App() -> impl IntoView {
     nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     nostr_bbs_client_core::stores::subs_panel::provide_subs_panel();
-    // Encrypted-zone search loads at sign-in, not at the first search.
+    // Encrypted-zone search loads at sign-in, or at the first search in a
+    // session that signs with an extension.
     nostr_bbs_client_core::utils::sealed_search::autoload();
     provide_reaction_store();
     provide_dm_store();
@@ -359,6 +361,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class=root_class>
             <TuiShell>
+                <SignInNotice />
                 {move || match screen.get() {
                     Route::Landing => view! { <LandingView/> }.into_any(),
                     Route::Zones => view! { <ZonesView/> }.into_any(),

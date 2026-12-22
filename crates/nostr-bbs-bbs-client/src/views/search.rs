@@ -56,6 +56,8 @@ pub fn SearchOverlay() -> impl IntoView {
     // time; a change meanwhile runs once more when it ends, and only the
     // newest query writes the list.
     let readiness = Memo::new(move |_| sealed_search::readiness());
+    let auth = nostr_bbs_client_core::auth::use_auth();
+    let extension = Memo::new(move |_| auth.get().is_nip07);
     let run = SealedRun {
         open: palette.open,
         query,
@@ -65,12 +67,16 @@ pub fn SearchOverlay() -> impl IntoView {
         generation: StoredValue::new(0u64),
         busy: StoredValue::new(false),
         again: StoredValue::new(false),
+        asked: StoredValue::new(false),
     };
     Effect::new(move |_| {
         let open = palette.open.get();
         let q = query.get().trim().to_string();
         let _ = readiness.get();
         run.generation.update_value(|g| *g += 1);
+        if !open {
+            run.asked.set_value(false);
+        }
         if !open || q.len() < 2 {
             sealed_hits.set(Vec::new());
         } else if run.busy.get_value() {
@@ -204,13 +210,13 @@ pub fn SearchOverlay() -> impl IntoView {
                             hits.extend(sealed_hits.get());
                             let state = readiness.get();
                             if hits.is_empty() {
-                                let label = empty_label(&state, searching_sealed.get());
+                                let label = empty_label(&state, searching_sealed.get(), extension.get());
                                 return view! {
                                     <p class="tui-muted" style="padding:1rem;text-align:center" role="status">{label}</p>
                                 }.into_any();
                             }
                             view! {
-                                {state.notice().map(|n| view! {
+                                {state.notice_for(extension.get()).or_else(|| state.failure().map(str::to_string)).map(|n| view! {
                                     <p class="tui-muted" style="padding:0.25rem 0.5rem;font-size:0.8rem" role="status">{n}</p>
                                 })}
                                 <div class="tui-stack">
@@ -266,6 +272,8 @@ struct SealedRun {
     generation: StoredValue<u64>,
     busy: StoredValue<bool>,
     again: StoredValue<bool>,
+    /// This opening of the palette has asked for the index.
+    asked: StoredValue<bool>,
 }
 
 impl SealedRun {
@@ -283,8 +291,9 @@ impl SealedRun {
         let (Some(relay), Some(zk)) = (relay_opt, zk_opt) else {
             return;
         };
-        // Nothing started yet (the browser asked to save data): start now.
-        if self.readiness.get_untracked() == sealed_search::Readiness::Idle {
+        // The first search starts a load that did not start at sign-in.
+        if asks_for_index(&self.readiness.get_untracked(), self.asked.get_value()) {
+            self.asked.set_value(true);
             if let Some(signer) = nostr_bbs_client_core::auth::use_auth().get_signer() {
                 sealed_search::start(zk, signer);
             }
@@ -317,10 +326,21 @@ impl SealedRun {
     }
 }
 
+/// Whether a search must start the index load itself: nothing has started yet
+/// (an extension session, or the browser asked to save data), or the last
+/// load failed and this opening of the palette has not asked again.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn asks_for_index(state: &sealed_search::Readiness, asked: bool) -> bool {
+    *state == sealed_search::Readiness::Idle || (state.failure().is_some() && !asked)
+}
+
 /// What the palette says when nothing matched: never "no matching" while the
 /// encrypted index is still loading, since its matches may not be in yet.
-fn empty_label(state: &sealed_search::Readiness, searching: bool) -> String {
-    if let Some(n) = state.notice() {
+fn empty_label(state: &sealed_search::Readiness, searching: bool, extension: bool) -> String {
+    if let Some(n) = state
+        .notice_for(extension)
+        .or_else(|| state.failure().map(str::to_string))
+    {
         n
     } else if searching {
         "Searching sealed zones…".into()
@@ -362,20 +382,35 @@ mod tests {
     use sealed_search::{Readiness, Unavailable};
 
     #[test]
+    fn a_failed_index_is_asked_for_once_per_opening_and_says_so() {
+        let failed = Readiness::Unavailable(Unavailable::Failed("refused".into()));
+        assert!(asks_for_index(&Readiness::Idle, false));
+        assert!(asks_for_index(&failed, false));
+        assert!(!asks_for_index(&failed, true), "not on every keystroke");
+        assert!(!asks_for_index(&Readiness::Ready, false));
+        assert!(empty_label(&failed, false, true).contains("could not be searched"));
+        let preparing = Readiness::Loading {
+            loaded: 0,
+            total: 0,
+        };
+        assert!(empty_label(&preparing, true, true).starts_with("Preparing search"));
+    }
+
+    #[test]
     fn no_matching_is_never_said_while_the_encrypted_index_loads() {
         let loading = Readiness::Loading {
             loaded: 3,
             total: 8,
         };
-        assert!(empty_label(&loading, false).contains("3 of 8"));
-        assert!(empty_label(&loading, true).contains("still loading"));
+        assert!(empty_label(&loading, false, false).contains("3 of 8"));
+        assert!(empty_label(&loading, true, false).contains("still loading"));
         let waiting_for_keys = Readiness::Loading {
             loaded: 0,
             total: 0,
         };
-        assert!(empty_label(&waiting_for_keys, false).contains("still loading"));
+        assert!(empty_label(&waiting_for_keys, false, false).contains("still loading"));
         assert_eq!(
-            empty_label(&Readiness::Ready, true),
+            empty_label(&Readiness::Ready, true, false),
             "Searching sealed zones…"
         );
         for settled in [
@@ -384,7 +419,7 @@ mod tests {
             Readiness::Unavailable(Unavailable::NoKeys),
         ] {
             assert_eq!(
-                empty_label(&settled, false),
+                empty_label(&settled, false, false),
                 "No matching boards, members, or posts."
             );
         }

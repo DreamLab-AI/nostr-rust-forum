@@ -78,14 +78,32 @@ impl Readiness {
     /// The line a search UI shows while results are or may be partial, if any.
     pub fn notice(&self) -> Option<String> {
         match self {
-            Self::Loading { total: 0, .. } => {
-                Some("Encrypted zones are still loading; results will appear here.".into())
-            }
+            Self::Loading { total: 0, .. } => Some(preparing_notice(false).into()),
             Self::Loading { loaded, total } => Some(format!(
                 "Encrypted zones are still loading ({loaded} of {total} parts); results so far may be incomplete."
             )),
             _ => None,
         }
+    }
+
+    /// [`notice`](Self::notice) for a session that signs with a NIP-07
+    /// `extension` or not: while the manifests are being read, an extension
+    /// may be asking the member to approve it.
+    pub fn notice_for(&self, extension: bool) -> Option<String> {
+        match self {
+            Self::Loading { total: 0, .. } => Some(preparing_notice(extension).into()),
+            other => other.notice(),
+        }
+    }
+
+    /// The line that says the encrypted zones could not be searched, when
+    /// loading failed. A search UI says this instead of "no results";
+    /// searching again after reopening the search retries. The cause is
+    /// technical and is on the console.
+    pub fn failure(&self) -> Option<&'static str> {
+        matches!(self, Self::Unavailable(Unavailable::Failed(_))).then_some(
+            "Encrypted zones could not be searched, so results may be missing. If you sign with an extension, check it, then close the search and search again.",
+        )
     }
 }
 
@@ -151,11 +169,23 @@ pub fn aggregate<'a>(zones: impl IntoIterator<Item = &'a ZoneLoad>) -> Readiness
     }
 }
 
-/// Whether the load at sign-in holds back until the relay has signed the
-/// member in. `extension`: the session signs with a NIP-07 extension;
-/// `relay_authed`: `None` when there is no relay connection to wait for.
-pub fn waits_for_sign_in(extension: bool, relay_authed: Option<bool>) -> bool {
-    extension && relay_authed == Some(false)
+/// Whether the indexes wait for the member's first search instead of loading
+/// at sign-in. `extension`: the session signs with a NIP-07 extension, where
+/// every index read costs a signature request the member may have to approve;
+/// `save_data`: the browser asks to save data. `searched`: a load has already
+/// been asked for in this session, so a newly held zone key is followed up.
+pub fn waits_for_first_search(extension: bool, save_data: bool, searched: bool) -> bool {
+    (extension || save_data) && !searched
+}
+
+/// What a search UI says from the moment a search asks for the indexes until
+/// the first of them is read. `extension` as in [`waits_for_first_search`].
+pub fn preparing_notice(extension: bool) -> &'static str {
+    if extension {
+        "Preparing search of encrypted zones. Your signing extension may ask you to approve it; results will appear here."
+    } else {
+        "Encrypted zones are still loading; results will appear here."
+    }
 }
 
 /// The state while no load can start, or `None` when one should start.
@@ -192,11 +222,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_extension_signs_the_relay_sign_in_before_any_index_read() {
-        assert!(waits_for_sign_in(true, Some(false)));
-        assert!(!waits_for_sign_in(true, Some(true)));
-        assert!(!waits_for_sign_in(false, Some(false)), "a held key is free");
-        assert!(!waits_for_sign_in(true, None));
+    fn an_extension_is_not_asked_for_an_index_before_the_first_search() {
+        assert!(waits_for_first_search(true, false, false));
+        assert!(!waits_for_first_search(true, false, true), "a search asked");
+        assert!(
+            !waits_for_first_search(false, false, false),
+            "a held key signs without asking: ready before the first search"
+        );
+        assert!(waits_for_first_search(false, true, false), "save data");
+    }
+
+    #[test]
+    fn the_first_search_says_it_is_preparing_and_what_it_waits_for() {
+        let r = Readiness::Loading {
+            loaded: 0,
+            total: 0,
+        };
+        let line = r.notice_for(true).unwrap();
+        assert!(line.starts_with("Preparing search"), "{line}");
+        assert!(line.contains("extension"), "{line}");
+        assert_eq!(r.notice_for(false), r.notice());
+        let part = Readiness::Loading {
+            loaded: 2,
+            total: 8,
+        };
+        assert_eq!(part.notice_for(true), part.notice());
+    }
+
+    #[test]
+    fn a_failed_load_is_told_apart_from_finding_nothing() {
+        let failed = Readiness::Unavailable(Unavailable::Failed("JsValue(Error)".into()));
+        let line = failed.failure().unwrap();
+        assert!(line.contains("could not be searched"));
+        assert!(!line.contains("JsValue"), "the cause is for the console");
+        for r in [
+            Readiness::Idle,
+            Readiness::Ready,
+            Readiness::Unavailable(Unavailable::NoKeys),
+            Readiness::Unavailable(Unavailable::NoIndex),
+        ] {
+            assert_eq!(r.failure(), None, "{r:?}");
+        }
     }
 
     fn loading(loaded: u32, total: u32) -> ZoneLoad {

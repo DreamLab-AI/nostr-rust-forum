@@ -16,7 +16,7 @@
 
 use crate::components::copy_key::KeyGlyph;
 use crate::relay::{Filter, RelayConnection};
-use crate::utils::sealed_search::IndexState;
+use crate::utils::sealed_search::{preparing_notice, readiness, IndexState};
 use gloo::events::EventListener;
 use gloo::storage::{LocalStorage, Storage};
 use leptos::prelude::*;
@@ -229,6 +229,13 @@ fn searches_messages(tab: &Tab) -> bool {
 /// Whether to tell the member that encrypted zones were not searched yet.
 fn sealed_notice(state: IndexState, tab: &Tab, query: &str) -> bool {
     state == IndexState::Loading && searches_messages(tab) && !query.trim().is_empty()
+}
+
+/// Whether the open panel should load the encrypted index now: on opening, or
+/// for an `extension` session, where each index read is a signature request,
+/// once the member has `searched` messages.
+fn loads_index(open: bool, extension: bool, searched: bool) -> bool {
+    open && (!extension || searched)
 }
 
 /// Whether the index load that moved `prev` to `next` should re-run the
@@ -456,6 +463,9 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     let auth = crate::auth::use_auth();
     let sealed = RwSignal::new(IndexState::Idle);
     let sealed_in_flight = StoredValue::new(false);
+    // Whether messages were searched since the panel opened.
+    let searched = RwSignal::new(false);
+    let extension = Memo::new(move |_| auth.get().is_nip07);
     let navigate = StoredValue::new(use_navigate());
 
     // Cmd/Ctrl+K global listener
@@ -488,6 +498,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
             results.set(Vec::new());
             sel.set(0);
             search_error.set(None);
+            searched.set(false);
         }
     });
 
@@ -554,6 +565,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
             loading.set(false);
             return;
         }
+        searched.set(true);
         loading.set(true);
         let relay = relay_handle.with_value(|r| r.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -672,13 +684,17 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         trigger();
     };
 
-    // Sealed per-zone search (encrypted zones): on open, load each sealed
-    // zone's verified index into the search worker. Nothing is sent to a
-    // search server; the query is embedded in the worker, on this device.
+    // Sealed per-zone search (encrypted zones): on open (at the first search
+    // with a signing extension), load each sealed zone's verified index into
+    // the search worker. Nothing is sent to a search server; the query is
+    // embedded in the worker, on this device. A Memo, so the load is asked
+    // for once per opening, not once per keystroke.
     // Tracks the key store's readiness too, so a panel opened before the
     // member's keys are read starts the load once they are.
+    let wants_index =
+        Memo::new(move |_| loads_index(is_open.get(), extension.get(), searched.get()));
     Effect::new(move |_| {
-        if !is_open.get() {
+        if !wants_index.get() {
             return;
         }
         let (Some(store), Some(signer)) = (zone_store, auth.get_signer()) else {
@@ -820,9 +836,17 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                         <Show when=move || sealed_notice(sealed.get(), &tab.get(), &query.get())>
                             <div class="mx-1 mt-2 flex items-center gap-2 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 text-xs text-amber-300" role="status" aria-live="polite">
                                 <span class="animate-pulse w-1.5 h-1.5 rounded-full bg-amber-400 flex-shrink-0"></span>
-                                "Encrypted zones are still loading; results will appear here"
+                                {move || preparing_notice(extension.get())}
                             </div>
                         </Show>
+                        {move || {
+                            (sealed.get() == IndexState::Idle && searched.get() && searches_messages(&tab.get()))
+                                .then(|| readiness().failure())
+                                .flatten()
+                                .map(|why| view! {
+                                    <div class="mx-1 mt-2 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-xs text-red-300" role="alert">{why}</div>
+                                })
+                        }}
                         <Show when=move || loading.get()>
                             <div class="flex items-center justify-center py-8"><div class="animate-spin w-6 h-6 border-2 border-amber-400 border-t-transparent rounded-full"></div></div>
                         </Show>
@@ -1086,6 +1110,14 @@ mod tests {
         assert!(!sealed_notice(l, &Tab::All, "  "), "no query yet");
         assert!(!sealed_notice(IndexState::Idle, &Tab::All, "Glastonbury"));
         assert!(!sealed_notice(IndexState::Ready, &Tab::All, "Glastonbury"));
+    }
+
+    #[test]
+    fn an_extension_session_loads_the_index_at_the_first_search() {
+        assert!(!loads_index(true, true, false), "opening asks for nothing");
+        assert!(loads_index(true, true, true));
+        assert!(loads_index(true, false, false), "a held key loads on open");
+        assert!(!loads_index(false, true, true), "panel closed");
     }
 
     #[test]

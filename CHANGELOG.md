@@ -8,15 +8,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 ## [Unreleased]
 
 - **A relay sign-in that is waiting for a signing extension says so, and can be asked for again**,
-  `nostr-bbs-client-core`, `nostr-bbs-forum-client`. No relay or schema change.
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`. No relay or schema change.
   - Until the relay accepts the NIP-42 sign-in it answers as it would a signed-out visitor. When a NIP-07 extension left
     the request unanswered (locked, or an approval window nobody had noticed), every members-only page ended in "did not
     finish loading. Check your connection". The forum now shows what it is waiting for after four seconds, with an "Ask
     again" button that signs the same challenge on the same socket, and the timed-out page gives the same reason. The page
     still fills in by itself when a late answer arrives (`relay::sign_in`, `RelayConnection::{sign_in, retry_sign_in}`).
-  - Behaviour change: for an extension session the encrypted-zone search indexes load once the relay sign-in has been
-    accepted, and the relay list (kind 10002) is signed after it for every session. The sign-in is no longer one of a
-    dozen requests the extension is handed at once.
+  - The BBS shows the same notice and button. A board whose topics never arrive stops at the same fifteen-second limit as
+    the forum, says why and offers "Try again", instead of reading "Loading topics…" for ever. The notice's logic is
+    shared (`relay::sign_in_line`).
+  - Behaviour change: in a session that signs with an extension the encrypted-zone search indexes load at the first
+    message search, not at sign-in, in both clients. Each index read is a signature request, two or more per zone. The
+    first search says it is preparing. Other sessions sign without asking, so they still load at sign-in and their first
+    search is ready. An index that fails to load is now reported as that, not as "no results".
+    A zone key that arrives during a session now makes its zone searchable without a reload.
+  - Behaviour change: the relay list (kind 10002) is signed after the relay sign-in, for every session.
   - The forum index says "Posts not loaded yet" until the relay has answered for a section, instead of "No posts yet";
     for a members-only section only an authenticated answer counts. A section's topic count is hidden until its list is
     known, instead of reading "0 topics".

@@ -516,8 +516,9 @@ pub fn App() -> impl IntoView {
     nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     crate::stores::subs_panel::provide_subs_panel();
-    // Encrypted-zone search loads at sign-in, not at the first search, and
-    // its worker lives as long as the page (in-app navigation keeps it).
+    // Encrypted-zone search loads at sign-in (at the first search in a session
+    // that signs with an extension), and its worker lives as long as the page
+    // (in-app navigation keeps it).
     crate::utils::sealed_search::autoload();
     #[cfg(feature = "alloc-stats")]
     crate::alloc_stats::install_store_stats(
