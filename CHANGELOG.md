@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.25] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. The library changes are additive;
+`-mesh` and `-rate-limit` are re-released without change, to keep one version across the four. Deploying the workers from
+this release applies relay migrations `0019` to `0021` through the relay's own schema pass, unless 1.0.0-beta.24 already
+did: read `docs/runbooks/applying-pending-relay-schema-changes.md` first.
+
 - **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
   `nostr-bbs-client-core`. No worker change.
   - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
