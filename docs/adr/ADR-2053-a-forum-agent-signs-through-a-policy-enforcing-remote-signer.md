@@ -62,8 +62,13 @@ connection secret, and it stops serving when a message is not valid JSON.
     lapses after 15 minutes, and one found at start is discarded. A denial wins, and is remembered for a day.
 12. **Text a person cannot see is refused**: control characters except line feed and tab always, and invisible, direction
     and private-use characters unless `allow_hidden_characters` is set. Whatever the program prints passes through one
-    escaping module, so nothing in a post, tag, name or relay message can draw on the approval screen.
+    escaping module, so nothing in a post, tag, name or relay message can send a terminal a control sequence.
     Characters are judged by a crate with fixed Unicode data, so the answer does not change with the compiler.
+    **Nor may it pass for the program's own lines, or scroll away.** Text stands behind a margin in rows of 76 columns at
+    most. A narrower terminal would break those rows again, so `approve`, and `pending` on a terminal, refuse to show
+    anything there or where the size is unknown. `approve` shows a page at a time, checks the size again for each page and
+    before it accepts the answer, and asks its question only after the last page. The number of rows stands before and
+    after the text. The program believes the size the terminal reports.
 13. **The operating system user is the boundary, and the program checks it.** It refuses to run as root, or if others can
     write the user's home, the policy, any state file or a directory above them. Links are refused.
 
@@ -79,7 +84,7 @@ Extending `stratum-signer` would have broken its central rule, that no method si
 | A drafting agent, or text that steers it, tries to take the key | It never has it: another process and another user, and no export |
 | It tries to post elsewhere, or as something other than a reply | Policy: kinds, sections, threads, tags |
 | It floods the forum or notifies everyone | Rate, size and mention limits, which survive a restart |
-| It hides text from the person approving | Decisions 11 and 12: refused by policy, and written out on the screen |
+| It hides text from the person approving | Decisions 11 and 12: refused by policy, and written out on the screen, behind a margin, page by page |
 | It changes a request after approval, or repeats a denied one | The approval names one event id; denials are kept |
 | Another user edits the policy, client list or queue | Owner, mode, link and directory checks before use |
 | A stranger or a relay sends, replays or alters requests | Client list, signatures, a 5-minute window, each message read once |

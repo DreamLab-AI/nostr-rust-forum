@@ -126,6 +126,16 @@ sudo -u agent-signer nostr-bbs-agent-signer deny --state /var/lib/agent-signer/s
 character that cannot be seen is written out, such as `\r` or `\u{202e}`; a real backslash is shown doubled. Type the first
 8 characters of the event id to approve. The id differs from the one in `pending` because approving dates the post.
 
+A request that does not fit the window comes in pages. Enter shows the next one, and anything else stops without approving.
+The question comes only after the last page. The number of rows stands before and after the text. If it is large for a
+short post, the post is mostly line breaks: read the first page with care, or deny it.
+
+Both commands need a window at least 76 columns wide, and `approve` 10 rows. In a narrower one, text from a post could look
+like a line of the program, so they refuse. They also refuse if the terminal gives no size, as some serial and container
+consoles do. Set the real size there, for example with `stty cols 80 rows 24`; a wrong one defeats the check.
+`pending` can also be piped or written to a file, in the same rows of at most 76 columns: read that in a window as wide.
+It does not stop between pages, so use `approve` for the reading that counts.
+
 - The signer must be running. If it is not, `approve` says so and approves nothing.
 - The signer acts within seconds. If it cannot, for example because of the rate limit, the approval lapses after 15 minutes
   (`approval_valid_secs`) and the request waits for you again. So does an approval found when the signer starts.
@@ -166,13 +176,13 @@ every post needs a signature, but it can go on reading what the relay shows the 
    ends. Messages addressed to the agent are still delivered to the open session, encrypted.
 2. To close the connection itself, deploy the relay worker with Cloudflare's `immediate`
    [code update strategy](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
-   That disconnects everybody, and people reconnect. An ordinary deploy may leave the session open: the relay's sockets
-   hibernate, and Cloudflare keeps those across an update. This was read in its documentation and not tried here. The
-   revoked client cannot sign in again, because that needs the signer.
+   By Cloudflare's [WebSocket page](https://developers.cloudflare.com/durable-objects/best-practices/websockets/), that
+   disconnects the sockets of a running object, and those of a hibernating one stay connected. The relay's sockets
+   hibernate when idle, so the session may survive any deploy. This was read and not tried here: check that the session
+   has gone. The revoked client cannot sign in again, because that needs the signer.
 3. Put the key back on the whitelist when the agent should post again.
 
- To stop everything, stop
-the signer: nothing can be signed while it is down. If the key itself may have leaked, revoke the agent's access on the
+To stop everything, stop the signer: nothing can be signed while it is down. If the key itself may have leaked, revoke the agent's access on the
 forum too, because whoever has the key does not need the signer.
 
 ## Common refusals

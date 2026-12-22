@@ -3,10 +3,11 @@
 
 mod common;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use common::terminal::{shown_id, Terminal, PROMPT};
 use common::{reply, support, topic, waiting, Rig};
 
 fn run(args: &[&str], input: &str) -> Output {
@@ -179,81 +180,6 @@ fn operator_listings_work_and_the_key_command_is_repeatable() {
     assert!(text(&log.stdout).contains("started"));
 }
 
-/// The program on a terminal of its own.
-struct Terminal {
-    screen: std::fs::File,
-    child: std::process::Child,
-    shown: String,
-}
-
-impl Terminal {
-    fn run(args: &[&str]) -> Self {
-        use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
-        let pty = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("pty");
-        grantpt(&pty).and_then(|()| unlockpt(&pty)).expect("pty");
-        let name = ptsname(&pty, Vec::new()).expect("name");
-        let name = name.to_str().expect("utf-8").to_owned();
-        let open = || {
-            let options = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&name);
-            Stdio::from(options.expect("terminal"))
-        };
-        let child = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"))
-            .args(args)
-            .stdin(open())
-            .stdout(open())
-            .stderr(open())
-            .spawn()
-            .expect("spawn");
-        Self {
-            screen: pty.into(),
-            child,
-            shown: String::new(),
-        }
-    }
-
-    /// Read until `text` is on the screen, or the program has gone.
-    fn until(&mut self, text: &str) -> &str {
-        let mut buffer = [0; 4096];
-        while !self.shown.contains(text) {
-            match self.screen.read(&mut buffer) {
-                Ok(n) if n > 0 => self.shown += &String::from_utf8_lossy(&buffer[..n]),
-                _ => break,
-            }
-        }
-        assert!(
-            self.shown.contains(text),
-            "{text:?} not in {:?}",
-            self.shown
-        );
-        &self.shown
-    }
-
-    fn type_line(&mut self, line: &str) {
-        self.screen
-            .write_all(format!("{line}\n").as_bytes())
-            .expect("type");
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        // After a failed assertion it would wait for a line nobody types.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-const PROMPT: &str = "characters of the event id: ";
-
-/// The event id on an approval screen.
-fn shown_id(screen: &str) -> String {
-    let id = screen.split("event id ").nth(1).expect("an id");
-    id.chars().take(64).collect()
-}
-
 #[test]
 fn what_is_approved_is_what_was_shown() {
     use nostr_bbs_agent_signer::server::now_secs;
@@ -354,7 +280,7 @@ fn a_running_signer_cannot_be_dumped() {
     args.extend(["--passphrase-file", p(&pass)]);
     let mut screen = Terminal::run(&args);
     screen.until("Signing for");
-    let process = format!("/proc/{}/environ", screen.child.id());
+    let process = format!("/proc/{}/environ", screen.pid());
     let owner = std::fs::metadata(process).expect("process").uid();
     let mine = std::fs::metadata("/proc/self/environ").expect("self").uid();
     assert_ne!(owner, mine);
@@ -403,7 +329,8 @@ fn a_long_tag_is_shown_whole_and_inside_its_margin() {
         for line in out.lines().skip(1) {
             assert!(line.chars().count() <= 79, "{line:?}");
             let own = line.is_empty() || line.starts_with("1 waiting");
-            assert!(own || line.starts_with("  "), "{line:?}");
+            let margin = line.starts_with("  ") || line.starts_with(" from | ");
+            assert!(own || margin, "{line:?}");
             joined += line.get(8..).unwrap_or_default();
         }
         assert!(joined.contains(&value), "every byte is shown: {out}");

@@ -580,36 +580,55 @@ fn show_audit(args: &Audit) -> Result<(), Error> {
     Ok(())
 }
 
-/// Show a request as it will be signed if it is dated `created_at`.
-fn show_waiting(state: &Path, item: &Waiting, created_at: u64) -> Result<(), Error> {
+/// A request laid out for the screen: who asks, then every tag and the whole
+/// text, with the number of rows before and after.
+fn request_rows(state: &Path, item: &Waiting) -> Result<Vec<String>, Error> {
     let name = clients::load(state)?
         .into_iter()
         .find(|c| c.pubkey == item.client)
         .map_or_else(|| "unknown".into(), |c| c.name);
-    show::say(&format!("Request {}", item.id));
-    show::say(&format!(
-        "  from {name}, kind {}, zone {}, queued at {}",
+    let mut text = Vec::new();
+    for tag in &item.draft.tags {
+        text.extend(show::tag(tag));
+    }
+    text.extend(show::content(&item.draft.content));
+    let count = text.len();
+    let mut rows = vec![format!("Request {}", show::escape(&item.id))];
+    rows.extend(show::from(&format!(
+        "{name}, kind {}, zone {}, queued at {}",
         item.draft.kind,
         item.zone.as_deref().unwrap_or("none"),
         item.queued_at
+    )));
+    rows.push(format!(
+        "  {count} rows follow. Read all of them, to the END."
     ));
-    for tag in &item.draft.tags {
-        show::say_tag(tag);
-    }
-    show::say_content(&item.draft.content);
+    rows.append(&mut text);
+    rows.push(format!(
+        "  END of the {count} rows. Read any you missed first."
+    ));
+    Ok(rows)
+}
+
+/// Rows of [`say_identity`].
+const IDENTITY_ROWS: usize = 2;
+
+/// The event a request becomes if it is dated `created_at`.
+fn say_identity(item: &Waiting, created_at: u64) {
     show::say(&format!(
         "  {} tags, dated {created_at}",
         item.draft.tags.len()
     ));
     show::say(&format!("  event id {}", item.event_id(created_at)));
-    Ok(())
 }
 
 fn pending(state: &Path) -> Result<(), Error> {
     check_operator(state)?;
+    show::check_columns()?;
     let items = approvals::list(state)?;
     for item in &items {
-        show_waiting(state, item, item.draft.created_at)?;
+        show::say_rows(&request_rows(state, item)?);
+        say_identity(item, item.draft.created_at);
         show::say("");
     }
     show::say(&format!(
@@ -641,6 +660,7 @@ const TYPED_ID_CHARS: usize = 8;
 
 fn approve(args: &Decide) -> Result<(), Error> {
     require_terminal("approve")?;
+    show::check_size()?;
     let state = &args.state.state;
     let item = find_waiting(state, &args.id)?;
     if !is_running(state)? {
@@ -648,19 +668,25 @@ fn approve(args: &Decide) -> Result<(), Error> {
             "no signer is running, so nothing was approved; start it, then approve".into(),
         ));
     }
-    let created_at = now_secs();
-    show_waiting(state, &item, created_at)?;
-    show::ask(&format!(
-        "To sign exactly this as the agent, type the first {TYPED_ID_CHARS} characters of the event id: "
-    ));
-    let mut typed = String::new();
-    std::io::stdin()
-        .read_line(&mut typed)
-        .map_err(|e| Error::Io(format!("terminal: {e}")))?;
-    let typed = typed.trim();
-    if typed.len() < TYPED_ID_CHARS || !item.event_id(created_at).starts_with(typed) {
+    let refused = || {
         show::say("Not approved. It is still waiting.");
-        return Ok(());
+        Ok(())
+    };
+    if !show::page(&request_rows(state, &item)?, IDENTITY_ROWS)? {
+        return refused();
+    }
+    // Dated after the reading, which may take longer than the policy lets a
+    // date lie in the past.
+    let created_at = now_secs();
+    say_identity(&item, created_at);
+    let typed = show::answer(&format!(
+        "To sign exactly this, type the first {TYPED_ID_CHARS} characters of the event id: "
+    ))?
+    .unwrap_or_default();
+    // A window made narrow meanwhile has broken the rows again.
+    show::check_size()?;
+    if typed.len() < TYPED_ID_CHARS || !item.event_id(created_at).starts_with(&typed) {
+        return refused();
     }
     let id = approvals::approve(state, &item, created_at, now_secs())?;
     if is_running(state)? {

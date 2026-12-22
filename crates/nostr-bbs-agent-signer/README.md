@@ -13,7 +13,7 @@ Operator steps: [runbook](../../docs/runbooks/agent-signer.md).
 | Operator | `init` | Asks for the agent's private key on a terminal, encrypts it (NIP-49), writes a policy |
 | Operator | `serve` | Runs the signer |
 | Operator | `status`, `audit` | Shows the policy, clients and log |
-| Operator | `pending`, `approve`, `deny` | Reads and answers waiting requests |
+| Operator | `pending`, `approve`, `deny` | Reads and answers waiting requests, page by page, in a terminal at least 76 columns wide |
 | Operator | `client add`, `client list`, `client revoke` | Says who may ask |
 | Agent | `agent-key`, `connect` | Makes the client's own key and connects once |
 | Agent | `post` | Has a draft signed and publishes it; `--dry-run` shows the event and the verdict |

@@ -7,6 +7,9 @@
 //! backslash as `\\`, so an escape cannot be faked either. The commands have no
 //! other way to print; the compiler refuses `println!` in this crate.
 
+use std::io::IsTerminal;
+
+use crate::Error;
 use unicode_general_category::{get_general_category, GeneralCategory as Category};
 
 /// Characters Unicode calls default-ignorable: a font shows nothing for them.
@@ -34,6 +37,14 @@ const IGNORABLE: [(u32, u32); 18] = [
 
 /// Columns of content on one line of the approval screen.
 const WIDTH: usize = 68;
+/// Columns of the margin before it.
+const MARGIN: usize = 8;
+/// Columns a terminal must have. On a narrower one the terminal would break the
+/// rows again, and text could start at the left edge like a line of this
+/// program.
+pub const MIN_COLUMNS: usize = MARGIN + WIDTH;
+/// Rows a terminal must have to page through a request.
+pub const MIN_ROWS: usize = 10;
 
 /// Whether a terminal shows nothing useful for `c`, or obeys it: a control, a
 /// format or ignorable character, a line or paragraph separator, a private-use
@@ -151,6 +162,13 @@ fn wrap(label: &str, text: &str, out: &mut Vec<String>) {
     out.push(format!("{margin}{row}"));
 }
 
+/// Who asks for what, for the approval screen, behind a margin.
+pub fn from(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    wrap("from", text, &mut out);
+    out
+}
+
 /// One tag for the approval screen, as JSON, whole and wrapped as
 /// [`content`] is. Nothing is shortened.
 pub fn tag(tag: &[String]) -> Vec<String> {
@@ -161,8 +179,8 @@ pub fn tag(tag: &[String]) -> Vec<String> {
 
 /// A post's content for the approval screen: numbered lines, each wrapped behind
 /// a margin.
-/// Runs of empty lines are counted, not printed, so they cannot scroll text
-/// away. The last line gives the size.
+/// Runs of empty lines are counted, not printed. That only saves rows: what
+/// keeps text from scrolling away is [`page`]. The last line gives the size.
 pub fn content(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.split('\n').collect();
@@ -230,14 +248,85 @@ pub fn ask(prompt: &str) {
     let _ = std::io::stderr().flush();
 }
 
-/// Print a post's content as [`content`] lays it out.
-pub fn say_content(text: &str) {
-    content(text).iter().for_each(|line| print(line));
+/// Print rows that [`from`], [`tag`] or [`content`] laid out.
+pub fn say_rows(rows: &[String]) {
+    rows.iter().for_each(|row| print(row));
 }
 
-/// Print a tag as [`tag`] lays it out.
-pub fn say_tag(values: &[String]) {
-    tag(values).iter().for_each(|line| print(line));
+/// The columns and rows of the terminal on standard output. Zero is what a
+/// terminal gives that does not know its size.
+fn size() -> (usize, usize) {
+    rustix::termios::tcgetwinsize(std::io::stdout()).map_or((0, 0), |size| {
+        (usize::from(size.ws_col), usize::from(size.ws_row))
+    })
+}
+
+fn too_small((columns, rows): (usize, usize)) -> Error {
+    Error::Invalid(format!(
+        "this needs a terminal of at least {MIN_COLUMNS} columns and {MIN_ROWS} rows, and this one \
+         says it has {columns} and {rows}. On a smaller one, text from a post could pass for this \
+         program's own. Enlarge the window; if the terminal does not know its size, set the real \
+         one with stty cols and rows"
+    ))
+}
+
+/// Refuse a terminal that would break the rows of the approval screen, or that
+/// does not say how wide it is. Output that is not a terminal is let through:
+/// it gets the same rows, [`MIN_COLUMNS`] wide at most.
+pub fn check_columns() -> Result<(), Error> {
+    let size = size();
+    if std::io::stdout().is_terminal() && size.0 < MIN_COLUMNS {
+        return Err(too_small(size));
+    }
+    Ok(())
+}
+
+/// The rows of the terminal, if it can show a request page by page.
+pub fn check_size() -> Result<usize, Error> {
+    let size = size();
+    if size.0 < MIN_COLUMNS || size.1 < MIN_ROWS {
+        return Err(too_small(size));
+    }
+    Ok(size.1)
+}
+
+/// Ask on the terminal and read a line, or nothing at the end of input. What
+/// was typed before the question was shown is dropped.
+pub fn answer(prompt: &str) -> Result<Option<String>, Error> {
+    let failed = |e: std::io::Error| Error::Io(format!("terminal: {e}"));
+    let stdin = std::io::stdin();
+    rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush)
+        .map_err(|e| failed(e.into()))?;
+    ask(prompt);
+    let mut line = String::new();
+    let read = stdin.read_line(&mut line).map_err(failed)?;
+    Ok((read > 0).then(|| line.trim().to_owned()))
+}
+
+/// Show `rows` a page at a time, never more than the terminal holds, and leave
+/// room under the last page for `after` more rows and a question. Only an
+/// empty line turns the page. False if the reader stopped before the end.
+pub fn page(rows: &[String], after: usize) -> Result<bool, Error> {
+    let mut shown = 0;
+    loop {
+        // Again for each page: the window may have changed.
+        let room = check_size()? - 1;
+        let next = rows.len().min(shown + room);
+        say_rows(&rows[shown..next]);
+        let fits = next - shown + after <= room;
+        shown = next;
+        if shown == rows.len() && fits {
+            return Ok(true);
+        }
+        let prompt = format!("Row {shown} of {}. Enter for more, q to stop: ", rows.len());
+        if answer(&prompt)?.as_deref() != Some("") {
+            return Ok(false);
+        }
+        if shown == rows.len() {
+            check_size()?;
+            return Ok(true);
+        }
+    }
 }
 
 /// Print a JSON document as [`ascii_json`] writes it.
@@ -278,6 +367,24 @@ mod tests {
     fn escapes_cannot_be_faked() {
         assert_ne!(escape("\u{200b}"), escape("\\u{200b}"));
         assert_ne!(escape("\r"), escape("\\r"));
+    }
+
+    #[test]
+    fn a_space_that_is_not_a_plain_space_is_written_out() {
+        for c in ['\u{a0}', '\u{1680}', '\u{2003}', '\u{202f}', '\u{3000}'] {
+            let shown = format!("\\u{{{:x}}}", u32::from(c));
+            assert_eq!(escape(&format!("a{c}b")), format!("a{shown}b"));
+        }
+    }
+
+    #[test]
+    fn wide_characters_do_not_make_a_row_too_wide() {
+        for c in ['本', '🙂', '\u{ff21}'] {
+            for row in content(&c.to_string().repeat(300)) {
+                let wide = row.chars().filter(|x| *x == c).count();
+                assert!(row.chars().count() + wide <= MIN_COLUMNS, "{row}");
+            }
+        }
     }
 
     #[test]
