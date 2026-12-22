@@ -27,6 +27,14 @@ use thiserror::Error;
 /// ```
 pub const MAX_CREATED_AT_DRIFT_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// The most subscriptions the relay holds for one connection. It answers a REQ
+/// beyond them with CLOSED. Clients size what they open from this.
+///
+/// ```
+/// assert_eq!(nostr_bbs_core::event::MAX_SUBSCRIPTIONS_PER_CONNECTION, 20);
+/// ```
+pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 20;
+
 /// Errors returned by event operations.
 #[derive(Debug, Error)]
 pub enum EventError {

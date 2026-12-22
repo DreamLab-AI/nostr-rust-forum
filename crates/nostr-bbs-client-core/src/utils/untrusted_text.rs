@@ -8,7 +8,8 @@
 use leptos::prelude::*;
 use nostr_bbs_core::is_refused_request_char;
 
-use crate::stores::kanban_cases::{ShownMove, REQUESTER_TEXT_LABEL};
+use crate::stores::kanban_cases::{CaseCard, KanbanCases, ShownMove, REQUESTER_TEXT_LABEL};
+use crate::stores::panel_registry::ActionEntry;
 
 /// `text` with every character an approval request refuses
 /// ([`is_refused_request_char`]) written as its code point, `\u{202E}`. With
@@ -75,9 +76,121 @@ pub fn requester_words(words: &str) -> impl IntoView {
     text_box(REQUESTER_TEXT_LABEL, words, true)
 }
 
+/// What an approver is shown of a kanban request's card: the move, or why it may
+/// not be approved. `again` asks for a card that could not be loaded.
+pub fn card_view(card: CaseCard, again: impl Fn() + 'static) -> impl IntoView {
+    let (mut loading, mut not_loaded, mut refused, mut shown) = (false, false, None, None);
+    match card {
+        CaseCard::Loading => loading = true,
+        CaseCard::NotLoaded => not_loaded = true,
+        CaseCard::Refused(why) => refused = Some(why),
+        CaseCard::Shown(card) => shown = Some(card),
+    }
+    view! {
+        {loading.then(|| view! { <p style="opacity:0.7">"Loading the card\u{2026}"</p> })}
+        {not_loaded.then(|| view! {
+            <p role="alert">
+                "The card could not be loaded, so this request cannot be approved yet. "
+                <button type="button" style="text-decoration:underline" on:click=move |_| again()>
+                    "Try again"
+                </button>
+            </p>
+        })}
+        {refused.map(|why| view! { <p role="alert"><strong>{why}</strong></p> })}
+        {shown.map(|shown| move_view(&shown))}
+    }
+}
+
+/// The body of a kanban request in a list, both clients: its card, as it stands,
+/// then the requester's own words, marked as such.
+pub fn case_body(cases: KanbanCases, asked: &ActionEntry) -> impl IntoView {
+    let words = asked.reasoning.as_deref().filter(|r| !r.trim().is_empty());
+    let words = words.map(requester_words);
+    let asked = asked.clone();
+    view! {
+        <div style="width:100%;min-width:0;font-size:0.875rem">
+            {move || card_view(cases.card(&asked), move || cases.try_again())}
+            {words}
+        </div>
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shown() -> ShownMove {
+        ShownMove {
+            title: "Board title".into(),
+            description: "Board text".into(),
+            target: "Done (done)".into(),
+        }
+    }
+
+    /// Each answer about a card puts out its own text, and nothing of another.
+    #[test]
+    fn a_card_is_shown_or_the_reason_it_is_not() {
+        let texts = [
+            ("Loading the card", CaseCard::Loading),
+            ("could not be loaded", CaseCard::NotLoaded),
+            ("The reason.", CaseCard::Refused("The reason.")),
+            ("Board title", CaseCard::Shown(shown())),
+        ];
+        for (text, card) in &texts {
+            let html = card_view(card.clone(), || {}).to_html();
+            for (other, _) in &texts {
+                assert_eq!(html.contains(other), other == text, "{card:?}: {html}");
+            }
+            let again = html.contains("Try again</button>");
+            assert_eq!(again, *card == CaseCard::NotLoaded, "{html}");
+        }
+        let html = card_view(CaseCard::Shown(shown()), || {}).to_html();
+        for (label, text) in [
+            ("Card</strong>", "<bdi>Board title</bdi>"),
+            ("Description</strong>", "<bdi>Board text</bdi>"),
+            ("Move to column</strong>", "<bdi>Done (done)</bdi>"),
+        ] {
+            let at = html
+                .find(label)
+                .unwrap_or_else(|| panic!("{label}: {html}"));
+            let next = html[at..].find("<bdi>").unwrap();
+            assert!(html[at + next..].starts_with(text), "{label}: {html}");
+        }
+    }
+
+    /// The body as the pages put it out: the requester's words only under their
+    /// label.
+    #[test]
+    fn a_requesters_words_are_under_their_label() {
+        Owner::new().with(|| {
+            let mut asked = ActionEntry {
+                d_tag: "kanban-approval:1".into(),
+                agent_pubkey: "bb".into(),
+                fields: serde_json::json!({ "card_title": "Field words" }),
+                reasoning: Some("Own words".into()),
+                priority: String::new(),
+                created_at: 1,
+                event_id: "r1".into(),
+                confidence: None,
+                risk_tier: None,
+                context_url: Some("https://example.org/own-link".into()),
+                tags: vec![vec!["title".into(), "Tag words".into()]],
+            };
+            let html = case_body(KanbanCases::new(), &asked).to_html();
+            let label = format!("<strong>{REQUESTER_TEXT_LABEL}</strong>");
+            let label = html.find(&label).expect("the label");
+            let words = html.find("Own words").expect("the words");
+            assert!(label < words, "{html}");
+            assert_eq!(html.matches("Own words").count(), 1, "{html}");
+            assert!(html.contains("not about a card on this board"), "{html}");
+            for other in ["Field words", "Tag words", "own-link"] {
+                assert!(!html.contains(other), "{other}: {html}");
+            }
+            asked.reasoning = Some(" ".into());
+            let html = case_body(KanbanCases::new(), &asked).to_html();
+            assert!(!html.contains(REQUESTER_TEXT_LABEL), "{html}");
+        });
+    }
 
     #[test]
     fn what_would_not_show_is_written_out() {
@@ -101,7 +214,8 @@ mod tests {
     fn a_long_text_stays_in_its_box_under_its_label() {
         let words = format!("{}Card: Safe\u{202e}<b>", "\n".repeat(500));
         let html = requester_words(&words).to_html();
-        let label = html.find(REQUESTER_TEXT_LABEL).unwrap();
+        let label = format!("<strong>{REQUESTER_TEXT_LABEL}</strong>");
+        let label = html.find(&label).unwrap();
         let size = html.find("501 lines, 514 characters").unwrap();
         let start = html.find("max-height:8rem").unwrap();
         let text = html.find("Card: Safe\\u{202E}&lt;b&gt;").unwrap();

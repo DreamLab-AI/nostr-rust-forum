@@ -18,7 +18,7 @@ use nostr_bbs_client_core::stores::case_projection::{
     effective_tier_in, is_calibration_sample_in, use_case_projection_store,
 };
 use nostr_bbs_client_core::stores::kanban_cases::{
-    decision_tags, is_kanban_case, may_sign, CaseCard, KanbanCases, KANBAN_CASE_TITLE,
+    decision_tags, is_kanban_case, may_sign, KanbanCases, KANBAN_CASE_TITLE,
 };
 use nostr_bbs_client_core::stores::panel_registry::{
     chain_steps, resolve_panel_for, use_panel_registry, ActionEntry,
@@ -31,7 +31,7 @@ use nostr_bbs_client_core::utils::governance_view::{
     rationale_remaining, rationale_required, rationale_satisfied, safe_context_url,
     DecisionControls, REJECT_ONLY_NOTE,
 };
-use nostr_bbs_client_core::utils::untrusted_text::{move_view, requester_words};
+use nostr_bbs_client_core::utils::untrusted_text::case_body;
 use nostr_bbs_core::event::UnsignedEvent;
 use nostr_bbs_core::governance::{
     broker::DecisionOutcome, canonical_json_string, RiskTier, KIND_ACTION_RESPONSE,
@@ -48,22 +48,50 @@ fn tier_badge_class(tier: RiskTier) -> &'static str {
     }
 }
 
-/// A kanban request: the card as its board shows it, or why it may not be
-/// approved, then the requester's own words, marked as such.
-fn kanban_body(cases: KanbanCases, act: &ActionEntry) -> AnyView {
-    let asked = act.clone();
-    let words = act.reasoning.clone().filter(|r| !r.trim().is_empty());
+/// What a listed request says: its title, between it and `signer` the page's
+/// `badges`, then a kanban request's body or any other's fields and link. The
+/// words of a kanban request are in its body only.
+fn request_view(
+    act: &ActionEntry,
+    badges: impl IntoView,
+    signer: impl IntoView,
+    kanban: Option<impl IntoView>,
+) -> impl IntoView {
+    let is_kanban = is_kanban_case(act);
+    let title = if is_kanban {
+        KANBAN_CASE_TITLE.to_string()
+    } else {
+        act.reasoning
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| act.d_tag.clone())
+    };
+    let fields = (!is_kanban)
+        .then(|| pretty_fields(&act.fields))
+        .filter(|f| !f.is_empty());
+    let link = act
+        .context_url
+        .as_deref()
+        .filter(|_| !is_kanban)
+        .and_then(safe_context_url);
     view! {
-        <div class="tui-stack">
-            {move || match cases.card(&asked) {
-                CaseCard::Loading => view! { <span class="tui-muted">"Loading the card…"</span> }.into_any(),
-                CaseCard::Refused(why) => view! { <span class="bbs-badge bbs-badge-warn">{why}</span> }.into_any(),
-                CaseCard::Shown(shown) => move_view(&shown).into_any(),
-            }}
-            {words.map(|w| requester_words(&w))}
+        <div class="tui-row-between">
+            <div class="tui-row">
+                <strong>{title}</strong>
+                {badges}
+            </div>
+            {signer}
         </div>
+        {kanban}
+        {fields.map(|fields| view! {
+            <pre style="margin:0;padding:0.5rem;background:var(--bg-input);border:1px solid var(--border);overflow-x:auto;font-size:0.8rem">
+                {fields}
+            </pre>
+        })}
+        {link.map(|u| view! {
+            <a href=u target="_blank" rel="noopener" style="font-size:0.82rem">"Open context ↗"</a>
+        })}
     }
-    .into_any()
 }
 
 /// Governance Control Plane view (`#/agents`).
@@ -78,11 +106,7 @@ pub fn AgentsView() -> impl IntoView {
     let toasts = use_toasts();
 
     // The cards behind kanban requests, for this page's life.
-    let kanban = KanbanCases::new();
-    let relay_for_kanban = StoredValue::new_local(relay.clone());
-    on_cleanup(move || {
-        let _ = relay_for_kanban.try_with_value(|relay| kanban.close(relay));
-    });
+    let kanban = KanbanCases::for_page(&relay);
 
     let active_tab = RwSignal::new("pending"); // "pending" | "archive" | "panels"
     let show_low_tier = RwSignal::new(false);
@@ -150,6 +174,7 @@ pub fn AgentsView() -> impl IntoView {
                 let low_ok = show_low_tier.get();
 
                 if tab == "panels" {
+                    kanban.want(&relay, &[]);
                     if st.panels.is_empty() {
                         return view! {
                             <EmptyCard
@@ -224,6 +249,10 @@ pub fn AgentsView() -> impl IntoView {
                         Some((act.clone(), boundary, chain, controls, decidable))
                     })
                     .collect();
+
+                // Only the open tab's cards are held.
+                let listed: Vec<ActionEntry> = cases.iter().map(|c| c.0.clone()).collect();
+                kanban.want(&relay, &listed);
 
                 if cases.is_empty() {
                     let msg = if tab == "pending" {
@@ -317,58 +346,24 @@ pub fn AgentsView() -> impl IntoView {
                             // A kanban request is shown by its card; its own
                             // words come after, marked as the requester's.
                             let is_kanban = is_kanban_case(&act);
-                            if is_kanban {
-                                kanban.load(&relay, &act);
-                            }
                             let asked = act.clone();
                             let may_approve = Memo::new(move |_| {
                                 may_sign(&asked, &kanban.card(&asked), &DecisionOutcome::Approve)
                             });
-                            let kanban_view = is_kanban.then(|| kanban_body(kanban, &act));
-                            let ctx_url = act
-                                .context_url
-                                .as_deref()
-                                .filter(|_| !is_kanban)
-                                .and_then(safe_context_url);
-                            let pretty = if is_kanban {
-                                String::new()
-                            } else {
-                                pretty_fields(&act.fields)
+                            let kanban_view = is_kanban.then(|| case_body(kanban, &act).into_any());
+                            let badges = view! {
+                                <span class=tier_badge_class(effective)>
+                                    {format!("{effective:?}")}
+                                </span>
+                                {boundary.calibration_sample.then(|| view! {
+                                    <span class="bbs-badge bbs-badge-info">"CALIBRATION"</span>
+                                })}
                             };
-                            let title_str = if is_kanban {
-                                KANBAN_CASE_TITLE.to_string()
-                            } else {
-                                act.reasoning
-                                    .clone()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| act.d_tag.clone())
-                            };
+                            let signer = view! { <AuthorChip pubkey=act.agent_pubkey.clone() /> };
 
                             view! {
                                 <div class="tui-card tui-card-accent tui-stack">
-                                    <div class="tui-row-between">
-                                        <div class="tui-row">
-                                            <strong>{title_str}</strong>
-                                            <span class=tier_badge_class(effective)>
-                                                {format!("{effective:?}")}
-                                            </span>
-                                            {boundary.calibration_sample.then(|| view! {
-                                                <span class="bbs-badge bbs-badge-info">"CALIBRATION"</span>
-                                            })}
-                                        </div>
-                                        <AuthorChip pubkey=act.agent_pubkey.clone() />
-                                    </div>
-
-                                    {kanban_view}
-                                    {(!pretty.is_empty()).then(|| view! {
-                                        <pre style="margin:0;padding:0.5rem;background:var(--bg-input);border:1px solid var(--border);overflow-x:auto;font-size:0.8rem">
-                                            {pretty}
-                                        </pre>
-                                    })}
-
-                                    {ctx_url.map(|u| view! {
-                                        <a href=u target="_blank" rel="noopener" style="font-size:0.82rem">"Open context ↗"</a>
-                                    })}
+                                    {request_view(&act, badges, signer, kanban_view).into_any()}
 
                                     // Decision chain history
                                     {(!chain.is_empty()).then(|| view! {
@@ -520,6 +515,67 @@ pub fn AgentsView() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use nostr_bbs_client_core::stores::kanban_cases::REQUESTER_TEXT_LABEL;
+
+    /// A request that says something of its own in every place a request can.
+    fn wordy(d: &str) -> ActionEntry {
+        ActionEntry {
+            d_tag: d.into(),
+            agent_pubkey: "bb".into(),
+            fields: serde_json::json!({ "title": "Field words" }),
+            reasoning: Some("Own words".into()),
+            priority: String::new(),
+            created_at: 1,
+            event_id: "r1".into(),
+            confidence: None,
+            risk_tier: None,
+            context_url: Some("https://example.org/own-link".into()),
+            tags: vec![
+                vec!["d".into(), d.into()],
+                vec!["title".into(), "Tag words".into()],
+            ],
+        }
+    }
+
+    fn rendered(act: &ActionEntry) -> String {
+        let kanban = is_kanban_case(act).then(|| case_body(KanbanCases::new(), act));
+        request_view(act, "[badges]", "[signer]", kanban).to_html()
+    }
+
+    /// A kanban request's card says nothing in the request's words but what is
+    /// under their label; the title, the link and the fields are left out.
+    #[test]
+    fn a_kanban_requests_words_are_only_under_their_label() {
+        Owner::new().with(|| {
+            let html = rendered(&wordy("kanban-approval:1"));
+            let at = |text: &str| {
+                assert_eq!(html.matches(text).count(), 1, "{text}: {html}");
+                html.find(text).unwrap()
+            };
+            let title = format!("<strong>{KANBAN_CASE_TITLE}</strong>");
+            let order = [
+                at(&title),
+                at("[badges]"),
+                at("[signer]"),
+                at("not about a card on this board"),
+                at(&format!("<strong>{REQUESTER_TEXT_LABEL}</strong>")),
+                at("Own words"),
+            ];
+            assert!(order.is_sorted(), "{order:?}: {html}");
+            for other in ["Tag words", "Field words", "own-link", "<a "] {
+                assert!(!html.contains(other), "{other}: {html}");
+            }
+
+            // Any other request is shown as it is written.
+            let html = rendered(&wordy("vc-elev-1"));
+            for own in ["Own words", "Field words", "own-link"] {
+                assert!(html.contains(own), "{own}: {html}");
+            }
+            assert!(!html.contains(REQUESTER_TEXT_LABEL), "{html}");
+        });
+    }
+
     /// The page needs a browser: hold that a kanban request is shown by its card,
     /// and approved only when that may be.
     #[test]
@@ -532,11 +588,9 @@ mod tests {
             r"may_sign(&asked, &kanban.card(&asked), &DecisionOutcome::Approve)",
             r"move |outcome: DecisionOutcome| { if !may_sign(&asked, &untrack(|| kanban.card(&asked)), &outcome) {",
             r#"{(!is_kanban).then(|| view! { <button type="button" class="bbs-btn bbs-btn-sm" on:click=move |_| show_delegate"#,
-            r"CaseCard::Shown(shown) => move_view(&shown).into_any(),",
-            r"{words.map(|w| requester_words(&w))}",
             r"disabled=move || submitting.get() || !may_approve.get()",
-            r"let title_str = if is_kanban { KANBAN_CASE_TITLE.to_string() }",
-            r"let pretty = if is_kanban { String::new() }",
+            r"{request_view(&act, badges, signer, kanban_view).into_any()}",
+            r"kanban.want(&relay, &listed);",
         ] {
             assert!(page.contains(lines), "{lines}");
         }

@@ -78,9 +78,10 @@ pending, cancel it and ask again.
 Both clients show the approver the card as its board has it now, with the column asked for, and offer Approve only when
 the request names that text; Reject always works. A request that says something twice, blank or not at all, that also
 names another panel or case, or that names a column the board does not have is listed with that reason and cannot be
-approved. A kanban request is never amended, delegated or promoted. The requester's own words are shown apart and marked
-as theirs. A request made before it named the text, or before the shared builder, is listed with the reason it cannot be
-approved: reject it and ask again. A request is not made for a card whose title or id, or a column whose id, is over 200
+approved. A card the relay refused or did not send in time is reported as not loaded, with a button to try again. A
+kanban request is never amended, delegated or promoted. The requester's own words are shown apart and marked as theirs.
+A request made before it named the text, or before the shared builder, is listed with the reason it cannot be approved:
+reject it and ask again. A request is not made for a card whose title or id, or a column whose id, is over 200
 characters, shows nothing, or holds a control, separator, text-direction or invisible character. The message gives that
 character's code point: change the title. The flags of England, Scotland and Wales are built from such characters.
 

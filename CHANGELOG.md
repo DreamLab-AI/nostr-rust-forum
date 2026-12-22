@@ -36,10 +36,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     and a move keeps the card's due date.
 - **An approver is shown the card itself** (KF-80), both clients and `nostr-bbs-core`. The governance pages and the forum
   board show the card as its board has it and offer Approve only when the request names that text (`card_to_approve`). The
-  requester's words are shown apart. Each text is in a box of limited height under its own label and length, with invisible
-  and direction characters written out. A kanban request is only approved or rejected, whatever panel it names. An approval
-  request quotes the card's title and column, and is refused for a title or id over 200 characters or with control,
-  separator, text-direction or invisible characters.
+  requester's words are shown apart. However many requests are listed, their cards are loaded over at most three relay
+  subscriptions, and one that cannot be loaded says so and can be tried again. Each text is in a box of limited height under
+  its own label and length, with invisible and direction characters written out. A kanban request is only approved or
+  rejected, whatever panel it names. An approval request quotes the card's title and column, and is refused for a title or
+  id over 200 characters or with control, separator, text-direction or invisible characters.
 - **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
 - The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
 - **Deleting a member, `nostr-bbs-forum-client`.** When the pod or the auth record

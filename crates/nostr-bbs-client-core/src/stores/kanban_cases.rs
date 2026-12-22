@@ -5,7 +5,7 @@
 //! ([`nostr_bbs_core::card_to_approve`]); the request's own text is shown apart
 //! and marked as the requester's.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -13,11 +13,12 @@ use nostr_bbs_core::governance::{broker::DecisionOutcome, extract_tag, KIND_ACTI
 use nostr_bbs_core::{
     approval_response_tags, card_to_approve, is_kanban_case_d, is_kanban_case_tags, parse_coord,
     ApproveRefusal, KanbanBoard, KanbanCard, MoveToApprove, NostrEvent, KIND_KANBAN_BOARD,
-    KIND_KANBAN_CARD,
+    KIND_KANBAN_CARD, MAX_REQUEST_TEXT_CHARS,
 };
 
 use crate::relay::{Filter, RelayConnection};
 use crate::stores::panel_registry::ActionEntry;
+use crate::utils::{host::now_ms, set_timeout_once};
 
 /// The heading of a kanban request in a list, in place of any the request gives.
 pub const KANBAN_CASE_TITLE: &str = "Kanban card move";
@@ -105,18 +106,81 @@ pub enum CaseCard {
     Loading,
     /// The card; the request may be approved.
     Shown(ShownMove),
+    /// The relay refused to answer, or did not in time. It can be asked again
+    /// ([`KanbanCases::retry`]).
+    NotLoaded,
     /// Why it may not be approved. It can still be rejected.
     Refused(&'static str),
 }
 
-/// The boards and cards that listed requests name, asked for once each.
+/// The most cards asked about in one subscription. Each puts up to two values
+/// in a relay query, which holds 100.
+const BATCH_CARDS: usize = 40;
+
+/// The most batches waiting for an answer at once.
+const BATCHES_AT_ONCE: usize = 2;
+
+// The batches and the one subscription for changes leave most of a connection's
+// subscriptions to the rest of the client.
+const _: () =
+    assert!((BATCHES_AT_ONCE + 1) * 4 <= nostr_bbs_core::event::MAX_SUBSCRIPTIONS_PER_CONNECTION);
+
+/// The most card versions asked for in one batch, newest first.
+const BATCH_VERSIONS: u64 = 1000;
+
+/// How long a batch may wait for its answer.
+const ANSWER_TIMEOUT_MS: i32 = 15_000;
+
+/// How far back the subscription for changes starts: a version signed by a clock
+/// that is behind still arrives.
+const CHANGES_SINCE_SECS: u64 = 600;
+
+/// What a request names: its board's coordinate and its card's id.
+type CaseKey = (String, String);
+
+/// How far the board and card of one [`CaseKey`] are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    /// To be asked for, or asked for and not answered.
+    Waiting,
+    /// Answered. Later versions come by the subscription for changes.
+    Answered,
+    /// Answered only as far as a reader who is not signed in may see.
+    InPart,
+    /// Refused, or not answered in time.
+    Failed,
+}
+
+/// One subscription for the stored boards and cards of some keys. It is closed
+/// once answered.
+struct Batch {
+    sub: String,
+    keys: Vec<CaseKey>,
+    /// The relay has answered, but not to a signed-in reader yet.
+    in_part: bool,
+}
+
+#[derive(Default)]
+struct Loader {
+    queue: Vec<CaseKey>,
+    batches: Vec<Batch>,
+    changes: Option<String>,
+    changes_refused: bool,
+}
+
+/// The boards and cards that listed requests name.
+///
+/// However many requests are listed, this holds at most three subscriptions:
+/// [`BATCHES_AT_ONCE`] for what is stored, each closed when answered, and one for
+/// changes.
 #[derive(Clone, Copy)]
 pub struct KanbanCases {
     boards: RwSignal<Vec<KanbanBoard>>,
     versions: RwSignal<Vec<KanbanCard>>,
-    answered: RwSignal<HashSet<String>>,
-    asked: StoredValue<HashSet<String>>,
-    subs: StoredValue<Vec<String>>,
+    loads: RwSignal<HashMap<CaseKey, Load>>,
+    loader: StoredValue<Loader>,
+    /// The page's relay, for a button that asks again.
+    relay: Option<StoredValue<RelayConnection, LocalStorage>>,
 }
 
 impl Default for KanbanCases {
@@ -131,64 +195,274 @@ impl KanbanCases {
         Self {
             boards: RwSignal::new(Vec::new()),
             versions: RwSignal::new(Vec::new()),
-            answered: RwSignal::new(HashSet::new()),
-            asked: StoredValue::new(HashSet::new()),
-            subs: StoredValue::new(Vec::new()),
+            loads: RwSignal::new(HashMap::new()),
+            loader: StoredValue::new(Loader::default()),
+            relay: None,
         }
     }
 
-    /// Ask the relay for the board and card `entry` names, unless already asked.
-    pub fn load(&self, relay: &RelayConnection, entry: &ActionEntry) {
-        let Some(filters) = filters(entry) else {
+    /// A store for the current page: it asks again for what failed once the
+    /// reader is signed in, and closes what it opened when the page goes.
+    pub fn for_page(relay: &RelayConnection) -> Self {
+        let relay = StoredValue::new_local(relay.clone());
+        let store = Self {
+            relay: Some(relay),
+            ..Self::new()
+        };
+        Effect::new(move |was: Option<bool>| {
+            let signed_in = relay
+                .try_with_value(|r| r.authenticated())
+                .is_some_and(|s| s.get());
+            if signed_in && was == Some(false) {
+                store.try_again();
+            }
+            signed_in
+        });
+        on_cleanup(move || {
+            let _ = relay.try_with_value(|r| store.close(r));
+        });
+        store
+    }
+
+    /// Hold the boards and cards that `entries` name, and no others: ask for the
+    /// new ones and drop those no longer listed. `entries` is everything the page
+    /// has open; any that is no kanban request is passed over.
+    pub fn want(&self, relay: &RelayConnection, entries: &[ActionEntry]) {
+        let mut keys: Vec<CaseKey> = Vec::new();
+        for key in entries
+            .iter()
+            .filter(|e| is_kanban_case(e))
+            .filter_map(case_key)
+        {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        let Some((new, gone)) = self.loads.try_with_untracked(|held| {
+            let new = keys.iter().filter(|k| !held.contains_key(*k)).cloned();
+            (
+                new.collect::<Vec<_>>(),
+                held.keys().any(|k| !keys.contains(k)),
+            )
+        }) else {
             return;
         };
-        let id = entry.event_id.clone();
-        if !self
-            .asked
-            .try_update_value(|a| a.insert(id.clone()))
-            .unwrap_or(false)
-        {
+        if new.is_empty() && !gone {
             return;
         }
-        let (store, answered) = (*self, self.answered);
-        let sub = relay.subscribe(
-            filters,
-            Rc::new(move |event| store.take(&event)),
-            Some(Rc::new(move || {
-                let _ = answered.try_update(|a| a.insert(id.clone()));
-            })),
-        );
-        self.subs.update_value(|s| s.push(sub));
+        self.loads.update(|held| {
+            held.retain(|k, _| keys.contains(k));
+            held.extend(new.iter().map(|k| (k.clone(), Load::Waiting)));
+        });
+        if gone {
+            self.boards
+                .update(|all| all.retain(|b| keys.iter().any(|(board, _)| *board == b.coord())));
+            self.versions
+                .update(|all| all.retain(|c| keys.iter().any(|(_, card)| *card == c.d_tag)));
+        }
+        let closed = self.loader.try_update_value(|l| {
+            l.queue.retain(|k| keys.contains(k));
+            if !new.is_empty() {
+                l.changes_refused = false;
+            }
+            l.queue.extend(new);
+            let mut closed: Vec<String> = Vec::new();
+            l.batches.retain(|b| {
+                let wanted = b.keys.iter().any(|k| keys.contains(k));
+                if !wanted {
+                    closed.push(b.sub.clone());
+                }
+                wanted
+            });
+            if keys.is_empty() {
+                closed.extend(l.changes.take());
+            }
+            closed
+        });
+        for sub in closed.unwrap_or_default() {
+            relay.unsubscribe(&sub);
+        }
+        self.ask(relay);
     }
 
-    /// Close what [`Self::load`] opened, when the page goes.
+    /// Ask again for every board and card that could not be loaded.
+    pub fn retry(&self, relay: &RelayConnection) {
+        let failed = self.loads.try_update(|held| {
+            let mut failed: Vec<CaseKey> = Vec::new();
+            for (key, load) in held.iter_mut() {
+                if matches!(load, Load::Failed | Load::InPart) {
+                    *load = Load::Waiting;
+                    failed.push(key.clone());
+                }
+            }
+            failed
+        });
+        let _ = self.loader.try_update_value(|l| {
+            l.changes_refused = false;
+            l.queue.extend(failed.unwrap_or_default());
+        });
+        self.ask(relay);
+    }
+
+    /// [`Self::retry`] on the relay of [`Self::for_page`].
+    pub fn try_again(&self) {
+        if let Some(relay) = self.relay {
+            let _ = relay.try_with_value(|r| self.retry(r));
+        }
+    }
+
+    /// Close every subscription, when the page goes.
     pub fn close(&self, relay: &RelayConnection) {
-        for sub in self
-            .subs
+        let held = self
+            .loader
             .try_update_value(std::mem::take)
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let batches = held.batches.into_iter().map(|b| b.sub);
+        for sub in batches.chain(held.changes) {
             relay.unsubscribe(&sub);
         }
     }
 
-    fn take(&self, event: &NostrEvent) {
-        if let Some(board) = KanbanBoard::from_event(event) {
-            let _ = self.boards.try_update(|all| keep_board(all, board));
-        } else if let Some(card) = KanbanCard::from_event(event) {
-            let _ = self.versions.try_update(|all| {
-                if !all.iter().any(|c| c.id == card.id) {
-                    all.push(card);
+    /// Open what is due: the subscription for changes, first, so that nothing is
+    /// missed between it and a batch, then batches from the queue.
+    fn ask(&self, relay: &RelayConnection) {
+        let wanted = self.loads.try_with_untracked(|l| !l.is_empty()) == Some(true);
+        let open = |l: &Loader| l.changes.is_none() && !l.changes_refused;
+        if wanted && self.loader.try_with_value(open) == Some(true) {
+            let sub = self.ask_for_changes(relay);
+            let _ = self.loader.try_update_value(|l| l.changes = Some(sub));
+        }
+        while let Some(keys) = self
+            .loader
+            .try_update_value(|l| {
+                (l.batches.len() < BATCHES_AT_ONCE && !l.queue.is_empty())
+                    .then(|| l.queue.drain(..l.queue.len().min(BATCH_CARDS)).collect())
+            })
+            .flatten()
+        {
+            self.ask_for_batch(relay, keys);
+        }
+    }
+
+    fn ask_for_changes(&self, relay: &RelayConnection) -> String {
+        let store = *self;
+        let filter = Filter {
+            kinds: Some(vec![KIND_KANBAN_BOARD, KIND_KANBAN_CARD]),
+            since: Some(((now_ms() / 1000.0) as u64).saturating_sub(CHANGES_SINCE_SECS)),
+            ..Default::default()
+        };
+        let answered_by = relay.clone();
+        relay.subscribe_with_receipt_or_closed(
+            vec![filter],
+            Rc::new(move |event| store.take(&event)),
+            Rc::new(|_| {}),
+            Rc::new(move |_| {
+                let sub = store.loader.try_update_value(|l| {
+                    l.changes_refused = true;
+                    l.changes.take()
+                });
+                if let Some(sub) = sub.flatten() {
+                    answered_by.unsubscribe(&sub);
                 }
-            });
+            }),
+        )
+    }
+
+    fn ask_for_batch(&self, relay: &RelayConnection, keys: Vec<CaseKey>) {
+        let store = *self;
+        // The callbacks learn their subscription's id once it is open.
+        let id: Rc<std::cell::OnceCell<String>> = Rc::default();
+        let (receipt, refused) = (id.clone(), id.clone());
+        let (on_receipt, on_closed) = (relay.clone(), relay.clone());
+        let sub = relay.subscribe_with_receipt_or_closed(
+            batch_filters(&keys),
+            Rc::new(move |event| store.take(&event)),
+            Rc::new(move |signed_in| {
+                let Some(sub) = receipt.get() else { return };
+                if signed_in {
+                    store.finish(&on_receipt, sub, Load::Answered);
+                } else {
+                    let _ = store.loader.try_update_value(|l| {
+                        let batch = l.batches.iter_mut().find(|b| b.sub == *sub);
+                        if let Some(batch) = batch {
+                            batch.in_part = true;
+                        }
+                    });
+                }
+            }),
+            Rc::new(move |_| {
+                if let Some(sub) = refused.get() {
+                    store.finish(&on_closed, sub, Load::Failed);
+                }
+            }),
+        );
+        let _ = id.set(sub.clone());
+        let batch = Batch {
+            sub: sub.clone(),
+            keys,
+            in_part: false,
+        };
+        let _ = self.loader.try_update_value(|l| l.batches.push(batch));
+        let relay = relay.clone();
+        set_timeout_once(
+            move || store.finish(&relay, &sub, Load::Failed),
+            ANSWER_TIMEOUT_MS,
+        );
+    }
+
+    /// End batch `sub`, if it is still open, and ask for what is next.
+    fn finish(&self, relay: &RelayConnection, sub: &str, as_: Load) {
+        let batch = self.loader.try_update_value(|l| {
+            let at = l.batches.iter().position(|b| b.sub == sub)?;
+            Some(l.batches.remove(at))
+        });
+        let Some(batch) = batch.flatten() else {
+            return;
+        };
+        relay.unsubscribe(sub);
+        let load = if batch.in_part && as_ == Load::Failed {
+            Load::InPart
+        } else {
+            as_
+        };
+        let _ = self.loads.try_update(|held| {
+            for key in &batch.keys {
+                if let Some(held) = held.get_mut(key) {
+                    *held = load;
+                }
+            }
+        });
+        self.ask(relay);
+    }
+
+    /// Keep `event` if a listed request names it.
+    fn take(&self, event: &NostrEvent) {
+        let named = |test: &dyn Fn(&CaseKey) -> bool| {
+            self.loads.try_with_untracked(|l| l.keys().any(test)) == Some(true)
+        };
+        if let Some(board) = KanbanBoard::from_event(event) {
+            let coord = board.coord();
+            if named(&|(board, _)| *board == coord) {
+                let _ = self.boards.try_update(|all| keep_board(all, board));
+            }
+        } else if let Some(card) = KanbanCard::from_event(event) {
+            if named(&|(_, d)| *d == card.d_tag) {
+                let _ = self.versions.try_update(|all| {
+                    if !all.iter().any(|c| c.id == card.id) {
+                        all.push(card);
+                    }
+                });
+            }
         }
     }
 
     /// The card behind `entry` as it stands now (reactive).
     pub fn card(&self, entry: &ActionEntry) -> CaseCard {
-        let answered = self.answered.with(|a| a.contains(&entry.event_id));
-        self.boards
-            .with(|b| self.versions.with(|v| case_card(entry, b, v, answered)))
+        let load = case_key(entry).and_then(|k| self.loads.with(|l| l.get(&k).copied()));
+        self.boards.with(|b| {
+            self.versions
+                .with(|v| case_card(entry, b, v, load.unwrap_or(Load::Waiting)))
+        })
     }
 }
 
@@ -200,45 +474,64 @@ fn keep_board(all: &mut Vec<KanbanBoard>, board: KanbanBoard) {
     }
 }
 
-/// The board and card of a request, by its tags. `None` if it names no board.
-fn filters(entry: &ActionEntry) -> Option<Vec<Filter>> {
-    let (kind, author, board_d) = parse_coord(extract_tag(&entry.tags, "board")?)?;
+/// The board and card a request names. `None` if it names no board, or an id
+/// longer than a request may name ([`MAX_REQUEST_TEXT_CHARS`]).
+fn case_key(entry: &ActionEntry) -> Option<CaseKey> {
+    let board = extract_tag(&entry.tags, "board")?;
+    let (kind, _, board_d) = parse_coord(board)?;
     let card_d = extract_tag(&entry.tags, "card_d")?;
-    (kind == KIND_KANBAN_BOARD).then(|| {
-        vec![
-            Filter {
-                kinds: Some(vec![KIND_KANBAN_BOARD]),
-                authors: Some(vec![author.to_string()]),
-                d_tags: Some(vec![board_d.to_string()]),
-                ..Default::default()
-            },
-            Filter {
-                kinds: Some(vec![KIND_KANBAN_CARD]),
-                d_tags: Some(vec![card_d.to_string()]),
-                ..Default::default()
-            },
-        ]
-    })
+    let short = |id: &str| id.chars().count() <= MAX_REQUEST_TEXT_CHARS;
+    (kind == KIND_KANBAN_BOARD && short(board_d) && short(card_d))
+        .then(|| (board.to_string(), card_d.to_string()))
+}
+
+/// The stored boards and cards of `keys`.
+fn batch_filters(keys: &[CaseKey]) -> Vec<Filter> {
+    fn distinct<'a>(values: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
+        let mut all: Vec<String> = values.map(str::to_string).collect();
+        all.sort();
+        all.dedup();
+        Some(all)
+    }
+    let boards = || keys.iter().filter_map(|(board, _)| parse_coord(board));
+    vec![
+        Filter {
+            kinds: Some(vec![KIND_KANBAN_BOARD]),
+            authors: distinct(boards().map(|(_, author, _)| author)),
+            d_tags: distinct(boards().map(|(_, _, d)| d)),
+            ..Default::default()
+        },
+        Filter {
+            kinds: Some(vec![KIND_KANBAN_CARD]),
+            d_tags: distinct(keys.iter().map(|(_, card)| card.as_str())),
+            limit: Some(BATCH_VERSIONS),
+            ..Default::default()
+        },
+    ]
 }
 
 fn case_card(
     entry: &ActionEntry,
     boards: &[KanbanBoard],
     versions: &[KanbanCard],
-    answered: bool,
+    load: Load,
 ) -> CaseCard {
-    if filters(entry).is_none() {
+    let Some((named, _)) = case_key(entry) else {
         return CaseCard::Refused(ApproveRefusal::NotForThisBoard.message());
-    }
-    if !answered {
-        return CaseCard::Loading;
-    }
-    let named = extract_tag(&entry.tags, "board");
-    let Some(board) = boards.iter().find(|b| named == Some(b.coord().as_str())) else {
-        return CaseCard::Refused(ApproveRefusal::CardNotShown.message());
     };
-    match shown_move(board, versions, &request_event(entry)) {
+    match load {
+        Load::Waiting => return CaseCard::Loading,
+        Load::Failed => return CaseCard::NotLoaded,
+        Load::Answered | Load::InPart => {}
+    }
+    let shown = match boards.iter().find(|b| b.coord() == named) {
+        Some(board) => shown_move(board, versions, &request_event(entry)),
+        None => Err(ApproveRefusal::CardNotShown),
+    };
+    match shown {
         Ok(shown) => CaseCard::Shown(shown),
+        // A signed-in reader might see what is missing here.
+        Err(_) if load == Load::InPart => CaseCard::NotLoaded,
         Err(refusal) => CaseCard::Refused(refusal.message()),
     }
 }
@@ -327,7 +620,7 @@ mod tests {
     #[test]
     fn a_request_shows_the_boards_card_and_not_its_own_words() {
         let versions = [card("1", 1, "Old", "x"), card("2", 2, "Real", "text")];
-        let shown = |e: &ActionEntry| case_card(e, &[board()], &versions, true);
+        let shown = |e: &ActionEntry| case_card(e, &[board()], &versions, Load::Answered);
         assert_eq!(
             shown(&asking_for("Real", "text", "done")),
             CaseCard::Shown(ShownMove {
@@ -341,8 +634,9 @@ mod tests {
     #[test]
     fn a_request_for_other_text_is_not_to_be_approved() {
         let versions = [card("1", 1, "Real", "text")];
-        let answer =
-            |e: &ActionEntry, boards: &[KanbanBoard]| case_card(e, boards, &versions, true);
+        let answer = |e: &ActionEntry, boards: &[KanbanBoard]| {
+            case_card(e, boards, &versions, Load::Answered)
+        };
         let refused = |r: ApproveRefusal| CaseCard::Refused(r.message());
         let other = asking_for("Real", "other text", "done");
         assert_eq!(
@@ -358,7 +652,7 @@ mod tests {
         );
         let good = asking_for("Real", "text", "done");
         assert_eq!(answer(&good, &[]), refused(ApproveRefusal::CardNotShown));
-        assert_eq!(case_card(&good, &[], &[], false), CaseCard::Loading);
+        assert_eq!(case_card(&good, &[], &[], Load::Waiting), CaseCard::Loading);
         // The retro client's earlier form names no card.
         let mut earlier = entry(&[&["a", BOARD]]);
         earlier.d_tag = "kanban-move-card1-1".into();
@@ -376,7 +670,7 @@ mod tests {
         let versions = [card("1", 1, "Real", "text")];
         let refused = |e: &ActionEntry| {
             matches!(
-                case_card(e, &[board()], &versions, true),
+                case_card(e, &[board()], &versions, Load::Answered),
                 CaseCard::Refused(_)
             )
         };
@@ -436,7 +730,7 @@ mod tests {
                 DecisionControls::ApproveReject,
                 "{claim:?}"
             );
-            let shown = case_card(&asked, &[board()], &versions, true);
+            let shown = case_card(&asked, &[board()], &versions, Load::Answered);
             assert!(matches!(shown, CaseCard::Refused(_)), "{claim:?}");
         }
         // The panel its author last published does not change the buttons either.
@@ -511,14 +805,241 @@ mod tests {
     }
 
     #[test]
-    fn only_the_board_and_card_named_are_asked_for() {
-        let asked = filters(&asking_for("T", "", "done")).unwrap();
+    fn only_the_boards_and_cards_named_are_asked_for() {
+        let key = case_key(&asking_for("T", "", "done")).unwrap();
+        assert_eq!(key, (BOARD.to_string(), "card1".to_string()));
+        let other = (BOARD.to_string(), "card2".to_string());
+        let asked = batch_filters(&[key, other]);
         assert_eq!(asked[0].kinds, Some(vec![KIND_KANBAN_BOARD]));
         assert_eq!(asked[0].authors, Some(vec![KEY.to_string()]));
         assert_eq!(asked[0].d_tags, Some(vec!["board1".to_string()]));
         assert_eq!(asked[1].kinds, Some(vec![KIND_KANBAN_CARD]));
-        assert_eq!(asked[1].d_tags, Some(vec!["card1".to_string()]));
-        assert!(filters(&entry(&[&["board", "x"], &["card_d", "card1"]])).is_none());
+        let cards = vec!["card1".to_string(), "card2".to_string()];
+        assert_eq!(asked[1].d_tags, Some(cards));
+        let long = "x".repeat(MAX_REQUEST_TEXT_CHARS + 1);
+        for (board, card) in [("x", "card1"), (BOARD, long.as_str())] {
+            assert!(case_key(&entry(&[&["board", board], &["card_d", card]])).is_none());
+        }
+    }
+
+    /// Of two boards held, the one the request names is used, wherever it is.
+    #[test]
+    fn a_request_is_judged_by_the_board_it_names() {
+        let mut second = board();
+        second.d_tag = "board2".into();
+        let versions = [card("1", 1, "Real", "text")];
+        let good = asking_for("Real", "text", "done");
+        for boards in [[second.clone(), board()], [board(), second]] {
+            let shown = case_card(&good, &boards, &versions, Load::Answered);
+            assert!(matches!(shown, CaseCard::Shown(_)), "{shown:?}");
+        }
+    }
+
+    /// A page with a relay that has no socket.
+    fn page(test: impl FnOnce(&RelayConnection, KanbanCases)) {
+        Owner::new().with(|| test(&RelayConnection::for_tests(), KanbanCases::new()));
+    }
+
+    /// `n` requests, each about a card of its own: `card0`, `card1`, …
+    fn many(n: usize) -> Vec<ActionEntry> {
+        (0..n)
+            .map(|n| {
+                let mut e = asking_for("Real", "text", "done");
+                e.event_id = format!("r{n}");
+                e.tags.iter_mut().find(|t| t[0] == "card_d").unwrap()[1] = format!("card{n}");
+                e.tags.iter_mut().find(|t| t[0] == "a").unwrap()[1] =
+                    format!("30302:{KEY}:card{n}");
+                e
+            })
+            .collect()
+    }
+
+    fn board_event() -> NostrEvent {
+        let tags: &[&[&str]] = &[
+            &["d", "board1"],
+            &["col", "done", "Done", "1"],
+            &["col", "todo", "To do", "0"],
+            &["zone", "family"],
+        ];
+        event(KIND_KANBAN_BOARD, "b", 1, tags, "")
+    }
+
+    fn card_event(d: &str, id: &str, at: u64, title: &str) -> NostrEvent {
+        let tags: &[&[&str]] = &[
+            &["d", d],
+            &["a", BOARD],
+            &["title", title],
+            &["s", "todo"],
+            &["zone", "family"],
+        ];
+        event(KIND_KANBAN_CARD, id, at, tags, "text")
+    }
+
+    /// The batches open now, with the cards each asks for.
+    fn batches(relay: &RelayConnection) -> Vec<(String, Vec<String>)> {
+        let cards = |f: &serde_json::Value| serde_json::from_value(f[1]["#d"].clone()).ok();
+        let subs = relay.test_subscriptions().into_iter();
+        subs.filter_map(|(id, f)| cards(&f).map(|c| (id, c)))
+            .collect()
+    }
+
+    fn refuse(relay: &RelayConnection, sub: &str) {
+        let why = "error: too many subscriptions on this connection";
+        relay.test_feed(&serde_json::json!(["CLOSED", sub, why]));
+    }
+
+    /// Far more requests than the relay allows subscriptions: few are open at any
+    /// time, and every card is shown in the end.
+    #[test]
+    fn many_requests_are_loaded_by_few_subscriptions() {
+        const MAX: usize = nostr_bbs_core::event::MAX_SUBSCRIPTIONS_PER_CONNECTION;
+        page(|relay, cases| {
+            let asked = many(MAX * 10);
+            cases.want(relay, &asked);
+            let mut rounds = 0;
+            while let Some((sub, cards)) = batches(relay).into_iter().next() {
+                let open = relay.test_subscriptions().len();
+                assert!(open <= BATCHES_AT_ONCE + 1 && open * 4 <= MAX, "{open}");
+                assert!(cards.len() <= BATCH_CARDS);
+                relay.test_deliver(&sub, board_event());
+                for d in cards {
+                    relay.test_deliver(&sub, card_event(&d, &d, 1, "Real"));
+                }
+                relay.test_receipt(&sub, true);
+                rounds += 1;
+                assert!(rounds <= asked.len(), "never ends");
+            }
+            for e in &asked {
+                assert!(
+                    matches!(cases.card(e), CaseCard::Shown(_)),
+                    "{}",
+                    e.event_id
+                );
+            }
+            // What stays open is the one subscription for changes, and it works.
+            let left = relay.test_subscriptions();
+            assert_eq!(left.len(), 1);
+            relay.test_deliver(&left[0].0, card_event("card3", "later", 2, "Changed"));
+            let differs = CaseCard::Refused(ApproveRefusal::TextDiffers.message());
+            assert_eq!(cases.card(&asked[3]), differs);
+            assert!(matches!(cases.card(&asked[4]), CaseCard::Shown(_)));
+            // Nothing is asked for twice.
+            relay.test_clear_sent();
+            cases.want(relay, &asked);
+            assert!(relay.test_sent().is_empty());
+            cases.close(relay);
+            assert!(relay.test_subscriptions().is_empty());
+        });
+    }
+
+    /// A relay that refuses, or says nothing, has a card reported as not loaded,
+    /// and asking again loads it.
+    #[test]
+    fn a_refusal_or_silence_is_an_answer_and_can_be_asked_again() {
+        for silent in [false, true] {
+            page(|relay, cases| {
+                let asked = many(BATCH_CARDS * 3);
+                cases.want(relay, &asked);
+                assert_eq!(cases.card(&asked[0]), CaseCard::Loading);
+                if silent {
+                    crate::utils::host::virtual_time::advance(ANSWER_TIMEOUT_MS as u64 * 2);
+                } else {
+                    for (sub, _) in relay.test_subscriptions() {
+                        refuse(relay, &sub);
+                    }
+                    while let Some((sub, _)) = batches(relay).pop() {
+                        refuse(relay, &sub);
+                    }
+                    assert!(relay.test_subscriptions().is_empty());
+                }
+                for e in &asked {
+                    assert_eq!(cases.card(e), CaseCard::NotLoaded, "{}", e.event_id);
+                    assert!(!may_sign(e, &cases.card(e), &DecisionOutcome::Approve));
+                    assert!(may_sign(e, &cases.card(e), &DecisionOutcome::Reject));
+                }
+                assert!(batches(relay).is_empty(), "not asked again unasked");
+
+                cases.retry(relay);
+                assert_eq!(relay.test_subscriptions().len(), BATCHES_AT_ONCE + 1);
+                assert_eq!(cases.card(&asked[0]), CaseCard::Loading);
+                let mut open = batches(relay);
+                while let Some((sub, cards)) = open.pop() {
+                    relay.test_deliver(&sub, board_event());
+                    for d in cards {
+                        relay.test_deliver(&sub, card_event(&d, &d, 1, "Real"));
+                    }
+                    relay.test_receipt(&sub, true);
+                    open = batches(relay);
+                }
+                for e in &asked {
+                    assert!(matches!(cases.card(e), CaseCard::Shown(_)));
+                }
+            });
+        }
+    }
+
+    /// Before the reader is signed in the relay leaves out what they may not
+    /// see: that is no answer that a card is missing.
+    #[test]
+    fn an_answer_before_sign_in_does_not_say_a_card_is_missing() {
+        page(|relay, cases| {
+            let asked = many(1);
+            cases.want(relay, &asked);
+            let (sub, _) = batches(relay).pop().unwrap();
+            relay.test_receipt(&sub, false);
+            assert_eq!(cases.card(&asked[0]), CaseCard::Loading);
+            crate::utils::host::virtual_time::advance(ANSWER_TIMEOUT_MS as u64);
+            assert_eq!(cases.card(&asked[0]), CaseCard::NotLoaded);
+            cases.retry(relay);
+            let (sub, _) = batches(relay).pop().unwrap();
+            relay.test_receipt(&sub, true);
+            let missing = CaseCard::Refused(ApproveRefusal::CardNotShown.message());
+            assert_eq!(cases.card(&asked[0]), missing);
+        });
+    }
+
+    /// What failed before sign-in is asked for again after it, and the page
+    /// closes its subscriptions when it goes.
+    #[test]
+    fn signing_in_asks_again_and_leaving_the_page_closes_everything() {
+        crate::utils::host::virtual_time::install();
+        let relay = RelayConnection::for_tests();
+        let owner = Owner::new();
+        owner.with(|| {
+            let cases = KanbanCases::for_page(&relay);
+            let settle = crate::utils::host::virtual_time::settle;
+            settle();
+            cases.want(&relay, &many(1));
+            refuse(&relay, &batches(&relay)[0].0);
+            assert!(batches(&relay).is_empty());
+            relay.authenticated().set(true);
+            settle();
+            assert_eq!(batches(&relay).len(), 1);
+        });
+        owner.cleanup();
+        assert!(relay.test_subscriptions().is_empty());
+    }
+
+    #[test]
+    fn a_request_that_leaves_the_list_is_let_go() {
+        page(|relay, cases| {
+            let asked = many(BATCH_CARDS * 4);
+            cases.want(relay, &asked);
+            let (first, _) = batches(relay)[0].clone();
+            // Only the last batch's cards stay: the open two are closed for it.
+            cases.want(relay, &asked[BATCH_CARDS * 3..]);
+            let open = batches(relay);
+            assert_eq!(open.len(), 1);
+            assert_ne!(open[0].0, first);
+            relay.test_deliver(&open[0].0, card_event("card0", "x", 1, "Real"));
+            assert!(cases.versions.with_untracked(Vec::is_empty), "not listed");
+            let last = format!("card{}", BATCH_CARDS * 3);
+            relay.test_deliver(&open[0].0, card_event(&last, "y", 1, "Real"));
+            assert_eq!(cases.versions.with_untracked(Vec::len), 1);
+            cases.want(relay, &[]);
+            assert!(relay.test_subscriptions().is_empty());
+            assert!(cases.versions.with_untracked(Vec::is_empty));
+        });
     }
 
     #[test]

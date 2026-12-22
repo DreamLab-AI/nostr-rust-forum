@@ -16,6 +16,7 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   It refuses a request that says something twice, blank or not at all, that also claims another case or panel, or that names a
   column the board does not have.
 - New `is_kanban_case_tags`: whether a request or decision is about a kanban card, by its tags.
+- New `event::MAX_SUBSCRIPTIONS_PER_CONNECTION`: the relay's limit, for the relay and for clients.
 - **Behaviour change: `create_card_approval_request_signer` refuses a title, card id or column** over 200 characters
   (`MAX_REQUEST_TEXT_CHARS`, `KanbanError::TextTooLong`), with no visible character (`has_visible_text`,
   `KanbanError::NoVisibleText`), or holding a control, separator, text-direction or invisible character
