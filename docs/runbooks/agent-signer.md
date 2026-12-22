@@ -122,7 +122,7 @@ sudo -u agent-signer nostr-bbs-agent-signer approve --state /var/lib/agent-signe
 sudo -u agent-signer nostr-bbs-agent-signer deny --state /var/lib/agent-signer/state <id>
 ```
 
-`approve` shows the post as it will be signed: each line numbered, every tag, the size, the date and the event id. A
+`approve` shows the post as it will be signed: each line numbered, every tag whole, the size, the date and the event id. A
 character that cannot be seen is written out, such as `\r` or `\u{202e}`; a real backslash is shown doubled. Type the first
 8 characters of the event id to approve. The id differs from the one in `pending` because approving dates the post.
 
