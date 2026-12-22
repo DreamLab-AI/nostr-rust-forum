@@ -238,6 +238,50 @@ pub fn ontology_governance_panel() -> PanelDefinition {
 /// The 14 days a `PatchProposal` is live for (PRD §2 Q7), in hours.
 pub const STALE_AFTER_DEFAULT_HOURS: u32 = 14 * 24;
 
+// ── Which decision applies a proposal ───────────────────────────────────────
+
+/// Whether a kind-31403 with `response_content` adopts a proposal of `level`
+/// about `subject_iri`, so that a consumer may apply it.
+///
+/// `approve` adopts what was proposed, whatever its level. `promote` adopts a
+/// `content` or `schema` proposal and `demote` a `demotion` one; neither
+/// adopts the other's, because the signer would be agreeing to the opposite of
+/// the change. Both name their subject, which must be the proposal's; an `iri`
+/// on `approve` must be too. Nothing else adopts a proposal, and nothing adopts
+/// one of an unknown level.
+///
+/// The relay records every such decision: this is the rule for the consumer
+/// that applies it, and for a client choosing which button to offer.
+///
+/// ```
+/// use nostr_bbs_core::ontology_governance::decision_adopts_proposal as adopts;
+///
+/// let iri = "urn:ngm:class:x";
+/// let demote = r#"{"action":"demote","iri":"urn:ngm:class:x"}"#;
+/// assert!(adopts("demotion", iri, demote));
+/// assert!(!adopts("content", iri, demote));
+/// assert!(!adopts("demotion", "urn:ngm:class:y", demote));
+/// assert!(adopts("demotion", iri, r#"{"action":"approve"}"#));
+/// ```
+pub fn decision_adopts_proposal(level: &str, subject_iri: &str, response_content: &str) -> bool {
+    use crate::governance::broker::DecisionOutcome as Outcome;
+    let demotion = match level {
+        "content" | "schema" => false,
+        "demotion" => true,
+        _ => return false,
+    };
+    let verb = match Outcome::from_response_content(response_content) {
+        Some(Outcome::Approve) => true,
+        Some(Outcome::Promote { .. }) => !demotion,
+        Some(Outcome::Demote { .. }) => demotion,
+        _ => false,
+    };
+    let named = serde_json::from_str::<serde_json::Value>(response_content)
+        .ok()
+        .and_then(|c| c.get("iri").cloned());
+    verb && named.is_none_or(|iri| iri == subject_iri)
+}
+
 // ── Proposal expiry ─────────────────────────────────────────────────────────
 
 /// Read the `stale_after` instant out of a `PatchProposal` JSON body (contract
@@ -255,6 +299,58 @@ pub fn stale_after_from_content(content: &str) -> Option<i64> {
         return Some(n);
     }
     parse_rfc3339_utc(raw.as_str()?)
+}
+
+/// The reason a relay gives for an ontology proposal whose `stale_after` it
+/// cannot read ([`proposal_expiry_refusal`]). It is not stored.
+pub const PROPOSAL_EXPIRY_UNREADABLE: &str =
+    "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)";
+
+/// The reason a relay gives for a request that declares a `stale_after` but
+/// carries no `level` tag ([`proposal_expiry_refusal`]). It is not stored.
+pub const PROPOSAL_LEVEL_MISSING: &str =
+    "invalid: proposal_level_missing (a request with stale_after needs a level tag)";
+
+/// Whether a relay must refuse a kind-31402 because the expiry it declares
+/// would not be enforced.
+///
+/// A relay reads an expiry only from the top-level `stale_after` of a request
+/// with a `level` tag, and takes a case without one as never expiring. So a
+/// request that declares an expiry the relay would not act on is refused:
+///
+/// - with a `level` tag, a `stale_after` that [`stale_after_from_content`]
+///   cannot read (a fraction, a date without a time, digits in a string,
+///   `null`), or one given only inside `fields`;
+/// - with a top-level `stale_after`, no `level` tag.
+///
+/// A request that declares no `stale_after` is not refused: it has no expiry.
+/// Nor is one whose expiry is far away: the contract sets no upper bound.
+///
+/// ```
+/// use nostr_bbs_core::ontology_governance::{
+///     proposal_expiry_refusal, PROPOSAL_EXPIRY_UNREADABLE, PROPOSAL_LEVEL_MISSING,
+/// };
+///
+/// let level = vec![vec!["level".to_string(), "content".to_string()]];
+/// let good = r#"{"stale_after":"2026-10-06T00:00:00Z"}"#;
+/// assert_eq!(proposal_expiry_refusal(&level, good), None);
+/// assert_eq!(proposal_expiry_refusal(&[], good), Some(PROPOSAL_LEVEL_MISSING));
+/// assert_eq!(
+///     proposal_expiry_refusal(&level, r#"{"stale_after":"2026-10-06"}"#),
+///     Some(PROPOSAL_EXPIRY_UNREADABLE)
+/// );
+/// ```
+pub fn proposal_expiry_refusal(tags: &[Vec<String>], content: &str) -> Option<&'static str> {
+    let body: serde_json::Value = serde_json::from_str(content).ok()?;
+    let declared = body.get(FIELD_STALE_AFTER).is_some();
+    if ProposalLevel::from_tags(tags).is_none() {
+        return declared.then_some(PROPOSAL_LEVEL_MISSING);
+    }
+    let nested = body
+        .get("fields")
+        .is_some_and(|f| f.get(FIELD_STALE_AFTER).is_some());
+    ((declared || nested) && stale_after_from_content(content).is_none())
+        .then_some(PROPOSAL_EXPIRY_UNREADABLE)
 }
 
 /// Whether a proposal has passed its expiry instant.
@@ -494,6 +590,43 @@ mod tests {
             stale_after_from_content(r#"{"stale_after":"2026-02-30T00:00:00Z"}"#),
             None
         );
+    }
+
+    #[test]
+    fn an_expiry_the_relay_would_not_enforce_is_refused() {
+        let level = vec![vec!["level".to_string(), "schema".to_string()]];
+        let with = |v: &str| format!(r#"{{"stale_after":{v}}}"#);
+        for bad in [
+            "1791244800.5",
+            "1791244800.0",
+            r#""2026-10-06""#,
+            r#""1791244800""#,
+            r#""soon""#,
+            "null",
+            "99999999999999999999",
+        ] {
+            assert_eq!(
+                proposal_expiry_refusal(&level, &with(bad)),
+                Some(PROPOSAL_EXPIRY_UNREADABLE),
+                "{bad}"
+            );
+        }
+        let nested = r#"{"fields":{"stale_after":"2026-10-06T00:00:00Z"}}"#;
+        assert_eq!(
+            proposal_expiry_refusal(&level, nested),
+            Some(PROPOSAL_EXPIRY_UNREADABLE)
+        );
+        for good in ["1791244800", r#""2026-10-06T00:00:00+01:00""#] {
+            assert_eq!(proposal_expiry_refusal(&level, &with(good)), None);
+            assert_eq!(
+                proposal_expiry_refusal(&[], &with(good)),
+                Some(PROPOSAL_LEVEL_MISSING)
+            );
+        }
+        // No expiry declared: none is invented, with or without a level.
+        assert_eq!(proposal_expiry_refusal(&level, "{}"), None);
+        assert_eq!(proposal_expiry_refusal(&[], "{}"), None);
+        assert_eq!(proposal_expiry_refusal(&[], nested), None);
     }
 
     #[test]
