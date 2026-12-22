@@ -54,11 +54,14 @@ pub const NEVER: u64 = 253_402_300_799;
 /// when a DELETE or a sweep has taken it.
 pub const SQL_CONFIRM: &str = "UPDATE media_expiry SET expires_at = ?2 WHERE r2_key = ?1";
 
-/// Refund half of the refund batch: return `?2` bytes to `?1` only while the
-/// row `?4` still exists. Binds: owner, bytes, now, key.
+/// Refund half of the refund batch: return the bytes the row `?1` records to
+/// the owner it records; nothing when there is no such row. Both come from the
+/// row, not from the caller, whose reading may be of an earlier file with the
+/// same name. Binds: key, now.
 pub const SQL_REFUND_IF_ROW: &str = "UPDATE quota_usage \
-     SET used_bytes = MAX(0, used_bytes - ?2), updated_at = ?3 \
-     WHERE pubkey = ?1 AND EXISTS (SELECT 1 FROM media_expiry WHERE r2_key = ?4)";
+     SET used_bytes = MAX(0, used_bytes - \
+         (SELECT bytes FROM media_expiry WHERE r2_key = ?1)), updated_at = ?2 \
+     WHERE pubkey = (SELECT owner FROM media_expiry WHERE r2_key = ?1)";
 
 /// Delete half of the refund batch. Binds: key.
 pub const SQL_DELETE_ROW: &str = "DELETE FROM media_expiry WHERE r2_key = ?1";
@@ -167,13 +170,8 @@ pub fn confirm_args(key: &str) -> [Arg; 2] {
 }
 
 /// Arguments for [`SQL_REFUND_IF_ROW`].
-pub fn refund_args(owner: &str, bytes: u64, now: u64, key: &str) -> [Arg; 4] {
-    [
-        Arg::Text(owner.into()),
-        Arg::Int(bytes as i64),
-        Arg::Int(now as i64),
-        Arg::Text(key.into()),
-    ]
+pub fn refund_args(key: &str, now: u64) -> [Arg; 2] {
+    [Arg::Text(key.into()), Arg::Int(now as i64)]
 }
 
 /// Arguments for [`SQL_DELETE_ROW`] and [`SQL_ROW_FOR_KEY`].
@@ -337,15 +335,79 @@ pub async fn forget_pod(db: &D1Database, owner: &str) -> Result<()> {
     Ok(())
 }
 
-/// The refund batch: return `bytes` to `owner` if the row for `key` exists,
+/// The refund batch: return the bytes of the row for `key`, if there is one,
 /// and delete the row, in one D1 transaction.
-pub async fn refund_and_forget(db: &D1Database, owner: &str, bytes: u64, key: &str) -> Result<()> {
-    let refund =
-        db.prepare(SQL_REFUND_IF_ROW)
-            .bind(&to_js(&refund_args(owner, bytes, now_secs(), key)))?;
+async fn refund_and_forget(db: &D1Database, key: &str) -> Result<()> {
+    let refund = db
+        .prepare(SQL_REFUND_IF_ROW)
+        .bind(&to_js(&refund_args(key, now_secs())))?;
     let forget = db.prepare(SQL_DELETE_ROW).bind(&to_js(&key_args(key)))?;
     db.batch(vec![refund, forget]).await?;
     Ok(())
+}
+
+/// The storage a removal touches, so the same sequence runs against R2 and D1
+/// and against a model in tests.
+#[allow(async_fn_in_trait)]
+pub trait Files {
+    /// Delete the object (no error when there is none).
+    async fn delete_object(&self, key: &str) -> std::result::Result<(), ()>;
+    /// Return the bytes of the row for `key` and delete the row, as one step.
+    async fn refund(&self, key: &str) -> std::result::Result<(), ()>;
+}
+
+/// [`Files`] over the worker's bindings.
+pub struct Stored<'a> {
+    /// The pods' bucket.
+    pub bucket: &'a Bucket,
+    /// The database with `quota_usage` and `media_expiry`.
+    pub db: &'a D1Database,
+}
+
+impl Files for Stored<'_> {
+    async fn delete_object(&self, key: &str) -> std::result::Result<(), ()> {
+        self.bucket.delete(key).await.map_err(|_| ())
+    }
+    async fn refund(&self, key: &str) -> std::result::Result<(), ()> {
+        refund_and_forget(self.db, key).await.map_err(|_| ())
+    }
+}
+
+/// How far [`remove`] came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Nothing changed: the object could not be deleted.
+    ObjectKept,
+    /// The object is gone; its row and its bytes are still there.
+    NotRefunded,
+    /// All gone.
+    Done,
+}
+
+/// Remove an object that has a row, and return its bytes: every removal of a
+/// file with a row goes through here (DELETE, the sweep, an upload undone).
+///
+/// The object is deleted once more after the row is gone. An upload of the
+/// same name racing this has either not yet looked at its row, so it finds it
+/// gone and removes its own object, or has seen it present, in which case its
+/// write came before that look and so before the second delete, which removes
+/// it. A failed second delete is only logged: there is no row to retry by.
+pub async fn remove(files: &impl Files, key: &str) -> Removal {
+    if files.delete_object(key).await.is_err() {
+        return Removal::ObjectKept;
+    }
+    if files.refund(key).await.is_err() {
+        return Removal::NotRefunded;
+    }
+    if files.delete_object(key).await.is_err() {
+        log_second_delete_failed();
+    }
+    Removal::Done
+}
+
+fn log_second_delete_failed() {
+    #[cfg(target_arch = "wasm32")]
+    console_error!("{{\"media_delete\":{{\"error\":\"second delete failed\"}}}}");
 }
 
 /// The hourly sweep: schema first (a cron isolate may run before any fetch),
@@ -384,18 +446,21 @@ pub async fn sweep(env: &Env) {
         let page_len = rows.len();
         let mut progressed = 0;
         for row in rows {
-            if bucket.delete(&row.r2_key).await.is_err() {
-                stats.r2_failed += 1;
-                continue;
-            }
-            stats.deleted += 1;
-            if refund_and_forget(&db, &row.owner, row.bytes, &row.r2_key)
-                .await
-                .is_err()
-            {
-                stats.d1_failed += 1;
-            } else {
-                progressed += 1;
+            let files = Stored {
+                bucket: &bucket,
+                db: &db,
+            };
+            let removal = remove(&files, &row.r2_key).await;
+            match removal {
+                Removal::ObjectKept => stats.r2_failed += 1,
+                Removal::NotRefunded => {
+                    stats.deleted += 1;
+                    stats.d1_failed += 1;
+                }
+                Removal::Done => {
+                    stats.deleted += 1;
+                    progressed += 1;
+                }
             }
         }
         if !read_next_page(page_len, progressed, pages_read) {
@@ -455,11 +520,11 @@ mod tests {
     }
 
     /// The refund batch as one transaction, with the production binds.
-    fn refund(db: &mut Connection, owner: &str, bytes: u64, key: &str) {
+    fn refund(db: &mut Connection, key: &str) {
         let tx = db.transaction().unwrap();
         tx.execute(
             SQL_REFUND_IF_ROW,
-            params_from_iter(sql(&refund_args(owner, bytes, 9, key))),
+            params_from_iter(sql(&refund_args(key, 9))),
         )
         .unwrap();
         tx.execute(SQL_DELETE_ROW, params_from_iter(sql(&key_args(key))))
@@ -488,8 +553,8 @@ mod tests {
 
     fn sweep_once(db: &mut Connection, now: u64) -> usize {
         let rows = due(db, now);
-        for (key, owner, bytes) in &rows {
-            refund(db, owner, *bytes, key);
+        for (key, _, _) in &rows {
+            refund(db, key);
         }
         rows.len()
     }
@@ -511,7 +576,7 @@ mod tests {
         assert_eq!(used(&db), 7);
         // The R2 delete succeeded but suppose the log was lost and the batch
         // is replayed for the same row: nothing more comes back.
-        refund(&mut db, OWNER, 1000, KEY);
+        refund(&mut db, KEY);
         assert_eq!(sweep_once(&mut db, 100), 0);
         assert_eq!(used(&db), 7);
     }
@@ -522,9 +587,9 @@ mod tests {
         upload(&db, KEY, 1000, 50);
         // Both read the row before either deletes it.
         let rows = due(&db, 100);
-        refund(&mut db, OWNER, 1000, KEY); // owner/admin DELETE
-        for (key, owner, bytes) in &rows {
-            refund(&mut db, owner, *bytes, key); // sweep
+        refund(&mut db, KEY); // owner/admin DELETE
+        for (key, _, _) in &rows {
+            refund(&mut db, key); // sweep
         }
         assert_eq!(used(&db), 0);
         let rows: i64 = db
@@ -561,7 +626,7 @@ mod tests {
             [OWNER],
         )
         .unwrap();
-        refund(&mut db, OWNER, 10, KEY);
+        refund(&mut db, KEY);
         assert_eq!(used(&db), 0);
     }
 
@@ -589,7 +654,7 @@ mod tests {
         // while the R2 put is in flight; the post-put re-read must see Gone.
         let mut db = db();
         upload(&db, KEY, 1000, 50);
-        refund(&mut db, OWNER, 1000, KEY);
+        refund(&mut db, KEY);
         let found: Option<String> = db
             .query_row(
                 SQL_ROW_FOR_KEY,
@@ -656,6 +721,70 @@ mod tests {
         }
     }
 
+    /// The bucket and the database in memory; `between` runs once, between the
+    /// deletion of the object and the refund.
+    struct Model {
+        db: std::cell::RefCell<Connection>,
+        objects: std::cell::RefCell<std::collections::HashSet<String>>,
+        between: std::cell::Cell<Option<fn(&Model)>>,
+    }
+
+    impl Model {
+        fn new() -> Self {
+            Self {
+                db: std::cell::RefCell::new(db()),
+                objects: Default::default(),
+                between: Default::default(),
+            }
+        }
+        /// (stored, rows, billed bytes)
+        fn state(&self) -> (usize, i64, i64) {
+            let db = self.db.borrow();
+            (self.objects.borrow().len(), row_count(&db), used(&db))
+        }
+    }
+
+    impl Files for Model {
+        async fn delete_object(&self, key: &str) -> std::result::Result<(), ()> {
+            self.objects.borrow_mut().remove(key);
+            Ok(())
+        }
+        async fn refund(&self, key: &str) -> std::result::Result<(), ()> {
+            if let Some(f) = self.between.take() {
+                f(self);
+            }
+            refund(&mut self.db.borrow_mut(), key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_upload_that_lands_during_a_removal_is_removed_with_it() {
+        // The put lands, and is confirmed, after the object was deleted and
+        // before the row is.
+        let land = |m: &Model| {
+            m.objects.borrow_mut().insert(KEY.into());
+            assert_eq!(confirm(&m.db.borrow(), KEY), 1);
+        };
+        let m = Model::new();
+        upload(&m.db.borrow(), KEY, 1000, PENDING_SECS);
+        m.between.set(Some(land));
+        let done = futures::executor::block_on(remove(&m, KEY));
+        assert_eq!(done, Removal::Done);
+        assert_eq!(m.state(), (0, 0, 0), "stored without a row, and unbilled");
+    }
+
+    #[test]
+    fn a_refund_is_what_the_row_says_not_what_was_read_before() {
+        // The removal was for a 20 MiB file; by the time it refunds, that file
+        // is gone and a 1,000-byte one has its name.
+        let m = Model::new();
+        upload(&m.db.borrow(), "other", 30 << 20, NEVER);
+        upload(&m.db.borrow(), KEY, 1000, NEVER);
+        futures::executor::block_on(remove(&m, KEY));
+        assert_eq!(m.state(), (0, 1, 30 << 20));
+    }
+
     fn confirm(db: &Connection, key: &str) -> usize {
         db.execute(SQL_CONFIRM, params_from_iter(sql(&confirm_args(key))))
             .unwrap()
@@ -682,7 +811,7 @@ mod tests {
     fn a_delete_during_an_epub_upload_leaves_nothing_to_confirm() {
         let mut db = db();
         upload(&db, KEY, 1000, PENDING_SECS);
-        refund(&mut db, OWNER, 1000, KEY);
+        refund(&mut db, KEY);
         assert_eq!(confirm(&db, KEY), 0, "so the upload removes its object");
         assert_eq!(used(&db), 0);
     }
@@ -694,8 +823,8 @@ mod tests {
         upload(&db, KEY, 1000, PENDING_SECS);
         confirm(&db, KEY);
         // Both requests read the row, then both run the refund batch.
-        refund(&mut db, OWNER, 1000, KEY);
-        refund(&mut db, OWNER, 1000, KEY);
+        refund(&mut db, KEY);
+        refund(&mut db, KEY);
         assert_eq!(used(&db), 700);
     }
 
@@ -714,8 +843,8 @@ mod tests {
             .unwrap();
         assert_eq!(claim(&db), 1);
         assert_eq!(claim(&db), 0, "the second shares the first's row");
-        refund(&mut db, OWNER, 1000, KEY);
-        refund(&mut db, OWNER, 1000, KEY);
+        refund(&mut db, KEY);
+        refund(&mut db, KEY);
         assert_eq!(used(&db), 700);
         // One that claims after the first has finished finds the object gone
         // and drops its claim without a refund.

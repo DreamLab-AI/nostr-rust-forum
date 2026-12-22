@@ -2743,24 +2743,16 @@ async fn fetch_inner(
                         }
                     };
                     if let Some(row) = row {
-                        bucket.delete(&r2_key).await?;
-                        // On failure the row stays; the object is already
-                        // gone. A video's sweep refunds at expiry, an EPUB's
-                        // bytes come back with the next DELETE.
-                        expiry::refund_and_forget(&quota_db, &row.owner, row.bytes, &r2_key)
-                            .await
-                            .ok();
-                        // Second delete, after the row is gone. An upload racing
-                        // this DELETE has either (a) not yet re-read its row, so
-                        // it sees it gone and removes its own object, or (b)
-                        // already re-read it as present, in which case its write
-                        // landed before that read and so before this delete,
-                        // which removes it. Failure is logged only: a retry would
-                        // find no row and refund by size.
-                        if bucket.delete(&r2_key).await.is_err() {
-                            console_error!(
-                                "{{\"media_delete\":{{\"error\":\"second delete failed\"}}}}"
-                            );
+                        // If the refund fails the row stays; the object is
+                        // already gone. A video's sweep refunds at expiry, an
+                        // EPUB's bytes come back with the next DELETE.
+                        let stored = expiry::Stored {
+                            bucket: &bucket,
+                            db: &quota_db,
+                        };
+                        if expiry::remove(&stored, &row.r2_key).await == expiry::Removal::ObjectKept
+                        {
+                            return storage_busy(&env);
                         }
                         notifications::notify_change(&kv, &owner_pubkey, &resource_path, "Delete")
                             .await;
@@ -2943,12 +2935,14 @@ async fn put_zone_attachment(
     } else {
         false
     };
+    let stored = expiry::Stored {
+        bucket,
+        db: quota_db,
+    };
     match expiry::settle_after_put(put_result, absent) {
         expiry::Settle::Keep => {}
         expiry::Settle::RefundAndForget => {
-            expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
-                .await
-                .ok();
+            expiry::remove(&stored, r2_key).await;
         }
     }
     match outcome {
@@ -2969,11 +2963,7 @@ async fn put_zone_attachment(
         expiry::confirm_upload(quota_db, r2_key).await
     };
     if !video && state == expiry::RowState::Unknown {
-        if bucket.delete(r2_key).await.is_ok() {
-            expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
-                .await
-                .ok();
-        }
+        expiry::remove(&stored, r2_key).await;
         return storage_busy(env);
     }
     if state == expiry::RowState::Gone {
