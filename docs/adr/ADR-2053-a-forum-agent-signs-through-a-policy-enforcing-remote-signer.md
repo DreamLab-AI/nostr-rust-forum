@@ -7,7 +7,7 @@ implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: "cb70ec4744c071d3840342c2dc7523153d9e810d"
+verified_commit: "4099e2f0baec4da7673f6f9cdf1e3d5a7e3307e9"
 owner: jjohare
 review_trigger: a request to sign a kind the default policy leaves out; a request for encryption or decryption with an agent's key; approval switched to automatic on a live forum; a change to NIP-46 or NIP-49; a second agent on one signer
 repo: nostr-rust-forum
@@ -124,6 +124,6 @@ Extending `stratum-signer` would have broken its central rule, that no method si
 
 At `verified_commit`: `cargo test -p nostr-bbs-agent-signer`. The tests cover the policy as a table; every refused
 method; the id, author, replay, rate, approval, revocation and log rules through encrypted messages; the published
-BIP-340, NIP-44 and NIP-49 vectors and the NIP-46 example flow; and, over in-process relays, a NIP-46 client built only from the
+BIP-340, NIP-44 and NIP-49 vectors and the NIP-46 example flow; the approval screen on terminals of 40 to 80 columns; and, over in-process relays, a NIP-46 client built only from the
 `nostr` crate, a post published behind a relay sign-in, and a relay that restarts. A `wss://` address is shown to open a TLS
 handshake; no TLS relay was used. No real key, live relay or live forum was used.
