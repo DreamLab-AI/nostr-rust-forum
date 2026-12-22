@@ -20,6 +20,42 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
   - Every request is logged, and a signature leaves only after its log line is on disk.
   - Operator steps are in `docs/runbooks/agent-signer.md`.
+- **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
+  `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
+  - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored
+    key names that account as its granter (`zone_crypto::key_owner::{claimable, granted_by_owner}`). Before, the next
+    account to sign in on a shared browser could read encrypted posts with it.
+  - To find those grants, a device that still has such keys looks at every grant once more. With a signing extension this is
+    offered ("Check my keys"), with an estimate of the requests it may cost, and stops at the first message the extension does
+    not open. Until then the posts stay closed (`zone_crypto::key_check`).
+  - A grant from someone who is no longer an admin is refused when it is looked at again. Such a key stays on the device, and
+    the posts it opened stay closed until a current admin sends the key again.
+  - With an extension, a post whose key is missing no longer starts a run of decryption requests by itself; the same offer
+    is shown instead.
+  - Each stored key records the gift wrap that delivered it.
+- **Board cards: a version's zone must match its board's**, relay, both clients and `nostr-bbs-core` (KF-76, ADR-2035). No
+  schema change.
+  - The relay checks write access to a card against its stored board's zone and refuses a version tagged otherwise
+    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it was first stored with
+    (`blocked: kanban_board_zone_fixed`); an admin may still change their own.
+  - Versions stored earlier with another zone are served only to their author and admins, and neither client shows them.
+    They need no migration; `docs/runbooks/kanban-card-zones.md` lists them.
+- **An approved card move is for the text that was asked about** (KF-77). An approval request names the card's title and
+  description, and a move with other text is refused (`kanban_approval_text_changed`). `KANBAN_APPROVAL_GATE` still ships
+  as `warn`; ask again for moves already pending before setting `enforce`.
+- **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
+- The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
+- **Deleting a member, `nostr-bbs-forum-client`.** When the pod or the auth record
+  could not be cleared, the admin page says which and offers to try again; it used to report success (KF-75).
+- **The relay names the governance contract revision it implements, `nostr-bbs-relay-worker`.** Its NIP-11 document has
+  `contract_version` and `contract_revision` under `nostr_bbs.agent_control_surface`.
+- **The relay's, pod's and search worker's handlers are tested in local workers, in CI:**
+  `scripts/tests/relay-handlers-local-relay.sh` and `scripts/tests/worker-gates-local.sh`, with `worker-build` 0.8.4 (0.8.5
+  does not build these workers).
+- **The upper-case key fold (KF-62). Operator SQL, not run.** A run folds one row per key, and a stopped run is finished only if the
+  row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
+  messages stored under an upper-case author, and nothing can restore them without their authors: count them before
+  deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 
 ## [1.0.0-beta.26] — 2026-12-22
 

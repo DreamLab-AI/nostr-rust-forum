@@ -257,12 +257,15 @@ pub(crate) fn latest_eligible_decision<'a>(
         })
 }
 
-/// The first row that is a card version of `board_coord`, given rows in
-/// latest-first order.
-pub(crate) fn first_card_of_board(rows: Vec<NostrEvent>, board_coord: &str) -> Option<KanbanCard> {
+/// The first row that is a card version `board` holds (named and in its zone),
+/// given rows in latest-first order: the version clients show.
+pub(crate) fn first_card_of_board(
+    rows: Vec<NostrEvent>,
+    board: &KanbanBoard,
+) -> Option<KanbanCard> {
     rows.iter()
         .filter_map(KanbanCard::from_event)
-        .find(|c| c.board == board_coord)
+        .find(|c| board.holds(c))
 }
 
 impl NostrRelayDO {
@@ -303,13 +306,23 @@ impl NostrRelayDO {
         pubkey: &str,
         d: &str,
     ) -> std::result::Result<Option<KanbanBoard>, ()> {
+        let event = self.kanban_board_event(pubkey, d).await?;
+        Ok(event.as_ref().and_then(KanbanBoard::from_event))
+    }
+
+    /// The latest board event at `(pubkey, d)`, whether or not it parses.
+    pub(super) async fn kanban_board_event(
+        &self,
+        pubkey: &str,
+        d: &str,
+    ) -> std::result::Result<Option<NostrEvent>, ()> {
         let rows = self
             .kanban_query_events(
                 SELECT_BOARD_SQL,
                 &[JsValue::from_str(pubkey), JsValue::from_str(d)],
             )
             .await?;
-        Ok(rows.first().and_then(KanbanBoard::from_event))
+        Ok(rows.into_iter().next())
     }
 
     /// A non-admin kind-5 that would delete a card version and so expose an
@@ -379,7 +392,8 @@ impl NostrRelayDO {
             let Ok(Some(board)) = self.kanban_board(board_pk, board_d).await else {
                 continue;
             };
-            if board.approval_columns.is_empty() {
+            // A version the board does not hold is not one clients show.
+            if board.approval_columns.is_empty() || !board.holds(&deleted) {
                 continue;
             }
             let prior_rows = match self
@@ -396,7 +410,7 @@ impl NostrRelayDO {
                 Ok(rows) => rows,
                 Err(()) => return Some(ApprovalRefusal::Unverifiable),
             };
-            if let Some(remaining) = first_card_of_board(prior_rows, &deleted.board) {
+            if let Some(remaining) = first_card_of_board(prior_rows, &board) {
                 if deletion_reveals_approval_entry(&board, &deleted, &remaining) {
                     return Some(ApprovalRefusal::DeletionEntry);
                 }
@@ -478,7 +492,7 @@ impl NostrRelayDO {
             Ok(rows) => rows,
             Err(()) => return KanbanGate::Refused(ApprovalRefusal::Unverifiable),
         };
-        let prior = first_card_of_board(prior_rows, &incoming.board);
+        let prior = first_card_of_board(prior_rows, &board);
         let now = auth::js_now_secs();
         if !entry_requires_approval_at(Some(&board), prior.as_ref(), &incoming, now) {
             return KanbanGate::NotGated;
@@ -899,8 +913,36 @@ mod tests {
             .iter()
             .map(|id| card_event(id, "x", 1, BOARD_COORD, "todo"))
             .collect();
-        let first = first_card_of_board(events, BOARD_COORD).unwrap();
+        let board = KanbanBoard::from_event(&board_event("b", BOARD_PK, "board1", &[])).unwrap();
+        let first = first_card_of_board(events, &board).unwrap();
         assert_eq!(first.id, "a-tie");
+    }
+
+    #[test]
+    fn a_version_outside_the_boards_zone_is_no_prior_version() {
+        let mut board = board_event("b", BOARD_PK, "board1", &["done"]);
+        board.tags.push(tag(&["zone", "family"]));
+        let board = KanbanBoard::from_event(&board).unwrap();
+        let version = |id: &str, zone: Option<&str>| {
+            let mut e = card_event(id, "cc", 5, BOARD_COORD, "done");
+            e.tags.extend(zone.map(|z| tag(&["zone", z])));
+            e
+        };
+        let stray = [version("untagged", None), version("other", Some("public"))];
+        assert_eq!(first_card_of_board(stray.to_vec(), &board), None);
+        let mut rows = stray.to_vec();
+        rows.push(version("held", Some("family")));
+        assert_eq!(first_card_of_board(rows, &board).unwrap().id, "held");
+        // The deletion gate passes over a deleted version the board does not
+        // hold, and both gates look for the version the board holds.
+        let source = include_str!("kanban_gate.rs");
+        let code = source.split("mod tests {").next().unwrap();
+        assert!(code.contains("|| !board.holds(&deleted)"));
+        assert_eq!(
+            code.matches("first_card_of_board(prior_rows, &board)")
+                .count(),
+            2
+        );
     }
 
     // -- 18: claim idempotency ----------------------------------------------------
@@ -1278,7 +1320,7 @@ mod tests {
             .iter()
             .map(|id| card_event(id, "ca", 5, BOARD_COORD, "done"))
             .collect();
-        let remaining = first_card_of_board(events, BOARD_COORD).unwrap();
+        let remaining = first_card_of_board(events, &board).unwrap();
         assert!(deletion_reveals_approval_entry(
             &board, &deleted, &remaining
         ));

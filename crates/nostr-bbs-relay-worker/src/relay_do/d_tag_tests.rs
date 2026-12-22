@@ -155,9 +155,17 @@ fn an_event_whose_kind_needs_a_name_is_refused_without_one() {
     use super::nip_handlers::unnamed_event_refusal;
     const REFUSED: Option<&str> =
         Some("invalid: event_unnamed (the first d tag of this kind must hold a name)");
-    let named = [
-        30078, 30301, 30302, 30910, 30916, 31400, 31402, 31403, 31405, 31923, 31925,
-    ];
+    let named: Vec<u64> = [30078, 30301, 30302]
+        .into_iter()
+        .chain(30910..=30916)
+        .chain(31400..=31405)
+        .chain(31922..=31925)
+        .collect();
+    // The runbook's query for those already stored asks about the same kinds.
+    let runbook = include_str!("../../../../docs/runbooks/normalising-mixed-case-pubkeys.md");
+    let list: Vec<String> = named.iter().map(u64::to_string).collect();
+    let query = format!("d_tag = '' AND kind IN ({})", list.join(","));
+    assert!(runbook.contains(&query), "{query}");
     for kind in named {
         for tags in [
             vec![],

@@ -22,13 +22,14 @@ use crate::admin::settings::SettingsTab;
 use crate::admin::user_table::{AdminToggleCb, DeleteCb};
 use crate::admin::user_table::{UpdateCohortsCb, UserTable};
 use crate::admin::zone_encryption::ZoneEncryptionTab;
-use crate::admin::{provide_admin, use_admin, AdminTab, MemberLoad, MembersView};
+use crate::admin::{provide_admin, use_admin, AdminTab, MemberLoad, MembersView, Unfinished};
 use crate::auth::use_auth;
 use crate::components::admin_checklist::AdminChecklist;
-use crate::components::copy_key::KeyedTextView;
+use crate::components::copy_key::{CopyKey, KeyedTextView};
 use crate::components::toast::{use_toasts, ToastVariant};
 use crate::relay::{ConnectionState, RelayConnection};
 use crate::stores::zone_access::use_zone_access;
+use crate::utils::Abbrev;
 
 /// Admin panel page component. Checks auth + admin status before rendering.
 #[component]
@@ -787,6 +788,17 @@ fn UsersTab() -> impl IntoView {
         }
     };
 
+    let unfinished = admin.state.unfinished_deletions;
+    let admin_for_finish = StoredValue::new(admin.clone());
+    let on_finish_deletion = move |entry: Unfinished| {
+        if let Some(signer) = auth.get_signer() {
+            let admin = admin_for_finish.get_value();
+            spawn_local(async move {
+                admin.finish_deletion_signer(&entry, &*signer).await;
+            });
+        }
+    };
+
     let member_load = admin.state.member_load;
     let admin_for_refresh = admin.clone();
     let on_refresh = move |_| refresh_members(admin_for_refresh.clone(), auth);
@@ -875,6 +887,32 @@ fn UsersTab() -> impl IntoView {
                     </button>
                 </form>
             </div>
+
+            // Deletions whose pod or auth clean-up failed. The member is off
+            // the list below, so this is the only place to finish them.
+            {move || unfinished.get().into_iter().map(|entry| {
+                let retry = entry.clone();
+                view! {
+                    <div role="alert" class="bg-amber-500/10 border border-amber-500/40 rounded-lg p-4 text-sm text-amber-200 space-y-2">
+                        <p>
+                            <CopyKey full=entry.pubkey.clone() display=Abbrev::Long.apply(&entry.pubkey) />
+                            " is no longer a member, but the deletion is not finished. Still stored:"
+                        </p>
+                        <ul class="list-disc pl-5">
+                            {entry.left.into_iter().map(|(part, why)| view! {
+                                <li>{format!("{} ({why})", part.left())}</li>
+                            }).collect_view()}
+                        </ul>
+                        <button
+                            on:click=move |_| on_finish_deletion(retry.clone())
+                            disabled=move || is_loading.get()
+                            class="border border-amber-500/40 hover:border-amber-400 rounded px-3 py-1 transition-colors disabled:opacity-50"
+                        >
+                            "Try again"
+                        </button>
+                    </div>
+                }
+            }).collect_view()}
 
             // User table
             <div>

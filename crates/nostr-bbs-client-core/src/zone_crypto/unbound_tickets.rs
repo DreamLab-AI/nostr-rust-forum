@@ -47,10 +47,9 @@ pub struct HeldTicket {
 /// The held tickets to judge again at sign-in. With `ZONE_GROUPS_ENABLED` off
 /// there are none, and `stored` (the read of the device's list) does not run.
 pub async fn to_replay(
-    enabled: bool,
     stored: impl std::future::Future<Output = Option<Vec<HeldTicket>>>,
 ) -> Vec<HeldTicket> {
-    if enabled {
+    if super::tickets::zone_groups_enabled() {
         stored.await.unwrap_or_default()
     } else {
         Vec::new()
@@ -276,9 +275,11 @@ mod tests {
     #[test]
     fn held_tickets_are_not_even_read_with_the_feature_off() {
         let stored = || async { Some(vec![held("g", 1, 1)]) };
-        assert_eq!(block_on(to_replay(true, stored())).len(), 1);
-        assert!(block_on(to_replay(true, async { None })).is_empty());
         let unread = async { panic!("read with the feature off") };
-        assert!(block_on(to_replay(false, unread)).is_empty());
+        assert!(block_on(to_replay(unread)).is_empty());
+        super::super::tickets::with_zone_groups_on(|| {
+            assert_eq!(block_on(to_replay(stored())).len(), 1);
+            assert!(block_on(to_replay(async { None })).is_empty());
+        });
     }
 }

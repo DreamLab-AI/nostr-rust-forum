@@ -58,9 +58,29 @@ pub fn zone_groups_enabled() -> bool {
 }
 
 /// Native builds (the unit tests) have no `window`: the switch is off.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
 pub fn zone_groups_enabled() -> bool {
     false
+}
+
+#[cfg(all(not(target_arch = "wasm32"), test))]
+thread_local! {
+    static ZONE_GROUPS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This crate's own tests: off, except inside [`with_zone_groups_on`].
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub fn zone_groups_enabled() -> bool {
+    ZONE_GROUPS_ON.get()
+}
+
+/// Run `f` as if the page had `ZONE_GROUPS_ENABLED` on. A panic in `f` fails
+/// the test, whose thread and switch go with it.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub(super) fn with_zone_groups_on(f: impl FnOnce()) {
+    ZONE_GROUPS_ON.set(true);
+    f();
+    ZONE_GROUPS_ON.set(false);
 }
 
 /// Why a ticket was refused.
