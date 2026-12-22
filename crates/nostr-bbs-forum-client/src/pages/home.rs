@@ -196,7 +196,7 @@ pub fn HomePage() -> impl IntoView {
                     <FeatureCard
                         icon="\u{1F512}"
                         title="Private by default"
-                        description="Your conversations stay between you and the people you choose. We can't read them."
+                        description="The text of your private messages stays between you and the people you choose. We can't read it."
                     />
                     <FeatureCard
                         icon="\u{1F4E6}"
@@ -228,7 +228,7 @@ pub fn HomePage() -> impl IntoView {
                             <li>
                                 <span class="text-gray-300">"End-to-end encrypted messages. "</span>
                                 "Direct messages use NIP-44 encryption, so only you and the person you're "
-                                "talking to can read them."
+                                "talking to can read the text. Pictures are not encrypted."
                             </li>
                             <li>
                                 <span class="text-gray-300">"An identity that's yours. "</span>

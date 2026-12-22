@@ -73,8 +73,9 @@ pub fn GlossaryPage() -> impl IntoView {
                          might be watching it — only ever sees gibberish."
                     </p>
                     <p class="text-gray-400">
-                        "Your private messages on this forum are end-to-end encrypted, so no one \
-                         in the middle can read them."
+                        "The text of your private messages on this forum is end-to-end encrypted, so \
+                         no one in the middle can read it. Pictures you add to a private message are not \
+                         encrypted."
                     </p>
                 </Entry>
 

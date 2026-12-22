@@ -278,7 +278,7 @@ pub fn DmChatPage() -> impl IntoView {
                                     {lock_icon_tiny()}
                                     <InfoTerm
                                         term="End-to-end encrypted"
-                                        explainer="Messages are scrambled on your device and only unscrambled on theirs — the server (and anyone watching it) only ever sees gibberish."
+                                        explainer="This covers the text of your messages: it is scrambled on your device and only unscrambled on theirs, so the server only sees gibberish. Pictures are not encrypted."
                                         slug="encryption"
                                     />
                                 </span>
@@ -334,7 +334,7 @@ pub fn DmChatPage() -> impl IntoView {
                                             "Messages are encrypted ("
                                             <InfoTerm
                                                 term="NIP-44"
-                                                explainer="The encryption standard that scrambles your messages so only you and the recipient can read them — not even the server."
+                                                explainer="The encryption standard that scrambles the text of your messages so only you and the recipient can read it, not even the server. Pictures are not encrypted."
                                                 slug="nip44"
                                             />
                                             ")"

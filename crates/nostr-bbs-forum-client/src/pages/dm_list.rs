@@ -311,7 +311,7 @@ pub fn DmListPage() -> impl IntoView {
                         "Encrypted ("
                         <InfoTerm
                             term="NIP-44"
-                            explainer="The encryption standard that scrambles your messages so only you and the recipient can read them — not even the server."
+                            explainer="The encryption standard that scrambles the text of your messages so only you and the recipient can read it, not even the server. Pictures are not encrypted."
                             slug="nip44"
                         />
                         ")"

@@ -55,6 +55,52 @@ fn the_notice_shows_its_line_and_its_button_asks_again() {
 }
 
 #[test]
+fn a_private_message_page_says_its_pictures_are_not_encrypted() {
+    // Above the panel's states, so it is there before and after a picture is chosen.
+    let panel = code(include_str!("components/image_upload.rs"));
+    let view = panel
+        .split_once("view! { <div class=\"glass-card")
+        .unwrap()
+        .1;
+    let above = between(view, ">", "{move || match state.get()");
+    assert!(above.contains("{PICTURE_NOTE}"));
+    let note = between(&panel, "const PICTURE_NOTE: &str =", ";");
+    assert!(note.contains("Pictures are not encrypted"));
+
+    // Every promise of secrecy is about the text of a message.
+    let promises = [
+        include_str!("pages/dm_chat.rs"),
+        include_str!("pages/dm_list.rs"),
+    ]
+    .map(code);
+    let mut seen = 0;
+    for page in &promises {
+        for promise in page.split("explainer=\"").skip(1) {
+            let (promise, slug) = promise.split_once("\" slug=\"").unwrap();
+            if !["encryption", "nip44"].iter().any(|s| slug.starts_with(s)) {
+                continue;
+            }
+            assert!(promise.contains("the text of your messages"), "{promise}");
+            assert!(promise.contains("Pictures are not encrypted"), "{promise}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 3);
+    let glossary = code(include_str!("pages/glossary.rs"));
+    let entry = between(&glossary, "<Entry id=\"encryption\"", "</Entry>");
+    assert!(entry.contains("The text of your private messages"));
+    assert!(entry.contains("Pictures you add to a private message are not"));
+    let home = code(include_str!("pages/home.rs"));
+    let card = between(&home, "title=\"Private by default\"", "/>");
+    assert!(card.contains("The text of your private messages"));
+    let detail = between(&home, "\"End-to-end encrypted messages. \"", "</li>");
+    assert!(detail.contains("can read the text. Pictures are not encrypted."));
+    let footer = between(&code(include_str!("app.rs")), "<footer", "</footer>").to_string();
+    assert!(footer.contains("Private message text is end-to-end encrypted"));
+    assert!(!footer.contains("\"End-to-end encrypted\""));
+}
+
+#[test]
 fn the_relay_list_is_not_signed_before_the_relay_sign_in() {
     let app = code(include_str!("app.rs"));
     let effect = between(&app, "let published_relay_list =", "let pubkey =");
