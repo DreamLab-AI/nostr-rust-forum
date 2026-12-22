@@ -11,6 +11,13 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 - **Behaviour change: `check_approved_entry` refuses a move whose title or description is not what the request asked
   about** (new `ApprovalRefusal::TextChanged`; a `match` on the enum needs the new arm). Requests built by this crate name
   the text in a `card_text` tag (`CARD_TEXT_TAG`, `card_text_digest`); one without it approves no move.
+- New `card_to_approve` and `ApproveRefusal`: the card an approval request is about, as its board shows it, if an approver
+  may sign for it. A client calls it before signing an approval and shows the card it returns.
+- **Behaviour change: `create_card_approval_request_signer` refuses a title, card id or column over 200 characters
+  (`MAX_REQUEST_TEXT_CHARS`, `KanbanError::TextTooLong`) or with control, separator, text-direction or invisible characters
+  (`KanbanError::UnsafeText`)**, and writes title and column as JSON strings (new `quoted_request_text`; the refused
+  characters are listed at `is_refused_request_char`). A `match` on
+  `KanbanError` needs the two new arms.
 
 ## [1.0.0-beta.26] — 2026-12-22
 

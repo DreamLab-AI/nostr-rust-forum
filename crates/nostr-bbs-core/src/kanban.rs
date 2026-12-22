@@ -161,12 +161,12 @@ pub enum KanbanError {
     /// Text that would be copied into what an approver reads holds a control,
     /// separator, text-direction or invisible character.
     #[error(
-        "card title or column has a control, separator, text-direction or invisible character"
+        "card title, card id or column has a control, separator, text-direction or invisible character"
     )]
     UnsafeText,
-    /// A card title or column is too long for an approval request
+    /// A card title, card id or column is too long for an approval request
     /// ([`MAX_REQUEST_TEXT_CHARS`]).
-    #[error("card title or column is longer than 200 characters")]
+    #[error("card title, card id or column is longer than 200 characters")]
     TextTooLong,
 }
 
@@ -810,86 +810,99 @@ fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>
     tags
 }
 
-/// The longest card title and target column an approval request takes, in
-/// characters.
+/// The longest card title, card id and target column an approval request takes,
+/// in characters.
 pub const MAX_REQUEST_TEXT_CHARS: usize = 200;
 
-/// A character that could make text read as other than it is written: a control,
-/// line or paragraph separator, text-direction or invisible character. The two
-/// joiners stay allowed: some scripts and emoji need them.
-fn disturbs_text(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{ad}'
-                | '\u{61c}'
-                | '\u{200b}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}'
-        )
+/// Whether a request's quoted text may not hold `c`, because it could make the
+/// text read as other than it is written. The one list of such characters:
+///
+/// - U+0000-U+001F, U+007F-U+009F: controls, line breaks and tabs included
+/// - U+00AD: soft hyphen
+/// - U+061C, U+200E, U+200F: direction marks
+/// - U+200B: zero-width space
+/// - U+2028, U+2029: line and paragraph separators
+/// - U+202A-U+202E, U+2066-U+2069: direction embeddings, overrides and isolates
+/// - U+2060-U+2065: word joiner and invisible operators
+/// - U+FEFF: byte order mark
+/// - U+E0000-U+E007F: tag characters
+///
+/// The joiners U+200C and U+200D are allowed: some scripts and emoji need them.
+pub fn is_refused_request_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
-/// The first words of an approval request's readable text. The title and column
-/// are JSON string literals, so neither can end its own quotation.
-fn move_line(title: &str, target_col: &str) -> String {
-    let quoted = |s: &str| serde_json::Value::from(s).to_string();
-    format!(
-        "Move card {} to column {}",
-        quoted(title),
-        quoted(target_col)
-    )
+/// `text` (a card's title or id, or a column's id) as a JSON string literal, to
+/// be quoted in a request's readable text: it cannot end its own quotation.
+///
+/// # Errors
+///
+/// [`KanbanError::UnsafeText`] for a character [`is_refused_request_char`]
+/// names; [`KanbanError::TextTooLong`] over [`MAX_REQUEST_TEXT_CHARS`].
+/// Nothing is cut short.
+///
+/// ```
+/// use nostr_bbs_core::quoted_request_text;
+///
+/// assert_eq!(quoted_request_text("Say \"hi\"").unwrap(), r#""Say \"hi\"""#);
+/// assert!(quoted_request_text("two\nlines").is_err());
+/// ```
+pub fn quoted_request_text(text: &str) -> Result<String, KanbanError> {
+    if text.chars().any(is_refused_request_char) {
+        return Err(KanbanError::UnsafeText);
+    }
+    if text.chars().count() > MAX_REQUEST_TEXT_CHARS {
+        return Err(KanbanError::TextTooLong);
+    }
+    Ok(serde_json::Value::from(text).to_string())
 }
 
 /// Build a kanban approval request (kind 31402) for moving `card` into the
 /// approval-gated `target_col`, using a [`Signer`]. The content is a short
-/// human-readable summary, with the `note`, if any, in `fields` as well.
+/// human-readable summary ending with the `note`, if any.
 ///
 /// All of it is the requester's word: an approver is shown the card itself
-/// ([`card_to_approve`]). Refused when the title or `target_col` holds a
-/// control, separator, text-direction or invisible character
-/// ([`KanbanError::UnsafeText`]) or is longer than [`MAX_REQUEST_TEXT_CHARS`]
-/// ([`KanbanError::TextTooLong`]); such characters in the note become spaces.
+/// ([`card_to_approve`]). The title, the card's id and `target_col`
+/// are taken only as [`quoted_request_text`] takes them; characters it refuses
+/// become spaces in the note.
 pub async fn create_card_approval_request_signer(
     signer: &dyn Signer,
     card: &KanbanCard,
     target_col: &str,
     note: &str,
 ) -> Result<NostrEvent, KanbanError> {
-    if card
-        .title
-        .chars()
-        .chain(target_col.chars())
-        .any(disturbs_text)
-    {
-        return Err(KanbanError::UnsafeText);
+    quoted_request_text(&card.d_tag)?;
+    let mut summary = format!(
+        "Move card {} to column {}",
+        quoted_request_text(&card.title)?,
+        quoted_request_text(target_col)?
+    );
+    if !note.is_empty() {
+        let note = note.replace(is_refused_request_char, " ");
+        summary = format!("{summary} — {note}");
     }
-    if [card.title.as_str(), target_col]
-        .iter()
-        .any(|t| t.chars().count() > MAX_REQUEST_TEXT_CHARS)
-    {
-        return Err(KanbanError::TextTooLong);
-    }
-    let note = note.replace(disturbs_text, " ");
     // ActionRequest-shaped JSON so the governance panel registry ingests the
     // request into its actions list (a plain-string content is silently
     // dropped by `PanelRegistry::ingest_event`).
-    let mut fields = serde_json::json!({
-        "card_title": card.title,
-        "card_d": card.d_tag,
-        "board": card.board,
-        "target_col": target_col,
-    });
-    let mut summary = move_line(&card.title, target_col);
-    if !note.is_empty() {
-        summary = format!("{summary} — {note}");
-        fields["note"] = note.into();
-    }
     let content = crate::governance::canonical_json_string(&serde_json::json!({
-        "fields": fields,
+        "fields": {
+            "card_title": card.title,
+            "card_d": card.d_tag,
+            "board": card.board,
+            "target_col": target_col,
+        },
         "reasoning": summary,
         "risk_tier": "medium",
     }));
@@ -2381,14 +2394,47 @@ mod tests {
     }
 
     #[test]
-    fn a_request_carries_its_note_apart_from_the_text() {
-        let note = |note: &str| {
-            let request = request_for("T", "done", note).unwrap();
-            let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
-            body["fields"]["note"].clone()
-        };
-        assert_eq!(note("why"), "why");
-        assert!(note("").is_null());
+    fn a_requests_note_is_one_line_and_its_card_id_is_limited() {
+        let request = request_for("T", "done", "a\nb\u{202e}c").unwrap();
+        let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
+        assert_eq!(
+            body["reasoning"],
+            "Move card \"T\" to column \"done\" — a b c"
+        );
+        for (len, ok) in [(200, true), (201, false)] {
+            let mut card = gate_card("a", "todo", None);
+            card.d_tag = "c".repeat(len);
+            let signer = test_signer();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "");
+            assert_eq!(block_on(request).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn the_refused_characters_are_exactly_these() {
+        let listed = [
+            0x0..=0x1f,
+            0x7f..=0x9f,
+            0xad..=0xad,
+            0x61c..=0x61c,
+            0x200b..=0x200b,
+            0x200e..=0x200f,
+            0x2028..=0x202e,
+            0x2060..=0x2069,
+            0xfeff..=0xfeff,
+            0xe0000..=0xe007f,
+        ];
+        for c in '\0'..=char::MAX {
+            let refused = listed.iter().any(|r| r.contains(&u32::from(c)));
+            assert_eq!(is_refused_request_char(c), refused, "{c:?}");
+            if refused {
+                let text = format!("a{c}b");
+                assert!(matches!(
+                    quoted_request_text(&text),
+                    Err(KanbanError::UnsafeText)
+                ));
+            }
+        }
     }
 
     #[test]
