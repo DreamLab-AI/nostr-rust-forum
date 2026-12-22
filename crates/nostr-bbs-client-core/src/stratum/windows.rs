@@ -38,6 +38,39 @@ pub enum Action {
 }
 
 impl Windows {
+    /// Whether typed input is frozen: a confirmed switch is not yet acknowledged.
+    pub fn input_frozen(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Put `typed` into the unsent `draft`, unless input is frozen.
+    pub fn type_into(&self, draft: &mut String, typed: String) {
+        if !self.input_frozen() {
+            *draft = typed;
+        }
+    }
+
+    /// The bytes a submitted `draft` sends: the line and Enter, or nothing while frozen.
+    pub fn command_line(&self, draft: &str) -> Option<Vec<u8>> {
+        (!self.input_frozen()).then(|| [draft.as_bytes(), b"\r"].concat())
+    }
+
+    /// [`Windows::pin`], clearing the unsent `draft` if the switch starts.
+    pub fn pin_over(&mut self, draft: &mut String) -> Option<String> {
+        let frame = self.pin()?;
+        draft.clear();
+        Some(frame)
+    }
+
+    /// [`Windows::reply`], clearing the unsent `draft` as the view changes.
+    pub fn reply_over(&mut self, draft: &mut String, text: &str) -> Action {
+        let action = self.reply(text);
+        if matches!(action, Action::Resume(_)) {
+            draft.clear();
+        }
+        action
+    }
+
     pub fn probe(&mut self) -> bool {
         if self.cooling || self.waiting || self.pending.is_some() {
             return false;
