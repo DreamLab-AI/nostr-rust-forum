@@ -1,7 +1,7 @@
 //! The program on a terminal of its own.
 
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
@@ -35,7 +35,24 @@ impl Terminal {
     }
 
     /// Run `program` on a terminal of this size, in the mode `set` leaves.
-    pub fn with(mut program: Command, columns: u16, rows: u16, set: impl Fn(&mut Termios)) -> Self {
+    pub fn with(program: Command, columns: u16, rows: u16, set: impl Fn(&mut Termios)) -> Self {
+        Self::start(program, columns, rows, set, None)
+    }
+
+    /// As [`Terminal::with`], but with standard output in a pipe.
+    pub fn piped(program: Command, set: impl Fn(&mut Termios)) -> (Self, ChildStdout) {
+        let mut terminal = Self::start(program, 80, 24, set, Some(Stdio::piped()));
+        let output = terminal.child.stdout.take().expect("a pipe");
+        (terminal, output)
+    }
+
+    fn start(
+        mut program: Command,
+        columns: u16,
+        rows: u16,
+        set: impl Fn(&mut Termios),
+        stdout: Option<Stdio>,
+    ) -> Self {
         use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
         let pty = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("pty");
         grantpt(&pty).and_then(|()| unlockpt(&pty)).expect("pty");
@@ -55,7 +72,7 @@ impl Terminal {
         };
         let child = program
             .stdin(open())
-            .stdout(open())
+            .stdout(stdout.unwrap_or_else(open))
             .stderr(open())
             .spawn()
             .expect("spawn");

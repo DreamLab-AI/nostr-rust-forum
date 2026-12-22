@@ -649,33 +649,29 @@ fn request_rows(state: &Path, item: &Waiting) -> Result<Vec<String>, Error> {
     Ok(rows)
 }
 
-/// Rows of [`say_identity`].
-const IDENTITY_ROWS: usize = 2;
-
 /// The event a request becomes if it is dated `created_at`.
-fn say_identity(item: &Waiting, created_at: u64) {
-    show::say(&format!(
-        "  {} tags, dated {created_at}",
-        item.draft.tags.len()
-    ));
-    show::say(&format!("  event id {}", item.event_id(created_at)));
+fn identity_rows(item: &Waiting, created_at: u64) -> Vec<String> {
+    vec![
+        format!("  {} tags, dated {created_at}", item.draft.tags.len()),
+        format!("  event id {}", item.event_id(created_at)),
+    ]
 }
 
 fn pending(state: &Path) -> Result<(), Error> {
     check_operator(state)?;
-    let (_mode, _signals) = line_mode()?;
     show::check_columns()?;
     let items = approvals::list(state)?;
+    let mut rows = Vec::new();
     for item in &items {
-        show::say_rows(&request_rows(state, item)?);
-        say_identity(item, item.draft.created_at);
-        show::say("");
+        rows.extend(request_rows(state, item)?);
+        rows.extend(identity_rows(item, item.draft.created_at));
+        rows.push(String::new());
     }
-    show::say(&format!(
+    rows.push(format!(
         "{} waiting. The approve command dates the event, so its id changes.",
         items.len()
     ));
-    Ok(())
+    show::list(&rows)
 }
 
 fn find_waiting(state: &Path, prefix: &str) -> Result<Waiting, Error> {
@@ -713,13 +709,14 @@ fn approve(args: &Decide) -> Result<(), Error> {
         show::say("Not approved. It is still waiting.");
         Ok(())
     };
-    if !show::page(&request_rows(state, &item)?, IDENTITY_ROWS)? {
+    let after = identity_rows(&item, now_secs()).len();
+    if !show::page(&request_rows(state, &item)?, after)? {
         return refused();
     }
     // Dated after the reading, which may take longer than the policy lets a
     // date lie in the past.
     let created_at = now_secs();
-    say_identity(&item, created_at);
+    show::say_rows(&identity_rows(&item, created_at));
     let typed = show::answer(&format!(
         "To sign exactly this, type the first {TYPED_ID_CHARS} characters of the event id: "
     ))?

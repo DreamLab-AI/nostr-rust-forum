@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -448,6 +449,63 @@ fn a_terminal_left_in_raw_mode_is_put_right_and_back() {
     assert_eq!(rows, screen.shown.matches('\n').count());
     assert_eq!(modes(&screen.mode()), modes(&before));
     assert_eq!(desk.signed(), 0);
+}
+
+/// `pending`, with more to list than a pipe holds.
+fn long_list() -> (Desk, Command) {
+    let mut desk = Desk::new();
+    for i in 0..5 {
+        desk.queue(&reply(&format!("{i}{}", long_reply()), now_secs()));
+    }
+    let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
+    program.args(["pending", "--state", desk.state()]);
+    (desk, program)
+}
+
+/// As the shell's `pending | less` does. The terminal belongs to the other
+/// program then, so its mode is not this one's to change.
+#[test]
+fn a_piped_list_leaves_the_terminal_alone() {
+    let (_desk, list) = long_list();
+    // More than a pipe holds, so the program waits in the middle of it.
+    let (mut screen, mut output) = Terminal::piped(list, raw);
+    let mut wanted = screen.mode();
+    raw(&mut wanted);
+    output.read_exact(&mut [0]).expect("a first byte");
+    std::thread::sleep(Duration::from_millis(500));
+    let during = screen.mode();
+    assert_eq!(modes(&during), modes(&wanted), "changed while piped");
+    // The reader goes early, as when `less` is left.
+    drop(output);
+    assert!(!screen.wait().success());
+    assert_eq!(modes(&screen.mode()), modes(&wanted), "changed at the end");
+    assert_eq!(screen.next(&["panicked"]), None, "{}", screen.shown);
+}
+
+/// As the shell's `pending > file &` does, and `pending &`. A job in the
+/// background is stopped if it changes the terminal's mode.
+#[test]
+fn a_list_in_the_background_is_not_stopped() {
+    let (desk, list) = long_list();
+    let file = desk.rig.state().join("list");
+    for to_file in [true, false] {
+        let to = if to_file { "> \"$0\"" } else { "" };
+        let mut program = Command::new("setsid");
+        program.args(["-c", "bash", "-c"]);
+        program.arg(format!("set -m; \"$@\" {to} & wait $!; echo \"ended $?.\""));
+        program.arg(&file).arg(list.get_program());
+        program.args(list.get_args());
+        let mut screen = Terminal::with(program, 80, 24, |_| {});
+        let before = modes(&screen.mode());
+        screen.next(&["never printed"]);
+        let end = screen.shown.contains("ended 0.");
+        assert!(end, "to a file: {to_file}: {}", screen.shown);
+        assert_eq!(modes(&screen.mode()), before);
+        assert_eq!(screen.shown.contains("5 waiting."), !to_file);
+    }
+    let listed = std::fs::read_to_string(&file).expect("the list");
+    assert!(listed.contains("5 waiting.") && !listed.contains('\r'));
+    check_rows(&listed, 76);
 }
 
 /// Reading takes time. The event is dated when the question comes, so that the

@@ -311,6 +311,36 @@ pub fn say_rows(rows: &[String]) {
     rows.iter().for_each(|row| print(row));
 }
 
+/// Print a whole list of such rows, for a command that asks nothing.
+///
+/// It never changes a terminal's mode. If the output goes elsewhere, the
+/// terminal belongs to another program, such as a pager; and a job in the
+/// background that changes it is stopped. All a list needs from the mode is
+/// that each row starts at the left edge, so on a terminal each ends with a
+/// carriage return as well, which does no harm where the terminal adds one.
+pub fn list(rows: &[String]) -> Result<(), Error> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let end = if out.is_terminal() {
+        let mode = tcgetattr(&out).map_err(mode_error)?.output_modes;
+        // Such a terminal turns the carriage return into a line feed.
+        if mode.contains(OutputModes::OPOST | OutputModes::OCRNL)
+            && !mode.contains(OutputModes::ONLCR)
+        {
+            return Err(Error::Invalid(
+                "this terminal is in a mode that would misplace the rows; run stty sane".into(),
+            ));
+        }
+        "\r\n"
+    } else {
+        "\n"
+    };
+    // Whoever reads a pipe may leave early. That is an error, not a panic.
+    out.write_all((rows.join(end) + end).as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| Error::Io(format!("standard output: {e}")))
+}
+
 /// The columns and rows of the terminal on standard output. Zero is what a
 /// terminal gives that does not know its size.
 fn size() -> (usize, usize) {
@@ -348,8 +378,9 @@ pub fn check_size() -> Result<usize, Error> {
     Ok(size.1)
 }
 
-/// A terminal in the mode the approval screen needs, until this is dropped or
-/// [`LineMode::restore`] is called.
+/// The terminal in the mode the approval screen needs, until this is dropped or
+/// [`LineMode::restore`] is called. Only for a command that asks its questions
+/// there, with standard input and output both on it.
 ///
 /// Another program may have left it otherwise. Without line editing one read
 /// can hold many lines, and typed-ahead ones could no longer be dropped.
@@ -357,39 +388,32 @@ pub fn check_size() -> Result<usize, Error> {
 /// its margin.
 #[derive(Debug)]
 pub struct LineMode {
-    input: Option<Termios>,
-    output: Option<Termios>,
+    input: Termios,
+    output: Termios,
 }
 
 impl LineMode {
-    /// Set the mode on standard input and output, where they are terminals.
+    /// Set the mode on standard input and output.
+    ///
+    /// # Errors
+    ///
+    /// If either is not a terminal. Neither is changed then.
     pub fn set() -> Result<Self, Error> {
-        let mut was = Self {
-            input: None,
-            output: None,
-        };
         let (input, output) = (std::io::stdin(), std::io::stdout());
-        // Each is noted before it is changed, so dropping `was` undoes it.
-        if input.is_terminal() {
-            was.input = Some(tcgetattr(&input).map_err(mode_error)?);
-            use_lines(&input)?;
-        }
-        if output.is_terminal() {
-            was.output = Some(tcgetattr(&output).map_err(mode_error)?);
-            use_lines(&output)?;
-        }
+        // Both are noted before either is changed, so dropping `was` undoes it.
+        let was = Self {
+            input: tcgetattr(&input).map_err(mode_error)?,
+            output: tcgetattr(&output).map_err(mode_error)?,
+        };
+        use_lines(&input)?;
+        use_lines(&output)?;
         Ok(was)
     }
 
     /// Put back what was there.
     pub fn restore(&self) {
-        // The other way round: both are usually one terminal.
-        if let Some(mode) = &self.output {
-            let _ = tcsetattr(std::io::stdout(), OptionalActions::Now, mode);
-        }
-        if let Some(mode) = &self.input {
-            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, mode);
-        }
+        let _ = tcsetattr(std::io::stdout(), OptionalActions::Now, &self.output);
+        let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &self.input);
     }
 }
 
