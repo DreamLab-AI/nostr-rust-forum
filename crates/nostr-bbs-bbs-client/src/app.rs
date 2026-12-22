@@ -33,6 +33,7 @@ use nostr_bbs_client_core::wallet::provide_wallet;
 use nostr_bbs_client_core::zone_crypto;
 use nostr_bbs_core::NostrEvent;
 
+use crate::components::SignInNotice;
 use crate::config::BbsConfig;
 use crate::prefs::{provide_bbs_prefs, BbsPrefs};
 use crate::pwa;
@@ -122,7 +123,8 @@ pub fn App() -> impl IntoView {
     nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     nostr_bbs_client_core::stores::subs_panel::provide_subs_panel();
-    // Encrypted-zone search loads at sign-in, not at the first search.
+    // Encrypted-zone search loads at sign-in, or at the first search in a
+    // session that signs with an extension.
     nostr_bbs_client_core::utils::sealed_search::autoload();
     provide_reaction_store();
     provide_dm_store();
@@ -189,17 +191,19 @@ pub fn App() -> impl IntoView {
                     let async_signer: nostr_bbs_client_core::relay::AuthSignAsyncCallback =
                         std::rc::Rc::new(move |event| {
                             let a = a2;
-                            Box::pin(async move { a.sign_event_async(event).await.ok() })
+                            Box::pin(async move { a.sign_event_async(event).await })
                         });
                     r.set_auth_signer_async(async_signer);
                 } else {
                     let a2 = auth;
                     let sync_signer =
                         std::rc::Rc::new(move |event: nostr_bbs_core::UnsignedEvent| {
-                            a2.sign_event(event).ok()
+                            a2.sign_event(event)
                         });
                     r.set_auth_signer(sync_signer);
                 }
+            } else {
+                r.clear_auth_signer();
             }
             r.connect();
         });
@@ -359,6 +363,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class=root_class>
             <TuiShell>
+                <SignInNotice />
                 {move || match screen.get() {
                     Route::Landing => view! { <LandingView/> }.into_any(),
                     Route::Zones => view! { <ZonesView/> }.into_any(),

@@ -11,3 +11,6 @@ fn main() {
         leptos::mount::mount_to_body(nostr_bbs_bbs_client::App);
     });
 }
+
+#[cfg(test)]
+mod wiring_tests;
