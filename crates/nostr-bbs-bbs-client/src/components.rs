@@ -276,8 +276,9 @@ pub fn EmptyCard(#[prop(into)] title: String, #[prop(into)] body: String) -> imp
 /// checking would ask of a signing extension. Mounted once.
 #[component]
 pub fn SignOutDialog() -> impl IntoView {
-    use nostr_bbs_client_core::zone_crypto::sign_out::{use_sign_out, Choice};
+    use nostr_bbs_client_core::zone_crypto::sign_out::{show_what_stayed, use_sign_out, Choice};
     let sign_out = use_sign_out();
+    show_what_stayed();
     // Focus goes in with each step, so that Escape and Tab work and the
     // page's own shortcuts do not act behind the dialog.
     let frame = NodeRef::<leptos::html::Div>::new();

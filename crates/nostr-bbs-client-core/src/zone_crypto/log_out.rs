@@ -276,7 +276,7 @@ mod tests {
             &[served("g", &k)],
         );
         assert!(p.rows.is_empty() && p.unmark.is_empty());
-        assert_eq!((p.undelivered, p.only_copy), (1, 0));
+        assert_eq!((p.undelivered, p.only_copy, p.kept()), (1, 0, 1));
     }
 
     #[test]

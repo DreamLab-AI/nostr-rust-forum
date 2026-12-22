@@ -253,7 +253,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
-          cargo test -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage
+          cargo test --locked -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held
 
   # ---------------------------------------------------------------------------
   # Doc — catch broken intra-doc links and missing docs

@@ -102,4 +102,5 @@ fn signing_out_settles_the_stored_keys_first() {
     let dialog = view.split_once("fn SignOutDialog()").unwrap().1;
     assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
     assert!(dialog.contains("sign_out.choose(Choice::Stay)"));
+    assert!(dialog.contains("show_what_stayed();"));
 }

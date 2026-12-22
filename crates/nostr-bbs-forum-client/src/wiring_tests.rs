@@ -159,5 +159,7 @@ fn every_way_to_sign_out_settles_the_stored_keys_first() {
     }
     let dialog = code(include_str!("components/sign_out_dialog.rs"));
     assert!(dialog.contains("on_close=stay"), "closing it is staying");
+    assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
+    assert!(dialog.contains("show_what_stayed();"));
     assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
 }

@@ -5,12 +5,13 @@
 use leptos::prelude::*;
 
 use super::modal::Modal;
-use crate::zone_crypto::sign_out::{use_sign_out, Choice};
+use crate::zone_crypto::sign_out::{show_what_stayed, use_sign_out, Choice};
 
 /// Mounted once, for every sign-out button.
 #[component]
 pub fn SignOutDialog() -> impl IntoView {
     let sign_out = use_sign_out();
+    show_what_stayed();
     let open = RwSignal::new(false);
     Effect::new(move |_| open.set(sign_out.dialog.with(Option::is_some)));
     let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));

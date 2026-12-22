@@ -15,6 +15,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - When a key could not be confirmed, or was made here and is not delivered yet, a dialog says so before signing out: stay
     signed in, or sign out and keep those keys on the device. It says that such keys are not encrypted.
   - A signing extension is asked only after a dialog has said how many keys there are and how many requests checking may cost.
+  - Removal relies on a current admin's grant still being served at the next sign-in. If the granter loses that role, or the
+    grant is deleted, after the sign-out, an admin has to send the key again. The dialog says so.
+  - When the browser's database does not answer within five seconds, the member is signed out, nothing is removed, and the
+    next page says that the keys are still on the device.
   - A session that ends by itself removes nothing.
 - **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
   `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.

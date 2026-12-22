@@ -28,7 +28,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
     IdbDatabase, IdbKeyRange, IdbObjectStoreParameters, IdbOpenDbRequest, IdbRequest,
-    IdbTransactionMode,
+    IdbTransaction, IdbTransactionMode,
 };
 
 const DB_NAME: &str = "members-forum";
@@ -186,6 +186,24 @@ struct CachedDeletion {
 // ---------------------------------------------------------------------------
 
 /// Convert an `IdbRequest` into a `Future` that resolves when `onsuccess` fires.
+/// Aborts its transaction unless [`finished`](Self::finished): an error, or a
+/// caller that stopped waiting, must not leave half of it done.
+struct AbortOnDrop(Option<IdbTransaction>);
+
+impl AbortOnDrop {
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.abort();
+        }
+    }
+}
+
 async fn idb_request_result(request: &IdbRequest) -> Result<JsValue, JsValue> {
     let promise = js_sys::Promise::new(&mut |resolve, reject| {
         let req_ref = request.clone();
@@ -287,12 +305,20 @@ async fn list_in<T: serde::de::DeserializeOwned>(
     kv: &web_sys::IdbObjectStore,
     id: &str,
 ) -> Result<Vec<T>, JsValue> {
+    Ok(read_list_in(kv, id).await?.unwrap_or_default())
+}
+
+/// The list in record `id`, empty without one, or `None` if it is unreadable.
+async fn read_list_in<T: serde::de::DeserializeOwned>(
+    kv: &web_sys::IdbObjectStore,
+    id: &str,
+) -> Result<Option<Vec<T>>, JsValue> {
     let result = idb_request_result(&kv.get(&JsValue::from_str(id))?).await?;
     if result.is_undefined() || result.is_null() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let rec: ZoneKvRecord = from_js(result)?;
-    Ok(serde_json::from_str(&rec.value).unwrap_or_default())
+    Ok(serde_json::from_str(&rec.value).ok())
 }
 
 async fn put_list_in<T: Serialize>(
@@ -614,6 +640,8 @@ impl ForumDb {
         let tx = self
             .db
             .transaction_with_str_sequence_and_mode(&names, IdbTransactionMode::Readwrite)?;
+        // Given up half-way, a transaction would keep what it did so far.
+        let undo = AbortOnDrop(Some(tx.clone()));
         let done = async {
             let keys = tx.object_store(STORE_ZONE_KEYS)?;
             let kv = tx.object_store(STORE_ZONE_KV)?;
@@ -628,7 +656,8 @@ impl ForumDb {
             }
             if !plan.refused.is_empty() {
                 let id = key_owner::refused_keys_id(owner);
-                let mut list: Vec<key_owner::RefusedKey> = list_in(&kv, &id).await?;
+                let list = read_list_in::<key_owner::RefusedKey>(&kv, &id).await?;
+                let mut list = list.ok_or_else(|| JsValue::from_str("refused keys unreadable"))?;
                 for gone in &plan.refused {
                     key_owner::drop_refused(&mut list, &gone.key);
                 }
@@ -658,8 +687,8 @@ impl ForumDb {
             Ok(())
         }
         .await;
-        if done.is_err() {
-            let _ = tx.abort();
+        if done.is_ok() {
+            undo.finished();
         }
         done
     }

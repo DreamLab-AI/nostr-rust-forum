@@ -13,9 +13,12 @@
 #![cfg(target_arch = "wasm32")]
 
 use nostr_bbs_client_core::stores::indexed_db::{ForumDb, StoredZoneKey, ZoneKeyPut};
-use nostr_bbs_client_core::zone_crypto::key_owner::{self, Owner};
+use nostr_bbs_client_core::zone_crypto::key_owner::{self, Owner, RefusedKey};
 use nostr_bbs_client_core::zone_crypto::log_out::Plan;
+use nostr_bbs_client_core::zone_crypto::sign_out::says_yes_within;
 use nostr_bbs_client_core::zone_crypto::ZoneKey;
+use std::future::Future;
+use std::task::Poll;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
@@ -217,4 +220,87 @@ async fn a_tab_left_open_cannot_hide_the_grants_of_removed_keys() {
     // Once: later sign-ins do not open the grant again.
     let note = key_owner::look_again_id(&a);
     assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
+}
+
+#[wasm_bindgen_test]
+async fn a_removal_given_up_half_way_removes_nothing() {
+    let a = owner('a');
+    let rows: Vec<_> = ["z1", "z2"]
+        .iter()
+        .map(|z| granted(&a, &key(z, '1'), "g1"))
+        .collect();
+    let plan = confirmed(rows.clone(), &["g1"]);
+    let mut finished = false;
+    for polls in 1..40 {
+        let db = device(&rows).await;
+        let left = {
+            let mut work = std::pin::pin!(db.remove_confirmed_keys(&a, &plan));
+            let mut n = 0;
+            std::future::poll_fn(|cx| {
+                n += 1;
+                match work.as_mut().poll(cx) {
+                    Poll::Ready(r) => Poll::Ready(Some(r)),
+                    Poll::Pending if n == polls => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        };
+        if let Some(done) = left {
+            done.unwrap();
+            finished = true;
+            break;
+        }
+        assert_eq!(stored(&db).await, sorted(rows.clone()), "after {polls}");
+    }
+    assert!(finished, "the last round ran to the end");
+}
+
+#[wasm_bindgen_test]
+async fn only_the_confirmed_refused_key_goes_and_an_unreadable_list_stops_it_all() {
+    let a = owner('a');
+    let entry = |k: ZoneKey| RefusedKey {
+        key: k,
+        displaced: true,
+        grant_id: None,
+    };
+    let (gone, stays) = (entry(key("z1", '2')), entry(key("z1", '3')));
+    let row = granted(&a, &key("z1", '1'), "g1");
+    let db = device(std::slice::from_ref(&row)).await;
+    let id = key_owner::refused_keys_id(&a);
+    let plan = Plan {
+        refused: vec![gone.clone()],
+        ..confirmed(vec![row.clone()], &["g1"])
+    };
+    db.put_zone_kv(&id, "not a list").await.unwrap();
+    assert!(db.remove_confirmed_keys(&a, &plan).await.is_err());
+    assert_eq!(stored(&db).await, sorted(vec![row]));
+    let both = serde_json::to_string(&[&gone, &stays]).unwrap();
+    db.put_zone_kv(&id, &both).await.unwrap();
+    db.remove_confirmed_keys(&a, &plan).await.unwrap();
+    assert_eq!(db.refused_keys_strict(&a).await.unwrap(), [stays]);
+}
+
+#[wasm_bindgen_test]
+async fn looking_again_forgets_how_far_the_grants_were_read() {
+    let (a, b) = (owner('a'), owner('b'));
+    let row = granted(&a, &key("z1", '1'), "g1");
+    let db = device(std::slice::from_ref(&row)).await;
+    let plan = confirmed(vec![row], &["g1"]);
+    db.remove_confirmed_keys(&a, &plan).await.unwrap();
+    let mark = |o: &Owner| format!("grant_backfill_complete:v1:{o}:identity:{o}");
+    for o in [&a, &b] {
+        db.put_zone_kv(&mark(o), "1").await.unwrap();
+    }
+    db.look_again_at_removed(&a).await.unwrap();
+    assert_eq!(db.get_zone_kv(&mark(&a)).await.unwrap(), None);
+    assert!(db.get_zone_kv(&mark(&b)).await.unwrap().is_some());
+}
+
+#[wasm_bindgen_test]
+async fn an_answer_that_is_missing_or_late_is_a_no() {
+    assert!(says_yes_within(async { Some(true) }, 1_000).await);
+    assert!(!says_yes_within(async { Some(false) }, 1_000).await);
+    assert!(!says_yes_within(async { None }, 1_000).await);
+    assert!(!says_yes_within(std::future::pending(), 50).await);
 }

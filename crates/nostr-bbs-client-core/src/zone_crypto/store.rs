@@ -2569,8 +2569,34 @@ pub(super) async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
         return None;
     }
     let text = JsFuture::from(resp.text().ok()?).await.ok()?.as_string()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("isAdmin").and_then(|b| b.as_bool())
+    admin_answer(&text)
+}
+
+/// What the relay's answer says, or `None` if it says nothing usable.
+fn admin_answer(text: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v.get("isAdmin")?.as_bool()
+}
+
+#[cfg(test)]
+mod admin_answer_tests {
+    use super::admin_answer;
+
+    #[test]
+    fn only_a_plain_yes_or_no_is_an_answer() {
+        assert_eq!(admin_answer(r#"{"isAdmin":true}"#), Some(true));
+        assert_eq!(admin_answer(r#"{"isAdmin":false}"#), Some(false));
+        for bad in [
+            "",
+            "<html>",
+            "true",
+            "{}",
+            r#"{"isAdmin":"yes"}"#,
+            r#"{"isAdmin":1}"#,
+        ] {
+            assert_eq!(admin_answer(bad), None, "{bad}");
+        }
+    }
 }
 
 // -- Context -----------------------------------------------------------------
