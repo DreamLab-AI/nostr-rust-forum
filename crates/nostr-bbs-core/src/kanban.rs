@@ -1152,6 +1152,66 @@ impl ApprovalRefusal {
     }
 }
 
+/// Why an approver's client must not sign an approval ([`card_to_approve`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApproveRefusal {
+    /// The event is not a kanban approval request about this board.
+    NotForThisBoard,
+    /// The board shows no such card (never stored, in another zone, or deleted).
+    CardNotShown,
+    /// The request does not name the text it asks about ([`CARD_TEXT_TAG`]).
+    TextNotNamed,
+    /// The card shows other text than the request names.
+    TextDiffers,
+}
+
+impl ApproveRefusal {
+    /// What to tell the approver.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::NotForThisBoard => "This request is not about a card on this board.",
+            Self::CardNotShown => "The card this request is about is not on the board.",
+            Self::TextNotNamed => {
+                "This request does not name the card's text. Ask for the move again."
+            }
+            Self::TextDiffers => {
+                "The card's text is not what this request asks about. Ask for the move again."
+            }
+        }
+    }
+}
+
+/// The card `request` asks to move, as `board` shows it, if an approver may sign
+/// for it: the request must name the text of that card.
+///
+/// The [`CARD_TEXT_TAG`] is the requester's own claim, and the relay holds the
+/// move to it, so an approver's client calls this before it signs an approving
+/// 31403 and shows the approver the card returned. `versions` are the stored
+/// versions of the board's cards, in any order; they are folded here
+/// ([`fold_board_cards`]). A rejection needs no such check.
+pub fn card_to_approve<I: IntoIterator<Item = KanbanCard>>(
+    board: &KanbanBoard,
+    versions: I,
+    request: &NostrEvent,
+) -> Result<KanbanCard, ApproveRefusal> {
+    if !is_kanban_approval_request(request)
+        || tag_value(request, "board") != Some(board.coord().as_str())
+    {
+        return Err(ApproveRefusal::NotForThisBoard);
+    }
+    let card = fold_board_cards(board, versions)
+        .into_iter()
+        .find(|c| !c.deleted && tag_value(request, "card_d") == Some(c.d_tag.as_str()))
+        .ok_or(ApproveRefusal::CardNotShown)?;
+    if tag_value(request, CARD_TEXT_TAG).is_none() {
+        return Err(ApproveRefusal::TextNotNamed);
+    }
+    if !request_covers_text(request, &card) {
+        return Err(ApproveRefusal::TextDiffers);
+    }
+    Ok(card)
+}
+
 /// Decide whether a card version that enters an approval column carries a
 /// valid, unspent, human approval.
 ///
@@ -2205,6 +2265,59 @@ mod tests {
         assert!(!open.holds(&card));
         card.zone = None;
         assert!(open.holds(&card));
+    }
+
+    #[test]
+    fn an_approval_is_signed_only_for_the_text_the_board_shows() {
+        let board = gate_board(&["done"]);
+        let request = gate_request(R, BOARD_COORD, "card1", "done", true);
+        let asked = gate_card("a", "todo", Some(("done", R)));
+        let sign = |versions: &[KanbanCard], request: &NostrEvent| {
+            card_to_approve(&board, versions.to_vec(), request)
+        };
+        assert_eq!(sign(&[asked.clone()], &request), Ok(asked.clone()));
+
+        // The newest version in the board's zone is what is shown.
+        let mut edited = asked.clone();
+        edited.created_at = 99;
+        for change in [
+            (|c: &mut KanbanCard| c.title = "Other".into()) as fn(&mut KanbanCard),
+            |c| c.description = "Other".into(),
+        ] {
+            let mut edited = edited.clone();
+            change(&mut edited);
+            let both = [edited.clone(), asked.clone()];
+            assert_eq!(sign(&both, &request), Err(ApproveRefusal::TextDiffers));
+            edited.zone = None;
+            let both = [edited, asked.clone()];
+            assert_eq!(sign(&both, &request), Ok(asked.clone()));
+        }
+
+        edited.deleted = true;
+        for shown in [vec![], vec![asked.clone(), edited]] {
+            assert_eq!(sign(&shown, &request), Err(ApproveRefusal::CardNotShown));
+        }
+        let other_card = gate_request(R, BOARD_COORD, "card2", "done", true);
+        assert_eq!(
+            sign(&[asked.clone()], &other_card),
+            Err(ApproveRefusal::CardNotShown)
+        );
+
+        let mut unnamed = request.clone();
+        unnamed.tags.retain(|t| t[0] != CARD_TEXT_TAG);
+        assert_eq!(
+            sign(&[asked.clone()], &unnamed),
+            Err(ApproveRefusal::TextNotNamed)
+        );
+        for other in [
+            gate_request(R, "30301:aa:other-board", "card1", "done", true),
+            gate_request(R, BOARD_COORD, "card1", "done", false),
+        ] {
+            assert_eq!(
+                sign(&[asked.clone()], &other),
+                Err(ApproveRefusal::NotForThisBoard)
+            );
+        }
     }
 
     #[test]
