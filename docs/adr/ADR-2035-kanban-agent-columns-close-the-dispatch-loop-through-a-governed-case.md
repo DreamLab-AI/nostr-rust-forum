@@ -138,9 +138,10 @@ The text above is unchanged and no header field changes. Not deployed.
 - **Authors.** Unchanged: whoever may write to the zone may replace any card on its boards, and the newest version wins
   across authors. That is the shared board the `kanban` module documents; this record assumes it and does not decide it.
 - **Approval.** A request names the title and description it asks about (`card_text`), and an approval admits a move of
-  that text only. Assignees, due date and rank may change meanwhile. A request without the tag approves no move, so moves
-  pending from before must be asked for again. When to set `KANBAN_APPROVAL_GATE` to `enforce` is not decided here; the
-  runbook gives the security review's guidance.
+  that text only. Assignees, due date and rank may change meanwhile. A request without the tag approves no move, so
+  moves pending from before must be asked for again. The condition for setting `KANBAN_APPROVAL_GATE` to `enforce` is
+  accepted (ruling of 22 December 2026) and is given in the runbook; Decision 5 records it with the agent-columns
+  change.
 - **What an approver sees.** The request's text is its author's word, so both clients show the card as its board has it and
   sign an approval only if the request names that text (`card_to_approve`); a rejection needs no check.
 - **What refers to a card.** Intents, kanban approval requests and decisions are read by the zone of the board they name,
