@@ -6,6 +6,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.25] — 2026-12-22
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`. Additive only.
+
 - `attachment`: the types, size limits, object-name grammar and content checks for files attached to messages, shared
   by the pod worker and the forum client, and the `for` parameter that says what a public upload is for (additive).
 - New `ontology_governance::{proposal_expiry_refusal, PROPOSAL_EXPIRY_UNREADABLE, PROPOSAL_LEVEL_MISSING}` and

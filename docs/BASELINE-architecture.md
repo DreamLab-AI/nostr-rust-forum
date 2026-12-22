@@ -124,9 +124,9 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current version, in the tree and on crates.io, is **`1.0.0-beta.24`** (2026-12-21)
-(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.24` in
-`Cargo.toml:220-223`). The release before it was `1.0.0-beta.23` (2026-12-19).
+current version, in the tree and on crates.io, is **`1.0.0-beta.25`** (2026-12-22)
+(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.25` in
+`Cargo.toml:220-223`). The release before it was `1.0.0-beta.24` (2026-12-21).
 `solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.27` with `default-features =
 false` and `features = ["core"]` (`Cargo.toml:211`; `Cargo.lock` resolves `0.5.0-alpha.27`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
@@ -178,7 +178,7 @@ different `nostr-bbs-config`s under one number. So, for every change to a publis
    `kit-pin-guard.yml` (website commit `d87e789b`), compares the published `.crate`
    files with the kit source at its `KIT_REF` by file hash and fails on any difference (it reports crates.io being unreachable as skipped, not as a
    pass). It is red for `nostr-bbs-config` at `1.0.0-beta.23` and turns green when the website's
-   pins move to `1.0.0-beta.24` and its `KIT_REF` to that release's commit.
+   pins move to the newest release and its `KIT_REF` to that release's commit.
 
 ### Client surfaces
 
