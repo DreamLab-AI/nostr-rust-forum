@@ -3,87 +3,31 @@
 //!
 //! The order of the steps is what keeps a file, its row and its owner's quota
 //! in step, whatever fails or runs at the same time. So the steps are written
-//! once, over [`Files`]: the worker runs them on R2 and D1 ([`Stored`]), the
-//! tests on a model that uses the same SQL.
+//! once, over [`Objects`] and [`Sql`]: the worker runs them on R2 and D1, the
+//! tests on a bucket in memory and SQLite.
 
-use worker::{console_error, Bucket, D1Database, HttpMetadata};
+use worker::{console_error, Bucket, HttpMetadata};
 
 use crate::expiry::{
     self, ExpiryRow, PutResult, RecordOutcome, RowState, Settle, SweepStats, PENDING_SECS,
 };
 use crate::media_types::{has_expiry, has_row, Upload};
+use crate::sql::Sql;
 
-/// The storage the steps run on. An `Err(())` is a store that did not answer.
+/// The bucket. An `Err(())` is one that did not answer.
 #[allow(async_fn_in_trait)]
-pub trait Files {
-    /// Unix seconds.
-    fn now(&self) -> u64;
-    /// Reserve quota; the error is the quota store's message.
-    async fn reserve(&self, owner: &str, bytes: u64) -> Result<(), String>;
-    /// Return a reservation that has no row.
-    async fn unreserve(&self, owner: &str, bytes: u64);
-    /// Write the row of an object about to be stored.
-    async fn record(
-        &self,
-        key: &str,
-        owner: &str,
-        bytes: u64,
-        expires_at: u64,
-    ) -> Result<RecordOutcome, ()>;
+pub trait Objects {
     /// Create the object, never replacing one.
     async fn put_new(&self, key: &str, content_type: &str, data: Vec<u8>) -> PutResult;
     /// The object's size, `None` when there is none.
     async fn size(&self, key: &str) -> Result<Option<u64>, ()>;
     /// Delete the object (no error when there is none).
     async fn delete_object(&self, key: &str) -> Result<(), ()>;
-    /// The row for `key`.
-    async fn row(&self, key: &str) -> Result<Option<ExpiryRow>, ()>;
-    /// Keep the object for good.
-    async fn confirm(&self, key: &str) -> RowState;
-    /// Return the bytes of the row for `key` and delete the row, as one step.
-    async fn refund(&self, key: &str) -> Result<(), ()>;
-    /// Drop the row without a refund.
-    async fn forget(&self, key: &str) -> Result<(), ()>;
-    /// The first rows that are due.
-    async fn due(&self) -> Result<Vec<ExpiryRow>, ()>;
 }
 
-/// [`Files`] over the worker's bindings.
-pub struct Stored<'a> {
-    /// The pods' bucket.
-    pub bucket: &'a Bucket,
-    /// The database with `quota_usage` and `media_expiry`.
-    pub db: &'a D1Database,
-    /// The quota of a pod that has none of its own.
-    pub quota_limit: u64,
-}
-
-impl Files for Stored<'_> {
-    fn now(&self) -> u64 {
-        expiry::now_secs()
-    }
-    async fn reserve(&self, owner: &str, bytes: u64) -> Result<(), String> {
-        crate::quota::check_and_reserve_d1(self.db, owner, bytes, self.quota_limit)
-            .await
-            .map_err(|e| e.to_string())
-    }
-    async fn unreserve(&self, owner: &str, bytes: u64) {
-        crate::refund_reservation(self.db, owner, bytes, self.quota_limit).await;
-    }
-    async fn record(
-        &self,
-        key: &str,
-        owner: &str,
-        bytes: u64,
-        expires_at: u64,
-    ) -> Result<RecordOutcome, ()> {
-        expiry::record_upload(self.db, key, owner, bytes, expires_at)
-            .await
-            .map_err(|_| ())
-    }
+impl Objects for Bucket {
     async fn put_new(&self, key: &str, content_type: &str, data: Vec<u8>) -> PutResult {
         let put = self
-            .bucket
             .put(key, data)
             .http_metadata(HttpMetadata {
                 content_type: Some(content_type.to_string()),
@@ -100,30 +44,82 @@ impl Files for Stored<'_> {
         }
     }
     async fn size(&self, key: &str) -> Result<Option<u64>, ()> {
-        let head = self.bucket.head(key).await.map_err(|_| ())?;
+        let head = self.head(key).await.map_err(|_| ())?;
         Ok(head.map(|o| o.size()))
     }
     async fn delete_object(&self, key: &str) -> Result<(), ()> {
-        self.bucket.delete(key).await.map_err(|e| {
+        self.delete(key).await.map_err(|e| {
             console_error!("zone file delete failed: {e}");
         })
+    }
+}
+
+/// Where the files, their rows and their owners' quotas are.
+pub struct Stored<'a, B, D> {
+    /// The pods' bucket.
+    pub bucket: &'a B,
+    /// The database with `quota_usage` and `media_expiry`.
+    pub db: &'a D,
+    /// The quota of a pod that has none of its own.
+    pub quota_limit: u64,
+}
+
+impl<B: Objects, D: Sql> Stored<'_, B, D> {
+    async fn unreserve(&self, owner: &str, bytes: u64) {
+        crate::refund_reservation(self.db, owner, bytes, self.quota_limit).await;
+    }
+    async fn record(
+        &self,
+        key: &str,
+        owner: &str,
+        bytes: u64,
+        expires_at: u64,
+    ) -> Result<RecordOutcome, ()> {
+        expiry::record_upload(self.db, key, owner, bytes, expires_at)
+            .await
+            .map_err(|_| ())
     }
     async fn row(&self, key: &str) -> Result<Option<ExpiryRow>, ()> {
         expiry::row_for_key(self.db, key).await.map_err(|_| ())
     }
-    async fn confirm(&self, key: &str) -> RowState {
-        expiry::confirm_upload(self.db, key).await
-    }
-    async fn refund(&self, key: &str) -> Result<(), ()> {
-        expiry::refund_and_forget(self.db, key)
-            .await
-            .map_err(|_| ())
-    }
-    async fn forget(&self, key: &str) -> Result<(), ()> {
-        expiry::forget(self.db, key).await.map_err(|_| ())
-    }
-    async fn due(&self) -> Result<Vec<ExpiryRow>, ()> {
-        expiry::due_rows(self.db).await.map_err(|_| ())
+}
+
+/// The key of `resource_path` in the pod of `owner`.
+pub fn r2_key(owner: &str, resource_path: &str) -> String {
+    format!("pods/{owner}{resource_path}")
+}
+
+/// A file the zone rules accepted, with everything [`store`] needs to know.
+/// Only the gate makes one ([`crate::zone_gate`]), so nothing between the two
+/// can store it as something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    owner: String,
+    key: String,
+    upload: Upload,
+    content_type: String,
+}
+
+impl Attachment {
+    /// `None` for a picture, which is an ordinary object without a row.
+    pub fn accepted(
+        owner: &str,
+        resource_path: &str,
+        upload: Upload,
+        content_type: &str,
+    ) -> Option<Self> {
+        upload.has_row().then(|| Self {
+            owner: owner.into(),
+            key: r2_key(owner, resource_path),
+            upload,
+            // The canonical type (parameters dropped): what the gate matched.
+            content_type: content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase(),
+        })
     }
 }
 
@@ -153,19 +149,18 @@ pub enum Outcome {
 /// racing DELETE took it, the object is removed again. A put error refunds only
 /// when the object is verifiably absent.
 pub async fn store(
-    files: &impl Files,
-    owner: &str,
-    key: &str,
-    upload: Upload,
-    content_type: &str,
+    files: &Stored<'_, impl Objects, impl Sql>,
+    file: &Attachment,
     data: Vec<u8>,
 ) -> Outcome {
-    let expires_at = upload.expires_at();
+    let (owner, key) = (file.owner.as_str(), file.key.as_str());
+    let expires_at = file.upload.expires_at();
     let bytes = data.len() as u64;
-    if let Err(message) = files.reserve(owner, bytes).await {
-        return Outcome::NotReserved(message);
+    let limit = files.quota_limit;
+    if let Err(e) = crate::quota::check_and_reserve_d1(files.db, owner, bytes, limit).await {
+        return Outcome::NotReserved(e.to_string());
     }
-    let due = expires_at.unwrap_or_else(|| files.now() + PENDING_SECS);
+    let due = expires_at.unwrap_or_else(|| expiry::now_secs(files.db) + PENDING_SECS);
     match files.record(key, owner, bytes, due).await {
         Ok(RecordOutcome::Recorded) => {}
         Ok(RecordOutcome::Exists) => {
@@ -178,12 +173,12 @@ pub async fn store(
         }
     }
 
-    let put = files.put_new(key, content_type, data).await;
-    let absent = put == PutResult::Errored && files.size(key).await == Ok(None);
+    let put = files.bucket.put_new(key, &file.content_type, data).await;
+    let absent = put == PutResult::Errored && files.bucket.size(key).await == Ok(None);
     if expiry::settle_after_put(put, absent) == Settle::RefundAndForget {
         // Refused by the create-only condition: the object there is not ours.
         if put == PutResult::Refused {
-            files.refund(key).await.ok();
+            expiry::refund_and_forget(files.db, key).await.ok();
         } else {
             remove(files, key).await;
         }
@@ -202,7 +197,7 @@ pub async fn store(
     // backstop; one to keep may still be pending, so it is removed and not
     // reported stored.
     let state = if expires_at.is_none() {
-        files.confirm(key).await
+        expiry::confirm_upload(files.db, key).await
     } else {
         match files.row(key).await {
             Ok(Some(_)) => RowState::Present,
@@ -212,7 +207,7 @@ pub async fn store(
     };
     match state {
         RowState::Gone => {
-            files.delete_object(key).await.ok();
+            files.bucket.delete_object(key).await.ok();
             Outcome::Cancelled
         }
         RowState::Unknown if expires_at.is_none() => {
@@ -242,14 +237,14 @@ pub enum Removal {
 /// gone and removes its own object, or has seen it present, in which case its
 /// write came before that look and so before the second delete, which removes
 /// it. A failed second delete is only logged: there is no row to retry by.
-pub async fn remove(files: &impl Files, key: &str) -> Removal {
-    if files.delete_object(key).await.is_err() {
+pub async fn remove(files: &Stored<'_, impl Objects, impl Sql>, key: &str) -> Removal {
+    if files.bucket.delete_object(key).await.is_err() {
         return Removal::ObjectKept;
     }
-    if files.refund(key).await.is_err() {
+    if expiry::refund_and_forget(files.db, key).await.is_err() {
         return Removal::NotRefunded;
     }
-    files.delete_object(key).await.ok();
+    files.bucket.delete_object(key).await.ok();
     Removal::Done
 }
 
@@ -273,7 +268,12 @@ pub enum Deleted {
 ///
 /// If the refund fails the row stays; the object is already gone. The sweep
 /// refunds a temporary file at its expiry, the next DELETE one that is kept.
-pub async fn delete(files: &impl Files, owner: &str, name: &str, key: &str) -> Deleted {
+pub async fn delete(
+    files: &Stored<'_, impl Objects, impl Sql>,
+    owner: &str,
+    name: &str,
+    key: &str,
+) -> Deleted {
     if !has_row(name) {
         return Deleted::NoRow;
     }
@@ -299,18 +299,20 @@ pub async fn delete(files: &impl Files, owner: &str, name: &str, key: &str) -> D
 /// claim that is never followed up is due at once, and the sweep finishes the
 /// delete.
 async fn claim_unrecorded(
-    files: &impl Files,
+    files: &Stored<'_, impl Objects, impl Sql>,
     owner: &str,
     key: &str,
 ) -> Result<Option<ExpiryRow>, ()> {
-    let Some(bytes) = files.size(key).await? else {
+    let Some(bytes) = files.bucket.size(key).await? else {
         return Ok(None);
     };
-    let claimed = files.record(key, owner, bytes, files.now()).await?;
+    let claimed = files
+        .record(key, owner, bytes, expiry::now_secs(files.db))
+        .await?;
     // Another DELETE may have finished between the two. It removes the object
     // before its row, so the object is then gone, and refunded.
-    if claimed == RecordOutcome::Recorded && files.size(key).await?.is_none() {
-        files.forget(key).await?;
+    if claimed == RecordOutcome::Recorded && files.bucket.size(key).await?.is_none() {
+        expiry::forget(files.db, key).await.map_err(|_| ())?;
         return Ok(None);
     }
     files.row(key).await
@@ -318,11 +320,11 @@ async fn claim_unrecorded(
 
 /// Remove what is due, up to [`expiry::MAX_SWEEP_PAGES`] pages. A failure keeps
 /// the row for the next run.
-pub async fn sweep(files: &impl Files) -> SweepStats {
+pub async fn sweep(files: &Stored<'_, impl Objects, impl Sql>) -> SweepStats {
     let mut stats = SweepStats::default();
     let mut pages_read = 0;
     loop {
-        let Ok(rows) = files.due().await else {
+        let Ok(rows) = expiry::due_rows(files.db).await else {
             console_error_due();
             break;
         };
@@ -358,12 +360,9 @@ fn console_error_due() {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::expiry::tests::{db, refund, row_count, sql, used, OWNER};
-    use crate::expiry::{
-        confirm_args, insert_args, key_args, Arg, SQL_CONFIRM, SQL_DELETE_ROW, SQL_DUE, SQL_INSERT,
-        SQL_ROW_FOR_KEY,
-    };
-    use rusqlite::{params_from_iter, Connection, OptionalExtension};
+    use crate::expiry::tests::{db, refund, row_count, used, OWNER};
+    use crate::expiry::{confirm_args, SQL_CONFIRM};
+    use crate::sql::{sqlite::Sqlite, Arg, Changed, Statement};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
@@ -382,11 +381,11 @@ mod tests {
         futures::FutureExt::now_or_never(steps).expect("the model never waits")
     }
 
-    /// The bucket in memory and the database in SQLite, with the worker's SQL.
+    /// The bucket in memory and the database in SQLite, under the worker's own
+    /// code.
     struct Model {
-        db: RefCell<Connection>,
+        sql: Sqlite,
         objects: RefCell<HashMap<String, usize>>,
-        clock: Cell<u64>,
         /// Run once: before the object is written.
         before_put: Cell<Option<fn(&Model)>>,
         /// Run once: after a removal deleted the object, before its refund.
@@ -400,10 +399,11 @@ mod tests {
 
     impl Model {
         fn new() -> Self {
+            let sql = db();
+            sql.ms.set(START as f64 * 1000.0);
             Self {
-                db: RefCell::new(db()),
+                sql,
                 objects: Default::default(),
-                clock: Cell::new(START),
                 before_put: Default::default(),
                 before_refund: Default::default(),
                 put_errors: Default::default(),
@@ -411,72 +411,67 @@ mod tests {
                 head_is_down: Default::default(),
             }
         }
+        fn files(&self) -> Stored<'_, Self, Self> {
+            Stored {
+                bucket: self,
+                db: self,
+                quota_limit: 50 << 20,
+            }
+        }
         /// (stored objects, rows, billed bytes)
         fn state(&self) -> (usize, i64, i64) {
-            let db = self.db.borrow();
-            (self.objects.borrow().len(), row_count(&db), used(&db))
+            let objects = self.objects.borrow().len();
+            (objects, row_count(&self.sql), used(&self.sql))
         }
         fn put(&self, key: &str, upload: Upload, bytes: usize) -> Outcome {
-            let data = vec![0; bytes];
-            done(store(self, OWNER, key, upload, "x/y", data))
+            let file = Attachment {
+                owner: OWNER.into(),
+                key: key.into(),
+                upload,
+                content_type: "x/y".into(),
+            };
+            done(store(&self.files(), &file, vec![0; bytes]))
         }
         fn delete(&self, key: &str) -> Deleted {
             let name = key.rsplit('/').next().unwrap();
-            done(delete(self, OWNER, name, key))
+            done(delete(&self.files(), OWNER, name, key))
         }
         fn sweep_at(&self, now: u64) -> SweepStats {
-            self.clock.set(now);
-            done(sweep(self))
-        }
-        fn run(&self, sql_text: &str, args: &[Arg]) -> usize {
-            let db = self.db.borrow();
-            db.execute(sql_text, params_from_iter(sql(args))).unwrap()
+            self.sql.ms.set(now as f64 * 1000.0);
+            done(expiry::run_sweep(self, self))
         }
         fn bill(&self, bytes: i64) {
-            let db = self.db.borrow();
-            db.execute(
-                "UPDATE quota_usage SET used_bytes = used_bytes + ?1",
-                [bytes],
-            )
-            .unwrap();
+            self.sql.script(&format!(
+                "UPDATE quota_usage SET used_bytes = used_bytes + {bytes}"
+            ));
         }
     }
 
-    fn a_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExpiryRow> {
-        Ok(ExpiryRow {
-            r2_key: r.get(0)?,
-            owner: r.get(1)?,
-            bytes: r.get::<_, i64>(2)? as u64,
-        })
-    }
-
-    impl Files for Model {
-        fn now(&self) -> u64 {
-            self.clock.get()
+    impl Sql for Model {
+        fn now_ms(&self) -> f64 {
+            self.sql.now_ms()
         }
-        async fn reserve(&self, _: &str, bytes: u64) -> Result<(), String> {
-            if used(&self.db.borrow()) + bytes as i64 > 1 << 31 {
-                return Err("quota exceeded".into());
+        async fn run(&self, statement: Statement) -> worker::Result<Changed> {
+            if statement.0 == SQL_CONFIRM && self.confirm_is_down.get() {
+                return Err(worker::Error::RustError("down".into()));
             }
-            self.bill(bytes as i64);
-            Ok(())
+            self.sql.run(statement).await
         }
-        async fn unreserve(&self, _: &str, bytes: u64) {
-            self.bill(-(bytes as i64));
-        }
-        async fn record(
+        async fn rows<T: serde::de::DeserializeOwned>(
             &self,
-            key: &str,
-            owner: &str,
-            bytes: u64,
-            expires_at: u64,
-        ) -> Result<RecordOutcome, ()> {
-            let args = insert_args(key, owner, bytes, self.now(), expires_at);
-            Ok(match self.run(SQL_INSERT, &args) {
-                0 => RecordOutcome::Exists,
-                _ => RecordOutcome::Recorded,
-            })
+            statement: Statement,
+        ) -> worker::Result<Vec<T>> {
+            self.sql.rows(statement).await
         }
+        async fn transaction(&self, statements: Vec<Statement>) -> worker::Result<()> {
+            if let Some(f) = self.before_refund.take() {
+                f(self);
+            }
+            self.sql.transaction(statements).await
+        }
+    }
+
+    impl Objects for Model {
         async fn put_new(&self, key: &str, _: &str, data: Vec<u8>) -> PutResult {
             if let Some(f) = self.before_put.take() {
                 f(self);
@@ -504,41 +499,14 @@ mod tests {
             self.objects.borrow_mut().remove(key);
             Ok(())
         }
-        async fn row(&self, key: &str) -> Result<Option<ExpiryRow>, ()> {
-            let db = self.db.borrow();
-            let args = params_from_iter(sql(&key_args(key)));
-            Ok(db
-                .query_row(SQL_ROW_FOR_KEY, args, a_row)
-                .optional()
-                .unwrap())
-        }
-        async fn confirm(&self, key: &str) -> RowState {
-            if self.confirm_is_down.get() {
-                return RowState::Unknown;
-            }
-            match self.run(SQL_CONFIRM, &confirm_args(key)) {
-                0 => RowState::Gone,
-                _ => RowState::Present,
-            }
-        }
-        async fn refund(&self, key: &str) -> Result<(), ()> {
-            if let Some(f) = self.before_refund.take() {
-                f(self);
-            }
-            refund(&mut self.db.borrow_mut(), key);
-            Ok(())
-        }
-        async fn forget(&self, key: &str) -> Result<(), ()> {
-            self.run(SQL_DELETE_ROW, &key_args(key));
-            Ok(())
-        }
-        async fn due(&self) -> Result<Vec<ExpiryRow>, ()> {
-            let db = self.db.borrow();
-            let mut due = db.prepare(SQL_DUE).unwrap();
-            let now = sql(&[Arg::Int(self.now() as i64)]);
-            let rows = due.query_map(params_from_iter(now), a_row).unwrap();
-            Ok(rows.map(Result::unwrap).collect())
-        }
+    }
+
+    #[test]
+    fn a_sweep_in_a_new_database_creates_its_table() {
+        let m = Model::new();
+        m.sql.script("DROP TABLE media_expiry");
+        assert_eq!(m.sweep_at(START), SweepStats::default());
+        assert_eq!(m.put(BOOK, Upload::Epub, 1000), Outcome::Stored);
     }
 
     #[test]
@@ -643,7 +611,9 @@ mod tests {
         m.put(BOOK, Upload::Epub, 1000);
         m.before_refund.set(Some(|m| {
             m.objects.borrow_mut().insert(BOOK.into(), 1000);
-            assert_eq!(m.run(SQL_CONFIRM, &confirm_args(BOOK)), 1);
+            let confirm: Vec<Arg> = confirm_args(BOOK).into();
+            let changed = done(m.sql.run((SQL_CONFIRM, confirm))).unwrap();
+            assert_eq!(changed.changes, Some(1));
         }));
         assert_eq!(m.delete(BOOK), Deleted::Done);
         assert_eq!(m.state(), (0, 0, 0), "stored without a row, and unbilled");
@@ -657,7 +627,7 @@ mod tests {
         m.put(VIDEO, until(START + HOUR), 30 << 20);
         m.put(BOOK, Upload::Epub, 20 << 20);
         m.before_refund.set(Some(|m| {
-            refund(&mut m.db.borrow_mut(), BOOK);
+            refund(&m.sql, BOOK);
             m.put(BOOK, Upload::Epub, 1000);
         }));
         assert_eq!(m.delete(BOOK), Deleted::Done);
