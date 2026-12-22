@@ -322,6 +322,8 @@ fn migrations_from_0012_on_have_no_unlisted_destructive_statement() {
 #[test]
 fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
     const FOLD: &str = include_str!("../../../scripts/sql/normalise-mixed-case-pubkeys-auth.sql");
+    const PLAN: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-plan-auth.sql");
+    const LOG: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-log-auth.sql");
     let db = fresh();
     ensure(&db);
     let (a, b) = ("ab".repeat(32), "cd".repeat(32));
@@ -353,6 +355,52 @@ fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
             .collect::<Vec<_>>()
     };
     assert_eq!(left(), [2, 2, 1, 1, 1]);
+    db.execute_batch(LOG).unwrap();
+    let plan = || -> Vec<(String, String)> {
+        let mut st = db.prepare(PLAN).unwrap();
+        assert!(st.readonly());
+        st.query_map([], |r| Ok((r.get("effect")?, r.get("review_sql")?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        plan().into_iter().map(|p| p.0).collect::<Vec<_>>(),
+        [
+            "respells the web-of-trust referente",
+            "merges the member record",
+            "MAKES THE WEB-OF-TRUST ENTRY a manual_override",
+            "adds a member record",
+            "files the report under the member",
+            "BANS",
+            "ADDS TO THE WEB OF TRUST as referente",
+        ]
+    );
+    // Without a review, and with reviews nobody gave a reason for, nothing changes.
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(left(), [2, 2, 1, 1, 1]);
+    for (_, review) in plan() {
+        db.execute_batch(&review).unwrap();
+    }
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(left(), [2, 2, 1, 1, 1]);
+    for (_, review) in plan() {
+        db.execute_batch(&review.replace("<why>", "checked"))
+            .unwrap();
+    }
+    // A row that changed since its review waits for another.
+    db.execute("UPDATE moderation_actions SET action = 'unban'", [])
+        .unwrap();
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(left(), [0, 0, 1, 0, 0]);
+    db.execute("UPDATE moderation_actions SET action = 'ban'", [])
+        .unwrap();
+    for (_, review) in plan() {
+        db.execute_batch(&review.replace("<why>", "checked again"))
+            .unwrap();
+    }
+    let judge = &PLAN[PLAN.find("WITH plan").unwrap()..PLAN.find("SELECT effect, target").unwrap()];
+    assert_eq!(FOLD.matches(judge).count(), 2);
     for pass in 1..=2 {
         db.execute_batch(FOLD)
             .unwrap_or_else(|e| panic!("pass {pass}: {e}"));
@@ -376,6 +424,22 @@ fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
         assert_eq!(
             rows("SELECT wot_referente_pubkey FROM instance_settings"),
             std::slice::from_ref(&a)
+        );
+        // One record per row changed, holding it as it was.
+        assert_eq!(
+            rows(
+                "SELECT target_id FROM pubkey_case_log WHERE action = 'pubkey_case_merge' \
+                 AND new_value = 'folded' AND instr(previous_value, upper(target_pubkey)) > 0 ORDER BY 1"
+            ),
+            [
+                "instance_settings:1".to_string(),
+                format!("members:{au}"),
+                format!("members:{bu}"),
+                "mod_reports:r1".to_string(),
+                "moderation_actions:m1".to_string(),
+                format!("wot_entries:{au}"),
+                format!("wot_entries:{bu}"),
+            ]
         );
     }
 }
