@@ -15,6 +15,17 @@ match it.
 | `blocked: kanban_reference_zone_mismatch` | an intent, approval request or calendar event about a board does not carry that board's zone |
 | `error: could not look up the board; retry` | storage failed; nothing was stored |
 
+## Deployment
+
+1. Check that every service that reads intents signs in on the subscription that asks for them, with a key the intents
+   name in `p` or one that may read the board's zone.
+2. Deploy the relay and the auth worker, then both clients, close together.
+3. Cancel pending `kanban-move-` requests, and any that do not name the card's text (`card_text`), and ask again.
+4. Leave `KANBAN_APPROVAL_GATE` at `warn`. Set `enforce` only after both clients are deployed and pending requests have
+   been made again (ruling of 22 December 2026; the ADR text follows in the agent-columns change).
+5. Optional: count the requests, decisions and intents by board zone ("What refers to a card"). The count is a lower
+   bound.
+
 ## Versions stored before the rule
 
 They need no migration. The relay serves them only to their author and to admins, both clients leave them out, and the
@@ -57,25 +68,22 @@ wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
 ```
 
 Agents and bridges read intents over an authenticated connection (NIP-42), with a key the intent names in `p` or one that
-may read the board's zone. An intent that names no board and has no zone is for its author, that key and admins. Before
-deploying, check that every service that reads intents signs in on the subscription that asks for them.
+may read the board's zone. An intent that names no board and has no zone is for its author, that key and admins.
 
 In the auth worker's governance routes, kanban cases go to admins and to whoever asked, and kanban decisions to admins; the
 board reads its requests from the relay. Every other case is served as before.
 
-The retro client's approval requests made before it used the shared builder cannot approve a move. At deployment, cancel
-any still pending and ask again: a decision on one is read only by its author and admins.
+The retro client's approval requests made before it used the shared builder cannot approve a move, and a decision on one is
+read only by its author and admins.
 
 ## Approvals
 
 A request to move a card now names the card's text, and an approval admits a move of that text only
 (`kanban_approval_text_changed`). Requests made before this change do not name it. While `KANBAN_APPROVAL_GATE` is
-`warn` their moves are stored and logged. Accepted condition (ruling of 22 December 2026; the ADR text follows in the
-agent-columns change): do not set `KANBAN_APPROVAL_GATE` to `enforce` until the approver's check is in both clients as
-deployed and pending requests have been made again. If a card's title or description is edited while a request is
-pending, cancel it and ask again.
+`warn`, a move with no approval is stored and only logged: the approver's check protects the decision, not the board. If
+a card's title or description is edited while a request is pending, cancel it and ask again.
 
-Both clients show the approver the card as its board has it now, with the column asked for, and offer Approve only when
+Both clients show the approver the card as its board has it now, with the column asked for, and accept Approve only when
 the request names that text; Reject always works. A request that says something twice, blank or not at all, that also
 names another panel or case, or that names a column the board does not have is listed with that reason and cannot be
 approved. A card the relay refused or did not send in time is reported as not loaded, with a button to try again. A
