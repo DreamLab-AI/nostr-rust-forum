@@ -10,12 +10,15 @@
 # refuses any other address.
 #
 # Needs: wrangler, worker-build 0.8.4 (as grant-paging-local-relay.sh), openssl,
-# curl. Env: PORT (default 8799), SKIP_BUILD=1 to reuse build/worker.
+# curl. Env: PORT (default 8799), SKIP_BUILD=1 to reuse build/worker,
+# START_WAIT_SECS (default 600): how long a worker may take to answer, which
+# includes the build `wrangler dev` runs.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 worker="$root/crates/nostr-bbs-relay-worker"
 port="${PORT:-8799}"
+start_wait="${START_WAIT_SECS:-600}"
 url="ws://127.0.0.1:$port"
 state="$(mktemp -d)"
 wrangler_pid=""
@@ -78,7 +81,7 @@ wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
   --var "JEV_TRIAGE:0" \
   >"$state/wrangler.log" 2>&1 &
 wrangler_pid=$!
-for _ in $(seq 1 120); do
+for _ in $(seq 1 "$start_wait"); do
   if curl -fsS "http://127.0.0.1:$port/api/check-whitelist?pubkey=$(printf '0%.0s' $(seq 1 64))" >/dev/null 2>&1; then
     break
   fi

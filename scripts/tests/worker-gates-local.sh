@@ -10,11 +10,14 @@
 # and the tests refuse any other address.
 #
 # Needs: wrangler, worker-build 0.8.4 (as grant-paging-local-relay.sh), openssl,
-# curl. Env: PORT (default 8797), SKIP_BUILD=1 to reuse build/worker.
+# curl. Env: PORT (default 8797), SKIP_BUILD=1 to reuse build/worker,
+# START_WAIT_SECS (default 600): how long a worker may take to answer, which
+# includes the build `wrangler dev` runs.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 port="${PORT:-8797}"
+start_wait="${START_WAIT_SECS:-600}"
 base="http://127.0.0.1:$port"
 state="$(mktemp -d)"
 store="$state"
@@ -55,7 +58,7 @@ start() {
   wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$store" "$@" \
     >"$state/wrangler.log" 2>&1 &
   wrangler_pid=$!
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 "$start_wait"); do
     if curl -sS -o /dev/null "$base$up" 2>/dev/null; then return; fi
     kill -0 "$wrangler_pid" 2>/dev/null || break
     sleep 1
