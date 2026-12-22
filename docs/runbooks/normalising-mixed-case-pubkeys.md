@@ -7,42 +7,72 @@ Every lookup binds a lower-case pubkey, so a row stored under a key with upper-c
 from this change no longer write such rows. This runbook finds the ones already there and folds them into the lower-case
 row of the same key.
 
-**Folding can grant access.** A row that is never found grants nothing; folded, its cohorts count. Read the preview first.
+> **This can make a removed member a member again.** Removing a member deletes the lower-case row. If a row for the same
+> key was left behind under an upper-case spelling, it grants nothing today, and folding it lets that person back in. So
+> the fold touches a member row only after you have recorded a review of that exact row (step 2). Run without reviews, it
+> changes no member row.
 
 Replace `<RELAY_DB_NAME>`, `<AUTH_DB_NAME>` and `<CONFIG>` (the wrangler config the deployment uses). Run from the
-repository root.
+repository root. Queries that must show rows use `--command`: `wrangler d1 execute --remote --file` prints totals only.
 
 ## 1. Look (read-only)
 
-```
-wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --file scripts/sql/mixed-case-pubkeys-preview.sql
-```
-
-No rows: the relay database needs nothing. In the auth database, and for signed events (which cannot be changed):
+Relay database: the member rows, then the counts.
 
 ```
-SELECT 'members' AS t, count(*) AS n FROM members WHERE pubkey <> lower(pubkey)
-UNION ALL SELECT 'wot_entries', count(*) FROM wot_entries WHERE pubkey <> lower(pubkey)
-UNION ALL SELECT 'moderation_actions', count(*) FROM moderation_actions WHERE target_pubkey <> lower(target_pubkey)
-UNION ALL SELECT 'mod_reports', count(*) FROM mod_reports WHERE target_pubkey <> lower(target_pubkey);
-
-SELECT count(*) FROM events WHERE pubkey <> lower(pubkey);   -- relay database
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> \
+  --command "$(grep -v '^--' scripts/sql/mixed-case-pubkeys-preview.sql)"
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> \
+  --command "$(grep -v '^--' scripts/sql/mixed-case-pubkeys-counts-relay.sql)"
 ```
 
-If the last count is not zero, someone published under an upper-case spelling. Those events stay as they are; the relay
-accepts no new ones.
+Auth database:
+
+```
+wrangler d1 execute <AUTH_DB_NAME> --remote --config <CONFIG> \
+  --command "$(grep -v '^--' scripts/sql/mixed-case-pubkeys-counts-auth.sql)"
+```
+
+All counts zero: nothing to do. `events` counts signed events published under an upper-case spelling. They cannot be
+changed and stay as they are; the relay accepts no new ones.
 
 ## 2. Decide, row by row
 
-| In the preview | What the fold does | Before running it |
+| In the preview | What the fold does | If that is not wanted |
 |---|---|---|
-| `mixed_cohorts` has a cohort `lower_cohorts` lacks | the member gains it | if they should not have it, delete the mixed row first |
-| `lower_pubkey` is empty | the key becomes a member | if it should not be one, delete the mixed row first |
-| `mixed_is_admin` is 1 and `lower_is_admin` is not | nothing: the flag is **not** carried over | grant it afterwards with `/api/admins/add` if it is wanted |
-| suspended or silenced on either row | the longer suspension and the silence apply | lift it afterwards if it is not wanted |
+| `lower_pubkey` is empty | **the key becomes a member** | delete the mixed row (below). Check `admin_log` for a removal of that key first |
+| `mixed_cohorts` has a cohort `lower_cohorts` lacks | the member gains it | delete the mixed row |
+| `mixed_is_admin` is 1 and `lower_is_admin` is not | nothing: the flag is **not** carried over | grant it afterwards with `/api/admins/add` |
+| suspended or silenced on either row | the longer suspension and the silence apply | lift it afterwards |
 
-In the auth database, a ban or mute recorded against an upper-case key starts to apply. List them
-(`SELECT * FROM moderation_actions WHERE target_pubkey <> lower(target_pubkey)`) and check each is still meant.
+Was this key removed? This lists what admins did to it:
+
+```
+SELECT action, actor_pubkey, reason, created_at FROM admin_log
+WHERE lower(target_pubkey) = lower('<mixed_pubkey>') ORDER BY created_at;
+```
+
+To fold a row, record that you reviewed it. One statement per row, with the key exactly as `mixed_pubkey` shows it:
+
+```
+INSERT INTO admin_log (actor_pubkey, action, target_pubkey, target_id, reason, created_at)
+SELECT 'operator', 'pubkey_case_reviewed', lower(pubkey), pubkey, '<why it may be folded>', CAST(strftime('%s', 'now') AS INTEGER)
+FROM whitelist WHERE pubkey = '<mixed_pubkey>';
+```
+
+To drop a row instead: `DELETE FROM whitelist WHERE pubkey = '<mixed_pubkey>';`. Use this statement, not the admin page:
+`POST /api/admin/user/delete` matches every spelling of the key, so it would remove the member's lower-case row too.
+
+Bans and mutes need no review, but read them, in **both** databases. One recorded against an upper-case key starts to
+apply, and so does an unban or unmute. Delete any that is no longer meant:
+
+```
+SELECT action, target_pubkey, performed_by, reason, created_at FROM moderation_actions
+WHERE target_pubkey <> lower(target_pubkey);
+```
+
+In the auth database also read `SELECT * FROM wot_entries WHERE pubkey <> lower(pubkey)`: a folded web-of-trust entry
+counts again.
 
 ## 3. Deploy first, then fold
 
@@ -57,14 +87,17 @@ wrangler d1 execute <AUTH_DB_NAME>  --remote --config <CONFIG> --file scripts/sq
 
 ## 4. Check
 
-- The preview and the auth counts return nothing.
+- Run step 1 again. Every count but `events` is zero. A `whitelist` count above zero is rows nobody has reviewed: go back
+  to step 2.
 - `SELECT target_pubkey, target_id, previous_value FROM admin_log WHERE action = 'pubkey_case_merge'` has one row per row
   folded in the relay database, holding it as it was.
 - The admin list (`GET /api/admins`) is the one you expect.
 
-If a zone is encrypted, a member who gained a cohort still needs its key granted, as any new member does.
+If a zone is encrypted, a member who gained a cohort still needs its key granted, as any new member does. A ban or mute
+that starts to apply can take up to 60 seconds, the relay's cache.
 
 ## Undo
 
-Restore the bookmark (it undoes every later write too), or re-insert a single row from `admin_log.previous_value`. The
-auth fold keeps no per-row record: its export is the only copy.
+Restore the bookmark (it undoes every later write too), or re-insert a single member row from
+`admin_log.previous_value`. Nothing records the old spelling of a ban or of a row in the auth database: the export is the
+only copy.

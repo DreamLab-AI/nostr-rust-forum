@@ -343,9 +343,20 @@ fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
             .map(Result::unwrap)
             .collect()
     };
+    // The runbook's check finds every table the fold changes, then nothing.
+    const COUNTS: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-counts-auth.sql");
+    let left = || {
+        let mut st = db.prepare(COUNTS).unwrap();
+        st.query_map([], |r| r.get::<_, i64>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left(), [2, 2, 1, 1, 1]);
     for pass in 1..=2 {
         db.execute_batch(FOLD)
             .unwrap_or_else(|e| panic!("pass {pass}: {e}"));
+        assert_eq!(left(), [0; 5]);
         assert_eq!(
             rows("SELECT pubkey || ':' || is_admin || ':' || created_at FROM members ORDER BY 1"),
             [format!("{a}:0:10"), format!("{b}:0:5")]

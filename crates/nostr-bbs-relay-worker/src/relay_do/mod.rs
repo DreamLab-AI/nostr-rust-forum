@@ -48,7 +48,7 @@ mod proposal_expiry_tests;
 #[cfg(test)]
 mod removal_is_a_fact_tests;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
-mod mod_cache;
+pub(crate) mod mod_cache;
 #[cfg(test)]
 mod nip17_adoption_tests;
 mod nip42;
