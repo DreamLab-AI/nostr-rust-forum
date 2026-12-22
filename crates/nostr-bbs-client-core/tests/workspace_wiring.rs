@@ -369,23 +369,28 @@ fn source_s1_s4_both_views_drop_the_draft_when_a_switch_starts_or_lands() {
              }
          })));",
     );
-    // The BBS clears its command box either in the view or in `Windows`.
-    let bbs = bbs_view();
-    let pin = bbs.block("let pin = Callback::new(move |()| {");
-    let in_view = "if let Some(frame) = windows.try_update(|w| w.pin()).flatten() {
-                       cmd_input.set(String::new());";
-    let in_windows = "let started = cmd_input
-                          .try_update(|draft| windows.try_update(|w| w.pin_over(draft)).flatten())
-                          .flatten();
-                      if let Some(frame) = started {";
-    if pin.contains(&squash(in_windows)) {
-        View::of(include_str!("../src/stratum/windows.rs")).assert_block(
-            "pub fn pin_over(&mut self, draft: &mut String) -> Option<String> {",
-            "let frame = self.pin()?; draft.clear(); Some(frame)",
-        );
-    } else {
-        assert!(pin.contains(&squash(in_view)), "{pin}");
-    }
+    // What `pin_over` does with the draft is tested in `stratum_command_box.rs`.
+    bbs_view().assert_block(
+        "let pin = Callback::new(move |()| {",
+        "if !connected.get_untracked() || owner.get_untracked() != principal.get_untracked() {
+             return;
+         }
+         let started = cmd_input
+             .try_update(|draft| windows.try_update(|w| w.pin_over(draft)).flatten())
+             .flatten();
+         if let Some(frame) = started {
+             if !control(&frame) { return disconnect_ws.run(()); }
+             let attempt = generation.get_value();
+             wasm_bindgen_futures::spawn_local(async move {
+                 crate::stratum::sleep_ms(10000).await;
+                 if generation.try_get_value() == Some(attempt)
+                     && windows.with_untracked(|w| w.pending.is_some() || w.entries.is_empty())
+                 {
+                     disconnect_ws.run(());
+                 }
+             });
+         }",
+    );
 }
 
 #[test]
@@ -489,32 +494,90 @@ fn source_s3_listeners_and_drops_close_the_microphone() {
 }
 
 #[test]
-fn source_s3_a_socket_close_or_error_withdraws_bbs_voice() {
+fn source_s1_s3_a_socket_close_or_error_clears_the_line_and_withdraws_bbs_voice() {
     let view = bbs_view();
-    for opening in [
+    view.assert_block(
         "move |ev: web_sys::CloseEvent| {",
+        "connecting.set(false);
+         connected.set(false);
+         advertised.set(false);
+         cmd_input.set(String::new());
+         if active_tab.get_untracked() == StratumTab::Voice {
+             active_tab.set(StratumTab::Text);
+         }
+         status_line.set(format!(\"Closed :: {alias_close} (code {})\", ev.code()));",
+    );
+    view.assert_block(
         "let onerror = Closure::<dyn FnMut(web_sys::Event)>::new( move |_| {",
-    ] {
-        let body = view.block(opening);
-        let top = statements(body);
-        for statement in [
-            "connected.set(false);",
-            "advertised.set(false);",
-            "if active_tab.get_untracked() == StratumTab::Voice {
-                 active_tab.set(StratumTab::Text);
-             }",
-        ] {
-            assert!(
-                top.contains(&squash(statement).as_str()),
-                "{opening}: {statement}"
-            );
-        }
-        assert!(!body.contains("return"), "{opening}");
-    }
-    // What the two closures withdraw is what mounts the voice controls.
+        "connecting.set(false);
+         connected.set(false);
+         advertised.set(false);
+         cmd_input.set(String::new());
+         if active_tab.get_untracked() == StratumTab::Voice {
+             active_tab.set(StratumTab::Text);
+         }
+         status_line.set(\"Detached\".to_owned());
+         error_msg.set(Some(
+             \"WebSocket stream refused or unreachable. Verify node.session_browser_origins includes this origin.\"
+                 .to_owned(),
+         ));",
+    );
+    // The closures are the ones installed, and what they withdraw is what
+    // mounts the voice controls.
+    view.assert_has("); ws.set_onclose(Some(onclose.as_ref().unchecked_ref())); let onerror =");
+    view.assert_has("); ws.set_onerror(Some(onerror.as_ref().unchecked_ref())); ws_sv.set_value(");
     view.assert_has(
         "node=Signal::derive(move||if connected.get() && active_tab.get()==StratumTab::Voice{active_node.get()}else{None})",
     );
+}
+
+#[test]
+fn source_s1_s4_the_bbs_command_box_and_keys_are_wired_to_the_freeze() {
+    let view = bbs_view();
+    view.assert_block(
+        "on:submit=move |ev: leptos::ev::SubmitEvent| {",
+        "ev.prevent_default();
+         let line = cmd_input
+             .with_untracked(|draft| windows.with_untracked(|w| w.command_line(draft)));
+         if line.is_some_and(|bytes| send_pty_bytes(&bytes)) {
+             cmd_input.set(String::new());
+         }",
+    );
+    // The box, from its value to the end of the element.
+    view.assert_has(
+        "prop:value=move || cmd_input.get()
+         disabled=move || windows.with(windows::Windows::input_frozen)
+         on:input=move |ev| {
+             let typed = event_target_value(&ev);
+             cmd_input.update(|draft| {
+                 windows.with_untracked(|w| w.type_into(draft, typed));
+             });
+         }
+         />",
+    );
+    view.assert_has(
+        "<button type=\"submit\"
+         disabled=move || !connected.get() || windows.with(windows::Windows::input_frozen)
+         class=",
+    );
+    for send in [
+        "send_pty_bytes(&seq);",
+        "send_pty_bytes(&[0x02, b'0' + win]);",
+    ] {
+        view.assert_has(&format!(
+            "disabled=move || !connected.get() on:click=move |_| {{ {send} }} >"
+        ));
+    }
+    // The line as it arrives, the switch's reply and the way to disconnect.
+    view.assert_has(
+        "let Some(action) = cmd_input
+             .try_update(|draft| { windows.try_update(|w| w.reply_over(draft, &text)) })
+             .flatten()
+         else { return; };",
+    );
+    view.assert_has("on:click=move |_| disconnect_ws.run(()) > \"DISCONNECT\"");
+    // A new use of the draft is a new way to keep or restore it.
+    view.assert_counts(&[("cmd_input", 10)]);
 }
 
 #[test]
@@ -575,31 +638,18 @@ fn source_s4_a_switch_is_confirmed_and_input_is_frozen() {
     assert_eq!(children.code.matches("pin.run(").count(), 1);
 
     let bbs = bbs_view();
-    let guard = |frozen: &str| {
-        squash(&format!(
+    let send = bbs.block("let send_pty_bytes = move |bytes: &[u8]| -> bool {");
+    assert_eq!(
+        statements(send)[0],
+        squash(
             "if bytes.is_empty()
                  || !connected.get_untracked()
-                 || windows.with_untracked({frozen})
+                 || windows.with_untracked(windows::Windows::input_frozen)
                  || owner.get_untracked() != principal.get_untracked()
-             {{ return false; }}"
-        ))
-    };
-    let send = bbs.block("let send_pty_bytes = move |bytes: &[u8]| -> bool {");
-    let first = statements(send)[0];
-    if first == guard("windows::Windows::input_frozen") {
-        View::of(include_str!("../src/stratum/windows.rs")).assert_block(
-            "pub fn input_frozen(&self) -> bool {",
-            "self.pending.is_some()",
-        );
-    } else {
-        assert_eq!(first, guard("|w| w.pending.is_some()"));
-    }
-    bbs.assert_has("windows::Action::Close => disconnect_ws.run(()),");
-    bbs.assert_has(
-        "if generation.try_get_value() == Some(attempt)
-             && windows.with_untracked(|w| w.pending.is_some() || w.entries.is_empty())
-         { disconnect_ws.run(()); }",
+             { return false; }"
+        )
     );
+    bbs.assert_has("windows::Action::Close => disconnect_ws.run(()),");
 }
 
 /// No automatic resend: the calls that carry input are counted, and the two
