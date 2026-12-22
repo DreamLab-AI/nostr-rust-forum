@@ -709,6 +709,53 @@ mod tests {
         assert!(asked < handler.find("self.save_event(").unwrap());
     }
 
+    /// The lines that act on the answer, held word for word: they run only in the
+    /// Workers runtime (`scripts/tests/relay-handlers-local-relay.sh` runs them).
+    #[test]
+    fn the_handlers_act_on_the_answer() {
+        let squeezed = |src: &str| src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let handler = squeezed(include_str!("nip_handlers.rs"));
+        for lines in [
+            // The refusal is sent and ends the write; write access is asked of
+            // the board's zone; without it the write ends.
+            "let zone = match self.kanban_write_zone(&event, is_admin).await { Ok(zone) => zone, \
+             Err(reason) => { Self::send_ok(ws, &event.id, false, reason); return; } }; \
+             let has_write = match zone.as_deref() { Some(z) if !is_admin => { \
+             trust::has_zone_write_access(&principal, z, &self.env).await } _ => is_admin, }; \
+             if !calendar_write_permitted(zone.as_deref(), has_write) { \
+             Self::send_ok(ws, &event.id, false, \"blocked: zone access denied\"); return; }",
+            "if let Some(reason) = self .kanban_quote_refusal(&event, &principal, is_admin) .await \
+             { Self::send_ok(ws, &event.id, false, reason); return; }",
+            "if let Some(readers) = self.kanban_quote_readers(event).await { \
+             if !kanban_zone::permits(&readers, event, ctx, zones) { \
+             return ReadDecision::Withhold; } }",
+        ] {
+            assert!(handler.contains(lines), "{lines}");
+        }
+        // A storage error reaches the rule as one, not as \"no board\".
+        let own = include_str!("kanban_zone.rs");
+        let own = squeezed(&own[..own.find("#[cfg(test)]").unwrap()]);
+        for lines in [
+            "async fn stored_board(&self, pubkey: &str, d: &str) -> StoredBoard { \
+             StoredBoard::from_lookup(&self.kanban_board_event(pubkey, d).await) }",
+            "Ok(None) => return StoredBoard::Absent, Err(()) => return StoredBoard::Unknown,",
+        ] {
+            assert!(own.contains(lines), "{lines}");
+        }
+        let gate = squeezed(include_str!("kanban_gate.rs"));
+        for (name, sql) in [
+            ("kanban_board_event", "SELECT_BOARD_SQL"),
+            ("kanban_card_event", "SELECT_CARD_BY_ADDRESS_SQL"),
+        ] {
+            let body = &gate[gate.find(&format!("async fn {name}(")).unwrap()..];
+            let ask = format!(
+                "let rows = self .kanban_query_events( {sql}, \
+                 &[JsValue::from_str(pubkey), JsValue::from_str(d)], ) .await?;"
+            );
+            assert!(body.find(&ask).is_some_and(|at| at < 300), "{name}");
+        }
+    }
+
     /// The operator's query lists exactly the versions the rule leaves out.
     #[test]
     fn the_operators_query_lists_the_cards_outside_their_boards_zone() {

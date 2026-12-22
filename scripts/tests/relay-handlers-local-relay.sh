@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # The relay worker's handlers against a LOCAL relay worker: that they ask the
 # rules the unit tests cover (event shape, bans and their cache, the first
-# decision gate, the admin routes' 404s, epoch recording).
+# decision gate, a card's zone, the admin routes' 404s, epoch recording).
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
-# under a throwaway directory, no remote binding, no credentials) and two
-# throwaway keys. Never point this at a deployed relay: it only ever starts its
-# own on 127.0.0.1, and the test refuses any other address.
+# under a throwaway directory, no remote binding, no credentials) and three
+# throwaway keys. Triage is off, so nothing is sent to a model. Never point this
+# at a deployed relay: it only ever starts its own on 127.0.0.1, and the test
+# refuses any other address.
 #
 # Needs: wrangler, worker-build 0.8.4 (as grant-paging-local-relay.sh), openssl,
 # curl. Env: PORT (default 8799), SKIP_BUILD=1 to reuse build/worker.
@@ -46,10 +47,13 @@ fi
 
 RELAY_ADMIN_SK="$(openssl rand -hex 32)"
 RELAY_MEMBER_SK="$(openssl rand -hex 32)"
-export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_HANDLERS_LOCAL="$url"
+RELAY_WRITER_SK="$(openssl rand -hex 32)"
+export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_WRITER_SK RELAY_HANDLERS_LOCAL="$url"
 keys="$(run_test print_the_keys)"
 admin_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*ADMIN_PK=//p')"
 member_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*MEMBER_PK=//p')"
+writer_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*WRITER_PK=//p')"
+[ ${#writer_pk} -eq 64 ] || { log "no writer pubkey: $keys"; exit 1; }
 [ ${#member_pk} -eq 64 ] && [ ${#admin_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
 
 cd "$worker"
@@ -60,10 +64,11 @@ d1 nostr-bbs-relay "CREATE TABLE IF NOT EXISTS event_tags (event_id TEXT NOT NUL
   CREATE INDEX IF NOT EXISTS idx_event_tags_event ON event_tags(event_id);"
 d1 nostr-bbs-auth "CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
 log "starting wrangler dev --local on $url"
-zones='[{"id":"sealed","required_cohorts":["a"],"visibility":"hidden","encrypted":true},{"id":"plain","required_cohorts":["a"],"visibility":"hidden"}]'
+zones='[{"id":"sealed","required_cohorts":["a"],"visibility":"hidden","encrypted":true},{"id":"plain","required_cohorts":["a"],"visibility":"hidden"},{"id":"other","required_cohorts":["b"],"visibility":"hidden"}]'
 wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
   --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
   --var "ZONE_CONFIG:$zones" --var "ENCRYPTION_ENABLED:true" --var "ZONE_ROTATION_ENABLED:true" \
+  --var "JEV_TRIAGE:0" \
   >"$state/wrangler.log" 2>&1 &
 wrangler_pid=$!
 for _ in $(seq 1 120); do
@@ -75,7 +80,8 @@ for _ in $(seq 1 120); do
 done
 
 now="$(date +%s)"
-d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin) VALUES ('$admin_pk', $now, 1), ('$member_pk', $now, 0); \
+d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', $now, 1, '[]'), \
+  ('$member_pk', $now, 0, '[\"b\"]'), ('$writer_pk', $now, 0, '[\"a\"]'); \
   INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now);"
 
 log "running the test"

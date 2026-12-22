@@ -189,17 +189,22 @@ pub struct RelaySession {
 }
 
 impl RelaySession {
-    /// Connect and answer the relay's AUTH challenge, if any.
-    pub async fn connect(url: &str, id: &Identity) -> Result<Self, String> {
+    /// Connect without signing in.
+    pub async fn open(url: &str) -> Result<Self, String> {
         let (ws, _) = connect_async(url)
             .await
             .map_err(|e| format!("connect {url}: {e}"))?;
-        let mut s = Self {
+        Ok(Self {
             url: url.to_string(),
             ws,
             next_sub: 0,
             authenticated: false,
-        };
+        })
+    }
+
+    /// Connect and answer the relay's AUTH challenge, if any.
+    pub async fn connect(url: &str, id: &Identity) -> Result<Self, String> {
+        let mut s = Self::open(url).await?;
         let deadline = Instant::now() + CHALLENGE_WAIT;
         if let Ok(frame) = timeout_at(deadline, s.recv()).await {
             if let Some(msg) = frame? {
@@ -234,7 +239,8 @@ impl RelaySession {
         })
     }
 
-    async fn send(&mut self, v: Value) -> Result<(), String> {
+    /// Send one message.
+    pub async fn send(&mut self, v: Value) -> Result<(), String> {
         self.ws
             .send(Message::Text(v.to_string()))
             .await
@@ -242,7 +248,7 @@ impl RelaySession {
     }
 
     /// Next JSON-array frame; `None` when the socket closed.
-    async fn recv(&mut self) -> Result<Option<Vec<Value>>, String> {
+    pub async fn recv(&mut self) -> Result<Option<Vec<Value>>, String> {
         loop {
             match self.ws.next().await {
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
