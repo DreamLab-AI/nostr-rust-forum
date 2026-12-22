@@ -1,6 +1,6 @@
 # ARCHIVED — ADR (nostr-rust-forum)
 
-**Frozen:** 2026-08-31. **Do not add or edit records here.**
+The first cut is **frozen** (2026-08-31): do not add to it or edit its records. Later cuts are listed below by date.
 
 These ADR records (086–109) drifted from the code and were retired in the archive
 cut of 2026-08-31. They are kept read-only for history and to resolve inbound
@@ -25,3 +25,13 @@ itself is recorded at `docs/adr/ADR-2001-corpus-consolidation.md`.
 Note: ADRs 090/091/092 also have canonical full text under
 `docs/sprint/2026-05-17-ux-audit/` (cited directly by client code from that
 location); those sprint copies are unchanged.
+
+## Second cut, 2026-12-21
+
+Records from `docs/adr/` whose decision a later record replaced. This is the coordinator's recommendation, applied under
+the owner's general instruction; the owner may reverse it.
+
+| Record | Title | Reason | Now governed by |
+|---|---|---|---|
+| [ADR-2008](ADR-2008-bbs-signer-holds-key-directly.md) | Let the retro BBS client hold its SecretKey directly | Its `BbsSigner` is deleted; both clients share one `AuthStore` | [ADR-2036](../../adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md) |
+| [ADR-2026](ADR-2026-zone-key-recovery-master.md) | Derive zone epoch keys from a 12-word recovery master | Never built; the zone key plane that was adopted has its own recovery | [ADR-2028](../../adr/ADR-2028-zones-adopt-nip171-key-plane.md) |

@@ -16,6 +16,11 @@ domain: BASELINE-architecture.md
 
 # ADR-2017 — Migrate plaintext history into encrypted zones as sealed originals, then purge the plaintext silently
 
+> **Note 2026-12-21.** The agent runtime is retired, so its reader (`zone-keys.js`) and its nightly suggestions job are not live readers,
+> and the follow-on that asks for that job to fetch by channel no longer applies. Whatever reads zone history next must meet
+> the same rule. The retro BBS client holds zone keys and opens sealed originals through the shared store (ADR-2036); the text
+> that says it masks them is out of date.
+
 ## External review qualification — 2026-11-02
 
 The [dated source reconciliation](../audit/external-review-2026-11-02.md) records the current

@@ -13,7 +13,7 @@ review_trigger: acceptance of this ADR (then record the supersession of ADR-093'
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
 evidence_class: source+test
-acceptance_boundary: Source on main shows decisions 1 to 6 built (removal of the native tier, the validated [stratum] section and its runtime projection, the signed storage card and join flow, steward invitations, the unchanged R2 tier), and the client-core and config tests listed in Verification exercise them natively. They do not establish a run in a browser, a run against a live Stratum gate or any deployment that sets [stratum]; activation stays staged, not live, until an operator configures a node and a member completes a join on it. Decision status stays proposed until the owner rules.
+acceptance_boundary: Source on main shows decisions 1 to 6 built (removal of the native tier, the validated [stratum] section and its runtime projection, the signed storage card and join flow, steward invitations, the unchanged R2 tier), and the client-core and config tests listed in Verification exercise them natively. They do not establish a run in a browser, a run against a live Stratum gate or any deployment that sets [stratum]; activation stays staged, not live, until an operator configures a node and a member completes a join on it. The owner accepted the decision on 2026-12-20.
 ---
 
 # ADR-2045 — Private member storage on a Stratum node replaces the native pod tier
@@ -216,3 +216,22 @@ record. **Acceptance is the owner's ruling and is still awaited:** `decision_sta
 ## Owner ruling (2026-12-20)
 
 Accepted by the owner on 2026-12-20, on the coordinator's recommendation; `decision_status` moves from `proposed` to `accepted`. Implementation and activation fields are unchanged (`complete`, `staged`). As the Decision section states, acceptance supersedes ADR-093's native pod tier only; ADR-093's Workers pod tier stands. ADR-093 is a frozen archive record (`docs/archive/adr/ADR-093-native-pod-mesh.md`) and is not edited: this note is the section-level mapping (ADR-093 native tier -> this record; ADR-093 Workers tier -> unchanged). Nothing was deployed by this ruling.
+
+## Two-origin test (2026-12-21)
+
+`crates/nostr-bbs-client-core/tests/stratum_two_origin.rs` takes the pod, admission, steward and session-attach requests
+the client builds, works out the preflight a browser would send for each, and judges the gate's answers by the Fetch rules.
+
+- Run once against the real `stratum-gate` (0.1.0-alpha.30, Stratum commit `b6c3af77`) on loopback: 19 requests served to
+  the listed forum origin, 20 refused to other origins, and no mismatch between what the client sends and what the gate allows.
+  This run is `#[ignore]`d because no published crate provides the gate; it fails if asked for without `STRATUM_GATE_BIN`.
+  The file's header gives the commands.
+- A second test always runs, against a hand copy of the gate's CORS tables: a model, not the gate. The first compares the two.
+- Session attach needs the forum's origin in `node.session_browser_origins`; `node.browser_origins` alone is refused.
+- For about five seconds after a gate restart, writes get a 503 with `Retry-After`. The join flow shows that as a lost answer
+  and the member must check again.
+- Read, not run: the voice control posts to `/api/v1/sessions/voice`, which that Stratum release does not serve. The control
+  appears only when a node's attach ticket offers voice.
+
+Not shown: a real browser, TLS, the WebSocket stream, or Stratum's own controller and pod server, which are stand-ins here.
+`activation_status` stays `staged`.

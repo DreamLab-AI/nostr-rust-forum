@@ -317,3 +317,26 @@ are unbuilt; the relay has no `members` table").
   D5's dual-write and reconciliation as the flag's later phases. Nothing for phase 2 was built.
 
 Header fields are unchanged.
+
+## Status note, 2026-12-21 (later): lower-case keys
+
+The two items the note above leaves owing are built. The first takes effect on deploy; the second is an operator's step
+that has not been run. No header field changes, and nothing of phase 2 is built.
+
+- **Can mixed-case keys be in a live database? Yes; whether any are is not known,** because no live database was read.
+  Writers that stored a key as typed: the auth worker's `/api/admins/add` (into `whitelist` and `members`),
+  `/api/wot/set-referente` and `/api/wot/override/add`, both moderation tables' `target_pubkey`, and until `299399fd`
+  the relay's three `/api/whitelist/*` writers. The relay also accepted a signed event whose author was spelled in upper
+  case: its id is a hash over the author as written, so the signature verifies.
+- **What such a row does.** Lookups compare text and members present lower-case keys, so it is never found: an admin
+  added in upper case was not an admin, a ban on an upper-case key banned nobody, and removing an admin by another
+  spelling answered `ok` and changed no row. The exception was the upper-case event, which would match an upper-case row.
+- **Writers fixed.** Every one of them stores lower case (`nostr_bbs_core::nip98::normalise_pubkey`). Removing an admin,
+  deleting a member and withdrawing an override also match rows stored in any case. The self-removal guards compare the
+  lower-case key. The relay refuses an event whose author is not lower-case hex (`invalid: event validation failed`), as
+  NIP-01 requires.
+- **Stored rows (D5 step 3).** `scripts/sql/` holds a read-only preview and one fold per database, tested on SQLite.
+  They are not migrations: no worker, deploy or `migrations/` file runs them. Cohorts are united and the earliest
+  `added_at` kept, as D5 says, and each folded row is kept in `admin_log`. D5 is silent on the rest, and folding a row
+  that never worked can grant what it never granted, so the fold keeps the strictest suspension and silence and **never
+  raises an admin flag**. Steps: `docs/runbooks/normalising-mixed-case-pubkeys.md`.

@@ -895,7 +895,7 @@ pub fn RebindView() -> impl IntoView {
                         busy.set(true);
                         wasm_bindgen_futures::spawn_local(async move {
                             // The bake below is this app's durable copy; the
-                            // raw key itself stays in memory (ADR-2008).
+                            // raw key itself stays in memory (ADR-2036).
                             match auth.login_with_local_key_scoped(&raw, KeyPersistence::MemoryOnly) {
                                 Ok(()) => {
                                     key_input.set(String::new());
@@ -954,7 +954,7 @@ async fn bake_for_rebind(auth: AuthStore, zone_id: &str) -> Result<(), String> {
 }
 
 /// Sign in with a pasted key. The BBS stores a raw key only when the member
-/// ticked "Stay signed in" (ADR-2008); otherwise it stays in memory and a
+/// ticked "Stay signed in" (ADR-2036); otherwise it stays in memory and a
 /// reload signs out. The key moves to durable storage only once the sign-in
 /// succeeded, so a mistyped key never re-saves the previous session's key.
 fn sign_in_with_key(auth: AuthStore, key: &str, stay_signed_in: bool) -> Result<(), String> {

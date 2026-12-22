@@ -8,6 +8,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 - `attachment`: the types, size limits, object-name grammar and content checks for files attached to messages, shared
   by the pod worker and the forum client, and the `for` parameter that says what a public upload is for (additive).
+- New `governance::{panel_action, panel_action_refusal, PanelAction, PANEL_ACTION_UNKNOWN, DECISION_ACTIONS}`: a panel's
+  own action, which decides no case.
+- New `governance::{expired_proposal_refusal, PROPOSAL_EXPIRED}` (ADR-2013).
+- New `nip98::normalise_pubkey` (ADR-2014).
 
 ## [1.0.0-beta.24] — 2026-12-21
 

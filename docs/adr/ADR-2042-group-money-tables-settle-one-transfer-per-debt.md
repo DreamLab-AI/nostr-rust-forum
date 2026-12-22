@@ -13,7 +13,7 @@ review_trigger: a house seat started with --group-max-seats on a chain (the acti
 repo: nostr-rust-forum
 domain: BASELINE-architecture.md
 evidence_class: source+test
-acceptance_boundary: Native and wasm tests establish that the house seats a group in sorted order with the button from the seed, that every member's Done binds to its replay or is refused, that the transfer set clears every seat exactly, and that a group debt clears only by its own tagged payment. They do not establish behaviour on the live relay and chain; activation_status stays staged until a group hand has been dealt, paid and cleared there.
+acceptance_boundary: Native and wasm tests establish that the house seats a group in sorted order with the button from the seed, that every member's Done binds to its replay or is refused, that the transfer set clears every seat exactly, and that a group debt clears only by its own tagged payment. They do not establish behaviour on the live relay and chain; the hand dealt, paid and cleared there on 2026-12-02, described at the end of this record, does.
 ---
 
 # ADR-2042: Deal group no-limit tables for the chain asset, the house holding no seat

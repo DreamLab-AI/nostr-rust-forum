@@ -455,14 +455,7 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let panel_d_tag = panel.d_tag.clone();
     let panel_event_id = panel.event_id.clone();
-    // The `a` tag binds a panel-level decision to THIS author's panel even
-    // after the definition is republished under a new event id.
-    let panel_a_tag = format!(
-        "{}:{}:{}",
-        nostr_bbs_core::governance::KIND_PANEL_DEFINITION,
-        panel.agent_pubkey,
-        panel.d_tag
-    );
+    let panel_agent = panel.agent_pubkey.clone();
     // F6: supersession history for this panel's case (DDD §7a.3).
     let history_d_tag = panel.d_tag.clone();
 
@@ -498,7 +491,7 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
                         let action_id = action_id.clone();
                         let d_tag = panel_d_tag.clone();
                         let event_id = panel_event_id.clone();
-                        let a_tag = panel_a_tag.clone();
+                        let agent = panel_agent.clone();
                         let relay = relay.clone();
                         move |_: web_sys::MouseEvent| {
                             if loading.get_untracked() || sent.get_untracked() {
@@ -510,22 +503,17 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
                             };
                             loading.set(true);
                             rejected.set(false);
-                            let content = nostr_bbs_core::governance::canonical_json_string(&serde_json::json!({
-                                "action": action_id,
-                                "reasoning": format!("Human selected '{action_id}' on this panel via the governance UI"),
-                            }));
                             let now = (js_sys::Date::now() / 1000.0) as u64;
-                            let unsigned = nostr_bbs_core::UnsignedEvent {
-                                pubkey,
-                                created_at: now,
-                                kind: nostr_bbs_core::governance::KIND_ACTION_RESPONSE,
-                                tags: vec![
-                                    vec!["d".to_string(), d_tag.clone()],
-                                    vec!["e".to_string(), event_id.clone()],
-                                    vec!["a".to_string(), a_tag.clone()],
-                                ],
-                                content,
-                            };
+                            let unsigned = governance_view::panel_action_response(
+                                &governance_view::PanelTarget {
+                                    agent_pubkey: &agent,
+                                    d_tag: &d_tag,
+                                    event_id: &event_id,
+                                },
+                                &action_id,
+                                &pubkey,
+                                now,
+                            );
                             // Async sign so NIP-07 / extension users can respond.
                             let relay = relay.clone();
                             spawn_local(async move {

@@ -97,6 +97,33 @@ fn is_pubkey(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A set-referente request with its key in lower case, the spelling every
+/// lookup binds.
+fn referente_body(body_bytes: &[u8]) -> std::result::Result<SetReferenteBody, String> {
+    let mut body: SetReferenteBody =
+        serde_json::from_slice(body_bytes).map_err(|e| format!("Invalid JSON body: {e}"))?;
+    if let Some(pk) = body.pubkey.take() {
+        body.pubkey = Some(hex_pubkey(&pk)?);
+    }
+    Ok(body)
+}
+
+/// The key an override request names, in lower case.
+fn override_target(body_bytes: &[u8]) -> std::result::Result<String, String> {
+    let body: OverrideBody =
+        serde_json::from_slice(body_bytes).map_err(|e| format!("Invalid JSON body: {e}"))?;
+    hex_pubkey(&body.pubkey)
+}
+
+fn hex_pubkey(pk: &str) -> std::result::Result<String, String> {
+    nostr_bbs_core::nip98::normalise_pubkey(pk)
+        .ok_or_else(|| "pubkey must be 64-char hex".to_string())
+}
+
+/// Withdraw a manual override, under any spelling an earlier build stored.
+const OVERRIDE_REMOVE_SQL: &str =
+    "DELETE FROM wot_entries WHERE lower(pubkey) = ?1 AND source = 'manual_override'";
+
 /// Extract the `p` tag values (index 1) from a kind-3 event.
 fn extract_follow_pubkeys(event: &NostrEvent) -> Vec<String> {
     event
@@ -197,16 +224,10 @@ pub async fn handle_set_referente(
         return json_response(env, &body, status);
     }
 
-    let body: SetReferenteBody = match serde_json::from_slice(body_bytes) {
+    let body = match referente_body(body_bytes) {
         Ok(b) => b,
-        Err(e) => return error_json(env, &format!("Invalid JSON body: {e}"), 400),
+        Err(message) => return error_json(env, &message, 400),
     };
-
-    if let Some(ref pk) = body.pubkey {
-        if !is_pubkey(pk) {
-            return error_json(env, "pubkey must be 64-char hex", 400);
-        }
-    }
 
     let db = match env.d1("DB") {
         Ok(d) => d,
@@ -265,7 +286,9 @@ pub async fn handle_refresh(
     let settings = load_settings(env).await;
     let referente = match settings
         .as_ref()
-        .and_then(|s| s.wot_referente_pubkey.clone())
+        .and_then(|s| s.wot_referente_pubkey.as_deref())
+        // Rows written before keys were lower-cased on write.
+        .map(str::to_ascii_lowercase)
     {
         Some(r) => r,
         None => {
@@ -366,14 +389,10 @@ pub async fn handle_override(
         return json_response(env, &body, status);
     }
 
-    let body: OverrideBody = match serde_json::from_slice(body_bytes) {
-        Ok(b) => b,
-        Err(e) => return error_json(env, &format!("Invalid JSON body: {e}"), 400),
+    let target = match override_target(body_bytes) {
+        Ok(pk) => pk,
+        Err(message) => return error_json(env, &message, 400),
     };
-
-    if !is_pubkey(&body.pubkey) {
-        return error_json(env, "pubkey must be 64-char hex", 400);
-    }
 
     let db = match env.d1("DB") {
         Ok(d) => d,
@@ -390,7 +409,7 @@ pub async fn handle_override(
                  VALUES (?1, ?2, 'manual_override') \
                  ON CONFLICT (pubkey) DO UPDATE SET source = 'manual_override'",
             )
-            .bind(&[js_str(&body.pubkey), js_i64(now)])?
+            .bind(&[js_str(&target), js_i64(now)])?
             .run()
             .await;
         if let Err(e) = run {
@@ -398,8 +417,8 @@ pub async fn handle_override(
         }
     } else {
         let run = db
-            .prepare("DELETE FROM wot_entries WHERE pubkey = ?1 AND source = 'manual_override'")
-            .bind(&[js_str(&body.pubkey)])?
+            .prepare(OVERRIDE_REMOVE_SQL)
+            .bind(&[js_str(&target)])?
             .run()
             .await;
         if let Err(e) = run {
@@ -412,7 +431,7 @@ pub async fn handle_override(
         &json!({
             "ok": true,
             "action": if is_add { "added" } else { "removed" },
-            "pubkey": body.pubkey,
+            "pubkey": target,
         }),
         200,
     )
@@ -517,6 +536,41 @@ mod tests {
         let ev = kind3_with_follows(&[&upper]);
         let extracted = extract_follow_pubkeys(&ev);
         assert_eq!(extracted, vec![lower]);
+    }
+
+    #[test]
+    fn admin_supplied_keys_are_stored_in_lower_case() {
+        let upper = "AB".repeat(32);
+        let body = serde_json::json!({ "pubkey": upper }).to_string();
+        assert_eq!(
+            referente_body(body.as_bytes()).unwrap().pubkey,
+            Some("ab".repeat(32))
+        );
+        assert_eq!(override_target(body.as_bytes()), Ok("ab".repeat(32)));
+        assert!(override_target(br#"{"pubkey":"zz"}"#).is_err());
+        assert!(referente_body(br#"{"pubkey":"zz"}"#).is_err());
+        assert_eq!(referente_body(b"{}").unwrap().pubkey, None);
+    }
+
+    #[test]
+    fn removing_an_override_reaches_an_upper_case_row() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE wot_entries (pubkey TEXT PRIMARY KEY, added_at INTEGER, source TEXT);
+             INSERT INTO wot_entries VALUES ('{}', 1, 'manual_override'), ('{}', 1, 'referente');",
+            "AB".repeat(32),
+            "ab".repeat(32),
+        ))
+        .unwrap();
+        db.execute(OVERRIDE_REMOVE_SQL, ["ab".repeat(32)]).unwrap();
+        let left: Vec<String> = db
+            .prepare("SELECT source FROM wot_entries")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert_eq!(left, ["referente"]);
     }
 
     #[test]

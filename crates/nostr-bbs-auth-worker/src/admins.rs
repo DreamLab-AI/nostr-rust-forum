@@ -31,6 +31,44 @@ struct PubkeyBody {
     pubkey: String,
 }
 
+/// The pubkey a request names, in the lower-case spelling every lookup binds.
+/// An admin may paste a key in any case.
+fn target_pubkey(body_bytes: &[u8]) -> std::result::Result<String, String> {
+    let body: PubkeyBody =
+        serde_json::from_slice(body_bytes).map_err(|e| format!("Invalid JSON body: {e}"))?;
+    nostr_bbs_core::nip98::normalise_pubkey(&body.pubkey)
+        .ok_or_else(|| "pubkey must be a 64-char hex string".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// SQL. `?1` is always a lower-case pubkey. The statements that take something
+// away match rows by `lower(pubkey)`: earlier builds stored keys as sent, and a
+// revocation that skipped such a row would answer `ok` and leave it an admin.
+// ---------------------------------------------------------------------------
+
+/// Grant admin, creating the row. Binds: `?1` pubkey, `?2` added_at.
+const ADMIN_GRANT_SQL: &str = "INSERT INTO whitelist (pubkey, is_admin, cohorts, added_at) \
+     VALUES (?1, 1, '[\"home\"]', ?2) \
+     ON CONFLICT (pubkey) DO UPDATE SET is_admin = 1";
+
+/// How many admin rows a key has, under any spelling.
+const ADMIN_COUNT_SQL: &str =
+    "SELECT COUNT(*) AS count FROM whitelist WHERE lower(pubkey) = ?1 AND is_admin = 1";
+
+/// Revoke admin on every spelling of a key.
+const ADMIN_REVOKE_SQL: &str = "UPDATE whitelist SET is_admin = 0 WHERE lower(pubkey) = ?1";
+
+/// The same for the auth worker's own `members` table.
+const MEMBERS_ADMIN_REVOKE_SQL: &str = "UPDATE members SET is_admin = 0 WHERE lower(pubkey) = ?1";
+
+/// Every auth-side record of a member, under any spelling.
+const MEMBER_DELETE_STMTS: &[&str] = &[
+    "DELETE FROM members WHERE lower(pubkey) = ?1",
+    "DELETE FROM username_reservations WHERE lower(pubkey) = ?1",
+    "DELETE FROM admin_user_groups WHERE lower(member) = ?1 OR lower(leader) = ?1",
+    "DELETE FROM invite_fulfilment WHERE lower(pubkey) = ?1",
+];
+
 // ---------------------------------------------------------------------------
 // D1 row types — use shared types from nostr_bbs_core (P2-01)
 // ---------------------------------------------------------------------------
@@ -138,14 +176,10 @@ pub async fn handle_add(
         return json_response(env, &body, status);
     }
 
-    let body: PubkeyBody = match serde_json::from_slice(body_bytes) {
-        Ok(b) => b,
-        Err(e) => return error_json(env, &format!("Invalid JSON body: {e}"), 400),
+    let target = match target_pubkey(body_bytes) {
+        Ok(pk) => pk,
+        Err(message) => return error_json(env, &message, 400),
     };
-
-    if body.pubkey.len() != 64 || !body.pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return error_json(env, "pubkey must be a 64-char hex string", 400);
-    }
 
     let now = now_secs() as i64;
 
@@ -158,15 +192,8 @@ pub async fn handle_add(
     };
 
     let upsert = relay_db
-        .prepare(
-            "INSERT INTO whitelist (pubkey, is_admin, cohorts, added_at) \
-             VALUES (?1, 1, '[\"home\"]', ?2) \
-             ON CONFLICT (pubkey) DO UPDATE SET is_admin = 1",
-        )
-        .bind(&[
-            JsValue::from_str(&body.pubkey),
-            JsValue::from_f64(now as f64),
-        ])?
+        .prepare(ADMIN_GRANT_SQL)
+        .bind(&[JsValue::from_str(&target), JsValue::from_f64(now as f64)])?
         .run()
         .await;
 
@@ -183,10 +210,7 @@ pub async fn handle_add(
                  VALUES (?1, 1, ?2) \
                  ON CONFLICT (pubkey) DO UPDATE SET is_admin = 1",
             )
-            .bind(&[
-                JsValue::from_str(&body.pubkey),
-                JsValue::from_f64(now as f64),
-            ])?
+            .bind(&[JsValue::from_str(&target), JsValue::from_f64(now as f64)])?
             .run()
             .await;
     }
@@ -195,7 +219,7 @@ pub async fn handle_add(
 
     json_response(
         env,
-        &json!({ "ok": true, "pubkey": body.pubkey, "action": "admin_added" }),
+        &json!({ "ok": true, "pubkey": target, "action": "admin_added" }),
         200,
     )
 }
@@ -216,17 +240,13 @@ pub async fn handle_remove(
         Err((body, status)) => return json_response(env, &body, status),
     };
 
-    let body: PubkeyBody = match serde_json::from_slice(body_bytes) {
-        Ok(b) => b,
-        Err(e) => return error_json(env, &format!("Invalid JSON body: {e}"), 400),
+    let target = match target_pubkey(body_bytes) {
+        Ok(pk) => pk,
+        Err(message) => return error_json(env, &message, 400),
     };
 
-    if body.pubkey.len() != 64 || !body.pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return error_json(env, "pubkey must be a 64-char hex string", 400);
-    }
-
     // Prevent self-removal to avoid lockout.
-    if body.pubkey == caller {
+    if target == caller {
         return error_json(env, "Cannot remove your own admin rights", 403);
     }
 
@@ -241,8 +261,8 @@ pub async fn handle_remove(
     let rotation_on = zone_rotation_enabled(env);
     let was_admin = if rotation_on {
         relay_db
-            .prepare("SELECT COUNT(*) AS count FROM whitelist WHERE pubkey = ?1 AND is_admin = 1")
-            .bind(&[JsValue::from_str(&body.pubkey)])
+            .prepare(ADMIN_COUNT_SQL)
+            .bind(&[JsValue::from_str(&target)])
             .ok()
     } else {
         None
@@ -256,8 +276,8 @@ pub async fn handle_remove(
     };
 
     let update_whitelist = relay_db
-        .prepare("UPDATE whitelist SET is_admin = 0 WHERE pubkey = ?1")
-        .bind(&[JsValue::from_str(&body.pubkey)])?
+        .prepare(ADMIN_REVOKE_SQL)
+        .bind(&[JsValue::from_str(&target)])?
         .run()
         .await;
     if let Err(e) = update_whitelist {
@@ -270,14 +290,14 @@ pub async fn handle_remove(
     // auth worker has no reliable ZONE_CONFIG or ENCRYPTION_ENABLED, so it
     // cannot decide the zones itself.
     if was_admin {
-        queue_demotion(&relay_db, &body.pubkey).await;
+        queue_demotion(&relay_db, &target).await;
     }
 
     // DB: also clear members.is_admin
     if let Ok(db) = env.d1("DB") {
         let _ = db
-            .prepare("UPDATE members SET is_admin = 0 WHERE pubkey = ?1")
-            .bind(&[JsValue::from_str(&body.pubkey)])?
+            .prepare(MEMBERS_ADMIN_REVOKE_SQL)
+            .bind(&[JsValue::from_str(&target)])?
             .run()
             .await;
     }
@@ -286,7 +306,7 @@ pub async fn handle_remove(
 
     json_response(
         env,
-        &json!({ "ok": true, "pubkey": body.pubkey, "action": "admin_removed" }),
+        &json!({ "ok": true, "pubkey": target, "action": "admin_removed" }),
         200,
     )
 }
@@ -313,17 +333,13 @@ pub async fn handle_delete_member(
         Err((body, status)) => return json_response(env, &body, status),
     };
 
-    let body: PubkeyBody = match serde_json::from_slice(body_bytes) {
-        Ok(b) => b,
-        Err(e) => return error_json(env, &format!("Invalid JSON body: {e}"), 400),
+    let target = match target_pubkey(body_bytes) {
+        Ok(pk) => pk,
+        Err(message) => return error_json(env, &message, 400),
     };
 
-    if body.pubkey.len() != 64 || !body.pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return error_json(env, "pubkey must be a 64-char hex string", 400);
-    }
-
     // Prevent self-deletion to avoid lockout.
-    if body.pubkey == caller {
+    if target == caller {
         return error_json(env, "Cannot delete your own account", 403);
     }
 
@@ -334,25 +350,19 @@ pub async fn handle_delete_member(
         Err(_) => return error_json(env, "DB unavailable", 500),
     };
 
-    let key = [JsValue::from_str(&body.pubkey)];
-    db.batch(vec![
-        db.prepare("DELETE FROM members WHERE pubkey = ?1")
-            .bind(&key)?,
-        db.prepare("DELETE FROM username_reservations WHERE pubkey = ?1")
-            .bind(&key)?,
-        db.prepare("DELETE FROM admin_user_groups WHERE member=?1 OR leader=?1")
-            .bind(&key)?,
-        db.prepare("DELETE FROM invite_fulfilment WHERE pubkey=?1")
-            .bind(&key)?,
-    ])
-    .await?;
+    let key = [JsValue::from_str(&target)];
+    let mut deletes = Vec::new();
+    for sql in MEMBER_DELETE_STMTS {
+        deletes.push(db.prepare(*sql).bind(&key)?);
+    }
+    db.batch(deletes).await?;
 
     // Bust the admin-list cache in case the deleted member held admin.
     bust_cache(env).await;
 
     json_response(
         env,
-        &json!({ "ok": true, "pubkey": body.pubkey, "action": "member_deleted" }),
+        &json!({ "ok": true, "pubkey": target, "action": "member_deleted" }),
         200,
     )
 }
@@ -408,13 +418,122 @@ mod tests {
         assert!(!ADMIN_CACHE_KEY.starts_with("rl:"));
     }
 
+    fn body(pubkey: &str) -> Vec<u8> {
+        serde_json::json!({ "pubkey": pubkey })
+            .to_string()
+            .into_bytes()
+    }
+
     #[test]
-    fn pubkey_hex_validation() {
-        let valid = "a".repeat(64);
-        assert!(valid.len() == 64 && valid.bytes().all(|b: u8| b.is_ascii_hexdigit()));
-        let too_short = "a".repeat(63);
-        assert!(too_short.len() != 64);
-        let non_hex = "g".repeat(64);
-        assert!(!non_hex.bytes().all(|b: u8| b.is_ascii_hexdigit()));
+    fn a_target_is_read_in_lower_case_and_junk_is_refused() {
+        let lower = "ab".repeat(32);
+        for spelling in [lower.clone(), "AB".repeat(32), "aB".repeat(32)] {
+            assert_eq!(target_pubkey(&body(&spelling)), Ok(lower.clone()));
+        }
+        for junk in ["", &"ab".repeat(31), &"g".repeat(64)] {
+            assert_eq!(
+                target_pubkey(&body(junk)),
+                Err("pubkey must be a 64-char hex string".to_string())
+            );
+        }
+        assert!(target_pubkey(b"{}")
+            .unwrap_err()
+            .starts_with("Invalid JSON body"));
+    }
+
+    /// The whitelist and the tables a member delete clears.
+    fn db() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL, [])
+            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE members (pubkey TEXT PRIMARY KEY, is_admin INTEGER, created_at INTEGER);
+             CREATE TABLE username_reservations (username TEXT PRIMARY KEY, pubkey TEXT);
+             CREATE TABLE admin_user_groups (leader TEXT, member TEXT);
+             CREATE TABLE invite_fulfilment (pubkey TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn admins(db: &rusqlite::Connection) -> Vec<String> {
+        let mut st = db
+            .prepare(nostr_bbs_core::WHITELIST_ADMIN_LIST_SQL)
+            .unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    /// The admin check every worker makes binds the signer's key, which NIP-98
+    /// only accepts in lower case.
+    #[test]
+    fn an_admin_added_in_upper_case_is_an_admin() {
+        let db = db();
+        let target = target_pubkey(&body(&"AB".repeat(32))).unwrap();
+        db.execute(ADMIN_GRANT_SQL, rusqlite::params![target, 1])
+            .unwrap();
+        let is_admin: i64 = db
+            .query_row(
+                nostr_bbs_core::WHITELIST_IS_ADMIN_SQL,
+                ["ab".repeat(32)],
+                |r| r.get(0),
+            )
+            .expect("the lookup finds the row");
+        assert_eq!(is_admin, 1);
+    }
+
+    #[test]
+    fn removing_an_admin_reaches_every_stored_spelling() {
+        let db = db();
+        for pk in ["ab".repeat(32), "AB".repeat(32), "cd".repeat(32)] {
+            db.execute(ADMIN_GRANT_SQL, rusqlite::params![pk, 1])
+                .unwrap();
+            db.execute("INSERT INTO members VALUES (?1, 1, 1)", [pk])
+                .unwrap();
+        }
+        let target = target_pubkey(&body(&"Ab".repeat(32))).unwrap();
+        let count: i64 = db
+            .query_row(ADMIN_COUNT_SQL, [&target], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        db.execute(ADMIN_REVOKE_SQL, [&target]).unwrap();
+        db.execute(MEMBERS_ADMIN_REVOKE_SQL, [&target]).unwrap();
+        assert_eq!(admins(&db), ["cd".repeat(32)]);
+        let left: i64 = db
+            .query_row("SELECT count(*) FROM members WHERE is_admin = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn deleting_a_member_clears_every_stored_spelling() {
+        let db = db();
+        let (lower, upper, other) = ("ab".repeat(32), "AB".repeat(32), "cd".repeat(32));
+        db.execute_batch(&format!(
+            "INSERT INTO members VALUES ('{lower}', 0, 1), ('{upper}', 1, 1), ('{other}', 0, 1);
+             INSERT INTO username_reservations VALUES ('a', '{upper}'), ('b', '{other}');
+             INSERT INTO admin_user_groups VALUES ('{other}', '{upper}'), ('{upper}', '{other}'), ('{other}', 'x');
+             INSERT INTO invite_fulfilment VALUES ('{upper}'), ('{other}');"
+        ))
+        .unwrap();
+        let target = target_pubkey(&body(&upper)).unwrap();
+        for sql in MEMBER_DELETE_STMTS {
+            db.execute(sql, [&target]).unwrap();
+        }
+        for table in [
+            "members",
+            "username_reservations",
+            "admin_user_groups",
+            "invite_fulfilment",
+        ] {
+            let n: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
     }
 }

@@ -7,6 +7,7 @@
 //! without a socket.
 
 use nostr::RelayUrl;
+use nostr_bbs_core::NostrEvent;
 
 use super::routing::Route;
 
@@ -104,6 +105,20 @@ pub enum Target {
 /// One publish: a copy, to a target.
 pub type Step = (Copy, Target);
 
+/// The signed wrap a step publishes. Every step carrying the recipient's copy
+/// gets the same event, so each relay stores the same id and the recipient's
+/// client recognises the copies as one message.
+pub fn wrap_for<'a>(
+    copy: Copy,
+    to_recipient: &'a NostrEvent,
+    to_self: &'a NostrEvent,
+) -> &'a NostrEvent {
+    match copy {
+        Copy::Own => to_self,
+        Copy::Recipient => to_recipient,
+    }
+}
+
 /// The order of publishes for the extended send. The sender's own copy on our
 /// relay is ALWAYS first, so a sent message is recoverable after a reload even
 /// when every later publish fails; then the recipient's copy to our relay (a
@@ -129,10 +144,12 @@ pub fn plain_order() -> [Copy; 2] {
 /// Whether a relay's refusal text is the recipient gate saying "not a member".
 ///
 /// That is an expected answer for an outsider, not a failure to report.
-/// Matched on the relay's fixed phrase (`blocked: gift-wrap recipient not
-/// whitelisted`), case-insensitively.
+/// Matched on the relay's two fixed phrases, case-insensitively: `blocked:
+/// gift-wrap recipient not whitelisted` and, with recipient keys on (ADR-2027),
+/// `blocked: gift-wrap recipient not registered`.
 pub fn is_non_member_refusal(reason: &str) -> bool {
-    reason.to_ascii_lowercase().contains("not whitelisted")
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("not whitelisted") || reason.contains("recipient not registered")
 }
 
 /// The reason shown when a plan has no recipient target at all.

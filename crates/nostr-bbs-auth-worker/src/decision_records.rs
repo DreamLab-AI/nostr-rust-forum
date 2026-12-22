@@ -39,6 +39,13 @@
 //! link that was never signed: what it does with one is set out in the
 //! ADR-2010 note of 2026-12-21 on deliberate removals.
 //!
+//! An entry also carries `proposal_stale_after` and `signed_after_expiry`
+//! (ADR-2013). The relay refuses a decision signed after its proposal expired,
+//! but keeps the ones it took before it had that rule; a consumer must not
+//! apply one unless its outcome is `reject`. The expiry is that of the request
+//! the case holds now, so for a decision that was appealed and whose request
+//! was then posted again it is the newer request's.
+//!
 //! This file has no dependency beyond `serde` and `serde_json`; the relay
 //! worker's tests include it by path to check a chain its projection wrote
 //! against the response this route would give.
@@ -48,12 +55,15 @@ use serde_json::{json, Value};
 
 /// A case's decisions, newest first. Binds `?1` case id, `?2` limit, `?3`
 /// offset.
-pub(crate) const DECISIONS_FOR_CASE_SQL: &str = "SELECT * FROM broker_decisions \
-     WHERE case_id = ?1 ORDER BY decided_at DESC LIMIT ?2 OFFSET ?3";
+pub(crate) const DECISIONS_FOR_CASE_SQL: &str = "SELECT d.*, \
+       (SELECT c.stale_after FROM broker_cases c WHERE c.id = d.case_id) AS proposal_stale_after \
+     FROM broker_decisions d \
+     WHERE d.case_id = ?1 ORDER BY d.decided_at DESC LIMIT ?2 OFFSET ?3";
 
 /// All decisions, newest first. Binds `?1` limit, `?2` offset.
-pub(crate) const DECISIONS_SQL: &str =
-    "SELECT * FROM broker_decisions ORDER BY decided_at DESC LIMIT ?1 OFFSET ?2";
+pub(crate) const DECISIONS_SQL: &str = "SELECT d.*, \
+       (SELECT c.stale_after FROM broker_cases c WHERE c.id = d.case_id) AS proposal_stale_after \
+     FROM broker_decisions d ORDER BY d.decided_at DESC LIMIT ?1 OFFSET ?2";
 
 /// One `broker_decisions` row as the decisions route reads it (COM-17 / F5):
 /// the outcome and its detail, the `prior_decision_id` provenance link, the F6
@@ -75,6 +85,9 @@ pub(crate) struct DecisionRow {
     /// a row written before migration `0021`).
     #[serde(default)]
     pub(crate) signed_event: Option<String>,
+    /// When the proposal the case holds expires (ADR-2013), or `None`.
+    #[serde(default)]
+    pub(crate) proposal_stale_after: Option<f64>,
 }
 
 /// One entry of the response: the row's fields as before, plus
@@ -112,6 +125,8 @@ pub(crate) fn decision_json(row: &DecisionRow) -> Value {
         "envelope_removed": envelope_removed,
         "link_status": link_status,
         "removal": removal,
+        "proposal_stale_after": row.proposal_stale_after,
+        "signed_after_expiry": row.proposal_stale_after.is_some_and(|t| row.decided_at > t),
     })
 }
 
@@ -181,6 +196,16 @@ mod tests {
             superseded_by: None,
             decided_at: 100.0,
             signed_event: signed_event.map(str::to_string),
+            proposal_stale_after: None,
+        }
+    }
+
+    #[test]
+    fn a_decision_signed_after_its_proposal_expired_says_so() {
+        for (stale_after, late) in [(None, false), (Some(100.0), false), (Some(99.0), true)] {
+            let mut r = row(None);
+            r.proposal_stale_after = stale_after;
+            assert_eq!(decision_json(&r)["signed_after_expiry"], late);
         }
     }
 

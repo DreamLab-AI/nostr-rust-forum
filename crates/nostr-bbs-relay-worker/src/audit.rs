@@ -16,6 +16,13 @@ use crate::cors::json_response;
 // Core audit logging
 // ---------------------------------------------------------------------------
 
+/// The audit row of an action, only if the statement before it in the same
+/// batch changed something. Binds `?1` actor, `?2` action, `?3` target pubkey,
+/// `?4` target id, `?5` previous value, `?6` new value, `?7` reason, `?8` now.
+pub(crate) const ADMIN_LOG_IF_CHANGED_SQL: &str = "INSERT INTO admin_log \
+     (actor_pubkey, action, target_pubkey, target_id, previous_value, new_value, reason, created_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE changes() > 0";
+
 /// Log an admin action to the `admin_log` D1 table.
 ///
 /// This is an append-only insert; the table has no UPDATE or DELETE operations.
