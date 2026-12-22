@@ -7,6 +7,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
+  `nostr-bbs-client-core`. No worker change.
+  - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
+    encrypted ones included, and checked neither type nor size. It now uses the forum client's rules: a picture goes to
+    `media/zones/<zone>/`, readable by that zone's members, a board whose section names no zone refuses it, and types
+    and limits come from `nostr_bbs_core::attachment`.
+  - In an end-to-end encrypted zone the BBS refuses pictures, and says why, until attachments can be encrypted.
+  - Its private copies of the image compression, pod upload and NIP-98 code are gone; it uses client-core's.
+  - Pictures already uploaded are not moved by this change.
+
 - **Videos and EPUB books can be attached to messages, and a refused file says why**, `nostr-bbs-core`,
   `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-pod-worker`. Client half of the pod worker's zone
   media. No schema change.
