@@ -106,6 +106,7 @@ sets, and why:
 | Settings | Why |
 |---|---|
 | `LimitCORE=0`, `MemorySwapMax=0` | The key is in this process's memory. It must reach the disk neither in a core file nor in swap. The program turns core files off as well |
+| `MemoryMax=512M` | A bound on what a hostile relay can take from the machine. Opening the key needs 256 MiB for a moment, before the signer connects. After that each relay in the policy can make it hold 34 MiB of messages, and up to 60 MiB more while it reads one built to be large. That leaves room for five hostile relays at once. Beyond the bound the kernel ends the signer and systemd starts it again. Raise it if you name more relays |
 | `ProtectSystem=strict`, `ReadWritePaths`, `PrivateTmp`, `PrivateDevices`, `UMask=0077` | It writes to its state directory and nowhere else |
 | `ProtectHome=yes` | It needs nobody's home. See below for its own |
 | `NoNewPrivileges`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`, `RestrictNamespaces` | It needs no privilege, and a flaw in it should not gain one |
@@ -123,7 +124,7 @@ program checks that nobody else can write its user's home, and it does not start
 "Before you start" has `/var/lib/agent-signer`.
 
 CI installs this unit on a throwaway machine with a published test key: it checks that the signer starts, connects,
-looks up names, stops cleanly and refuses a home under `/home`
+signs a post within its memory bound, looks up names, stops cleanly and refuses a home under `/home`
 ([`agent-signer-unit.sh`](../../scripts/tests/agent-signer-unit.sh)). It has not been run on a real host.
 
 ## 3. Authorise a client
@@ -179,16 +180,20 @@ Both commands need a window at least 76 columns wide, and `approve` 10 rows. In 
 like a line of the program, so they refuse. They also refuse if the terminal gives no size, as some serial and container
 consoles do. Set the real size there, for example with `stty cols 80 rows 24`; a wrong one defeats the check.
 `pending` can also be piped or written to a file, in the same rows of at most 76 columns: read that in a window as wide.
-It does not stop between pages, so use `approve` for the reading that counts.
+It does not stop between pages, so use `approve` for the reading that counts. `pending` never changes the
+terminal's mode.
 
 `approve` puts the terminal into its ordinary line mode first and puts back what was there at the end, also after Ctrl-C.
-Only `kill -9` can leave the ordinary mode behind.
+Only `kill -9` can leave the mode changed. At the passphrase question that means a terminal that no longer shows what you
+type. So can Ctrl-C at a passphrase question of `init` or `serve`. Type `stty sane` and press Enter to put it right.
 
 **To be asked for the passphrase at each approval**, set `approve_with_passphrase = true` in the policy and restart. The
 signer then honours no approval made without it. This helps against a program that runs as the signer's user and writes
 the approval file itself. It is an extra step and not a boundary: such a program could still change the policy and wait for
 a restart, or watch your terminal. It adds nothing where the passphrase is in a file that user can read, and the service's
 credential is one. So it is for a signer you start by hand.
+**Type the id, wait for the passphrase question, then type the passphrase.** If you paste both together, the passphrase
+arrives while the terminal still shows what is typed, and it stands on your screen.
 
 - The signer must be running. If it is not, `approve` says so and approves nothing.
 - The signer acts within seconds. If it cannot, for example because of the rate limit, the approval lapses after 15 minutes
@@ -213,6 +218,7 @@ agent_pubkey = "<agent public key>"
 transport_relays = ["wss://<request relay>"]
 auth_relays = ["wss://<forum relay>"]
 extra_kinds = [31402]
+refuse_unclear_requests = true
 
 [limits]
 max_tags = 12
@@ -221,9 +227,10 @@ max_content_bytes = 8000
 past_secs = 1800
 ```
 
-| Setting | Default | Why it is raised |
+| Setting | Default | Why it is set |
 |---|---|---|
 | `extra_kinds = [31402]` | none | The request's kind. It waits for you every time, even with `approval = "automatic"` |
+| `refuse_unclear_requests = true` | false | Refuses a request in which a `k`, `a`, `board`, `card_d`, `target_col`, `card_text`, `zone`, `d` or `e` tag is repeated or has no value, or the card, board or column is missing. Of two columns you might read one and the forum the other |
 | `max_tags = 12` | 8 | Such a request has 10 or 11 tags: the card, its board, the target column, a digest of the card's text and so on |
 | `max_tag_value_bytes = 1024` | 256 | A reference to the result may be that long. 1,024 is the most the program accepts |
 | `max_content_bytes = 8000` | 4000 | For the text of the result. Leave this line out if 4,000 bytes are enough; the most is 65,536 |
@@ -241,8 +248,11 @@ past_secs = 1800
   ```
 
 - `approve` shows such a request like any other: each tag whole, as JSON behind the `tag |` margin, then the text. A
-  value of 1,024 bytes takes 16 rows. Eleven tags that long are 176 rows, or eight pages of a window 24 rows high; the
+  value of 1,024 bytes takes 16 rows. Eleven tags that long are 176 rows, or nine pages of a window 24 rows high; the
   usual request fits on one or two.
+- Beside the question stands again which card moves where, one row each: `card |`, `board |` and `to |`. They come from
+  the tags that are signed. `WARNING: repeated`, `no value` or `cut here` names the tags concerned. `cut here` means the
+  value is longer than its row: read the whole tag above. Deny a request with either of the other two.
 - The signer checks size, characters and rate. It does not check which card or board a request names. You do.
 
 ## 5. Look at the record
@@ -290,6 +300,7 @@ forum too, because whoever has the key does not need the signer.
 | `not_a_reply` | The section allows replies only, and the draft has no `reply_to` |
 | `content_control_characters`, `content_hidden_characters`, `content_empty` | Remove what cannot be seen. A joined emoji counts: it holds a zero-width joiner |
 | `too_many_tags`, `too_many_tag_values`, `tag_too_long` | A tag limit under `[limits]` in the policy |
+| `unclear_request` | A kanban request repeats a tag, or one is missing or empty (`refuse_unclear_requests`) |
 | `tag_extra_text` | An `e` or `p` tag holds a relay hint, a name or other text |
 | `denied` | You turned this post down within the last day |
 | `client_revoked`, `client_expired`, `not_connected` | Add the client again, or run `connect` |

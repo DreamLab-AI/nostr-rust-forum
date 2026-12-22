@@ -31,6 +31,7 @@ approval_valid_secs = 900                    # an approval not acted on lapses
 approve_with_passphrase = false              # if true, each approval needs the passphrase
 allow_hidden_characters = false              # if true, approval writes them out
 extra_kinds = []                             # each always waits for the owner
+refuse_unclear_requests = false              # if true, no kanban request with a repeated or empty tag
 
 [limits]
 max_content_bytes = 4000

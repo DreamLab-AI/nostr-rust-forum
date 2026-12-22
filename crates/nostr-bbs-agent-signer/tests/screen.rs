@@ -463,6 +463,23 @@ fn long_list() -> (Desk, Command) {
     (desk, program)
 }
 
+/// Where a carriage return becomes a line feed, no row can be put at the left
+/// edge, so nothing is listed.
+#[test]
+fn a_terminal_without_carriage_returns_lists_nothing() {
+    let mut desk = Desk::new();
+    desk.queue(&reply("ZZZ", now_secs()));
+    let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
+    program.args(["pending", "--state", desk.state()]);
+    let mut screen = Terminal::with(program, 80, 24, |mode| {
+        mode.output_modes.insert(OutputModes::OCRNL);
+        mode.output_modes.remove(OutputModes::ONLCR);
+    });
+    screen.until("run stty sane");
+    assert!(!screen.wait().success());
+    assert!(!screen.shown.contains("ZZZ"), "{}", screen.shown);
+}
+
 /// As the shell's `pending | less` does. The terminal belongs to the other
 /// program then, so its mode is not this one's to change.
 #[test]
@@ -642,6 +659,8 @@ fn a_long_kanban_request_is_shown_whole_and_page_by_page() {
     }
 }
 
+type Tags = Vec<Vec<String>>;
+
 /// What a kanban request asks can lie pages back among its other tags. It is
 /// said again beside the question, with what makes it unclear.
 #[test]
@@ -661,7 +680,7 @@ fn a_kanban_request_says_beside_the_question_what_it_moves_where() {
         ["target_col", "Zdone"],
     ];
     let with = |more: &[&[&str]]| {
-        let mut tags: Vec<Vec<String>> = vec![vec!["title".into(), "Z".repeat(900)]; 5];
+        let mut tags: Tags = vec![vec!["title".into(), "Z".repeat(900)]; 5];
         let own = |t: &[&str]| t.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         tags.extend(clear.iter().map(|t| own(t)));
         tags.extend(vec![vec!["title".into(), "Z".repeat(900)]; 5]);
@@ -691,7 +710,7 @@ fn a_kanban_request_says_beside_the_question_what_it_moves_where() {
     let empty: Vec<&[&str]> = empty.iter().chain(&empty).map(|t| &t[..]).collect();
     let all = nine.join(", ");
     let card = " card | Zcard";
-    let cases: Vec<(Vec<Vec<String>>, Vec<String>, &str)> = vec![
+    let cases: [(Tags, Vec<String>, &str); 7] = [
         (
             with(&[]),
             vec![

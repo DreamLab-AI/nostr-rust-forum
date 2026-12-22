@@ -69,10 +69,19 @@ connection secret, and it stops serving when a message is not valid JSON.
     **Nor may it pass for the program's own lines, or scroll away.** Text stands behind a margin in rows of 76 columns at
     most. A narrower terminal would break those rows again, so `approve`, and `pending` on a terminal, refuse to show
     anything there or where the size is unknown. `approve` shows a page at a time, checks the size again for each page and
-    before it accepts the answer, and asks its question only after the last page. It puts the terminal into line mode first, and back afterwards. The number of rows stands before and
+    before it accepts the answer, and asks its question only after the last page. The number of rows stands before and
     after the text. The program believes the size the terminal reports.
+    **Only `approve` changes the terminal's mode**, and puts it back. It asks questions, and runs only with input, output
+    and errors all on a terminal. `pending` asks nothing and never changes a mode, whatever its input or the controlling
+    terminal are: with its output in a pager or a file, the terminal is another program's. On a terminal it ends each row
+    with a carriage return instead.
+    **A kanban request (kind 31402) is summed up beside the question**: card, board and target column, from the same tags
+    that are hashed into the event id, with a warning for a tag that is repeated, has no value or is cut in the summary.
+    `refuse_unclear_requests` refuses the first two. It is off by default and on in the runbook's example.
     **Relays cannot flood the owner's log or each other.** What one relay can make the signer print is cut to 300
-    characters a line and ten lines a minute. Each relay has its own inbox, and they are read in turn.
+    characters a line and ten lines a minute. That an answer was not delivered has ten lines of its own. Each
+    relay has its own inbox, and they are read in turn. An inbox holds 256 messages of at most 136 KiB, so one relay can
+    make the signer hold 34 MiB.
 13. **The operating system user is the boundary, and the program checks it.** It refuses to run as root, or if others can
     write the user's home, the policy, any state file or a directory above them. Links are refused.
 
