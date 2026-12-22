@@ -35,6 +35,7 @@ use super::inbox_key::{
     recipient_keys_enabled, signer_kind_for, subscription_targets, sweep_targets, LivePort, Opener,
     SweepCandidate,
 };
+use super::key_check::{KeyCheck, Status};
 use super::key_owner::{self, Lease, Owner, Session, Switch};
 use super::keyset::{self, SendKeyError};
 use super::read_cache::ReadCache;
@@ -154,6 +155,16 @@ pub struct ZoneKeyStore {
     /// Wraps waiting to be processed, and the slots running them (see
     /// [`super::wrap_queue`]).
     wrap_queue: StoredValue<WrapQueue<WrapJob>, LocalStorage>,
+    /// Every stored grant is looked at once more this sign-in, processed or
+    /// not: a row without an owner may be this identity's
+    /// ([`key_owner::needs_check`]).
+    reconfirm: StoredValue<bool>,
+    /// The scopes that did so to the end.
+    reconfirmed: StoredValue<HashSet<GrantScope>>,
+    /// Wraps an extension would have to open again, waiting for the member to
+    /// ask (see [`super::key_check`]), and its state for the pages.
+    key_check: StoredValue<KeyCheck<WrapJob>, LocalStorage>,
+    key_check_status: RwSignal<Status>,
     /// Wrap ids handed to the wrap handler this sign-in. Paging re-delivers
     /// the inclusive `until` boundary row, and a reconnect replays the
     /// long-lived subscriptions; neither should process a wrap twice.
@@ -248,6 +259,10 @@ impl ZoneKeyStore {
             scope_markers: StoredValue::new(HashMap::new()),
             processed_flush_pending: StoredValue::new(false),
             wrap_queue: StoredValue::new_local(WrapQueue::new()),
+            reconfirm: StoredValue::new(false),
+            reconfirmed: StoredValue::new(HashSet::new()),
+            key_check: StoredValue::new_local(KeyCheck::default()),
+            key_check_status: RwSignal::new(Status::default()),
             seen_wraps: StoredValue::new(HashSet::new()),
             device_epochs: RwSignal::new(HashMap::new()),
             session: StoredValue::new(Session::default()),
@@ -371,6 +386,9 @@ impl ZoneKeyStore {
         // and their slots belong to the old generation.
         self.wrap_queue.update_value(WrapQueue::reset);
         self.seen_wraps.set_value(HashSet::new());
+        self.reconfirm.set_value(false);
+        self.reconfirmed.set_value(HashSet::new());
+        self.update_key_check(|c| *c = KeyCheck::default());
         let _ = self.keys.try_set(HashMap::new());
         let _ = self.conflicts.try_set(Vec::new());
         self.opened.set_value(HashMap::new());
@@ -473,9 +491,8 @@ impl ZoneKeyStore {
         true
     }
 
-    /// Make memory hold what storage holds for `id` as the lease's identity
-    /// sees it (their row, else the legacy row; every write is guarded on that
-    /// view), dropping the in-memory entry only if storage has neither.
+    /// Make memory hold what storage holds for `id` as the lease's identity's
+    /// own row, dropping the in-memory entry only if there is none.
     async fn adopt_stored(&self, lease: &Lease, id: &str) {
         let Ok(db) = ForumDb::open().await else {
             return;
@@ -505,7 +522,7 @@ impl ZoneKeyStore {
 
     /// Note a refused key: logged, and listed for the Encryption card while
     /// its identity is signed in.
-    fn record_conflict(&self, lease: &Lease, key: &ZoneKey) {
+    fn record_conflict(&self, lease: &Lease, key: &ZoneKey, grant_id: &str) {
         web_sys::console::warn_1(
             &format!(
                 "[zone-key] refused a second key for {} epoch {} (from {}): this device already holds a different one",
@@ -519,6 +536,7 @@ impl ZoneKeyStore {
         let entry = key_owner::RefusedKey {
             key: key.clone(),
             displaced: false,
+            grant_id: Some(grant_id.to_string()),
         };
         let mut changed = false;
         self.conflicts
@@ -802,8 +820,8 @@ impl ZoneKeyStore {
                 if let Some(mut key) = found {
                     key.pending_delivery = false;
                     if !matches!(
-                        db.put_zone_key_unless_conflicting(&owner, &key).await,
-                        Ok(ZoneKeyPut::Stored)
+                        db.put_zone_key_unless_conflicting(&owner, &key, None).await,
+                        Ok(ZoneKeyPut::Stored(_))
                     ) {
                         web_sys::console::warn_1(
                             &"[zone-key] could not mark a key delivered in storage".into(),
@@ -826,8 +844,8 @@ impl ZoneKeyStore {
         });
         spawn_local(async move {
             if let Ok(db) = ForumDb::open().await {
-                match db.put_zone_key_unless_conflicting(lease.owner(), &key).await {
-                    Ok(ZoneKeyPut::Stored) => {}
+                match db.put_zone_key_unless_conflicting(lease.owner(), &key, None).await {
+                    Ok(ZoneKeyPut::Stored(_)) => {}
                     Ok(ZoneKeyPut::Conflict(_)) => web_sys::console::warn_1(
                         &"[zone-key] not marked delivered in storage: it holds a different key for this epoch".into(),
                     ),
@@ -948,6 +966,8 @@ impl ZoneKeyStore {
     /// different relay), or while an older client could not adopt it. Admin
     /// answers cached as "not an admin" are dropped first. A key found is
     /// adopted through the normal path, which re-decrypts what is on screen.
+    /// With an extension the wraps are collected and offered instead (see
+    /// [`super::key_check`]): this runs without the member asking for it.
     /// Returns false when no grant sync is running (nothing was asked).
     pub fn recheck_grants(&self) -> bool {
         let (Some(relay), Some(signer), Some(lease)) = (
@@ -1183,7 +1203,33 @@ impl ZoneKeyStore {
         if db.migrate_zone_keys().await.is_err() {
             web_sys::console::warn_1(&"[zone-key] store migration failed".into());
         }
-        let rows = db.zone_key_rows().await;
+        let owner = lease.owner();
+        let groups = super::tickets::zone_groups_enabled();
+        let mut rows = db.zone_key_rows().await;
+        let named = rows
+            .as_ref()
+            .map(|r| key_owner::granted_by_owner(r, owner, groups))
+            .unwrap_or_default();
+        if !named.is_empty() {
+            for key in &named {
+                if db
+                    .put_zone_key_unless_conflicting(owner, key, None)
+                    .await
+                    .is_err()
+                {
+                    web_sys::console::warn_1(&"[zone-key] persist failed (IndexedDB write)".into());
+                }
+            }
+            rows = db.zone_key_rows().await;
+        }
+        let reconfirm = rows
+            .as_ref()
+            .is_ok_and(|r| key_owner::needs_check(r, owner, groups))
+            && !matches!(
+                db.get_zone_kv(&key_owner::ownerless_checked_id(owner))
+                    .await,
+                Ok(Some(_))
+            );
         let processed = db.get_zone_kv(&kv_processed()).await;
         let inbox = db
             .get_zone_kv(&key_owner::inbox_granted_id(lease.owner()))
@@ -1200,6 +1246,7 @@ impl ZoneKeyStore {
         if !self.is_current(lease) {
             return;
         }
+        self.reconfirm.set_value(reconfirm);
         self.backfill_done.set_value(markers);
         if let Ok(rows) = rows {
             let floor = key_owner::device_epochs(&rows);
@@ -1394,7 +1441,9 @@ impl ZoneKeyStore {
         let on_event = {
             let ctx = ctx.clone();
             Rc::new(move |ev: NostrEvent| {
-                let processed = store.processed.with_value(|s| s.contains(&ev.id));
+                // While the grants are looked at once more, none is done.
+                let processed = !store.reconfirm.get_value()
+                    && store.processed.with_value(|s| s.contains(&ev.id));
                 ctx.pager
                     .borrow_mut()
                     .observe(page, &ev.id, ev.created_at, processed);
@@ -1424,7 +1473,7 @@ impl ZoneKeyStore {
         let stored = self
             .backfill_done
             .with_value(|m| m.get(&ctx.marker).copied());
-        let warm = warm_marker(stored, grant_sweep_enabled());
+        let warm = warm_marker(stored, grant_sweep_enabled() || self.reconfirm.get_value());
         // `None`: a replayed or stale EOSE, not the current page's first.
         let Some(end) = ctx.pager.borrow_mut().eose(page, warm) else {
             return;
@@ -1499,6 +1548,11 @@ impl ZoneKeyStore {
         if due.is_empty() {
             return;
         }
+        // A floor says the signer left a wrap unread: not a full look.
+        if floor.is_none() {
+            self.reconfirmed
+                .update_value(|s| s.extend(due.iter().copied()));
+        }
         let marker = Marker {
             done_at: now_secs(),
             floor,
@@ -1524,6 +1578,93 @@ impl ZoneKeyStore {
                 }
             }
         });
+        self.note_reconfirmed(lease);
+    }
+
+    /// Record that every grant the relay holds for this identity was compared
+    /// with the rows without an owner, so the next sign-in need not: every
+    /// scope walked to its end, and no wrap still waiting to be opened.
+    fn note_reconfirmed(&self, lease: &Lease) {
+        let walked = self.reconfirmed.with_value(|s| {
+            s.contains(&GrantScope::Identity)
+                && (!recipient_keys_enabled() || s.contains(&GrantScope::Inbox))
+        });
+        let waiting = self.key_check.with_value(|c| c.status().left > 0);
+        if !self.reconfirm.get_value() || !walked || waiting || !self.is_current(lease) {
+            return;
+        }
+        self.reconfirm.set_value(false);
+        let id = key_owner::ownerless_checked_id(lease.owner());
+        spawn_local(async move {
+            if let Ok(db) = ForumDb::open().await {
+                let _ = db.put_zone_kv(&id, &now_secs().to_string()).await;
+            }
+        });
+    }
+
+    // -- Key check --------------------------------------------------------
+
+    /// Where the check of already-seen wraps is. Reactive.
+    pub fn key_check_status(&self) -> Status {
+        self.key_check_status.get()
+    }
+
+    /// Whether some post seen names a key this identity does not hold.
+    /// Reactive.
+    pub fn misses_a_key(&self) -> bool {
+        self.keys.with(|held| {
+            self.epochs_seen.with(|m| {
+                !keyset::unheld_slots(
+                    m.iter()
+                        .flat_map(|((z, _), eps)| eps.keys().map(move |e| (z.as_str(), *e))),
+                    |z, e| held.values().any(|k| k.zone == z && k.epoch == e),
+                )
+                .is_empty()
+            })
+        })
+    }
+
+    fn update_key_check(&self, f: impl FnOnce(&mut KeyCheck<WrapJob>)) {
+        self.key_check.update_value(f);
+        let status = self.key_check.with_value(KeyCheck::status);
+        if self.key_check_status.get_untracked() != status {
+            self.key_check_status.set(status);
+        }
+    }
+
+    /// The member asked for their keys to be looked for among the wraps
+    /// collected ([`KeyCheck`]): open them one after the other until one is
+    /// not opened.
+    pub fn check_keys(&self) {
+        let Some(lease) = self.current_lease() else {
+            return;
+        };
+        let mut started = false;
+        self.update_key_check(|c| started = c.start());
+        if !started {
+            return;
+        }
+        let store = *self;
+        spawn_local(async move {
+            loop {
+                let mut next = None;
+                store.update_key_check(|c| next = c.take_next());
+                let Some((_, job)) = next else {
+                    break;
+                };
+                let outcome = store.process_wrap(&job, Attempt::First, None).await;
+                if !store.is_current(&lease) {
+                    return; // the check went with that sign-in
+                }
+                store.update_key_check(|c| match outcome {
+                    WrapOutcome::Settled | WrapOutcome::Unreadable => c.opened(),
+                    WrapOutcome::Retry | WrapOutcome::Refused | WrapOutcome::UnreadableBySigner => {
+                        c.not_opened(job)
+                    }
+                });
+            }
+            store.note_reconfirmed(&lease);
+        });
     }
 
     /// The callback for one grant subscription. `inbox` marks the inbox-key
@@ -1547,6 +1688,23 @@ impl ZoneKeyStore {
             if ev.kind != nostr_bbs_core::gift_wrap::KIND_GIFT_WRAP || !store.is_current(&lease) {
                 return;
             }
+            let done = store.processed.with_value(|s| s.contains(&ev.id));
+            // Dealt with in an earlier sign-in, and looked at once more now.
+            let old = done && !store.seen_wraps.with_value(|s| s.contains(&ev.id));
+            let again = force || (old && store.reconfirm.get_value());
+            if again && kind == SignerKind::CanRefuse && !inbox {
+                // The extension may ask about each: only when told to.
+                let id = ev.id.clone();
+                let job = WrapJob {
+                    lease: lease.clone(),
+                    ev,
+                    signer: signer.clone(),
+                    kind,
+                    relay: relay.clone(),
+                };
+                store.update_key_check(|c| c.hold(&id, job));
+                return;
+            }
             // Once per sign-in, whichever subscription or page delivered it
             // (a transient failure removes it again, so a replay retries).
             // A forced re-check (`force`) looks again even at one already seen.
@@ -1562,8 +1720,8 @@ impl ZoneKeyStore {
             // when addressed to the identity (an old grant is deleted once its
             // key is safe here) or to its inbox key (see above).
             let revisit =
-                force || (grant_sweep_enabled() && (inbox || p_tags(&ev).any(|p| p == me)));
-            if !revisit && store.processed.with_value(|s| s.contains(&ev.id)) {
+                again || (grant_sweep_enabled() && (inbox || p_tags(&ev).any(|p| p == me)));
+            if !revisit && done {
                 return;
             }
             super::public_inbox::sweep_wrap_started();
@@ -1681,7 +1839,7 @@ impl ZoneKeyStore {
         if !self.is_current(&job.lease) {
             return; // its sign-in is over; the backlog was reset
         }
-        let outcome = self.process_wrap(&job, attempt, slot).await;
+        let outcome = self.process_wrap(&job, attempt, Some(slot)).await;
         let lease = job.lease.clone();
         let id = job.ev.id.clone();
         let created_at = job.ev.created_at;
@@ -1712,9 +1870,9 @@ impl ZoneKeyStore {
             WrapOutcome::Settled => {
                 // Settled wraps are in the processed set, which turns a
                 // re-delivery away, so `seen_wraps` need not keep them
-                // (with the sweep on, processed wraps are revisited, so it
-                // does).
-                if !grant_sweep_enabled() {
+                // (with the sweep on, or while grants are looked at once more,
+                // processed wraps are revisited, so it does).
+                if !grant_sweep_enabled() && !self.reconfirm.get_value() {
                     self.seen_wraps.update_value(|s| {
                         s.remove(&id);
                     });
@@ -1730,7 +1888,14 @@ impl ZoneKeyStore {
         self.try_write_markers(&lease);
     }
 
-    async fn process_wrap(&self, job: &WrapJob, attempt: Attempt, slot: Slot) -> WrapOutcome {
+    /// Open one wrap and act on what it holds. `slot` is the queue's, or
+    /// `None` for a wrap opened by the key check.
+    async fn process_wrap(
+        &self,
+        job: &WrapJob,
+        attempt: Attempt,
+        slot: Option<Slot>,
+    ) -> WrapOutcome {
         let (lease, wrap, signer, relay) = (&job.lease, &job.ev, &*job.signer, &job.relay);
         let me = lease.owner().as_str();
         let inbox = self
@@ -1747,7 +1912,8 @@ impl ZoneKeyStore {
                 // retries; the outcome says whether it holds this one.
                 Err(outcome) => return outcome,
             };
-        if opener == Opener::Identity && identity_kind == SignerKind::CanRefuse {
+        if let (Opener::Identity, SignerKind::CanRefuse, Some(slot)) = (opener, identity_kind, slot)
+        {
             self.note_signer_success(lease, slot);
         }
         let via_inbox = opener == Opener::Inbox;
@@ -1775,7 +1941,7 @@ impl ZoneKeyStore {
                 Ok(key) => {
                     let id =
                         key_owner::inbox_granted_entry(&key, super::tickets::zone_groups_enabled());
-                    let outcome = self.insert_persisted(lease, key).await;
+                    let outcome = self.insert_persisted(lease, key, &wrap.id).await;
                     // A refused grant is settled, but the inbox copy did not
                     // replace anything: never let the sweep treat it as such.
                     if via_inbox && outcome == Persisted::Stored {
@@ -1891,7 +2057,7 @@ impl ZoneKeyStore {
                 let key = *key;
                 let id =
                     key_owner::inbox_granted_entry(&key, super::tickets::zone_groups_enabled());
-                let outcome = self.insert_persisted(lease, key).await;
+                let outcome = self.insert_persisted(lease, key, &wrap.id).await;
                 if via_inbox && outcome == Persisted::Stored {
                     self.mark_inbox_granted(lease, &id).await;
                 }
@@ -1949,27 +2115,28 @@ impl ZoneKeyStore {
     /// reach IndexedDB. Memory, the conflict list and the screen change only
     /// while that identity is still signed in; a grant that finishes after a
     /// sign-out is still stored, under its own identity, for its next sign-in.
-    async fn insert_persisted(&self, lease: &Lease, key: ZoneKey) -> Persisted {
+    /// `grant_id` is the wrap it came in.
+    async fn insert_persisted(&self, lease: &Lease, key: ZoneKey, grant_id: &str) -> Persisted {
         let key = self.keep_pending(lease, key).await;
         let id = key.store_id();
         if self.is_current(lease) {
             if let Some(held) = self.keys.with_untracked(|m| m.get(&id).cloned()) {
                 if super::conflicts(&held, &key) {
-                    self.record_conflict(lease, &key);
+                    self.record_conflict(lease, &key, grant_id);
                     return Persisted::Refused;
                 }
             }
         }
-        let outcome = match ForumDb::open().await {
+        let key = match ForumDb::open().await {
             Ok(db) => match db
-                .put_zone_key_unless_conflicting(lease.owner(), &key)
+                .put_zone_key_unless_conflicting(lease.owner(), &key, Some(grant_id))
                 .await
             {
-                Ok(ZoneKeyPut::Stored) => Persisted::Stored,
+                Ok(ZoneKeyPut::Stored(key)) => key,
                 Ok(ZoneKeyPut::Conflict(held)) => {
                     // Final: the held key stands and this grant is settled (the
                     // wrap is marked processed), so it is not retried forever.
-                    self.record_conflict(lease, &key);
+                    self.record_conflict(lease, &key, grant_id);
                     if self.is_current(lease)
                         && self.keys.with_untracked(|m| m.get(&id) != Some(&held))
                     {
@@ -1996,7 +2163,7 @@ impl ZoneKeyStore {
         // (the grant stays unsettled and is retried), so memory only diverges
         // from storage briefly, and storage is the side to believe.
         if !self.is_current(lease) {
-            return outcome;
+            return Persisted::Stored;
         }
         // Re-read after the awaits: an ack may have marked the key delivered
         // meanwhile, and an echo must neither undo that nor re-pend it; and a
@@ -2006,16 +2173,18 @@ impl ZoneKeyStore {
         let held_now = self.keys.with_untracked(|m| m.get(&id).cloned());
         if let Some(held) = &held_now {
             if super::conflicts(held, &key) {
-                self.record_conflict(lease, &key);
+                self.record_conflict(lease, &key, grant_id);
                 // Storage accepted this key, yet memory holds another (another
                 // tab's write): make memory match storage, never the reverse.
                 self.adopt_stored(lease, &id).await;
                 return Persisted::Refused;
             }
         }
-        key.pending_delivery = held_now
-            .as_ref()
-            .is_some_and(|k| k.pending_delivery && k.secret == key.secret);
+        // With nothing held, the key took over a row without an owner, or is
+        // new: storage has said which.
+        if let Some(held) = &held_now {
+            key.pending_delivery = held.pending_delivery && held.secret == key.secret;
+        }
         if wrote_pending && !key.pending_delivery {
             // Delivered during the awaits: the write above stored pending and
             // may have landed after mark_delivered's. Store the settled state.
@@ -2024,7 +2193,7 @@ impl ZoneKeyStore {
             spawn_local(async move {
                 if let Ok(db) = ForumDb::open().await {
                     if db
-                        .put_zone_key_unless_conflicting(&owner, &settled)
+                        .put_zone_key_unless_conflicting(&owner, &settled, None)
                         .await
                         .is_err()
                     {
@@ -2038,7 +2207,7 @@ impl ZoneKeyStore {
         if held_now.as_ref() != Some(&key) {
             self.remember(lease, id, key);
         }
-        outcome
+        Persisted::Stored
     }
 
     /// Save a key this device just created as the signed-in identity's row,

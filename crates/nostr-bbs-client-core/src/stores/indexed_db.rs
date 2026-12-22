@@ -93,9 +93,15 @@ pub struct StoredZoneKey {
     #[serde(default)]
     pub pending_delivery: bool,
     /// Pubkey (hex) of the identity this row belongs to, or `None` for a row
-    /// written before rows had owners (visible to every signed-in identity).
+    /// written before rows had owners (shown to no one until claimed; see
+    /// [`key_owner::claimable`]).
     #[serde(default)]
     pub owner: Option<String>,
+    /// Id of the gift wrap that delivered the key to `owner`, so the relay can
+    /// be asked for that one grant. `None` for a key made on this device, and
+    /// for rows written before this was recorded.
+    #[serde(default)]
+    pub grant_id: Option<String>,
 }
 
 impl StoredZoneKey {
@@ -114,6 +120,7 @@ impl StoredZoneKey {
             group: key.group.clone(),
             pending_delivery: key.pending_delivery,
             owner: Some(owner.as_str().to_string()),
+            grant_id: None,
         }
     }
 
@@ -126,9 +133,10 @@ impl StoredZoneKey {
 /// Outcome of [`ForumDb::put_zone_key_unless_conflicting`].
 #[derive(Debug)]
 pub enum ZoneKeyPut {
-    /// Written (new, or the same secret again).
-    Stored,
-    /// Refused: this device holds a different secret for the same id.
+    /// Written (new, or the same secret again), as given here: still
+    /// undelivered if the row it took over was ([`key_owner::claimed`]).
+    Stored(crate::zone_crypto::ZoneKey),
+    /// Refused: this identity holds a different secret for the same id.
     Conflict(crate::zone_crypto::ZoneKey),
 }
 
@@ -299,23 +307,15 @@ async fn put_list_in<T: Serialize>(
     Ok(())
 }
 
-/// The key `owner` sees for `store_id`, within the caller's transaction:
-/// [`key_owner::slot_view`] over their row and the legacy row. A row at the
-/// legacy id that carries an owner is not a legacy row and is ignored.
-async fn slot_view_in(
+/// `owner`'s row for `store_id`, within the caller's transaction.
+async fn own_row_in(
     store: &web_sys::IdbObjectStore,
     owner: &Owner,
     store_id: &str,
-) -> Result<Option<crate::zone_crypto::ZoneKey>, JsValue> {
-    let owned = row_in(store, &key_owner::owned_row_id(owner, store_id))
+) -> Result<Option<StoredZoneKey>, JsValue> {
+    Ok(row_in(store, &key_owner::owned_row_id(owner, store_id))
         .await?
-        .filter(|r| r.owner.as_deref() == Some(owner.as_str()))
-        .map(|r| r.to_zone_key());
-    let legacy = row_in(store, store_id)
-        .await?
-        .filter(|r| r.owner.is_none())
-        .map(|r| r.to_zone_key());
-    Ok(key_owner::slot_view(owned, legacy))
+        .filter(|r| r.owner.as_deref() == Some(owner.as_str())))
 }
 
 // ---------------------------------------------------------------------------
@@ -459,31 +459,50 @@ impl ForumDb {
     // and the write, the write fails and the error reaches the caller, which
     // leaves the key to be retried: nothing is overwritten.
 
-    /// Store `key` as `owner`'s row unless the slot, as `owner` sees it (their
-    /// row, else the legacy row), holds a different key. An epoch's key never
-    /// changes: a second, different key for a held `(zone, epoch)` is a
-    /// conflicting mint (an admin rotating from a device that lacked the
-    /// newest epoch), and replacing the held one would make every post under
-    /// it unreadable here. Returns the held key on conflict.
+    /// Store `key` as `owner`'s row unless their row for the slot holds a
+    /// different key. An epoch's key never changes: a second, different key
+    /// for a held `(zone, epoch)` is a conflicting mint (an admin rotating
+    /// from a device that lacked the newest epoch), and replacing the held one
+    /// would make every post under it unreadable here. Returns the held key on
+    /// conflict.
     ///
-    /// Another identity's rows are never read or written: they live under
-    /// other ids.
+    /// `grant_id` is the gift wrap the key came in, if it came in one; `None`
+    /// keeps the id recorded before.
+    ///
+    /// A row without an owner that holds the same key becomes this one, in the
+    /// same transaction ([`key_owner::claimable`]). Another identity's rows
+    /// are never read or written: they live under other ids.
     pub async fn put_zone_key_unless_conflicting(
         &self,
         owner: &Owner,
         key: &crate::zone_crypto::ZoneKey,
+        grant_id: Option<&str>,
     ) -> Result<ZoneKeyPut, JsValue> {
         let tx = self
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KEYS, IdbTransactionMode::Readwrite)?;
         let store = tx.object_store(STORE_ZONE_KEYS)?;
-        let view = slot_view_in(&store, owner, &key.store_id()).await?;
-        if let PutDecision::Conflict(held) = key_owner::put_decision(view.as_ref(), key) {
+        let store_id = key.store_id();
+        let own = own_row_in(&store, owner, &store_id).await?;
+        let ownerless = row_in(&store, &store_id)
+            .await?
+            .filter(|r| key_owner::claimable(r, key));
+        let held = own.as_ref().map(StoredZoneKey::to_zone_key);
+        if let PutDecision::Conflict(held) = key_owner::put_decision(held.as_ref(), key) {
             return Ok(ZoneKeyPut::Conflict(held));
         }
-        let rec = StoredZoneKey::owned(owner, key);
+        let key = key_owner::claimed(key.clone(), held.as_ref(), ownerless.as_ref());
+        let rec = StoredZoneKey {
+            grant_id: grant_id
+                .map(str::to_string)
+                .or_else(|| own.and_then(|r| r.grant_id)),
+            ..StoredZoneKey::owned(owner, &key)
+        };
         idb_request_result(&store.put(&to_js(&rec)?)?).await?;
-        Ok(ZoneKeyPut::Stored)
+        if ownerless.is_some() {
+            idb_request_result(&store.delete(&JsValue::from_str(&store_id))?).await?;
+        }
+        Ok(ZoneKeyPut::Stored(key))
     }
 
     /// Replace the key `owner` sees for `new`'s slot with `new`, but only
@@ -493,8 +512,7 @@ impl ForumDb {
     /// over `zone_keys` and `zone_kv`: the displaced key (possibly its only
     /// copy) is never lost between the two. Returns the stored refused list
     /// after the swap, or `None` when the slot changed meanwhile (nothing
-    /// written). The owner's own row is written, which `visible_keys`
-    /// prefers over a legacy row.
+    /// written).
     pub async fn swap_zone_key(
         &self,
         owner: &Owner,
@@ -513,13 +531,22 @@ impl ForumDb {
             .transaction_with_str_sequence_and_mode(&names, IdbTransactionMode::Readwrite)?;
         let keys = tx.object_store(STORE_ZONE_KEYS)?;
         let kv = tx.object_store(STORE_ZONE_KV)?;
-        let view = slot_view_in(&keys, owner, &new.store_id()).await?;
-        if !key_owner::swap_allowed(view.as_ref(), expected) {
+        let own = own_row_in(&keys, owner, &new.store_id()).await?;
+        let held = own.as_ref().map(StoredZoneKey::to_zone_key);
+        if !key_owner::swap_allowed(held.as_ref(), expected) {
             return Ok(None);
         }
         let kv_id = key_owner::refused_keys_id(owner);
-        let list = key_owner::after_swap(list_in(&kv, &kv_id).await?, new, expected);
-        let rec = StoredZoneKey::owned(owner, new);
+        let list: Vec<key_owner::RefusedKey> = list_in(&kv, &kv_id).await?;
+        let rec = StoredZoneKey {
+            grant_id: list
+                .iter()
+                .find(|r| r.key.secret == new.secret && r.key.pubkey == new.pubkey)
+                .and_then(|r| r.grant_id.clone()),
+            ..StoredZoneKey::owned(owner, new)
+        };
+        let displaced_grant = own.and_then(|r| r.grant_id);
+        let list = key_owner::after_swap(list, new, expected, displaced_grant);
         idb_request_result(&keys.put(&to_js(&rec)?)?).await?;
         put_list_in(&kv, &kv_id, &list).await?;
         Ok(Some(list))
@@ -615,7 +642,7 @@ impl ForumDb {
         Ok(MintPut::Stored)
     }
 
-    /// The key `owner` sees for `store_id`: their row, else the legacy row.
+    /// The key `owner` holds for `store_id`.
     pub async fn get_zone_key(
         &self,
         owner: &Owner,
@@ -625,7 +652,9 @@ impl ForumDb {
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KEYS, IdbTransactionMode::Readonly)?;
         let store = tx.object_store(STORE_ZONE_KEYS)?;
-        slot_view_in(&store, owner, store_id).await
+        Ok(own_row_in(&store, owner, store_id)
+            .await?
+            .map(|r| r.to_zone_key()))
     }
 
     /// Every zone-key row on this device, of every owner. Callers narrow it
@@ -983,7 +1012,8 @@ impl ForumDb {
 /// changes: wraps unwrapped there, tickets held for that relay's zone bindings
 /// (still encrypted), keys received through the inbox there,
 /// grants sent there (`grants_sent:…`; re-sending one repeats the same key),
-/// and the old-grant cleanup flag. Never anything holding a secret (the
+/// the old-grant cleanup flag, and the note that its grants were compared with
+/// the rows without an owner. Never anything holding a secret (the
 /// inbox key, refused and displaced keys), member choices (DM consents, the
 /// public-inbox choice), or the approved-targets sets: emptying those would
 /// re-open the first-grant confirmation gate to the new relay's whole roster.
@@ -992,6 +1022,7 @@ pub fn relay_scoped_kv(id: &str) -> bool {
         || id.starts_with(unbound_tickets::KV_UNBOUND_TICKETS)
         || id.starts_with("inbox_granted:")
         || id.starts_with("grant_cleanup_finished:")
+        || id.starts_with(key_owner::KV_OWNERLESS_CHECKED)
         || id.starts_with(&format!(
             "{}:",
             crate::zone_crypto::grant_ledger::KV_GRANTS_SENT

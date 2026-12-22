@@ -83,6 +83,7 @@ mod grant_paging_local_relay;
 #[cfg(test)]
 mod grant_sync_sim;
 pub mod inbox_key;
+pub mod key_check;
 pub mod key_owner;
 pub mod keyset;
 pub mod nip171;
