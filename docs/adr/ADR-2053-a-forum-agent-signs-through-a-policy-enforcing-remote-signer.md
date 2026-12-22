@@ -1,0 +1,104 @@
+---
+id: ADR-2053
+title: A forum agent signs through a policy-enforcing remote signer
+date: 2026-12-22
+decision_status: proposed
+implementation_status: complete
+activation_status: inactive
+supersedes: []
+superseded_by: []
+verified_commit: "88d70406b552d4e109ba28d974e9545a90fbad2e"
+owner: jjohare
+review_trigger: a request to sign a kind the default policy leaves out; a request for encryption or decryption with an agent's key; approval switched to automatic on a live forum; a change to NIP-46 or NIP-49; a second agent on one signer
+repo: nostr-rust-forum
+evidence_class: source+test
+acceptance_boundary: The crate and its tests, run with generated keys against relays in the test process on loopback. It does not establish that any agent's real key is installed, that a signer runs anywhere, that a public relay carries its traffic, or that the live forum relay accepts a post made this way.
+---
+
+# ADR-2053 — A forum agent signs through a policy-enforcing remote signer
+
+## Context
+
+The forum's support agent posts under its own key. The runtime that held that key as a plain environment variable is
+retired, so the agent has drafted replies it cannot sign. Giving the key to the agents that draft would let any of them,
+or any text that steers one, post anything as the agent: change its profile, send messages, answer governance cases.
+
+What existed did not fit. The kit's `Signer` trait holds a key in the calling process. Stratum's `stratum-signer` keeps
+keys apart, but by design it signs only fixed purposes, has no network and refuses arbitrary events. The upstream
+`nostr-connect` signer speaks the protocol, but offers one yes-or-no hook: no queue, log, reasons or limits, a reusable
+connection secret, and it stops serving when a message is not valid JSON.
+
+## Decision
+
+1. **A separate signer process holds the key and enforces a written policy.** It is the crate
+   `crates/nostr-bbs-agent-signer`. The policy is an allow list; what it does not name is refused.
+2. **The protocol is NIP-46**, over kind 24133 and NIP-44 version 2, with no extension. Messages use a second key that
+   the signer makes, so the agent's key only signs.
+3. **The key is stored as a NIP-49 `ncryptsec` file** in a directory only the signer's user can enter. `init` takes it
+   from a person on a terminal. No command, argument or environment variable takes a private key, and no method or
+   command returns one. The passphrase is typed at start, or read from a private file a service manager provides.
+4. **Defaults.** Kind 42, replies only, in named sections. Every post waits for the owner. 4,000 bytes, 2 mentions,
+   3 posts a minute, 20 an hour, 60 a day. `created_at` within 5 minutes before and 1 minute after the signer's clock.
+   Only `e` and `p` tags. Kinds 1 and 7 are allowed where a section's entry names them.
+5. **Kinds that govern or speak for the agent elsewhere** (profile, relay lists, deletion, messages, moderation, HTTP
+   sign-in, and 31402 proposals) need an entry in `extra_kinds` and in the client's own grant, and always wait for the
+   owner, whatever `approval` says. **31403 decisions are never signed**; a policy naming that kind does not load.
+6. **Relay sign-in (22242)** is signed without waiting, only for relays named in `auth_relays`.
+7. **No encryption or decryption with the agent's key**, and no setting for it. Decryption would let a client read every
+   private message and zone key the agent has been sent. If a use appears it needs its own decision.
+8. **Clients are listed by public key.** Each also proves a secret that works once. A client can be limited to zones and
+   kinds, can expire, and is refused from its next request once revoked.
+9. **The signer computes the event id.** A client's id or author that disagrees is refused. The same draft within a day
+   returns the same signed event, so a retry never posts twice.
+10. **Each request and outcome is logged**, and the line for a signature is on disk before the signature is released. If
+    the log cannot be written, nothing is signed. The log holds no content, secret or key.
+
+**Where it lives.** This repository, because the policy is about this forum's kinds, tags and sections, and the event,
+thread and encryption code it reuses (`nostr-bbs-core`) is here. Stratum already depends on `nostr-bbs-core` from
+crates.io and can take this crate the same way if it is published. `sidestr-estate` holds deployment files and no Rust.
+Extending `stratum-signer` would have broken its central rule, that no method signs an arbitrary event.
+
+## Threat model
+
+| Threat | What stops it |
+|---|---|
+| A drafting agent, or text that steers it, tries to take the key | It never has it: another process and another user, and no export |
+| It tries to post elsewhere, or as something other than a reply | Policy: kinds, sections, threads, tags |
+| It floods the forum or notifies everyone | Rate, size and mention limits, which survive a restart |
+| It hides text from the person approving | Control and text-direction characters are refused; approval shows every tag |
+| It changes a request after approval | The signer signs its own stored copy, and checks it against the approved id |
+| A stranger or a relay sends, replays or alters requests | Client list, signatures, a 5-minute window, each message read once |
+| The relay reads requests | NIP-44. It still sees which two keys talk, when, and roughly how much |
+| The key file is copied | scrypt and XChaCha20-Poly1305 under a passphrase of at least 12 characters |
+| Another process of the same user reads memory | Core dumps and debugger access are switched off on Linux |
+
+**What it cannot protect against.**
+
+- **A compromised host.** Root, or anyone who can act as the signer's user and learn the passphrase, has the key. That
+  user can also approve requests and rewrite the log.
+- **An allowed client that posts bad content within policy.** With `automatic`, wrong or unkind text in an allowed
+  section is signed. Manual approval is the only check on meaning.
+- **Reading as the agent.** A client allowed to sign in to the forum relay can read what the relay shows that agent.
+  Encrypted content stays unreadable without the keys.
+- **A wrong section in a reply.** The signer does not fetch the post being answered, so it cannot confirm that it is in
+  the named section. The relay checks that.
+- **The key's past.** The key was used elsewhere before. Installing it here does not undo any earlier copy.
+
+## Consequences
+
+- An agent can post in named sections with a client key that is cheap to revoke. The owner reads each post first until
+  they decide otherwise.
+- Someone must run the signer, under its own user, and must type a passphrase after each restart or hand it to a service
+  manager.
+- A relay that accepts kind 24133 from unlisted keys must carry the requests. This kit's own relay does not.
+- Encrypted zones are out of scope: the signer signs what it is given, and does not hold zone keys. The relay refuses
+  plaintext there.
+- New dependencies for native builds: `nostr-relay-pool`, `rpassword`, and in tests `nostr-connect` and
+  `nostr-relay-builder`.
+
+## Verification
+
+At `verified_commit`: `cargo test -p nostr-bbs-agent-signer`. The tests cover the policy as a table; every refused
+method; the id, author, replay, rate, approval, revocation and log rules through encrypted messages; the published
+BIP-340, NIP-44 and NIP-49 vectors and the NIP-46 example flow; and, over in-process relays, the `rust-nostr` NIP-46
+client and a post published behind a relay sign-in. No real key, live relay or live forum was used.

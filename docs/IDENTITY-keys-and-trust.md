@@ -88,6 +88,16 @@ governance API (`/api/governance/agents/register`) and the relay worker, which o
 the `whitelist` cohort table and the `agent_registry` table in the
 `nostr-bbs-relay` D1.
 
+### An agent that posts need not hold its key — ADR-2053 (proposed, not running)
+
+`crates/nostr-bbs-agent-signer` is a NIP-46 remote signer for one agent key. The key
+is a NIP-49 file that only the signer's user can read; the agents that draft posts
+hold their own revocable client keys. The signer signs what its policy names (by
+default kind-42 replies in named sections, each approved by the owner), never a
+kind-31403 decision, and offers no decryption and no key export. To the relay such a
+post is an ordinary event by the agent: it needs the same whitelist row and cohort as
+before. Operator steps: [`runbooks/agent-signer.md`](runbooks/agent-signer.md).
+
 ### DM delivery & gift-wrap admission
 
 DMs use NIP-17/NIP-59 gift-wrap. On the **send** side, multi-device delivery

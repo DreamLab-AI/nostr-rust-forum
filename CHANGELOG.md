@@ -9,6 +9,15 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
 
+- **A forum agent can post without its key being given to the agents that draft**, new crate
+  `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
+  (proposed). No worker, client or schema change.
+  - A NIP-46 remote signer holds the key in a NIP-49 file and signs only what a policy file names. By default that is
+    kind-42 replies in named sections, and each waits for the owner.
+  - Governance decisions (31403) are never signed. Decryption, key export and unknown methods are refused.
+  - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
+  - Every request is logged, and a signature leaves only after its log line is on disk.
+  - Operator steps are in `docs/runbooks/agent-signer.md`.
 - **The relay refuses a verb opposite to the proposal (ADR-2013, KF-74), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
   Behaviour change, governance contract amendment 1.1: a `promote` of a demotion proposal, or a `demote` of any other,
   first-order or superseding, answers `blocked: decision_level_mismatch` and is not stored. It used to close the case.
