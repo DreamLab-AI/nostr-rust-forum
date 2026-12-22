@@ -7,7 +7,7 @@ implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: "dd6fa8ebd7217259b28e6c996fcf6ee4ff17f570"
+verified_commit: "718128282225f454d14eb5a1aa559cf0cb0dd5ab"
 owner: jjohare
 review_trigger: a request to sign a kind the default policy leaves out; a request for encryption or decryption with an agent's key; approval switched to automatic on a live forum; a change to NIP-46 or NIP-49; a second agent on one signer
 repo: nostr-rust-forum
