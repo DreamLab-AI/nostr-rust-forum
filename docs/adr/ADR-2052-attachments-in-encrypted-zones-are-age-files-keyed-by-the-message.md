@@ -3,16 +3,16 @@ id: ADR-2052
 title: Attachments in encrypted zones are age files whose key travels inside the encrypted message
 date: 2026-12-22
 decision_status: proposed
-implementation_status: none
+implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit:
+verified_commit: 0b027c38 (branch feat/encrypted-attachments-2026-12-22, built on feat/uploads-client-2026-12-21 b77b4c6b)
 owner: jjohare
 review_trigger: the owner ratifying or reversing this record; a change to how zone messages are encrypted (ADR-2016, ADR-2028); the pod worker being given a way to refuse unencrypted files in an encrypted zone; an age format v2
 repo: nostr-rust-forum
-evidence_class:
-acceptance_boundary:
+evidence_class: source+test
+acceptance_boundary: Established at 0b027c38 by native unit and integration tests, clippy -D warnings and a wasm32 workspace check - the age round trip, that the stored bytes and the published event hold neither the file nor its key, refusal with another file key or the zone key, refusal of changed, cut and substituted bytes, the type check after decrypting, the size classes and expiry in the pod worker rules, refusal without the zone key, refusal of a link in an unencrypted publish, and native memory use for 40 MiB. Not established - any browser run (upload, playback, saving, iPhone Safari, memory in wasm), and behaviour against deployed R2 and D1.
 ---
 
 # ADR-2052 — Attachments in encrypted zones are age files whose key travels inside the encrypted message
@@ -81,4 +81,19 @@ through them its files.
 
 ## Verification
 
-Written before the implementation; to be completed with it.
+At the commit in `verified_commit`:
+
+- `crates/nostr-bbs-client-core/src/utils/sealed_attachment.rs` (tests beside it in `sealed_attachment_tests.rs`):
+  `what_the_pod_stores_does_not_hold_the_file_or_its_key`, `without_the_message_there_is_no_key`,
+  `the_key_is_only_ever_inside_the_encrypted_message`, `changed_cut_or_swapped_bytes_are_refused`,
+  `an_opened_file_must_be_what_its_name_says`.
+- `crates/nostr-bbs-pod-worker/src/media_types.rs`:
+  `encrypted_files_are_taken_unseen_by_size_class_and_kept_or_expired`.
+- `crates/nostr-bbs-client-core/src/utils/attachment.rs`: `the_place_follows_the_zone_flag_and_the_deployment_gate`,
+  `without_the_zones_key_every_file_is_refused_and_says_why`.
+- The tests were written with the code, not run before it. They were then checked by breaking the code: leaking
+  plaintext into the output, and removing the digest check, the type check, the unencrypted-publish guard, the key test
+  in `Place::of` and the worker's age-header check. At least one test failed for each.
+- Memory: `crates/nostr-bbs-client-core/tests/sealed_attachment_memory.rs` counts allocations for a 40 MiB file. The
+  peak was 5.4 MB while encrypting and 2.3 MB while decrypting, in a native debug build. The stored and the opened file
+  are held by the browser as Blobs, outside wasm memory.
