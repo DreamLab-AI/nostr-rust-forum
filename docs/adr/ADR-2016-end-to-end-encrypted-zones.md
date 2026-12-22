@@ -267,3 +267,9 @@ the issuer's invitation and its redeemer. A relay roster entry alone remains
 insufficient. Receipt checks fail closed and do not modify the device's
 approval list. Accepted deliveries enter the existing grant ledger. See
 [member access](../forum-access.md) for operation and recovery.
+
+### 2026-12-22 — Attachments
+
+This record covers message text only. [ADR-2052](ADR-2052-attachments-in-encrypted-zones-are-age-files-keyed-by-the-message.md)
+(proposed) covers attached files: each is encrypted on the author's device under its own key, and that key travels inside
+the encrypted message, so files follow the membership rules above. Files attached before it are stored unencrypted.

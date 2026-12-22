@@ -19,10 +19,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Picking, pasting and dropping share one check, and every refusal names its rule: type not accepted here, too
     large (with the limit), contents that do not match the name, several files at once, an upload in progress, a file
     that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
-  - Videos and EPUB files are refused, with the reason, in end-to-end encrypted zones: an attachment is stored as it
-    is, readable by whoever runs the server. Pictures are still accepted there, now with a note that says so.
   - An upload cancelled or cut off after its last byte removes the file the server may have stored, so it does not
     use up the member's storage. Text can no longer be lost by typing while a file uploads.
+
+- **Attachments in end-to-end encrypted zones are encrypted**, `nostr-bbs-core`, `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`, `nostr-bbs-pod-worker` (ADR-2052, proposed). No schema change.
+  **Deploy the pod worker before the website**; in the other order these uploads are refused with a message.
+  - Pictures, videos and EPUB files attached there are encrypted on the author's device as standard age files, each
+    under its own key. The key travels in the link inside the encrypted message, so whoever can read the message can
+    open the file and the server cannot. The reader's client checks the digest, every age tag and the type before it
+    shows or saves anything.
+  - The pod worker stores an opaque `.age` object. It still decides membership, quota, size and the 14-day expiry; it
+    learns the uploader, zone, time, size and whether the file expires, not its name or type.
+    `ZONE_MEDIA_VIDEO_EPUB=off` stops all encrypted uploads, pictures included.
+  - Without the zone's key every attachment is refused, with the reason; nothing falls back to an unencrypted upload.
+    A message carrying an attachment's key cannot be sent to an unencrypted section.
+  - Files stored unencrypted in an encrypted zone before this stay, marked "Not end-to-end encrypted".
+  - The BBS client names an encrypted attachment and links to the forum to open it.
 
 - **Reactions load without one database query each**, `nostr-bbs-relay-worker`. No schema change, no new index, no
   change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
