@@ -655,6 +655,31 @@ fn a_stopped_run_does_not_finish_a_change_that_is_no_longer_the_reviewed_one() {
     }
 }
 
+/// One of the two rows changed while a run was stopped, though the effect is
+/// the same: the record is closed, so a new review can take its place.
+#[test]
+fn a_stopped_change_whose_rows_changed_makes_way_for_a_new_review() {
+    for changed in ["ab", "AB"] {
+        let db = deployed();
+        add(&db, &key("ab"), r#"["members"]"#, 5, "");
+        add(&db, &key("AB"), r#"["zone3"]"#, 1, "");
+        review_all(&db);
+        db.execute_batch(cuts(FOLD)[1]).unwrap();
+        db.execute(
+            "UPDATE whitelist SET trust_level = 3 WHERE pubkey = ?1",
+            [key(changed)],
+        )
+        .unwrap();
+        db.execute_batch(FOLD).unwrap();
+        assert_eq!(folded(&db), Vec::<String>::new());
+        assert!(found(&db, &key("AB")));
+        review_all(&db);
+        db.execute_batch(FOLD).unwrap();
+        assert_eq!(folded(&db).len(), 1, "{changed}");
+        assert_eq!(counts(&db)[0], "whitelist=0");
+    }
+}
+
 /// Two mutes that are each harmless alone make a permanent one together. Every
 /// row is judged on what is stored when it is folded, so the second waits.
 #[test]
