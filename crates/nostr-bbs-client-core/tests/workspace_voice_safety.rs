@@ -51,6 +51,8 @@ fn anything_but_the_matching_marker_ends_a_pending_switch() {
 fn nothing_else_is_requested_while_a_switch_is_pending() {
     let mut windows = switching();
     let other = windows.entries[0].clone();
+    // With the list cooldown over, the pending switch alone must refuse.
+    windows.cooling = false;
     assert!(!windows.probe());
     assert!(windows.select(&other).is_none());
     assert!(windows.pin().is_none());
