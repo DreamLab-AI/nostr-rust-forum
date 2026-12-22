@@ -1373,3 +1373,36 @@ fn a_channel_pinned_to_this_zone_or_no_pins_indexes_as_before() {
         assert_eq!(h.pinned_elsewhere, 0);
     }
 }
+
+/// ADR-2052: a post's text carries the key of a file attached to it. The index
+/// is built from the file's name instead.
+#[test]
+fn an_attachments_key_never_reaches_the_index() {
+    let mut f = fixture("attachment-key");
+    let link = format!(
+        "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=My%20book.epub",
+        "Q".repeat(58)
+    );
+    f.relay.insert(native(
+        ALICE,
+        T0 + 200,
+        &format!("Read this\n{link}"),
+        vec![],
+    ));
+    let h = block_on(harvest(
+        &mut f.relay,
+        ZONE,
+        &ring(&[(1, ZONE_E1)]),
+        None,
+        &HashSet::new(),
+        &rules(),
+        &mut Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(h.rows.len(), 116);
+    assert!(h.rows.iter().all(|r| !r.text.contains("AGE-SECRET-KEY")));
+    assert!(h
+        .rows
+        .iter()
+        .any(|r| r.text.as_str() == "Read this\n[My book.epub]"));
+}

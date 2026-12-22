@@ -72,6 +72,11 @@ const BUILTIN_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉", "
 /// the window.
 const MAIN_PANE_ID: &str = "bbs-main";
 
+/// The text of a draft as it is stored.
+fn draft_text(text: &str) -> String {
+    name_sealed_links(text)
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn draft_key(pubkey: &str, scope: &str) -> String {
     format!("draft:v2:{pubkey}:{scope}")
@@ -93,7 +98,10 @@ fn load_draft(pubkey: Option<&str>, scope: &str) -> String {
     String::new()
 }
 
+/// Save the member's draft. An encrypted attachment is kept by name only: its
+/// key belongs nowhere but in the encrypted message.
 fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
+    let text = &draft_text(text);
     #[cfg(target_arch = "wasm32")]
     if let Some(pk) = pubkey {
         if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
@@ -109,7 +117,7 @@ fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
     let _ = (pubkey, scope, text);
 }
 
-fn snippet(content: &str, max: usize) -> String {
+pub(crate) fn snippet(content: &str, max: usize) -> String {
     let content = name_sealed_links(content);
     let line = content
         .lines()
@@ -2460,6 +2468,17 @@ fn PostComposer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_bbs_text_shows_or_stores_an_attachment_key() {
+        let link = nostr_bbs_client_core::utils::sealed_attachment::test_link("a.epub");
+        assert_eq!(super::snippet(&link, 160), "[a.epub]");
+        assert_eq!(super::draft_text(&link), "[a.epub]");
+        assert!(super::extract_image_urls(&super::name_sealed_links(
+            &nostr_bbs_client_core::utils::sealed_attachment::test_link("a.png")
+        ))
+        .is_empty());
+    }
+
     /// The sheet's text with comments removed, for rule checks.
     fn css() -> String {
         let raw = include_str!("../../assets/bbs.css");

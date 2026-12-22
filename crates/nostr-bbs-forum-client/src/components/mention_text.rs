@@ -54,6 +54,7 @@ pub(crate) fn MentionText(
     tags: Option<Vec<Vec<String>>>,
 ) -> impl IntoView {
     let tags_owned = tags.unwrap_or_default();
+    let content = crate::utils::sealed_attachment::name_sealed_links(&content);
     let segments = parse_mentions(&content);
 
     view! {

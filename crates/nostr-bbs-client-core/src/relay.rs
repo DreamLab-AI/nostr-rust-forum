@@ -28,6 +28,18 @@ use receipt::{
     WatchDue, AUTH_ANSWER_TIMEOUT_MS, AUTH_SIGN_TIMEOUT_MS,
 };
 
+/// Why an event that shows an attachment's key is not sent.
+const KEY_IN_CLEAR: &str = "Not sent: it contains the link of an encrypted attachment, and would \
+     be readable by the server. Remove the link.";
+
+/// Whether `event` would show a relay the key of an encrypted attachment
+/// (ADR-2052). Every event passes here before it leaves, of any kind: an
+/// encrypted one holds only ciphertext, so a key found is a key in clear.
+fn shows_attachment_key(event: &NostrEvent) -> bool {
+    use nostr_bbs_core::attachment::carries_key;
+    carries_key(&event.content) || event.tags.iter().flatten().any(|v| carries_key(v))
+}
+
 /// Default relay URL when VITE_RELAY_URL is not set.
 const DEFAULT_RELAY_URL: &str = "wss://relay.example.com";
 
@@ -1083,8 +1095,13 @@ impl RelayConnection {
         self.send_raw(&close_msg);
     }
 
-    /// Publish a signed event to the relay.
+    /// Publish a signed event to the relay. One that carries an attachment's
+    /// key in clear ([`shows_attachment_key`]) is dropped.
     pub fn publish(&self, event: &NostrEvent) {
+        if shows_attachment_key(event) {
+            web_sys::console::error_1(&KEY_IN_CLEAR.into());
+            return;
+        }
         let msg = serde_json::json!(["EVENT", event]);
         let serialized = serde_json::to_string(&msg).unwrap_or_default();
         self.send_or_defer_write(&serialized);
@@ -1130,6 +1147,13 @@ impl RelayConnection {
         event: &NostrEvent,
         on_ok: Option<PublishCallback>,
     ) -> Result<(), String> {
+        if shows_attachment_key(event) {
+            // Answered as a refusal by the relay is, which every caller shows.
+            if let Some(cb) = on_ok {
+                cb(false, KEY_IN_CLEAR.to_string());
+            }
+            return Ok(());
+        }
         let event_id = event.id.clone();
         self.with_inner(|rc| {
             rc.borrow_mut()
@@ -2700,5 +2724,52 @@ impl RelayConnection {
                 cb(authed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_key_tests {
+    use super::*;
+
+    /// Reports, quotes, pins, calendar entries, profiles: whatever the kind,
+    /// a key in clear is not sent, in the text or in a tag.
+    #[test]
+    fn no_event_of_any_kind_takes_an_attachments_key_out_in_clear() {
+        let link = format!(
+            "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=a.epub",
+            "Q".repeat(58)
+        );
+        let event = |kind: u64, content: &str, tag: &str| NostrEvent {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1,
+            kind,
+            tags: vec![vec!["report".into(), tag.into()]],
+            content: content.into(),
+            sig: "c".repeat(128),
+        };
+        for kind in [0, 1, 41, 42, 1984, 31923] {
+            assert!(shows_attachment_key(&event(kind, &format!("x {link}"), "")));
+            assert!(shows_attachment_key(&event(kind, "", &link)));
+            assert!(!shows_attachment_key(&event(
+                kind,
+                "https://x.test/a.png",
+                "spam"
+            )));
+        }
+        let answer = Rc::new(RefCell::new(None));
+        let seen = answer.clone();
+        let relay = RelayConnection::to_url("wss://relay.example.com");
+        relay
+            .publish_with_ack(
+                &event(1984, "", &link),
+                Some(Rc::new(move |ok, why| *seen.borrow_mut() = Some((ok, why)))),
+            )
+            .unwrap();
+        assert_eq!(
+            answer.borrow().clone(),
+            Some((false, KEY_IN_CLEAR.to_string()))
+        );
+        assert_eq!(relay.queued_frames(), 0);
     }
 }

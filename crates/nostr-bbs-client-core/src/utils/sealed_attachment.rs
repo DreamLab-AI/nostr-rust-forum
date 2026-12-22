@@ -29,8 +29,8 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_AL
 use sha2::{Digest, Sha256};
 
 use nostr_bbs_core::attachment::{
-    kind_for_name, magic_matches, picture_type_of, sealed_size_limit, Kind, Retention, SealedName,
-    PICTURE_MAX_BYTES,
+    clean_name, kind_for_name, magic_matches, picture_type_of, sealed_size_limit, Kind, Retention,
+    SealedName, PICTURE_MAX_BYTES,
 };
 
 use crate::utils::attachment::zone_object_name;
@@ -38,15 +38,9 @@ use crate::utils::attachment::zone_object_name;
 /// How much of a file is read, and how much is written out, at a time: 2 MiB.
 pub const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
-/// Longest file name carried in a link, in characters.
-const NAME_MAX_CHARS: usize = 80;
-
 /// Everything but `[A-Za-z0-9._-]` is escaped, so the link survives any text
 /// splitting (spaces, brackets, a trailing comma) unchanged.
 const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'.').remove(b'_').remove(b'-');
-
-/// The start of every sealed link's fragment.
-const FRAGMENT_START: &str = "#age=AGE-SECRET-KEY-1";
 
 /// A link to an encrypted attachment, as it stands in a message.
 ///
@@ -74,32 +68,6 @@ impl std::fmt::Debug for SealedLink {
             .field("object_url", &self.object_url)
             .field("name", &self.name)
             .finish_non_exhaustive()
-    }
-}
-
-/// A file name fit to show and save under: no path, control or
-/// direction-changing characters, at most [`NAME_MAX_CHARS`] with the
-/// extension kept.
-fn clean_name(name: &str) -> String {
-    let kept: String = name
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(*c, '/' | '\\')
-                && !matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
-        })
-        .collect();
-    let kept = kept.trim();
-    let n = kept.chars().count();
-    if n <= NAME_MAX_CHARS {
-        return kept.to_string();
-    }
-    match kept.rsplit_once('.') {
-        Some((stem, ext)) if ext.chars().count() < 10 => {
-            let room = NAME_MAX_CHARS - 1 - ext.chars().count();
-            format!("{}.{ext}", stem.chars().take(room).collect::<String>())
-        }
-        _ => kept.chars().take(NAME_MAX_CHARS).collect(),
     }
 }
 
@@ -174,36 +142,7 @@ impl SealedLink {
     }
 }
 
-/// Whether `text` holds a link that carries an attachment's key.
-pub fn carries_key(text: &str) -> bool {
-    text.contains(FRAGMENT_START)
-}
-
-/// `text` with every link that carries a key replaced by the file's name in
-/// brackets, for places that show text and not attachments: quotes, titles,
-/// search results, notifications. Text without one is returned as it is.
-pub fn name_sealed_links(text: &str) -> String {
-    if !carries_key(text) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    for piece in text.split_inclusive(char::is_whitespace) {
-        let word = piece.trim_end();
-        if carries_key(word) {
-            let name = word
-                .split('&')
-                .find_map(|p| p.strip_prefix("name="))
-                .and_then(|n| percent_decode_str(n).decode_utf8().ok())
-                .map(|n| clean_name(&n))
-                .filter(|n| !n.is_empty());
-            out.push_str(&format!("[{}]", name.as_deref().unwrap_or("attachment")));
-            out.push_str(&piece[word.len()..]);
-        } else {
-            out.push_str(piece);
-        }
-    }
-    out
-}
+pub use nostr_bbs_core::attachment::{carries_key, name_sealed_links};
 
 /// Bytes age has written and nobody has taken yet.
 #[derive(Clone, Default)]
@@ -528,6 +467,22 @@ pub async fn open_blob(stored: web_sys::Blob, link: &SealedLink) -> Result<web_s
         .opened_type(&head)
         .ok_or("its contents are not what its name says")?;
     join_parts(&parts, media_type)
+}
+
+/// A whole link with a fresh key, for tests of what text leaves the message.
+#[doc(hidden)]
+pub fn test_link(file_name: &str) -> String {
+    let pod = "https://pods.example.com";
+    let object = format!(
+        "{pod}/pods/{}/media/zones/zone2/1700000000000-00af-keep.age",
+        "a".repeat(64)
+    );
+    Sealer::new()
+        .and_then(Sealer::finish)
+        .ok()
+        .and_then(|(_, sealed)| sealed.link(&object, file_name, pod))
+        .map(|l| l.to_url())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

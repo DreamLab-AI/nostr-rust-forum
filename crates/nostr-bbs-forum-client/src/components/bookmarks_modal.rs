@@ -45,6 +45,7 @@ fn bookmark_preview(content: &str, encrypted: bool) -> String {
     if encrypted {
         return String::new();
     }
+    let content = &crate::utils::sealed_attachment::name_sealed_links(content);
     if content.chars().count() > PREVIEW_CHARS {
         let head: String = content.chars().take(PREVIEW_CHARS - 3).collect();
         format!("{head}...")

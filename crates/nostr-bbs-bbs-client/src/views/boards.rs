@@ -382,7 +382,7 @@ pub fn LiveFeedView() -> impl IntoView {
                                 .unwrap_or_else(|| "public".to_string());
                             let root_id = nostr_bbs_core::thread::reply_parent(&ev)
                                 .unwrap_or_else(|| ev.id.clone());
-                            let preview: String = ev.content.chars().take(160).collect();
+                            let preview = crate::views::thread::snippet(&ev.content, 160);
                             let ts = format_relative_time(ev.created_at);
                             let cid_go = cid.clone();
 

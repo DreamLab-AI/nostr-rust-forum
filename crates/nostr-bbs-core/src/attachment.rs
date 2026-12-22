@@ -350,9 +350,94 @@ impl SealedName {
     }
 }
 
+/// Longest file name carried in an encrypted attachment's link, in characters.
+const NAME_MAX_CHARS: usize = 80;
+
+/// The start of the fragment of an encrypted attachment's link, which carries
+/// the file's key.
+const KEY_FRAGMENT_START: &str = "#age=AGE-SECRET-KEY-1";
+
+/// A file name fit to show and save under: no path, control or
+/// direction-changing characters, at most 80 characters with the
+/// extension kept.
+pub fn clean_name(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c, '/' | '\\')
+                && !matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
+        })
+        .collect();
+    let kept = kept.trim();
+    let n = kept.chars().count();
+    if n <= NAME_MAX_CHARS {
+        return kept.to_string();
+    }
+    match kept.rsplit_once('.') {
+        Some((stem, ext)) if ext.chars().count() < 10 => {
+            let room = NAME_MAX_CHARS - 1 - ext.chars().count();
+            format!("{}.{ext}", stem.chars().take(room).collect::<String>())
+        }
+        _ => kept.chars().take(NAME_MAX_CHARS).collect(),
+    }
+}
+
+/// Whether `text` holds a link that carries an attachment's key.
+pub fn carries_key(text: &str) -> bool {
+    text.contains(KEY_FRAGMENT_START)
+}
+
+/// `text` with every link that carries a key replaced by the file's name in
+/// brackets, for places that show text and not attachments: quotes, titles,
+/// search results, notifications. Text without one is returned as it is.
+pub fn name_sealed_links(text: &str) -> String {
+    if !carries_key(text) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        if carries_key(word) {
+            let name = word
+                .split('&')
+                .find_map(|p| p.strip_prefix("name="))
+                .and_then(|n| percent_encoding::percent_decode_str(n).decode_utf8().ok())
+                .map(|n| clean_name(&n))
+                .filter(|n| !n.is_empty());
+            out.push_str(&format!("[{}]", name.as_deref().unwrap_or("attachment")));
+            out.push_str(&piece[word.len()..]);
+        } else {
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_never_survives_in_text() {
+        let link = format!(
+            "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=My%20book.epub",
+            "Q".repeat(58)
+        );
+        assert!(carries_key(&link));
+        assert_eq!(name_sealed_links(&link), "[My book.epub]");
+        // Glued to other text, in markdown, or cut short, it still goes.
+        for text in [
+            format!("see:{link}"),
+            format!("[read]({link})"),
+            format!("\"{link}\",next"),
+            link[..100].to_string(),
+        ] {
+            let shown = name_sealed_links(&text);
+            assert!(!shown.contains("AGE-SECRET-KEY"), "{shown}");
+        }
+        assert_eq!(name_sealed_links("a  b\n"), "a  b\n");
+    }
 
     fn epub(extra: u16) -> Vec<u8> {
         let mut v = vec![0x50, 0x4B, 0x03, 0x04, 0x0A, 0, 0, 0, 0, 0];

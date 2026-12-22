@@ -13,6 +13,41 @@ enum ExportFormat {
     Csv,
 }
 
+/// The exported file: its text, media type and extension. An encrypted
+/// attachment is exported by name: the file leaves the forum's encryption, and
+/// a key in it would open the stored attachment for whoever holds the export.
+fn export_file(msgs: &[MessageData], format: ExportFormat) -> (String, &'static str, &'static str) {
+    let text = |m: &MessageData| crate::utils::sealed_attachment::name_sealed_links(&m.content);
+    match format {
+        ExportFormat::Json => {
+            let data: Vec<serde_json::Value> = msgs
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "pubkey": m.pubkey,
+                        "content": text(m),
+                        "created_at": m.created_at,
+                    })
+                })
+                .collect();
+            let json = serde_json::to_string_pretty(&data).unwrap_or_default();
+            (json, "application/json", "json")
+        }
+        ExportFormat::Csv => {
+            let mut csv = String::from("id,pubkey,content,created_at\n");
+            for m in msgs {
+                let escaped = text(m).replace('"', "\"\"");
+                csv.push_str(&format!(
+                    "{},{},\"{}\",{}\n",
+                    m.id, m.pubkey, escaped, m.created_at
+                ));
+            }
+            (csv, "text/csv", "csv")
+        }
+    }
+}
+
 /// Modal for exporting channel messages as JSON or CSV.
 #[component]
 pub fn ExportModal(
@@ -31,35 +66,7 @@ pub fn ExportModal(
     let msgs = messages.clone();
 
     let do_export = move |_| {
-        let fmt = format.get();
-        let (content, mime, ext) = match fmt {
-            ExportFormat::Json => {
-                let data: Vec<serde_json::Value> = msgs
-                    .iter()
-                    .map(|m| {
-                        serde_json::json!({
-                            "id": m.id,
-                            "pubkey": m.pubkey,
-                            "content": m.content,
-                            "created_at": m.created_at,
-                        })
-                    })
-                    .collect();
-                let json = serde_json::to_string_pretty(&data).unwrap_or_default();
-                (json, "application/json", "json")
-            }
-            ExportFormat::Csv => {
-                let mut csv = String::from("id,pubkey,content,created_at\n");
-                for m in &msgs {
-                    let escaped = m.content.replace('"', "\"\"");
-                    csv.push_str(&format!(
-                        "{},{},\"{}\",{}\n",
-                        m.id, m.pubkey, escaped, m.created_at
-                    ));
-                }
-                (csv, "text/csv", "csv")
-            }
-        };
+        let (content, mime, ext) = export_file(&msgs, format.get());
 
         trigger_download(
             &content,
@@ -157,6 +164,32 @@ fn trigger_download(content: &str, mime_type: &str, filename: &str) {
                     let _ = Url::revoke_object_url(&url);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_export_holds_no_attachment_key() {
+        let msg = MessageData {
+            id: "id".into(),
+            pubkey: "pk".into(),
+            content: crate::utils::sealed_attachment::test_link("a.epub"),
+            created_at: 1,
+            channel_id: "c".into(),
+            reply_to_id: None,
+            reply_to_pubkey: None,
+            reply_to_content: None,
+            is_hidden: false,
+            thread_replies: RwSignal::new(Vec::new()),
+        };
+        for format in [ExportFormat::Json, ExportFormat::Csv] {
+            let (text, _, _) = export_file(std::slice::from_ref(&msg), format);
+            assert!(text.contains("[a.epub]"), "{text}");
+            assert!(!text.contains("AGE-SECRET-KEY"), "{text}");
         }
     }
 }

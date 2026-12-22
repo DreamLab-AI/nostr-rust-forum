@@ -147,6 +147,7 @@ fn encrypted_zone_may_preview(url: &str, allowed: Option<&str>) -> bool {
 /// encrypted zone the first link whose site is on the preview allow-list.
 /// Reads the allow-list from `window.__ENV__` only in an encrypted zone.
 pub(crate) fn card_link(links: Vec<String>, zone_encrypted: bool) -> Option<String> {
+    let links = previewable(links);
     if !zone_encrypted {
         return links.into_iter().next();
     }
@@ -215,6 +216,13 @@ fn card_link_with(
     } else {
         links.next()
     }
+}
+
+/// `links` without any that carries an attachment's key: a preview hands the
+/// whole link to the preview worker, in every zone.
+fn previewable(mut links: Vec<String>) -> Vec<String> {
+    links.retain(|l| !crate::utils::sealed_attachment::carries_key(l));
+    links
 }
 
 /// What this session already knows about `url`, if anything.
@@ -487,6 +495,9 @@ pub(crate) fn LinkPreview(
 
 /// Fetch OG metadata from the link-preview worker's `GET /preview` endpoint.
 async fn fetch_og_data(url: &str) -> Result<OgData, FetchError> {
+    if crate::utils::sealed_attachment::carries_key(url) {
+        return Err(FetchError::Other);
+    }
     // No endpoint configured ⇒ feature inert: report a soft failure so the card
     // falls back to the bare link rather than panicking on a missing base URL.
     let api = preview_api().ok_or(FetchError::Other)?;
@@ -625,6 +636,13 @@ mod tests {
             Some("https://youtu.be/xyz")
         );
         assert_eq!(card_link_with(links, true, None), None);
+    }
+
+    #[test]
+    fn a_link_with_an_attachment_key_never_gets_a_card() {
+        let link = crate::utils::sealed_attachment::test_link("a.epub");
+        let links = vec![link, "https://www.theverge.com/a".to_string()];
+        assert_eq!(previewable(links), vec!["https://www.theverge.com/a"]);
     }
 
     #[test]

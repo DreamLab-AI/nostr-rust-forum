@@ -455,7 +455,7 @@ fn MessageListWithDateSeparators(msgs: Vec<DMMessage>, my_pk: String) -> impl In
 #[component]
 fn DmBubble(message: DMMessage, is_mine: bool) -> impl IntoView {
     let time_display = format_relative_time(message.timestamp);
-    let content = message.content.clone();
+    let content = crate::utils::sealed_attachment::name_sealed_links(&message.content);
 
     view! {
         <div class=move || {

@@ -295,6 +295,12 @@ fn text_views_show_the_name_and_never_the_key() {
         name_sealed_links(&format!("Try this\n{url} please")),
         "Try this\n[My book.epub] please"
     );
+    for shown in [
+        crate::topics::thread::first_line(&url),
+        crate::topics::board::topic_title(&url),
+    ] {
+        assert_eq!(shown, "[My book.epub]");
+    }
     // One this client cannot read is hidden as well.
     let odd = url.split("&name").next().unwrap();
     assert_eq!(

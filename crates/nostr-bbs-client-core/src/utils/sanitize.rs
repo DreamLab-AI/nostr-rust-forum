@@ -22,14 +22,17 @@ use comrak::{markdown_to_html, Options};
 ///   `<title>`, `<plaintext>`, `<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`,
 ///   `<noscript>`).
 /// - Autolinks, tables, and strikethrough are enabled for usability.
+/// - A link that carries an encrypted attachment's key becomes the file's name:
+///   as an anchor, one click would put the key in the browser's history.
 pub fn sanitize_markdown(input: &str) -> String {
+    let input = nostr_bbs_core::attachment::name_sealed_links(input);
     let mut options = Options::default();
     options.render.unsafe_ = false; // Strip raw HTML
     options.extension.tagfilter = true; // Additional tag filtering
     options.extension.autolink = true;
     options.extension.table = true;
     options.extension.strikethrough = true;
-    markdown_to_html(input, &options)
+    markdown_to_html(&input, &options)
 }
 
 /// Convert markdown to safe HTML, then strip the outer `<p>...</p>` wrapper
@@ -55,6 +58,20 @@ mod tests {
     use super::*;
 
     // ── XSS prevention ──────────────────────────────────────────────────
+
+    #[test]
+    fn an_attachment_key_never_becomes_a_link() {
+        let link = format!(
+            "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=a.epub",
+            "Q".repeat(58)
+        );
+        for text in [link.clone(), format!("[open]({link})"), format!("<{link}>")] {
+            for html in [sanitize_markdown(&text), sanitize_markdown_inline(&text)] {
+                assert!(!html.contains("AGE-SECRET-KEY"), "{html}");
+                assert!(!html.contains("href"), "{html}");
+            }
+        }
+    }
 
     #[test]
     fn strips_script_tags() {

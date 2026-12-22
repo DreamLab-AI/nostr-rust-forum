@@ -1990,6 +1990,7 @@ fn now_secs() -> u64 {
 }
 
 fn truncate_message(content: &str, max_chars: usize) -> String {
+    let content = nostr_bbs_core::attachment::name_sealed_links(content);
     let t = content.trim();
     if t.chars().count() <= max_chars {
         t.to_string()

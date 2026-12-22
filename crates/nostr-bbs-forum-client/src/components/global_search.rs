@@ -532,7 +532,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     };
     let dh = RwSignal::new(0i32);
     let do_search = move || {
-        let q = query.get_untracked();
+        let q = search_text(&query.get_untracked());
         let t = tab.get_untracked();
         // Only the newest search writes the panel: a slower earlier one (say,
         // from before the encrypted index was ready) must not overwrite it.
@@ -954,6 +954,12 @@ async fn relay_text_search(
     events
 }
 
+/// What is searched for, and kept as a recent search, for `typed`: the relay
+/// reads the query, so a pasted attachment link goes by its file name.
+fn search_text(typed: &str) -> String {
+    crate::utils::sealed_attachment::name_sealed_links(typed)
+}
+
 fn load_recents() -> Vec<Recent> {
     LocalStorage::get::<String>(RECENT_KEY)
         .ok()
@@ -962,6 +968,7 @@ fn load_recents() -> Vec<Recent> {
 }
 
 fn save_recent(q: &str) {
+    let q = search_text(q);
     if q.trim().is_empty() {
         return;
     }
@@ -983,6 +990,12 @@ fn save_recent(q: &str) {
 mod tests {
 
     // ── UTF-8 truncation (WASM-abort regression) ────────────────────────────
+
+    #[test]
+    fn a_pasted_attachment_key_is_not_searched_for() {
+        let link = crate::utils::sealed_attachment::test_link("a.epub");
+        assert_eq!(super::search_text(&link), "[a.epub]");
+    }
 
     #[test]
     fn ellipsise_does_not_panic_on_a_multibyte_boundary() {

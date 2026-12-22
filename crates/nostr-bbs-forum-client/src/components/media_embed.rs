@@ -1208,8 +1208,9 @@ fn EpubCard(
 
     let download_url = url.clone();
     let download_name = file_name.clone();
+    // Never the message's own link: an encrypted one carries the key.
+    let link_url = object.clone();
     let remove_url = object;
-    let link_url = url;
 
     view! {
         <div node_ref=card class="post-epub-card">
