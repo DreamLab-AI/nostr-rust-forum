@@ -6,7 +6,10 @@
 //! connection", which sent people to look at the wrong thing.
 
 use leptos::prelude::*;
+use leptos_router::components::A;
 
+use crate::app::base_href;
+use crate::auth::use_auth;
 use crate::relay::sign_in_line::{use_sign_in_line, Shown};
 
 /// The notice, in the page flow above the content. Its outer element is always
@@ -16,6 +19,7 @@ use crate::relay::sign_in_line::{use_sign_in_line, Shown};
 pub fn SignInNotice() -> impl IntoView {
     let sign_in = use_sign_in_line();
     let can_ask = move || sign_in.shown.get().is_some_and(|s| s.can_ask);
+    let signed_out = use_auth().signed_out_notice();
 
     view! {
         <div node_ref=sign_in.root tabindex="-1" class="outline-none" role="status" aria-live="polite">
@@ -37,6 +41,19 @@ pub fn SignInNotice() -> impl IntoView {
                         >
                             {move || sign_in.shown.get().map(Shown::button)}
                         </button>
+                    </div>
+                </div>
+            </Show>
+            <Show when=move || signed_out.with(Option::is_some)>
+                <div class="max-w-5xl mx-auto mt-4 px-4" data-testid="signed-out-notice">
+                    <div class="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
+                        <p class="text-sm text-amber-200 flex-1 min-w-[16rem]">{move || signed_out.get()}</p>
+                        <A
+                            href=base_href("/login")
+                            attr:class="border border-gray-600 hover:border-gray-400 text-gray-200 hover:text-white text-sm px-3 py-1.5 rounded transition-colors"
+                        >
+                            "Sign in"
+                        </A>
                     </div>
                 </div>
             </Show>
