@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# The relay worker's handlers against a LOCAL relay worker: that they ask the
+# rules the unit tests cover (event shape, bans and their cache, the first
+# decision gate, the admin routes' 404s, epoch recording).
+#
+# Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
+# under a throwaway directory, no remote binding, no credentials) and two
+# throwaway keys. Never point this at a deployed relay: it only ever starts its
+# own on 127.0.0.1, and the test refuses any other address.
+#
+# Needs: wrangler, worker-build 0.8.4 (as grant-paging-local-relay.sh), openssl,
+# curl. Env: PORT (default 8799), SKIP_BUILD=1 to reuse build/worker.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+worker="$root/crates/nostr-bbs-relay-worker"
+port="${PORT:-8799}"
+url="ws://127.0.0.1:$port"
+state="$(mktemp -d)"
+wrangler_pid=""
+
+cleanup() {
+  if [ -n "$wrangler_pid" ]; then
+    kill "$wrangler_pid" 2>/dev/null || true
+    wait "$wrangler_pid" 2>/dev/null || true
+  fi
+  rm -rf "$state"
+}
+trap cleanup EXIT
+
+log() { printf '[relay-handlers-local] %s\n' "$*" >&2; }
+d1() {
+  CI=true wrangler d1 execute "$1" --local --persist-to "$state" --command "$2" \
+    >"$state/d1.log" 2>&1 || { cat "$state/d1.log" >&2; exit 1; }
+}
+run_test() {
+  cargo test --manifest-path "$root/Cargo.toml" -p nostr-bbs-governance-probe \
+    --test relay_handlers_local "$1" -- --ignored --nocapture
+}
+
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  log "building the relay worker"
+  (cd "$worker" && worker-build --release)
+fi
+[ -f "$worker/build/worker/shim.mjs" ] || { log "no build/worker/shim.mjs"; exit 1; }
+
+RELAY_ADMIN_SK="$(openssl rand -hex 32)"
+RELAY_MEMBER_SK="$(openssl rand -hex 32)"
+export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_HANDLERS_LOCAL="$url"
+keys="$(run_test print_the_keys)"
+admin_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*ADMIN_PK=//p')"
+member_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*MEMBER_PK=//p')"
+[ ${#member_pk} -eq 64 ] && [ ${#admin_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
+
+cd "$worker"
+# event_tags comes from migration 0004 only; made before the first request, so
+# the worker's ensure_schema() installs its tag trigger on it.
+d1 nostr-bbs-relay "CREATE TABLE IF NOT EXISTS event_tags (event_id TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0); \
+  CREATE INDEX IF NOT EXISTS idx_event_tags_lookup ON event_tags(name, value, event_id); \
+  CREATE INDEX IF NOT EXISTS idx_event_tags_event ON event_tags(event_id);"
+d1 nostr-bbs-auth "CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
+log "starting wrangler dev --local on $url"
+zones='[{"id":"sealed","required_cohorts":["a"],"visibility":"hidden","encrypted":true},{"id":"plain","required_cohorts":["a"],"visibility":"hidden"}]'
+wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
+  --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
+  --var "ZONE_CONFIG:$zones" --var "ENCRYPTION_ENABLED:true" --var "ZONE_ROTATION_ENABLED:true" \
+  >"$state/wrangler.log" 2>&1 &
+wrangler_pid=$!
+for _ in $(seq 1 120); do
+  if curl -fsS "http://127.0.0.1:$port/api/check-whitelist?pubkey=$(printf '0%.0s' $(seq 1 64))" >/dev/null 2>&1; then
+    break
+  fi
+  kill -0 "$wrangler_pid" 2>/dev/null || { log "wrangler exited:"; tail -40 "$state/wrangler.log" >&2; exit 1; }
+  sleep 1
+done
+
+now="$(date +%s)"
+d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin) VALUES ('$admin_pk', $now, 1), ('$member_pk', $now, 0); \
+  INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now);"
+
+log "running the test"
+run_test the_handlers_ask_the_rules
+log "passed against $url"

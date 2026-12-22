@@ -334,7 +334,7 @@ fn open_self_encrypted(
     if ev.kind != KIND_APP_DATA {
         return Err(Nip171Error::WrongKind);
     }
-    let d = tag_value(ev, "d").ok_or(Nip171Error::TagMismatch)?;
+    let d = nostr_bbs_core::governance::extract_d_tag(&ev.tags).ok_or(Nip171Error::TagMismatch)?;
     if !d.starts_with(d_prefix) {
         return Err(Nip171Error::WrongNamespace);
     }

@@ -34,7 +34,7 @@ use nostr_bbs_core::governance::{
     self, broker::DecisionOutcome, PanelPolicy, RiskTier, TaskProperties,
 };
 use nostr_bbs_core::ontology_governance::{
-    ProposalLevel, PANEL_ONTOLOGY_GOVERNANCE, TAG_CONTEXT_URL,
+    decision_adopts_proposal, PANEL_ONTOLOGY_GOVERNANCE, TAG_CONTEXT_URL, TAG_LEVEL,
 };
 
 // ── Rationale gate (FR2.2, EXP-AC-002) ──────────────────────────────────────
@@ -490,7 +490,15 @@ pub enum DecisionControls {
     /// is a demotion and Promote otherwise: the other verb applies nothing
     /// (`ontology_governance::decision_adopts_proposal`).
     Ontology { iri: String, demotion: bool },
+    /// Reject alone, on an `ontology-governance` case whose level is missing or
+    /// unknown: no decision adopts it, so an Approve or Promote would sign
+    /// something that applies nothing.
+    RejectOnly,
 }
+
+/// What a card with [`DecisionControls::RejectOnly`] says.
+pub const REJECT_ONLY_NOTE: &str = "This proposal has no level this forum knows, so no decision \
+     can apply it. Reject it and ask its author to propose it again.";
 
 impl DecisionControls {
     /// The subject of an ontology case and the decision that adopts it.
@@ -550,20 +558,40 @@ pub fn ontology_subject_iri(
         .map(str::to_string)
 }
 
-/// The decision buttons for a card. An ontology case with no recoverable IRI
-/// keeps Approve / Reject: a subjectless `promote` is refused by the relay, and
-/// inventing a subject would write to the wrong page.
+/// The decision buttons for a card. An ontology case offers the verb that
+/// [`decision_adopts_proposal`] says adopts its proposal, and Reject alone when
+/// none does. With no recoverable IRI that verb is Approve: a subjectless
+/// `promote` is refused by the relay, and inventing a subject would write to
+/// the wrong page.
 pub fn decision_controls(
     request_tags: &[Vec<String>],
     fields: &serde_json::Value,
     resolved_panel_d_tag: Option<&str>,
 ) -> DecisionControls {
-    match ontology_subject_iri(request_tags, fields, resolved_panel_d_tag) {
-        Some(iri) => DecisionControls::Ontology {
-            iri,
-            demotion: ProposalLevel::from_tags(request_tags) == Some(ProposalLevel::Demotion),
-        },
-        None => DecisionControls::ApproveReject,
+    if !is_ontology_case(request_tags, resolved_panel_d_tag) {
+        return DecisionControls::ApproveReject;
+    }
+    let level = governance::extract_tag(request_tags, TAG_LEVEL).unwrap_or_default();
+    let subject = ontology_subject_iri(request_tags, fields, resolved_panel_d_tag);
+    let adopts = |outcome: DecisionOutcome| {
+        let signed = serde_json::to_string(&outcome).unwrap_or_default();
+        decision_adopts_proposal(level, subject.as_deref().unwrap_or_default(), &signed)
+    };
+    match subject.clone() {
+        Some(iri) if adopts(DecisionOutcome::Promote { iri: iri.clone() }) => {
+            DecisionControls::Ontology {
+                iri,
+                demotion: false,
+            }
+        }
+        Some(iri) if adopts(DecisionOutcome::Demote { iri: iri.clone() }) => {
+            DecisionControls::Ontology {
+                iri,
+                demotion: true,
+            }
+        }
+        None if adopts(DecisionOutcome::Approve) => DecisionControls::ApproveReject,
+        _ => DecisionControls::RejectOnly,
     }
 }
 
@@ -1999,7 +2027,6 @@ mod tests {
 
     #[test]
     fn an_ontology_case_offers_the_verb_that_applies_it() {
-        use nostr_bbs_core::ontology_governance::decision_adopts_proposal;
         let (mut tags, fields) = ontology_request();
         assert!(is_ontology_case(&tags, None));
         for (level, verb) in [
@@ -2015,11 +2042,56 @@ mod tests {
             let signed = serde_json::to_string(&adopt).unwrap();
             assert!(decision_adopts_proposal(level, SUBJECT, &signed), "{level}");
         }
-        // Without a level the relay treats the proposal as `content`.
-        tags.retain(|t| t[0] != "level");
-        let controls = decision_controls(&tags, &fields, None);
-        assert_eq!(controls.ontology().unwrap().1.action_str(), "promote");
         assert_eq!(DecisionControls::ApproveReject.ontology(), None);
+    }
+
+    /// The contract's own vectors: on each request the card offers only a verb
+    /// that adopts the proposal, and Reject alone when none does.
+    #[test]
+    fn a_card_offers_nothing_that_the_vectors_say_adopts_nothing() {
+        const VECTORS: &str =
+            include_str!("../../../../contracts/governance/v1/proposal-decision-vectors.json");
+        let file: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+        let adopts = |level: &str, verb: &str| {
+            let name = format!("{level}-{verb}");
+            let v = file["vectors"].as_array().unwrap();
+            v.iter().find(|v| v["name"] == name).unwrap()["adopts"] == true
+        };
+        let mut rejected_only = Vec::new();
+        for (level, request) in file["requests"].as_object().unwrap() {
+            let tags: Vec<Vec<String>> = serde_json::from_value(request["tags"].clone()).unwrap();
+            let fields: serde_json::Value =
+                serde_json::from_str(request["content"].as_str().unwrap()).unwrap();
+            for (fields, tags) in [
+                (fields.clone(), tags.clone()),
+                // With no subject to sign, Approve is the only adopting button.
+                (
+                    serde_json::json!({}),
+                    tags.iter()
+                        .filter(|t| t[0] != "context_url")
+                        .cloned()
+                        .collect(),
+                ),
+            ] {
+                match decision_controls(&tags, &fields, Some(PANEL_ONTOLOGY_GOVERNANCE)) {
+                    DecisionControls::ApproveReject => assert!(adopts(level, "approve"), "{level}"),
+                    DecisionControls::RejectOnly => {
+                        for verb in ["approve", "promote", "demote"] {
+                            assert!(!adopts(level, verb), "{level}-{verb}");
+                        }
+                        rejected_only.push(level.clone());
+                    }
+                    ontology => {
+                        let (_, outcome) = ontology.ontology().unwrap();
+                        assert!(adopts(level, outcome.action_str()), "{level}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            rejected_only,
+            ["no-level", "no-level", "retirement", "retirement"]
+        );
     }
 
     #[test]

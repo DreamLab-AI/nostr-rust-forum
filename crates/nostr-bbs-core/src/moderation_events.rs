@@ -136,15 +136,6 @@ fn first_tag_value<'a>(event: &'a NostrEvent, name: &str) -> Option<&'a str> {
         .map(|t| t[1].as_str())
 }
 
-/// Return the first value of the tag `name` from an unsigned event.
-fn first_tag_value_unsigned<'a>(event: &'a UnsignedEvent, name: &str) -> Option<&'a str> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.len() >= 2 && t[0] == name)
-        .map(|t| t[1].as_str())
-}
-
 /// Is `s` a lowercase 64-char hex string? Matches Nostr pubkey / event-id shape.
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -172,7 +163,8 @@ pub fn validate_moderation_event(
     }
 
     // All moderation kinds are parameterized-replaceable: require a non-empty `d` tag.
-    let d = first_tag_value(event, "d").ok_or(ModerationEventError::MissingDTag)?;
+    let d =
+        crate::governance::extract_d_tag(&event.tags).ok_or(ModerationEventError::MissingDTag)?;
     if d.is_empty() {
         return Err(ModerationEventError::EmptyDTag);
     }
@@ -601,7 +593,7 @@ pub fn build_moderation_action(
 /// Convenience: inspect an unsigned event's d-tag (e.g. for building logging
 /// output before signing).
 pub fn d_tag_of(event: &UnsignedEvent) -> Option<&str> {
-    first_tag_value_unsigned(event, "d")
+    crate::governance::extract_d_tag(&event.tags)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────

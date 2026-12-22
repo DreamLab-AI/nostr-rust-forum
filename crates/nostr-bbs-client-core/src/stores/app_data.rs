@@ -4,7 +4,9 @@
 
 use crate::relay::{Filter, OneShot, RelayConnection};
 pub use crate::zone_crypto::inbox_key::KIND_APP_DATA;
-use nostr_bbs_core::{signer::Signer, verify_event_strict, NostrEvent, UnsignedEvent};
+use nostr_bbs_core::{
+    governance::extract_d_tag, signer::Signer, verify_event_strict, NostrEvent, UnsignedEvent,
+};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
 /// The relay's content cap (`relay_do/nip_handlers.rs`, `MAX_CONTENT_SIZE`).
@@ -137,9 +139,7 @@ pub(super) fn latest_for<'a>(
         .filter(|e| {
             e.kind == KIND_APP_DATA
                 && e.pubkey.eq_ignore_ascii_case(owner)
-                && e.tags
-                    .iter()
-                    .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == tag)
+                && extract_d_tag(&e.tags) == Some(tag)
                 && verify_event_strict(e).is_ok()
         })
         .max_by(|a, b| {

@@ -131,3 +131,18 @@ In source and tested; not deployed.
 - **The panel.** The clients used to offer Promote, Demote and Reject on every ontology case, one of which could apply
   nothing. They now offer **Demote and Reject** on a demotion proposal and **Promote and Reject** on any other. The panel
   definition still declares all three actions. This follows a recommendation and is the owner's to reverse.
+
+## Second note 2026-12-22: the relay refuses the opposite verb, and more expiries
+
+In source and tested; not deployed.
+
+- **Changed from the note above.** The relay no longer records either verb. A `promote` of a `demotion` proposal, a
+  `demote` of a `content` or `schema` one, and either on an unknown level are refused before storage with
+  `blocked: decision_level_mismatch`, first-order and superseding alike. Stored, such a decision closed the case although
+  nothing was applied, and the right decision was then refused. This is amendment 1.1 of `contracts/governance/v1`,
+  which is not in kit 1.0.0-beta.25. No producer that sends one was found in the repositories that could be read.
+- **What did not change.** The consumer keeps its own check: a relay may hold decisions from before. A request with no
+  `level` tag is not judged, because other panels use `promote` with their own meaning. `approve` is always recorded.
+- **The panel.** With a missing or unknown level the card offers **Reject** alone and says why. It offered **Promote**.
+- **Expiry.** Also refused: an expiry only inside `fields` with no `level` tag, one spelled `staleAfter`, a time with no
+  UTC offset, and content that is not a JSON object. A request that declares no expiry still never expires.

@@ -970,6 +970,7 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     // ADR-2013: on an ontology case the signed decision names its subject in
     // its own bytes, so the applier never reads the IRI back off the request.
     let ontology = card.controls.ontology();
+    let reject_only = card.controls == DecisionControls::RejectOnly;
     let subject = ontology.as_ref().map(|(iri, _)| iri.clone());
     // Promote, or Demote on a demotion proposal: the one that applies it.
     let (adopt_verb, adopt_label, adopt_colour) = match &ontology {
@@ -1045,6 +1046,9 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 "Subject: "<code class="text-gray-300">{iri}</code>
                             </span>
                         })}
+                        {reject_only.then(|| view! {
+                            <span class="text-amber-400/80 text-xs">{governance_view::REJECT_ONLY_NOTE}</span>
+                        })}
                         <div class="flex flex-wrap gap-2">
                             {if subject.is_some() {
                                 view! {
@@ -1066,13 +1070,15 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 .into_any()
                             } else {
                                 view! {
-                                    <button
-                                        class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
-                                        disabled=blocked
-                                        on:click=on_approve
-                                    >
-                                        {move || if pending.get().as_deref() == Some("approve") { "…" } else { "Approve" }}
-                                    </button>
+                                    {(!reject_only).then(|| view! {
+                                        <button
+                                            class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
+                                            disabled=blocked
+                                            on:click=on_approve
+                                        >
+                                            {move || if pending.get().as_deref() == Some("approve") { "…" } else { "Approve" }}
+                                        </button>
+                                    })}
                                     <button
                                         class=format!("{btn} bg-red-500/10 text-red-400 border-red-500/20 hover:bg-red-500/20")
                                         disabled=blocked

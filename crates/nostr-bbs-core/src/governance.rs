@@ -1352,6 +1352,19 @@ pub fn is_governance_kind(kind: u64) -> bool {
     GOVERNANCE_KIND_RANGE.contains(&kind)
 }
 
+/// The value of an event's `d` tag: that of the FIRST `d` tag, or `None` when
+/// that one is absent or bare (`["d"]`), whatever a later one says.
+///
+/// The relay stores an event under this value (empty for `None`), so it is the
+/// only way to read a `d` tag: a reader that skips a bare first one takes the
+/// event for another than the one stored.
+///
+/// ```
+/// use nostr_bbs_core::governance::extract_d_tag;
+/// let bare = [vec!["d".to_string()], vec!["d".to_string(), "x".to_string()]];
+/// assert_eq!(extract_d_tag(&bare), None);
+/// assert_eq!(extract_d_tag(&bare[1..]), Some("x"));
+/// ```
 pub fn extract_d_tag(tags: &[Vec<String>]) -> Option<&str> {
     tags.iter()
         .find(|t| t.first().map(|s| s.as_str()) == Some("d"))

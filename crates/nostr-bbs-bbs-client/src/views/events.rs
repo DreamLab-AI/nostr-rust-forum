@@ -44,7 +44,7 @@ fn parse_event(ev: &NostrEvent) -> Option<CalEvent> {
     if ev.kind != KIND_CALENDAR_EVENT {
         return None;
     }
-    let d_tag = tag_val(ev, "d")?.to_string();
+    let d_tag = nostr_bbs_core::governance::extract_d_tag(&ev.tags)?.to_string();
     let start: u64 = tag_val(ev, "start")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);

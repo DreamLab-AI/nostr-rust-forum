@@ -83,10 +83,7 @@ pub fn d_tag(zone: &str, epoch: u32) -> String {
 }
 
 fn tag_d(ev: &NostrEvent) -> Option<&str> {
-    ev.tags
-        .iter()
-        .find(|t| t.len() >= 2 && t[0] == "d")
-        .map(|t| t[1].as_str())
+    nostr_bbs_core::governance::extract_d_tag(&ev.tags)
 }
 
 /// The newest valid backup of `(zone, epoch)` among `events`: kind 30078,
