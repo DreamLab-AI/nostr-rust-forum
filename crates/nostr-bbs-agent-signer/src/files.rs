@@ -44,6 +44,11 @@ fn changeable(uid: u32, mode: u32, me: u32) -> Option<&'static str> {
     }
 }
 
+/// Why a private file with this owner, group and mode is not private to `me`.
+fn exposed(uid: u32, gid: u32, mode: u32, me: u32) -> Option<&'static str> {
+    changeable(uid, mode, me).or_else(|| readable(uid, gid, mode, me))
+}
+
 /// Why a private file could have been read by someone other than `me` or root.
 fn readable(uid: u32, gid: u32, mode: u32, me: u32) -> Option<&'static str> {
     // systemd hands a credential over as root's own file with an access list
@@ -64,16 +69,24 @@ fn readable(uid: u32, gid: u32, mode: u32, me: u32) -> Option<&'static str> {
 /// As above.
 pub fn check_user() -> Result<(), Error> {
     refuse_root(me())?;
-    let Some(home) = home_of(me()) else {
-        return Ok(());
-    };
-    match std::fs::metadata(&home) {
+    home_of(me()).map_or(Ok(()), |home| check_home(&home))
+}
+
+fn check_home(home: &Path) -> Result<(), Error> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    match std::fs::metadata(home) {
         Ok(meta) => {
-            changeable(meta.uid(), meta.mode(), me()).map_or(Ok(()), |why| Err(refuse(&home, why)))
+            changeable(meta.uid(), meta.mode(), me()).map_or(Ok(()), |why| Err(refuse(home, why)))
         }
         // Service users often have none.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io("check", &home, e)),
+        Err(e) if e.kind() == NotFound => Ok(()),
+        // Not seen, so not known to be safe.
+        Err(e) if e.kind() == PermissionDenied => Err(refuse(
+            home,
+            "this user's home cannot be checked. A service with ProtectHome=yes hides homes \
+             under /home: give the signer's user a home elsewhere, such as /var/lib/agent-signer",
+        )),
+        Err(e) => Err(Error::io("check", home, e)),
     }
 }
 
@@ -222,8 +235,7 @@ fn read_all(mut file: File, meta: &Metadata, path: &Path) -> Result<String, Erro
 /// If it is missing, a link, another user's, readable by others, or too large.
 pub fn read_private(path: &Path) -> Result<zeroize::Zeroizing<String>, Error> {
     let (file, meta) = open_plain(path)?;
-    let (uid, gid, mode) = (meta.uid(), meta.gid(), meta.mode());
-    if let Some(why) = changeable(uid, mode, me()).or_else(|| readable(uid, gid, mode, me())) {
+    if let Some(why) = exposed(meta.uid(), meta.gid(), meta.mode(), me()) {
         return Err(refuse(path, why));
     }
     read_all(file, &meta, path).map(zeroize::Zeroizing::new)
@@ -368,6 +380,28 @@ mod tests {
     }
 
     #[test]
+    fn a_home_that_cannot_be_seen_is_refused_and_a_missing_one_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let closed = dir.path().join("closed");
+        std::fs::create_dir_all(closed.join("home")).expect("dirs");
+        let set = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&closed, mode).expect("mode");
+        };
+        check_home(&closed.join("home")).expect("this user's own");
+        check_home(&closed.join("none")).expect("a service user without one");
+        set(0);
+        let hidden = check_home(&closed.join("home"));
+        set(0o700);
+        // Root sees through it, and may not run the signer anyway.
+        if me() != 0 {
+            let why = hidden.expect_err("hidden").to_string();
+            assert!(why.contains("ProtectHome"), "{why}");
+        }
+    }
+
+    #[test]
     fn who_could_have_read_a_private_file() {
         const ME: u32 = 1000;
         for (uid, gid, mode, fine) in [
@@ -378,9 +412,12 @@ mod tests {
             (0, 0, 0o440, true),
             (0, 0, 0o444, false),
             (0, 50, 0o440, false),
+            // Another user's, though nobody else can read it.
+            (1001, 1001, 0o600, false),
+            (1001, 0, 0o600, false),
         ] {
             assert_eq!(
-                readable(uid, gid, mode, ME).is_none(),
+                exposed(uid, gid, mode, ME).is_none(),
                 fine,
                 "{uid} {mode:o}"
             );

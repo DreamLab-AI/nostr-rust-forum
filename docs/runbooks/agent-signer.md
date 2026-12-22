@@ -148,6 +148,49 @@ answers ends after a day.
 To let allowed posts go out without you, set `approval = "automatic"` in the policy and restart. Do that only once the
 drafts have earned it: nothing then checks what a post says.
 
+### Example: an agent that asks for decisions on kanban cards
+
+This agent posts nothing. When it has finished work on a card, it asks a person to decide, with a kind 31402 request that
+says how the result should move the card. This is its whole policy. Anything left out keeps its strict default:
+
+```toml
+version = 1
+agent_pubkey = "<agent public key>"
+transport_relays = ["wss://<request relay>"]
+auth_relays = ["wss://<forum relay>"]
+extra_kinds = [31402]
+
+[limits]
+max_tags = 12
+max_tag_value_bytes = 1024
+max_content_bytes = 8000
+past_secs = 1800
+```
+
+| Setting | Default | Why it is raised |
+|---|---|---|
+| `extra_kinds = [31402]` | none | The request's kind. It waits for you every time, even with `approval = "automatic"` |
+| `max_tags = 12` | 8 | Such a request has 10 or 11 tags: the card, its board, the target column, a digest of the card's text and so on |
+| `max_tag_value_bytes = 1024` | 256 | A reference to the result may be that long. 1,024 is the most the program accepts |
+| `max_content_bytes = 8000` | 4000 | For the text of the result. Leave this line out if 4,000 bytes are enough; the most is 65,536 |
+| `past_secs = 1800` | 300 | Only for an agent that dates its request before it starts work. Set it to the longest run, at most 3,600; leave it out if the agent dates the request when it asks |
+
+- `max_tag_values`, the number of values in one tag, stays at 16: these tags have two each.
+- There is no `[[zone]]`, so this signer can sign no reply at all. If you add one, the raised limits loosen nothing for
+  replies in tags: those hold only `e` and `p` tags of a fixed form. They would allow longer and older replies, so prefer
+  one signer for each task.
+- Name the kind for the client as well. `22242` lets it sign in to the forum relay:
+
+  ```bash
+  sudo -u agent-signer nostr-bbs-agent-signer client add --name cards --pubkey <its public key> --kind 31402 --kind 22242 \
+    --policy /etc/agent-signer/policy.toml --state /var/lib/agent-signer/state
+  ```
+
+- `approve` shows such a request like any other: each tag whole, as JSON behind the `tag |` margin, then the text. A
+  value of 1,024 bytes takes 16 rows. Eleven tags that long are 176 rows, or eight pages of a window 24 rows high; the
+  usual request fits on one or two.
+- The signer checks size, characters and rate. It does not check which card or board a request names. You do.
+
 ## 5. Look at the record
 
 ```bash

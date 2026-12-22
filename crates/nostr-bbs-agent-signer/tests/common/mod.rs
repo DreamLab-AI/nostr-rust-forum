@@ -197,7 +197,7 @@ pub fn refused(response: Option<Response>) -> String {
 pub fn approve(rig: &Rig, id: &str, now: u64) -> String {
     let items = approvals::list(rig.state()).expect("list");
     let item = items.iter().find(|w| w.id == id).expect("waiting");
-    approvals::approve(rig.state(), item, now, now).expect("approve")
+    approvals::approve(rig.state(), item, now, now, None).expect("approve")
 }
 
 /// Turn a waiting request down as the owner's command does.

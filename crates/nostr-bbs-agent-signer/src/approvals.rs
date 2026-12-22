@@ -7,7 +7,8 @@
 //! id beside the request. The signer computes the id again from the request it
 //! stored and signs only if the two agree, so an empty or copied file approves
 //! nothing. This is no defence against another process of the same user: it
-//! could compute the id too.
+//! could compute the id too. With `approve_with_passphrase` in the policy it
+//! would also need the passphrase.
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use nostr_bbs_core::event::compute_event_id;
-use nostr_bbs_core::{NostrEvent, UnsignedEvent};
+use nostr_bbs_core::{verify_event_strict, NostrEvent, UnsignedEvent};
 
 use crate::files;
+use crate::keys::TransportKey;
 use crate::policy::{is_hex32, Draft};
 use crate::Error;
 
@@ -55,7 +57,7 @@ impl Waiting {
 }
 
 /// What the owner approved: one event, whole.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Approval {
     /// The waiting request's id.
@@ -66,10 +68,63 @@ pub(crate) struct Approval {
     pub(crate) created_at: u64,
     /// When the owner approved it.
     pub(crate) approved_at: u64,
+    /// All of the above as the content of an event signed with the transport
+    /// key, which only the passphrase unlocks. Never sent anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) proof: Option<NostrEvent>,
+}
+
+/// Data that belongs to one program (NIP-78). The transport key signs no other
+/// event of this kind, so nothing a relay or client can have it sign will do.
+const KIND_PROOF: u64 = 30_078;
+const PROOF_NAME: &str = "agent-signer approval";
+
+impl Approval {
+    fn prove(&mut self, key: &TransportKey) -> Result<(), Error> {
+        self.proof = Some(key.sign(UnsignedEvent {
+            pubkey: key.pubkey().to_owned(),
+            created_at: self.approved_at,
+            kind: KIND_PROOF,
+            tags: vec![vec!["d".into(), PROOF_NAME.into()]],
+            content: to_json(&*self)?,
+        })?);
+        Ok(())
+    }
+
+    /// Whether somebody who could unlock `transport` made this approval.
+    pub(crate) fn is_proved(&self, transport: &str) -> bool {
+        let mut plain = self.clone();
+        plain.proof.take().is_some_and(|proof| {
+            proof.pubkey == transport
+                && proof.kind == KIND_PROOF
+                && verify_event_strict(&proof).is_ok()
+                && to_json(&plain).is_ok_and(|text| proof.content == text)
+        })
+    }
+}
+
+/// Present while a signer runs that wants the passphrase at each approval. It
+/// only tells `approve` to ask: the signer goes by its policy.
+const ASK_FILE: &str = "approve-with-passphrase";
+
+/// Whether the running signer wants the passphrase.
+pub fn wants_passphrase(state_dir: &Path) -> bool {
+    state_dir.join(ASK_FILE).exists()
+}
+
+pub(crate) fn want_passphrase(state_dir: &Path, wanted: bool) -> Result<(), Error> {
+    let path = state_dir.join(ASK_FILE);
+    if wanted {
+        return files::replace_private(&path, "");
+    }
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::io("remove", &path, e)),
+        _ => Ok(()),
+    }
 }
 
 /// The owner's answer to a waiting request.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Answer {
     Approved(Approval),
     /// There is an approval file, but `approve` did not write it.
@@ -205,7 +260,8 @@ pub(crate) fn withdraw(state_dir: &Path, id: &str) -> Result<bool, Error> {
 }
 
 /// Approve `item`, as it was shown, dated `created_at`. The running signer
-/// acts on it within seconds. Returns the id of the event to be signed.
+/// acts on it within seconds. `key`, from [`TransportKey::unlock`], shows that
+/// the passphrase was given. Returns the id of the event to be signed.
 ///
 /// # Errors
 ///
@@ -215,14 +271,19 @@ pub fn approve(
     item: &Waiting,
     created_at: u64,
     now: u64,
+    key: Option<&TransportKey>,
 ) -> Result<String, Error> {
     require_waiting(state_dir, &item.id)?;
-    let approval = Approval {
+    let mut approval = Approval {
         request: item.id.clone(),
         event_id: item.event_id(created_at),
         created_at,
         approved_at: now,
+        proof: None,
     };
+    if let Some(key) = key {
+        approval.prove(key)?;
+    }
     let path = waiting_file(state_dir, &item.id, "approve");
     files::create_private(&path, &to_json(&approval)?)?;
     Ok(approval.event_id)

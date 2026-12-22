@@ -8,8 +8,10 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{approve, deny, refused, reply, request, signed, support, topic, waiting, Rig};
+use nostr_bbs_agent_signer::approvals;
 use nostr_bbs_agent_signer::audit::{self, Verdict};
 use nostr_bbs_agent_signer::clients::{self, NewClient};
+use nostr_bbs_agent_signer::keys::TransportKey;
 use nostr_bbs_agent_signer::policy::{Draft, Grant};
 use nostr_bbs_agent_signer::{files, keys, protocol};
 
@@ -771,4 +773,57 @@ fn a_policy_cannot_allow_longer_tag_values_than_the_ceiling() {
     load(1_024).expect("the ceiling itself");
     let why = load(1_025).expect_err("over it").to_string();
     assert!(why.contains("max_tag_value_bytes"), "{why}");
+}
+
+/// With `approve_with_passphrase`, writing the approval file is not enough.
+#[test]
+fn an_approval_without_the_passphrase_is_not_honoured_if_the_policy_asks() {
+    let mut rig = Rig::new("approve_with_passphrase = true", "");
+    let (mut engine, _peer, id) = one_waiting(&rig);
+    assert!(approvals::wants_passphrase(rig.state()));
+    let item = approvals::list(rig.state()).expect("list")[0].clone();
+    let file = rig.state().join(format!("pending/{id}.approve"));
+    let made = |key: Option<&TransportKey>, date: u64| {
+        approvals::approve(rig.state(), &item, date, NOW, key).expect("approve");
+        let text = std::fs::read_to_string(&file).expect("read");
+        std::fs::remove_file(&file).expect("remove");
+        serde_json::from_str::<serde_json::Value>(&text).expect("json")
+    };
+    let key = TransportKey::unlock(rig.state(), common::PASSPHRASE).expect("unlock");
+    assert_eq!(key.pubkey(), rig.transport);
+    let good = made(Some(&key), NOW);
+    let other = TransportKey::generate().expect("key");
+    let mut borrowed = made(None, NOW + 1);
+    borrowed["proof"] = good["proof"].clone();
+    let mut altered = good.clone();
+    altered["proof"]["sig"] = "0".repeat(128).into();
+    let mut renamed = made(Some(&other), NOW);
+    renamed["proof"]["pubkey"] = rig.transport.clone().into();
+    // Signed with the right key, but as a message and not as an approval.
+    let mut message = good.clone();
+    let sealed = nostr_bbs_agent_signer::protocol::seal(&good, &rig.transport, &key, NOW);
+    message["proof"] = serde_json::json!(sealed.expect("seal"));
+    let forgeries = [
+        ("no proof", made(None, NOW)),
+        ("another key's", made(Some(&other), NOW)),
+        ("another approval's", borrowed),
+        ("a false signature", altered),
+        ("a false author", renamed),
+        ("another kind", message),
+    ];
+    for (what, forged) in forgeries {
+        files::create_private(&file, &forged.to_string()).expect("write");
+        assert!(engine.poll(NOW).is_empty(), "{what}");
+        assert_eq!(last_verdict(&rig), Verdict::Lapsed, "{what}");
+        assert_eq!(waiting(&rig).len(), 1, "{what}");
+    }
+    files::create_private(&file, &good.to_string()).expect("write");
+    assert_eq!(engine.poll(NOW).len(), 1);
+    drop(engine);
+    rig.start(NOW);
+    assert!(approvals::wants_passphrase(rig.state()));
+    // A signer without the setting takes the mark away.
+    rig.policy.approve_with_passphrase = false;
+    rig.start(NOW);
+    assert!(!approvals::wants_passphrase(rig.state()));
 }

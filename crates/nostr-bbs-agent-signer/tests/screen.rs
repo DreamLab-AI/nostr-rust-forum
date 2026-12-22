@@ -37,7 +37,10 @@ impl Desk {
     }
 
     fn open(top: &str, tables: &str, grant: Grant, client: &str) -> Self {
-        let rig = Rig::new(top, tables);
+        Self::over(Rig::new(top, tables), grant, client)
+    }
+
+    fn over(rig: Rig, grant: Grant, client: &str) -> Self {
         let now = now_secs();
         let mut engine = rig.start(now);
         let peer = rig.client(client, grant, None, now);
@@ -492,4 +495,194 @@ fn one_paste_of_enters_turns_one_page() {
     std::thread::sleep(Duration::from_secs(1));
     let shown = screen.count(MORE);
     assert!(shown <= 3, "{shown} pages for one write");
+}
+
+/// The example policy in the runbook, with this rig's key and relay.
+fn example_policy(rig: &Rig) -> nostr_bbs_agent_signer::policy::Policy {
+    let runbook = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/agent-signer.md"
+    );
+    let runbook = std::fs::read_to_string(runbook).expect("runbook");
+    let example = runbook.split("### Example: an agent that asks").nth(1);
+    let example = example.and_then(|e| e.split("```toml\n").nth(1));
+    let example = example
+        .and_then(|e| e.split("```").next())
+        .expect("example");
+    let text = example
+        .replace("<agent public key>", &rig.agent)
+        .replace("wss://<request relay>", "ws://127.0.0.1:1")
+        .replace("wss://<forum relay>", "wss://forum.example");
+    nostr_bbs_agent_signer::policy::Policy::parse(&text).expect("the example loads")
+}
+
+/// A kanban request of eleven tags, as long as the example policy allows, on
+/// the narrowest window and on the usual one.
+#[test]
+fn a_long_kanban_request_is_shown_whole_and_page_by_page() {
+    let mut rig = Rig::new("", "");
+    rig.policy = example_policy(&rig);
+    let kinds = Some(vec![31402]);
+    let mut desk = Desk::over(rig, Grant { zones: None, kinds }, "cards");
+    let names = [
+        "d",
+        "k",
+        "a",
+        "board",
+        "card_d",
+        "target_col",
+        "card_text",
+        "p",
+        "title",
+        "result",
+        "t",
+    ];
+    let forged = FORGED.map(|l| format!("{l:<76}")).concat();
+    let value = |i: usize| {
+        let mut value = format!("Z{i} {forged}");
+        value += &"Z".repeat(1_020 - value.len());
+        value + "TAIL"
+    };
+    let tags: Vec<Vec<String>> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| vec![(*name).to_owned(), value(i)])
+        .collect();
+    let draft = Draft {
+        kind: 31402,
+        // Dated before the work, as the example allows.
+        created_at: now_secs() - 1_700,
+        tags: tags.clone(),
+        content: "Z done".into(),
+    };
+    let id = desk.queue(&draft);
+    for width in [76, 80] {
+        let mut screen = desk.approve(&id, width, 24);
+        let mut pages = 1;
+        let mut start = 0;
+        while screen.next(&[MORE, PROMPT]).expect("a question") == 0 {
+            let page = screen.shown[start..].matches('\n').count();
+            assert!(page <= 24, "{page} rows at once");
+            start = screen.shown.len();
+            pages += 1;
+            screen.type_line("");
+        }
+        check_rows(&screen.shown, usize::from(width));
+        let shown = screen.shown.replace('\r', "");
+        let rows = shown.lines().filter(|l| has_margin(l));
+        let whole: String = rows.map(|l| l.get(8..).unwrap_or_default()).collect();
+        for tag in &tags {
+            let tag = serde_json::json!(tag).to_string();
+            assert!(whole.contains(&tag), "{} is not shown whole", &tag[..12]);
+        }
+        let tag_rows = shown.split("rows follow").nth(1).expect("rows");
+        let tag_rows = tag_rows.lines().filter(|l| has_margin(l)).count() - 1;
+        assert_eq!((tag_rows, pages), (11 * 16, 8), "as the runbook says");
+    }
+}
+
+/// `approve`, with the terminal as its controlling one: the passphrase is read
+/// from there.
+fn approve_with_passphrase(desk: &Desk, id: &str, passphrase: &str) -> Terminal {
+    let mut program = Command::new("setsid");
+    program.args(["-c", env!("CARGO_BIN_EXE_nostr-bbs-agent-signer")]);
+    program.args(["approve", "--state", desk.state(), id]);
+    let mut screen = Terminal::with(program, 80, 24, |_| {});
+    assert!(read_to_the_question(&mut screen, false));
+    let typed = shown_id(&screen.shown);
+    screen.type_line(&typed[..8]);
+    screen.until("Passphrase for the key file (not shown): ");
+    // The prompt comes just before the echo goes off.
+    while screen.mode().local_modes.contains(LocalModes::ECHO) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    screen.type_line(passphrase);
+    screen
+}
+
+#[test]
+fn the_policy_can_ask_for_the_passphrase_at_approval() {
+    let top = "approve_with_passphrase = true";
+    let mut desk = Desk::with(top, "", Grant::default());
+    let id = desk.queue(&reply("x", now_secs()));
+    let mut screen = approve_with_passphrase(&desk, &id, "not the passphrase");
+    screen.until("wrong passphrase");
+    assert!(!screen.wait().success());
+    assert_eq!(desk.signed(), 0);
+    assert_eq!(waiting(&desk.rig).len(), 1, "still waiting");
+    let mut screen = approve_with_passphrase(&desk, &id, common::PASSPHRASE);
+    screen.until("The running signer signs");
+    assert!(!screen.shown.contains(common::PASSPHRASE), "not echoed");
+    assert_eq!(desk.signed(), 1);
+}
+
+/// Records the order of the calls that make a file appear and last.
+#[cfg(target_os = "linux")]
+const RECORDER: &str = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static void record(const char *what, const char *path) {
+    char line[8192];
+    int n = snprintf(line, sizeof line, "%s %s\n", what, path);
+    int f = open(getenv("RECORD"), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (f < 0 || write(f, line, n) != n) abort();
+    close(f);
+}
+int fsync(int fd) {
+    char link[64], path[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof path - 1);
+    if (n < 0) abort();
+    path[n] = 0;
+    int r = syscall(SYS_fsync, fd);
+    record(r ? "failed" : "fsync", path);
+    return r;
+}
+int linkat(int a, const char *from, int b, const char *to, int flags) {
+    record("link", to);
+    return syscall(SYS_linkat, a, from, b, to, flags);
+}
+"#;
+
+/// An approval must not appear before its contents are on the disk, or a power
+/// cut could leave an empty one under the right name.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_approval_is_synced_before_it_appears() {
+    let mut desk = Desk::new();
+    let id = desk.queue(&reply("x", now_secs()));
+    let dir = tempfile::tempdir().expect("dir");
+    let (source, library) = (dir.path().join("record.c"), dir.path().join("record.so"));
+    std::fs::write(&source, RECORDER).expect("write");
+    let built = Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()))
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&library, &source])
+        .status();
+    assert!(built.expect("a C compiler").success());
+    let record = dir.path().join("record");
+    let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
+    program.args(["approve", "--state", desk.state(), &id]);
+    program.env("LD_PRELOAD", &library).env("RECORD", &record);
+    let mut screen = Terminal::with(program, 80, 24, |_| {});
+    assert!(read_to_the_question(&mut screen, false));
+    let typed = shown_id(&screen.shown);
+    screen.type_line(&typed[..8]);
+    screen.until("The running signer signs");
+    let pending = desk.rig.state().join("pending");
+    let pending = pending.canonicalize().expect("path");
+    let pending = pending.to_str().expect("utf-8");
+    let recorded = std::fs::read_to_string(&record).expect("a record");
+    let calls: Vec<&str> = recorded.lines().collect();
+    let approval = format!("{pending}/{id}.approve");
+    let wanted = [
+        format!("fsync {approval}.tmp-{}", screen.pid()),
+        format!("link {approval}"),
+        format!("fsync {pending}"),
+    ];
+    assert_eq!(calls, wanted);
 }

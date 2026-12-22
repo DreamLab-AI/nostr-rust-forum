@@ -164,6 +164,7 @@ impl Engine {
             ))
         })?;
         approvals::prepare(state_dir)?;
+        approvals::want_passphrase(state_dir, policy.approve_with_passphrase)?;
         let rate = &policy.rate;
         let mut posts = [
             Budget::new(rate.per_minute, MINUTE),
@@ -657,6 +658,10 @@ impl Engine {
             Some("the approval is for another event")
         } else if now.abs_diff(approval.approved_at) >= self.policy.approval_valid_secs {
             Some("the approval is too old")
+        } else if self.policy.approve_with_passphrase
+            && !approval.is_proved(self.keys.transport().pubkey())
+        {
+            Some("it was given without the passphrase the policy asks for")
         } else {
             None
         }

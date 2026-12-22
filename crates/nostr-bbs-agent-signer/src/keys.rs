@@ -255,6 +255,18 @@ fn unlock(path: &Path, passphrase: &str) -> Result<SecretKey, Error> {
         .map_err(|_| Error::Key(format!("{}: wrong passphrase", path.display())))
 }
 
+impl TransportKey {
+    /// Decrypt a signer's transport key, and leave the agent's alone.
+    ///
+    /// # Errors
+    ///
+    /// If the passphrase is wrong or the file is missing or damaged.
+    pub fn unlock(state_dir: &Path, passphrase: &str) -> Result<Self, Error> {
+        let secret = unlock(&state_dir.join(TRANSPORT_KEY_FILE), passphrase)?;
+        Self::from_secret(Zeroizing::new(secret.to_secret_bytes()))
+    }
+}
+
 impl AgentKeys {
     /// Unlock both keys in `state_dir`.
     ///
@@ -264,7 +276,7 @@ impl AgentKeys {
     /// wrong. No message holds key material.
     pub fn open(state_dir: &Path, passphrase: &str) -> Result<Self, Error> {
         let agent = unlock(&state_dir.join(AGENT_KEY_FILE), passphrase)?;
-        let transport = unlock(&state_dir.join(TRANSPORT_KEY_FILE), passphrase)?;
+        let transport = TransportKey::unlock(state_dir, passphrase)?;
         let agent_bytes = Zeroizing::new(agent.to_secret_bytes());
         let signing = signing_key_from_bytes(&agent_bytes)
             .map_err(|_| Error::Key("not a valid secret key".into()))?;
@@ -272,9 +284,7 @@ impl AgentKeys {
         Ok(Self {
             signing,
             agent_pubkey,
-            transport: Arc::new(TransportKey::from_secret(Zeroizing::new(
-                transport.to_secret_bytes(),
-            ))?),
+            transport: Arc::new(transport),
         })
     }
 

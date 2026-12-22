@@ -137,7 +137,6 @@ async fn a_flood_on_one_relay_does_not_block_another() {
             ("ping", vec![])
         };
         let id = i.to_string();
-        let asked = std::time::Instant::now();
         wire.publish(&peer.seal(&request(&id, method, &params), now_secs()))
             .await;
         let answer = tokio::time::timeout(Duration::from_secs(10), wire.event())
@@ -146,6 +145,5 @@ async fn a_flood_on_one_relay_does_not_block_another() {
         let answer = serde_json::from_value(answer).expect("event");
         let answer = peer.read(&answer, now_secs());
         assert_eq!((answer.id, answer.error), (id, None));
-        eprintln!("{method} {i}: {:?}", asked.elapsed());
     }
 }

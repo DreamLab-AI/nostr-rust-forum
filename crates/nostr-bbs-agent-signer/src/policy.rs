@@ -173,6 +173,10 @@ pub struct Policy {
     /// at once, in seconds.
     #[serde(default = "default_approval_valid")]
     pub approval_valid_secs: u64,
+    /// Ask for the key file's passphrase at each approval, and honour no
+    /// approval made without it.
+    #[serde(default)]
+    pub approve_with_passphrase: bool,
     /// Allow invisible and text-direction characters in content. The approval
     /// screen writes each one out. Control characters stay refused.
     #[serde(default)]

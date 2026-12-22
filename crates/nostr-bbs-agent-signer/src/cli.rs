@@ -410,6 +410,7 @@ fn new_policy(args: &Init) -> Result<Policy, Error> {
         },
         approval_timeout_secs: 86_400,
         approval_valid_secs: 900,
+        approve_with_passphrase: false,
         allow_hidden_characters: false,
         extra_kinds: Vec::new(),
         limits: Limits::default(),
@@ -723,7 +724,13 @@ fn approve(args: &Decide) -> Result<(), Error> {
     if typed.len() < TYPED_ID_CHARS || !item.event_id(created_at).starts_with(&typed) {
         return refused();
     }
-    let id = approvals::approve(state, &item, created_at, now_secs())?;
+    let key = if approvals::wants_passphrase(state) {
+        let passphrase = ask_secret("Passphrase for the key file (not shown): ")?;
+        Some(TransportKey::unlock(state, &passphrase)?)
+    } else {
+        None
+    };
+    let id = approvals::approve(state, &item, created_at, now_secs(), key.as_ref())?;
     if is_running(state)? {
         show::say(&format!(
             "Approved. The running signer signs {id} within a few seconds."
