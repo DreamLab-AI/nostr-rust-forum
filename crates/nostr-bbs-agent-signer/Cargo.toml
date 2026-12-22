@@ -23,8 +23,12 @@ path = "src/main.rs"
 # for that target still passes.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 nostr-bbs-core = { workspace = true }
-nostr = { workspace = true, features = ["nip46", "nip49"] }
-nostr-relay-pool = { version = "0.44.3", default-features = false }
+# 0.45, not the workspace's 0.44: the 0.44 relay crates are unmaintained
+# (RUSTSEC-2026-0243) and nostr-sdk 0.45 is their successor. Events cross
+# between this crate and nostr-bbs-core as JSON.
+nostr = { version = "0.45.11", features = ["nip46", "nip49", "os-rng"] }
+nostr-sdk = { version = "0.45.7", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false }
 k256 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -41,6 +45,7 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # The upstream NIP-46 client, used as an independent peer, and an in-process relay.
-nostr-connect = "0.44.1"
-nostr-relay-builder = "0.44.1"
+nostr-connect = "0.45.4"
+nostr-sdk = { version = "0.45.7", default-features = false, features = ["local-relay"] }
 tempfile = "3"
+tokio = { version = "1", default-features = false, features = ["net", "io-util"] }

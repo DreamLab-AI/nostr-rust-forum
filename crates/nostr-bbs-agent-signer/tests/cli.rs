@@ -38,7 +38,7 @@ fn p(path: &Path) -> &str {
 fn a_key_is_taken_from_a_terminal_only() {
     let dir = tempfile::tempdir().expect("dir");
     let (policy, state) = (dir.path().join("policy.toml"), dir.path().join("state"));
-    let secret = nostr::Keys::generate().secret_key().to_secret_hex();
+    let secret = nostr::key::Keys::generate().secret_key().to_secret_hex();
     let out = run(
         &["init", "--policy", p(&policy), "--state", p(&state)],
         &format!("{secret}\npassphrase for tests\npassphrase for tests\n"),

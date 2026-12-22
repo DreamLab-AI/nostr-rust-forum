@@ -773,7 +773,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("directory");
         let state = dir.path().join("state");
         files::create_private_dir(&state).expect("state");
-        let secret = nostr::Keys::generate().secret_key().clone();
+        let secret = nostr::key::Keys::generate().secret_key().clone();
         let transport = keys::install(&state, &secret, "only for this test", 4).expect("install");
         let section = "11".repeat(32);
         let policy = Policy::parse(&format!(

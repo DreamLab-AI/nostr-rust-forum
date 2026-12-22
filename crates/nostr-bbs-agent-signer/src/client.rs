@@ -4,24 +4,26 @@
 //! back: the signature, the author, and that the kind, tags and content are
 //! the ones it asked for.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nostr::nips::nip46::NostrConnectURI;
-use nostr::signer::{NostrSigner, SignerBackend, SignerError};
-use nostr::util::BoxedFuture;
-use nostr::{Event, PublicKey};
+use futures_util::StreamExt;
+use nostr::event::Event;
+use nostr::nips::nip46::NostrConnectUri;
+use nostr::types::RelayUrl;
 use nostr_bbs_core::{verify_event_strict, NostrEvent};
-use nostr_relay_pool::{RelayOptions, RelayPool, RelayPoolNotification};
+use nostr_sdk::authenticator::Authenticator;
+use nostr_sdk::client::{Client, ClientNotification};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast::error::RecvError;
 
 use crate::files;
 use crate::keys::TransportKey;
-use crate::policy::{is_hex32, Draft};
+use crate::policy::{is_hex32, Draft, KIND_RELAY_AUTH};
 use crate::protocol::{self, Request, Response};
-use crate::server::{join, now_secs, send};
+use crate::server::{from_relay, join, now_secs, send, to_relay};
 use crate::Error;
 
 /// The client's key file inside its directory.
@@ -77,7 +79,7 @@ impl Connection {
 pub struct RemoteSigner {
     key: TransportKey,
     signer: String,
-    pool: RelayPool,
+    pool: Client,
 }
 
 impl RemoteSigner {
@@ -108,7 +110,7 @@ impl RemoteSigner {
     /// If the address is malformed or the signer refuses.
     pub async fn connect(key: TransportKey, bunker: &str) -> Result<(Self, Connection), Error> {
         let malformed = || Error::Invalid("that is not a bunker:// address".into());
-        let uri = NostrConnectURI::parse(bunker.trim()).map_err(|_| malformed())?;
+        let uri = NostrConnectUri::parse(bunker.trim()).map_err(|_| malformed())?;
         if !uri.is_bunker() {
             return Err(malformed());
         }
@@ -172,8 +174,8 @@ impl RemoteSigner {
                         eprintln!("request not delivered, trying again: {e}");
                     }
                 }
-                notification = incoming.recv() => match notification {
-                    Ok(RelayPoolNotification::Event { event, .. }) => {
+                notification = incoming.next() => match notification {
+                    Some(ClientNotification::Event { event, .. }) => {
                         if let Some(answer) = self.read(&event, &request.id) {
                             return match (answer.result, answer.error) {
                                 (_, Some(error)) => Err(Error::Refused(error)),
@@ -182,17 +184,17 @@ impl RemoteSigner {
                             };
                         }
                     }
-                    Ok(RelayPoolNotification::Shutdown) | Err(RecvError::Closed) => {
+                    Some(ClientNotification::Shutdown) | None => {
                         return Err(Error::Network("the relay connection closed".into()));
                     }
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Some(_) => {}
                 }
             }
         }
     }
 
     fn read(&self, event: &Event, id: &str) -> Option<Response> {
-        let event = NostrEvent::from_upstream(event);
+        let event = from_relay(event)?;
         if event.pubkey != self.signer {
             return None;
         }
@@ -238,81 +240,34 @@ impl RemoteSigner {
     }
 }
 
-/// Lets the relay pool sign in to a relay as the agent, through the signer.
-/// Offers signing only.
+/// Signs in to a relay as the agent, through the signer.
 #[derive(Debug)]
 struct SignIn {
     remote: Arc<RemoteSigner>,
     agent: String,
 }
 
-fn not_offered<'a>() -> BoxedFuture<'a, Result<String, SignerError>> {
-    Box::pin(async { Err(SignerError::from("not offered by this signer")) })
-}
-
-impl NostrSigner for SignIn {
-    fn backend(&self) -> SignerBackend<'_> {
-        SignerBackend::NostrConnect
-    }
-
-    fn get_public_key(&self) -> BoxedFuture<'_, Result<PublicKey, SignerError>> {
-        Box::pin(async { PublicKey::from_hex(&self.agent).map_err(SignerError::backend) })
-    }
-
-    fn sign_event(
-        &self,
-        unsigned: nostr::UnsignedEvent,
-    ) -> BoxedFuture<'_, Result<Event, SignerError>> {
+impl Authenticator for SignIn {
+    fn make_auth_event<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+        challenge: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Event, nostr_sdk::error::Error>> + Send + 'a>> {
         Box::pin(async move {
             let draft = Draft {
-                kind: u64::from(unsigned.kind.as_u16()),
-                created_at: unsigned.created_at.as_secs(),
-                tags: unsigned
-                    .tags
-                    .iter()
-                    .map(|t| t.as_slice().to_vec())
-                    .collect(),
-                content: unsigned.content,
+                kind: KIND_RELAY_AUTH,
+                created_at: now_secs(),
+                tags: vec![
+                    vec!["relay".into(), relay_url.to_string()],
+                    vec!["challenge".into(), challenge.to_owned()],
+                ],
+                content: String::new(),
             };
-            self.remote
-                .sign(&draft, &self.agent, QUICK)
-                .await
-                .map_err(SignerError::backend)?
-                .to_upstream()
-                .map_err(SignerError::backend)
+            let signed = self.remote.sign(&draft, &self.agent, QUICK).await;
+            signed
+                .and_then(|event| to_relay(&event))
+                .map_err(nostr_sdk::error::Error::other)
         })
-    }
-
-    fn nip04_encrypt<'a>(
-        &'a self,
-        _: &'a PublicKey,
-        _: &'a str,
-    ) -> BoxedFuture<'a, Result<String, SignerError>> {
-        not_offered()
-    }
-
-    fn nip04_decrypt<'a>(
-        &'a self,
-        _: &'a PublicKey,
-        _: &'a str,
-    ) -> BoxedFuture<'a, Result<String, SignerError>> {
-        not_offered()
-    }
-
-    fn nip44_encrypt<'a>(
-        &'a self,
-        _: &'a PublicKey,
-        _: &'a str,
-    ) -> BoxedFuture<'a, Result<String, SignerError>> {
-        not_offered()
-    }
-
-    fn nip44_decrypt<'a>(
-        &'a self,
-        _: &'a PublicKey,
-        _: &'a str,
-    ) -> BoxedFuture<'a, Result<String, SignerError>> {
-        not_offered()
     }
 }
 
@@ -327,39 +282,16 @@ pub async fn publish(
     relay: &str,
     remote: Arc<RemoteSigner>,
 ) -> Result<(), Error> {
-    let net = |e: &dyn std::fmt::Display| Error::Network(e.to_string());
-    let pool = RelayPool::new();
-    pool.state()
-        .set_signer(Arc::new(SignIn {
-            remote,
-            agent: event.pubkey.clone(),
-        }) as Arc<dyn NostrSigner>)
-        .await;
-    pool.add_relay(relay, RelayOptions::default())
-        .await
-        .map_err(|e| net(&e))?;
-    pool.try_connect_relay(relay, Duration::from_secs(10))
-        .await
-        .map_err(|e| net(&e))?;
-    let event = event.to_upstream().map_err(|e| net(&e))?;
-    let mut last = String::new();
-    // The sign-in can finish either side of the first attempt.
-    for _ in 0..3 {
-        let output = pool.send_event(&event).await.map_err(|e| net(&e))?;
-        if !output.success.is_empty() {
-            pool.shutdown().await;
-            return Ok(());
-        }
-        last = output
-            .failed
-            .into_values()
-            .next()
-            .unwrap_or_else(|| "no answer".into());
-        if !last.to_lowercase().contains("auth") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    let net = |e: &dyn std::fmt::Display| Error::Network(format!("{relay}: {e}"));
+    let agent = event.pubkey.clone();
+    let pool = Client::builder()
+        .authenticator(SignIn { remote, agent })
+        .build();
+    pool.add_relay(relay).await.map_err(|e| net(&e))?;
+    let sent = match pool.try_connect_relay(relay, Duration::from_secs(10)).await {
+        Ok(()) => send(&pool, event).await,
+        Err(e) => Err(Error::Network(e.to_string())),
+    };
     pool.shutdown().await;
-    Err(Error::Network(format!("{relay} did not take it: {last}")))
+    sent.map_err(|e| net(&e))
 }

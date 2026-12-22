@@ -13,8 +13,9 @@
 use std::path::Path;
 
 use k256::schnorr::SigningKey;
+use nostr::key::SecretKey;
+use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
-use nostr::{FromBech32, SecretKey, ToBech32};
 use nostr_bbs_core::keys::signing_key_from_bytes;
 use nostr_bbs_core::{sign_event, verify_event_strict, NostrEvent, UnsignedEvent};
 use zeroize::Zeroizing;
@@ -139,7 +140,7 @@ pub fn parse_secret(typed: &str) -> Result<SecretKey, Error> {
 
 /// The public key of `secret`, lower-case hex.
 pub fn public_key_of(secret: &SecretKey) -> String {
-    nostr::Keys::new(secret.clone()).public_key().to_hex()
+    nostr::key::Keys::new(secret.clone()).public_key().to_hex()
 }
 
 /// Encrypt the agent's key and a new transport key into `state_dir`.

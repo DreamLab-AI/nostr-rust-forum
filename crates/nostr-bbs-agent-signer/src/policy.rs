@@ -8,7 +8,7 @@
 //! the time, and performs no I/O. Rate limits, duplicates and revocation need
 //! state and are applied by [`crate::engine::Engine`].
 
-use nostr::RelayUrl;
+use nostr::types::RelayUrl;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -646,7 +646,7 @@ fn is_bidi_control(c: char) -> bool {
 fn check_relay_url(url: &str) -> Result<(), Error> {
     let bad = |why: &str| Error::Invalid(format!("policy: relay {url}: {why}"));
     RelayUrl::parse(url).map_err(|_| bad("not a ws:// or wss:// address"))?;
-    let parsed = nostr::Url::parse(url).map_err(|_| bad("not an address"))?;
+    let parsed = nostr::types::Url::parse(url).map_err(|_| bad("not an address"))?;
     let host = parsed.host_str().unwrap_or_default();
     if parsed.scheme() == "ws" && !["127.0.0.1", "[::1]", "localhost"].contains(&host) {
         return Err(bad(

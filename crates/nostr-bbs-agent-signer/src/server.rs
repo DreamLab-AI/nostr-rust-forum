@@ -3,10 +3,14 @@
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nostr::{Filter, Keys, Kind, PublicKey, SecretKey, Timestamp};
+use futures_util::StreamExt;
+use nostr::event::{Event, Kind};
+use nostr::filter::Filter;
+use nostr::key::{Keys, PublicKey, SecretKey};
+use nostr::types::Timestamp;
 use nostr_bbs_core::NostrEvent;
-use nostr_relay_pool::{RelayOptions, RelayPool, RelayPoolNotification};
-use tokio::sync::broadcast::error::RecvError;
+use nostr_sdk::authenticator::SignerAuthenticator;
+use nostr_sdk::client::{Client, ClientNotification};
 
 use crate::engine::Engine;
 use crate::keys::TransportKey;
@@ -15,6 +19,8 @@ use crate::Error;
 
 /// How often the owner's answers are looked for.
 const POLL_EVERY: Duration = Duration::from_secs(1);
+/// How long a relay sign-in may take: the client's goes through the signer.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(30);
 
 /// Unix seconds now.
 pub fn now_secs() -> u64 {
@@ -23,44 +29,60 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// An event as the relay library holds it. The two libraries pin different
+/// versions of the `nostr` crate, so events cross between them as JSON.
+pub(crate) fn to_relay(event: &NostrEvent) -> Result<Event, Error> {
+    serde_json::to_value(event)
+        .and_then(serde_json::from_value)
+        .map_err(|e| Error::Network(format!("event: {e}")))
+}
+
+/// The reverse of [`to_relay`]. The signature is checked later, by the kit.
+pub(crate) fn from_relay(event: &Event) -> Option<NostrEvent> {
+    serde_json::to_value(event)
+        .and_then(serde_json::from_value)
+        .ok()
+}
+
 /// Connect to `relays` and subscribe to signing messages addressed to `key`.
 /// If a relay asks for a sign-in, `key` signs it, never the agent's key.
-pub(crate) async fn join(key: &TransportKey, relays: &[String]) -> Result<RelayPool, Error> {
+pub(crate) async fn join(key: &TransportKey, relays: &[String]) -> Result<Client, Error> {
     let net = |e: &dyn std::fmt::Display| Error::Network(e.to_string());
-    let secret = SecretKey::from_slice(key.secret())
-        .map_err(|_| Error::Key("the transport key is unusable".into()))?;
-    let me = PublicKey::from_hex(key.pubkey())
-        .map_err(|_| Error::Key("the transport key is unusable".into()))?;
-    let pool = RelayPool::new();
-    pool.state().set_signer(Keys::new(secret)).await;
+    let unusable = || Error::Key("the transport key is unusable".into());
+    let secret = SecretKey::from_slice(key.secret()).map_err(|_| unusable())?;
+    let me = PublicKey::from_hex(key.pubkey()).map_err(|_| unusable())?;
+    let pool = Client::builder()
+        .authenticator(SignerAuthenticator::new(Keys::new(secret)))
+        .build();
     for url in relays {
-        pool.add_relay(url.as_str(), RelayOptions::default())
-            .await
-            .map_err(|e| net(&e))?;
+        pool.add_relay(url.as_str()).await.map_err(|e| net(&e))?;
     }
-    pool.connect().await;
-    pool.wait_for_connection(Duration::from_secs(10)).await;
+    pool.connect().and_wait(Duration::from_secs(10)).await;
     let filter = Filter::new()
         .kind(Kind::from(KIND_REMOTE_SIGNING as u16))
         .pubkey(me)
         .since(Timestamp::from(now_secs().saturating_sub(60)));
-    pool.subscribe(filter, Default::default())
-        .await
-        .map_err(|e| net(&e))?;
+    pool.subscribe(filter).await.map_err(|e| net(&e))?;
     Ok(pool)
 }
 
-pub(crate) async fn send(pool: &RelayPool, event: &NostrEvent) -> Result<(), Error> {
-    let event = event
-        .to_upstream()
-        .map_err(|e| Error::Network(e.to_string()))?;
-    pool.send_event(&event)
+/// Send an event, and succeed if at least one relay takes it.
+pub(crate) async fn send(pool: &Client, event: &NostrEvent) -> Result<(), Error> {
+    let sent = pool
+        .send_event(&to_relay(event)?)
+        .authentication_timeout(SIGN_IN_WAIT)
         .await
-        .map(|_| ())
-        .map_err(|e| Error::Network(e.to_string()))
+        .map_err(|e| Error::Network(e.to_string()))?;
+    if !sent.success.is_empty() {
+        return Ok(());
+    }
+    let why = sent.failed.into_values().next();
+    Err(Error::Network(
+        why.unwrap_or_else(|| "no relay answered".into()),
+    ))
 }
 
-fn send_soon(pool: &RelayPool, event: NostrEvent) {
+fn send_soon(pool: &Client, event: NostrEvent) {
     let pool = pool.clone();
     tokio::spawn(async move {
         if let Err(e) = send(&pool, &event).await {
@@ -69,7 +91,7 @@ fn send_soon(pool: &RelayPool, event: NostrEvent) {
     });
 }
 
-/// Serve until `stop` resolves. Lost connections are retried by the pool.
+/// Serve until `stop` resolves. Lost connections are retried by the library.
 ///
 /// # Errors
 ///
@@ -88,16 +110,15 @@ pub async fn serve(mut engine: Engine, stop: impl Future<Output = ()>) -> Result
                     send_soon(&pool, event);
                 }
             }
-            notification = incoming.recv() => match notification {
-                Ok(RelayPoolNotification::Event { event, .. }) => {
-                    let event = NostrEvent::from_upstream(&event);
-                    if let Some(reply) = engine.receive(&event, now_secs()) {
+            notification = incoming.next() => match notification {
+                Some(ClientNotification::Event { event, .. }) => {
+                    let reply = from_relay(&event).and_then(|e| engine.receive(&e, now_secs()));
+                    if let Some(reply) = reply {
                         send_soon(&pool, reply);
                     }
                 }
-                Ok(RelayPoolNotification::Shutdown) | Err(RecvError::Closed) => break,
-                Ok(_) => {}
-                Err(RecvError::Lagged(n)) => eprintln!("{n} relay messages were missed"),
+                Some(ClientNotification::Shutdown) | None => break,
+                Some(_) => {}
             }
         }
     }

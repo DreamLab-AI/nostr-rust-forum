@@ -125,14 +125,14 @@ fn nip01_event_id() {
     let id = hex::encode(compute_event_id(&event));
     assert_eq!(id, hex::encode(Sha256::digest(canonical.as_bytes())));
     // And the `nostr` crate, a separate implementation, agrees.
-    let theirs = nostr::EventId::new(
-        &nostr::PublicKey::from_hex(
+    let theirs = nostr::event::EventId::compute(
+        &nostr::key::PublicKey::from_hex(
             "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
         )
         .expect("key"),
-        &nostr::Timestamp::from(event.created_at),
-        &nostr::Kind::from(42),
-        &nostr::Tags::parse(event.tags.clone()).expect("tags"),
+        &nostr::types::Timestamp::from(event.created_at),
+        &nostr::event::Kind::from(42),
+        &nostr::event::Tags::parse(event.tags.clone()).expect("tags"),
         &event.content,
     );
     let ours = UnsignedEvent {
@@ -196,7 +196,7 @@ fn key_files_are_encrypted_and_never_replaced() {
         let text = std::fs::read_to_string(rig.state().join(name)).expect("read");
         assert!(text.starts_with("ncryptsec1"), "{name}");
     }
-    let other = nostr::Keys::generate();
+    let other = nostr::key::Keys::generate();
     let install = |dir: &std::path::Path, pass: &str| {
         nostr_bbs_agent_signer::keys::install(dir, other.secret_key(), pass, common::LOG_N)
     };

@@ -7,8 +7,9 @@
 
 use std::path::Path;
 
-use nostr::nips::nip46::NostrConnectURI;
-use nostr::{PublicKey, RelayUrl};
+use nostr::key::PublicKey;
+use nostr::nips::nip46::NostrConnectUri;
+use nostr::types::RelayUrl;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -160,7 +161,7 @@ pub fn add(
     let mut random = [0u8; 32];
     getrandom::getrandom(&mut random).map_err(|e| Error::Key(format!("randomness: {e}")))?;
     let secret = hex::encode(random);
-    let uri = NostrConnectURI::Bunker {
+    let uri = NostrConnectUri::Bunker {
         remote_signer_public_key: PublicKey::from_hex(transport_pubkey)
             .map_err(|_| Error::Key("the transport key is unusable".into()))?,
         relays: policy

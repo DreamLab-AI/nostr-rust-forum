@@ -61,7 +61,7 @@ impl Rig {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .expect("mode");
-        let secret = nostr::Keys::generate().secret_key().clone();
+        let secret = nostr::key::Keys::generate().secret_key().clone();
         let agent = keys::public_key_of(&secret);
         let transport = keys::install(dir.path(), &secret, PASSPHRASE, LOG_N).expect("install");
         let policy = policy_for(&agent, relay, top, tables);
