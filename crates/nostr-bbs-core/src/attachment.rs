@@ -19,7 +19,10 @@
 //! ([`magic_matches`]), never by the browser's media type: browsers report an
 //! `.epub` as `application/epub+zip`, `application/octet-stream` or nothing.
 //!
-//! Object names for both follow
+//! - **Encrypted files** ([`SealedName`]): any of the above as an age file, from
+//!   an end-to-end encrypted zone. The name says only how long to keep it.
+//!
+//! Object names for videos and books follow
 //! `^[0-9]{13}-[0-9a-f]{4}-[A-Za-z0-9._-]{1,48}\.(mp4|m4v|webm|mov|epub)$`.
 //! A video's name carries its upload time in milliseconds, which fixes its
 //! expiry.
@@ -221,6 +224,132 @@ fn epub_magic(head: &[u8]) -> bool {
         && mime == b"application/epub+zip"
 }
 
+/// The raster type `head`, the first bytes of a file, starts like, if it is one
+/// of [`COMPOSER_PICTURE_TYPES`].
+pub fn picture_type_of(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted files
+// ---------------------------------------------------------------------------
+
+/// Extension of an encrypted attachment's object name.
+pub const SEALED_SUFFIX: &str = ".age";
+
+/// The one media type an encrypted attachment is stored and served as.
+pub const SEALED_TYPE: &str = "application/octet-stream";
+
+/// How every age v1 file starts.
+pub const AGE_MAGIC: &[u8] = b"age-encryption.org/v1\n";
+
+/// How long an encrypted file is kept: all the server is told about what it
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    /// Removed [`VIDEO_LIFETIME_SECS`] after upload (a video).
+    Temporary,
+    /// Kept (a book or a picture).
+    Kept,
+}
+
+impl Retention {
+    /// The retention of a file of `kind` (`None`: a picture).
+    pub fn of(kind: Option<Kind>) -> Self {
+        match kind {
+            Some(Kind::Video(_)) => Self::Temporary,
+            Some(Kind::Epub) | None => Self::Kept,
+        }
+    }
+
+    /// The word for it in an object name.
+    fn token(self) -> &'static str {
+        match self {
+            Self::Temporary => "temp",
+            Self::Kept => "keep",
+        }
+    }
+
+    /// Largest encrypted object: [`sealed_size_limit`] of the largest file of
+    /// the class.
+    pub fn max_sealed_bytes(self) -> u64 {
+        let plain = match self {
+            Self::Temporary => VIDEO_MAX_BYTES,
+            Self::Kept => EPUB_MAX_BYTES,
+        };
+        sealed_size_limit(plain)
+    }
+}
+
+/// The most an age file of `plain` bytes can take: a 16-byte tag for each
+/// 64 KiB, and a header well under 1 KiB.
+pub fn sealed_size_limit(plain: u64) -> u64 {
+    plain + plain.div_ceil(64 * 1024) * 16 + 1024
+}
+
+/// A well-formed encrypted object name:
+/// `^[0-9]{13}-[0-9a-f]{4}-(temp|keep)\.age$`.
+///
+/// ```
+/// use nostr_bbs_core::attachment::{Retention, SealedName};
+///
+/// let name = SealedName { ms: 1_700_000_000_000, retention: Retention::Kept };
+/// assert_eq!(name.with_nonce(0xaf), "1700000000000-00af-keep.age");
+/// assert_eq!(SealedName::parse("1700000000000-00af-keep.age"), Some(name));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedName {
+    /// Upload time, milliseconds since the epoch.
+    pub ms: u64,
+    /// How long the object is kept.
+    pub retention: Retention,
+}
+
+impl SealedName {
+    /// Parse an object name.
+    pub fn parse(name: &str) -> Option<Self> {
+        let rest = name.strip_suffix(SEALED_SUFFIX)?;
+        let (ms, rest) = rest.split_at_checked(13)?;
+        let (nonce, token) = rest.strip_prefix('-')?.split_at_checked(4)?;
+        let retention = match token.strip_prefix('-')? {
+            "temp" => Retention::Temporary,
+            "keep" => Retention::Kept,
+            _ => return None,
+        };
+        let ok = ms.bytes().all(|c| c.is_ascii_digit())
+            && nonce
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+        ok.then(|| ms.parse().ok())
+            .flatten()
+            .map(|ms| Self { ms, retention })
+    }
+
+    /// The object name, told apart from others of the same instant by `nonce`.
+    pub fn with_nonce(self, nonce: u16) -> String {
+        format!(
+            "{:013}-{nonce:04x}-{}{SEALED_SUFFIX}",
+            self.ms,
+            self.retention.token()
+        )
+    }
+
+    /// When the object is removed (unix seconds), if it is.
+    pub fn expires_at(self) -> Option<u64> {
+        (self.retention == Retention::Temporary).then(|| video_expires_at(self.ms))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +408,49 @@ mod tests {
             "1700000000000-é-x.epub",
         ] {
             assert_eq!(parse_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_sealed_name_says_only_when_and_for_how_long() {
+        let t = SealedName::parse("1700000000000-00af-temp.age").unwrap();
+        assert_eq!(t.expires_at(), Some(1_700_000_000 + VIDEO_LIFETIME_SECS));
+        let k = SealedName::parse("1700000000000-00af-keep.age").unwrap();
+        assert_eq!(k.expires_at(), None);
+        for bad in [
+            "1700000000000-00af-book.age",
+            "1700000000000-00AF-keep.age",
+            "1700000000000-00af-keep.AGE",
+            "1700000000000-00af-keep.epub",
+            "170000000000-00af-keep.age",
+            "17000000000001-00af-keep.age",
+            "ééééééééééééé-00af-keep.age",
+            "keep.age",
+            "b-1-0-v3.age",
+        ] {
+            assert_eq!(SealedName::parse(bad), None, "{bad}");
+        }
+        assert_eq!(Retention::of(None), Retention::Kept);
+        assert_eq!(Retention::of(Some(Kind::Epub)), Retention::Kept);
+        assert_eq!(
+            Retention::of(Some(Kind::Video(Video::Mp4))),
+            Retention::Temporary
+        );
+        // It is not a video or a book to anything that goes by extension.
+        assert_eq!(kind_for_name("1700000000000-00af-temp.age"), None);
+    }
+
+    #[test]
+    fn pictures_are_known_by_their_first_bytes() {
+        assert_eq!(
+            picture_type_of(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(picture_type_of(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(picture_type_of(b"GIF89a"), Some("image/gif"));
+        assert_eq!(picture_type_of(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        for no in [&b"<svg xmlns"[..], b"<html>", b"RIFF\0\0\0\0WAVE", b""] {
+            assert_eq!(picture_type_of(no), None);
         }
     }
 }

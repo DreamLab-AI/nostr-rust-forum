@@ -7,7 +7,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 ## [Unreleased]
 
 - `attachment`: the types, size limits, object-name grammar and content checks for files attached to messages, shared
-  by the pod worker and the forum client (additive).
+  by the pod worker and the forum client (additive). It includes the names, size limits and retention of the encrypted
+  files of ADR-2052, which are ordinary age files; this crate does no encryption of them.
 
 ## [1.0.0-beta.24] — 2026-12-21
 
