@@ -320,8 +320,8 @@ jobs:
   # worker-build is pinned at 0.8.4: from 0.8.5 on it adds an abort handler that
   # these crates are not built for, and the build fails (SETUP.md).
   # wrangler is pinned at a version these scripts pass with. The deploy steps use
-  # 3.114.17, which only uploads there; under its older workerd the relay's
-  # WebSocket handshake answers 500.
+  # 3.114.17, which only uploads there; run locally by that version, the
+  # relay answered 500 to every WebSocket handshake.
   # ---------------------------------------------------------------------------
   worker-handlers:
     name: worker handlers (local workerd)

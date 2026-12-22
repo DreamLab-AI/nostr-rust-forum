@@ -576,6 +576,25 @@ fn a_stopped_auth_run_does_not_finish_a_change_that_is_no_longer_the_reviewed_on
             );
         }
     }
+    // The member's own row changed, though the effect did not.
+    let (db, _) = one_ban();
+    db.execute_batch(&format!(
+        "DELETE FROM moderation_actions; \
+         INSERT INTO members (pubkey, created_at) VALUES ('{key}', 1), (upper('{key}'), 2)"
+    ))
+    .unwrap();
+    review_all(&db);
+    db.execute_batch(cuts(FOLD)[1]).unwrap();
+    db.execute(
+        "UPDATE members SET first_seen_at = 7 WHERE pubkey = ?1",
+        [&key],
+    )
+    .unwrap();
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(
+        records(&db),
+        [format!("members:{} {CHANGED}", key.to_uppercase())]
+    );
     // The same where the lower-case row is deleted: the entry stays away.
     for cut in cuts(FOLD) {
         let (db, _) = one_ban();
@@ -596,6 +615,70 @@ fn a_stopped_auth_run_does_not_finish_a_change_that_is_no_longer_the_reviewed_on
             cut.len()
         );
     }
+}
+
+/// Two rows of one key take two runs, and come off in the reverse order; the
+/// newest review of a row is the one that counts; a later change survives.
+#[test]
+fn the_auth_fold_takes_one_row_per_key_and_undoes_the_newest_first() {
+    let db = fresh();
+    ensure(&db);
+    db.execute_batch(LOG).unwrap();
+    let key = "ab".repeat(32);
+    db.execute_batch(&format!(
+        "INSERT INTO members (pubkey, created_at)
+           VALUES ('{key}', 9), (upper('{key}'), 5), ('{}', 3)",
+        "aB".repeat(32)
+    ))
+    .unwrap();
+    let ages = || strings(&db, "SELECT created_at || '' FROM members ORDER BY pubkey");
+    let was = ages();
+    // A second review, with no reason yet, takes the first one's place.
+    review_all(&db);
+    let mut st = db.prepare(PLAN).unwrap();
+    let blank: Vec<String> = st
+        .query_map([], |r| r.get("review_sql"))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    db.execute_batch(&blank.concat()).unwrap();
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(records(&db).len(), 0);
+
+    for folds in 1..=2 {
+        review_all(&db);
+        db.execute_batch(FOLD).unwrap();
+        assert_eq!(records(&db).len(), folds);
+    }
+    assert_eq!(ages(), ["3"]);
+    let ask =
+        "INSERT INTO pubkey_case_log (actor_pubkey, action, target_pubkey, target_id, created_at)
+        SELECT 'operator', 'pubkey_case_undo', target_pubkey, id, 1
+        FROM pubkey_case_log WHERE action = 'pubkey_case_merge' AND new_value = 'folded'";
+    let answers =
+        "SELECT new_value FROM pubkey_case_log WHERE action = 'pubkey_case_undo' ORDER BY id";
+    db.execute(ask, []).unwrap();
+    db.execute_batch(UNDO).unwrap();
+    assert_eq!(
+        strings(&db, answers),
+        ["refused: undo the newer fold of this key first", "undone"]
+    );
+    db.execute(ask, []).unwrap();
+    db.execute_batch(UNDO).unwrap();
+    assert_eq!(ages(), was);
+
+    // Folded again, then changed by hand: the undo leaves that value alone.
+    review_all(&db);
+    db.execute_batch(FOLD).unwrap();
+    db.execute(
+        "UPDATE members SET created_at = 77 WHERE pubkey = ?1",
+        [&key],
+    )
+    .unwrap();
+    db.execute(ask, []).unwrap();
+    db.execute_batch(UNDO).unwrap();
+    let mine = format!("SELECT created_at || '' FROM members WHERE pubkey = '{key}'");
+    assert_eq!(strings(&db, &mine), ["77"]);
 }
 
 /// Every table the auth fold changes, stopped anywhere and run again, then
