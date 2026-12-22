@@ -649,6 +649,45 @@ mod tests {
         assert_eq!(m.state(), (0, 0, 1000));
     }
 
+    /// DELETE of an encrypted file as the pod worker before them does it: an
+    /// ordinary object, refunded by its size.
+    fn earlier_worker_deletes(m: &Model, key: &str) {
+        let bytes = m.objects.borrow_mut().remove(key).expect("stored") as i64;
+        done(crate::quota::update_usage_d1(&m.sql, OWNER, -bytes, 0)).unwrap();
+    }
+
+    /// The step of the runbook for going back to that worker.
+    const FORGET: &str = include_str!("../../../scripts/sql/forget-encrypted-attachment-rows.sql");
+
+    #[test]
+    fn going_back_to_an_earlier_worker_refunds_an_encrypted_file_once() {
+        const TEMP: &str = "pods/aaaa/media/zones/zone1/1800000000000-0a1b-temp.age";
+        let end = START + 14 * 24 * HOUR;
+        let expires_at = Some(end);
+        for (prepared, billed) in [(false, 0), (true, 1000)] {
+            let m = Model::new();
+            m.bill(1000); // Something else of the owner's.
+            m.put(TEMP, Upload::Sealed { expires_at }, 1000);
+            m.put(VIDEO, until(end + HOUR), 10);
+            if prepared {
+                m.sql.script(FORGET);
+            }
+            earlier_worker_deletes(&m, TEMP);
+            m.sweep_at(end);
+            assert_eq!(m.state(), (1, 1, billed + 10), "prepared: {prepared}");
+        }
+        // Forward again: files that lost their rows are still refunded once.
+        let m = Model::new();
+        m.bill(1000);
+        m.put(TEMP, Upload::Sealed { expires_at }, 1000);
+        m.put(SEALED, Upload::Sealed { expires_at: None }, 1000);
+        m.sql.script(FORGET);
+        assert_eq!(m.delete(TEMP), Deleted::NoRow, "left to the ordinary one");
+        assert_eq!(m.delete(SEALED), Deleted::Done);
+        assert_eq!(m.sweep_at(end).due, 0);
+        assert_eq!(m.state(), (1, 0, 2000));
+    }
+
     #[test]
     fn a_video_without_a_row_is_left_to_the_ordinary_delete() {
         let m = Model::new();

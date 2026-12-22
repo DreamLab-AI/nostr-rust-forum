@@ -16,24 +16,27 @@ below is for those pages.
 | `MEDIA_PUBLIC_REQUIRE_FOR` | unset (off): a public upload that does not say what it is for is stored and counted | `"on"` |
 | `ZONE_MEDIA_VIDEO_EPUB` | `"on"` | `"on"` |
 
-On is `on`, `true` or `1`; off is `off`, `false`, `0` or empty. Any other value logs `unclear_setting` and is taken as the
-safer reading: `ENCRYPTION_ENABLED` and `MEDIA_PUBLIC_REQUIRE_FOR` on, `ZONE_MEDIA_VIDEO_EPUB` off. The relay worker takes
+On is `on`, `true` or `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. Any other value logs
+`unclear_setting` and is taken as the safer reading: `ENCRYPTION_ENABLED` and `MEDIA_PUBLIC_REQUIRE_FOR` on, `ZONE_MEDIA_VIDEO_EPUB` off. The relay worker takes
 only exactly `"true"` for its `ENCRYPTION_ENABLED`, so write `"true"` in both.
 
 An unset `ENCRYPTION_ENABLED` counts as on. A deployment without encrypted zones needs only step 1 and the last setting.
 
 ## Steps
 
-1. **Index builder, then the website with zone attachments, without the encryption change.** The sealed-search index
-   builder goes first so that it never indexes a link with a key in it. The pod worker of the same release may follow the
+1. **The index builder, built from the release with the encryption change**, and after it the website with zone attachments
+   but without that change. Only the new builder keeps attachment keys out of the sealed-search index; the builder of the
+   earlier release does not, and would index a link with its key. The pod worker of the earlier release may follow the
    website at any time, because it accepts what older pages send. Wait a few days.
 2. **The pod worker with the encryption change**, with `ENCRYPTION_ENABLED = "false"` on that worker only. It takes
    encrypted files, and still takes unencrypted pictures from older pages.
-3. **The website with the encryption change.** From here new attachments in encrypted zones are encrypted. Wait a few days.
+3. **The website with the encryption change.** From here new attachments in encrypted zones are encrypted. Wait
+   for open pages to be reloaded, but no longer than needed: see below.
 4. **`ENCRYPTION_ENABLED = "true"` on the pod worker.** It now refuses every unencrypted file in an encrypted zone. A page
    that is still old can no longer attach pictures there until it is reloaded.
 
-Between steps 2 and 4 the worker does not refuse unencrypted videos and EPUB files in encrypted zones; the clients do.
+**Keep the time between steps 2 and 4 short: days, not weeks.** In it the worker does not refuse unencrypted files in
+encrypted zones, videos and EPUB files included. Only the clients do, so a fault in a client would not be caught.
 
 **`MEDIA_PUBLIC_REQUIRE_FOR = "on"`** can be set once the pod worker's log has shown no `public_media_without_purpose` for
 a few days. A page that is still old can then no longer change a profile picture, attach pictures to direct messages, or
@@ -62,3 +65,24 @@ members about it.
   be attached then, pictures included, because unencrypted files stay refused there while `ENCRYPTION_ENABLED` is on.
   Files already stored still open.
 - `ENCRYPTION_ENABLED = "false"` on the pod worker lets older clients store unencrypted pictures in encrypted zones again.
+
+### Going back to an earlier pod worker
+
+Prefer the two settings above: they need no earlier version. Before step 3 no encrypted file exists, and the pod worker of
+the release without the encryption change can be deployed again as it is.
+
+After step 3 **no earlier version is safe by itself**. It does not know that encrypted files have a row in `media_expiry`,
+so a deleted temporary one is refunded at once and again when the sweep reaches its row, and its owner gets more storage
+than they should. To go back all the same:
+
+1. Set `ZONE_MEDIA_VIDEO_EPUB = "off"`, so that no new encrypted file is stored. Wait until uploads in progress are done.
+2. Take the export or bookmark (`disaster-recovery.md`), then remove those rows from the pod worker's `REPLAY_DB`:
+   `wrangler d1 execute <DB_NAME> --remote --file scripts/sql/forget-encrypted-attachment-rows.sql`.
+3. Deploy the earlier version of the pod worker.
+
+The files stay, each is refunded once when it is deleted, and the pod worker of this release can be deployed again later.
+What is lost is their expiry: a temporary encrypted file stored before step 2 stays, and stays billed, until its author
+deletes it.
+
+If the earlier version was deployed without this, run step 2 at once. An amount that was already refunded twice cannot be
+told from the database; correct `quota_usage.used_bytes` from the sizes of the objects under `pods/<owner>/`.

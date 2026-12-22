@@ -148,14 +148,18 @@ through them its files.
 
 The procedure, with its checks, is `docs/runbooks/encrypted-attachments-rollout.md`. In short:
 
-1. The sealed-search index builder, then the website with zone attachments but without this change. Wait a few days for
-   open pages to be reloaded; nothing reloads them.
+1. The sealed-search index builder, built from this change, which is what keeps keys out of the index; then the website
+   with zone attachments but without this change. Wait a few days for open pages to be reloaded; nothing reloads them.
 2. This change's pod worker, with `ENCRYPTION_ENABLED = "false"` on the pod worker only. It takes encrypted files and
    still takes unencrypted pictures from older clients.
 3. This change's website. Wait again.
 4. `ENCRYPTION_ENABLED = "true"` on the pod worker, as on the relay worker.
 
 Between steps 2 and 4 the worker does not refuse unencrypted videos and EPUB files in encrypted zones. The clients do.
+Keep that time short.
+
+**Going back.** An earlier pod worker does not know that encrypted files have a row, and refunds a deleted temporary one
+twice: at the DELETE, and when the sweep reaches the row. The runbook gives the step that prevents it.
 
 ## Verification
 
