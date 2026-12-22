@@ -11,8 +11,9 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_core::governance::{extract_tag, KIND_ACTION_REQUEST};
 use nostr_bbs_core::{
-    card_to_approve, is_kanban_approval_d, is_kanban_approval_request, parse_coord, ApproveRefusal,
-    KanbanBoard, KanbanCard, NostrEvent, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
+    approval_response_tags, card_to_approve, is_kanban_approval_d, is_kanban_approval_request,
+    parse_coord, ApproveRefusal, KanbanBoard, KanbanCard, NostrEvent, KIND_KANBAN_BOARD,
+    KIND_KANBAN_CARD,
 };
 
 use crate::relay::{Filter, RelayConnection};
@@ -63,6 +64,17 @@ pub fn is_kanban_case(entry: &ActionEntry) -> bool {
     is_kanban_approval_request(&request_event(entry))
         || is_kanban_approval_d(&entry.d_tag)
         || entry.d_tag.starts_with("kanban-move-")
+}
+
+/// The tags of a decision on `entry`. A kanban request's carry its board, card
+/// and zone, as the shared builder's do; any other's are its case and request.
+pub fn decision_tags(entry: &ActionEntry) -> Vec<Vec<String>> {
+    approval_response_tags(&request_event(entry)).unwrap_or_else(|_| {
+        vec![
+            vec!["d".to_string(), entry.d_tag.clone()],
+            vec!["e".to_string(), entry.event_id.clone()],
+        ]
+    })
 }
 
 /// The listed request as the event its tags came from. Its content is left out:
@@ -354,6 +366,30 @@ mod tests {
         let mut other = entry(&[&["title", "Panel"]]);
         other.d_tag = "vc-elev-x".into();
         assert!(!is_kanban_case(&other));
+    }
+
+    #[test]
+    fn a_decision_names_the_board_of_a_kanban_request_only() {
+        let mut asked = asking_for("T", "", "done");
+        asked.tags.push(vec!["d".into(), asked.d_tag.clone()]);
+        asked.tags.push(vec!["zone".into(), "family".into()]);
+        let tags = decision_tags(&asked);
+        for tag in [
+            ["d", "kanban-approval:1"],
+            ["e", "r1"],
+            ["k", "30302"],
+            ["board", BOARD],
+            ["card_d", "card1"],
+            ["target_col", "done"],
+            ["zone", "family"],
+        ] {
+            assert!(tags.iter().any(|t| *t == tag), "{tag:?}");
+        }
+        for d in ["vc-elev-x", "kanban-move-card1-1"] {
+            let mut other = entry(&[&["d", d], &["a", BOARD]]);
+            other.d_tag = d.into();
+            assert_eq!(decision_tags(&other), [["d", d], ["e", "r1"]]);
+        }
     }
 
     #[test]

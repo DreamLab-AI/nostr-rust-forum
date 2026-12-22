@@ -19,7 +19,7 @@ use crate::components::copy_key::{CopyKey, KeyName};
 use crate::relay::RelayConnection;
 use crate::stores::case_projection::use_case_projection_store;
 use crate::stores::kanban_cases::{
-    is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
+    decision_tags, is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
 };
 use crate::stores::panel_registry::{use_panel_registry, ActionEntry, DecisionView, PanelEntry};
 use crate::stores::receipts::use_receipt_store;
@@ -928,8 +928,6 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
 
     let item = card.item.clone();
     let effective = card.boundary.effective;
-    let d_tag = item.d_tag.clone();
-    let event_id = item.event_id.clone();
     let ctx_url = has_context_url(&item);
     let agent_reasoning = has_agent_reasoning(&item);
 
@@ -949,13 +947,10 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     // panic kills the whole WASM runtime.
     let relay_stored = StoredValue::new_local(expect_context::<RelayConnection>());
 
+    let decision_tags = StoredValue::new(decision_tags(&card.item));
     let publish = {
-        let event_id = event_id.clone();
-        let d_tag = d_tag.clone();
         move |outcome: DecisionOutcome| {
             let label = outcome.action_str().to_string();
-            let event_id = event_id.clone();
-            let d_tag = d_tag.clone();
             pending.set(Some(label));
             response_rejected.set(false);
 
@@ -973,10 +968,7 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                 pubkey,
                 created_at: now,
                 kind: nostr_bbs_core::governance::KIND_ACTION_RESPONSE,
-                tags: vec![
-                    vec!["d".to_string(), d_tag],
-                    vec!["e".to_string(), event_id],
-                ],
+                tags: decision_tags.get_value(),
                 content,
             };
 
@@ -1549,6 +1541,8 @@ mod tests {
             r"disabled=move || blocked() || !may_approve.get() on:click=on_approve",
             r".filter(|r| !is_kanban && !r.trim().is_empty())",
             r"if !is_kanban && governance_view::has_proposal(&item.fields)",
+            r"tags: decision_tags.get_value(),",
+            r"let decision_tags = StoredValue::new(decision_tags(&card.item));",
             r"if is_kanban_case(item) { return KANBAN_CASE_TITLE.to_string(); }",
         ] {
             assert!(page.contains(lines), "{lines}");

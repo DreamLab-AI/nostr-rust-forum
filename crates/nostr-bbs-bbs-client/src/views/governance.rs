@@ -18,7 +18,7 @@ use nostr_bbs_client_core::stores::case_projection::{
     effective_tier_in, is_calibration_sample_in, use_case_projection_store,
 };
 use nostr_bbs_client_core::stores::kanban_cases::{
-    is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
+    decision_tags, is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
 };
 use nostr_bbs_client_core::stores::panel_registry::{
     chain_steps, resolve_panel_for, use_panel_registry, ActionEntry,
@@ -250,7 +250,6 @@ pub fn AgentsView() -> impl IntoView {
                     <div class="tui-stack">
                         {cases.into_iter().map(|(act, boundary, chain, controls, decidable)| {
                             let d_tag = act.d_tag.clone();
-                            let ev_id = act.event_id.clone();
                             let agent_pk = act.agent_pubkey.clone();
                             let effective = boundary.effective;
                             let rationale = RwSignal::new(String::new());
@@ -270,8 +269,6 @@ pub fn AgentsView() -> impl IntoView {
                             let case_receipts = receipts.case(&d_tag);
 
                             let submit_decision = {
-                                let d_tag = d_tag.clone();
-                                let ev_id = ev_id.clone();
                                 let agent_pk = agent_pk.clone();
                                 let relay = relay.clone();
                                 let asked = act.clone();
@@ -305,15 +302,13 @@ pub fn AgentsView() -> impl IntoView {
                                         )
                                         .unwrap_or_else(|_| serde_json::json!({ "reasoning": why })),
                                     );
+                                    let mut tags = decision_tags(&asked);
+                                    tags.push(vec!["p".into(), agent_pk.clone()]);
                                     let unsigned = UnsignedEvent {
                                         pubkey: signer.public_key().to_string(),
                                         created_at: (js_sys::Date::now() / 1000.0) as u64,
                                         kind: KIND_ACTION_RESPONSE,
-                                        tags: vec![
-                                            vec!["d".into(), d_tag.clone()],
-                                            vec!["e".into(), ev_id.clone()],
-                                            vec!["p".into(), agent_pk.clone()],
-                                        ],
+                                        tags,
                                         content,
                                     };
                                     submitting.set(true);
@@ -549,6 +544,7 @@ mod tests {
         let page = &page[..page.find("#[cfg(test)]").unwrap()];
         let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
         for lines in [
+            r"let mut tags = decision_tags(&asked);",
             r"!is_kanban || matches!(kanban.card(&asked), CaseCard::Shown(_))",
             r"disabled=move || submitting.get() || !may_approve.get()",
             r"let title_str = if is_kanban { KANBAN_CASE_TITLE.to_string() }",

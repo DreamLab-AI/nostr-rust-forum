@@ -122,6 +122,9 @@ pub const DELETED_TAG: &str = "deleted";
 ///         KanbanError::SigningFailed(_) => "signing failed",
 ///         KanbanError::RequestWithoutCase => "request without case",
 ///         KanbanError::RequestOutsideKanbanNamespace => "outside namespace",
+///         KanbanError::UnsafeText(_) => "unsafe text",
+///         KanbanError::NoVisibleText => "no visible text",
+///         KanbanError::TextTooLong => "text too long",
 ///     }
 /// }
 /// ```
@@ -158,15 +161,19 @@ pub enum KanbanError {
         "this is not a kanban approval request in the kanban namespace (an older or foreign request); ask for the move again"
     )]
     RequestOutsideKanbanNamespace,
-    /// Text that would be copied into what an approver reads holds a control,
-    /// separator, text-direction or invisible character.
+    /// Text that would be copied into what an approver reads holds this
+    /// character ([`is_refused_request_char`]).
     #[error(
-        "card title, card id or column has a control, separator, text-direction or invisible character"
+        "the card title, card id or column holds a character that is not allowed (U+{:04X}); some flag emoji hold such characters",
+        u32::from(*.0)
     )]
-    UnsafeText,
+    UnsafeText(char),
+    /// A card title, card id or column shows nothing ([`has_visible_text`]).
+    #[error("the card title, card id or column has no visible character")]
+    NoVisibleText,
     /// A card title, card id or column is too long for an approval request
     /// ([`MAX_REQUEST_TEXT_CHARS`]).
-    #[error("card title, card id or column is longer than 200 characters")]
+    #[error("the card title, card id or column is longer than 200 characters")]
     TextTooLong,
 }
 
@@ -815,33 +822,83 @@ fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>
 pub const MAX_REQUEST_TEXT_CHARS: usize = 200;
 
 /// Whether a request's quoted text may not hold `c`, because it could make the
-/// text read as other than it is written. The one list of such characters:
+/// text read as other than it is written, or carry something unseen.
+///
+/// The rule: every character with the Unicode property
+/// `Default_Ignorable_Code_Point` is refused except those allowed below, and so
+/// are controls, line and paragraph separators, the blank Braille pattern and the
+/// interlinear annotation characters. The list was compared with the property as
+/// of Unicode 16.0.0; a later version of Unicode is a reason to compare again.
 ///
 /// - U+0000-U+001F, U+007F-U+009F: controls, line breaks and tabs included
 /// - U+00AD: soft hyphen
+/// - U+034F: combining grapheme joiner
 /// - U+061C, U+200E, U+200F: direction marks
+/// - U+115F, U+1160, U+3164, U+FFA0: Hangul fillers
+/// - U+17B4, U+17B5: invisible Khmer vowels
 /// - U+200B: zero-width space
 /// - U+2028, U+2029: line and paragraph separators
-/// - U+202A-U+202E, U+2066-U+2069: direction embeddings, overrides and isolates
-/// - U+2060-U+2065: word joiner and invisible operators
+/// - U+202A-U+202E: direction embeddings and overrides
+/// - U+2060-U+206F: word joiner, invisible operators, direction isolates and
+///   deprecated format characters
+/// - U+2800: blank Braille pattern
 /// - U+FEFF: byte order mark
-/// - U+E0000-U+E007F: tag characters
+/// - U+FFF0-U+FFFB: unassigned invisible characters and interlinear annotation
+/// - U+1BCA0-U+1BCA3: shorthand format controls
+/// - U+1D173-U+1D17A: musical format controls
+/// - U+E0000-U+E0FFF: tag characters, the supplementary variation selectors
+///   (U+E0100-U+E01EF) and the unassigned characters around them
 ///
-/// The joiners U+200C and U+200D are allowed: some scripts and emoji need them.
+/// Two of these have a cost. The flags of England, Scotland and Wales are built
+/// from tag characters, and some rare Japanese and Chinese name variants use the
+/// supplementary variation selectors; text holding either is refused.
+///
+/// Allowed though they show nothing alone, because ordinary text needs them:
+/// the joiners U+200C and U+200D (emoji and several scripts), the variation
+/// selectors U+FE00-U+FE0F (emoji) and U+180B-U+180F (Mongolian). A text of
+/// nothing else is refused by [`has_visible_text`]. Spaces such as U+00A0 and
+/// U+3000 are allowed too.
 pub fn is_refused_request_char(c: char) -> bool {
     matches!(
         c,
         '\u{0}'..='\u{1f}'
             | '\u{7f}'..='\u{9f}'
             | '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
             | '\u{200b}'
             | '\u{200e}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
+}
+
+/// Whether `text` holds a character that shows: one that is not Unicode white
+/// space ([`char::is_whitespace`]), not refused ([`is_refused_request_char`]) and
+/// not one of the invisible characters allowed beside others (U+200C, U+200D,
+/// U+FE00-U+FE0F, U+180B-U+180F).
+///
+/// A combining mark alone counts as visible: it is drawn, on its own or on what
+/// stands before it.
+pub fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        !(c.is_whitespace()
+            || is_refused_request_char(c)
+            || matches!(
+                c,
+                '\u{200c}'..='\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{180b}'..='\u{180f}'
+            ))
+    })
 }
 
 /// `text` (a card's title or id, or a column's id) as a JSON string literal, to
@@ -849,19 +906,24 @@ pub fn is_refused_request_char(c: char) -> bool {
 ///
 /// # Errors
 ///
-/// [`KanbanError::UnsafeText`] for a character [`is_refused_request_char`]
-/// names; [`KanbanError::TextTooLong`] over [`MAX_REQUEST_TEXT_CHARS`].
-/// Nothing is cut short.
+/// In this order: [`KanbanError::UnsafeText`], with the first character
+/// [`is_refused_request_char`] names; [`KanbanError::NoVisibleText`] unless
+/// [`has_visible_text`]; [`KanbanError::TextTooLong`] over
+/// [`MAX_REQUEST_TEXT_CHARS`]. Nothing is cut short.
 ///
 /// ```
 /// use nostr_bbs_core::quoted_request_text;
 ///
 /// assert_eq!(quoted_request_text("Say \"hi\"").unwrap(), r#""Say \"hi\"""#);
 /// assert!(quoted_request_text("two\nlines").is_err());
+/// assert!(quoted_request_text(" ").is_err());
 /// ```
 pub fn quoted_request_text(text: &str) -> Result<String, KanbanError> {
-    if text.chars().any(is_refused_request_char) {
-        return Err(KanbanError::UnsafeText);
+    if let Some(c) = text.chars().find(|c| is_refused_request_char(*c)) {
+        return Err(KanbanError::UnsafeText(c));
+    }
+    if !has_visible_text(text) {
+        return Err(KanbanError::NoVisibleText);
     }
     if text.chars().count() > MAX_REQUEST_TEXT_CHARS {
         return Err(KanbanError::TextTooLong);
@@ -942,18 +1004,16 @@ pub async fn create_card_approval_response_signer(
     create_card_approval_response_with_reasoning_signer(signer, request, approve, None).await
 }
 
-/// [`create_card_approval_response_signer`] carrying the admin's rationale as
-/// the 31403's `reasoning` (`{"action":"approve","reasoning":"…"}`), which the
-/// relay's FR2.2 gate requires when the case's effective tier is `high` or
-/// `critical` ([`crate::governance::check_rationale`]). `None`, or a rationale
-/// that is blank after trimming, produces exactly the rationale-free content.
-/// The rationale is sent as written, never filled in or shortened.
-pub async fn create_card_approval_response_with_reasoning_signer(
-    signer: &dyn Signer,
-    request: &NostrEvent,
-    approve: bool,
-    reasoning: Option<&str>,
-) -> Result<NostrEvent, KanbanError> {
+/// The tags of a decision on the kanban approval `request`: its case (`d`), the
+/// request (`e`), and the board, card, column and zone it is about, so that who
+/// reads the decision and which card it moves need no second lookup.
+///
+/// # Errors
+///
+/// [`KanbanError::RequestWithoutCase`] for a request without a `d`, and
+/// [`KanbanError::RequestOutsideKanbanNamespace`] for one that is not a kanban
+/// approval request in the reserved namespace.
+pub fn approval_response_tags(request: &NostrEvent) -> Result<Vec<Vec<String>>, KanbanError> {
     let case_id = crate::governance::extract_d_tag(&request.tags)
         .filter(|d| !d.is_empty())
         .ok_or(KanbanError::RequestWithoutCase)?;
@@ -975,6 +1035,22 @@ pub async fn create_card_approval_response_with_reasoning_signer(
     if let Some(z) = read_zone_tag(request) {
         tags.push(vec![crate::calendar::ZONE_TAG.to_string(), z.to_string()]);
     }
+    Ok(tags)
+}
+
+/// [`create_card_approval_response_signer`] carrying the admin's rationale as
+/// the 31403's `reasoning` (`{"action":"approve","reasoning":"…"}`), which the
+/// relay's FR2.2 gate requires when the case's effective tier is `high` or
+/// `critical` ([`crate::governance::check_rationale`]). `None`, or a rationale
+/// that is blank after trimming, produces exactly the rationale-free content.
+/// The rationale is sent as written, never filled in or shortened.
+pub async fn create_card_approval_response_with_reasoning_signer(
+    signer: &dyn Signer,
+    request: &NostrEvent,
+    approve: bool,
+    reasoning: Option<&str>,
+) -> Result<NostrEvent, KanbanError> {
+    let tags = approval_response_tags(request)?;
     let unsigned = UnsignedEvent {
         pubkey: signer.public_key().to_string(),
         created_at: now_secs(),
@@ -2376,7 +2452,10 @@ mod tests {
             ("a\u{2028}b", "done"),
         ] {
             assert!(
-                matches!(request_for(title, column, ""), Err(KanbanError::UnsafeText)),
+                matches!(
+                    request_for(title, column, ""),
+                    Err(KanbanError::UnsafeText(_))
+                ),
                 "{title:?} {column:?}"
             );
         }
@@ -2410,31 +2489,75 @@ mod tests {
         }
     }
 
+    /// Every character there is, against the documented list written out again.
     #[test]
     fn the_refused_characters_are_exactly_these() {
         let listed = [
             0x0..=0x1f,
             0x7f..=0x9f,
             0xad..=0xad,
+            0x34f..=0x34f,
             0x61c..=0x61c,
+            0x115f..=0x1160,
+            0x17b4..=0x17b5,
             0x200b..=0x200b,
             0x200e..=0x200f,
             0x2028..=0x202e,
-            0x2060..=0x2069,
+            0x2060..=0x206f,
+            0x2800..=0x2800,
+            0x3164..=0x3164,
             0xfeff..=0xfeff,
-            0xe0000..=0xe007f,
+            0xffa0..=0xffa0,
+            0xfff0..=0xfffb,
+            0x1bca0..=0x1bca3,
+            0x1d173..=0x1d17a,
+            0xe0000..=0xe0fff,
         ];
+        let unseen_but_allowed = [0x200c..=0x200d, 0xfe00..=0xfe0f, 0x180b..=0x180f];
         for c in '\0'..=char::MAX {
-            let refused = listed.iter().any(|r| r.contains(&u32::from(c)));
+            let within = |ranges: &[std::ops::RangeInclusive<u32>]| {
+                ranges.iter().any(|r| r.contains(&u32::from(c)))
+            };
+            let refused = within(&listed);
             assert_eq!(is_refused_request_char(c), refused, "{c:?}");
-            if refused {
-                let text = format!("a{c}b");
-                assert!(matches!(
-                    quoted_request_text(&text),
-                    Err(KanbanError::UnsafeText)
-                ));
+            let seen = !refused && !c.is_whitespace() && !within(&unseen_but_allowed);
+            assert_eq!(has_visible_text(&c.to_string()), seen, "{c:?}");
+            // Beside a letter, only a refused character matters, and it is named.
+            match quoted_request_text(&format!("a{c}b")) {
+                Ok(_) => assert!(!refused, "{c:?}"),
+                Err(KanbanError::UnsafeText(named)) => assert!(refused && named == c, "{c:?}"),
+                Err(other) => panic!("{c:?}: {other}"),
             }
         }
+    }
+
+    #[test]
+    fn a_text_that_shows_nothing_is_refused() {
+        for blank in [
+            "",
+            " ",
+            "\u{a0}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000}",
+            "\u{200d}\u{200c}",
+            " \u{fe0f}\u{180b}\u{180f} ",
+        ] {
+            assert!(
+                matches!(quoted_request_text(blank), Err(KanbanError::NoVisibleText)),
+                "{blank:?}"
+            );
+            for (title, column) in [(blank, "done"), ("T", blank)] {
+                assert!(request_for(title, column, "").is_err(), "{blank:?}");
+            }
+        }
+        // Heart with its emoji selector, a wide space between letters, and a
+        // combining mark alone.
+        for shown in ["\u{2764}\u{fe0f}", "a\u{3000}b", "\u{301}"] {
+            assert!(quoted_request_text(shown).is_ok(), "{shown:?}");
+        }
+        // The flag of Scotland: the message names the character, not the text.
+        let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        let message = quoted_request_text(flag).unwrap_err().to_string();
+        assert!(message.contains("not allowed (U+E0067)"), "{message}");
+        assert!(message.is_ascii());
     }
 
     #[test]
