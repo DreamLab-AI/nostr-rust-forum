@@ -132,5 +132,5 @@ async-trait = { workspace = true }
 
 # The upload URLs the BBS builds are put to the pod worker's own rules.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-nostr-bbs-pod-worker = { path = "../nostr-bbs-pod-worker", features = ["test-exports"] }
+nostr-bbs-pod-worker = { path = "../nostr-bbs-pod-worker", version = "1.0.0-beta.10", features = ["test-exports"] }
 worker = { workspace = true }
