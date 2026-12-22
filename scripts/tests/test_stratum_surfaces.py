@@ -60,6 +60,20 @@ class StratumSurfaces(unittest.TestCase):
         self.assertNotIn("theme_override", ui)
         self.assertNotIn("server_fallback_endpoint", ui)
 
+    def test_command_box_uses_the_window_switch_rules(self):
+        """The view's source calls the rules tested in stratum_command_box.rs."""
+        ui = " ".join(source(CRATES / "nostr-bbs-client-core/src/stratum/ui.rs").split())
+        for call in ["w.pin_over(draft)", "w.reply_over(draft, &text)",
+                     "w.type_into(draft, typed)", "w.command_line(draft)",
+                     "|| windows.with_untracked(windows::Windows::input_frozen)",
+                     "disabled=move || windows.with(windows::Windows::input_frozen)",
+                     "disabled=move || !connected.get() || windows.with(windows::Windows::input_frozen)"]:
+            with self.subTest(call=call):
+                self.assertEqual(ui.count(call), 1)
+        # Disconnect, close, error and a sent line.
+        self.assertEqual(ui.count("cmd_input.set(String::new());"), 4)
+        self.assertNotIn("cmd_input.set(event_target_value", ui)
+
 
 if __name__ == "__main__":
     unittest.main()

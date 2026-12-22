@@ -18,6 +18,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - With an extension, a post whose key is missing no longer starts a run of decryption requests by itself; the same offer
     is shown instead.
   - Each stored key records the gift wrap that delivered it.
+- The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
 
 ## [1.0.0-beta.26] — 2026-12-22
 
