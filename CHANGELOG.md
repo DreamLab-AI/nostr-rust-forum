@@ -25,14 +25,22 @@ None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the govern
 - **An ontology proposal with a missing or unknown level offers Reject alone (ADR-2013), `nostr-bbs-client-core`,
   `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.** It offered Promote, which nothing may apply.
 - **Deleting a member again finishes a deletion that stopped half way, `nostr-bbs-forum-client`.** The relay's `404` for a
-  member it no longer has no longer keeps the pod and the auth record from being cleared.
+  member it no longer has no longer keeps the pod and the auth record from being cleared. When the pod or the auth record
+  could not be cleared, the admin page says which and offers to try again; it used to report success (KF-75).
 - **The search index builder reads only the pinned model file, `nostr-bbs-search-build`.** It checks the SHA-256 of
   `pytorch_model.bin` before parsing it.
-- **The relay's handlers are tested in a local worker:** `scripts/tests/relay-handlers-local-relay.sh`. Not part of CI.
+- **The relay names the governance contract revision it implements, `nostr-bbs-relay-worker`.** Its NIP-11 document has
+  `contract_version` and `contract_revision` under `nostr_bbs.agent_control_surface`.
+- **The relay's, pod's and search worker's handlers are tested in local workers, in CI:**
+  `scripts/tests/relay-handlers-local-relay.sh` and `scripts/tests/worker-gates-local.sh`, with `worker-build` 0.8.4 (0.8.5
+  does not build these workers).
 - **The upper-case key fold covers the relay's bans, and folds only reviewed rows (KF-62). Operator SQL, not run.**
   Folding a row left behind by a removal makes that person a member again, and folding a ban or its lifting changes who may
   post. So every member row, ban and unban needs a recorded review of the row as it was read, a read-only plan prints them,
-  and each change is logged. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+  and each change is logged. A run folds one row per key, and a stopped run is finished only if the
+  row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
+  messages stored under an upper-case author, and nothing can restore them without their authors: count them before
+  deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 
 ## [1.0.0-beta.25] — 2026-12-22
 
