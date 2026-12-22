@@ -2212,8 +2212,8 @@ fn manifest(files: &[(u64, &str, &str)]) -> Value {
 
     json!({
         "contract": "governance",
-        "version": 1,
-        "revision": "1.1",
+        "version": governance::CONTRACT_VERSION,
+        "revision": governance::CONTRACT_REVISION,
         "kind_range": { "min": *governance::GOVERNANCE_KIND_RANGE.start(), "max": *governance::GOVERNANCE_KIND_RANGE.end() },
         "kinds": kinds,
         "enums": {

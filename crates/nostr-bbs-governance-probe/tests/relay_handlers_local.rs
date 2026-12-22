@@ -69,8 +69,11 @@ fn the_handlers_ask_the_rules() {
     let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
     let member = Identity::from_env("RELAY_MEMBER_SK").unwrap();
     let run = async {
+        let base = url.replacen("ws://", "http://", 1);
+        document(&base).await;
         events(&url, &admin, &member).await;
-        routes(&url.replacen("ws://", "http://", 1), &admin, &member).await;
+        removals(&url, &base, &admin, &member).await;
+        routes(&base, &admin, &member).await;
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -143,6 +146,84 @@ async fn events(url: &str, admin: &Identity, member: &Identity) {
     let answer = m.publish(&decide(member, long), member).await.unwrap();
     refused(&answer, "blocked");
     accepted(&a.publish(&decide(admin, long), admin).await.unwrap());
+}
+
+/// The information document names the revision of the governance contract.
+async fn document(base: &str) {
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../contracts/governance/v1/manifest.json"
+    ))
+    .unwrap();
+    let info = Http::new().unwrap().nip11(base).await.unwrap();
+    let surface = &info.body["nostr_bbs"]["agent_control_surface"];
+    assert_eq!(
+        surface["contract_revision"], manifest["revision"],
+        "{surface}"
+    );
+}
+
+/// Two moderators remove one decision, each from a report of their own. The
+/// first removal stands, and the other is told so: at the same moment, where
+/// both have read the decision before either removes it, and afterwards. Which
+/// of the two a pair of requests meets is a race, so there are several pairs.
+async fn removals(url: &str, base: &str, admin: &Identity, member: &Identity) {
+    let http = Http::new().unwrap();
+    let mut a = RelaySession::connect(url, admin).await.unwrap();
+    let mut m = RelaySession::connect(url, member).await.unwrap();
+    for n in 0..5 {
+        let now = now_secs();
+        let case = format!("removed-{now}-{n}");
+        let t: &[&[&str]] = &[&["d", &case], &["risk_tier", "low"], &["title", "T"]];
+        let request = signed(member, 31402, now, t, r#"{"risk_tier":"low","fields":{}}"#);
+        accepted(&m.publish(&request, member).await.unwrap());
+        let body = json!({ "action": "approve", "reasoning": "read it and agree with it" });
+        let t: &[&[&str]] = &[&["d", &case], &["e", &request.id]];
+        let decision = signed(admin, 31403, now + 1, t, &body.to_string());
+        accepted(&a.publish(&decision, admin).await.unwrap());
+        for report in 0..3 {
+            let t: &[&[&str]] = &[&["e", &decision.id], &["p", admin.pubkey()]];
+            let report = signed(admin, 1984, now, t, &format!("report {report}"));
+            accepted(&a.publish(&report, admin).await.unwrap());
+        }
+
+        // A report is filed just after its `OK`.
+        let start = std::time::Instant::now();
+        let mut look = 0;
+        let ids: Vec<u64> = loop {
+            look += 1;
+            let list = format!("{base}/api/reports?status=pending&limit=200&n={n}-{look}");
+            let answer = http.get_signed(admin, &list).await.unwrap();
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            let reports = answer.body["reports"].as_array().unwrap();
+            let ours = reports
+                .iter()
+                .filter(|r| r["reportedEventId"] == decision.id.as_str());
+            let ids: Vec<u64> = ours.map(|r| r["id"].as_u64().unwrap()).collect();
+            if ids.len() == 3 {
+                break ids;
+            }
+            assert!(start.elapsed().as_secs() < 20, "{} reports", ids.len());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        let t: &[&[&str]] = &[&["e", &decision.id], &["action", "remove-content"]];
+        let attestation = signed(admin, 30914, now, t, "");
+        let resolve = |id: u64| {
+            let body = json!({
+                "report_id": id, "resolution": "delete", "moderation_action": attestation,
+            });
+            let (http, url) = (&http, format!("{base}/api/reports/resolve"));
+            async move { http.post_signed(admin, &url, &body).await.unwrap() }
+        };
+        let (one, two) = tokio::join!(resolve(ids[0]), resolve(ids[1]));
+        let three = resolve(ids[2]).await;
+        let mut second = Vec::new();
+        for answer in [&one, &two, &three] {
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            second.push(answer.body["alreadyRemoved"] == true);
+        }
+        assert!(second[0] != second[1], "{} {}", one.body, two.body);
+        assert!(second[2], "{}", three.body);
+    }
 }
 
 async fn routes(base: &str, admin: &Identity, member: &Identity) {

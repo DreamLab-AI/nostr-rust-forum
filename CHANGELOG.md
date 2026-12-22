@@ -32,6 +32,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   as `warn`; ask again for moves already pending before setting `enforce`.
 - **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
 - The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
+- **Deleting a member, `nostr-bbs-forum-client`.** When the pod or the auth record
+  could not be cleared, the admin page says which and offers to try again; it used to report success (KF-75).
+- **The relay names the governance contract revision it implements, `nostr-bbs-relay-worker`.** Its NIP-11 document has
+  `contract_version` and `contract_revision` under `nostr_bbs.agent_control_surface`.
+- **The relay's, pod's and search worker's handlers are tested in local workers, in CI:**
+  `scripts/tests/relay-handlers-local-relay.sh` and `scripts/tests/worker-gates-local.sh`, with `worker-build` 0.8.4 (0.8.5
+  does not build these workers).
+- **The upper-case key fold (KF-62). Operator SQL, not run.** A run folds one row per key, and a stopped run is finished only if the
+  row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
+  messages stored under an upper-case author, and nothing can restore them without their authors: count them before
+  deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 
 ## [1.0.0-beta.26] — 2026-12-22
 

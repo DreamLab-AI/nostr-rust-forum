@@ -4,7 +4,9 @@
 
 use std::future::Future;
 
+use nostr_bbs_client_core::whitelist::WhitelistUser;
 use nostr_bbs_client_core::zone_crypto::rotation::CallError;
+use serde::{Deserialize, Serialize};
 
 use crate::auth::nip98::Nip98ClientError;
 
@@ -16,6 +18,53 @@ pub(super) struct Endpoints {
     pub pod: String,
     /// The auth worker.
     pub auth: String,
+}
+
+/// What a deletion clears once the relay has revoked access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CleanUp {
+    /// The member's Solid pod on the primary pod server.
+    Pod,
+    /// The member's handle and real name.
+    Auth,
+}
+
+impl CleanUp {
+    /// What is still stored when this part failed.
+    pub(crate) fn left(self) -> &'static str {
+        match self {
+            CleanUp::Pod => "their pod",
+            CleanUp::Auth => "their handle and real name",
+        }
+    }
+}
+
+/// A deletion whose clean-up failed. The member is off the relay's list, so
+/// nothing else on the page offers to delete them again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Unfinished {
+    pub pubkey: String,
+    /// What is left, each with the error of the last attempt.
+    pub left: Vec<(CleanUp, String)>,
+}
+
+/// Put the outcome of an attempt on `pubkey` in the list: what failed replaces
+/// what the list had for them, and nothing failed takes them off it.
+pub(super) fn note(list: &mut Vec<Unfinished>, pubkey: &str, left: Vec<(CleanUp, String)>) {
+    list.retain(|u| !u.pubkey.eq_ignore_ascii_case(pubkey));
+    if !left.is_empty() {
+        list.push(Unfinished {
+            pubkey: pubkey.to_string(),
+            left,
+        });
+    }
+}
+
+/// Whether `pubkey` is on the relay's list again. Finishing the old deletion
+/// would then delete what they have stored since.
+pub(super) fn is_member(users: &[WhitelistUser], pubkey: &str) -> bool {
+    users.iter().any(|u| u.pubkey.eq_ignore_ascii_case(pubkey))
 }
 
 /// Whether the relay said that it has no member `pubkey`. Its `404` names the
@@ -43,14 +92,14 @@ fn already_removed(e: &Nip98ClientError, pubkey: &str) -> bool {
 ///    deletes pods it does not host.
 /// 3. Auth: drop the member's handle and real name.
 ///
-/// The last two are best effort, because the first already revoked access: a
-/// failure is returned as a warning.
+/// The first already revoked access, so a failure of the last two does not make
+/// the deletion fail: it is returned, for [`clean_up`] to try again.
 pub(super) async fn delete_member<F, Fut>(
     post: F,
     at: &Endpoints,
     pubkey: &str,
     delete_events: bool,
-) -> Result<Vec<String>, String>
+) -> Result<Vec<(CleanUp, String)>, String>
 where
     F: Fn(String, String) -> Fut,
     Fut: Future<Output = Result<String, Nip98ClientError>>,
@@ -65,22 +114,38 @@ where
             return Err(e.to_string());
         }
     }
-    let mut warnings = Vec::new();
-    let pod = post(
-        format!("{}/pods/{pubkey}/.deprovision", at.pod),
-        "{}".to_string(),
-    );
-    if let Err(e) = pod.await {
-        warnings.push(format!("pod deprovision failed: {e}"));
+    Ok(clean_up(post, at, pubkey, &[CleanUp::Pod, CleanUp::Auth]).await)
+}
+
+/// Clear `parts` of a member the relay no longer has. Every part is tried;
+/// returns those that failed, with why.
+pub(super) async fn clean_up<F, Fut>(
+    post: F,
+    at: &Endpoints,
+    pubkey: &str,
+    parts: &[CleanUp],
+) -> Vec<(CleanUp, String)>
+where
+    F: Fn(String, String) -> Fut,
+    Fut: Future<Output = Result<String, Nip98ClientError>>,
+{
+    let mut left = Vec::new();
+    for part in parts {
+        let answer = match part {
+            CleanUp::Pod => post(
+                format!("{}/pods/{pubkey}/.deprovision", at.pod),
+                "{}".to_string(),
+            ),
+            CleanUp::Auth => post(
+                format!("{}/api/admins/delete-member", at.auth),
+                serde_json::json!({ "pubkey": pubkey }).to_string(),
+            ),
+        };
+        if let Err(e) = answer.await {
+            left.push((*part, e.to_string()));
+        }
     }
-    let auth = post(
-        format!("{}/api/admins/delete-member", at.auth),
-        serde_json::json!({ "pubkey": pubkey }).to_string(),
-    );
-    if let Err(e) = auth.await {
-        warnings.push(format!("auth-side member delete failed: {e}"));
-    }
-    Ok(warnings)
+    left
 }
 
 #[cfg(test)]
@@ -92,9 +157,19 @@ mod tests {
 
     const KEY: &str = "abababababababababababababababababababababababababababababababab";
 
+    type Left = Vec<(CleanUp, String)>;
+
     /// Run a deletion against canned answers for the relay, the pod and the
     /// auth worker: its result, and the calls it made.
-    fn run(answers: [Result<&str, &str>; 3]) -> (Result<Vec<String>, String>, Vec<String>) {
+    fn run(answers: [Result<&str, &str>; 3]) -> (Result<Left, String>, Vec<String>) {
+        run_parts(answers, None)
+    }
+
+    /// The same, or with `parts` the retry of those.
+    fn run_parts(
+        answers: [Result<&str, &str>; 3],
+        parts: Option<&[CleanUp]>,
+    ) -> (Result<Left, String>, Vec<String>) {
         let calls = RefCell::new(Vec::new());
         let at = Endpoints {
             relay: "relay:".into(),
@@ -114,7 +189,12 @@ mod tests {
             )
         };
         let result = {
-            let mut run = pin!(delete_member(post, &at, KEY, true));
+            let mut run = pin!(async {
+                match parts {
+                    None => delete_member(post, &at, KEY, true).await,
+                    Some(parts) => Ok(clean_up(post, &at, KEY, parts).await),
+                }
+            });
             match run.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 Poll::Ready(r) => r,
                 Poll::Pending => panic!("nothing here waits"),
@@ -171,7 +251,57 @@ mod tests {
     #[test]
     fn a_failed_pod_clean_up_does_not_skip_the_auth_record() {
         let (result, calls) = run([Ok("{}"), Err("HTTP 500"), Err("HTTP 502")]);
-        assert_eq!(result.unwrap().len(), 2);
+        let parts: Vec<CleanUp> = result.unwrap().into_iter().map(|l| l.0).collect();
+        assert_eq!(parts, [CleanUp::Pod, CleanUp::Auth]);
         assert_eq!(calls, all_three());
+    }
+
+    /// A retry leaves the relay alone and repeats only what failed.
+    #[test]
+    fn a_failed_clean_up_is_kept_until_a_retry_clears_it() {
+        let mut list = Vec::new();
+        let (first, _) = run([Ok("{}"), Err("HTTP 500"), Ok("{}")]);
+        note(&mut list, KEY, first.unwrap());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].left.len(), 1);
+        assert_eq!(list[0].left[0].0, CleanUp::Pod);
+        assert!(list[0].left[0].1.contains("HTTP 500"));
+
+        let parts = [CleanUp::Pod];
+        let (again, calls) = run_parts([Err("no"), Err("HTTP 503"), Err("no")], Some(&parts));
+        assert_eq!(calls, [format!("pod:/pods/{KEY}/.deprovision {{}}")]);
+        note(&mut list, KEY, again.unwrap());
+        assert_eq!(list.len(), 1, "still one entry, with the newer error");
+        assert!(list[0].left[0].1.contains("HTTP 503"));
+
+        let (done, _) = run_parts([Err("no"), Ok("{}"), Err("no")], Some(&parts));
+        note(&mut list, KEY, done.unwrap());
+        assert_eq!(list, []);
+    }
+
+    /// The list outlives the page: it is stored as JSON.
+    #[test]
+    fn an_unfinished_deletion_reads_back_as_it_was_stored() {
+        let list = vec![Unfinished {
+            pubkey: KEY.into(),
+            left: vec![(CleanUp::Auth, "HTTP 502".into())],
+        }];
+        let text = serde_json::to_string(&list).unwrap();
+        assert_eq!(
+            text,
+            format!(r#"[{{"pubkey":"{KEY}","left":[["auth","HTTP 502"]]}}]"#)
+        );
+        assert_eq!(
+            serde_json::from_str::<Vec<Unfinished>>(&text).unwrap(),
+            list
+        );
+    }
+
+    #[test]
+    fn a_member_who_is_back_is_recognised_in_any_spelling() {
+        let user: WhitelistUser =
+            serde_json::from_value(serde_json::json!({ "pubkey": KEY, "cohorts": [] })).unwrap();
+        assert!(is_member(std::slice::from_ref(&user), &KEY.to_uppercase()));
+        assert!(!is_member(&[user], &"cd".repeat(32)));
     }
 }

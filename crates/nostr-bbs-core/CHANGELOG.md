@@ -11,6 +11,7 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 - **Behaviour change: `check_approved_entry` refuses a move whose title or description is not what the request asked
   about** (new `ApprovalRefusal::TextChanged`; a `match` on the enum needs the new arm). Requests built by this crate name
   the text in a `card_text` tag (`CARD_TEXT_TAG`, `card_text_digest`); one without it approves no move.
+- New `governance::{CONTRACT_VERSION, CONTRACT_REVISION}`: the governance contract this crate implements.
 
 ## [1.0.0-beta.26] — 2026-12-22
 
