@@ -152,9 +152,10 @@ impl Hit {
         match self {
             Self::Section { name, .. } => name.clone(),
             Self::Topic { title, .. } => ellipsise(title, 80),
-            Self::Message { content, .. } | Self::SemanticMessage { content, .. } => {
-                ellipsise(content, 80)
-            }
+            Self::Message { content, .. } | Self::SemanticMessage { content, .. } => ellipsise(
+                &crate::utils::sealed_attachment::name_sealed_links(content),
+                80,
+            ),
             // Tracked: title()/subtitle() run inside the reactive results
             // closure, so the list re-renders when kind-0 metadata arrives.
             Self::User { nickname, pubkey } => nickname.clone().unwrap_or_else(|| {

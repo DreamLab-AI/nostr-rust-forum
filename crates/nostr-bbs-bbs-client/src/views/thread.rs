@@ -46,6 +46,7 @@ use nostr_bbs_client_core::topics::{
 };
 use nostr_bbs_client_core::utils::lookup::{deadline_for, key_state_memo, zone_is_gated};
 use nostr_bbs_client_core::utils::scroll_anchor;
+use nostr_bbs_client_core::utils::sealed_attachment::{carries_key, name_sealed_links};
 use nostr_bbs_client_core::utils::{format_relative_time, set_timeout_once, shorten_pubkey};
 use nostr_bbs_client_core::zone_crypto::store::{
     restored_envelope_of, try_use_zone_key_store, ZoneWriter,
@@ -109,6 +110,7 @@ fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
 }
 
 fn snippet(content: &str, max: usize) -> String {
+    let content = name_sealed_links(content);
     let line = content
         .lines()
         .map(str::trim)
@@ -1713,7 +1715,11 @@ fn PostCard(
     let author_pk = post.pubkey.clone();
     let is_e2e = has_zk_tag(&post.tags);
     let is_edited = post.edited;
-    let imgs = extract_image_urls(&post.content);
+    // An encrypted attachment (ADR-2052) is named here and opened in the forum;
+    // its link holds the file's key and is never shown or requested.
+    let has_sealed_file = carries_key(&post.content);
+    let shown_text = name_sealed_links(&post.content);
+    let imgs = extract_image_urls(&shown_text);
     // The post in the forum, for images the BBS cannot render: its
     // canonical topic URL, focused on this post.
     let post_forum_href = {
@@ -1967,8 +1973,15 @@ fn PostCard(
                     </div>
                 }.into_any()
             } else {
-                view! { <MarkdownBody content=post.content.clone() /> }.into_any()
+                view! { <MarkdownBody content=shown_text.clone() /> }.into_any()
             }}
+
+            {has_sealed_file.then(|| view! {
+                <p class="tui-muted">
+                    "Encrypted attachment. "
+                    <a href=post_forum_href.clone() target="_blank" rel="noopener">"Open it in the forum"</a>
+                </p>
+            })}
 
             {(!imgs.is_empty()).then(|| view! {
                 <div class="tui-stack">

@@ -1583,7 +1583,10 @@ fn author_display(pubkey: &str) -> String {
 
 /// Trim a post body to a short single-line preview for the notification list.
 fn post_preview(content: &str) -> String {
-    let cleaned: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = crate::utils::sealed_attachment::name_sealed_links(content)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     const MAX: usize = 80;
     if cleaned.chars().count() > MAX {
         let truncated: String = cleaned.chars().take(MAX).collect();

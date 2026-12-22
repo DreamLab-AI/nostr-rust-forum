@@ -35,6 +35,7 @@ pub(crate) fn QuotedMessage(
         .to_string();
 
     // Truncate content
+    let reply_to_content = crate::utils::sealed_attachment::name_sealed_links(&reply_to_content);
     let truncated = if reply_to_content.len() > 100 {
         let mut s = reply_to_content.chars().take(100).collect::<String>();
         s.push_str("...");
