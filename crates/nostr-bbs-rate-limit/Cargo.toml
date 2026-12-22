@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Shared application-layer rate limiting via Cloudflare KV (nostr-bbs)"
+readme = "README.md"
+homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
+documentation = "https://docs.rs/nostr-bbs-rate-limit"
 keywords = ["nostr", "bbs", "rate-limit", "cloudflare-workers"]
 categories = ["web-programming"]
 

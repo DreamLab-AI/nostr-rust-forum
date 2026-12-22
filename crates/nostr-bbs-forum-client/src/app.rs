@@ -404,7 +404,7 @@ pub fn App() -> impl IntoView {
         let auth = use_auth();
         let is_pwa = web_sys::window()
             .and_then(|w| w.location().search().ok())
-            .map(|q| nostr_bbs_core::is_pwa_boot(&q))
+            .map(|q| nostr_bbs_client_core::boot_profile::is_pwa_boot(&q))
             .unwrap_or(false);
         if is_pwa {
             if let Some(w) = web_sys::window() {

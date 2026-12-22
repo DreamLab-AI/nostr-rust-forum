@@ -3,7 +3,7 @@
 //!
 //! A kind-5 deletion names what it deletes by `e` (an event id) and by `a` (a
 //! NIP-01 coordinate). The relay used to read the same `a` value two ways: the
-//! governance protection (KF-44) parsed its kind as an integer, the deleter as
+//! governance protection parsed its kind as an integer, the deleter as
 //! a decimal number, so `31403.0` or `3.1403e4` passed the protection and was
 //! then deleted as kind 31403. A client folding the stored
 //! kind-5 reads it a third way. The fix is one parser, strict enough that no
