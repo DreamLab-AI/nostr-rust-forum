@@ -755,6 +755,29 @@ pub fn kanban_namespace_refusal(event: &NostrEvent) -> Option<&'static str> {
     }
 }
 
+/// Tag of an approval request: `["card_text", "<hex>"]`, the
+/// [`card_text_digest`] of the card it asks about. An approval admits a move of
+/// that text only.
+pub const CARD_TEXT_TAG: &str = "card_text";
+
+/// SHA-256, in lower-case hex, of the JSON array `[title, description]`.
+pub fn card_text_digest(title: &str, description: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let text = serde_json::json!([title, description]).to_string();
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// Whether `card` has the text `request` asked about ([`CARD_TEXT_TAG`]); a
+/// request that does not say covers none.
+///
+/// This is the one place an approval is bound to what was approved: a request
+/// that names the card version it was made from is to be held to that version
+/// here too.
+fn request_covers_text(request: &NostrEvent, card: &KanbanCard) -> bool {
+    tag_value(request, CARD_TEXT_TAG)
+        == Some(card_text_digest(&card.title, &card.description).as_str())
+}
+
 fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>> {
     let mut tags = vec![
         vec![
@@ -766,6 +789,10 @@ fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>
         vec!["board".to_string(), card.board.clone()],
         vec!["card_d".to_string(), card.d_tag.clone()],
         vec!["target_col".to_string(), target_col.to_string()],
+        vec![
+            CARD_TEXT_TAG.to_string(),
+            card_text_digest(&card.title, &card.description),
+        ],
     ];
     if let Some(z) = &card.zone {
         tags.push(vec![crate::calendar::ZONE_TAG.to_string(), z.clone()]);
@@ -1099,6 +1126,9 @@ pub enum ApprovalRefusal {
     /// Deleting this version would make an approval-column version of the card
     /// the current one without an approval.
     DeletionEntry,
+    /// The card's title or description is not what the request asked about, or
+    /// the request does not say ([`CARD_TEXT_TAG`]).
+    TextChanged,
 }
 
 impl ApprovalRefusal {
@@ -1117,6 +1147,7 @@ impl ApprovalRefusal {
             Self::Stale => "kanban_approval_stale",
             Self::Expired => "kanban_approval_expired",
             Self::DeletionEntry => "kanban_approval_deletion_entry",
+            Self::TextChanged => "kanban_approval_text_changed",
         }
     }
 }
@@ -1131,6 +1162,7 @@ impl ApprovalRefusal {
 /// [`RequestMissing`](ApprovalRefusal::RequestMissing),
 /// [`CardMismatch`](ApprovalRefusal::CardMismatch),
 /// [`ColumnMismatch`](ApprovalRefusal::ColumnMismatch) (request target),
+/// [`TextChanged`](ApprovalRefusal::TextChanged),
 /// [`Undecided`](ApprovalRefusal::Undecided),
 /// [`SelfReview`](ApprovalRefusal::SelfReview),
 /// [`Denied`](ApprovalRefusal::Denied),
@@ -1171,6 +1203,9 @@ pub fn check_approved_entry(f: &ApprovalFacts<'_>) -> Result<ApprovedEntry, Appr
     }
     if tag_value(request, "target_col") != Some(f.incoming.column.as_str()) {
         return Err(ApprovalRefusal::ColumnMismatch);
+    }
+    if !request_covers_text(request, f.incoming) {
+        return Err(ApprovalRefusal::TextChanged);
     }
     let Some(decision) = f.decision.as_ref() else {
         return Err(ApprovalRefusal::Undecided);
@@ -1622,6 +1657,12 @@ mod tests {
             assert!(request.tags.iter().any(|t| t[0] == "d" && !t[1].is_empty()));
             assert_eq!(read_zone_tag(&request), Some("family"));
 
+            // It names the card's text, and covers no other.
+            assert!(request_covers_text(&request, &card));
+            let mut other = card.clone();
+            other.description.push('.');
+            assert!(!request_covers_text(&request, &other));
+
             // A non-kanban 31402 is not matched.
             let mut plain = request.clone();
             plain.tags.retain(|t| t[0] != "k");
@@ -2064,6 +2105,7 @@ mod tests {
             vec!["target_col".to_string(), target.to_string()],
             // Deliberately the requester's own coordinate, not the board's.
             vec!["a".to_string(), "30302:cc:card1".to_string()],
+            vec![CARD_TEXT_TAG.to_string(), card_text_digest("T", "")],
         ];
         if k {
             tags.push(vec!["k".to_string(), "30302".to_string()]);
@@ -2163,6 +2205,54 @@ mod tests {
         assert!(!open.holds(&card));
         card.zone = None;
         assert!(open.holds(&card));
+    }
+
+    #[test]
+    fn gate_a_move_with_other_text_than_was_approved_is_refused() {
+        for change in [
+            (|c: &mut KanbanCard| c.title = "Other".into()) as fn(&mut KanbanCard),
+            |c| c.description = "Other".into(),
+        ] {
+            let mut h = honest();
+            change(&mut h.incoming);
+            assert_eq!(
+                check_approved_entry(&facts(&h, decision(true, "ee"))),
+                Err(ApprovalRefusal::TextChanged)
+            );
+            // Also when the pending version was changed first.
+            change(&mut h.prior);
+            assert_eq!(
+                check_approved_entry(&facts(&h, decision(true, "ee"))),
+                Err(ApprovalRefusal::TextChanged)
+            );
+        }
+        // Who is assigned, when it is due and its rank may change meanwhile.
+        let mut h = honest();
+        h.incoming.assignees = vec!["ee".into()];
+        h.incoming.due = Some(9);
+        h.incoming.rank = 7;
+        assert!(check_approved_entry(&facts(&h, decision(true, "ee"))).is_ok());
+    }
+
+    #[test]
+    fn gate_a_request_that_names_no_text_approves_none() {
+        let mut h = honest();
+        h.request.tags.retain(|t| t[0] != CARD_TEXT_TAG);
+        assert_eq!(
+            check_approved_entry(&facts(&h, decision(true, "ee"))),
+            Err(ApprovalRefusal::TextChanged)
+        );
+    }
+
+    #[test]
+    fn card_text_digest_keeps_title_and_description_apart() {
+        assert_ne!(card_text_digest("ab", "c"), card_text_digest("a", "bc"));
+        assert_ne!(card_text_digest("a\",\"b", ""), card_text_digest("a", "b"));
+        // sha256 of ["T",""], from another implementation.
+        assert_eq!(
+            card_text_digest("T", ""),
+            "9f01e14ca301b5d76c10ada7cfa04ac53707eb6734735a2b638d4ce83f412895"
+        );
     }
 
     #[test]
