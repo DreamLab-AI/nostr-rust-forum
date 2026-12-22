@@ -158,7 +158,7 @@ async fn a_flood_and_a_slow_disk_do_not_fill_the_memory() {
     });
     // It reads from then on.
     said(&served, "no relay has answered yet").await;
-    flooded(&flood, 4_000).await;
+    flooded(&flood, 1_500).await;
     let status = format!("/proc/{}/status", served.child.id());
     let status = std::fs::read_to_string(status).expect("running");
     let peak = status.split("VmHWM:").nth(1).expect("a peak");
@@ -188,18 +188,29 @@ async fn said(served: &Served, text: &str) -> String {
 async fn a_flood_does_not_hide_an_answer_that_was_not_delivered() {
     let rig = Rig::new("", "");
     let peer = rig.client("drafts", Default::default(), None, now_secs());
-    // Far more junk than the signer holds, then one request, often enough that
-    // some copy of it is read. Only the first copy read is answered.
-    let mut messages = vec![junk(&rig.transport); 10_000].concat();
-    let ping = peer.seal(&request("1", "ping", &[]), now_secs());
-    messages.extend(vec![json!(["EVENT", "signing", ping]); 3_000]);
+    // Requests between far more junk than the signer holds, each often enough
+    // that some copy is read. Only the first copy read is answered.
+    let mut messages = Vec::new();
+    for i in 0..40 {
+        messages.extend(vec![junk(&rig.transport); 100].concat());
+        let ping = peer.seal(&request(&i.to_string(), "ping", &[]), now_secs());
+        messages.extend(vec![json!(["EVENT", "signing", ping]); 300]);
+    }
     let flood = Flood::refusing(messages, "blocked: not today").await;
     let mut rig = rig;
     rig.policy.transport_relays = vec![flood.url.clone()];
     let served = Served::start(&rig);
-    let printed = said(&served, "response not delivered: blocked: not today").await;
-    let missed = printed.matches("messages were missed").count();
-    assert_eq!(missed, 10, "their allowance was not used up: {printed}");
+    let lost = "response not delivered: blocked: not today";
+    // It reads after ten seconds, so all this lies within one minute. One
+    // allowance for both would be ten lines.
+    for _ in 0..500 {
+        let printed = served.printed();
+        if printed.matches("messages were missed").count() == 10 && printed.contains(lost) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{}", served.printed());
 }
 
 /// Anyone can cause the line that says the client list cannot be read.

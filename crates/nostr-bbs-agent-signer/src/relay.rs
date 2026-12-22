@@ -44,8 +44,8 @@ const MAX_FRAME_BYTES: usize = 512 * 1024;
 /// [`MAX_HELD_BYTES`] this bounds what one relay can make the program hold to
 /// 34 MiB; the unit's `MemoryMax` counts on it.
 const INBOX: usize = 256;
-/// Memory one held message may take: the longest that is read, and room for its
-/// ids and address. A longer one would be refused later anyway.
+/// Memory one held message may take: the longest content that is read, and room
+/// for its ids and tags. A client's message has one tag, its address.
 const MAX_HELD_BYTES: usize = MAX_MESSAGE_BYTES + 8 * 1024;
 const OUTBOX: usize = 256;
 const SUBSCRIPTION: &str = "signing";
