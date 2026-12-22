@@ -141,3 +141,29 @@ fn the_key_check_is_offered_with_a_button_that_starts_it() {
     assert!(button.contains("keys.shown.get().map(|s| s.button)"));
     assert!(!button.contains(" disabled="), "it would drop the focus");
 }
+
+#[test]
+fn held_messages_are_offered_with_a_button_and_a_switch() {
+    let view = code(include_str!("components/open_messages.rs"));
+    let view = view.split_once("fn OpenMessages()").unwrap().1;
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| mail.open()"));
+    assert!(button.contains("button.get().map(|b| b.label)"));
+    let switch = between(view, "<label", "</label>");
+    assert!(switch.contains("prop:checked=move || mail.shown.get().is_some_and(|s| s.auto)"));
+    assert!(switch.contains("on:change=move |ev| mail.set_auto(event_target_checked(&ev))"));
+    assert!(switch.contains("AUTO_LABEL"));
+    for page in [
+        include_str!("pages/dm_list.rs"),
+        include_str!("pages/dm_chat.rs"),
+        include_str!("components/poker_coach.rs"),
+    ] {
+        assert!(code(page).contains("open_messages::OpenMessages />"));
+    }
+    assert_eq!(
+        code(include_str!("app.rs"))
+            .matches("<HeldCount />")
+            .count(),
+        2
+    );
+}

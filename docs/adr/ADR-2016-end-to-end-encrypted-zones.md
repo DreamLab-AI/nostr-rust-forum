@@ -313,7 +313,8 @@ page says that a key is missing and offers the check with an estimate of the req
 can be too low, because an epoch ticket (ADR-2028) is opened twice and costs four, and too high, because it can include
 messages opened moments earlier. It opens one message at a time and stops at the first one the extension does not open. The
 automatic re-check for a post at an epoch not held follows the same rule: with an extension it is offered, not run. The
-private-message list is separate: it still opens messages by itself, as before.
+private-message list follows the same rule, with a choice of its own to open new messages as they arrive, off by default.
+The first look at a new message, to see whether it is a grant, is still made without asking.
 
 **When the granter is no longer an admin.** A grant looked at again is checked like a new one, so it is refused unless its
 sender is an admin now. A key stored without an owner whose granter has since lost that role therefore cannot be confirmed: it

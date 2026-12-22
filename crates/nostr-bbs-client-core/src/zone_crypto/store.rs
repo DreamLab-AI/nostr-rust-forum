@@ -2513,7 +2513,7 @@ pub(super) async fn sleep_ms(ms: i32) {
 
 /// `fut`'s output, or `None` if `ms` milliseconds pass first. The future is
 /// dropped on timeout; a fetch it started runs on and is ignored.
-pub(super) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
+pub(crate) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let mut timer = std::pin::pin!(sleep_ms(ms));
     std::future::poll_fn(|cx| {

@@ -7,6 +7,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A signing extension is no longer asked to open private messages on every page load**, `nostr-bbs-client-core` (both
+  clients). No relay or schema change; members whose key the page holds see no change.
+  - Messages wait, and the message pages and the coach panel show how many and what opening them may cost. The button opens
+    them one at a time and stops at the first one refused or not answered within a minute (`dm::opening`).
+  - "Open new messages automatically on this device" is off by default and kept per account and device. The first refused or
+    unanswered message turns it off and says why.
+  - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
+  - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
   `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
   - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored

@@ -393,6 +393,11 @@ async fn nip07_nip44_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Resul
     nip07_decrypt_via("nip44", sender_pubkey_hex, ciphertext).await
 }
 
+/// Whether a decrypt error says the extension lacks the namespace asked for.
+fn lacks_namespace(e: &str) -> bool {
+    e.ends_with("not supported by this extension")
+}
+
 /// NIP-04 decrypt via `window.nostr.nip04.decrypt(pubkey, ciphertext)`, falling
 /// back to NIP-44 only if the extension has no `nip04` namespace at all.
 ///
@@ -407,6 +412,9 @@ async fn nip07_nip44_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Resul
 async fn nip07_nip04_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Result<String, String> {
     match nip07_decrypt_via("nip04", sender_pubkey_hex, ciphertext).await {
         Ok(plaintext) => Ok(plaintext),
+        // It has NIP-04 and did not open this: asking a second time would only
+        // be a second prompt.
+        Err(e) if !lacks_namespace(&e) => Err(e),
         Err(nip04_err) => {
             web_sys::console::warn_1(
                 &format!("[nip07] nip04.decrypt unavailable ({nip04_err}); trying nip44").into(),

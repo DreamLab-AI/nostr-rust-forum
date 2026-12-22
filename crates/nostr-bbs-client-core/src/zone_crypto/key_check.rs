@@ -92,6 +92,14 @@ impl<J> KeyCheck<J> {
         next
     }
 
+    /// End a run between two wraps; the rest are offered again. A run that
+    /// stopped by itself stays stopped.
+    pub fn pause(&mut self) {
+        if self.stage == Stage::Running {
+            self.stage = Stage::Offered;
+        }
+    }
+
     /// The wrap last handed out is dealt with.
     pub fn opened(&mut self) {
         self.current = None;

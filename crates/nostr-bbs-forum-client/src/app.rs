@@ -1345,6 +1345,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <A href=base_href("/dm") attr:class=nav_link_class("/dm")>
                                 {dm_icon()}
                                 <span class=NAV_LABEL_CLASS>"DMs"</span>
+                                <HeldCount />
                             </A>
                             <A href=base_href("/events") attr:class=nav_link_class("/events")>
                                 {events_icon()}
@@ -1479,6 +1480,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <A href=base_href("/dm") attr:class=mobile_link_class("/dm") on:click=close_mobile>
                                 {dm_icon()}
                                 "DMs"
+                                <HeldCount />
                             </A>
                             <A href=base_href("/events") attr:class=mobile_link_class("/events") on:click=close_mobile>
                                 {events_icon()}
@@ -1604,6 +1606,28 @@ fn Layout(children: Children) -> impl IntoView {
                 </div>
             </footer>
         </div>
+    }
+}
+
+// -- Messages waiting for an extension ----------------------------------------
+
+/// How many private messages wait for the signing extension to open them.
+#[component]
+fn HeldCount() -> impl IntoView {
+    let held = crate::dm::opening::use_held_count();
+    move || {
+        let n = held.get();
+        (n > 0).then(|| {
+            view! {
+                <span
+                    class="ml-1 bg-amber-500 text-gray-900 text-xs font-bold rounded-full px-1.5"
+                    data-testid="held-messages"
+                    aria-label=format!("{n} to open")
+                >
+                    {n}
+                </span>
+            }
+        })
     }
 }
 
