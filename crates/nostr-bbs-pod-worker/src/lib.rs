@@ -33,6 +33,7 @@ mod payments;
 mod provision;
 mod quota;
 mod remote_storage;
+mod settings;
 mod ticket;
 mod webid;
 mod zone_files;
@@ -314,6 +315,11 @@ fn method_str(m: &Method) -> &'static str {
         Method::Trace => "TRACE",
         _ => "GET",
     }
+}
+
+/// The worker's variables by name, for the code that must run without an `Env`.
+fn worker_vars(env: &Env) -> impl Fn(&str) -> Option<String> + '_ {
+    |name| env.var(name).ok().map(|v| v.to_string())
 }
 
 /// Build CORS headers from the `EXPECTED_ORIGIN` env var.
@@ -1844,10 +1850,7 @@ async fn fetch_inner(
 
     // Pictures from a zone's board never go to the world-readable container.
     // The writes below need `cleared`.
-    let writes = matches!(method, Method::Put | Method::Post | Method::Patch);
-    let cleared = zone_media::clear_write(writes, &resource_path, &url, &|name| {
-        env.var(name).ok().map(|v| v.to_string())
-    });
+    let cleared = zone_media::clear_write(&method, &resource_path, &url, &worker_vars(&env));
     // One line per write that says nothing, so the operator can see when old
     // clients have gone. No key, name or path.
     if !matches!(cleared, Ok((_, zone_media::Purpose::Fine))) {
@@ -3275,13 +3278,7 @@ fn extract_webid_tag_from_header(auth_header: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn load_pay_config(env: &Env) -> payments::PayConfig {
-    let enabled = env
-        .var("PAY_ENABLED")
-        .map(|v| {
-            let s = v.to_string();
-            s == "true" || s == "1"
-        })
-        .unwrap_or(false);
+    let enabled = settings::Setting::Pay.is_on(&worker_vars(env));
     let cost_sats = env
         .var("PAY_COST_SATS")
         .ok()
@@ -3375,8 +3372,7 @@ async fn zone_media_gate(
     } = *input;
     let method_name = method_str(method);
     let access = zone_media::access_for_method(method_name);
-    let policy =
-        zone_media::ZonePolicy::from_vars(&|name| env.var(name).ok().map(|v| v.to_string()));
+    let policy = zone_media::ZonePolicy::from_vars(&worker_vars(env));
     let zones = &policy.zones;
     let static_admin = requester.is_some_and(|pk| {
         zone_media::is_static_admin(
@@ -3423,10 +3419,7 @@ async fn zone_media_gate(
             Ok(r) => r,
             Err(_) => return json_error(env, "Membership authority unavailable", 503).map(Err),
         };
-        let device_keys_enabled = env
-            .var("DEVICE_KEYS_ENABLED")
-            .map(|v| v.to_string().trim() == "true")
-            .unwrap_or(false);
+        let device_keys_enabled = settings::Setting::DeviceKeys.is_on(&worker_vars(env));
         device_owner_row = if device_keys_enabled {
             match device_owner_of(&db, pk).await {
                 Some(owner) => match load_whitelist_row(&db, &owner).await {

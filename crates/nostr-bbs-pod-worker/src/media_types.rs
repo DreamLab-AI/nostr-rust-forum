@@ -196,7 +196,7 @@ pub struct UploadCheck<'a> {
     pub body: &'a [u8],
     /// Request-arrival clock (unix seconds).
     pub arrival_secs: u64,
-    /// `ZONE_MEDIA_VIDEO_EPUB` is not `"off"`.
+    /// `ZONE_MEDIA_VIDEO_EPUB`.
     pub enabled: bool,
     /// Whether the zone takes only encrypted files
     /// (`zone_media::requires_encryption`).
@@ -469,7 +469,19 @@ mod tests {
         assert_eq!(put("sealed", None, None), refused, "an unset gate is on");
         assert_eq!(put("sealed", Some("true"), Some("on")), refused);
         assert_eq!(put("sealed", Some("false"), None), Ok(Upload::Epub));
-        assert_eq!(put("plain", None, Some(" OFF ")), Err(Refusal::Disabled));
+        for on in ["1", "on", "True", "enabled", "no"] {
+            assert_eq!(put("sealed", Some(on), None), refused, "{on}");
+        }
+        for off in ["", "off", "0", " False "] {
+            assert_eq!(put("sealed", Some(off), None), Ok(Upload::Epub), "{off}");
+        }
+        for off in [" OFF ", "false", "0", "", "disabled", "yes"] {
+            assert_eq!(
+                put("plain", None, Some(off)),
+                Err(Refusal::Disabled),
+                "{off}"
+            );
+        }
     }
 
     #[test]

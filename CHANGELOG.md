@@ -23,6 +23,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - In a zone channel or topic the composer takes MP4, WebM and QuickTime video (40 MB, removed after 14 days) and
     EPUB (20 MB, kept), with progress, cancel and retry. A video plays in place through a short-lived ticket; an EPUB
     is only ever a download. The file is hashed 2 MiB at a time and streamed, so it is never in memory whole.
+  - **After deploying the pod worker**, upload a small EPUB on a zone board and check that it still downloads two hours
+    later. An EPUB is due for removal until the worker has confirmed it as stored; if that failed, the hourly sweep would
+    remove every new one.
   - The accepted types, limits, name grammar and content checks are one table, `nostr_bbs_core::attachment`, read by
     the pod worker and the client. The kind is decided by the extension and then by the file's first bytes, never by
     the browser's MIME type, which is often empty for EPUB.
@@ -49,6 +52,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - While it is off, a BBS page loaded before this release still puts pictures from members' boards in public media.
     Once it is on, a page that has not been reloaded can no longer change a profile picture, attach pictures to direct
     messages, or attach pictures in the BBS; reloading restores all three.
+
+- **The pod worker's on/off variables are read strictly, by one parser**, `nostr-bbs-pod-worker`. On is `on`, `true` or
+  `1`; off is `off`, `false`, `0` or empty. A Worker cannot refuse to start, so any other value logs `unclear_setting`
+  with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
+  - `ENCRYPTION_ENABLED`: `on` and `1` turned the rule **off**, as did any misspelling. They are on now, and an unclear
+    value counts as on.
+  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0` and empty left uploads on. They are off now, and an unclear value counts as off.
+  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0` turned the rule on. It is off now; an unclear value still counts as on.
+  - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
+  - No value set in the shipped `wrangler.toml` changes meaning.
 
 - **Removing a stored video, EPUB or encrypted file leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing
   while a delete, the sweep or a failed upload's clean-up was removing the same name could leave the file stored, without

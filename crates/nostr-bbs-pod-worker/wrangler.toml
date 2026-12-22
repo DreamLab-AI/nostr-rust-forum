@@ -35,11 +35,16 @@ database_id = "00000000-0000-0000-0000-000000000000"
 
 [vars]
 EXPECTED_ORIGIN = "https://example.com"
+# The on/off variables below take "on", "true" or "1", and "off", "false", "0" or
+# "". Any other value logs `unclear_setting` and takes the safer reading:
+# ENCRYPTION_ENABLED and MEDIA_PUBLIC_REQUIRE_FOR on; ZONE_MEDIA_VIDEO_EPUB,
+# PAY_ENABLED and DEVICE_KEYS_ENABLED off. DEVICE_KEYS_ENABLED is on only for
+# exactly "true" (ADR-2004).
 PAY_ENABLED = "false"
 PAY_COST_SATS = "1"
 # Video and EPUB attachments in zone containers: "off" refuses new video and
 # EPUB uploads (415 media_type_disabled) without a rebuild; existing files
-# still play and download. Any other value, or unset, is on.
+# still play and download. Unset is on.
 #
 # "off" also stops every encrypted upload, pictures included, because they cannot
 # be told apart. It does not let unencrypted files into an encrypted zone: that

@@ -16,6 +16,10 @@ below is for those pages.
 | `MEDIA_PUBLIC_REQUIRE_FOR` | unset (off): a public upload that does not say what it is for is stored and counted | `"on"` |
 | `ZONE_MEDIA_VIDEO_EPUB` | `"on"` | `"on"` |
 
+On is `on`, `true` or `1`; off is `off`, `false`, `0` or empty. Any other value logs `unclear_setting` and is taken as the
+safer reading: `ENCRYPTION_ENABLED` and `MEDIA_PUBLIC_REQUIRE_FOR` on, `ZONE_MEDIA_VIDEO_EPUB` off. The relay worker takes
+only exactly `"true"` for its `ENCRYPTION_ENABLED`, so write `"true"` in both.
+
 An unset `ENCRYPTION_ENABLED` counts as on. A deployment without encrypted zones needs only step 1 and the last setting.
 
 ## Steps
@@ -42,7 +46,7 @@ in public media.
    removal within the hour and made permanent once it is stored; if that second step failed, the hourly sweep would remove
    every new EPUB. After step 3 do the same with a picture or a book in an encrypted zone.
 2. Upload a short video, play it, and remove it.
-3. In the sweep's log line (`media_sweep`), `r2_failed` and `d1_failed` stay at 0.
+3. The log has no `unclear_setting`. In the sweep's log line (`media_sweep`), `r2_failed` and `d1_failed` stay at 0.
 4. After step 4, an unencrypted picture sent to an encrypted zone gets 415 `encryption_required`.
 
 ## Large files on phones

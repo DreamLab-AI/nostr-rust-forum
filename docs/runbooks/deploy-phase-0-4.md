@@ -69,7 +69,12 @@ actually deploys from.
 5. **Deploy the auth worker.** `RECIPIENT_KEYS_ENABLED="false"` keeps the
    recipient-key routes returning 404. No migration applied.
 6. **Deploy the pod worker** (unchanged by this work; deploy only if its code
-   moved).
+   moved). After every deploy of it, in this plan or any other: upload a small
+   EPUB on a zone board and check that it still downloads **two hours later**.
+   An EPUB is due for removal within the hour until the worker has confirmed it
+   as stored; if that step fails, the hourly sweep removes every new one. Look
+   for `unclear_setting` in its log too: an on/off variable has a value that is
+   neither on nor off.
 7. **Deploy the clients** (forum-client, bbs-client) to GitHub Pages. Do not
    inject `RECIPIENT_KEYS_ENABLED`, `ZONE_GROUPS_ENABLED` or `GRANT_SWEEP_ENABLED`
    into `window.__ENV__`; absent means off.
