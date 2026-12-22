@@ -284,7 +284,7 @@ fn in_page_zone(event: &NostrEvent, zone: &str) -> bool {
 
 /// What an approver is shown beside Approve: the card's own text and the column,
 /// or why the request may not be approved.
-fn approver_view(shown: Result<ShownMove, nostr_bbs_core::ApproveRefusal>) -> AnyView {
+fn approver_view(shown: Result<ShownMove, nostr_bbs_core::CardCheckRefusal>) -> AnyView {
     match shown {
         Ok(shown) => move_view(&shown).into_any(),
         Err(refusal) => view! {

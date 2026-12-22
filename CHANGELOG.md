@@ -35,7 +35,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The retro client sends intents and approval requests through the shared builders: "Agent" asks for the agent's key,
     and a move keeps the card's due date.
 - **An approver is shown the card itself** (KF-80), both clients and `nostr-bbs-core`. The governance pages and the forum
-  board show the card as its board has it and offer Approve only when the request names that text (`card_to_approve`). The
+  board show the card as its board has it and accept Approve only when the request names that text (`card_to_approve`). The
   requester's words are shown apart. However many requests are listed, their cards are loaded over at most three relay
   subscriptions, and one that cannot be loaded says so and can be tried again. Each text is in a box of limited height under
   its own label and length, with invisible and direction characters written out. A kanban request is only approved or

@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use nostr_bbs_core::governance::{broker::DecisionOutcome, extract_tag, KIND_ACTION_REQUEST};
 use nostr_bbs_core::{
     approval_response_tags, card_to_approve, is_kanban_case_d, is_kanban_case_tags, parse_coord,
-    ApproveRefusal, KanbanBoard, KanbanCard, MoveToApprove, NostrEvent, KIND_KANBAN_BOARD,
+    CardCheckRefusal, KanbanBoard, KanbanCard, MoveToApprove, NostrEvent, KIND_KANBAN_BOARD,
     KIND_KANBAN_CARD, MAX_REQUEST_TEXT_CHARS,
 };
 
@@ -43,7 +43,7 @@ pub fn shown_move(
     board: &KanbanBoard,
     versions: &[KanbanCard],
     request: &NostrEvent,
-) -> Result<ShownMove, ApproveRefusal> {
+) -> Result<ShownMove, CardCheckRefusal> {
     let MoveToApprove { card, column } = card_to_approve(board, versions.iter().cloned(), request)?;
     let target = if column.name == column.id {
         column.id
@@ -170,9 +170,8 @@ struct Loader {
 
 /// The boards and cards that listed requests name.
 ///
-/// However many requests are listed, this holds at most three subscriptions:
-/// [`BATCHES_AT_ONCE`] for what is stored, each closed when answered, and one for
-/// changes.
+/// However many requests are listed, this holds at most three subscriptions: two
+/// for what is stored, each closed when answered, and one for changes.
 #[derive(Clone, Copy)]
 pub struct KanbanCases {
     boards: RwSignal<Vec<KanbanBoard>>,
@@ -517,7 +516,7 @@ fn case_card(
     load: Load,
 ) -> CaseCard {
     let Some((named, _)) = case_key(entry) else {
-        return CaseCard::Refused(ApproveRefusal::NotForThisBoard.message());
+        return CaseCard::Refused(CardCheckRefusal::NotForThisBoard.message());
     };
     match load {
         Load::Waiting => return CaseCard::Loading,
@@ -526,7 +525,7 @@ fn case_card(
     }
     let shown = match boards.iter().find(|b| b.coord() == named) {
         Some(board) => shown_move(board, versions, &request_event(entry)),
-        None => Err(ApproveRefusal::CardNotShown),
+        None => Err(CardCheckRefusal::CardNotShown),
     };
     match shown {
         Ok(shown) => CaseCard::Shown(shown),
@@ -637,21 +636,21 @@ mod tests {
         let answer = |e: &ActionEntry, boards: &[KanbanBoard]| {
             case_card(e, boards, &versions, Load::Answered)
         };
-        let refused = |r: ApproveRefusal| CaseCard::Refused(r.message());
+        let refused = |r: CardCheckRefusal| CaseCard::Refused(r.message());
         let other = asking_for("Real", "other text", "done");
         assert_eq!(
             answer(&other, &[board()]),
-            refused(ApproveRefusal::TextDiffers)
+            refused(CardCheckRefusal::TextDiffers)
         );
         // A request made before it named the text.
         let mut old = asking_for("Real", "text", "done");
         old.tags.retain(|t| t[0] != "card_text");
         assert_eq!(
             answer(&old, &[board()]),
-            refused(ApproveRefusal::TextNotNamed)
+            refused(CardCheckRefusal::TextNotNamed)
         );
         let good = asking_for("Real", "text", "done");
-        assert_eq!(answer(&good, &[]), refused(ApproveRefusal::CardNotShown));
+        assert_eq!(answer(&good, &[]), refused(CardCheckRefusal::CardNotShown));
         assert_eq!(case_card(&good, &[], &[], Load::Waiting), CaseCard::Loading);
         // The retro client's earlier form names no card.
         let mut earlier = entry(&[&["a", BOARD]]);
@@ -659,7 +658,7 @@ mod tests {
         assert!(is_kanban_case(&earlier));
         assert_eq!(
             answer(&earlier, &[board()]),
-            refused(ApproveRefusal::NotForThisBoard)
+            refused(CardCheckRefusal::NotForThisBoard)
         );
     }
 
@@ -920,7 +919,7 @@ mod tests {
             let left = relay.test_subscriptions();
             assert_eq!(left.len(), 1);
             relay.test_deliver(&left[0].0, card_event("card3", "later", 2, "Changed"));
-            let differs = CaseCard::Refused(ApproveRefusal::TextDiffers.message());
+            let differs = CaseCard::Refused(CardCheckRefusal::TextDiffers.message());
             assert_eq!(cases.card(&asked[3]), differs);
             assert!(matches!(cases.card(&asked[4]), CaseCard::Shown(_)));
             // Nothing is asked for twice.
@@ -947,8 +946,11 @@ mod tests {
                     for (sub, _) in relay.test_subscriptions() {
                         refuse(relay, &sub);
                     }
-                    while let Some((sub, _)) = batches(relay).pop() {
-                        refuse(relay, &sub);
+                    // One round for each batch that waited.
+                    for _ in 0..3 {
+                        for (sub, _) in batches(relay) {
+                            refuse(relay, &sub);
+                        }
                     }
                     assert!(relay.test_subscriptions().is_empty());
                 }
@@ -962,14 +964,14 @@ mod tests {
                 cases.retry(relay);
                 assert_eq!(relay.test_subscriptions().len(), BATCHES_AT_ONCE + 1);
                 assert_eq!(cases.card(&asked[0]), CaseCard::Loading);
-                let mut open = batches(relay);
-                while let Some((sub, cards)) = open.pop() {
-                    relay.test_deliver(&sub, board_event());
-                    for d in cards {
-                        relay.test_deliver(&sub, card_event(&d, &d, 1, "Real"));
+                for _ in 0..3 {
+                    for (sub, cards) in batches(relay) {
+                        relay.test_deliver(&sub, board_event());
+                        for d in cards {
+                            relay.test_deliver(&sub, card_event(&d, &d, 1, "Real"));
+                        }
+                        relay.test_receipt(&sub, true);
                     }
-                    relay.test_receipt(&sub, true);
-                    open = batches(relay);
                 }
                 for e in &asked {
                     assert!(matches!(cases.card(e), CaseCard::Shown(_)));
@@ -993,7 +995,7 @@ mod tests {
             cases.retry(relay);
             let (sub, _) = batches(relay).pop().unwrap();
             relay.test_receipt(&sub, true);
-            let missing = CaseCard::Refused(ApproveRefusal::CardNotShown.message());
+            let missing = CaseCard::Refused(CardCheckRefusal::CardNotShown.message());
             assert_eq!(cases.card(&asked[0]), missing);
         });
     }

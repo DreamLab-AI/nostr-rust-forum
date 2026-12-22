@@ -114,9 +114,9 @@ pub use kanban::{
     is_kanban_case_d, is_kanban_case_tags, is_kanban_kind, is_refused_request_char,
     kanban_namespace_refusal, kanban_request_predates_namespace, parse_approval_decision,
     parse_coord, quoted_request_text, ApprovalDecision, ApprovalFacts, ApprovalRefusal,
-    ApproveRefusal, ApprovedEntry, BoardColumn, CardInput, DecisionFacts, KanbanBoard, KanbanCard,
-    KanbanError, MoveToApprove, PendingMoveState, APPROVAL_COL_TAG, CARD_TEXT_TAG, COL_TAG,
-    DUE_TAG, FUTURE_SKEW_SECS, KANBAN_APPROVAL_D_PREFIX, KANBAN_NAMESPACE_RESERVED,
+    ApprovedEntry, BoardColumn, CardCheckRefusal, CardInput, DecisionFacts, KanbanBoard,
+    KanbanCard, KanbanError, MoveToApprove, PendingMoveState, APPROVAL_COL_TAG, CARD_TEXT_TAG,
+    COL_TAG, DUE_TAG, FUTURE_SKEW_SECS, KANBAN_APPROVAL_D_PREFIX, KANBAN_NAMESPACE_RESERVED,
     KANBAN_REQUEST_OUTSIDE_NAMESPACE, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
     MAX_REQUEST_TEXT_CHARS, PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
 };

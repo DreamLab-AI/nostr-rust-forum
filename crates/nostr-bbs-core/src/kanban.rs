@@ -903,18 +903,32 @@ pub fn is_refused_request_char(c: char) -> bool {
 
 /// Whether `text` holds a character that shows: one that is not Unicode white
 /// space ([`char::is_whitespace`]), not refused ([`is_refused_request_char`]) and
-/// not one of the invisible characters allowed beside others (U+200C, U+200D,
-/// U+FE00-U+FE0F, U+180B-U+180F).
+/// not one of the characters allowed beside others that show nothing alone:
+///
+/// - the joiners and variation selectors U+200C, U+200D, U+FE00-U+FE0F and
+///   U+180B-U+180F
+/// - U+FFFC: object replacement, a place holder
+/// - U+13430-U+1343F, U+13441-U+13442: hieroglyph format controls and blanks
+/// - U+16FE4: the Khitan filler
+/// - U+1D159: the null note head
 ///
 /// A combining mark alone counts as visible: it is drawn, on its own or on what
-/// stands before it.
+/// stands before it. So do private-use and unassigned characters: a font draws its
+/// own sign or a box for them.
 pub fn has_visible_text(text: &str) -> bool {
     text.chars().any(|c| {
         !(c.is_whitespace()
             || is_refused_request_char(c)
             || matches!(
                 c,
-                '\u{200c}'..='\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{180b}'..='\u{180f}'
+                '\u{200c}'..='\u{200d}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{fffc}'
+                    | '\u{13430}'..='\u{1343f}'
+                    | '\u{13441}'..='\u{13442}'
+                    | '\u{16fe4}'
+                    | '\u{1d159}'
             ))
     })
 }
@@ -1323,8 +1337,12 @@ impl ApprovalRefusal {
 }
 
 /// Why an approver's client must not sign an approval ([`card_to_approve`]).
+///
+/// The enum is `#[non_exhaustive]`: a `match` outside this crate needs a wildcard
+/// arm. [`CardCheckRefusal::message`] has the text for every variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApproveRefusal {
+#[non_exhaustive]
+pub enum CardCheckRefusal {
     /// The event is not a kanban approval request about this board, in its zone.
     NotForThisBoard,
     /// The request carries this tag more than once, or with no value, so it can
@@ -1344,7 +1362,7 @@ pub enum ApproveRefusal {
     TextDiffers,
 }
 
-impl ApproveRefusal {
+impl CardCheckRefusal {
     /// What to tell the approver.
     pub fn message(&self) -> &'static str {
         match self {
@@ -1398,7 +1416,7 @@ const APPROVAL_TAGS: [&str; 9] = [
 fn only_value<'a>(
     request: &'a NostrEvent,
     name: &'static str,
-) -> Result<Option<&'a str>, ApproveRefusal> {
+) -> Result<Option<&'a str>, CardCheckRefusal> {
     let mut named = request
         .tags
         .iter()
@@ -1408,7 +1426,7 @@ fn only_value<'a>(
     };
     match tag.get(1) {
         Some(value) if !value.is_empty() && named.next().is_none() => Ok(Some(value)),
-        _ => Err(ApproveRefusal::UnclearTag(name)),
+        _ => Err(CardCheckRefusal::UnclearTag(name)),
     }
 }
 
@@ -1449,40 +1467,40 @@ fn claims_other_case(request: &NostrEvent, card_d: Option<&str>) -> bool {
 ///
 /// # Errors
 ///
-/// The first reason not to approve, as [`ApproveRefusal`] lists them.
+/// The first reason not to approve, as [`CardCheckRefusal`] lists them.
 pub fn card_to_approve<I: IntoIterator<Item = KanbanCard>>(
     board: &KanbanBoard,
     versions: I,
     request: &NostrEvent,
-) -> Result<MoveToApprove, ApproveRefusal> {
+) -> Result<MoveToApprove, CardCheckRefusal> {
     if !is_kanban_approval_request(request) {
-        return Err(ApproveRefusal::NotForThisBoard);
+        return Err(CardCheckRefusal::NotForThisBoard);
     }
     for name in APPROVAL_TAGS {
         only_value(request, name)?;
     }
     for name in ["d", "a", "board", "card_d", "target_col"] {
-        only_value(request, name)?.ok_or(ApproveRefusal::MissingTag(name))?;
+        only_value(request, name)?.ok_or(CardCheckRefusal::MissingTag(name))?;
     }
     let card_d = only_value(request, "card_d")?;
     if claims_other_case(request, card_d) {
-        return Err(ApproveRefusal::OtherCase);
+        return Err(CardCheckRefusal::OtherCase);
     }
     if only_value(request, "board")? != Some(board.coord().as_str())
         || only_value(request, crate::calendar::ZONE_TAG)?
             .is_some_and(|zone| Some(zone) != board.zone.as_deref())
     {
-        return Err(ApproveRefusal::NotForThisBoard);
+        return Err(CardCheckRefusal::NotForThisBoard);
     }
     let card = fold_board_cards(board, versions)
         .into_iter()
         .find(|c| !c.deleted && card_d == Some(c.d_tag.as_str()))
-        .ok_or(ApproveRefusal::CardNotShown)?;
+        .ok_or(CardCheckRefusal::CardNotShown)?;
     if only_value(request, CARD_TEXT_TAG)?.is_none() {
-        return Err(ApproveRefusal::TextNotNamed);
+        return Err(CardCheckRefusal::TextNotNamed);
     }
     if !request_covers_text(request, &card) {
-        return Err(ApproveRefusal::TextDiffers);
+        return Err(CardCheckRefusal::TextDiffers);
     }
     let target = only_value(request, "target_col")?;
     let mut columns = board
@@ -1494,7 +1512,7 @@ pub fn card_to_approve<I: IntoIterator<Item = KanbanCard>>(
             card,
             column: column.clone(),
         }),
-        _ => Err(ApproveRefusal::ColumnNotShown),
+        _ => Err(CardCheckRefusal::ColumnNotShown),
     }
 }
 
@@ -2647,7 +2665,16 @@ mod tests {
             0x1d173..=0x1d17a,
             0xe0000..=0xe0fff,
         ];
-        let unseen_but_allowed = [0x200c..=0x200d, 0xfe00..=0xfe0f, 0x180b..=0x180f];
+        let unseen_but_allowed = [
+            0x200c..=0x200d,
+            0xfe00..=0xfe0f,
+            0x180b..=0x180f,
+            0xfffc..=0xfffc,
+            0x13430..=0x1343f,
+            0x13441..=0x13442,
+            0x16fe4..=0x16fe4,
+            0x1d159..=0x1d159,
+        ];
         for c in '\0'..=char::MAX {
             let within = |ranges: &[std::ops::RangeInclusive<u32>]| {
                 ranges.iter().any(|r| r.contains(&u32::from(c)))
@@ -2673,6 +2700,11 @@ mod tests {
             "\u{a0}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000}",
             "\u{200d}\u{200c}",
             " \u{fe0f}\u{180b}\u{180f} ",
+            "\u{fffc}",
+            "\u{13430}\u{1343f}",
+            "\u{13441}\u{13442}",
+            "\u{16fe4}",
+            "\u{1d159}",
         ] {
             assert!(
                 matches!(quoted_request_text(blank), Err(KanbanError::NoVisibleText)),
@@ -2682,9 +2714,18 @@ mod tests {
                 assert!(request_for(title, column, "").is_err(), "{blank:?}");
             }
         }
-        // Heart with its emoji selector, a wide space between letters, and a
-        // combining mark alone.
-        for shown in ["\u{2764}\u{fe0f}", "a\u{3000}b", "\u{301}"] {
+        // Heart with its emoji selector, a wide space between letters, a combining
+        // mark alone, the neighbours of blank signs, and a private-use sign.
+        for shown in [
+            "\u{2764}\u{fe0f}",
+            "a\u{3000}b",
+            "\u{301}",
+            "\u{1342f}",
+            "\u{13443}",
+            "\u{1d158}",
+            "\u{1d15a}",
+            "\u{e000}",
+        ] {
             assert!(quoted_request_text(shown).is_ok(), "{shown:?}");
         }
         // The flag of Scotland: the message names the character, not the text.
@@ -2735,7 +2776,7 @@ mod tests {
             let mut edited = edited.clone();
             change(&mut edited);
             let both = [edited.clone(), asked.clone()];
-            assert_eq!(sign(&both, &request), Err(ApproveRefusal::TextDiffers));
+            assert_eq!(sign(&both, &request), Err(CardCheckRefusal::TextDiffers));
             edited.zone = None;
             let both = [edited, asked.clone()];
             assert_eq!(sign(&both, &request), Ok(asked.clone()));
@@ -2743,19 +2784,19 @@ mod tests {
 
         edited.deleted = true;
         for shown in [vec![], vec![asked.clone(), edited]] {
-            assert_eq!(sign(&shown, &request), Err(ApproveRefusal::CardNotShown));
+            assert_eq!(sign(&shown, &request), Err(CardCheckRefusal::CardNotShown));
         }
         let other_card = ask(BOARD_COORD, "card2", true);
         assert_eq!(
             sign(std::slice::from_ref(&asked), &other_card),
-            Err(ApproveRefusal::CardNotShown)
+            Err(CardCheckRefusal::CardNotShown)
         );
 
         let mut unnamed = request.clone();
         unnamed.tags.retain(|t| t[0] != CARD_TEXT_TAG);
         assert_eq!(
             sign(std::slice::from_ref(&asked), &unnamed),
-            Err(ApproveRefusal::TextNotNamed)
+            Err(CardCheckRefusal::TextNotNamed)
         );
         for other in [
             ask("30301:aa:other-board", "card1", true),
@@ -2763,7 +2804,7 @@ mod tests {
         ] {
             assert_eq!(
                 sign(std::slice::from_ref(&asked), &other),
-                Err(ApproveRefusal::NotForThisBoard)
+                Err(CardCheckRefusal::NotForThisBoard)
             );
         }
 
@@ -2779,7 +2820,7 @@ mod tests {
                     let at = if first { 0 } else { asks.tags.len() };
                     asks.tags.insert(at, extra);
                     let refusal = sign(std::slice::from_ref(&asked), &asks);
-                    assert_eq!(refusal, Err(ApproveRefusal::UnclearTag(name)));
+                    assert_eq!(refusal, Err(CardCheckRefusal::UnclearTag(name)));
                 }
             }
         }
@@ -2795,8 +2836,8 @@ mod tests {
                 let refusal = sign(std::slice::from_ref(&asked), &asks);
                 // Without a readable `k` it is no kanban request at all.
                 let expected = match name {
-                    "k" => ApproveRefusal::NotForThisBoard,
-                    _ => ApproveRefusal::UnclearTag(name),
+                    "k" => CardCheckRefusal::NotForThisBoard,
+                    _ => CardCheckRefusal::UnclearTag(name),
                 };
                 assert_eq!(refusal, Err(expected), "{name}");
             }
@@ -2821,7 +2862,7 @@ mod tests {
         ] {
             assert_eq!(
                 changed(name, value),
-                Err(ApproveRefusal::OtherCase),
+                Err(CardCheckRefusal::OtherCase),
                 "{name} {value}"
             );
         }
@@ -2834,17 +2875,17 @@ mod tests {
         }
         assert_eq!(
             changed("zone", "other"),
-            Err(ApproveRefusal::NotForThisBoard)
+            Err(CardCheckRefusal::NotForThisBoard)
         );
         assert_eq!(
             changed("target_col", "gone"),
-            Err(ApproveRefusal::ColumnNotShown)
+            Err(CardCheckRefusal::ColumnNotShown)
         );
         let mut twice = board.clone();
         twice.columns.push(column("done", "To do"));
         assert_eq!(
             card_to_approve(&twice, vec![asked.clone()], &request),
-            Err(ApproveRefusal::ColumnNotShown)
+            Err(CardCheckRefusal::ColumnNotShown)
         );
     }
 
@@ -2896,18 +2937,18 @@ mod tests {
         for (board, own) in [(None, "family"), (Some("family"), "other")] {
             assert_eq!(
                 answer(board, &request(Some(own))),
-                Err(ApproveRefusal::NotForThisBoard)
+                Err(CardCheckRefusal::NotForThisBoard)
             );
         }
 
         for (name, refusal) in [
-            ("d", ApproveRefusal::MissingTag("d")),
-            ("k", ApproveRefusal::NotForThisBoard),
-            ("a", ApproveRefusal::MissingTag("a")),
-            ("board", ApproveRefusal::MissingTag("board")),
-            ("card_d", ApproveRefusal::MissingTag("card_d")),
-            ("target_col", ApproveRefusal::MissingTag("target_col")),
-            (CARD_TEXT_TAG, ApproveRefusal::TextNotNamed),
+            ("d", CardCheckRefusal::MissingTag("d")),
+            ("k", CardCheckRefusal::NotForThisBoard),
+            ("a", CardCheckRefusal::MissingTag("a")),
+            ("board", CardCheckRefusal::MissingTag("board")),
+            ("card_d", CardCheckRefusal::MissingTag("card_d")),
+            ("target_col", CardCheckRefusal::MissingTag("target_col")),
+            (CARD_TEXT_TAG, CardCheckRefusal::TextNotNamed),
         ] {
             let mut asks = request(None);
             asks.tags.retain(|t| t[0] != name);

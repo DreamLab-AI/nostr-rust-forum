@@ -11,18 +11,18 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 - **Behaviour change: `check_approved_entry` refuses a move whose title or description is not what the request asked
   about** (new `ApprovalRefusal::TextChanged`; a `match` on the enum needs the new arm). Requests built by this crate name
   the text in a `card_text` tag (`CARD_TEXT_TAG`, `card_text_digest`); one without it approves no move.
-- New `card_to_approve` and `ApproveRefusal`: the card an approval request is about, as its board shows it, if an approver
+- New `card_to_approve` and `CardCheckRefusal`: the card an approval request is about, as its board shows it, if an approver
   may sign for it. A client calls it before signing an approval and shows the card and column it returns (`MoveToApprove`).
-  It refuses a request that says something twice, blank or not at all, that also claims another case or panel, or that names a
-  column the board does not have.
+  It refuses a request that says something twice, blank or not at all, that also claims another case or panel, or that names
+  a column the board does not have. `CardCheckRefusal` is `#[non_exhaustive]`: a `match` on it needs a wildcard arm.
 - New `is_kanban_case_tags`: whether a request or decision is about a kanban card, by its tags.
 - New `event::MAX_SUBSCRIPTIONS_PER_CONNECTION`: the relay's limit, for the relay and for clients.
 - **Behaviour change: `create_card_approval_request_signer` refuses a title, card id or column** over 200 characters
   (`MAX_REQUEST_TEXT_CHARS`, `KanbanError::TextTooLong`), with no visible character (`has_visible_text`,
   `KanbanError::NoVisibleText`), or holding a control, separator, text-direction or invisible character
-  (`is_refused_request_char` lists them, `KanbanError::UnsafeText` names the one found). The list includes tag characters, so
-  the flags of England, Scotland and Wales are refused. Title and column are written as JSON strings
-  (`quoted_request_text`).
+  (`is_refused_request_char` lists them, `KanbanError::UnsafeText` names the one found). The list includes tag characters,
+  so the flags of England, Scotland and Wales are refused. Title and column are written as JSON strings
+  (`quoted_request_text`). `KanbanError` gains these three variants; it was already `#[non_exhaustive]`.
 - New `is_kanban_case_d`: whether a case id is a kanban request's, in the namespace or in the retro client's earlier form.
 - New `approval_response_tags`: the tags of a decision on a kanban request, for a client that signs its own.
 - New `governance::{CONTRACT_VERSION, CONTRACT_REVISION}`: the governance contract this crate implements.
