@@ -498,10 +498,15 @@ fn status(args: &Operator) -> Result<(), Error> {
         or_none(&policy.auth_relays.join(", "))
     ));
     show::say(&format!(
-        "Approval:  {}",
+        "Approval:  {}{}",
         match policy.approval {
             Approval::Manual => "manual: every post waits for you",
             Approval::Automatic => "automatic: allowed posts are signed at once",
+        },
+        if policy.approve_with_passphrase {
+            ", with the passphrase"
+        } else {
+            ""
         }
     ));
     for zone in &policy.zones {

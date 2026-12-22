@@ -12,7 +12,7 @@ use nostr_bbs_agent_signer::engine::Engine;
 use nostr_bbs_agent_signer::policy::{Draft, Grant};
 use nostr_bbs_agent_signer::server::now_secs;
 use rustix::process::Signal;
-use rustix::termios::{LocalModes, Termios};
+use rustix::termios::{LocalModes, OutputModes, Termios};
 use unicode_general_category::{get_general_category, GeneralCategory as Category};
 
 /// A running signer with posts waiting under the default policy.
@@ -383,6 +383,7 @@ fn every_tag_is_shown() {
 /// echo, no line starts.
 fn raw(mode: &mut Termios) {
     mode.make_raw();
+    mode.output_modes.remove(OutputModes::ONLCR);
 }
 
 fn modes(mode: &Termios) -> impl PartialEq + std::fmt::Debug {

@@ -444,3 +444,41 @@ impl Link {
 fn publish(event: &NostrEvent) -> Message {
     Message::Text(json!(["EVENT", event]).to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(content: &str) -> NostrEvent {
+        serde_json::from_value(json!({
+            "id": "", "pubkey": "", "sig": "", "kind": 1, "created_at": 1,
+            "tags": [], "content": content
+        }))
+        .expect("event")
+    }
+
+    /// On one thread: a reader that never waits would keep every other task
+    /// from running for as long as a flood lasts.
+    #[tokio::test]
+    async fn a_reader_with_a_full_inbox_takes_turns() {
+        let (flood, (first, second)) = (
+            event("flood"),
+            (broadcast::channel(8), broadcast::channel(8)),
+        );
+        let mut messages = Messages {
+            inboxes: vec![first.1, second.1],
+            next: 0,
+        };
+        for _ in 0..20 {
+            first.0.send(flood.clone()).expect("read");
+        }
+        second.0.send(event("honest")).expect("read");
+        let (ran, mut has_run) = oneshot::channel();
+        tokio::spawn(async move { ran.send(()) });
+        // The flooded inbox says once that it dropped some of its own.
+        assert!(matches!(messages.recv().await, Err(RecvError::Lagged(12))));
+        assert_eq!(messages.recv().await.expect("second").content, "honest");
+        assert_eq!(messages.recv().await.expect("first").content, "flood");
+        assert!(has_run.try_recv().is_ok(), "the other task had no turn");
+    }
+}

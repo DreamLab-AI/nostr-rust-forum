@@ -799,17 +799,23 @@ fn an_approval_without_the_passphrase_is_not_honoured_if_the_policy_asks() {
     altered["proof"]["sig"] = "0".repeat(128).into();
     let mut renamed = made(Some(&other), NOW);
     renamed["proof"]["pubkey"] = rig.transport.clone().into();
-    // Signed with the right key, but as a message and not as an approval.
-    let mut message = good.clone();
-    let sealed = nostr_bbs_agent_signer::protocol::seal(&good, &rig.transport, &key, NOW);
-    message["proof"] = serde_json::json!(sealed.expect("seal"));
+    // The right key and text, but signed as the sign-in a relay may ask for.
+    let copy = rig.dir.path().join("copy");
+    key.store(&copy).expect("store");
+    let secret = std::fs::read_to_string(&copy).expect("read");
+    let mut sign_in = good.clone();
+    let text = good["proof"]["content"].as_str().expect("content");
+    let event = nostr::EventBuilder::new(nostr::Kind::from(22242), text)
+        .sign_with_keys(&nostr::Keys::parse(&secret).expect("key"))
+        .expect("sign");
+    sign_in["proof"] = serde_json::to_value(event).expect("json");
     let forgeries = [
         ("no proof", made(None, NOW)),
         ("another key's", made(Some(&other), NOW)),
         ("another approval's", borrowed),
         ("a false signature", altered),
         ("a false author", renamed),
-        ("another kind", message),
+        ("another kind", sign_in),
     ];
     for (what, forged) in forgeries {
         files::create_private(&file, &forged.to_string()).expect("write");
