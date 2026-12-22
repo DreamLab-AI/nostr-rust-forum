@@ -104,6 +104,13 @@ async function start(vars) {
   };
 }
 
+// A pod with its access rules, which `media/public/` needs and zones do not.
+const provisioned = async (vars) => {
+  const w = await start(vars);
+  same((await w.send("POST", `/pods/${owner}/.provision`))[0], 201);
+  return w;
+};
+
 const local = (() => {
   const h = Buffer.alloc(30);
   h.write("PK\x03\x04", "latin1");
@@ -145,7 +152,7 @@ const checks = {
     return w;
   },
   async "the settings reach the handler"() {
-    const w = await start({ ENCRYPTION_ENABLED: "on", MEDIA_PUBLIC_REQUIRE_FOR: "1" });
+    const w = await provisioned({ ENCRYPTION_ENABLED: "on", MEDIA_PUBLIC_REQUIRE_FOR: "1" });
     same(await w.send("PUT", at("sealed", "book.epub"), EPUB, book), [415, "encryption_required"]);
     const open = `/pods/${owner}/media/public/a.jpg`;
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]);
@@ -154,7 +161,7 @@ const checks = {
     return w;
   },
   async "a disabled kind and an unstated purpose, with the switches off"() {
-    const w = await start({ ZONE_MEDIA_VIDEO_EPUB: "false", ENCRYPTION_ENABLED: "0" });
+    const w = await provisioned({ ZONE_MEDIA_VIDEO_EPUB: "false", ENCRYPTION_ENABLED: "0" });
     same(await w.send("PUT", at("plain", "book.epub"), EPUB, book), [415, "media_type_disabled"]);
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]);
     same((await w.send("PUT", `/pods/${owner}/media/public/a.jpg`, "image/jpeg", jpeg))[0], 201);

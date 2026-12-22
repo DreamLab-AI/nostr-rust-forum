@@ -177,8 +177,8 @@ At the commit in `verified_commit`:
   `the_pods_form_check_knows_age_files_from_others`, against files the `age` crate writes.
 - Upload, DELETE and sweep: `zone_files.rs`, with `a_kept_encrypted_file_survives_every_sweep`; from the request to the
   sweeps, `a_book_from_the_request_to_the_sweeps_after_it` (`zone_gate.rs`). They run the worker's own functions on SQLite.
-  The calls to R2 and D1 themselves (`Objects for Bucket`, `Sql for D1Database`) and the request handler around these
-  functions run only in a Worker and are checked by reading.
+  The request handler and the calls to R2 and D1 themselves run only in a Worker: `tests/zone_files_e2e.mjs` sends signed
+  requests to the built worker on a local R2 and D1. It passed when written, and is not part of CI.
 - The on/off variables: `settings.rs`. An unclear `ENCRYPTION_ENABLED` counts as on.
 - The guard against the reader: `nothing_the_reader_accepts_gets_past_the_guard`, a property test, and
   `every_spelling_of_a_link_opens_and_is_guarded`. The tests of the single paths below run on every spelling too.
