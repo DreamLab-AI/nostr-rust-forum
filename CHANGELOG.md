@@ -50,10 +50,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     Once it is on, a page that has not been reloaded can no longer change a profile picture, attach pictures to direct
     messages, or attach pictures in the BBS; reloading restores all three.
 
-- **Removing a stored video, EPUB or encrypted file leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing while a delete, the
-  sweep or a failed upload's clean-up was removing the same name could leave the file stored, without a row and
-  unbilled: all of them now delete it once more after the refund. The refund is what the file's row records, not a size
-  read earlier.
+- **Removing a stored video, EPUB or encrypted file leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing
+  while a delete, the sweep or a failed upload's clean-up was removing the same name could leave the file stored, without
+  a row and unbilled: all of them now delete it once more after the refund. The refund is what the file's row records, not
+  a size read earlier.
 
 - **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
   `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of
@@ -78,8 +78,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     end give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on. Members on an older client
     cannot attach pictures in those zones from then on until they reload.
   - Outside the encrypted message a file's key is replaced by its name: search index, link cards, notifications, quotes,
-    titles, pins, drafts, exports and rendered text. No event that shows a key is sent to a relay.
-    The guard finds a key in any spelling the client can open.
+    titles, pins, drafts, exports and rendered text. No event that shows a key is sent to a relay. The
+    guard finds a key in any spelling the client can open.
   - Files stored unencrypted in an encrypted zone before this stay, marked "Not end-to-end encrypted".
   - The BBS client names an encrypted attachment and links to the forum to open it.
 

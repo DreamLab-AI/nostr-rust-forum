@@ -568,6 +568,11 @@ mod tests {
             assert!(carries_key(&link), "{link}");
             assert_eq!(name_sealed_links(&link), "[My book.epub]");
         }
+        // The reader itself asks the guard: a key it would miss is no key.
+        let read =
+            |key: &str| SealedFragment::parse(&format!("age={key}&sha256=00&name=a")).is_some();
+        assert!(read("AGE-SECRET-KEY-1QQ") && read("age-secret-key-1qq"));
+        assert!(!read("AGE-SECRET-KEY-2QQ") && !read("QQ"));
         // Glued to other text, in markdown, or cut short, it still goes.
         for text in [
             format!("age-secret-key-1{}", "q".repeat(58)),
