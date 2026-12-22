@@ -63,8 +63,8 @@ deploying, check that every service that reads intents signs in on the subscript
 In the auth worker's governance routes, kanban cases go to admins and to whoever asked, and kanban decisions to admins; the
 board reads its requests from the relay. Every other case is served as before.
 
-The retro client's approval requests made before it used the shared builder cannot approve a move. At deployment, cancel any still pending and ask again: a decision on one is read only by its author and
-admins.
+The retro client's approval requests made before it used the shared builder cannot approve a move. At deployment, cancel
+any still pending and ask again: a decision on one is read only by its author and admins.
 
 ## Approvals
 
