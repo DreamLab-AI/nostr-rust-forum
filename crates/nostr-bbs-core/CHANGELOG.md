@@ -6,6 +6,12 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- New `KanbanBoard::holds` and `fold_board_cards`: a board's cards, from the versions in its own zone. Use them instead of
+  filtering by board before `fold_cards`, which is unchanged.
+- **Behaviour change: `check_approved_entry` refuses a move whose title or description is not what the request asked
+  about** (new `ApprovalRefusal::TextChanged`; a `match` on the enum needs the new arm). Requests built by this crate name
+  the text in a `card_text` tag (`CARD_TEXT_TAG`, `card_text_digest`); one without it approves no move.
+
 ## [1.0.0-beta.26] — 2026-12-22
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.

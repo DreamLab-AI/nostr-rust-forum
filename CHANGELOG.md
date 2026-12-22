@@ -7,6 +7,17 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Board cards: a version's zone must match its board's**, relay, both clients and `nostr-bbs-core` (KF-76, ADR-2035). No
+  schema change.
+  - The relay checks write access to a card against its stored board's zone and refuses a version tagged otherwise
+    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it was first stored with
+    (`blocked: kanban_board_zone_fixed`); an admin may still change their own.
+  - Versions stored earlier with another zone are served only to their author and admins, and neither client shows them.
+    They need no migration; `docs/runbooks/kanban-card-zones.md` lists them.
+- **An approved card move is for the text that was asked about** (KF-77). An approval request names the card's title and
+  description, and a move with other text is refused (`kanban_approval_text_changed`). `KANBAN_APPROVAL_GATE` still ships
+  as `warn`; ask again for moves already pending before setting `enforce`.
+- **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
 - The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
 
 ## [1.0.0-beta.26] — 2026-12-22

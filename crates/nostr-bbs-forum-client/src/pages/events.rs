@@ -27,6 +27,7 @@ struct CalendarEvent {
     end_time: u64,
     location: String,
     host_pubkey: String,
+    created_at: u64,
     max_attendees: Option<u32>,
     featured: bool,
     /// True when the relay served this as a redacted free/busy projection
@@ -42,6 +43,19 @@ struct CalendarEvent {
     /// The chain whose asset table a poker game is played at (`chain` tag,
     /// ADR-2021); `None` for a game scheduled before there were two.
     chain: Option<String>,
+}
+
+/// Put `event` in the list, in place of the version it replaces: an event is
+/// its author and name, and the newest version stands.
+fn keep_latest(list: &mut Vec<CalendarEvent>, event: CalendarEvent) {
+    match list
+        .iter_mut()
+        .find(|e| e.host_pubkey == event.host_pubkey && e.d_tag == event.d_tag)
+    {
+        Some(held) if held.created_at > event.created_at => {}
+        Some(held) => *held = event,
+        None => list.push(event),
+    }
 }
 
 /// RSVP data for an event.
@@ -118,13 +132,7 @@ pub fn EventsPage() -> impl IntoView {
                 return;
             }
             let parsed = parse_calendar_event(&event);
-            evts.update(|list| {
-                if let Some(pos) = list.iter().position(|e| e.d_tag == parsed.d_tag) {
-                    list[pos] = parsed;
-                } else {
-                    list.push(parsed);
-                }
-            });
+            evts.update(|list| keep_latest(list, parsed));
         });
 
         let loading_sig = loading;
@@ -826,6 +834,7 @@ fn parse_calendar_event(event: &NostrEvent) -> CalendarEvent {
             end_time: end,
             location: String::new(),
             host_pubkey: event.pubkey.clone(),
+            created_at: event.created_at,
             max_attendees: None,
             featured: false,
             is_busy: true,
@@ -873,6 +882,7 @@ fn parse_calendar_event(event: &NostrEvent) -> CalendarEvent {
         end_time: end,
         location,
         host_pubkey: event.pubkey.clone(),
+        created_at: event.created_at,
         max_attendees: tag("max_attendees").and_then(|s| s.parse().ok()),
         featured: false,
         is_busy: false,
@@ -912,6 +922,25 @@ mod tests {
             content: String::new(),
             sig: String::new(),
         }
+    }
+
+    #[test]
+    fn an_event_replaces_only_an_older_one_of_its_author() {
+        let version = |author: &str, at: u64| {
+            let mut e = poker_event(vec![]);
+            e.pubkey = author.repeat(64);
+            e.created_at = at;
+            parse_calendar_event(&e)
+        };
+        let mut list = vec![];
+        keep_latest(&mut list, version("a", 5));
+        // Another author's event of the same name is another event.
+        keep_latest(&mut list, version("b", 9));
+        assert_eq!(list, vec![version("a", 5), version("b", 9)]);
+        keep_latest(&mut list, version("a", 7));
+        // An older version arriving late changes nothing.
+        keep_latest(&mut list, version("a", 6));
+        assert_eq!(list, vec![version("a", 7), version("b", 9)]);
     }
 
     #[test]

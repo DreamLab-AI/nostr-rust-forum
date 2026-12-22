@@ -27,11 +27,11 @@ use crate::zone_config::ZoneConfig;
 use super::broadcast::{event_treatment, EventTreatment};
 use super::calendar_projection;
 use super::filter::{self, NostrFilter};
-use super::kanban_gate;
 use super::nip42::{self, AuthMode};
 use super::panel_binding;
 use super::receipts::{self, ReceiptOutcome, ReceiptStore};
 use super::NostrRelayDO;
+use super::{kanban_gate, kanban_zone};
 
 use nostr_bbs_core::KIND_CALENDAR_RSVP;
 
@@ -1869,17 +1869,34 @@ impl NostrRelayDO {
                 Self::send_ok(ws, &event.id, false, "blocked: rsvp not permitted");
                 return;
             }
-        } else if (matches!(
+        } else if nostr_bbs_core::is_kanban_kind(event.kind) {
+            // A card's zone is its board's and a board keeps its zone, whoever
+            // signs (`kanban_zone.rs`); writing there needs that zone's
+            // effective write cohorts, except for admins.
+            let zone = match self.kanban_write_zone(&event, is_admin).await {
+                Ok(zone) => zone,
+                Err(reason) => {
+                    Self::send_ok(ws, &event.id, false, reason);
+                    return;
+                }
+            };
+            let has_write = match zone.as_deref() {
+                Some(z) if !is_admin => {
+                    trust::has_zone_write_access(&principal, z, &self.env).await
+                }
+                _ => is_admin,
+            };
+            if !calendar_write_permitted(zone.as_deref(), has_write) {
+                Self::send_ok(ws, &event.id, false, "blocked: zone access denied");
+                return;
+            }
+        } else if matches!(
             event.kind,
             nostr_bbs_core::KIND_CALENDAR_DATE_EVENT | nostr_bbs_core::KIND_CALENDAR_EVENT
-        ) || nostr_bbs_core::is_kanban_kind(event.kind))
-            && !is_admin
+        ) && !is_admin
         {
-            // Only zone-tagged calendar/kanban events are write-gated; untagged
-            // events are unscoped and retain prior behaviour. Kanban boards and
-            // cards (30301/30302) carry the same zone-binding tag as calendar
-            // events and follow the identical rule: writing into a zone requires
-            // that zone's effective write cohorts.
+            // Only zone-tagged calendar events are write-gated; untagged events
+            // are unscoped and retain prior behaviour.
             let zone = nostr_bbs_core::read_zone_tag(&event);
             let has_write = match zone {
                 Some(z) => trust::has_zone_write_access(&principal, z, &self.env).await,
@@ -4024,19 +4041,23 @@ impl NostrRelayDO {
         // Kanban boards/cards (30301/30302): binary zone read gate — no
         // free/busy tier. An untagged board is unscoped (served as-is, the
         // calendar posture); a zone-tagged one is served only to the author,
-        // admins, and zone members (cohort match or public-read zone).
+        // admins, and zone members (cohort match or public-read zone). A card
+        // outside its board's zone goes to its author and admins only.
         // Deny-by-default for unknown zones, exactly like the projector.
         if nostr_bbs_core::is_kanban_kind(event.kind) {
-            let Some(zone) = nostr_bbs_core::read_zone_tag(event) else {
-                return ReadDecision::Deliver;
+            let zone = match self.kanban_readers(event).await {
+                kanban_zone::Readers::Everyone => return ReadDecision::Deliver,
+                kanban_zone::Readers::Zone(zone) => Some(zone),
+                kanban_zone::Readers::AuthorOnly => None,
             };
             let is_owner = ctx
                 .access_pubkey
                 .as_deref()
                 .map(|pk| pk == event.pubkey)
                 .unwrap_or(false);
-            let is_member =
-                zones.is_public_read(zone) || zones.cohorts_can_read(zone, &ctx.viewer_cohorts);
+            let is_member = zone.is_some_and(|z| {
+                zones.is_public_read(&z) || zones.cohorts_can_read(&z, &ctx.viewer_cohorts)
+            });
             return if ctx.viewer_is_admin || is_owner || is_member {
                 ReadDecision::Deliver
             } else {
