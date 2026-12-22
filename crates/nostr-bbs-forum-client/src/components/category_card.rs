@@ -26,6 +26,9 @@ pub fn CategoryCard(
     icon: &'static str,
     /// Total post count across all channels in this section.
     post_count: u32,
+    /// Whether the relay has answered for this section's posts, so that a
+    /// zero is a fact (see [`count_label`]).
+    posts_known: bool,
     /// Number of posts newer than the user's last-read position across the
     /// section's channels (issue #24). When > 0 a bright "N new" chip is shown
     /// alongside the muted total chip; when 0 the chip is omitted. Defaults to 0
@@ -82,13 +85,7 @@ pub fn CategoryCard(
         hex_rgba(&accent_hex, 0.10).unwrap_or_default()
     );
 
-    let count_label = if post_count == 0 {
-        "No posts yet".to_string()
-    } else if post_count == 1 {
-        "1 post".to_string()
-    } else {
-        format!("{} posts", post_count)
-    };
+    let count_label = count_label(post_count, posts_known);
 
     // Bright "N new" chip (issue #24). Solid zone accent (issue #43) so unread
     // activity stands out against the muted total-count chip when scanning the
@@ -161,6 +158,17 @@ pub fn CategoryCard(
                 </div>
             </div>
         </A>
+    }
+}
+
+/// The card's post-count chip. "No posts yet" is only said once the relay has
+/// answered for the section; until then a zero only means nothing arrived.
+fn count_label(post_count: u32, posts_known: bool) -> String {
+    match post_count {
+        0 if !posts_known => "Posts not loaded yet".to_string(),
+        0 => "No posts yet".to_string(),
+        1 => "1 post".to_string(),
+        n => format!("{n} posts"),
     }
 }
 
@@ -351,5 +359,18 @@ mod unread_chip_tests {
                 "2 new posts since your last section visit".into()
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unanswered_section_is_not_called_empty() {
+        assert_eq!(count_label(0, true), "No posts yet");
+        assert_eq!(count_label(0, false), "Posts not loaded yet");
+        assert_eq!(count_label(1, false), "1 post");
+        assert_eq!(count_label(35, true), "35 posts");
     }
 }

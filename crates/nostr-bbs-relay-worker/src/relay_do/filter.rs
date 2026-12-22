@@ -676,14 +676,12 @@ pub fn expiration_admission(event: &NostrEvent, now: u64) -> Result<(), &'static
     }
 }
 
+/// The name an event is stored under: empty when its first `d` tag has none.
 #[doc(hidden)]
 pub fn d_tag_value(event: &NostrEvent) -> String {
-    for tag in &event.tags {
-        if tag.first().map(|s| s.as_str()) == Some("d") {
-            return tag.get(1).cloned().unwrap_or_default();
-        }
-    }
-    String::new()
+    nostr_bbs_core::governance::extract_d_tag(&event.tags)
+        .unwrap_or_default()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------

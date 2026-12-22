@@ -51,6 +51,10 @@ pub const TAG_LEVEL: &str = "level";
 /// Field name in a `PatchProposal` carrying the proposal's expiry instant.
 pub const FIELD_STALE_AFTER: &str = "stale_after";
 
+/// The camel-case spelling a producer could take for [`FIELD_STALE_AFTER`]. No
+/// expiry is read from it, so a request that relies on it is refused.
+const MISSPELT_STALE_AFTER: &str = "staleAfter";
+
 /// How far into the corpus a proposal reaches, and therefore what it costs to
 /// get wrong (contract C5, PRD §2 Q6/Q7).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -248,10 +252,12 @@ pub const STALE_AFTER_DEFAULT_HOURS: u32 = 14 * 24;
 /// adopts the other's, because the signer would be agreeing to the opposite of
 /// the change. Both name their subject, which must be the proposal's; an `iri`
 /// on `approve` must be too. Nothing else adopts a proposal, and nothing adopts
-/// one of an unknown level.
+/// one of an unknown level, or of none (pass `""`).
 ///
-/// The relay records every such decision: this is the rule for the consumer
-/// that applies it, and for a client choosing which button to offer.
+/// This is the rule for the consumer that applies a decision, and for a client
+/// choosing which button to offer. A relay refuses part of what adopts nothing
+/// ([`decision_level_refusal`]) and records the rest; it may also hold
+/// decisions it took before it refused any.
 ///
 /// ```
 /// use nostr_bbs_core::ontology_governance::decision_adopts_proposal as adopts;
@@ -282,6 +288,46 @@ pub fn decision_adopts_proposal(level: &str, subject_iri: &str, response_content
     verb && named.is_none_or(|iri| iri == subject_iri)
 }
 
+/// The reason a relay gives for a `promote` or `demote` that the case's
+/// proposal, by its level, cannot be adopted by ([`decision_level_refusal`]).
+/// The decision is not stored.
+pub const DECISION_LEVEL_MISMATCH: &str = "blocked: decision_level_mismatch";
+
+/// Whether a relay must refuse a kind-31403 with `response_content`, first
+/// order or superseding, on a case whose request has `request_tags`.
+///
+/// A `promote` of a `demotion` proposal, a `demote` of a `content` or `schema`
+/// one, and either on an unknown level adopt nothing
+/// ([`decision_adopts_proposal`]). Stored, they would close the case all the
+/// same. A request with no `level` tag is not an ontology proposal, and its
+/// decisions are not judged here; nor is any other outcome, or the decision's
+/// `iri`.
+///
+/// ```
+/// use nostr_bbs_core::ontology_governance::{decision_level_refusal, DECISION_LEVEL_MISMATCH};
+///
+/// let level = |l: &str| vec![vec!["level".to_string(), l.to_string()]];
+/// let promote = r#"{"action":"promote","iri":"urn:ngm:class:x"}"#;
+/// assert_eq!(decision_level_refusal(&level("schema"), promote), None);
+/// assert_eq!(
+///     decision_level_refusal(&level("demotion"), promote),
+///     Some(DECISION_LEVEL_MISMATCH)
+/// );
+/// assert_eq!(decision_level_refusal(&[], promote), None);
+/// ```
+pub fn decision_level_refusal(
+    request_tags: &[Vec<String>],
+    response_content: &str,
+) -> Option<&'static str> {
+    use crate::governance::broker::DecisionOutcome as Outcome;
+    let level = crate::governance::extract_tag(request_tags, TAG_LEVEL)?;
+    let iri = match Outcome::from_response_content(response_content)? {
+        Outcome::Promote { iri } | Outcome::Demote { iri } => iri,
+        _ => return None,
+    };
+    (!decision_adopts_proposal(level, &iri, response_content)).then_some(DECISION_LEVEL_MISMATCH)
+}
+
 // ── Proposal expiry ─────────────────────────────────────────────────────────
 
 /// Read the `stale_after` instant out of a `PatchProposal` JSON body (contract
@@ -306,8 +352,13 @@ pub fn stale_after_from_content(content: &str) -> Option<i64> {
 pub const PROPOSAL_EXPIRY_UNREADABLE: &str =
     "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)";
 
-/// The reason a relay gives for a request that declares a `stale_after` but
-/// carries no `level` tag ([`proposal_expiry_refusal`]). It is not stored.
+/// The reason a relay gives for an ontology proposal whose content is not a
+/// JSON object ([`proposal_expiry_refusal`]). It is not stored.
+pub const PROPOSAL_CONTENT_UNREADABLE: &str =
+    "invalid: proposal_content_unreadable (the content of a request with a level tag must be a JSON object)";
+
+/// The reason a relay gives for a request that declares an expiry but carries
+/// no `level` tag ([`proposal_expiry_refusal`]). It is not stored.
 pub const PROPOSAL_LEVEL_MISSING: &str =
     "invalid: proposal_level_missing (a request with stale_after needs a level tag)";
 
@@ -319,12 +370,14 @@ pub const PROPOSAL_LEVEL_MISSING: &str =
 /// request that declares an expiry the relay would not act on is refused:
 ///
 /// - with a `level` tag, a `stale_after` that [`stale_after_from_content`]
-///   cannot read (a fraction, a date without a time, digits in a string,
-///   `null`), or one given only inside `fields`;
-/// - with a top-level `stale_after`, no `level` tag.
+///   cannot read (a fraction, a date without a time, a time without an offset,
+///   digits in a string, `null`), or an expiry given only inside `fields` or
+///   only as `staleAfter`;
+/// - with a `level` tag, content that is not a JSON object;
+/// - without a `level` tag, an expiry in any of those places.
 ///
-/// A request that declares no `stale_after` is not refused: it has no expiry.
-/// Nor is one whose expiry is far away: the contract sets no upper bound.
+/// A request that declares no expiry is not refused: it never expires. Nor is
+/// one whose expiry is far away: the contract sets no upper bound.
 ///
 /// ```
 /// use nostr_bbs_core::ontology_governance::{
@@ -341,16 +394,21 @@ pub const PROPOSAL_LEVEL_MISSING: &str =
 /// );
 /// ```
 pub fn proposal_expiry_refusal(tags: &[Vec<String>], content: &str) -> Option<&'static str> {
-    let body: serde_json::Value = serde_json::from_str(content).ok()?;
-    let declared = body.get(FIELD_STALE_AFTER).is_some();
-    if ProposalLevel::from_tags(tags).is_none() {
+    let body: Option<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(content).ok();
+    let has_level = ProposalLevel::from_tags(tags).is_some();
+    let Some(body) = body else {
+        return has_level.then_some(PROPOSAL_CONTENT_UNREADABLE);
+    };
+    let fields = body.get("fields").and_then(serde_json::Value::as_object);
+    let declared = [Some(&body), fields]
+        .into_iter()
+        .flatten()
+        .any(|o| o.contains_key(FIELD_STALE_AFTER) || o.contains_key(MISSPELT_STALE_AFTER));
+    if !has_level {
         return declared.then_some(PROPOSAL_LEVEL_MISSING);
     }
-    let nested = body
-        .get("fields")
-        .is_some_and(|f| f.get(FIELD_STALE_AFTER).is_some());
-    ((declared || nested) && stale_after_from_content(content).is_none())
-        .then_some(PROPOSAL_EXPIRY_UNREADABLE)
+    (declared && stale_after_from_content(content).is_none()).then_some(PROPOSAL_EXPIRY_UNREADABLE)
 }
 
 /// Whether a proposal has passed its expiry instant.
@@ -366,7 +424,7 @@ pub fn is_expired(stale_after: i64, now: i64) -> bool {
 /// seconds.
 ///
 /// Deliberately narrow: `YYYY-MM-DDTHH:MM:SS` with an optional fractional part
-/// and a `Z` or `±HH:MM` offset, which is what `vault propose` writes and what
+/// and a `Z` or `±HH:MM` offset, which RFC 3339 requires and which is what `vault propose` writes and what
 /// JavaScript's `Date#toISOString` produces. Anything else returns `None`
 /// rather than a guess, because a guessed expiry closes a case a human was
 /// still looking at.
@@ -408,8 +466,8 @@ pub fn parse_rfc3339_utc(s: &str) -> Option<i64> {
         return None;
     }
 
-    // Offset suffix: `Z`, `z`, `+HH:MM`, `-HH:MM`, or absent (treated as UTC,
-    // which is what an absent offset means for every producer we accept from).
+    // Offset suffix: `Z`, `z`, `+HH:MM` or `-HH:MM`. Without one the instant is
+    // not known: the producer may have meant its local time.
     let mut rest = s.get(19..)?;
     if let Some(stripped) = rest.strip_prefix('.') {
         let digits = stripped.bytes().take_while(u8::is_ascii_digit).count();
@@ -419,7 +477,7 @@ pub fn parse_rfc3339_utc(s: &str) -> Option<i64> {
         rest = &stripped[digits..];
     }
     let offset_secs = match rest.as_bytes() {
-        [] | [b'Z'] | [b'z'] => 0,
+        [b'Z'] | [b'z'] => 0,
         [sign @ (b'+' | b'-'), ..] if rest.len() == 6 => {
             let oh: i64 = rest.get(1..3)?.parse().ok()?;
             let om: i64 = rest.get(4..6)?.parse().ok()?;
@@ -602,6 +660,8 @@ mod tests {
             r#""2026-10-06""#,
             r#""1791244800""#,
             r#""soon""#,
+            r#""2026-10-06T00:00:00""#,
+            r#""2026-10-06T00:00:00.5""#,
             "null",
             "99999999999999999999",
         ] {
@@ -611,11 +671,27 @@ mod tests {
                 "{bad}"
             );
         }
-        let nested = r#"{"fields":{"stale_after":"2026-10-06T00:00:00Z"}}"#;
-        assert_eq!(
-            proposal_expiry_refusal(&level, nested),
-            Some(PROPOSAL_EXPIRY_UNREADABLE)
-        );
+        // Given where, or under a name, the relay does not read.
+        for elsewhere in [
+            r#"{"fields":{"stale_after":"2026-10-06T00:00:00Z"}}"#,
+            r#"{"staleAfter":"2026-10-06T00:00:00Z"}"#,
+            r#"{"fields":{"staleAfter":1791244800}}"#,
+        ] {
+            assert_eq!(
+                proposal_expiry_refusal(&level, elsewhere),
+                Some(PROPOSAL_EXPIRY_UNREADABLE),
+                "{elsewhere}"
+            );
+            assert_eq!(
+                proposal_expiry_refusal(&[], elsewhere),
+                Some(PROPOSAL_LEVEL_MISSING),
+                "{elsewhere}"
+            );
+            // Beside an expiry the relay does enforce, it is not ignored.
+            let mut both: serde_json::Value = serde_json::from_str(elsewhere).unwrap();
+            both["stale_after"] = 1_791_244_800.into();
+            assert_eq!(proposal_expiry_refusal(&level, &both.to_string()), None);
+        }
         for good in ["1791244800", r#""2026-10-06T00:00:00+01:00""#] {
             assert_eq!(proposal_expiry_refusal(&level, &with(good)), None);
             assert_eq!(
@@ -626,7 +702,29 @@ mod tests {
         // No expiry declared: none is invented, with or without a level.
         assert_eq!(proposal_expiry_refusal(&level, "{}"), None);
         assert_eq!(proposal_expiry_refusal(&[], "{}"), None);
-        assert_eq!(proposal_expiry_refusal(&[], nested), None);
+    }
+
+    /// No expiry can be read from it, whatever it says.
+    #[test]
+    fn a_proposal_whose_content_is_not_a_json_object_is_refused() {
+        let level = vec![vec!["level".to_string(), "content".to_string()]];
+        for content in [
+            "",
+            "expires 2026-10-06T00:00:00Z",
+            r#"[{"stale_after":1791244800}]"#,
+            r#""stale_after""#,
+            "null",
+            r#"{"stale_after":1791244800"#,
+        ] {
+            assert_eq!(
+                proposal_expiry_refusal(&level, content),
+                Some(PROPOSAL_CONTENT_UNREADABLE),
+                "{content}"
+            );
+            // Without a level it is no ontology proposal: other panels' text
+            // requests are not this rule's.
+            assert_eq!(proposal_expiry_refusal(&[], content), None, "{content}");
+        }
     }
 
     #[test]
@@ -664,6 +762,8 @@ mod tests {
         assert_eq!(parse_rfc3339_utc("2100-02-29T00:00:00Z"), None);
         // Malformed shapes are refused rather than guessed.
         assert_eq!(parse_rfc3339_utc("2026-09-22"), None);
+        assert_eq!(parse_rfc3339_utc("2026-09-22T12:00:00"), None);
+        assert_eq!(parse_rfc3339_utc("2026-09-22T12:00:00.123"), None);
         assert_eq!(parse_rfc3339_utc("2026-09-22T12:00:00+1:00"), None);
         assert_eq!(parse_rfc3339_utc("2026-09-22T12:00:00."), None);
         assert_eq!(parse_rfc3339_utc("+026-09-22T12:00:00Z"), None);

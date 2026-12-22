@@ -100,6 +100,7 @@ pub mod access_denied;
 
 // -- PWA / Offline (Stream 12) -----------------------------------------------
 pub mod offline_banner;
+pub mod sign_in_notice;
 
 // -- Accessibility & Polish (Stream 11) --------------------------------------
 pub mod nsec_backup;

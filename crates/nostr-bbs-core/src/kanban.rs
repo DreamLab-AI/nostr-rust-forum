@@ -190,6 +190,14 @@ fn tag_value<'a>(event: &'a NostrEvent, name: &str) -> Option<&'a str> {
         .map(|t| t[1].as_str())
 }
 
+/// The name the event is stored under; an event stored with none is neither a
+/// board nor a card.
+fn stored_name(event: &NostrEvent) -> Option<String> {
+    crate::governance::extract_d_tag(&event.tags)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+}
+
 // -- Board coordinate -------------------------------------------------------------
 
 /// NIP-01 addressable coordinate for a board: `30301:<pubkey>:<d>`.
@@ -268,7 +276,7 @@ impl KanbanBoard {
         if event.kind != KIND_KANBAN_BOARD {
             return None;
         }
-        let d_tag = tag_value(event, "d")?.to_string();
+        let d_tag = stored_name(event)?;
 
         let mut columns: Vec<BoardColumn> = event
             .tags
@@ -359,7 +367,7 @@ impl KanbanCard {
         if event.kind != KIND_KANBAN_CARD {
             return None;
         }
-        let d_tag = tag_value(event, "d")?.to_string();
+        let d_tag = stored_name(event)?;
         let board = event
             .tags
             .iter()

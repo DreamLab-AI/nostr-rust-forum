@@ -291,6 +291,110 @@
     {
       "admitted": false,
       "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":\"2026-09-22T13:00:00\"}",
+        "created_at": 1790078400,
+        "id": "3e13905bfdd328d542ebb0aba606706e0ea24161ebe09f34918f6958f678ce72",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "7b2a313457054f830df7c068f169c759712c392290f8b81f73298af24484d2831a4d871ba105f675350ca25d39955e7feaa8646a9dc0dd12e039e5e7216fd1b0",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "expiry-without-an-offset",
+      "refusal": "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"staleAfter\":\"2026-09-22T13:00:00Z\"}",
+        "created_at": 1790078400,
+        "id": "d002f76ef0d6402f7b112807a857457972717a1abe0e4827cfb10fc01bcc0900",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "b978f6b4c732c3412ffc2cb887852137cd7aca2b26887b62964a7d22d9644a1bde5dd8f2d18eebe1bae695a679c51aa0f986468847b8bea3036d6f749d44f91c",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "expiry-only-as-staleafter",
+      "refusal": "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"fields\":{\"stale_after\":\"2026-09-22T13:00:00Z\"},\"iri\":\"urn:ngm:class:golden-example\"}",
+        "created_at": 1790078400,
+        "id": "f7fdaea0172b1e66cd3ef8c8e1b40614543057430c990ab7e1f7d3e582e5220d",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "9d09b97dd2aca41061e6ac2fe527656a7424351c7fe75c24032d09f6c4ab3440e9e367d9722242633b45a57ec62e7dcdd028d1154108e68100b8854dc8e72f3f",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ]
+        ]
+      },
+      "name": "expiry-inside-fields-without-a-level",
+      "refusal": "invalid: proposal_level_missing (a request with stale_after needs a level tag)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "[{\"stale_after\":\"2026-09-22T13:00:00Z\"}]",
+        "created_at": 1790078400,
+        "id": "53dd9eeb427b0c2e98db469c53c62c18fd80f10bc89cae5f70f5ad55389290d4",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "96494ce809e269fb156bde96e1522c8c6526a20c909d75396efb6e7080c728821026d35ff1b4286d13c9ac76854d4dad9f760019dbfaf2b50b74c3e2c8dd0b8a",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "content-that-is-not-an-object",
+      "refusal": "invalid: proposal_content_unreadable (the content of a request with a level tag must be a JSON object)"
+    },
+    {
+      "admitted": false,
+      "event": {
         "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":\"2026-09-22T13:00:00Z\"}",
         "created_at": 1790078400,
         "id": "b24aed4e7f21c32e033b7eea7502a063efb335faaf047dae3aa9de0e64285f19",
@@ -312,7 +416,7 @@
       "refusal": "invalid: proposal_level_missing (a request with stale_after needs a level tag)"
     }
   ],
-  "rule": "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule. The requests list pins which expiry a relay accepts on a new 31402: with a level tag, a stale_after that is not a whole number of unix seconds or an RFC 3339 date and time with an offset, or that appears only inside fields, is refused with proposal_expiry_unreadable; a stale_after without a level tag is refused with proposal_level_missing. A proposal without a stale_after is admitted and never expires, and this contract sets no upper bound on an expiry.",
+  "rule": "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule. The requests list pins which expiry a relay accepts on a new 31402: with a level tag, a stale_after that is not a whole number of unix seconds or an RFC 3339 date and time with an offset, and an expiry given only inside fields or only as staleAfter, are refused with proposal_expiry_unreadable; content that is not a JSON object is refused with proposal_content_unreadable; an expiry in any of those places without a level tag is refused with proposal_level_missing. A proposal without an expiry is admitted and never expires, and this contract sets no upper bound on an expiry.",
   "vectors": [
     {
       "admitted": true,

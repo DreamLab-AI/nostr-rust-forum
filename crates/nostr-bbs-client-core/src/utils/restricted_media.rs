@@ -310,6 +310,52 @@ pub fn is_sealed_object_type(content_type: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// Why a sealed search object could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SealedFetchError {
+    /// The signer did not answer within [`SIGN_LIMIT_MS`].
+    SignerSilent,
+    /// The signer refused or failed; why.
+    Unsigned(String),
+    /// 401: the signed request was not accepted. One is valid for a minute
+    /// from when it was made, so one approved later than that lands here.
+    Expired,
+    /// 403: this account may not read the zone.
+    Refused,
+    /// 404: there is no such object.
+    Missing,
+    /// Anything else (network, CORS, 5xx, not a sealed object).
+    Failed(String),
+}
+
+/// Map an HTTP status to the outcome of reading a sealed search object.
+pub fn classify_sealed_status(status: u16) -> Result<(), SealedFetchError> {
+    match status {
+        200..=299 => Ok(()),
+        401 => Err(SealedFetchError::Expired),
+        403 => Err(SealedFetchError::Refused),
+        404 => Err(SealedFetchError::Missing),
+        s => Err(SealedFetchError::Failed(format!("HTTP {s}"))),
+    }
+}
+
+/// How long a signature for a sealed object is waited for: the pod accepts a
+/// signed request for this long after it was made, so a later one is no use.
+pub const SIGN_LIMIT_MS: i32 = nostr_bbs_core::NIP98_TIMESTAMP_TOLERANCE as i32 * 1_000;
+
+/// How long the pod may take to start answering for a sealed object.
+const ANSWER_LIMIT_MS: i32 = 30_000;
+
+/// The signature for reading a sealed object, if it comes in time.
+async fn signed_in_time<E: std::fmt::Display>(
+    token: impl std::future::Future<Output = Result<String, E>>,
+) -> Result<String, SealedFetchError> {
+    match crate::utils::host::within(SIGN_LIMIT_MS, token).await {
+        Some(token) => token.map_err(|e| SealedFetchError::Unsigned(e.to_string())),
+        None => Err(SealedFetchError::SignerSilent),
+    }
+}
+
 /// A request to a zone-restricted pod URL with a fresh NIP-98 token bound to
 /// this exact URL and `method`. CORS mode, no credentials (the token is the
 /// only credential), no HTTP cache (the pod answers `no-store` anyway),
@@ -319,15 +365,28 @@ async fn signed_request(
     url: &str,
     signer: &dyn nostr_bbs_core::signer::Signer,
 ) -> Result<web_sys::Response, RestrictedFetchError> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
-
     let token = crate::auth::nip98::create_nip98_token_with_signer(signer, url, method, None)
         .await
         .map_err(|e| RestrictedFetchError::Failed(format!("NIP-98: {e}")))?;
-    let fail = |e: wasm_bindgen::JsValue| RestrictedFetchError::Failed(format!("{e:?}"));
+    send_with_token(method, url, &token)
+        .await
+        .map_err(RestrictedFetchError::Failed)
+}
 
-    let window = web_sys::window().ok_or(RestrictedFetchError::Failed("no window".into()))?;
+/// Send `method` to `url` with a NIP-98 `token` for it, whatever the status. CORS mode, no
+/// credentials (the token is the only credential), no HTTP cache (the pod
+/// answers `no-store` anyway), redirects refused.
+async fn send_with_token(
+    method: &str,
+    url: &str,
+    token: &str,
+) -> Result<web_sys::Response, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    let fail = |e: wasm_bindgen::JsValue| format!("{e:?}");
+
+    let window = web_sys::window().ok_or("no window")?;
     let init = web_sys::RequestInit::new();
     init.set_method(method);
     init.set_mode(web_sys::RequestMode::Cors);
@@ -358,10 +417,10 @@ async fn fetch_restricted_response(
     Ok(resp)
 }
 
-async fn response_blob(resp: &web_sys::Response) -> Result<web_sys::Blob, RestrictedFetchError> {
+async fn response_blob(resp: &web_sys::Response) -> Result<web_sys::Blob, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
-    let fail = |e: wasm_bindgen::JsValue| RestrictedFetchError::Failed(format!("{e:?}"));
+    let fail = |e: wasm_bindgen::JsValue| format!("{e:?}");
     JsFuture::from(resp.blob().map_err(fail)?)
         .await
         .map_err(fail)?
@@ -382,29 +441,40 @@ pub async fn fetch_restricted_blob(
             "not a renderable image".into(),
         ));
     };
-    let blob = response_blob(&resp).await?;
+    let blob = response_blob(&resp)
+        .await
+        .map_err(RestrictedFetchError::Failed)?;
     // Re-type the bytes as exactly the allow-listed raster type (no copy).
     blob.slice_with_f64_and_f64_and_content_type(0.0, blob.size(), mime)
         .map_err(|e| RestrictedFetchError::Failed(format!("{e:?}")))
 }
 
 /// GET a zone-restricted sealed search object (`m.json` or a `*.age` shard; see
-/// `fetch_restricted_response`). Only [`SEALED_OBJECT_TYPE`] is accepted; the
-/// caller verifies the bytes against the signed manifest.
+/// `send_with_token`). Only [`SEALED_OBJECT_TYPE`] is accepted; the caller
+/// verifies the bytes against the signed manifest. Neither the signer nor the
+/// pod is waited for without limit.
 pub async fn fetch_restricted_object(
     url: &str,
     signer: &dyn nostr_bbs_core::signer::Signer,
-) -> Result<web_sys::Blob, RestrictedFetchError> {
+) -> Result<web_sys::Blob, SealedFetchError> {
     let pod = crate::utils::relay_url::pod_api_base();
     let Some(cap) = sealed_search_object_cap(url, &pod) else {
-        return Err(RestrictedFetchError::Failed(
+        return Err(SealedFetchError::Failed(
             "not a sealed search object URL".into(),
         ));
     };
-    let resp = fetch_restricted_response(url, signer).await?;
+    let token = signed_in_time(crate::auth::nip98::create_nip98_token_with_signer(
+        signer, url, "GET", None,
+    ))
+    .await?;
+    let resp = crate::utils::host::within(ANSWER_LIMIT_MS, send_with_token("GET", url, &token))
+        .await
+        .unwrap_or_else(|| Err("the pod did not answer in time".into()))
+        .map_err(SealedFetchError::Failed)?;
+    classify_sealed_status(resp.status())?;
     let served = resp.headers().get("content-type").ok().flatten();
     if !is_sealed_object_type(served.as_deref()) {
-        return Err(RestrictedFetchError::Failed(format!(
+        return Err(SealedFetchError::Failed(format!(
             "not a sealed search object ({})",
             served.as_deref().unwrap_or("no content-type")
         )));
@@ -418,13 +488,15 @@ pub async fn fetch_restricted_object(
         .flatten()
         .and_then(|v| v.trim().parse::<u64>().ok());
     if declared.is_some_and(|n| n > cap) {
-        return Err(RestrictedFetchError::Failed(format!(
+        return Err(SealedFetchError::Failed(format!(
             "sealed search object over {cap} bytes"
         )));
     }
-    let blob = response_blob(&resp).await?;
+    let blob = response_blob(&resp)
+        .await
+        .map_err(SealedFetchError::Failed)?;
     if blob.size() as u64 > cap {
-        return Err(RestrictedFetchError::Failed(format!(
+        return Err(SealedFetchError::Failed(format!(
             "sealed search object over {cap} bytes"
         )));
     }
@@ -604,7 +676,9 @@ pub async fn fetch_restricted_attachment(
             "attachment over its cap".into(),
         ));
     }
-    let blob = response_blob(&resp).await?;
+    let blob = response_blob(&resp)
+        .await
+        .map_err(RestrictedFetchError::Failed)?;
     if blob.size() as u64 > cap {
         return Err(RestrictedFetchError::Failed(
             "attachment over its cap".into(),
@@ -630,7 +704,9 @@ pub async fn fetch_sealed_attachment(
         size_from_header(header("content-length").as_deref()),
     )
     .map_err(|e| RestrictedFetchError::Failed(e.into()))?;
-    let stored = response_blob(&resp).await?;
+    let stored = response_blob(&resp)
+        .await
+        .map_err(RestrictedFetchError::Failed)?;
     if stored.size() as u64 > cap {
         return Err(over());
     }
@@ -1018,6 +1094,47 @@ mod tests {
             classify_status(503),
             Err(RestrictedFetchError::Failed(_))
         ));
+    }
+
+    #[test]
+    fn a_request_the_pod_would_not_accept_is_not_a_missing_object() {
+        assert_eq!(classify_sealed_status(200), Ok(()));
+        assert_eq!(classify_sealed_status(401), Err(SealedFetchError::Expired));
+        assert_eq!(classify_sealed_status(403), Err(SealedFetchError::Refused));
+        assert_eq!(classify_sealed_status(404), Err(SealedFetchError::Missing));
+        assert!(matches!(
+            classify_sealed_status(503),
+            Err(SealedFetchError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_signature_is_waited_for_only_while_it_would_be_accepted() {
+        use crate::utils::host::{spawn_local, virtual_time as clock};
+        let got = std::rc::Rc::new(RefCell::new(Vec::new()));
+        for token in [None, Some(Err("User rejected")), Some(Ok("t".to_string()))] {
+            let got = got.clone();
+            spawn_local(async move {
+                let token = async {
+                    match token {
+                        Some(token) => token,
+                        None => std::future::pending().await,
+                    }
+                };
+                let answer = signed_in_time(token).await;
+                got.borrow_mut().push(answer);
+            });
+        }
+        clock::advance(59_999);
+        assert_eq!(
+            *got.borrow(),
+            [
+                Err(SealedFetchError::Unsigned("User rejected".into())),
+                Ok("t".into())
+            ]
+        );
+        clock::advance(1);
+        assert_eq!(got.borrow()[2], Err(SealedFetchError::SignerSilent));
     }
 
     #[test]

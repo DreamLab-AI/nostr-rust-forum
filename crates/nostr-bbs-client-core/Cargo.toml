@@ -42,6 +42,7 @@ web-sys = { workspace = true, features = [
     "BinaryType",
     "Window",
     "Document",
+    "FocusOptions",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlCanvasElement",

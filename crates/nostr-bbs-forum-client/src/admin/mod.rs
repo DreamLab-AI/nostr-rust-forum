@@ -8,6 +8,7 @@ pub mod agents_roster;
 pub mod audit_log;
 pub mod calendar;
 pub mod channel_form;
+mod deletion;
 pub mod invites;
 pub(crate) mod membership;
 pub mod overview;
@@ -445,7 +446,9 @@ impl AdminStore {
     /// posted messages when `delete_events`), then best-effort removes the
     /// auth-side member record (handle + real_name) via the auth-worker
     /// `POST /api/admins/delete-member`. The relay call is authoritative for
-    /// access revocation; the auth call clears residual identity data.
+    /// access revocation; the auth call clears residual identity data. Deleting
+    /// a member the relay no longer has finishes an earlier deletion
+    /// ([`deletion`]).
     pub async fn delete_user_signer(
         &self,
         pubkey: &str,
@@ -456,54 +459,27 @@ impl AdminStore {
         self.state.error.set(None);
         self.state.success.set(None);
 
-        let body = serde_json::json!({ "pubkey": pubkey, "delete_events": delete_events });
-        let body_json =
-            serde_json::to_string(&body).map_err(|e| format!("JSON serialization failed: {e}"))?;
-
-        // 1. Relay: revoke whitelist access (+ optional event purge). Authoritative.
-        let relay_url = format!("{}/api/admin/user/delete", Self::api_base());
-        if let Err(e) = fetch_with_nip98_post_signer(&relay_url, &body_json, signer).await {
-            let msg = e.to_string();
-            self.state.error.set(Some(msg.clone()));
-            self.state.is_loading.set(false);
-            return Err(msg);
-        }
-
-        // 1b. Pod: deprovision the user's Solid pod on the PRIMARY pod server
-        //     (R2 prefix-delete + quota release). Best-effort — the relay delete
-        //     already revoked access, so a pod-purge failure must not fail the
-        //     whole deletion. Closes the orphaned-pod gap (the relay cannot reach
-        //     pod R2). Federation note: this targets the primary pod server only;
-        //     a federated pod on another home (e.g. a future agentbox native
-        //     server) has nothing here and is intentionally left to its own
-        //     server — the forum never deletes pods it does not host. When
-        //     federation connects, resolve the user's pod home and call THAT
-        //     server's `/.deprovision` (identical contract).
-        let pod_url = format!(
-            "{}/pods/{}/.deprovision",
-            crate::utils::relay_url::pod_api_base(),
-            pubkey
-        );
-        if let Err(e) = fetch_with_nip98_post_signer(&pod_url, "{}", signer).await {
-            web_sys::console::warn_1(
-                &format!("[admin] pod deprovision failed (relay delete succeeded): {e}").into(),
-            );
-        }
-
-        // 2. Auth: drop the member's handle/real_name. Best-effort — a failure
-        //    here must not leave the user half-deleted on the relay side, so we
-        //    only log it and still report success for the access revocation.
-        let auth_url = format!(
-            "{}/api/admins/delete-member",
-            crate::utils::relay_url::auth_api_base()
-        );
-        let auth_body = serde_json::json!({ "pubkey": pubkey });
-        let auth_body_json = serde_json::to_string(&auth_body).unwrap_or_default();
-        if let Err(e) = fetch_with_nip98_post_signer(&auth_url, &auth_body_json, signer).await {
-            web_sys::console::warn_1(
-                &format!("[admin] auth-side member delete failed (relay delete succeeded): {e}")
-                    .into(),
-            );
+        let at = deletion::Endpoints {
+            relay: Self::api_base(),
+            pod: crate::utils::relay_url::pod_api_base(),
+            auth: crate::utils::relay_url::auth_api_base(),
+        };
+        let post = |url: String, body: String| async move {
+            fetch_with_nip98_post_signer(&url, &body, signer).await
+        };
+        match deletion::delete_member(post, &at, pubkey, delete_events).await {
+            Ok(warnings) => {
+                for w in warnings {
+                    web_sys::console::warn_1(
+                        &format!("[admin] {w} (the relay delete succeeded)").into(),
+                    );
+                }
+            }
+            Err(msg) => {
+                self.state.error.set(Some(msg.clone()));
+                self.state.is_loading.set(false);
+                return Err(msg);
+            }
         }
 
         self.state.success.set(Some(

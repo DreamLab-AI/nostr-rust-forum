@@ -7,72 +7,59 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
-  `nostr-bbs-client-core`. No worker change.
-  - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
-    encrypted ones included, and checked neither type nor size. It now uses the forum client's rules: a picture goes to
-    `media/zones/<zone>/`, readable by that zone's members, a board whose section names no zone refuses it, and types
-    and limits come from `nostr_bbs_core::attachment`.
-  - In an end-to-end encrypted zone the BBS refuses pictures, and says why: it cannot encrypt them yet. The forum can.
-  - Its private copies of the image compression, pod upload and NIP-98 code are gone; it uses client-core's.
-  - Pictures already uploaded are not moved by this change.
+None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
 
-- **Videos and EPUB books can be attached to messages, and a refused file says why**, `nostr-bbs-core`,
-  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-pod-worker`. Client half of the pod worker's zone
-  media. No schema change.
-  - In a zone channel or topic the composer takes MP4, WebM and QuickTime video (40 MB, removed after 14 days) and
-    EPUB (20 MB, kept), with progress, cancel and retry. A video plays in place through a short-lived ticket; an EPUB
-    is only ever a download. The file is hashed 2 MiB at a time and streamed, so it is never in memory whole.
-  - **After deploying the pod worker**, upload a small EPUB on a zone board and check that it still downloads two hours
-    later. An EPUB is due for removal until the worker has confirmed it as stored; if that failed, the hourly sweep would
-    remove every new one.
-  - The accepted types, limits, name grammar and content checks are one table, `nostr_bbs_core::attachment`, read by
-    the pod worker and the client. The kind is decided by the extension and then by the file's first bytes, never by
-    the browser's MIME type, which is often empty for EPUB.
-  - Picking, pasting and dropping share one check, and every refusal names its rule: type not accepted here, too
-    large (with the limit), contents that do not match the name, several files at once, an upload in progress, a file
-    that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
-  - An upload that does not complete does not use up the member's storage. The worker owns this: an EPUB is recorded as
-    pending and swept after an hour unless it was stored, as videos already were. The client also asks for the file's
-    removal, more than once, because it may still be landing.
-  - Deleting an EPUB twice at the same moment returns its bytes once.
-  - An upload is posted only to the topic or section it was started in. Opening another one cancels it and says so.
-  - Text can no longer be lost by typing while a file uploads. A file that changes during the upload is reported as such,
-    not as an expired sign-in, and pasting or dropping several files into a direct message says why none was taken.
-
-- **The pod worker refuses a public upload that does not say what it is for**, `nostr-bbs-pod-worker`,
-  `nostr-bbs-client-core`. With zones configured, a write to `media/public/` needs `?for=profile`, `?for=dm` or
-  `?for=zone:<public zone>` in the signed URL (else 400 `public_purpose_required`), so a client that sends pictures from
-  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. Other tools
-  that write there must add the parameter.
-  - The rule is off until `MEDIA_PUBLIC_REQUIRE_FOR = "on"` is set in the pod worker. While it is off, a write that
-    does not say what it is for is stored as before and logs `public_media_without_purpose` (no key, name or path), so
-    the operator can see when pages loaded before this release have gone. A purpose that is stated but does not hold
-    is refused either way. Nothing makes an open page reload, so allow some days.
-  - While it is off, a BBS page loaded before this release still puts pictures from members' boards in public media.
-    Once it is on, a page that has not been reloaded can no longer change a profile picture, attach pictures to direct
-    messages, or attach pictures in the BBS; reloading restores all three.
-
-- **The pod worker's on/off variables are read strictly, by one parser**, `nostr-bbs-pod-worker`. On is `on`, `true` or
-  `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any other value logs
-  `unclear_setting` with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
-  - `ENCRYPTION_ENABLED`: `on` and `1` turned the rule **off**, as did any misspelling. They are on now, and an unclear
-    value counts as on.
-  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0`, `no`, `disabled` and empty left uploads on. They are off now, and an
-    unclear value counts as off.
-  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0`, `no` and `disabled` turned the rule on. They are off now; an unclear
-    value still counts as on.
-  - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
-  - No value set in the shipped `wrangler.toml` changes meaning.
-
-- **Removing a stored video, EPUB or encrypted file leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing
-  while a delete, the sweep or a failed upload's clean-up was removing the same name could leave the file stored, without
-  a row and unbilled: all of them now delete it once more after the refund. The refund is what the file's row records, not
-  a size read earlier.
-
-- **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
-  `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of
-  the first, depending on their order: its pictures went to the wrong zone's folder. The longest matching id now wins.
+- **A relay sign-in that is waiting for a signing extension says so, and can be asked for again**,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`. No relay or schema change.
+  - Until the relay accepts the NIP-42 sign-in it answers as it would a signed-out visitor. When a NIP-07 extension left
+    the request unanswered (locked, or an approval window nobody had noticed), every members-only page ended in "did not
+    finish loading. Check your connection". The forum now shows what it is waiting for after four seconds, with an "Ask
+    again" button that signs the same challenge on the same socket, and the timed-out page gives the same reason. The page
+    still fills in by itself when a late answer arrives (`relay::sign_in`, `RelayConnection::{sign_in, retry_sign_in}`).
+  - The BBS shows the same notice and button. A board whose topics never arrive stops at the same fifteen-second limit as
+    the forum, says why and offers "Try again", instead of reading "Loading topics…" for ever. The notice's logic is
+    shared (`relay::sign_in_line`).
+  - The notice says which of these happened: the extension has not answered, did not sign, or signed with a different
+    account; the relay refused the sign-in, or has not answered it. A new sign-in starts without an earlier one's
+    failure. While a request is open, "Ask again" adds no other for a minute, and says it is waiting. Keyboard focus
+    stays with the notice when its button goes. A page's fifteen seconds start again once a late sign-in is accepted.
+  - A signer set for one kind of session no longer stays in use after signing in with another kind.
+  - Behaviour change: in a session that signs with an extension the encrypted-zone search indexes load at the first
+    message search, not at sign-in, in both clients. Each index read is a signature request, two or more per zone. The
+    first search says it is preparing. Other sessions sign without asking, so they still load at sign-in and their first
+    search is ready. An index that fails to load, or loads for some zones only, is now
+    reported as that with "Try again", not as "no results". A request the pod does not accept (401, say one approved
+    after more than a minute) counts as a failure to try again, not as a missing index. All zones are asked for at once,
+    and a signature is waited for no longer than the minute it would be valid (`sealed_search::Failure`).
+    A zone key that arrives during a session now makes its zone searchable without a reload.
+  - Behaviour change: the relay list (kind 10002) is signed after the relay sign-in, for every session.
+  - The forum index says "Posts not loaded yet" until the relay has answered for a section, instead of "No posts yet";
+    for a members-only section only an authenticated answer counts. A section's topic count is hidden until its list is
+    known, instead of reading "0 topics".
+- **The relay refuses a verb opposite to the proposal (ADR-2013, KF-74), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
+  Behaviour change, governance contract amendment 1.1: a `promote` of a demotion proposal, or a `demote` of any other,
+  first-order or superseding, answers `blocked: decision_level_mismatch` and is not stored. It used to close the case.
+- **A board, card or other named event is read under the `d` tag it is stored under (KF-72), `nostr-bbs-core`,
+  `nostr-bbs-relay-worker` and the clients.** A card move with an empty `d` tag before the real one was hidden from the
+  approval gate. Behaviour change: application data, boards, cards, moderation, governance and calendar events whose first
+  `d` tag is empty are refused with `invalid: event_unnamed`.
+- **Event verification is tighter (KF-73), `nostr-bbs-core`: the key and signature must be lower-case hex,** as NIP-01
+  spells them, for every user of `verify_event` and `verify_event_strict`. A relay login under an upper-case key used to
+  open a session for a second identity. An event already stored under an upper-case author no longer verifies.
+- **Every expiry the relay would ignore is refused (ADR-2013, KF-71), `nostr-bbs-core`.** Behaviour change: also one given
+  only inside `fields` with no `level` tag, one spelled `staleAfter`, a time with no UTC offset, and a kind-31402 with a
+  `level` tag whose content is not a JSON object.
+- **An ontology proposal with a missing or unknown level offers Reject alone (ADR-2013), `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.** It offered Promote, which nothing may apply.
+- **Deleting a member again finishes a deletion that stopped half way, `nostr-bbs-forum-client`.** The relay's `404` for a
+  member it no longer has no longer keeps the pod and the auth record from being cleared.
+- **The search index builder reads only the pinned model file, `nostr-bbs-search-build`.** It checks the SHA-256 of
+  `pytorch_model.bin` before parsing it.
+- **The relay's handlers are tested in a local worker:** `scripts/tests/relay-handlers-local-relay.sh`. Not part of CI.
+- **The upper-case key fold covers the relay's bans, and folds only reviewed rows (KF-62). Operator SQL, not run.**
+  Folding a row left behind by a removal makes that person a member again, and folding a ban or its lifting changes who may
+  post. So every member row, ban and unban needs a recorded review of the row as it was read, a read-only plan prints them,
+  and each change is logged. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 
 - **Attachments in end-to-end encrypted zones are encrypted**, `nostr-bbs-core`, `nostr-bbs-client-core`,
   `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`, `nostr-bbs-pod-worker` (ADR-2052, proposed). No schema change.
@@ -99,6 +86,86 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     guard finds a key in any spelling the client can open.
   - Files stored unencrypted in an encrypted zone before this stay, marked "Not end-to-end encrypted".
   - The BBS client names an encrypted attachment and links to the forum to open it.
+  - Videos and EPUB files, refused in those zones until now, are taken there too. Removing an encrypted file is as
+    thorough as removing a stored video: nothing is left behind, and the refund is what its row records.
+  - **After deploying the pod worker**, upload a small EPUB on a zone board and check that it still downloads two hours
+    later. An EPUB is due for removal until the worker has confirmed it as stored; if that failed, the hourly sweep would
+    remove every new one.
+
+- **The pod worker's on/off variables are read strictly, by one parser**, `nostr-bbs-pod-worker`. On is `on`, `true` or
+  `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any other value logs
+  `unclear_setting` with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
+  - `ENCRYPTION_ENABLED`: `on` and `1` turned the rule **off**, as did any misspelling. They are on now, and an unclear
+    value counts as on.
+  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0`, `no`, `disabled` and empty left uploads on. They are off now, and an
+    unclear value counts as off.
+  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0`, `no` and `disabled` turned the rule on. They are off now; an unclear
+    value still counts as on.
+  - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
+  - No value set in the shipped `wrangler.toml` changes meaning.
+
+## [1.0.0-beta.25] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. The library changes are additive;
+`-mesh` and `-rate-limit` are re-released without change, to keep one version across the four. Deploying the workers from
+this release applies relay migrations `0019` to `0021` through the relay's own schema pass, unless 1.0.0-beta.24 already
+did: read `docs/runbooks/applying-pending-relay-schema-changes.md` first.
+
+- **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
+  `nostr-bbs-client-core`. No worker change.
+  - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
+    encrypted ones included, and checked neither type nor size. It now uses the forum client's rules: a picture goes to
+    `media/zones/<zone>/`, readable by that zone's members, a board whose section names no zone refuses it, and types
+    and limits come from `nostr_bbs_core::attachment`.
+  - In an end-to-end encrypted zone the BBS refuses pictures, and says why, until attachments can be encrypted.
+  - Its private copies of the image compression, pod upload and NIP-98 code are gone; it uses client-core's.
+  - Pictures already uploaded are not moved by this change.
+
+- **Videos and EPUB books can be attached to messages, and a refused file says why**, `nostr-bbs-core`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-pod-worker`. Client half of the pod worker's zone
+  media. No schema change.
+  - In a zone channel or topic the composer takes MP4, WebM and QuickTime video (40 MB, removed after 14 days) and
+    EPUB (20 MB, kept), with progress, cancel and retry. A video plays in place through a short-lived ticket; an EPUB
+    is only ever a download. The file is hashed 2 MiB at a time and streamed, so it is never in memory whole.
+  - The accepted types, limits, name grammar and content checks are one table, `nostr_bbs_core::attachment`, read by
+    the pod worker and the client. The kind is decided by the extension and then by the file's first bytes, never by
+    the browser's MIME type, which is often empty for EPUB.
+  - Picking, pasting and dropping share one check, and every refusal names its rule: type not accepted here, too
+    large (with the limit), contents that do not match the name, several files at once, an upload in progress, a file
+    that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
+  - Videos and EPUB files are refused, with the reason, in end-to-end encrypted zones: an attachment is stored as it
+    is, readable by whoever runs the server. Pictures are still accepted there, now with a note that says so.
+    The pod worker enforces this for videos and EPUB files (415 `encryption_required`), so a hand-made upload is refused
+    too. **Give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on.
+  - An upload that does not complete does not use up the member's storage. The worker owns this: an EPUB is recorded as
+    pending and swept after an hour unless it was stored, as videos already were. The client also asks for the file's
+    removal, more than once, because it may still be landing.
+  - Deleting an EPUB twice at the same moment returns its bytes once.
+  - An upload is posted only to the topic or section it was started in. Opening another one cancels it and says so.
+  - Text can no longer be lost by typing while a file uploads. A file that changes during the upload is reported as such,
+    not as an expired sign-in, and pasting or dropping several files into a direct message says why none was taken.
+
+- **The pod worker refuses a public upload that does not say what it is for**, `nostr-bbs-pod-worker`,
+  `nostr-bbs-client-core`. With zones configured, a write to `media/public/` needs `?for=profile`, `?for=dm` or
+  `?for=zone:<public zone>` in the signed URL (else 400 `public_purpose_required`), so a client that sends pictures from
+  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. Other tools
+  that write there must add the parameter.
+  - The rule is off until `MEDIA_PUBLIC_REQUIRE_FOR = "on"` is set in the pod worker. While it is off, a write that
+    does not say what it is for is stored as before and logs `public_media_without_purpose` (no key, name or path), so
+    the operator can see when pages loaded before this release have gone. A purpose that is stated but does not hold
+    is refused either way. Nothing makes an open page reload, so allow some days.
+  - While it is off, a BBS page loaded before this release still puts pictures from members' boards in public media.
+    Once it is on, a page that has not been reloaded can no longer change a profile picture, attach pictures to direct
+    messages, or attach pictures in the BBS; reloading restores all three.
+
+- **Removing a stored video or EPUB leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing while a delete, the
+  sweep or a failed upload's clean-up was removing the same name could leave the file stored, without a row and
+  unbilled: all of them now delete it once more after the refund. The refund is what the file's row records, not a size
+  read earlier.
+
+- **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
+  `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of
+  the first, depending on their order: its pictures went to the wrong zone's folder. The longest matching id now wins.
 
 - **Reactions load without one database query each**, `nostr-bbs-relay-worker`. No schema change, no new index, no
   change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at

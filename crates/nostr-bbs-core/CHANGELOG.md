@@ -6,11 +6,27 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+Governance contract amendment 1.1 is new here; 1.0.0-beta.25 implements revision 1.0.
+
+- **Behaviour change: `verify_event` and `verify_event_strict` refuse a public key or signature that is not lower-case
+  hex** (`EventError::InvalidPubkey`, `EventError::InvalidSignature`), as NIP-01 spells them. An event signed over an
+  upper-case spelling of its author's key used to verify. The id already had to be lower case.
+- **Behaviour change: `KanbanBoard::from_event` and `KanbanCard::from_event` read the first `d` tag,** as the relay stores
+  it, and return `None` when it is empty. They skipped an empty one. `moderation_events` reads it the same way.
+- New `ontology_governance::{decision_level_refusal, DECISION_LEVEL_MISMATCH}` (ADR-2013, governance contract 1.1).
+- `ontology_governance::proposal_expiry_refusal` also refuses content that is not a JSON object
+  (`PROPOSAL_CONTENT_UNREADABLE`), an expiry only inside `fields` with no `level` tag, a misspelt `staleAfter`, and a time
+  with no UTC offset, which was read as UTC.
+- `attachment`: the names, size limits and retention of the encrypted files of ADR-2052, which are ordinary age files;
+  this crate does no encryption of them. `name_sealed_links` and `carries_key` keep such a file's key out of text shown
+  or stored elsewhere (additive; new dependency: `percent-encoding`).
+
+## [1.0.0-beta.25] — 2026-12-22
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`. Additive only.
+
 - `attachment`: the types, size limits, object-name grammar and content checks for files attached to messages, shared
-  by the pod worker and the forum client, and the `for` parameter that says what a public upload is for (additive). It
-  includes the names, size limits and retention of the encrypted files of ADR-2052, which are ordinary age files; this
-  crate does no encryption of them. `name_sealed_links` and `carries_key` keep such a file's key out of text shown or
-  stored elsewhere (new dependency: `percent-encoding`).
+  by the pod worker and the forum client, and the `for` parameter that says what a public upload is for (additive).
 - New `ontology_governance::{proposal_expiry_refusal, PROPOSAL_EXPIRY_UNREADABLE, PROPOSAL_LEVEL_MISSING}` and
   `ontology_governance::decision_adopts_proposal` (ADR-2013).
 - New `governance::{panel_action_would_evict, PANEL_ACTION_REPLACES_RESPONSE}`. `panel_action` compares decision words
