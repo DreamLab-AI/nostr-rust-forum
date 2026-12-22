@@ -317,3 +317,65 @@ fn migrations_from_0012_on_have_no_unlisted_destructive_statement() {
     let v = check::destructive_violations(&migrations(), FIRST_GUARDED, DESTRUCTIVE_ALLOWED);
     assert!(v.is_empty(), "{v:#?}");
 }
+
+/// The operator's fold of mixed-case keys (not a migration; nothing runs it but an operator).
+#[test]
+fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
+    const FOLD: &str = include_str!("../../../scripts/sql/normalise-mixed-case-pubkeys-auth.sql");
+    let db = fresh();
+    ensure(&db);
+    let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+    let (au, bu) = (a.to_uppercase(), b.to_uppercase());
+    db.execute_batch(&format!(
+        "INSERT INTO members (pubkey, is_admin, created_at) VALUES ('{a}', 0, 20), ('{au}', 1, 10), ('{bu}', 1, 5);
+         INSERT INTO wot_entries VALUES ('{a}', 1, 'referente'), ('{au}', 2, 'manual_override'), ('{bu}', 3, 'referente');
+         INSERT INTO moderation_actions (id, action, target_pubkey, performed_by, event_id, created_at)
+           VALUES ('m1', 'ban', '{bu}', '{a}', 'e1', 1);
+         INSERT INTO mod_reports (id, reporter_pubkey, target_event_id, target_pubkey, reason, event_id, created_at)
+           VALUES ('r1', '{a}', 'e', '{bu}', 'spam', 'e2', 1);
+         UPDATE instance_settings SET wot_referente_pubkey = '{au}' WHERE id = 1;"
+    ))
+    .unwrap();
+    let rows = |sql: &str| -> Vec<String> {
+        let mut st = db.prepare(sql).unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    // The runbook's check finds every table the fold changes, then nothing.
+    const COUNTS: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-counts-auth.sql");
+    let left = || {
+        let mut st = db.prepare(COUNTS).unwrap();
+        st.query_map([], |r| r.get::<_, i64>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left(), [2, 2, 1, 1, 1]);
+    for pass in 1..=2 {
+        db.execute_batch(FOLD)
+            .unwrap_or_else(|e| panic!("pass {pass}: {e}"));
+        assert_eq!(left(), [0; 5]);
+        assert_eq!(
+            rows("SELECT pubkey || ':' || is_admin || ':' || created_at FROM members ORDER BY 1"),
+            [format!("{a}:0:10"), format!("{b}:0:5")]
+        );
+        assert_eq!(
+            rows("SELECT pubkey || ':' || source FROM wot_entries ORDER BY 1"),
+            [format!("{a}:manual_override"), format!("{b}:referente")]
+        );
+        assert_eq!(
+            rows("SELECT target_pubkey FROM moderation_actions"),
+            std::slice::from_ref(&b)
+        );
+        assert_eq!(
+            rows("SELECT target_pubkey FROM mod_reports"),
+            std::slice::from_ref(&b)
+        );
+        assert_eq!(
+            rows("SELECT wot_referente_pubkey FROM instance_settings"),
+            std::slice::from_ref(&a)
+        );
+    }
+}

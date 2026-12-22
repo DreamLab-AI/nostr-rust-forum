@@ -61,6 +61,50 @@ struct ReportsResponse {
     reports: Vec<Report>,
 }
 
+/// How many reports the page loads: the route's largest page.
+pub const PAGE: usize = 200;
+
+/// What the page can say about the queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Queue {
+    /// The list was not loaded: how many are pending is not known.
+    #[default]
+    Unknown,
+    /// Every pending report is loaded.
+    Whole,
+    /// Only the newest [`PAGE`] are loaded.
+    Part,
+}
+
+impl Queue {
+    /// From how many reports a load returned.
+    pub fn loaded(count: usize) -> Self {
+        if count < PAGE {
+            Self::Whole
+        } else {
+            Self::Part
+        }
+    }
+
+    /// The count beside the heading, for `listed` reports on the page.
+    pub fn count_label(self, listed: usize) -> String {
+        match self {
+            Self::Unknown => String::new(),
+            Self::Whole => format!("{listed} pending"),
+            Self::Part => format!("{listed} newest shown; there may be more"),
+        }
+    }
+
+    /// What an empty list means.
+    pub fn empty_message(self) -> &'static str {
+        match self {
+            Self::Unknown => "The reports could not be loaded. There may be pending ones.",
+            Self::Whole => "No pending reports. The community is behaving well.",
+            Self::Part => "Those are done. Reload the page: there may be more.",
+        }
+    }
+}
+
 /// The pending reports in a `GET /api/reports` reply.
 pub fn parse_reports(body: &str) -> Result<Vec<Report>, String> {
     serde_json::from_str::<ReportsResponse>(body)
@@ -188,6 +232,7 @@ pub fn ReportsTab() -> impl IntoView {
 
     let reports = RwSignal::new(Vec::<Report>::new());
     let is_loading = RwSignal::new(true);
+    let queue = RwSignal::new(Queue::default());
     let action_error = RwSignal::new(Option::<String>::None);
     let action_success = RwSignal::new(Option::<String>::None);
 
@@ -197,12 +242,15 @@ pub fn ReportsTab() -> impl IntoView {
         if let Some(signer) = auth_for_load.get_signer() {
             spawn_local(async move {
                 let url = format!(
-                    "{}/api/reports?status=pending",
+                    "{}/api/reports?status=pending&limit={PAGE}",
                     crate::utils::relay_url::relay_api_base()
                 );
                 match fetch_with_nip98_get_signer(&url, &*signer).await {
                     Ok(body) => match parse_reports(&body) {
-                        Ok(list) => reports.set(list),
+                        Ok(list) => {
+                            queue.set(Queue::loaded(list.len()));
+                            reports.set(list);
+                        }
                         Err(e) => action_error.set(Some(e)),
                     },
                     Err(e) => action_error.set(Some(format!("Could not load reports: {e}"))),
@@ -268,10 +316,7 @@ pub fn ReportsTab() -> impl IntoView {
                     "Moderation Queue"
                 </h2>
                 <span class="text-sm text-gray-400">
-                    {move || {
-                        let count = reports.get().len();
-                        format!("{} pending", count)
-                    }}
+                    {move || queue.get().count_label(reports.get().len())}
                 </span>
             </div>
 
@@ -298,8 +343,8 @@ pub fn ReportsTab() -> impl IntoView {
                     if report_list.is_empty() {
                         view! {
                             <div class="bg-gray-800 border border-gray-700 rounded-lg p-12 text-center">
-                                {check_circle_icon()}
-                                <p class="text-gray-400 mt-3 text-sm">"No pending reports. The community is behaving well."</p>
+                                {(queue.get() == Queue::Whole).then(check_circle_icon)}
+                                <p class="text-gray-400 mt-3 text-sm">{queue.get().empty_message()}</p>
                             </div>
                         }.into_any()
                     } else {
@@ -471,6 +516,23 @@ mod tests {
         // The shape the page used to expect (a string id, `event_id`) is
         // not what the route serves, and is an error rather than an empty queue.
         assert!(parse_reports(r#"{"reports":[{"id":"7","event_id":"x"}]}"#).is_err());
+    }
+
+    /// Under a load error the page said "No pending reports. The community is
+    /// behaving well.", and it showed the first page's length as the count.
+    #[test]
+    fn an_empty_list_is_good_news_only_when_the_whole_queue_was_loaded() {
+        assert_eq!(Queue::default(), Queue::Unknown);
+        assert_eq!(Queue::Unknown.count_label(0), "");
+        assert!(Queue::Unknown
+            .empty_message()
+            .contains("could not be loaded"));
+        assert_eq!(Queue::loaded(0), Queue::Whole);
+        assert_eq!(Queue::loaded(PAGE - 1).count_label(3), "3 pending");
+        assert!(Queue::Whole.empty_message().starts_with("No pending"));
+        assert_eq!(Queue::loaded(PAGE), Queue::Part);
+        assert!(Queue::Part.count_label(PAGE).contains("may be more"));
+        assert!(Queue::Part.empty_message().contains("may be more"));
     }
 
     #[test]

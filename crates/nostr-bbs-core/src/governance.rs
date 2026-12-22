@@ -1737,6 +1737,213 @@ pub fn first_order_decision_refusal(
     }
 }
 
+// ── A panel's own action, which decides no case ──────────────────────────────
+
+/// Every `action` that decides a case ([`broker::DecisionOutcome`]). A panel
+/// action never uses one: a decision must name its case.
+pub const DECISION_ACTIONS: [&str; 7] = [
+    "approve",
+    "reject",
+    "amend",
+    "delegate",
+    "promote",
+    "demote",
+    "precedent",
+];
+
+/// Whether `action`, trimmed and lower-cased, is one of [`DECISION_ACTIONS`].
+fn is_decision_word(action: &str) -> bool {
+    DECISION_ACTIONS.contains(&action.trim().to_lowercase().as_str())
+}
+
+/// The reason a relay gives for a panel action that would replace another kind
+/// of response ([`panel_action_would_evict`]). It is not stored.
+pub const PANEL_ACTION_REPLACES_RESPONSE: &str = "blocked: panel_action_replaces_response";
+
+/// Whether storing a panel action would delete a response worth keeping.
+///
+/// A stored 31403 replaces its signer's earlier one with the same `d`. `tags`
+/// and `content` are those of a 31403 the signer already holds at the panel
+/// action's `d`. A supersession, a decision word ([`DECISION_ACTIONS`], as a
+/// kanban approval carries) or an action that cannot be read is worth keeping.
+/// Any other action decides nothing and may be replaced, whether or not it
+/// names its panel by address: acknowledgements once did not.
+///
+/// ```
+/// use nostr_bbs_core::governance::panel_action_would_evict;
+///
+/// assert!(panel_action_would_evict(&[], r#"{"action":"approve"}"#));
+/// assert!(!panel_action_would_evict(&[], r#"{"action":"acknowledge-alerts"}"#));
+/// ```
+pub fn panel_action_would_evict(tags: &[Vec<String>], content: &str) -> bool {
+    extract_supersedes_target(tags).is_some()
+        || serde_json::from_str::<serde_json::Value>(content)
+            .ok()
+            .as_ref()
+            .and_then(|c| c.get("action")?.as_str())
+            .is_none_or(is_decision_word)
+}
+
+/// The reason a relay gives for a panel action whose panel it does not hold,
+/// or that the panel it holds does not declare. It is not stored.
+pub const PANEL_ACTION_UNKNOWN: &str = "blocked: panel_action_unknown";
+
+/// A kind-31403 that answers a panel instead of a case ([`panel_action`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelAction<'a> {
+    /// The panel's address (kind 31400), from the `a` tag.
+    pub panel: crate::coordinate::Coordinate<'a>,
+    /// The action pressed, one of the panel's [`PanelDefinition::actions`].
+    pub action: String,
+}
+
+/// Read `response` as a panel action: the one a panel's own button publishes,
+/// such as the dream-machine panel's `acknowledge-alerts`.
+///
+/// It is a kind-31403 with no `supersedes` tag whose single `a` tag is the
+/// canonical address of a panel (`31400:<pubkey>:<d>`) with the `d` the event
+/// itself carries, and whose `action`, trimmed and lower-cased, is not one of
+/// [`DECISION_ACTIONS`] (a reader that trims must not find a decision in it).
+/// `None` for anything else, which stays under the rules for decisions.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::governance::{panel_action, KIND_ACTION_RESPONSE};
+///
+/// let mut press = NostrEvent {
+///     id: "1".repeat(64),
+///     pubkey: "2".repeat(64),
+///     created_at: 1_000,
+///     kind: KIND_ACTION_RESPONSE,
+///     tags: vec![
+///         vec!["d".into(), "inbox".into()],
+///         vec!["a".into(), format!("31400:{}:inbox", "3".repeat(64))],
+///     ],
+///     content: r#"{"action":"acknowledge-alerts"}"#.into(),
+///     sig: "4".repeat(128),
+/// };
+/// assert_eq!(panel_action(&press).unwrap().action, "acknowledge-alerts");
+/// press.content = r#"{"action":"approve"}"#.into();
+/// assert_eq!(panel_action(&press), None);
+/// ```
+pub fn panel_action(response: &NostrEvent) -> Option<PanelAction<'_>> {
+    if response.kind != KIND_ACTION_RESPONSE || extract_supersedes_target(&response.tags).is_some()
+    {
+        return None;
+    }
+    let mut addresses = response
+        .tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "a"));
+    let (Some(address), None) = (addresses.next(), addresses.next()) else {
+        return None;
+    };
+    let panel = crate::coordinate::parse_coordinate(address.get(1)?).ok()?;
+    if panel.kind != KIND_PANEL_DEFINITION
+        || panel.d.is_empty()
+        || extract_d_tag(&response.tags) != Some(panel.d)
+    {
+        return None;
+    }
+    let content: serde_json::Value = serde_json::from_str(&response.content).ok()?;
+    let action = content.get("action")?.as_str()?;
+    (!is_decision_word(action)).then(|| PanelAction {
+        panel,
+        action: action.to_string(),
+    })
+}
+
+/// Whether a relay must refuse `action`, signed by `signer`.
+///
+/// `definition` is the content of the kind-31400 the relay holds at the
+/// panel's address, `None` when it holds none. The panel must declare the
+/// action ([`PANEL_ACTION_UNKNOWN`]), and its own agent may not answer it
+/// ([`DECISION_SELF_REVIEW`]). A relay asks this only of an admin's event and
+/// only when no case has the panel's `d` as its id: a stored 31403 replaces
+/// the signer's earlier one with the same `d`, which on a case can be the
+/// decision in force. An admitted action is stored and projects nothing.
+pub fn panel_action_refusal(
+    action: &PanelAction<'_>,
+    signer: &str,
+    definition: Option<&str>,
+) -> Option<&'static str> {
+    if signer.eq_ignore_ascii_case(action.panel.pubkey) {
+        return Some(DECISION_SELF_REVIEW);
+    }
+    let declared = definition
+        .and_then(|c| serde_json::from_str::<PanelDefinition>(c).ok())
+        .is_some_and(|p| p.actions.iter().any(|a| a.id == action.action));
+    (!declared).then_some(PANEL_ACTION_UNKNOWN)
+}
+
+// ── What an expired proposal still takes (ADR-2013) ──────────────────────────
+
+/// The reason a relay gives for a governance event signed after the proposal
+/// on its case expired ([`expired_proposal_refusal`]). It is not stored.
+pub const PROPOSAL_EXPIRED: &str = "blocked: proposal_expired";
+
+/// Whether a relay must refuse `event` because the proposal on the case it
+/// names had expired when it was signed.
+///
+/// `stale_after` is the case's expiry in unix seconds, `None` for a case whose
+/// request declared none (only an ontology proposal declares one). The event's
+/// own signed `created_at` is compared, by
+/// [`is_expired`](crate::ontology_governance::is_expired): an event signed in
+/// the expiry second is in time. Refused when late:
+///
+/// - a first-order kind-31403, whatever its outcome: the proposal closes
+///   without a decision;
+/// - a superseding kind-31403, unless its outcome is `reject`. Taking a
+///   decision back stays possible; adopting, amending or delegating an expired
+///   proposal through a supersession does not;
+/// - an appeal (a kind-31402 with an `appeal`-marked `e` tag): the case it
+///   reopened could take no decision.
+///
+/// No other event is checked here. A relay asks this only about an event it
+/// has not already projected: a repeat of one it took is acknowledged.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::governance::{
+///     expired_proposal_refusal, KIND_ACTION_RESPONSE, PROPOSAL_EXPIRED,
+/// };
+///
+/// let mut decision = NostrEvent {
+///     id: "1".repeat(64),
+///     pubkey: "2".repeat(64),
+///     created_at: 1_000,
+///     kind: KIND_ACTION_RESPONSE,
+///     tags: vec![vec!["d".into(), "case".into()]],
+///     content: r#"{"action":"approve"}"#.into(),
+///     sig: "3".repeat(128),
+/// };
+/// assert_eq!(expired_proposal_refusal(&decision, Some(1_000)), None);
+/// decision.created_at = 1_001;
+/// assert_eq!(expired_proposal_refusal(&decision, Some(1_000)), Some(PROPOSAL_EXPIRED));
+/// assert_eq!(expired_proposal_refusal(&decision, None), None);
+/// ```
+pub fn expired_proposal_refusal(
+    event: &NostrEvent,
+    stale_after: Option<i64>,
+) -> Option<&'static str> {
+    let signed_at = i64::try_from(event.created_at).unwrap_or(i64::MAX);
+    if !crate::ontology_governance::is_expired(stale_after?, signed_at) {
+        return None;
+    }
+    let late = match event.kind {
+        KIND_ACTION_RESPONSE => {
+            extract_supersedes_target(&event.tags).is_none()
+                || !matches!(
+                    broker::DecisionOutcome::from_response_content(&event.content),
+                    Some(broker::DecisionOutcome::Reject)
+                )
+        }
+        KIND_ACTION_REQUEST => extract_appeal_target(&event.tags).is_some(),
+        _ => false,
+    };
+    late.then_some(PROPOSAL_EXPIRED)
+}
+
 // ── Which appeal a case takes ────────────────────────────────────────────────
 
 /// Case states an appeal may reopen.

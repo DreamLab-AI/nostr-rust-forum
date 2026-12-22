@@ -44,11 +44,17 @@ mod kanban_gate;
 #[cfg(test)]
 mod moderator_removal_tests;
 #[cfg(test)]
+mod proposal_expiry_tests;
+#[cfg(test)]
 mod removal_is_a_fact_tests;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
-mod mod_cache;
+pub(crate) mod mod_cache;
+#[cfg(test)]
+mod nip17_adoption_tests;
 mod nip42;
 mod nip_handlers;
+#[cfg(test)]
+mod panel_action_tests;
 mod panel_binding;
 #[cfg(test)]
 mod panel_binding_tests;
@@ -80,6 +86,8 @@ pub(crate) use panel_binding::{
 use read_cache::{ActivityLedger, TtlCache, LOOKUP_TTL_SECS, NEGATIVE_LOOKUP_TTL_SECS};
 #[cfg(test)]
 pub(crate) use storage::ADDRESSABLE_INSERT_SQL;
+#[cfg(test)]
+pub(crate) use storage::WHITELIST_LOOKUP_SQL;
 
 #[cfg(feature = "test-exports")]
 #[doc(hidden)]

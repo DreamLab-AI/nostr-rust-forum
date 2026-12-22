@@ -8,7 +8,7 @@
 -- signed event (NIP-01 JSON: id, pubkey, created_at, kind, tags, content, sig)
 -- into the row when it projects a first-order decision or a supersession, and
 -- the auth worker's GET /api/governance/decisions serves it as signed_event.
--- NULL on every row written before this change. (Corrected 2026-12-21, review
+-- NULL on every row written before this change. (Corrected 2026-12-21.
 -- Such a row CAN be filled in while its envelope is still stored,
 -- since its decision id is "dec-" and the first 16 hex characters of the
 -- 31403's id. The relay does so itself, verifying each event's id and

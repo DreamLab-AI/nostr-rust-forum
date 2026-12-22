@@ -197,7 +197,9 @@ pub fn compute_trust_level(
 
 /// Check whether a user should be promoted and update their trust level in D1.
 ///
-/// Returns the new trust level. Does not demote -- see `check_demotion`.
+/// Returns the new trust level, or `None` if it is not known: the row could not
+/// be read, or changed before a promotion was written (the next check decides
+/// from the new row). Does not demote -- see `check_demotion`.
 /// TL3 users are never modified by this function.
 pub async fn check_promotion(pubkey: &str, env: &Env) -> Option<TrustLevel> {
     let db = env.d1("DB").ok()?;
@@ -232,43 +234,75 @@ pub async fn check_promotion(pubkey: &str, env: &Env) -> Option<TrustLevel> {
 
     // Only promote, never demote through this path
     if computed > current {
-        let now = auth::js_now_secs();
-        let _ = db
-            .prepare(
-                "UPDATE whitelist SET trust_level = ?1, trust_level_updated_at = ?2 WHERE pubkey = ?3",
-            )
-            .bind(&[
-                JsValue::from_f64(computed.as_i32() as f64),
-                JsValue::from_f64(now as f64),
-                JsValue::from_str(pubkey),
-            ])
-            .ok()?
-            .run()
-            .await;
-
-        // Log the promotion in admin_log
-        let _ = db
-            .prepare(
-                "INSERT INTO admin_log (actor_pubkey, action, target_pubkey, previous_value, new_value, reason, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )
-            .bind(&[
-                JsValue::from_str("system"),
-                JsValue::from_str("trust_level_change"),
-                JsValue::from_str(pubkey),
-                JsValue::from_str(&current.as_i32().to_string()),
-                JsValue::from_str(&computed.as_i32().to_string()),
-                JsValue::from_str("auto-promotion"),
-                JsValue::from_f64(now as f64),
-            ])
-            .ok()?
-            .run()
-            .await;
-
+        if let Err(e) = commit_promotion_d1(&db, &row, current, computed).await {
+            worker::console_error!("[trust] promotion of {pubkey} not applied: {e}");
+            return None;
+        }
         return Some(computed);
     }
 
     Some(current)
+}
+
+/// Promote a member, unless the row changed since it was read.
+///
+/// Binds: `?1` new level, `?2` now, `?3` pubkey, then the values read: `?4`
+/// level, `?5` `trust_level_updated_at`, `?6` moderation actions.
+const PROMOTION_UPDATE_SQL: &str = "UPDATE whitelist \
+     SET trust_level = ?1, trust_level_updated_at = ?2 \
+     WHERE pubkey = ?3 AND trust_level = ?4 \
+     AND trust_level_updated_at IS ?5 AND mod_actions_against = ?6";
+
+/// Log a trust change, only if the statement before it in the batch changed the
+/// row. Shared with the demotion sweep.
+pub(crate) const TRUST_AUDIT_SQL: &str = "INSERT INTO admin_log \
+     (actor_pubkey, action, target_pubkey, previous_value, new_value, reason, created_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE changes() = 1";
+
+/// Write a promotion and its audit row in one batch, which D1 runs as one
+/// transaction: both or neither.
+async fn commit_promotion_d1(
+    db: &worker::D1Database,
+    row: &WhitelistTrustRow,
+    from: TrustLevel,
+    to: TrustLevel,
+) -> Result<(), String> {
+    let now = auth::js_now_secs() as f64;
+    let update = db
+        .prepare(PROMOTION_UPDATE_SQL)
+        .bind(&[
+            JsValue::from_f64(f64::from(to.as_i32())),
+            JsValue::from_f64(now),
+            JsValue::from_str(&row.pubkey),
+            JsValue::from_f64(f64::from(from.as_i32())),
+            row.trust_level_updated_at
+                .map_or(JsValue::NULL, JsValue::from_f64),
+            JsValue::from_f64(f64::from(row.mod_actions_against)),
+        ])
+        .map_err(|e| e.to_string())?;
+    let audit = db
+        .prepare(TRUST_AUDIT_SQL)
+        .bind(&[
+            JsValue::from_str("system"),
+            JsValue::from_str("trust_level_change"),
+            JsValue::from_str(&row.pubkey),
+            JsValue::from_str(&from.as_i32().to_string()),
+            JsValue::from_str(&to.as_i32().to_string()),
+            JsValue::from_str("auto-promotion"),
+            JsValue::from_f64(now),
+        ])
+        .map_err(|e| e.to_string())?;
+    let results = db
+        .batch(vec![update, audit])
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(failed) = results.iter().find(|r| !r.success()) {
+        return Err(failed.error().unwrap_or_else(|| "write failed".into()));
+    }
+    match results.first().and_then(|r| r.meta().ok().flatten()) {
+        Some(meta) if meta.changes == Some(1) => Ok(()),
+        _ => Err("the row changed since it was read".into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -947,5 +981,82 @@ mod tests {
         let (out, asked) = resolve(&zones, PINNED, Ok(None));
         assert_eq!(out, Err(ZoneLookupError));
         assert!(!asked);
+    }
+
+    /// The promotion's two statements against the production schema, after
+    /// `concurrent` has run between the read and the write. Returns the level
+    /// left and the audit rows as `previous -> new`.
+    fn promote_after(concurrent: &str) -> (i32, Vec<String>) {
+        let pk = "a".repeat(64);
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL, [])
+            .unwrap();
+        for sql in crate::ENSURE_CREATE_STMTS {
+            c.execute(sql, []).unwrap();
+        }
+        c.execute(
+            "INSERT INTO whitelist (pubkey, added_at) VALUES (?1, 1)",
+            [&pk],
+        )
+        .unwrap();
+        c.execute_batch(concurrent).unwrap();
+        c.execute(
+            PROMOTION_UPDATE_SQL,
+            rusqlite::params![1, 100, pk, 0, None::<i64>, 0],
+        )
+        .unwrap();
+        c.execute(
+            TRUST_AUDIT_SQL,
+            rusqlite::params![
+                "system",
+                "trust_level_change",
+                pk,
+                "0",
+                "1",
+                "auto-promotion",
+                100
+            ],
+        )
+        .unwrap();
+        let level = c
+            .query_row("SELECT trust_level FROM whitelist", [], |r| r.get(0))
+            .unwrap();
+        let audit = c
+            .prepare("SELECT previous_value || ' -> ' || new_value FROM admin_log")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (level, audit)
+    }
+
+    #[test]
+    fn a_promotion_never_overwrites_a_concurrent_admin_change() {
+        // Control: nothing changed in between.
+        assert_eq!(promote_after(""), (1, vec!["0 -> 1".to_string()]));
+        // An admin granted TL3.
+        assert_eq!(
+            promote_after("UPDATE whitelist SET trust_level = 3, trust_level_updated_at = 50"),
+            (3, vec![])
+        );
+        // The same by a write that did not date it.
+        assert_eq!(
+            promote_after("UPDATE whitelist SET trust_level = 3"),
+            (3, vec![])
+        );
+        // An admin confirmed the level it already had.
+        assert_eq!(
+            promote_after("UPDATE whitelist SET trust_level_updated_at = 50"),
+            (0, vec![])
+        );
+        // A moderation action, which the promotion rules count.
+        assert_eq!(
+            promote_after("UPDATE whitelist SET mod_actions_against = 1"),
+            (0, vec![])
+        );
+        // The member was removed.
+        let c = "CREATE TABLE gone AS SELECT * FROM whitelist; UPDATE whitelist SET pubkey = 'x'";
+        assert_eq!(promote_after(c), (0, vec![]));
     }
 }

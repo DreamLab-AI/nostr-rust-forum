@@ -112,7 +112,7 @@ pub enum KeyPersistence {
     /// copy of a *different* key is removed, since session restore would
     /// otherwise install it under this session's pubkey; a stored copy of the
     /// same key (the member's own earlier choice) is kept. The BBS uses this
-    /// unless the member ticked "Stay signed in" (ADR-2008).
+    /// unless the member ticked "Stay signed in" (ADR-2036).
     MemoryOnly,
 }
 

@@ -192,6 +192,21 @@ pub(crate) trait RepairIo {
     async fn announce(&self, event: &NostrEvent);
 }
 
+/// Whether [`ORPHANED_DECISIONS_SQL`] still returns `row`: the same read, of
+/// one row, from just before it in the page order (decision ids are hex, so
+/// `~` sorts after every one).
+async fn still_orphaned<I: RepairIo + ?Sized>(
+    io: &I,
+    now: u64,
+    row: &OrphanRow,
+) -> Result<bool, String> {
+    let just_before = (row.decided_at as u64, format!("{}~", row.decision_id));
+    let found = io
+        .orphaned(now.saturating_sub(REPAIR_MIN_AGE_SECS), &just_before, 1)
+        .await?;
+    Ok(found.first().map(|r| &r.decision_id) == Some(&row.decision_id))
+}
+
 /// One bounded run at `now`.
 pub(crate) async fn repair_envelopes<I: RepairIo + ?Sized>(
     io: &I,
@@ -218,6 +233,18 @@ pub(crate) async fn repair_envelopes<I: RepairIo + ?Sized>(
             report.unverifiable_ids.push(row.decision_id.clone());
             continue;
         };
+        // The page was read before the rows above were stored: ask again
+        // whether this one is still to be restored (a removal, a deletion or
+        // a newer decision may have landed since). A removal that lands even
+        // after this is refused by the store (`storage::DECISION_INSERT_SQL`).
+        match still_orphaned(io, now, row).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                report.not_stored += 1;
+                continue;
+            }
+        }
         match io.restore(&event).await {
             Stored::New => {
                 report.restored += 1;

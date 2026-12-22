@@ -45,6 +45,32 @@ WHERE NOT EXISTS ( \
 ) \
 ON CONFLICT (id) DO NOTHING";
 
+/// [`ADDRESSABLE_INSERT_SQL`] for a kind-31403: also refused when the decision
+/// row it projected records a moderator's removal. The ingest and the envelope
+/// repair check that before they store, but a removal can commit in between;
+/// this check is in the write itself. Same binds.
+pub(crate) const DECISION_INSERT_SQL: &str = concat!(
+    "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag, received_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+     WHERE NOT EXISTS ( \
+         SELECT 1 FROM events \
+         WHERE pubkey = ?2 AND kind = ?4 AND d_tag = ?8 AND id <> ?1 \
+           AND (created_at > ?3 OR (created_at = ?3 AND id < ?1)) \
+     ) \
+     AND NOT EXISTS (SELECT 1 FROM broker_decisions rd WHERE ",
+    removal_recorded_row!(),
+    ") ON CONFLICT (id) DO NOTHING"
+);
+
+/// The insert an addressable event of `kind` runs.
+pub(crate) fn addressable_insert_sql(kind: u64) -> &'static str {
+    if kind == nostr_bbs_core::governance::KIND_ACTION_RESPONSE {
+        DECISION_INSERT_SQL
+    } else {
+        ADDRESSABLE_INSERT_SQL
+    }
+}
+
 /// Delete the rows for the same `(kind, pubkey, d_tag)` that the incoming
 /// event supersedes. Binds `?1` id, `?2` pubkey, `?3` created_at, `?4` kind,
 /// `?5` d_tag. A kind-31402 uses [`REQUEST_PRUNE_SQL`] instead
@@ -249,7 +275,7 @@ impl NostrRelayDO {
                 // then drop whatever the incoming event beats. The prune is
                 // harmless when the insert was refused: a row the incoming
                 // event beats is beaten by the row that refused it.
-                let insert_stmt = db.prepare(ADDRESSABLE_INSERT_SQL);
+                let insert_stmt = db.prepare(addressable_insert_sql(event.kind));
                 let prune_stmt = db.prepare(addressable_prune_sql(event.kind));
                 let prune_binds = [
                     JsValue::from_str(&event.id),
@@ -1042,7 +1068,7 @@ impl NostrRelayDO {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
         let now = auth::js_now_secs();
         let stmt = db
-            .prepare("SELECT 1 as found FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
+            .prepare(WHITELIST_LOOKUP_SQL)
             .bind(&[JsValue::from_str(pubkey), JsValue::from_f64(now as f64)])
             .map_err(|e| e.to_string())?;
         stmt.first::<serde_json::Value>(None)
@@ -1051,6 +1077,11 @@ impl NostrRelayDO {
             .map_err(|e| e.to_string())
     }
 }
+
+/// Whether a pubkey is an unexpired member. Binds: `?1` pubkey (compared as
+/// written, so callers pass lower case), `?2` now.
+pub(crate) const WHITELIST_LOOKUP_SQL: &str = "SELECT 1 as found FROM whitelist \
+    WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)";
 
 /// Pauses before the second and third attempts of a whitelist lookup. Short
 /// enough that a member does not notice, long enough to outlast one slow query

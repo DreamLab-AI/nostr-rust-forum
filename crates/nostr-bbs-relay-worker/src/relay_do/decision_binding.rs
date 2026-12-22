@@ -159,7 +159,6 @@ mod tests {
             "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
             "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
-            "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
         ] {
             conn.execute(alter, []).unwrap();
         }
@@ -784,7 +783,7 @@ mod tests {
     fn the_handler_checks_the_binding_before_it_stores() {
         let src = include_str!("nip_handlers.rs");
         let gate = src
-            .find("super::decision_binding::response_binding_refusal(&event, &held)")
+            .find("super::decision_gate::response_ingest_refusal(self, &event, is_admin)")
             .expect("the handler calls the binding gate");
         let save = src
             .find("None => self.save_event(&event, treatment).await,")

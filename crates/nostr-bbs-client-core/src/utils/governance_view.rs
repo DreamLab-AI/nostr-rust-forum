@@ -33,7 +33,9 @@
 use nostr_bbs_core::governance::{
     self, broker::DecisionOutcome, PanelPolicy, RiskTier, TaskProperties,
 };
-use nostr_bbs_core::ontology_governance::{PANEL_ONTOLOGY_GOVERNANCE, TAG_CONTEXT_URL};
+use nostr_bbs_core::ontology_governance::{
+    ProposalLevel, PANEL_ONTOLOGY_GOVERNANCE, TAG_CONTEXT_URL,
+};
 
 // ── Rationale gate (FR2.2, EXP-AC-002) ──────────────────────────────────────
 
@@ -483,9 +485,27 @@ pub fn is_decidable_by(chain: &[ChainStep], viewer_pubkey: Option<&str>, is_admi
 pub enum DecisionControls {
     /// Approve / Reject — every case that is not a decidable ontology case.
     ApproveReject,
-    /// Promote / Demote / Reject on an `ontology-governance` case, carrying the
-    /// subject IRI the signed `promote`/`demote` must name.
-    PromoteDemote { iri: String },
+    /// Adopt / Reject on an `ontology-governance` case, carrying the subject
+    /// IRI the signed decision must name. Adopting is Demote when the proposal
+    /// is a demotion and Promote otherwise: the other verb applies nothing
+    /// (`ontology_governance::decision_adopts_proposal`).
+    Ontology { iri: String, demotion: bool },
+}
+
+impl DecisionControls {
+    /// The subject of an ontology case and the decision that adopts it.
+    pub fn ontology(&self) -> Option<(String, DecisionOutcome)> {
+        let Self::Ontology { iri, demotion } = self else {
+            return None;
+        };
+        let subject = iri.clone();
+        let adopt = if *demotion {
+            DecisionOutcome::Demote { iri: iri.clone() }
+        } else {
+            DecisionOutcome::Promote { iri: iri.clone() }
+        };
+        Some((subject, adopt))
+    }
 }
 
 /// Whether a 31402 belongs to the `ontology-governance` panel.
@@ -539,7 +559,10 @@ pub fn decision_controls(
     resolved_panel_d_tag: Option<&str>,
 ) -> DecisionControls {
     match ontology_subject_iri(request_tags, fields, resolved_panel_d_tag) {
-        Some(iri) => DecisionControls::PromoteDemote { iri },
+        Some(iri) => DecisionControls::Ontology {
+            iri,
+            demotion: ProposalLevel::from_tags(request_tags) == Some(ProposalLevel::Demotion),
+        },
         None => DecisionControls::ApproveReject,
     }
 }
@@ -550,6 +573,41 @@ pub fn decision_controls(
 /// dream engine's `ACK_ALERTS_ACTION`; its planner dismisses each open alert
 /// published at or before the acknowledging 31403's `created_at`.
 pub const ACK_ALERTS_ACTION: &str = "acknowledge-alerts";
+
+/// The kind-31403 a panel's own button publishes: it answers the panel, not a
+/// case. `d` is the panel's `d`, `e` the panel event held, and `a` the panel's
+/// address, which survives a republish. The relay admits it by
+/// [`governance::panel_action`]: an admin's action that the panel declares.
+pub fn panel_action_response(
+    panel: &PanelTarget<'_>,
+    action_id: &str,
+    signer_pubkey: &str,
+    created_at: u64,
+) -> nostr_bbs_core::UnsignedEvent {
+    let tag = |name: &str, value: &str| vec![name.to_string(), value.to_string()];
+    nostr_bbs_core::UnsignedEvent {
+        pubkey: signer_pubkey.to_string(),
+        created_at,
+        kind: governance::KIND_ACTION_RESPONSE,
+        tags: vec![
+            tag("d", panel.d_tag),
+            tag("e", panel.event_id),
+            tag(
+                "a",
+                &format!(
+                    "{}:{}:{}",
+                    governance::KIND_PANEL_DEFINITION,
+                    panel.agent_pubkey,
+                    panel.d_tag
+                ),
+            ),
+        ],
+        content: governance::canonical_json_string(&serde_json::json!({
+            "action": action_id,
+            "reasoning": format!("Human selected '{action_id}' on this panel via the governance UI"),
+        })),
+    }
+}
 
 /// Whether a request is an alert, read from the engine's `fields.kind`.
 pub fn is_alert_request(fields: &serde_json::Value) -> bool {
@@ -1940,15 +1998,28 @@ mod tests {
     }
 
     #[test]
-    fn an_ontology_case_offers_promote_and_demote_on_its_iri() {
-        let (tags, fields) = ontology_request();
+    fn an_ontology_case_offers_the_verb_that_applies_it() {
+        use nostr_bbs_core::ontology_governance::decision_adopts_proposal;
+        let (mut tags, fields) = ontology_request();
         assert!(is_ontology_case(&tags, None));
-        assert_eq!(
-            decision_controls(&tags, &fields, None),
-            DecisionControls::PromoteDemote {
-                iri: SUBJECT.into()
-            }
-        );
+        for (level, verb) in [
+            ("content", "promote"),
+            ("schema", "promote"),
+            ("demotion", "demote"),
+        ] {
+            tags.retain(|t| t[0] != "level");
+            tags.push(tag("level", level));
+            let controls = decision_controls(&tags, &fields, None);
+            let (iri, adopt) = controls.ontology().expect("an ontology case");
+            assert_eq!((iri.as_str(), adopt.action_str()), (SUBJECT, verb));
+            let signed = serde_json::to_string(&adopt).unwrap();
+            assert!(decision_adopts_proposal(level, SUBJECT, &signed), "{level}");
+        }
+        // Without a level the relay treats the proposal as `content`.
+        tags.retain(|t| t[0] != "level");
+        let controls = decision_controls(&tags, &fields, None);
+        assert_eq!(controls.ontology().unwrap().1.action_str(), "promote");
+        assert_eq!(DecisionControls::ApproveReject.ontology(), None);
     }
 
     #[test]

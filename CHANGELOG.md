@@ -34,6 +34,75 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The forum index says "Posts not loaded yet" until the relay has answered for a section, instead of "No posts yet";
     for a members-only section only an authenticated answer counts. A section's topic count is hidden until its list is
     known, instead of reading "0 topics".
+- **The upper-case key fold covers the relay's bans, and folds only reviewed member rows (KF-62). Operator SQL, not run.**
+  Folding a row left behind by a removal makes that person a member again, so each member row now needs a recorded review.
+  Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **Admin routes match a member in any spelling (KF-62), `nostr-bbs-relay-worker`, `nostr-bbs-forum-client`.**
+  - Behaviour change: delete, suspend, silence and notes answer `404` when no member has the key. They answered success and
+    changed nothing. The delete reply gains `member_removed`.
+  - Fix: a ban or mute naming an upper-case key clears the cached state of the member it applies to.
+  - Fix: the notes window shows a failed load or save, and cannot overwrite notes it did not load.
+- **A proposal whose expiry would be ignored is refused (ADR-2013, KF-71), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
+  Behaviour change: a kind-31402 with an unreadable `stale_after`, or a `stale_after` and no `level` tag, is refused before
+  storage. It was taken as never expiring.
+- **An ontology case offers the one verb that applies it (ADR-2013), `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
+  `nostr-bbs-bbs-client`.** Demote on a demotion proposal, Promote on any other, each with Reject. New contract vectors
+  `proposal-decision-vectors.json`.
+- **A panel action cannot replace a decision (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`.** It is refused when its
+  signer holds a decision-like response at the same `d`, and `"approve "` is no longer read as a panel action.
+- **"Acknowledge all alerts" is accepted again (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`.** The case binding of 1.0.0-beta.24 refused a panel's own button, which names
+  no case. The relay now stores an admin's action that the stored panel declares, and it decides nothing.
+  New `nostr_bbs_core::governance::panel_action`.
+- **Two-origin test of the client's Stratum requests (ADR-2045), `nostr-bbs-client-core`.** The requests the forum builds,
+  checked against a real `stratum-gate` on another origin when `STRATUM_GATE_BIN` names one, and always against a copy of
+  its CORS rules. Tests only.
+- **The search worker's admin rule is one tested table (ADR-2047), `nostr-bbs-search-worker`.** No behaviour change: every
+  route but the status one needed an admin already. Its unused `JEV_*` variables are removed from `wrangler.toml`.
+- **An automatic promotion never overwrites a concurrent admin change (ADR-2006, KF-66), `nostr-bbs-relay-worker`.** The
+  promotion applies only to the row it read, and its audit row is written only with it, as for demotions. Both are now
+  tested with the production SQL.
+- **A `.meta` file is decided by the ACL of the resource it describes (ADR-2009, KF-65), `nostr-bbs-pod-worker`.**
+  - Behaviour change: `Control` of a folder no longer gives access to `x.meta` when `x` has its own ACL that does not
+    give it. Without an ACL of its own, `x.meta` still follows the folder's.
+- **Zone groups: two prerequisites of `ZONE_GROUPS_ENABLED` (ADR-2028), `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. The flags stay off. No schema change.**
+  - New admin route `POST /api/admin/zone-rotation/record` records the keys of epochs that predate the registry. It
+    exists only with `ZONE_ROTATION_ENABLED` on and writes only with `"apply": true`. Steps in
+    `docs/runbooks/deploy-phase-0-4.md`; not run anywhere.
+  - The client keeps a zone-key ticket that arrives before its signer's binding, still encrypted, and judges it again at
+    the next sign-in (KF-34).
+- **Pubkeys are stored and matched in lower case (ADR-2014), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: the relay refuses an event whose author is not lower-case hex (NIP-01).
+  - Fix: admin, web-of-trust and moderation routes store the key they are given in lower case, and removals match a row
+    stored in any case. Removing an admin by another spelling used to answer `ok` and change nothing.
+  - New operator steps, not run by any deploy, to fold rows already stored:
+    `docs/runbooks/normalising-mixed-case-pubkeys.md`. New `nostr_bbs_core::nip98::normalise_pubkey`.
+- **NIP-17 overlay: the adoption tests and restore drill ADR-2027 asks for, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. `RECIPIENT_KEYS_ENABLED` stays off and nothing changes with it off.**
+  - The recipient gate's decision is now `recipient_keys::admit_recipient`, run by the relay and by the tests.
+  - Fix, seen only with the flag on: the client recognises the relay's "not registered" refusal as the expected answer
+    for a non-member, as it does "not whitelisted".
+- **A decision signed after its proposal expired is refused (ADR-2013), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: a kind-31403 or an appeal signed after the case's `stale_after` is refused before storage with
+    `blocked: proposal_expired`. The relay used to take it until the five-minute sweep closed the case. The signed
+    `created_at` is compared; the expiry second is in time. A supersession that rejects is still taken.
+  - `GET /api/governance/decisions` entries gain `proposal_stale_after` and `signed_after_expiry`, which mark decisions
+    taken before this rule. They stay in force; `scripts/sql/decisions-signed-after-expiry.sql` lists them (read-only).
+  - New `nostr_bbs_core::governance::{expired_proposal_refusal, PROPOSAL_EXPIRED}` and vectors
+    `contracts/governance/v1/expired-proposal-vectors.json`.
+- **Content a moderator removed cannot come back or get stuck (KF-67, KF-69), `nostr-bbs-relay-worker`,
+  `nostr-bbs-forum-client`. No schema change.**
+  - Fix: a kind-31403 whose decision row records a removal is refused by the store itself, so a delivery or an envelope
+    repair already under way cannot store it again. A second "delete" of a removed decision deletes a copy that was stored.
+  - Fix: a decision removed between its projection and its store is not undone; it stands, with its removal record.
+  - Behaviour change: a report "delete" whose DELETE failed answers `503` with `deleteError` and leaves the report pending;
+    it answered `200` and closed the report. For a kanban approval with no decision row, the attestation is written with the
+    DELETE or neither is.
+  - The admin reports page no longer says "No pending reports" when the list could not be loaded, loads 200 reports rather
+    than 50, and says when there may be more.
 
 ## [1.0.0-beta.24] — 2026-12-21
 

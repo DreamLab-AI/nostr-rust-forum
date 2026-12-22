@@ -438,9 +438,6 @@ const DEMOTION_UPDATE_SQL: &str = r#"UPDATE whitelist
  AND last_active_at IS ?6 AND trust_level_updated_at IS ?7
  AND days_active = ?8 AND posts_read = ?9 AND posts_created = ?10
  AND mod_actions_against = ?11"#;
-const DEMOTION_AUDIT_SQL: &str = r#"INSERT INTO admin_log
- (actor_pubkey, action, target_pubkey, previous_value, new_value, reason, created_at)
- SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE changes() = 1"#;
 
 /// Apply one demotion against a D1 handle: the trust-level `UPDATE` and the
 /// `admin_log` audit `INSERT` submitted as a single batch, which Cloudflare
@@ -486,7 +483,7 @@ pub(crate) async fn commit_demotion_d1(
             .map_err(|e| format!("update bind failed: {e:?}"))?;
 
         let audit = db
-            .prepare(DEMOTION_AUDIT_SQL)
+            .prepare(crate::trust::TRUST_AUDIT_SQL)
             .bind(&[
                 JsValue::from_str("system"),
                 JsValue::from_str("trust_level_change"),
@@ -1226,5 +1223,57 @@ mod tests {
         ));
         assert_eq!(r.scanned, 20);
         assert_eq!(r.demoted, 20);
+    }
+
+    /// The sweep's two statements against the production schema, for an idle TL2
+    /// row, after `concurrent` has run between the read and the write. Returns
+    /// the level left and the number of audit rows.
+    fn demote_after(concurrent: &str) -> (i32, i64) {
+        let pk = "a".repeat(64);
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL, [])
+            .unwrap();
+        for sql in crate::ENSURE_CREATE_STMTS {
+            c.execute(sql, []).unwrap();
+        }
+        c.execute(
+            "INSERT INTO whitelist (pubkey, added_at, trust_level, last_active_at) \
+             VALUES (?1, 1, 2, 10)",
+            [&pk],
+        )
+        .unwrap();
+        c.execute_batch(concurrent).unwrap();
+        c.execute(
+            DEMOTION_UPDATE_SQL,
+            rusqlite::params![0, NOW, pk, 2, 0, 10, None::<i64>, 0, 0, 0, 0],
+        )
+        .unwrap();
+        c.execute(
+            crate::trust::TRUST_AUDIT_SQL,
+            rusqlite::params!["system", "trust_level_change", pk, "2", "0", "idle", NOW],
+        )
+        .unwrap();
+        let level = c.query_row("SELECT trust_level FROM whitelist", [], |r| r.get(0));
+        let audits = c.query_row("SELECT COUNT(*) FROM admin_log", [], |r| r.get(0));
+        (level.unwrap(), audits.unwrap())
+    }
+
+    #[test]
+    fn the_production_sql_demotes_only_the_row_that_was_read() {
+        assert_eq!(demote_after(""), (0, 1));
+        for (concurrent, level) in [
+            ("trust_level = 3", 3),
+            ("trust_level_updated_at = 50", 2),
+            ("is_admin = 1", 2),
+            ("last_active_at = 11", 2),
+            ("last_active_at = NULL", 2),
+            ("days_active = 1", 2),
+            ("posts_read = 1", 2),
+            ("posts_created = 1", 2),
+            ("mod_actions_against = 1", 2),
+        ] {
+            let sql = format!("UPDATE whitelist SET {concurrent}");
+            assert_eq!(demote_after(&sql), (level, 0), "{concurrent}");
+        }
     }
 }

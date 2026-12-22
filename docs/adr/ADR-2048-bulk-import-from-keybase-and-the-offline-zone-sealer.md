@@ -12,7 +12,7 @@ owner: jjohare
 review_trigger: a second source adapter (Discord, Slack or Matrix); the first production cutover that uses the pipeline; any proposal for the tool to make a network call or to mint or grant zone keys itself; a change to how archive keys or profile successors are shown
 repo: nostr-rust-forum
 evidence_class: source
-acceptance_boundary: Source on main shows the crate, its binary and Keybase adapter, the no-network dependency position, the zone-migrate offline sealing commands it hands over to, and the design and security documents. It does not establish that the pipeline has been run against a real archive or a production stack, that its end-to-end test passes at this commit (not run), or that the operator's cutover runbook has been followed. implementation_status is complete for the stated scope, one adapter (Keybase), because the design lists other adapters as non-goals. Decision status stays proposed until the owner ratifies a decision recorded after the fact.
+acceptance_boundary: Source on main shows the crate, its binary and Keybase adapter, the no-network dependency position, the zone-migrate offline sealing commands it hands over to, and the design and security documents. It does not establish that the pipeline has been run against a real archive or a production stack, that its end-to-end test passes at this commit (not run), or that the operator's cutover runbook has been followed. implementation_status is complete for the stated scope, one adapter (Keybase), because the design lists other adapters as non-goals. The owner accepted the decision on 2026-12-20.
 ---
 
 # ADR-2048 — Bulk import from Keybase runs offline and seals encrypted zones before upload

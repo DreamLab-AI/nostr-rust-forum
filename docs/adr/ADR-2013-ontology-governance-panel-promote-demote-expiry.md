@@ -81,3 +81,53 @@ Executed (fixture binaries: `vault 0.1.0`, `ontomark 0.7.0`, scratch corpus copi
 - `bash scripts/e2e-ontology-promotion.sh` → 30 passed, 0 failed.
 - `E2E_REAL_VAULT=1 E2E_LEDGER=stub E2E_VAULT_BIN=$(command -v vault) bash scripts/e2e-ontology-promotion.sh` → 100 passed, 0 failed.
 - Real Loom ledger (`E2E_LEDGER=loom`) was not run: no `loom-facade` build in this container, so the stub ledger stood in. The attest HTTP contract is held by agentbox ADR-2109.
+
+## Note 2026-12-21: a decision signed after expiry is refused
+
+Decision 4 says expiry "must stop the apply". It did not, for the length of a cron interval: only the sweep read
+`stale_after`, so a decision signed after the expiry and received before the sweep closed the case was taken and
+projected like any other. The relay now refuses it. In source and tested; not deployed.
+
+- **Rule** (`nostr_bbs_core::governance::expired_proposal_refusal`). The event's own signed `created_at` is compared with
+  the case's `stale_after`, by the predicate the sweep uses: later is late, the expiry second itself is in time. Late
+  events are refused before storage with `blocked: proposal_expired`.
+- **First-order decisions:** refused whatever the outcome. The case closes without a decision, as decision 4 says.
+- **Supersessions:** refused unless the outcome is `reject`. Anything else would be a late decision under another name;
+  rejecting must stay possible, or a wrong promotion could no longer be taken back once its proposal had aged out.
+- **Appeals:** refused. The reopened case could take no decision, and the sweep would close it. An appeal signed in time
+  still reopens the case; if nobody decides it before the expiry, the sweep closes it as before.
+- **Clock skew.** The signer's clock decides and no tolerance is added. A fast clock can cost a signer the last seconds. A
+  back-dated decision is taken while the case is still open: `created_at` is the signer's word, and the relay's own check
+  is only that it lies within seven days. The sweep, every five minutes on the relay's clock, ends that window. Comparing
+  the relay's clock instead would refuse a decision signed in time and delivered late, which the record does not ask for.
+- **Decisions already stored.** Some may have been taken late; no live database was read. They are not deleted or
+  changed: they stay in force, a repeat is acknowledged, and the envelope repair restores them, because the decision row
+  is the record. `GET /api/governance/decisions` now marks them (`proposal_stale_after`, `signed_after_expiry`), and
+  `scripts/sql/decisions-signed-after-expiry.sql` lists them, read-only. One in force whose outcome is not `reject` can be
+  taken back with a supersession that rejects. Whether to do that is the owner's decision, case by case.
+- **Contract.** `contracts/governance/v1/expired-proposal-vectors.json`. A consumer that applies decisions must make the
+  comparison itself, since a relay may hold late decisions from before this rule.
+- **Still open.** An expiry exists only on a request that carries a `level` tag (decision 5), so an agent that leaves the
+  tag out gets a case that never expires.
+- **The verification script is out of date.** `scripts/e2e-ontology-promotion.sh`, named in `verified_paths` and the
+  review trigger, drives the apply path of the retired agent runtime. Its relay half (projection and expiry SQL) still
+  describes this repository; its apply half proves nothing about the consumer in use. It was not run for this note.
+
+## Note 2026-12-22: an unreadable expiry is refused, and each proposal has one adopting verb
+
+In source and tested; not deployed.
+
+- **Expiry.** Decision 5 leaves a case with an unreadable `stale_after`, or without a `level` tag, out of the sweep. The
+  relay now refuses such a request before storage when it declares a `stale_after`: `invalid: proposal_expiry_unreadable`
+  or `invalid: proposal_level_missing`. This closes the "still open" item of the note above for a request that declares an
+  expiry. One that declares none is still admitted and never expires. A repeat of a request its case already holds is
+  acknowledged, and cases already open are not changed.
+- **No upper bound.** Neither this record nor the contract limits how far away an expiry may be, and none was added.
+- **Which verb adopts a proposal.** `promote` adopts a `content` or `schema` proposal, `demote` a `demotion`, `approve`
+  either; `promote` and `demote` must name the proposal's subject. The rule is
+  `nostr_bbs_core::ontology_governance::decision_adopts_proposal`, with vectors in
+  `contracts/governance/v1/proposal-decision-vectors.json`. It binds the consumer that applies decisions; the relay
+  records either verb as before.
+- **The panel.** The clients used to offer Promote, Demote and Reject on every ontology case, one of which could apply
+  nothing. They now offer **Demote and Reject** on a demotion proposal and **Promote and Reject** on any other. The panel
+  definition still declares all three actions. This follows a recommendation and is the owner's to reverse.

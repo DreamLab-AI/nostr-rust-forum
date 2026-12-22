@@ -115,6 +115,70 @@ pub(crate) fn verdict(route: &Route, member: bool) -> Result<(), &'static str> {
     }
 }
 
+/// The switches the recipient gate reads, resolved once per event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GateFlags {
+    /// `RECIPIENT_KEYS_ENABLED` (ADR-2027).
+    pub recipient_keys: bool,
+    /// `ZONE_GROUPS_ENABLED` (ADR-2028).
+    pub zone_groups: bool,
+}
+
+/// The lookups [`admit_recipient`] may make. `NostrRelayDO` answers them from
+/// D1 through its memos; the adoption tests answer them from SQLite with the
+/// same statements.
+#[async_trait::async_trait(?Send)]
+pub(crate) trait RecipientIo {
+    /// Whether `key` is an unrevoked epoch key of some zone.
+    async fn is_epoch_key(&self, key: &str) -> bool;
+    /// The inbox registration of `key`, a revoked one included.
+    async fn registration(&self, key: &str) -> Option<KeyRow>;
+    /// Whether `pubkey` is on the whitelist.
+    async fn is_member(&self, pubkey: &str) -> bool;
+}
+
+/// The gift-wrap recipient gate, for the wrap's first `p` value (`None` when it
+/// has none).
+///
+/// With both flags off this is the original rule and makes only the original
+/// lookup: a declared ingress recipient, else a whitelisted one, else the
+/// historical refusal. The flag-gated tables are never read.
+pub(crate) async fn admit_recipient<I: RecipientIo + ?Sized>(
+    io: &I,
+    flags: GateFlags,
+    recipient: Option<&str>,
+    is_ingress: bool,
+) -> Result<(), &'static str> {
+    let Some(pk) = recipient else {
+        return Err(REASON_NOT_WHITELISTED);
+    };
+    // ADR-2028 decision 8: a registered, unrevoked epoch key is a zone's
+    // recipient. There is no owner to check, so no whitelist read; ingress
+    // and the inbox route behave as before for every other key.
+    if !is_ingress && flags.zone_groups && io.is_epoch_key(pk).await {
+        return Ok(());
+    }
+    if !flags.recipient_keys {
+        return if is_ingress || io.is_member(pk).await {
+            Ok(())
+        } else {
+            Err(REASON_NOT_WHITELISTED)
+        };
+    }
+    let row = if is_ingress {
+        None
+    } else {
+        io.registration(pk).await
+    };
+    let route = route(is_ingress, row.as_ref());
+    let member = match &route {
+        Route::OwnerMustBeMember(owner) => io.is_member(owner).await,
+        Route::RecipientMustBeMember => io.is_member(pk).await,
+        _ => false,
+    };
+    verdict(&route, member)
+}
+
 /// Set A: the authed pubkey plus its registered inbox keys, lowercase, unique.
 pub(crate) fn read_set(authed: &str, extra: &[String]) -> Vec<String> {
     let mut out = vec![authed.to_ascii_lowercase()];

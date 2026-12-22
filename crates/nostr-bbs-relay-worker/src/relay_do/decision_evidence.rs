@@ -30,6 +30,27 @@ mod tests {
 
     const APPROVE: &str = r#"{"action":"approve","reasoning":"the grant holds"}"#;
 
+    /// A decision taken before the relay refused late ones (ADR-2013) is still
+    /// served, marked, through the route's own statement.
+    #[test]
+    fn a_stored_decision_signed_after_expiry_is_served_and_marked() {
+        let (relay, request) = Relay::with_case("open", None);
+        let d = decide(DECIDER, 100, &request, APPROVE);
+        let admitted = block_on(decision_gate::admit(&relay, &d)).unwrap().unwrap();
+        block_on(decision_gate::project_and_store(&relay, &d, &admitted)).unwrap();
+        for (expiry, late) in [(100, false), (99, true)] {
+            relay
+                .conn
+                .execute("UPDATE broker_cases SET stale_after = ?1", [expiry])
+                .unwrap();
+            let v: Value = serde_json::from_str(&api_response(&relay)).unwrap();
+            let entry = &v["decisions"][0];
+            assert_eq!(entry["proposal_stale_after"], f64::from(expiry));
+            assert_eq!(entry["signed_after_expiry"], late);
+            assert_eq!(entry["link_status"], "signed");
+        }
+    }
+
     fn supersede(relay: &Relay, at: u64, target: &NostrEvent, content: &str) -> NostrEvent {
         let e = sign(
             DECIDER,

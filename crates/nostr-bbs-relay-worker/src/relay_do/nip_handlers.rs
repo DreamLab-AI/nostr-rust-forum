@@ -799,6 +799,9 @@ pub(crate) struct SupersededDecisionRow {
     /// Its successor, if it has been superseded already.
     #[serde(default)]
     pub superseded_by: Option<String>,
+    /// When the proposal on that case expires (ADR-2013); `None` for never.
+    #[serde(default)]
+    pub stale_after: Option<f64>,
 }
 
 /// Why an appeal is refused (stage error `projection-failed`).
@@ -1506,57 +1509,11 @@ impl NostrRelayDO {
         // the delegation is scoped to one case and the delegating admin stays
         // on the row. Everyone else is refused exactly as before.
         if event.kind == governance::KIND_ACTION_RESPONSE {
-            let case_id = governance::extract_d_tag(&event.tags).unwrap_or_default();
-            let (is_reviewer, delegated) = if is_admin || case_id.is_empty() {
-                (false, false)
-            } else {
-                (
-                    self.is_reviewer(&event.pubkey).await,
-                    self.is_delegated_for_case(case_id, &event.pubkey).await,
-                )
-            };
-            let admission = response_admission(is_admin, is_reviewer, delegated);
-            if !admission.is_admitted() {
-                Self::send_ok(ws, &event.id, false, admission.reason());
+            if let Some(reason) =
+                super::decision_gate::response_ingest_refusal(self, &event, is_admin).await
+            {
+                Self::send_ok(ws, &event.id, false, reason);
                 return;
-            }
-
-            // A first-order decision must cite the request its case holds.
-            // Checked HERE, before `save_event`: storing a 31403 evicts the
-            // signer's earlier 31403 with the same `d`, so a decision whose
-            // `d` names one case and whose `e` cites another request (a
-            // member's kanban request reusing a live case's id) would replace
-            // the signer's real decision on that case even though its
-            // projection is then refused. See `decision_binding`.
-            if super::decision_binding::binds_by_request(&event) {
-                let held = self.case_request(case_id).await;
-                if let Some(reason) =
-                    super::decision_binding::response_binding_refusal(&event, &held)
-                {
-                    Self::send_ok(ws, &event.id, false, reason);
-                    return;
-                }
-            }
-
-            // FR2.2: a decision on a consequential case must carry the human's
-            // own words. Enforced HERE, before `save_event`, because a 31403 is
-            // a signed event any client or script can publish straight to the
-            // relay — a rule that lives only in the forum UI is a suggestion,
-            // and the point of FR2.2 is that a signed decision represents a
-            // judgement a human actually formed. A refusal never fills the
-            // rationale in; absence is refused, not papered over.
-            if !case_id.is_empty() {
-                if let Some(effective) = self.case_effective_tier(case_id).await {
-                    let (action, reasoning) = response_action_and_reasoning(&event.content);
-                    if let Some(action) = action {
-                        if let Err(e) =
-                            governance::check_rationale(effective, &action, reasoning.as_deref())
-                        {
-                            Self::send_ok(ws, &event.id, false, e.reason());
-                            return;
-                        }
-                    }
-                }
             }
         }
 
@@ -2194,7 +2151,7 @@ impl NostrRelayDO {
             // enforced. Only respected when the signer is an admin on this relay.
             if matches!(event.kind, KIND_BAN | KIND_MUTE | KIND_UNBAN | KIND_UNMUTE) && is_admin {
                 self.mirror_moderation_action(&event).await;
-                if let Some(target) = filter::tag_value(&event, "p") {
+                if let Some(target) = moderation_target(&event) {
                     self.mod_cache.invalidate(&target);
                 }
             }
@@ -2222,32 +2179,172 @@ impl NostrRelayDO {
     }
 
     fn validate_event(event: &NostrEvent) -> bool {
-        if event.id.len() != 64 || event.pubkey.len() != 64 || event.sig.len() != 128 {
-            return false;
-        }
+        event_shape_ok(event, auth::js_now_secs())
+    }
+}
 
-        let is_reg = event.kind == 0 || event.kind == 9024;
-        let max_content = if is_reg {
-            MAX_REGISTRATION_CONTENT_SIZE
-        } else {
-            MAX_CONTENT_SIZE
-        };
-        if event.content.len() > max_content {
-            return false;
-        }
+/// Whether an event may go on to its signature check at time `now`: its
+/// identifiers, sizes and `created_at` are within the relay's limits.
+fn event_shape_ok(event: &NostrEvent, now: u64) -> bool {
+    if !identifiers_ok(event) {
+        return false;
+    }
 
-        if event.tags.len() > MAX_TAG_COUNT {
-            return false;
-        }
-        for tag in &event.tags {
-            for v in tag {
-                if v.len() > MAX_TAG_VALUE_SIZE {
-                    return false;
-                }
+    let is_reg = event.kind == 0 || event.kind == 9024;
+    let max_content = if is_reg {
+        MAX_REGISTRATION_CONTENT_SIZE
+    } else {
+        MAX_CONTENT_SIZE
+    };
+    if event.content.len() > max_content {
+        return false;
+    }
+
+    if event.tags.len() > MAX_TAG_COUNT {
+        return false;
+    }
+    for tag in &event.tags {
+        for v in tag {
+            if v.len() > MAX_TAG_VALUE_SIZE {
+                return false;
             }
         }
+    }
 
-        timestamp_drift_ok(event, auth::js_now_secs())
+    timestamp_drift_ok(event, now)
+}
+
+/// Record a moderation event. Binds: id, action, target, admin, reason,
+/// expiry, event id and the event's signed `created_at` (not the time of
+/// receipt: the newest action wins, in the order the admin signed them).
+const MIRROR_MODERATION_SQL: &str = "INSERT INTO moderation_actions \
+     (id, action, target_pubkey, performed_by, reason, expires_at, event_id, created_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+     ON CONFLICT (id) DO NOTHING";
+
+/// What a moderation event records in `moderation_actions`.
+struct ModerationRow<'a> {
+    id: String,
+    action: &'static str,
+    target: String,
+    reason: Option<&'a str>,
+    /// Only a mute expires (its NIP-40 `expiration` tag).
+    expires_at: Option<i64>,
+}
+
+/// The row a ban, mute, unban or unmute records; `None` for another kind or an
+/// event that names nobody.
+fn moderation_row(event: &NostrEvent) -> Option<ModerationRow<'_>> {
+    let action = match event.kind {
+        KIND_BAN => "ban",
+        KIND_MUTE => "mute",
+        KIND_UNBAN => "unban",
+        KIND_UNMUTE => "unmute",
+        _ => return None,
+    };
+    Some(ModerationRow {
+        id: format!("mirror:{}", event.id),
+        action,
+        target: moderation_target(event)?,
+        reason: (!event.content.is_empty()).then_some(event.content.as_str()),
+        expires_at: (event.kind == KIND_MUTE)
+            .then(|| filter::tag_value(event, "expiration")?.parse().ok())
+            .flatten(),
+    })
+}
+
+/// The key a moderation event acts on, in lower case: `load_state` looks a
+/// member up by their own key, which [`identifiers_ok`] holds to that spelling.
+pub(crate) fn moderation_target(event: &NostrEvent) -> Option<String> {
+    filter::tag_value(event, "p").map(|p| p.to_ascii_lowercase())
+}
+
+/// Whether the id, author and signature have the shape NIP-01 gives them.
+///
+/// The author must be lower-case hex. The signature check alone does not see
+/// to that: the event id is a hash over the author as written, so an event
+/// whose author is spelled in upper case verifies, and every table here would
+/// then hold one key under two names (a ban or a removal on one spelling would
+/// not reach the other).
+pub(crate) fn identifiers_ok(event: &NostrEvent) -> bool {
+    event.id.len() == 64
+        && event.sig.len() == 128
+        && nostr_bbs_core::nip98::is_canonical_pubkey(&event.pubkey)
+}
+
+#[cfg(test)]
+mod key_spelling_tests {
+    use super::*;
+    use nostr_bbs_core::event::{compute_event_id, UnsignedEvent};
+    use nostr_bbs_core::keys::signing_key_from_bytes;
+
+    /// An event signed over its author as spelled, which is what a client that
+    /// wanted a second identity for one key would send.
+    fn signed_as(author: &str) -> NostrEvent {
+        let key = signing_key_from_bytes(&[7; 32]).unwrap();
+        let unsigned = UnsignedEvent {
+            pubkey: author.to_string(),
+            created_at: 1,
+            kind: 1,
+            tags: vec![vec!["p".into(), "AB".repeat(32)]],
+            content: String::new(),
+        };
+        let id = compute_event_id(&unsigned);
+        let sig = key.sign_raw(&id, &[0; 32]).unwrap();
+        NostrEvent {
+            id: hex::encode(id),
+            pubkey: unsigned.pubkey,
+            created_at: unsigned.created_at,
+            kind: unsigned.kind,
+            tags: unsigned.tags,
+            content: unsigned.content,
+            sig: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    #[test]
+    fn an_author_spelled_in_upper_case_verifies_but_is_refused() {
+        let author = hex::encode(
+            signing_key_from_bytes(&[7; 32])
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+        );
+        let plain = signed_as(&author);
+        assert!(nostr_bbs_core::verify_event_strict(&plain).is_ok());
+        assert!(identifiers_ok(&plain));
+        assert!(event_shape_ok(&plain, 1));
+
+        let shouted = signed_as(&author.to_ascii_uppercase());
+        assert!(
+            nostr_bbs_core::verify_event_strict(&shouted).is_ok(),
+            "the signature check does not catch it"
+        );
+        assert!(!identifiers_ok(&shouted));
+        assert!(!event_shape_ok(&shouted, 1));
+    }
+
+    #[test]
+    fn a_ban_is_recorded_against_the_lower_case_key() {
+        assert_eq!(
+            moderation_target(&signed_as(&"ab".repeat(32))),
+            Some("ab".repeat(32))
+        );
+        // The stored row, which the ban gate reads.
+        let mut e = signed_as(&"ab".repeat(32));
+        assert!(moderation_row(&e).is_none(), "a post records nothing");
+        e.tags.push(vec!["expiration".into(), "90".into()]);
+        for (kind, action, expires) in [
+            (KIND_BAN, "ban", None),
+            (KIND_MUTE, "mute", Some(90)),
+            (KIND_UNBAN, "unban", None),
+            (KIND_UNMUTE, "unmute", None),
+        ] {
+            e.kind = kind;
+            let row = moderation_row(&e).unwrap();
+            assert_eq!((row.action, row.expires_at), (action, expires));
+            assert_eq!(row.target, "ab".repeat(32));
+        }
     }
 }
 
@@ -2721,6 +2818,21 @@ impl NostrRelayDO {
                 Self::send_ok(ws, &event.id, false, reason);
             }
         }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl crate::recipient_keys::RecipientIo for NostrRelayDO {
+    async fn is_epoch_key(&self, key: &str) -> bool {
+        self.cached_epoch_zone(key).await.is_some()
+    }
+
+    async fn registration(&self, key: &str) -> Option<crate::recipient_keys::KeyRow> {
+        self.cached_recipient_row(key).await
+    }
+
+    async fn is_member(&self, pubkey: &str) -> bool {
+        self.is_whitelisted(pubkey).await
     }
 }
 
@@ -3541,45 +3653,19 @@ impl NostrRelayDO {
         fresh
     }
 
-    /// The gift-wrap recipient gate. Feature off: `is_ingress`, else the
-    /// recipient must be whitelisted, with the historical refusal. Feature on:
-    /// ingress, else a registered inbox key judged by its owner's membership,
-    /// else the key itself must be a member.
+    /// The gift-wrap recipient gate: [`crate::recipient_keys::admit_recipient`]
+    /// with this deployment's flags and D1.
     async fn gift_wrap_recipient_verdict(
         &self,
         event: &NostrEvent,
         is_ingress: bool,
     ) -> std::result::Result<(), &'static str> {
-        use crate::recipient_keys::{route, verdict, Route, REASON_NOT_WHITELISTED};
-        let Some(pk) = gift_wrap_recipient(event) else {
-            return Err(REASON_NOT_WHITELISTED);
+        let flags = crate::recipient_keys::GateFlags {
+            recipient_keys: self.recipient_keys_enabled(),
+            zone_groups: self.zone_groups_enabled(),
         };
-        // ADR-2028 decision 8: a registered, unrevoked epoch key is a zone's
-        // recipient. There is no owner to check, so no whitelist read; ingress
-        // and the inbox route behave as before for every other key.
-        if !is_ingress && self.zone_groups_enabled() && self.cached_epoch_zone(&pk).await.is_some()
-        {
-            return Ok(());
-        }
-        if !self.recipient_keys_enabled() {
-            return if is_ingress || self.is_whitelisted(&pk).await {
-                Ok(())
-            } else {
-                Err(REASON_NOT_WHITELISTED)
-            };
-        }
-        let row = if is_ingress {
-            None
-        } else {
-            self.cached_recipient_row(&pk).await
-        };
-        let route = route(is_ingress, row.as_ref());
-        let member = match &route {
-            Route::OwnerMustBeMember(owner) => self.is_whitelisted(owner).await,
-            Route::RecipientMustBeMember => self.is_whitelisted(&pk).await,
-            _ => false,
-        };
-        verdict(&route, member)
+        let recipient = gift_wrap_recipient(event);
+        crate::recipient_keys::admit_recipient(self, flags, recipient.as_deref(), is_ingress).await
     }
 
     /// Phase 2: whether registered recipient keys are honoured. Only the exact
@@ -5888,57 +5974,25 @@ impl NostrRelayDO {
     /// signer + target + created_at) so `load_state` can apply latest-wins and
     /// cancel a prior ban/mute.
     pub(crate) async fn mirror_moderation_action(&self, event: &NostrEvent) {
-        let action = match event.kind {
-            KIND_BAN => "ban",
-            KIND_MUTE => "mute",
-            KIND_UNBAN => "unban",
-            KIND_UNMUTE => "unmute",
-            _ => return,
-        };
-
-        let Some(target) = filter::tag_value(event, "p") else {
+        let Some(row) = moderation_row(event) else {
             return;
-        };
-
-        // expires_at: mutes may carry a NIP-40 style `expiration` tag. Bans,
-        // unbans and unmutes never expire; we persist NULL.
-        let expires_at: Option<i64> = if action == "mute" {
-            filter::tag_value(event, "expiration").and_then(|s| s.parse::<i64>().ok())
-        } else {
-            None
-        };
-
-        let reason: Option<&str> = if event.content.is_empty() {
-            None
-        } else {
-            Some(event.content.as_str())
         };
 
         let Ok(db) = self.env.d1("DB") else {
             return;
         };
 
-        let row_id = format!("mirror:{}", event.id);
-        // P0-4(a): persist the event's signed `created_at` (not receipt time) so
-        // `load_state` latest-wins ordering between ban/unban (and mute/unmute)
-        // follows the admin's intended sequence even under out-of-order delivery.
-        let created_at = event.created_at;
-
-        let sql = "INSERT INTO moderation_actions \
-             (id, action, target_pubkey, performed_by, reason, expires_at, event_id, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-             ON CONFLICT (id) DO NOTHING";
-        let Ok(stmt) = db.prepare(sql).bind(&[
-            JsValue::from_str(&row_id),
-            JsValue::from_str(action),
-            JsValue::from_str(&target),
-            JsValue::from_str(&event.pubkey),
-            reason.map(JsValue::from_str).unwrap_or(JsValue::NULL),
-            expires_at
-                .map(|v| JsValue::from_f64(v as f64))
-                .unwrap_or(JsValue::NULL),
-            JsValue::from_str(&event.id),
-            JsValue::from_f64(created_at as f64),
+        let text = JsValue::from_str;
+        let Ok(stmt) = db.prepare(MIRROR_MODERATION_SQL).bind(&[
+            text(&row.id),
+            text(row.action),
+            text(&row.target),
+            text(&event.pubkey),
+            row.reason.map_or(JsValue::NULL, text),
+            row.expires_at
+                .map_or(JsValue::NULL, |v| JsValue::from_f64(v as f64)),
+            text(&event.id),
+            JsValue::from_f64(event.created_at as f64),
         ]) else {
             return;
         };

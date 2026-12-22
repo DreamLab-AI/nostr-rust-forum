@@ -38,6 +38,7 @@ use super::inbox_key::{
 use super::key_owner::{self, Lease, Owner, Session, Switch};
 use super::keyset::{self, SendKeyError};
 use super::read_cache::ReadCache;
+use super::unbound_tickets::{self, HeldTicket};
 use super::wrap_queue::{Slot, Started, WrapQueue};
 use super::{is_zone_message, read_outcome, resolve_event, validate_grant, ZoneKey};
 use crate::relay::{EventCallback, Filter, RelayConnection};
@@ -1296,7 +1297,13 @@ impl ZoneKeyStore {
             subscription_targets(&me, None),
             self.wrap_handler(relay, signer.clone(), lease.clone(), false, false),
         );
+        let replay = {
+            let handler = self.wrap_handler(relay, signer.clone(), lease.clone(), false, false);
+            let lease = lease.clone();
+            async move { store.replay_unbound(&lease, handler).await }
+        };
         if !recipient_keys_enabled() {
+            spawn_local(replay);
             return;
         }
         // Inbox key: create, restore or confirm it, then listen on it too.
@@ -1340,6 +1347,7 @@ impl ZoneKeyStore {
                     web_sys::console::warn_1(&format!("[zone-key] inbox key: {e}").into());
                 }
             }
+            replay.await;
         });
     }
 
@@ -1858,14 +1866,25 @@ impl ZoneKeyStore {
         let me = lease.owner().as_str();
         match ticket_verdict(opened, me, loaded_bindings().as_ref(), now_secs()) {
             TicketVerdict::Retry => WrapOutcome::Retry,
-            // Left unmarked for a later session's bindings; holds nothing now.
-            TicketVerdict::Unbound => WrapOutcome::Unreadable,
+            // Kept for a later session's bindings; holds nothing now.
+            TicketVerdict::Unbound { group, epoch } => {
+                let held = HeldTicket {
+                    group,
+                    epoch,
+                    wrap: wrap.clone(),
+                };
+                self.update_unbound(lease, |list| unbound_tickets::hold(list, held))
+                    .await;
+                WrapOutcome::Unreadable
+            }
             // The outer unwrap opened, but the ticket's own decrypt did not: a
             // NIP-07 refusal is held and retried, never a final refusal.
             TicketVerdict::SignerFailed(e) => unwrap_failure_outcome(&e, failure.0, failure.1),
             TicketVerdict::Refuse(why) => {
                 web_sys::console::warn_1(&format!("[zone-key] ticket refused: {why}").into());
                 self.mark_processed(&wrap.id).await;
+                self.update_unbound(lease, |list| unbound_tickets::release(list, &wrap.id))
+                    .await;
                 WrapOutcome::Settled
             }
             TicketVerdict::Accept(key) => {
@@ -1878,11 +1897,49 @@ impl ZoneKeyStore {
                 }
                 if outcome.settled() {
                     self.mark_processed(&wrap.id).await;
+                    self.update_unbound(lease, |list| unbound_tickets::release(list, &wrap.id))
+                        .await;
                     WrapOutcome::Settled
                 } else {
                     WrapOutcome::Retry
                 }
             }
+        }
+    }
+
+    /// Change the lease's identity's held tickets. Best effort: when the
+    /// device cannot store one, the ticket is where it was before, on the
+    /// relay and unread.
+    async fn update_unbound(
+        &self,
+        lease: &Lease,
+        change: impl FnOnce(&mut Vec<HeldTicket>) -> bool,
+    ) {
+        let saved = match ForumDb::open().await {
+            Ok(db) => db
+                .update_unbound_tickets(lease.owner(), change)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !saved {
+            web_sys::console::warn_1(&"[zone-key] held tickets not saved".into());
+        }
+    }
+
+    /// Hand the tickets kept from earlier sessions to `handler`, as if the
+    /// relay had just delivered them: this session's bindings may name their
+    /// signer. A warm sync does not page back that far on its own. Called once
+    /// per sign-in, after every key a wrap can be addressed to is known, and
+    /// never with `ZONE_GROUPS_ENABLED` off.
+    async fn replay_unbound(&self, lease: &Lease, handler: EventCallback) {
+        let stored = async {
+            let db = ForumDb::open().await.ok()?;
+            db.unbound_tickets(lease.owner()).await.ok()
+        };
+        let on = super::tickets::zone_groups_enabled();
+        for ticket in unbound_tickets::to_replay(on, stored).await {
+            handler(ticket.wrap);
         }
     }
 

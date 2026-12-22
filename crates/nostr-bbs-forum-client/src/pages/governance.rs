@@ -135,7 +135,7 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
                     &a.agent_pubkey,
                 );
                 let panel = resolved.map(|p| p.context());
-                // ADR-2013: an ontology case is decided by Promote / Demote on
+                // ADR-2013: an ontology case is decided by Promote or Demote on
                 // the subject IRI, which the signed 31403 must name.
                 let controls = governance_view::decision_controls(
                     &a.tags,
@@ -455,14 +455,7 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let panel_d_tag = panel.d_tag.clone();
     let panel_event_id = panel.event_id.clone();
-    // The `a` tag binds a panel-level decision to THIS author's panel even
-    // after the definition is republished under a new event id.
-    let panel_a_tag = format!(
-        "{}:{}:{}",
-        nostr_bbs_core::governance::KIND_PANEL_DEFINITION,
-        panel.agent_pubkey,
-        panel.d_tag
-    );
+    let panel_agent = panel.agent_pubkey.clone();
     // F6: supersession history for this panel's case (DDD §7a.3).
     let history_d_tag = panel.d_tag.clone();
 
@@ -498,7 +491,7 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
                         let action_id = action_id.clone();
                         let d_tag = panel_d_tag.clone();
                         let event_id = panel_event_id.clone();
-                        let a_tag = panel_a_tag.clone();
+                        let agent = panel_agent.clone();
                         let relay = relay.clone();
                         move |_: web_sys::MouseEvent| {
                             if loading.get_untracked() || sent.get_untracked() {
@@ -510,22 +503,17 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
                             };
                             loading.set(true);
                             rejected.set(false);
-                            let content = nostr_bbs_core::governance::canonical_json_string(&serde_json::json!({
-                                "action": action_id,
-                                "reasoning": format!("Human selected '{action_id}' on this panel via the governance UI"),
-                            }));
                             let now = (js_sys::Date::now() / 1000.0) as u64;
-                            let unsigned = nostr_bbs_core::UnsignedEvent {
-                                pubkey,
-                                created_at: now,
-                                kind: nostr_bbs_core::governance::KIND_ACTION_RESPONSE,
-                                tags: vec![
-                                    vec!["d".to_string(), d_tag.clone()],
-                                    vec!["e".to_string(), event_id.clone()],
-                                    vec!["a".to_string(), a_tag.clone()],
-                                ],
-                                content,
-                            };
+                            let unsigned = governance_view::panel_action_response(
+                                &governance_view::PanelTarget {
+                                    agent_pubkey: &agent,
+                                    d_tag: &d_tag,
+                                    event_id: &event_id,
+                                },
+                                &action_id,
+                                &pubkey,
+                                now,
+                            );
                             // Async sign so NIP-07 / extension users can respond.
                             let relay = relay.clone();
                             spawn_local(async move {
@@ -601,7 +589,7 @@ pub struct ActionCardData {
     /// The panel-level `acknowledge-alerts` that dismissed this alert, when no
     /// decision on the case itself has. Never set alongside `decided`.
     pub acknowledged: Option<PanelAck>,
-    /// Approve / Reject, or Promote / Demote on an ontology case's subject.
+    /// Approve / Reject, or Promote or Demote on an ontology case's subject.
     pub controls: DecisionControls,
 }
 
@@ -981,19 +969,25 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     let on_reject = move |_| (publish.get_value())(DecisionOutcome::Reject);
     // ADR-2013: on an ontology case the signed decision names its subject in
     // its own bytes, so the applier never reads the IRI back off the request.
-    let subject = match card.controls.clone() {
-        DecisionControls::PromoteDemote { iri } => Some(iri),
-        DecisionControls::ApproveReject => None,
+    let ontology = card.controls.ontology();
+    let subject = ontology.as_ref().map(|(iri, _)| iri.clone());
+    // Promote, or Demote on a demotion proposal: the one that applies it.
+    let (adopt_verb, adopt_label, adopt_colour) = match &ontology {
+        Some((_, DecisionOutcome::Demote { .. })) => (
+            "demote",
+            "Demote",
+            "bg-amber-500/10 text-amber-400 border-amber-500/20 hover:bg-amber-500/20",
+        ),
+        _ => (
+            "promote",
+            "Promote",
+            "bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20",
+        ),
     };
-    let subject_stored = StoredValue::new(subject.clone());
-    let on_promote = move |_| {
-        if let Some(iri) = subject_stored.get_value() {
-            (publish.get_value())(DecisionOutcome::Promote { iri })
-        }
-    };
-    let on_demote = move |_| {
-        if let Some(iri) = subject_stored.get_value() {
-            (publish.get_value())(DecisionOutcome::Demote { iri })
+    let adopt = StoredValue::new(ontology.map(|(_, outcome)| outcome));
+    let on_adopt = move |_| {
+        if let Some(outcome) = adopt.get_value() {
+            (publish.get_value())(outcome)
         }
     };
     let on_amend = move |_| {
@@ -1055,18 +1049,11 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                             {if subject.is_some() {
                                 view! {
                                     <button
-                                        class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
+                                        class=format!("{btn} {adopt_colour}")
                                         disabled=blocked
-                                        on:click=on_promote
+                                        on:click=on_adopt
                                     >
-                                        {move || if pending.get().as_deref() == Some("promote") { "…" } else { "Promote" }}
-                                    </button>
-                                    <button
-                                        class=format!("{btn} bg-red-500/10 text-red-400 border-red-500/20 hover:bg-red-500/20")
-                                        disabled=blocked
-                                        on:click=on_demote
-                                    >
-                                        {move || if pending.get().as_deref() == Some("demote") { "…" } else { "Demote" }}
+                                        {move || if pending.get().as_deref() == Some(adopt_verb) { "…" } else { adopt_label }}
                                     </button>
                                     <button
                                         class=format!("{btn} bg-gray-500/10 text-gray-300 border-gray-500/30 hover:bg-gray-500/20")

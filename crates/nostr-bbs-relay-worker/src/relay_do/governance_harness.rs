@@ -16,9 +16,12 @@ use nostr_bbs_core::governance;
 use nostr_bbs_core::keys::signing_key_from_bytes;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::decision_gate::{GateCaseRow, GovernanceIo, Undo};
+use super::decision_binding::CaseRequest;
+use super::decision_gate::{
+    GateCaseRow, GovernanceIo, HeldResponse, Undo, HELD_RESPONSES_SQL, PANEL_DEFINITION_SQL,
+};
 use super::nip_handlers::{
     decision_id_for_event, plan_supersession, BrokerCaseRow, SupersededDecisionRow,
     SupersessionContext,
@@ -29,7 +32,7 @@ use super::receipts::{
     PROJECTION_CASE_SQL, PROJECTION_DECISION_SQL, PROJECTION_RECEIPT_SQL, SUPERSESSION_CASE_SQL,
     SUPERSESSION_DECISION_SQL, SUPERSESSION_MARK_SQL,
 };
-use super::storage::{Stored, ADDRESSABLE_INSERT_SQL};
+use super::storage::Stored;
 use super::supersession_gate::{
     AdmittedSupersession, SupersessionIo, SUPERSESSION_CLAIM_SQL, SUPERSESSION_RELEASE_SQL,
     WITHDRAW_RESPONSE_SQL,
@@ -111,6 +114,8 @@ pub(crate) struct Relay {
     pub(crate) fail_next_projection: Cell<bool>,
     /// Governance-role ranks (`admin` 3, `owner` 4).
     pub(crate) ranks: HashMap<String, u8>,
+    /// Who holds the `reviewer` role.
+    pub(crate) reviewers: HashSet<String>,
 }
 
 impl Relay {
@@ -134,6 +139,7 @@ impl Relay {
             conn,
             fail_next_store: Cell::new(false),
             fail_next_projection: Cell::new(false),
+            reviewers: HashSet::new(),
             ranks: HashMap::from([
                 (pubkey(DECIDER), 3),
                 (pubkey(OTHER_ADMIN), 3),
@@ -482,6 +488,7 @@ impl GovernanceIo for Relay {
                     to_share_state: r.get(6)?,
                     assigned_to: r.get(7)?,
                     updated_at: r.get::<_, i64>(8)? as f64,
+                    stale_after: r.get::<_, Option<i64>>(9)?.map(|t| t as f64),
                 })
             })
             .optional()
@@ -506,6 +513,56 @@ impl GovernanceIo for Relay {
             })
             .optional()
             .unwrap())
+    }
+
+    async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()> {
+        self.conn
+            .query_row(PANEL_DEFINITION_SQL, [pubkey, d], |r| r.get(0))
+            .optional()
+            .map_err(|_| ())
+    }
+
+    async fn held_responses(&self, pubkey: &str, d: &str) -> Result<Vec<HeldResponse>, ()> {
+        let mut st = self.conn.prepare(HELD_RESPONSES_SQL).map_err(|_| ())?;
+        let rows = st
+            .query_map([pubkey, d], |r| {
+                Ok(HeldResponse {
+                    tags: r.get(0)?,
+                    content: r.get(1)?,
+                })
+            })
+            .map_err(|_| ())?;
+        rows.collect::<Result<_, _>>().map_err(|_| ())
+    }
+
+    async fn reviewer(&self, pubkey: &str) -> bool {
+        self.reviewers.contains(pubkey)
+    }
+
+    async fn delegated(&self, case_id: &str, pubkey: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM case_delegations WHERE case_id = ?1 AND delegate_pubkey = ?2",
+                [case_id, pubkey],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some()
+    }
+
+    async fn held_request(&self, case_id: &str) -> CaseRequest {
+        match GovernanceIo::read_case(self, case_id).await.unwrap() {
+            Some(case) => CaseRequest::Held(case.nostr_event_id),
+            None => CaseRequest::NoCase,
+        }
+    }
+
+    async fn effective_tier(&self, case_id: &str) -> Option<governance::RiskTier> {
+        let case = GovernanceIo::read_case(self, case_id).await.unwrap()?;
+        case.effective_tier
+            .as_deref()
+            .map(governance::RiskTier::parse)
     }
 
     async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()> {
@@ -559,7 +616,7 @@ impl GovernanceIo for Relay {
         let landed = self
             .conn
             .execute(
-                ADDRESSABLE_INSERT_SQL,
+                super::storage::addressable_insert_sql(e.kind),
                 params![
                     e.id,
                     e.pubkey,
@@ -651,6 +708,7 @@ impl SupersessionIo for Relay {
                         broker_pubkey: r.get(0)?,
                         case_id: r.get(1)?,
                         superseded_by: r.get(2)?,
+                        stale_after: r.get::<_, Option<i64>>(3)?.map(|t| t as f64),
                     })
                 },
             )

@@ -19,6 +19,7 @@
 
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::governance::{self, HeldCase};
+use nostr_bbs_core::ontology_governance;
 use wasm_bindgen::JsValue;
 
 use super::NostrRelayDO;
@@ -91,11 +92,16 @@ pub(crate) fn request_ingest_refusal(
     if !opens_or_reposts_case(event) {
         return None;
     }
-    match case {
-        CaseHolder::Unanswered => Some(CASE_LOOKUP_FAILED),
+    // A repeat of the request the case holds is acknowledged whatever it says.
+    let refusal = match case {
+        CaseHolder::Unanswered => return Some(CASE_LOOKUP_FAILED),
         CaseHolder::NoCase => None,
+        CaseHolder::Held(row) if row.request_id.as_deref() == Some(event.id.as_str()) => {
+            return None
+        }
         CaseHolder::Held(row) => governance::request_case_refusal(event, Some(&row.as_held())),
-    }
+    };
+    refusal.or_else(|| ontology_governance::proposal_expiry_refusal(&event.tags, &event.content))
 }
 
 /// The post-projection check: `Some(reason)` when the case, read back after
@@ -232,7 +238,6 @@ mod tests {
             "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
             "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
-            "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
         ] {
             conn.execute(alter, []).unwrap();
         }
@@ -431,6 +436,45 @@ mod tests {
         let first = request(VISIONCLAW, 100, CASE);
         ingest(&conn, &first).unwrap();
         assert_eq!(request_ingest_refusal(&first, &holder(&conn, CASE)), None);
+    }
+
+    /// Nobody is told a proposal has a deadline that the relay will not keep.
+    #[test]
+    fn a_proposal_whose_expiry_would_be_ignored_is_refused() {
+        let proposal = |at: u64, level: Option<&str>, stale_after: &str| {
+            let mut e = request(VISIONCLAW, at, CASE);
+            e.tags.extend(level.map(|l| tag(&["level", l])));
+            e.content = format!(r#"{{"stale_after":{stale_after}}}"#);
+            let sk = signing_key_from_bytes(&VISIONCLAW).unwrap();
+            sign_event_deterministic(
+                UnsignedEvent {
+                    pubkey: e.pubkey,
+                    created_at: e.created_at,
+                    kind: e.kind,
+                    tags: e.tags,
+                    content: e.content,
+                },
+                &sk,
+            )
+            .unwrap()
+        };
+        let conn = db();
+        let gate = |e: &NostrEvent| request_ingest_refusal(e, &holder(&conn, CASE));
+        let unreadable = proposal(100, Some("content"), "1791244800.5");
+        let no_level = proposal(100, None, "1791244800");
+        assert!(gate(&unreadable).is_some_and(|r| r.contains("proposal_expiry_unreadable")));
+        assert!(gate(&no_level).is_some_and(|r| r.contains("proposal_level_missing")));
+        assert_eq!(gate(&proposal(100, Some("content"), "1791244800")), None);
+
+        // One taken before this rule: a repeat is acknowledged, a re-post is not.
+        assert!(store(&conn, &unreadable));
+        project(&conn, &unreadable);
+        assert_eq!(gate(&unreadable), None);
+        assert!(gate(&proposal(101, Some("content"), "null")).is_some());
+        // An appeal carries no proposal.
+        let mut appeal = no_level.clone();
+        appeal.tags.push(tag(&["e", &"5".repeat(64), "", "appeal"]));
+        assert_eq!(gate(&appeal), None);
     }
 
     #[test]

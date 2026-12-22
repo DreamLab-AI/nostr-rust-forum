@@ -267,3 +267,127 @@ fn a_kind5_tombstone_written_before_the_decision_took_effect_does_not_block_its_
         );
     }
 }
+
+/// A resend of an orphan that passed the ingest's removal and tombstone
+/// checks, and reaches its store only after a moderator's removal committed,
+/// was stored and served again. The store itself now refuses it.
+#[test]
+fn a_resend_that_a_removal_overtakes_is_not_stored() {
+    let (relay, decision) = orphan_at(100);
+    assert_eq!(
+        block_on(decision_gate::removed_decision_refusal(&relay, &decision)),
+        Ok(())
+    );
+    assert!(!tombstoned(&relay, &decision));
+    let admitted = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(remove(&relay, &decision, "admin", 900), vec![1, 1, 1, 0]);
+
+    assert_eq!(
+        block_on(decision_gate::project_and_store(
+            &relay, &decision, &admitted
+        )),
+        Err(DECISION_REMOVED_BY_MODERATION.to_string())
+    );
+    assert!(!relay.stored(&decision.id), "removed content is served");
+}
+
+/// The same for a first delivery, removed between its projection and its
+/// store. The refused store must not undo the decision: that would delete the
+/// row, the only record of the removal, and open the case again.
+#[test]
+fn a_first_delivery_that_a_removal_overtakes_keeps_the_decision_and_its_removal() {
+    let (relay, request) = Relay::with_case("open", None);
+    let decision = decide(DECIDER, 100, &request, APPROVE);
+    let admitted = block_on(decision_gate::admit(&relay, &decision))
+        .unwrap()
+        .unwrap();
+    assert!(block_on(decision_gate::claim(&relay, &decision, &admitted)).unwrap());
+    let state = relay.state();
+
+    assert_eq!(remove(&relay, &decision, "admin", 900), vec![1, 1, 1, 0]);
+
+    assert_eq!(
+        block_on(decision_gate::store(&relay, &decision, &admitted, true)),
+        Err(DECISION_REMOVED_BY_MODERATION.to_string())
+    );
+    assert!(!relay.stored(&decision.id));
+    assert_eq!(relay.state(), state);
+    assert_eq!(removed_by(&relay, &decision), "admin");
+    // Nor when the refusal's own read fails: the undo holds the rule itself.
+    let decision_gate::AdmittedDecision::Fresh(fresh) = &admitted else {
+        panic!("a first delivery");
+    };
+    let undo = fresh.undo();
+    assert!(!block_on(super::decision_gate::GovernanceIo::undo(
+        &relay, &undo
+    )));
+    assert_eq!(removed_by(&relay, &decision), "admin");
+}
+
+/// The repair reads a page of rows, then stores them one by one: a removal
+/// that commits in between used to be undone by it.
+#[test]
+fn the_repair_does_not_restore_what_a_removal_took_after_its_page_was_read() {
+    let (relay, decision) = orphan_at(100);
+    let repair = Repairer::new(&relay);
+    *repair.after_read.borrow_mut() = Some(Box::new(|relay| {
+        assert_eq!(remove(relay, &decision, "admin", 900), vec![1, 1, 1, 0]);
+    }));
+    let report = repair.run(LATER);
+    assert_eq!((report.scanned, report.restored), (1, 0));
+    assert!(!relay.stored(&decision.id), "removed content is served");
+
+    // Control: the same run with nothing in between restores it.
+    let (relay, decision) = orphan_at(100);
+    assert_eq!(Repairer::new(&relay).run(LATER).restored, 1);
+    assert!(relay.stored(&decision.id));
+}
+
+/// A deletion that is not a moderator's removal can land in between too; the
+/// store does not know of it, so the repair asks again before each row.
+#[test]
+fn the_repair_asks_again_before_each_row() {
+    let (relay, decision) = orphan_at(100);
+    let repair = Repairer::new(&relay);
+    *repair.after_read.borrow_mut() = Some(Box::new(|relay| {
+        relay
+            .conn
+            .execute(
+                "INSERT INTO deleted_events (id, pubkey, deleted_at) VALUES (?1, ?2, 900)",
+                [&decision.id, &decision.pubkey],
+            )
+            .unwrap();
+    }));
+    assert_eq!(repair.run(LATER).restored, 0);
+    assert!(!relay.stored(&decision.id));
+}
+
+/// Content stored again after its removal (by a relay from before the store
+/// refused it) could not be removed by any route: the second "delete" changed
+/// nothing and answered "already removed" while the content was served. The
+/// second removal now deletes the copy, and the first one's record stands.
+#[test]
+fn a_copy_stored_after_the_removal_can_be_removed() {
+    let (relay, decision) = orphan_at(100);
+    assert_eq!(remove(&relay, &decision, "first", 900), vec![1, 1, 1, 0]);
+    relay
+        .conn
+        .execute(
+            "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag, received_at) \
+             VALUES (?1, ?2, 100, 31403, '[]', ?3, ?4, 'd', 0)",
+            [
+                &decision.id,
+                &decision.pubkey,
+                &decision.content,
+                &decision.sig,
+            ],
+        )
+        .unwrap();
+    assert!(relay.stored(&decision.id));
+    assert_eq!(remove(&relay, &decision, "second", 901), vec![0, 0, 0, 1]);
+    assert!(!relay.stored(&decision.id), "no route can remove it");
+    assert_eq!(removed_by(&relay, &decision), "first");
+}

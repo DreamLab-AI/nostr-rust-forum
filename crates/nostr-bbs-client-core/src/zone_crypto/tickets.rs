@@ -521,9 +521,15 @@ pub enum TicketVerdict {
     /// signer to no single zone. They are fetched once per page load, so no
     /// retry this session can change the answer, and anyone can address a
     /// self-signed ticket to a member (the relay admits kind 1059 by
-    /// recipient). Left unmarked, so a later session with fresh bindings may
-    /// read it, but it holds neither the backlog nor the backfill marker.
-    Unbound,
+    /// recipient). Left unmarked and holding neither the backlog nor the
+    /// backfill marker; the wrap is kept on this device and judged again at
+    /// the next sign-in (see [`super::unbound_tickets`]).
+    Unbound {
+        /// The key that signed it.
+        group: String,
+        /// The epoch it names.
+        epoch: u32,
+    },
     /// Final refusal, with the reason: mark the wrap processed.
     Refuse(String),
     /// The signer could not decrypt it: classify with
@@ -553,7 +559,13 @@ pub fn ticket_verdict(
             // Security review finding 4: holding the backlog for this let a
             // forged ticket force a full walk and withhold the marker every
             // session.
-            Err(TicketError::NoBinding) => TicketVerdict::Unbound,
+            Err(TicketError::NoBinding) => match parse_ticket(&ev) {
+                Ok(t) => TicketVerdict::Unbound {
+                    group: t.group,
+                    epoch: t.epoch,
+                },
+                Err(e) => TicketVerdict::Refuse(e.to_string()),
+            },
             Err(e) => TicketVerdict::Refuse(e.to_string()),
         },
     }
@@ -993,7 +1005,10 @@ mod tests {
         assert!(opened.is_ok(), "it decrypts: it is addressed to the member");
         assert_eq!(
             ticket_verdict(opened, member.public_key(), Some(&b), 9),
-            TicketVerdict::Unbound
+            TicketVerdict::Unbound {
+                group: forger.public_key().to_string(),
+                epoch: 2,
+            }
         );
     }
 
@@ -1034,7 +1049,10 @@ mod tests {
                 Some(&ZoneGroupBindings::default()),
                 9
             ),
-            TicketVerdict::Unbound
+            TicketVerdict::Unbound {
+                group: g.public_key().to_string(),
+                epoch: 2,
+            }
         );
         // 21453 still unwraps and routes to the grant path.
         let key = zone_key("z");

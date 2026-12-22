@@ -521,6 +521,185 @@ pub(crate) const SELECT_REGISTRY_SQL: &str = "SELECT pubkey, registered_by, stat
     FROM zone_epoch_registry WHERE zone = ?1 AND epoch = ?2";
 
 // ---------------------------------------------------------------------------
+// Epochs that predate the registry
+// ---------------------------------------------------------------------------
+//
+// Keys minted before ADR-2040 have no registry row, so with ZONE_GROUPS_ENABLED
+// on, `zone_groups` would take the first key a member names for such an epoch
+// and refuse every epoch above 1. An admin records them once, naming each key.
+
+/// State of a row an admin recorded for an epoch that predates the registry.
+///
+/// Its own state, so the rows bind a key to an epoch and lift the zone's
+/// highest number, and do nothing else: the superseded-epoch gate, the claim
+/// flow and the listing read only `claimed` and `complete`.
+pub(crate) const STATE_RECORDED: &str = "recorded";
+
+/// Most epochs one request may record.
+pub(crate) const MAX_RECORDED_PER_REQUEST: usize = 200;
+
+/// Every registry row of every zone (one per rotation, so few).
+pub(crate) const SELECT_REGISTRY_ALL_SQL: &str =
+    "SELECT zone, epoch, pubkey, state FROM zone_epoch_registry ORDER BY zone, epoch";
+
+/// Record one existing epoch. Binds: `?1` zone, `?2` epoch, `?3` pubkey, `?4`
+/// admin, `?5` now. Holds the rules of [`plan_record`] again, against the
+/// registry as the batch sees it, so a rotation claimed after the plan was made
+/// is never contradicted: the row is then not written.
+const RECORD_EPOCH_SQL: &str = "INSERT INTO zone_epoch_registry \
+      (zone, epoch, pubkey, registered_by, registered_at, state) \
+    SELECT ?1, ?2, ?3, ?4, ?5, 'recorded' \
+    WHERE NOT EXISTS (SELECT 1 FROM zone_epoch_registry r \
+        WHERE r.zone = ?1 AND r.epoch < ?2 AND r.state <> 'recorded') \
+      AND NOT EXISTS (SELECT 1 FROM zone_epoch_registry r \
+        WHERE lower(r.pubkey) = ?3 AND NOT (r.zone = ?1 AND r.epoch = ?2)) \
+    ON CONFLICT(zone, epoch) DO NOTHING";
+
+/// One existing epoch and the public key of its zone key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ExistingEpoch {
+    /// Epoch number, from 1.
+    pub epoch: u32,
+    /// Public key of the epoch's zone key.
+    pub pubkey: String,
+}
+
+/// A row of [`SELECT_REGISTRY_ALL_SQL`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegisteredEpoch {
+    /// Zone id.
+    pub zone: String,
+    /// Epoch number.
+    pub epoch: u32,
+    /// Public key of the epoch's zone key.
+    pub pubkey: String,
+    /// Registry state.
+    pub state: String,
+}
+
+/// What recording a list of epochs would do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RecordPlan {
+    /// Entries with no registry row yet, in lower case, to be written.
+    pub new: Vec<ExistingEpoch>,
+    /// Epochs already registered with the same key.
+    pub already: Vec<u32>,
+    /// Epochs up to the zone's highest that would still have no row. A member
+    /// can be the first to name a key for them; list them if they were used.
+    pub unregistered: Vec<u32>,
+}
+
+impl RecordPlan {
+    /// What to write now: nothing unless the admin asked to `apply`.
+    pub fn to_write(&self, apply: bool) -> &[ExistingEpoch] {
+        if apply {
+            &self.new
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Plan recording `entries` for `zone` against the whole `registry`. `Err`
+/// lists every reason to refuse; one refusal refuses the request, so a list is
+/// recorded whole or not at all.
+pub(crate) fn plan_record(
+    zone: &str,
+    entries: &[ExistingEpoch],
+    registry: &[RegisteredEpoch],
+) -> Result<RecordPlan, Vec<String>> {
+    let mut problems = Vec::new();
+    let mut plan = RecordPlan::default();
+    if entries.is_empty() || entries.len() > MAX_RECORDED_PER_REQUEST {
+        return Err(vec![format!(
+            "epochs must list 1 to {MAX_RECORDED_PER_REQUEST} entries"
+        )]);
+    }
+    // Numbers the registry handed out itself. Every one is above the epochs
+    // that existed before it, or it would have been issued twice.
+    let handed_out = registry
+        .iter()
+        .filter(|r| r.zone == zone && r.state != STATE_RECORDED)
+        .map(|r| r.epoch)
+        .min();
+    let mut seen: Vec<(u32, String)> = Vec::new();
+    for e in entries {
+        let n = e.epoch;
+        let Some(key) = nostr_bbs_core::nip98::normalise_pubkey(&e.pubkey) else {
+            problems.push(format!("epoch {n}: pubkey must be 64 hex characters"));
+            continue;
+        };
+        if n == 0 || n > MAX_FLOOR_EPOCH {
+            problems.push(format!("epoch {n}: out of range"));
+            continue;
+        }
+        if seen.iter().any(|(m, k)| *m == n || *k == key) {
+            problems.push(format!("epoch {n}: epoch or pubkey listed twice"));
+            continue;
+        }
+        seen.push((n, key.clone()));
+        if let Some(r) = registry.iter().find(|r| r.zone == zone && r.epoch == n) {
+            if r.pubkey.eq_ignore_ascii_case(&key) {
+                plan.already.push(n);
+            } else {
+                problems.push(format!("epoch {n}: already registered with another key"));
+            }
+            continue;
+        }
+        if let Some(r) = registry
+            .iter()
+            .find(|r| r.pubkey.eq_ignore_ascii_case(&key))
+        {
+            problems.push(format!(
+                "epoch {n}: this key is registered for {} epoch {}",
+                r.zone, r.epoch
+            ));
+        } else if handed_out.is_some_and(|first| n > first) {
+            problems.push(format!(
+                "epoch {n}: above an epoch the registry handed out itself"
+            ));
+        } else {
+            plan.new.push(ExistingEpoch {
+                epoch: n,
+                pubkey: key,
+            });
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    let known: std::collections::BTreeSet<u32> = registry
+        .iter()
+        .filter(|r| r.zone == zone)
+        .map(|r| r.epoch)
+        .chain(plan.new.iter().map(|e| e.epoch))
+        .collect();
+    plan.unregistered = (1..known.last().copied().unwrap_or(0))
+        .filter(|n| !known.contains(n))
+        .take(MAX_RECORDED_PER_REQUEST)
+        .collect();
+    Ok(plan)
+}
+
+/// The batch that records `new` (from [`plan_record`]).
+pub(crate) fn record_stmts(zone: &str, admin: &str, new: &[ExistingEpoch], now: u64) -> Vec<Stmt> {
+    new.iter()
+        .map(|e| {
+            stmt(
+                RECORD_EPOCH_SQL,
+                &[
+                    Bind::text(zone),
+                    Bind::int(u64::from(e.epoch)),
+                    Bind::text(&e.pubkey),
+                    Bind::text(admin),
+                    Bind::int(now),
+                ],
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Pure rules
 // ---------------------------------------------------------------------------
 
@@ -1246,7 +1425,7 @@ pub(crate) async fn load_memo(env: &Env, zone: &str) -> Option<RotationMemo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::{params, Connection};
+    use rusqlite::{params, Connection, OptionalExtension};
 
     const ALICE: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
     const BOB: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
@@ -2349,5 +2528,175 @@ mod tests {
     #[test]
     fn the_memo_failopen_window_is_short() {
         assert!((15..=60).contains(&MEMO_FAILOPEN_TTL_SECS));
+    }
+
+    // -- Epochs that predate the registry ----------------------------------
+
+    fn registry(c: &Connection) -> Vec<RegisteredEpoch> {
+        let mut st = c.prepare(SELECT_REGISTRY_ALL_SQL).unwrap();
+        st.query_map([], |r| {
+            Ok(RegisteredEpoch {
+                zone: r.get(0)?,
+                epoch: r.get(1)?,
+                pubkey: r.get(2)?,
+                state: r.get(3)?,
+            })
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn existing(list: &[(u32, &str)]) -> Vec<ExistingEpoch> {
+        list.iter()
+            .map(|(epoch, pubkey)| ExistingEpoch {
+                epoch: *epoch,
+                pubkey: pubkey.to_string(),
+            })
+            .collect()
+    }
+
+    /// Plan and write, as the handler does. Rows written.
+    fn record(c: &Connection, zone: &str, list: &[(u32, &str)]) -> Result<usize, Vec<String>> {
+        let plan = plan_record(zone, &existing(list), &registry(c))?;
+        Ok(run(c, &record_stmts(zone, ADMIN1, &plan.new, 500))
+            .unwrap()
+            .into_iter()
+            .sum())
+    }
+
+    fn gate(c: &Connection, zone: &str, epoch: u32, key: &str) -> Result<bool, &'static str> {
+        use crate::zone_groups::{
+            registry_verdict, EpochAuthority, RegistryView, ZkClaim, SELECT_REGISTRY_VIEW_SQL,
+        };
+        let view = c
+            .query_row(SELECT_REGISTRY_VIEW_SQL, params![zone, epoch], |r| {
+                Ok(RegistryView {
+                    registered: r.get(0)?,
+                    current: r.get(1)?,
+                })
+            })
+            .unwrap();
+        let claim = ZkClaim {
+            epoch,
+            pubkey: key.to_string(),
+            hint: None,
+        };
+        registry_verdict(&view, &claim).map(|a| a == EpochAuthority::Registry)
+    }
+
+    /// A zone at epoch 3 when the registry arrives. Unrecorded, its members
+    /// cannot post at all and its old epochs are anyone's to name; recorded,
+    /// each epoch takes its own key only.
+    #[test]
+    fn recording_existing_epochs_binds_each_to_its_key() {
+        let c = db();
+        assert!(gate(&c, "fam", 3, K3).is_err(), "the zone's current epoch");
+        assert_eq!(gate(&c, "fam", 1, K3), Ok(false), "first writer");
+
+        let upper = K3.to_ascii_uppercase();
+        assert_eq!(record(&c, "fam", &[(1, K1), (2, K2), (3, &upper)]), Ok(3));
+        for (epoch, key) in [(1, K1), (2, K2), (3, K3)] {
+            assert_eq!(gate(&c, "fam", epoch, key), Ok(true));
+            assert!(gate(&c, "fam", epoch, ALICE).is_err(), "epoch {epoch}");
+        }
+        // Again: nothing to write, nothing refused.
+        assert_eq!(record(&c, "fam", &[(1, K1), (2, K2), (3, K3)]), Ok(0));
+        assert_eq!(
+            plan_record("fam", &existing(&[(1, K1)]), &registry(&c))
+                .unwrap()
+                .already,
+            [1]
+        );
+    }
+
+    #[test]
+    fn a_recorded_epoch_supersedes_nothing_and_the_next_rotation_follows_it() {
+        let c = db();
+        record(&c, "fam", &[(1, K1), (2, K2)]).unwrap();
+        let latest: Option<i64> = c
+            .query_row(SELECT_MEMO_SQL, ["fam"], |r| r.get(0))
+            .optional()
+            .unwrap()
+            .flatten();
+        assert_eq!(latest, None, "no completed epoch: older ones stay open");
+        // The claim's floor is not needed: the registry knows epoch 2 exists.
+        run(&c, &claim_stmts("fam", ADMIN1, K3, 1_000, 0)).unwrap();
+        let rows = registry(&c);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[2].epoch, rows[2].state.as_str()), (3, "claimed"));
+    }
+
+    #[test]
+    fn a_refused_entry_refuses_the_whole_list_and_overwrites_nothing() {
+        let c = db();
+        record(&c, "fam", &[(1, K1)]).unwrap();
+        for (list, why) in [
+            (
+                vec![(1, K2)],
+                "epoch 1: already registered with another key",
+            ),
+            (
+                vec![(2, K1)],
+                "epoch 2: this key is registered for fam epoch 1",
+            ),
+            (vec![(0, K2)], "epoch 0: out of range"),
+            (
+                vec![(MAX_FLOOR_EPOCH + 1, K2)],
+                "epoch 1000001: out of range",
+            ),
+            (vec![(2, "zz")], "epoch 2: pubkey must be 64 hex characters"),
+            (
+                vec![(2, K2), (2, K3)],
+                "epoch 2: epoch or pubkey listed twice",
+            ),
+            (
+                vec![(2, K2), (3, K2)],
+                "epoch 3: epoch or pubkey listed twice",
+            ),
+            (vec![], "epochs must list 1 to 200 entries"),
+        ] {
+            let mut with_good = list.clone();
+            if !with_good.is_empty() {
+                with_good.push((9, BOB));
+            }
+            assert_eq!(
+                record(&c, "fam", &with_good),
+                Err(vec![why.to_string()]),
+                "{list:?}"
+            );
+        }
+        assert_eq!(registry(&c).len(), 1);
+        // A key belongs to one zone.
+        assert!(record(&c, "staff", &[(1, K1)]).is_err());
+    }
+
+    #[test]
+    fn nothing_is_recorded_above_an_epoch_the_registry_handed_out() {
+        let c = db();
+        run(&c, &claim_stmts("fam", ADMIN1, K3, 1_000, 2)).unwrap(); // epoch 3
+        assert_eq!(
+            record(&c, "fam", &[(4, K1)]),
+            Err(vec![
+                "epoch 4: above an epoch the registry handed out itself".into()
+            ])
+        );
+        assert_eq!(record(&c, "fam", &[(1, K1), (2, K2)]), Ok(2));
+
+        // A key another zone took after the plan was made is not taken twice.
+        let c = db();
+        let plan = plan_record("fam", &existing(&[(1, K1), (2, K2)]), &registry(&c)).unwrap();
+        assert_eq!(record(&c, "staff", &[(5, K1)]), Ok(1));
+        let written = run(&c, &record_stmts("fam", ADMIN1, &plan.new, 1_001)).unwrap();
+        assert_eq!(written, [0, 1]);
+
+        // The statement holds the same rules when the plan is already stale.
+        let c = db();
+        let plan = plan_record("fam", &existing(&[(1, K1), (4, K2)]), &registry(&c)).unwrap();
+        assert_eq!(plan.unregistered, [2, 3]);
+        run(&c, &claim_stmts("fam", ADMIN2, K3, 1_000, 0)).unwrap(); // epoch 1
+        let written = run(&c, &record_stmts("fam", ADMIN1, &plan.new, 1_001)).unwrap();
+        assert_eq!(written, [0, 0]);
+        assert_eq!(registry(&c)[0].pubkey, K3);
     }
 }

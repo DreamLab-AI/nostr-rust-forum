@@ -123,6 +123,31 @@ pub fn coerce_required_mode_for_acl(path: &str, method: &str) -> AccessMode {
     effective_acl_target(path, base).1
 }
 
+/// What a request on `path` must be authorised for: the resource whose ACL
+/// decides, and the mode it must grant. A sidecar is decided by the ACL of the
+/// resource it governs, not by one found for the sidecar's own name.
+pub fn access_target(path: &str, method: &str) -> (String, AccessMode) {
+    effective_acl_target(path, method_to_mode(method))
+}
+
+/// Decide a request on `path`: the ACL that applies and whether it lets
+/// `agent` through. `find` looks up the effective ACL of the path it is given,
+/// which is the one [`access_target`] names, never a sidecar's own.
+pub async fn authorise<F>(
+    path: &str,
+    method: &str,
+    agent: Option<&str>,
+    find: impl FnOnce(String) -> F,
+) -> (Option<AclDocument>, bool)
+where
+    F: std::future::Future<Output = Option<AclDocument>>,
+{
+    let (target, mode) = access_target(path, method);
+    let acl = find(target.clone()).await;
+    let allowed = evaluate_access(acl.as_ref(), agent, &target, mode);
+    (acl, allowed)
+}
+
 // ---------------------------------------------------------------------------
 // Kit-specific: stricter 64 KiB ACL document cap + R2/KV resolver
 // ---------------------------------------------------------------------------
@@ -1417,6 +1442,49 @@ mod tests {
                 store.get(&key).map(|bytes| (bytes.as_slice(), inherited))
             })
             .collect()
+    }
+
+    /// The decision the resource handler makes, over a store of sidecars.
+    fn may(
+        store: &std::collections::HashMap<String, Vec<u8>>,
+        agent: &str,
+        method: &str,
+        path: &str,
+    ) -> bool {
+        let find = |target: String| {
+            std::future::ready(resolve_effective_acl(
+                r2_candidates_for(&target, store),
+                None,
+            ))
+        };
+        let mut decision = std::pin::pin!(authorise(path, method, Some(agent), find));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(decision.as_mut(), &mut cx) {
+            std::task::Poll::Ready((_, allowed)) => allowed,
+            std::task::Poll::Pending => panic!("parked"),
+        }
+    }
+
+    /// `/shared/` gives the delegate Control; `/shared/x` has its own ACL that
+    /// gives them nothing. The delegate could read and replace `/shared/x.meta`,
+    /// because the folder's ACL was found for the sidecar's own name.
+    #[test]
+    fn control_of_the_folder_does_not_reach_the_meta_of_a_narrower_resource() {
+        let json = |acl: &AclDocument| serde_json::to_vec(acl).unwrap();
+        // The helper never delegates Control, so the delegate is its "owner".
+        let folder = build_delegation_acl(DELEGATE, OWNER, "/shared/", &[AccessMode::Read]);
+        let narrow = build_delegation_acl(OWNER, OWNER, "/shared/x", &[AccessMode::Read]);
+        let store = std::collections::HashMap::from([
+            ("/shared/.acl".to_string(), json(&folder)),
+            ("/shared/x.acl".to_string(), json(&narrow)),
+        ]);
+        for method in ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"] {
+            assert!(!may(&store, DELEGATE, method, "/shared/x.meta"), "{method}");
+            assert!(may(&store, OWNER, method, "/shared/x.meta"), "{method}");
+            // Controls: a sidecar with no narrower ACL, and the folder's own.
+            assert!(may(&store, DELEGATE, method, "/shared/y.meta"), "{method}");
+            assert!(may(&store, DELEGATE, method, "/shared/.meta"), "{method}");
+        }
     }
 
     #[test]
