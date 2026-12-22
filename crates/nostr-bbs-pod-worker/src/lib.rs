@@ -35,6 +35,7 @@ mod quota;
 mod remote_storage;
 mod ticket;
 mod webid;
+mod zone_files;
 mod zone_media;
 
 // JSS Phase 1 staging (ADR-086/087): inert re-export shim for the upstream
@@ -94,6 +95,21 @@ fn is_safe_resource_path(resource_path: &str) -> bool {
     }
 
     true
+}
+
+/// The rules an upload is judged by, for the clients' own tests.
+#[cfg(feature = "test-exports")]
+pub mod test_exports {
+    pub use crate::media_types::{judge_zone_put, Upload, ZonePut};
+    pub use crate::zone_media::{
+        classify, clear_write, decide, Access, AccessRequest, Decision, Purpose, WhitelistRow,
+        ZoneMediaPath, ZonePolicy,
+    };
+
+    /// The owner and the path inside the pod of a `/pods/<owner>/…` path.
+    pub fn pod_route(path: &str) -> Option<(&str, &str)> {
+        crate::parse_pod_route(path)
+    }
 }
 
 /// Regex-equivalent pattern for pod routes: `/pods/{64 hex chars}{optional path}`.
@@ -1827,26 +1843,28 @@ async fn fetch_inner(
     }
 
     // Pictures from a zone's board never go to the world-readable container.
-    if matches!(method, Method::Put | Method::Post | Method::Patch) {
-        let purpose = url
-            .query_pairs()
-            .find(|(k, _)| k == nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM)
-            .map(|(_, v)| v.into_owned());
-        let zone_config = env.var("ZONE_CONFIG").ok().map(|v| v.to_string());
-        if !zone_media::public_write_allowed(
-            &resource_path,
-            zone_config.as_deref(),
-            purpose.as_deref(),
-        ) {
-            return json_error_with_reason(
-                &env,
-                "This would make the file public. Reload the forum and try again; other clients \
-                 must say what a public file is for (?for=profile, dm or zone:<public zone>)",
-                400,
-                Some("public_purpose_required"),
-            );
-        }
+    // The writes below need `cleared`.
+    let writes = matches!(method, Method::Put | Method::Post | Method::Patch);
+    let cleared = zone_media::clear_write(writes, &resource_path, &url, &|name| {
+        env.var(name).ok().map(|v| v.to_string())
+    });
+    // One line per write that says nothing, so the operator can see when old
+    // clients have gone. No key, name or path.
+    if !matches!(cleared, Ok((_, zone_media::Purpose::Fine))) {
+        console_log!(
+            "{{\"public_media_without_purpose\":{{\"accepted\":{}}}}}",
+            cleared.is_ok()
+        );
     }
+    let Ok((cleared, _)) = cleared else {
+        return json_error_with_reason(
+            &env,
+            "This would make the file public. Reload the forum and try again; other clients \
+             must say what a public file is for (?for=profile, dm or zone:<public zone>)",
+            400,
+            Some("public_purpose_required"),
+        );
+    };
 
     // Authorised to change the pod: record that its key is known to this
     // server before anything is written or deleted (see
@@ -2236,7 +2254,7 @@ async fn fetch_inner(
             if zone_path.is_none() && media_types::is_zone_only(&content_type, &resource_path) {
                 return zone_only_error(&env);
             }
-            if let Some(upload) = zone_upload.filter(|u| *u != media_types::Upload::Image) {
+            if let Some(upload) = zone_upload.filter(|u| u.has_row()) {
                 return put_zone_attachment(
                     &env,
                     &bucket,
@@ -2310,8 +2328,8 @@ async fn fetch_inner(
                 return reserve_error(&env, &e.to_string());
             }
 
-            if let Err(e) = bucket
-                .put(&r2_key, data)
+            if let Err(e) = cleared
+                .put(&bucket, &r2_key, data)
                 .http_metadata(HttpMetadata {
                     content_type: Some(content_type),
                     ..Default::default()
@@ -2416,10 +2434,12 @@ async fn fetch_inner(
                     return reserve_error(&env, &e.to_string());
                 }
 
-                let put = bucket.put(&r2_key, data).http_metadata(HttpMetadata {
-                    content_type: Some(content_type),
-                    ..Default::default()
-                });
+                let put = cleared
+                    .put(&bucket, &r2_key, data)
+                    .http_metadata(HttpMetadata {
+                        content_type: Some(content_type),
+                        ..Default::default()
+                    });
                 let put = match policy {
                     ExistingObject::Replace => put,
                     ExistingObject::Refuse => put.only_if(create_only_condition()),
@@ -2554,10 +2574,12 @@ async fn fetch_inner(
                 return reserve_error(&env, &e.to_string());
             }
 
-            let put = bucket.put(&child_r2_key, data).http_metadata(HttpMetadata {
-                content_type: Some(content_type),
-                ..Default::default()
-            });
+            let put = cleared
+                .put(&bucket, &child_r2_key, data)
+                .http_metadata(HttpMetadata {
+                    content_type: Some(content_type),
+                    ..Default::default()
+                });
             // A container POST never replaces, whatever else the agent holds.
             let put = match post_write_policy(true, false) {
                 ExistingObject::Replace => put,
@@ -2680,8 +2702,8 @@ async fn fetch_inner(
                 }
             }
 
-            if let Err(e) = bucket
-                .put(&r2_key, updated)
+            if let Err(e) = cleared
+                .put(&bucket, &r2_key, updated)
                 .http_metadata(HttpMetadata {
                     content_type: Some("application/ld+json".into()),
                     ..Default::default()
@@ -2719,48 +2741,19 @@ async fn fetch_inner(
         }
 
         Method::Delete => {
-            // A zone video, EPUB or encrypted file: delete the object, then the
-            // refund batch
-            // (bytes from the row, returned once whoever runs it).
+            // A zone video, EPUB or encrypted file: the object, then the refund
+            // batch (bytes from the row, returned once whoever runs it).
             if let Some(zone_media::ZoneMediaPath::Object { name, .. }) = &zone_path {
-                if media_types::has_row(name) {
-                    let mut row = expiry::row_for_key(&quota_db, &r2_key).await;
-                    if matches!(row, Ok(None)) && !media_types::has_expiry(name) {
-                        // An EPUB from before EPUBs had rows.
-                        row = claim_unrecorded(&bucket, &quota_db, &owner_pubkey, &r2_key).await;
-                        if matches!(row, Ok(None)) {
-                            return json_error(&env, "Not found", 404);
-                        }
-                    }
-                    let row = match row {
-                        Ok(row) => row,
-                        Err(_) => {
-                            // Without the row we cannot tell which refund
-                            // applies; refunding by size could double-count
-                            // against a later sweep.
-                            return storage_busy(&env);
-                        }
-                    };
-                    if let Some(row) = row {
-                        bucket.delete(&r2_key).await?;
-                        // On failure the row stays; the object is already
-                        // gone. The sweep refunds an expiring one, the next
-                        // DELETE one that is kept.
-                        expiry::refund_and_forget(&quota_db, &row.owner, row.bytes, &r2_key)
-                            .await
-                            .ok();
-                        // Second delete, after the row is gone. An upload racing
-                        // this DELETE has either (a) not yet re-read its row, so
-                        // it sees it gone and removes its own object, or (b)
-                        // already re-read it as present, in which case its write
-                        // landed before that read and so before this delete,
-                        // which removes it. Failure is logged only: a retry would
-                        // find no row and refund by size.
-                        if bucket.delete(&r2_key).await.is_err() {
-                            console_error!(
-                                "{{\"media_delete\":{{\"error\":\"second delete failed\"}}}}"
-                            );
-                        }
+                let files = zone_files::Stored {
+                    bucket: &bucket,
+                    db: &quota_db,
+                    quota_limit: quota::default_quota(&env),
+                };
+                match zone_files::delete(&files, &owner_pubkey, name, &r2_key).await {
+                    zone_files::Deleted::NoRow => {}
+                    zone_files::Deleted::Busy => return storage_busy(&env),
+                    zone_files::Deleted::Missing => return json_error(&env, "Not found", 404),
+                    zone_files::Deleted::Done => {
                         notifications::notify_change(&kv, &owner_pubkey, &resource_path, "Delete")
                             .await;
                         let resp_body = serde_json::json!({ "status": "deleted" });
@@ -2845,41 +2838,7 @@ fn exists_error(env: &Env) -> Result<Response> {
     json_error_with_reason(env, "Object already exists", 412, Some("exists"))
 }
 
-/// Give a stored object that has no `media_expiry` row one, so that however
-/// many DELETEs run together they share a single refund. `None`: there is no
-/// such object. A claim that is never followed up is due at once, and the
-/// sweep finishes the delete.
-async fn claim_unrecorded(
-    bucket: &Bucket,
-    db: &D1Database,
-    owner: &str,
-    r2_key: &str,
-) -> Result<Option<expiry::ExpiryRow>> {
-    let Some(object) = bucket.head(r2_key).await? else {
-        return Ok(None);
-    };
-    let now = (js_sys::Date::now() / 1000.0) as u64;
-    let claimed = expiry::record_upload(db, r2_key, owner, object.size(), now).await?;
-    // Another DELETE may have finished between the head and the claim. It
-    // removes the object before its row, so the object is then gone, and
-    // refunded.
-    if claimed == expiry::RecordOutcome::Recorded && bucket.head(r2_key).await?.is_none() {
-        expiry::forget(db, r2_key).await?;
-        return Ok(None);
-    }
-    expiry::row_for_key(db, r2_key).await
-}
-
-/// Store an accepted video, EPUB or encrypted file (see
-/// `media_types::check_zone_upload`).
-///
-/// Reserve quota, write the `media_expiry` row, then the create-only R2 put,
-/// so an object never exists without its row; any later failure runs the
-/// refund batch. The row of a file that is kept is due within the hour until the put is
-/// confirmed, so one that never completes is swept. After the put the row is
-/// looked at again; if a racing DELETE took it, the object is removed again
-/// (409 `upload_cancelled`). A put error refunds only when a head shows the
-/// object absent.
+/// Store an accepted video, EPUB or encrypted file ([`zone_files::store`]).
 #[allow(clippy::too_many_arguments)]
 async fn put_zone_attachment(
     env: &Env,
@@ -2893,27 +2852,6 @@ async fn put_zone_attachment(
     content_type: &str,
     data: Vec<u8>,
 ) -> Result<Response> {
-    let data_len = data.len() as u64;
-    let limit = quota::default_quota(env);
-    if let Err(e) = quota::check_and_reserve_d1(quota_db, owner_pubkey, data_len, limit).await {
-        return reserve_error(env, &e.to_string());
-    }
-
-    let kept = upload.expires_at().is_none();
-    let expires_at = upload
-        .expires_at()
-        .unwrap_or_else(|| (js_sys::Date::now() / 1000.0) as u64 + expiry::PENDING_SECS);
-    match expiry::record_upload(quota_db, r2_key, owner_pubkey, data_len, expires_at).await {
-        Ok(expiry::RecordOutcome::Recorded) => {}
-        Ok(expiry::RecordOutcome::Exists) => {
-            refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
-            return exists_error(env);
-        }
-        Err(_) => {
-            refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
-            return storage_busy(env);
-        }
-    }
     // The canonical type (parameters dropped): what the gate matched.
     let stored_type = content_type
         .split(';')
@@ -2921,68 +2859,27 @@ async fn put_zone_attachment(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-
-    let put = bucket
-        .put(r2_key, data)
-        .http_metadata(HttpMetadata {
-            content_type: Some(stored_type),
-            ..Default::default()
-        })
-        .only_if(create_only_condition());
-    let outcome = put.execute().await;
-    let put_result = match &outcome {
-        Ok(Some(_)) => expiry::PutResult::Written,
-        Ok(None) => expiry::PutResult::Refused,
-        Err(_) => expiry::PutResult::Errored,
+    let files = zone_files::Stored {
+        bucket,
+        db: quota_db,
+        quota_limit: quota::default_quota(env),
     };
-    let absent = if put_result == expiry::PutResult::Errored {
-        matches!(bucket.head(r2_key).await, Ok(None))
-    } else {
-        false
-    };
-    match expiry::settle_after_put(put_result, absent) {
-        expiry::Settle::Keep => {}
-        expiry::Settle::RefundAndForget => {
-            expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
-                .await
-                .ok();
+    match zone_files::store(&files, owner_pubkey, r2_key, upload, &stored_type, data).await {
+        zone_files::Outcome::Stored => {}
+        zone_files::Outcome::NotReserved(message) => return reserve_error(env, &message),
+        zone_files::Outcome::Exists => return exists_error(env),
+        zone_files::Outcome::Busy => return storage_busy(env),
+        zone_files::Outcome::PutFailed => {
+            return Err(Error::RustError("the file could not be stored".into()))
         }
-    }
-    match outcome {
-        Ok(Some(_)) => {}
-        Ok(None) => return exists_error(env),
-        Err(e) => return Err(e),
-    }
-
-    // A DELETE (or sweep) that ran while the put was in flight removed the
-    // row and refunded the bytes, then found no object to delete. The object
-    // we just wrote would be unbilled and never swept: remove it. The refund
-    // already happened, so there is none here. If D1 cannot say, an expiring row
-    // is taken to be there (the usual case) and the sweep stays the backstop;
-    // a kept file may still be pending, so it is removed and not reported stored.
-    let state = if kept {
-        expiry::confirm_upload(quota_db, r2_key).await
-    } else {
-        expiry::row_state(quota_db, r2_key).await
-    };
-    if kept && state == expiry::RowState::Unknown {
-        if bucket.delete(r2_key).await.is_ok() {
-            expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
-                .await
-                .ok();
+        zone_files::Outcome::Cancelled => {
+            return json_error_with_reason(
+                env,
+                "The upload was cancelled by a delete while it was in flight",
+                409,
+                Some("upload_cancelled"),
+            )
         }
-        return storage_busy(env);
-    }
-    if state == expiry::RowState::Gone {
-        if bucket.delete(r2_key).await.is_err() {
-            console_error!("{{\"media_upload\":{{\"error\":\"orphan delete failed\"}}}}");
-        }
-        return json_error_with_reason(
-            env,
-            "The upload was cancelled by a delete while it was in flight",
-            409,
-            Some("upload_cancelled"),
-        );
     }
 
     notifications::notify_change(kv, owner_pubkey, resource_path, "Update").await;
@@ -3478,12 +3375,9 @@ async fn zone_media_gate(
     } = *input;
     let method_name = method_str(method);
     let access = zone_media::access_for_method(method_name);
-    let zones = zone_media::parse_zone_config(
-        env.var("ZONE_CONFIG")
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    );
+    let policy =
+        zone_media::ZonePolicy::from_vars(&|name| env.var(name).ok().map(|v| v.to_string()));
+    let zones = &policy.zones;
     let static_admin = requester.is_some_and(|pk| {
         zone_media::is_static_admin(
             env.var("ADMIN_PUBKEYS")
@@ -3590,24 +3484,17 @@ async fn zone_media_gate(
             zone_media::ZoneMediaPath::Object { zone, name } => (*zone, *name),
             _ => ("", ""),
         };
-        let gate = env.var("ENCRYPTION_ENABLED").ok().map(|v| v.to_string());
-        let enabled = env
-            .var("ZONE_MEDIA_VIDEO_EPUB")
-            .map(|v| !v.to_string().trim().eq_ignore_ascii_case("off"))
-            .unwrap_or(true);
-        let upload = match media_types::check_zone_upload(&media_types::UploadCheck {
-            name,
-            content_type,
-            declared_len: content_length,
-            body: body.unwrap_or_default(),
-            arrival_secs,
-            enabled,
-            encrypted_zone: zone_media::requires_encryption(
-                zones.as_deref(),
-                gate.as_deref(),
+        let upload = match media_types::judge_zone_put(
+            &policy,
+            &media_types::ZonePut {
                 zone,
-            ),
-        }) {
+                name,
+                content_type,
+                declared_len: content_length,
+                body: body.unwrap_or_default(),
+                arrival_secs,
+            },
+        ) {
             Ok(upload) => upload,
             Err(refusal) => {
                 return json_error_with_reason(

@@ -13,9 +13,11 @@ categories = ["web-programming", "data-structures"]
 rust-version = "1.85"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [features]
+# Lets the clients' tests put their upload URLs to this worker's own rules.
+test-exports = []
 # JSS Phase 1 forward-compat alias (ADR-086, consumer-surface-map.md).
 # Activates the upstream Phase 1 feature trio. The only module it gates is the
 # inert re-export shim `src/export.rs`; the `key_provisioning` and
@@ -69,6 +71,7 @@ uuid = { version = "1", features = ["js", "v4"] }
 # `cargo check --target wasm32-unknown-unknown`.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 proptest = { workspace = true }
+futures = "0.3"
 # The /pay/ ledger tests run the production SQL against a real SQLite, the
 # engine D1 is built on (`bundled`: no system libsqlite3).
 rusqlite = { workspace = true }

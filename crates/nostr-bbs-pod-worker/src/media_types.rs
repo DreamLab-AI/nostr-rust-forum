@@ -13,6 +13,7 @@
 //! upload time in milliseconds, which fixes its expiry:
 //! `floor(ms / 1000) + VIDEO_LIFETIME_SECS`.
 
+use crate::zone_media::ZonePolicy;
 pub use nostr_bbs_core::attachment::*;
 
 /// Largest gap allowed between a video name's time and the request-arrival
@@ -157,6 +158,12 @@ impl Upload {
             Upload::Epub | Upload::Image => None,
         }
     }
+
+    /// Whether the object is stored through a `media_expiry` row: everything
+    /// but a plain picture. The same files as [`has_row`] by name.
+    pub fn has_row(self) -> bool {
+        self != Upload::Image
+    }
 }
 
 /// Whether an object name is an encrypted attachment's (by extension; the
@@ -194,6 +201,36 @@ pub struct UploadCheck<'a> {
     /// Whether the zone takes only encrypted files
     /// (`zone_media::requires_encryption`).
     pub encrypted_zone: bool,
+}
+
+/// A zone object write as the gate sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct ZonePut<'a> {
+    /// The zone in the path.
+    pub zone: &'a str,
+    /// Object name (last path segment).
+    pub name: &'a str,
+    /// Declared `Content-Type`.
+    pub content_type: &'a str,
+    /// `Content-Length` header, when present and numeric.
+    pub declared_len: Option<u64>,
+    /// The body as received.
+    pub body: &'a [u8],
+    /// Request-arrival clock (unix seconds).
+    pub arrival_secs: u64,
+}
+
+/// [`check_zone_upload`] under the deployment's own settings.
+pub fn judge_zone_put(policy: &ZonePolicy, put: &ZonePut<'_>) -> Result<Upload, Refusal> {
+    check_zone_upload(&UploadCheck {
+        name: put.name,
+        content_type: put.content_type,
+        declared_len: put.declared_len,
+        body: put.body,
+        arrival_secs: put.arrival_secs,
+        enabled: policy.video_epub,
+        encrypted_zone: policy.requires_encryption(put.zone),
+    })
 }
 
 /// Decide from the headers alone, before the body is read, whether a zone
@@ -401,6 +438,38 @@ mod tests {
     }
 
     #[test]
+    fn the_deployments_settings_reach_the_rules() {
+        let zones = r#"[{"id":"plain"},{"id":"sealed","encrypted":true}]"#;
+        let put = |zone: &str, gate: Option<&str>, switch: Option<&str>| {
+            let policy = ZonePolicy::from_vars(&|name| {
+                match name {
+                    "ZONE_CONFIG" => Some(zones),
+                    "ENCRYPTION_ENABLED" => gate,
+                    "ZONE_MEDIA_VIDEO_EPUB" => switch,
+                    _ => None,
+                }
+                .map(str::to_string)
+            });
+            judge_zone_put(
+                &policy,
+                &ZonePut {
+                    zone,
+                    name: BOOK,
+                    content_type: "application/epub+zip",
+                    declared_len: None,
+                    body: &epub(0),
+                    arrival_secs: NOW,
+                },
+            )
+        };
+        let refused = Err(Refusal::EncryptionRequired);
+        assert_eq!(put("plain", None, None), Ok(Upload::Epub));
+        assert_eq!(put("sealed", None, None), refused, "an unset gate is on");
+        assert_eq!(put("sealed", Some("true"), Some("on")), refused);
+        assert_eq!(put("sealed", Some("false"), None), Ok(Upload::Epub));
+        assert_eq!(put("plain", None, Some(" OFF ")), Err(Refusal::Disabled));
+    }
+
     fn encrypted_files_are_taken_unseen_by_size_class_and_kept_or_expired() {
         const TEMP: &str = "1800000000000-0a1b-temp.age";
         const KEEP: &str = "1700000000000-0a1b-keep.age";
@@ -470,6 +539,17 @@ mod tests {
         assert!(has_expiry(TEMP) && has_expiry(VIDEO));
         assert!(!has_expiry(KEEP) && !has_expiry(BOOK));
         assert!([TEMP, KEEP, VIDEO, BOOK].into_iter().all(has_row) && !has_row("a.png"));
+        for upload in [
+            Upload::Sealed { expires_at: None },
+            Upload::Sealed {
+                expires_at: Some(1),
+            },
+            Upload::Video { expires_at: 1 },
+            Upload::Epub,
+        ] {
+            assert!(upload.has_row(), "{upload:?}");
+        }
+        assert!(!Upload::Image.has_row());
     }
 
     #[test]

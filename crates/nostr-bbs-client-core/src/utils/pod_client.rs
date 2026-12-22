@@ -39,61 +39,77 @@ pub async fn upload_to_pod_signer(
     signer: &dyn nostr_bbs_core::signer::Signer,
     pod_api_url: Option<&str>,
 ) -> Result<String, String> {
-    upload_for(
-        blob,
-        filename,
-        pubkey,
-        signer,
-        pod_api_url,
-        "media/public",
-        Some(PUBLIC_FOR_PROFILE),
-    )
-    .await
+    let target = UploadTarget::profile();
+    upload_to_target_signer(blob, filename, pubkey, signer, pod_api_url, &target).await
 }
 
-/// [`upload_to_pod_signer`] into an explicit pod container (`media/public` or
-/// `media/zones/<zone-id>`, see [`MediaTarget::container_path`]).
-///
-/// [`MediaTarget::container_path`]: crate::utils::restricted_media::MediaTarget::container_path
-pub async fn upload_to_pod_container_signer(
-    blob: &Blob,
-    filename: &str,
-    pubkey: &str,
-    signer: &dyn nostr_bbs_core::signer::Signer,
-    pod_api_url: Option<&str>,
-    container: &str,
-) -> Result<String, String> {
-    upload_for(blob, filename, pubkey, signer, pod_api_url, container, None).await
+/// Where an upload goes: a container of the member's pod and, for
+/// `media/public/`, what the file is for. The two are only ever made together,
+/// so a caller cannot send a public file without saying why it is public.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadTarget {
+    container: String,
+    purpose: Option<&'static str>,
 }
 
-/// The URL an upload to `object_url` is sent to: with what it is for, when it
-/// goes to `media/public/` (see [`PUBLIC_MEDIA_PARAM`]).
-fn request_url(object_url: &str, purpose: Option<&str>) -> String {
-    match purpose {
-        Some(p) => format!("{object_url}?{PUBLIC_MEDIA_PARAM}={p}"),
-        None => object_url.to_string(),
+impl UploadTarget {
+    /// A profile picture.
+    pub fn profile() -> Self {
+        Self {
+            container: "media/public".into(),
+            purpose: Some(PUBLIC_FOR_PROFILE),
+        }
+    }
+
+    /// A composer's media target; `None` when uploads must be refused. A
+    /// picture in a direct message is public on purpose. A zone's own
+    /// container needs no reason, and a deployment without zones asks for none.
+    pub fn of(target: &MediaTarget) -> Option<Self> {
+        Some(Self {
+            container: target.container_path()?,
+            purpose: (*target == MediaTarget::DirectMessage).then_some(PUBLIC_FOR_DM),
+        })
+    }
+
+    /// The container path inside the pod (no leading or trailing slash).
+    pub fn container(&self) -> &str {
+        &self.container
+    }
+
+    /// The URL the object `filename` will have.
+    fn object_url(&self, base_url: &str, pubkey: &str, filename: &str) -> String {
+        let name = encode_path_segment(filename);
+        format!("{base_url}/pods/{pubkey}/{}/{name}", self.container)
+    }
+
+    /// The URL the upload of `filename` is sent to, which is also the one its
+    /// NIP-98 token signs (see [`PUBLIC_MEDIA_PARAM`]).
+    pub fn upload_url(&self, base_url: &str, pubkey: &str, filename: &str) -> String {
+        let object = self.object_url(base_url, pubkey, filename);
+        match self.purpose {
+            Some(purpose) => format!("{object}?{PUBLIC_MEDIA_PARAM}={purpose}"),
+            None => object,
+        }
     }
 }
 
-/// [`upload_to_pod_container_signer`], saying what a public file is for.
-#[allow(clippy::too_many_arguments)]
-async fn upload_for(
+/// [`upload_to_pod_signer`] to an explicit [`UploadTarget`].
+pub async fn upload_to_target_signer(
     blob: &Blob,
     filename: &str,
     pubkey: &str,
     signer: &dyn nostr_bbs_core::signer::Signer,
     pod_api_url: Option<&str>,
-    container: &str,
-    purpose: Option<&str>,
+    target: &UploadTarget,
 ) -> Result<String, String> {
     let base_url = pod_api_url.unwrap_or(POD_API);
     // Zone containers need no provisioning: a 403 there is the membership
     // rule (not a missing pod), so it is reported, not retried.
-    let self_heal = !container.starts_with("media/zones/");
-    match put_blob_signer(blob, filename, pubkey, signer, base_url, container, purpose).await {
+    let self_heal = !target.container.starts_with("media/zones/");
+    match put_blob_signer(blob, filename, pubkey, signer, base_url, target).await {
         Err(e) if self_heal && (e.starts_with("HTTP 403") || e.starts_with("HTTP 404")) => {
             provision_pod_signer(pubkey, signer, base_url).await?;
-            put_blob_signer(blob, filename, pubkey, signer, base_url, container, purpose).await
+            put_blob_signer(blob, filename, pubkey, signer, base_url, target).await
         }
         other => other,
     }
@@ -142,8 +158,7 @@ async fn put_blob_signer(
     pubkey: &str,
     signer: &dyn nostr_bbs_core::signer::Signer,
     base_url: &str,
-    container: &str,
-    purpose: Option<&str>,
+    target: &UploadTarget,
 ) -> Result<String, String> {
     // The object name is signed into the NIP-98 `u` tag AND sent as the request
     // URL, and the browser percent-encodes the latter on the wire (space →
@@ -151,14 +166,8 @@ async fn put_blob_signer(
     // the pod-worker could never match, and the upload failed as
     // "Authentication required". Encode the segment here so both carry the
     // same string.
-    let url = format!(
-        "{}/pods/{}/{}/{}",
-        base_url,
-        pubkey,
-        container,
-        encode_path_segment(filename)
-    );
-    let put_url = request_url(&url, purpose);
+    let url = target.object_url(base_url, pubkey, filename);
+    let put_url = target.upload_url(base_url, pubkey, filename);
 
     // Read blob into bytes for NIP-98 payload hash. A raw JsValue debug dump
     // here (e.g. `NotFoundError`) is meaningless to a user, so surface a
@@ -798,7 +807,7 @@ pub async fn upload_image_with_thumbnail_signer(
     signer: &dyn nostr_bbs_core::signer::Signer,
     target: &MediaTarget,
 ) -> Result<(String, String), String> {
-    let container = target.container_path().ok_or_else(|| {
+    let target = UploadTarget::of(target).ok_or_else(|| {
         "This section is not in a zone, so images cannot be attached here".to_string()
     })?;
     // Millisecond stamp plus a nonce: a multi-file pick or a double paste can
@@ -810,19 +819,10 @@ pub async fn upload_image_with_thumbnail_signer(
     );
     let name = pod_object_name(filename, &stamp);
     let thumb_name = thumb_filename(&name);
-    let purpose = (*target == MediaTarget::DirectMessage).then_some(PUBLIC_FOR_DM);
     let image_url =
-        upload_for(image_blob, &name, pubkey, signer, None, &container, purpose).await?;
-    let thumb_url = upload_for(
-        thumb_blob,
-        &thumb_name,
-        pubkey,
-        signer,
-        None,
-        &container,
-        purpose,
-    )
-    .await?;
+        upload_to_target_signer(image_blob, &name, pubkey, signer, None, &target).await?;
+    let thumb_url =
+        upload_to_target_signer(thumb_blob, &thumb_name, pubkey, signer, None, &target).await?;
     Ok((image_url, thumb_url))
 }
 
@@ -831,7 +831,16 @@ pub async fn upload_image_with_thumbnail_signer(
 /// segment survives `Request::new` byte-for-byte and the NIP-98 `u` tag
 /// signed from the same string matches what the worker receives.
 fn encode_path_segment(segment: &str) -> String {
-    String::from(js_sys::encode_uri_component(segment))
+    use std::fmt::Write;
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Object name for a user-supplied filename: `{stamp}-{stem}.{ext}`, with
@@ -912,7 +921,7 @@ fn media_content_type(blob: &Blob, filename: &str) -> String {
 }
 
 /// Generate a thumbnail filename from the original: "photo.jpg" -> "photo_thumb.jpg"
-fn thumb_filename(filename: &str) -> String {
+pub fn thumb_filename(filename: &str) -> String {
     if let Some(dot_pos) = filename.rfind('.') {
         format!("{}_thumb{}", &filename[..dot_pos], &filename[dot_pos..])
     } else {
@@ -926,12 +935,32 @@ mod object_name_tests {
 
     #[test]
     fn a_public_upload_says_what_it_is_for_in_the_signed_url() {
-        let object = "https://pods.example.com/pods/ab/media/public/me.png";
+        use super::{MediaTarget, UploadTarget};
+        let url = |t: UploadTarget| t.upload_url("https://p.example", "ab", "me 1.png");
+        let public = "https://p.example/pods/ab/media/public/me%201.png";
         assert_eq!(
-            super::request_url(object, Some(super::PUBLIC_FOR_PROFILE)),
-            format!("{object}?for=profile")
+            url(UploadTarget::profile()),
+            format!("{public}?for=profile")
         );
-        assert_eq!(super::request_url(object, None), object);
+        let of = |t: MediaTarget| UploadTarget::of(&t).map(url);
+        assert_eq!(
+            of(MediaTarget::DirectMessage),
+            Some(format!("{public}?for=dm"))
+        );
+        assert_eq!(of(MediaTarget::Public).as_deref(), Some(public));
+        assert_eq!(
+            of(MediaTarget::Zone("members".into())).as_deref(),
+            Some("https://p.example/pods/ab/media/zones/members/me%201.png")
+        );
+        assert_eq!(of(MediaTarget::Unzoned), None);
+    }
+
+    #[test]
+    fn an_object_name_is_encoded_as_encode_uri_component_does() {
+        assert_eq!(
+            super::encode_path_segment("Caf\u{e9} (1)'s/a?b#c%~*!.png"),
+            "Caf%C3%A9%20(1)'s%2Fa%3Fb%23c%25~*!.png"
+        );
     }
 
     #[test]

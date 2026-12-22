@@ -113,13 +113,16 @@ through them its files.
 - Deploy the website and the pod worker together, the website first: the worker also starts to refuse public uploads that
   do not say what they are for, which only the new client does. Until the worker follows, uploads in encrypted zones are
   refused with a message. After it, members on an older client cannot attach pictures in encrypted zones until they
-  reload.
+  reload. `PUBLIC_MEDIA_GRACE_UNTIL` spares them only profile pictures and direct messages, until its day ends.
+- The BBS cannot encrypt a file. It takes no attachment in an encrypted zone and points to the forum.
 - The object of an encrypted upload that never completes is swept after an hour, and deleting one returns its bytes once,
   as for every zone video and EPUB.
 - The deployment must give the pod worker the same `ENCRYPTION_ENABLED` as the relay worker. A deployment whose gate is
   off but whose zones are flagged `encrypted` must set it to `"false"`, or pictures there are refused.
 - Decision 8 covers zone containers. A client that sends a board's pictures to `media/public` is refused there, because it
-  does not say what the file is for; one that lies about it publishes its author's own file.
+  does not say what the file is for; one that lies about it publishes its author's own file. During the grace period the
+  worker has only the file's name to go by, and forum builds older than 23 November 2026 gave board pictures the same
+  names as pictures in direct messages.
 - A client from before this change shows the link as text and cannot open the file.
 - Not decided here: encrypting the pictures already stored, and padding to hide sizes.
 - Alternatives not taken: encrypting files to the zone key directly (every file would share the epoch secret, and the
