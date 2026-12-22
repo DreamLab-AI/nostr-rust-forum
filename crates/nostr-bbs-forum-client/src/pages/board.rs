@@ -30,6 +30,7 @@ use leptos_router::hooks::use_params_map;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use nostr_bbs_core::governance::extract_d_tag;
 use nostr_bbs_core::{
     fold_cards, parse_approval_decision, BoardColumn, CardInput, KanbanBoard, KanbanCard,
     NostrEvent, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
@@ -367,17 +368,9 @@ pub fn BoardPage() -> impl IntoView {
                 KIND_KANBAN_BOARD => {
                     board_events.update(|list| {
                         // Latest per (pubkey, d): replaceable semantics client-side.
-                        let d = event
-                            .tags
-                            .iter()
-                            .find(|t| t.len() >= 2 && t[0] == "d")
-                            .map(|t| t[1].clone())
-                            .unwrap_or_default();
+                        let d = extract_d_tag(&event.tags).map(str::to_string);
                         if let Some(pos) = list.iter().position(|e| {
-                            e.pubkey == event.pubkey
-                                && e.tags
-                                    .iter()
-                                    .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == d)
+                            e.pubkey == event.pubkey && extract_d_tag(&e.tags) == d.as_deref()
                         }) {
                             if list[pos].created_at <= event.created_at {
                                 list[pos] = event;

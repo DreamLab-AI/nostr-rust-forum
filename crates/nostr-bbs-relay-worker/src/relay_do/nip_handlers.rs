@@ -1159,6 +1159,10 @@ impl NostrRelayDO {
             Self::send_ok(ws, &event.id, false, "invalid: event validation failed");
             return;
         }
+        if let Some(reason) = unnamed_event_refusal(&event) {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
 
         // NIP-40: refuse an expired `expiration` tag, and a malformed one — the
         // retention sweep would otherwise delete an accepted event silently.
@@ -2216,6 +2220,23 @@ fn event_shape_ok(event: &NostrEvent, now: u64) -> bool {
     }
 
     timestamp_drift_ok(event, now)
+}
+
+/// Why an event is refused for having no name, or `None`. Applies to the kinds
+/// whose events are found by their `d`: application data, boards and cards,
+/// moderation, governance and calendar. Its FIRST `d` tag must hold the name,
+/// since that is the one it is stored under.
+pub(crate) fn unnamed_event_refusal(event: &NostrEvent) -> Option<&'static str> {
+    use nostr_bbs_core::{governance, kanban, moderation_events::MOD_KINDS};
+    let named = matches!(event.kind, 30078 | 31922..=31925)
+        || matches!(
+            event.kind,
+            kanban::KIND_KANBAN_BOARD | kanban::KIND_KANBAN_CARD
+        )
+        || MOD_KINDS.contains(&event.kind)
+        || governance::is_governance_kind(event.kind);
+    (named && filter::d_tag_value(event).is_empty())
+        .then_some("invalid: event_unnamed (the first d tag of this kind must hold a name)")
 }
 
 /// Record a moderation event. Binds: id, action, target, admin, reason,

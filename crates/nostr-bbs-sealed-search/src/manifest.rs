@@ -49,6 +49,7 @@
 //! that epoch key cannot check it and so cannot use the manifest.
 
 use nostr_bbs_core::event::{verify_event_strict, NostrEvent};
+use nostr_bbs_core::governance::extract_d_tag;
 use serde::{Deserialize, Serialize};
 
 use crate::format::Kind;
@@ -258,7 +259,7 @@ impl Manifest {
         {
             return Err("publisher is not an admin or archivist".into());
         }
-        if tag(&ev, "d").next().and_then(|t| t.get(1)) != Some(&d_tag(zone)) {
+        if extract_d_tag(&ev.tags) != Some(d_tag(zone).as_str()) {
             return Err("manifest is for another zone".into());
         }
         if tag(&ev, "relay")
