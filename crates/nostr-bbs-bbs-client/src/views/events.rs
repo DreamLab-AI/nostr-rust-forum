@@ -41,6 +41,18 @@ fn tag_val<'a>(ev: &'a NostrEvent, key: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// Put `event` in the map, under its author and name, unless a newer version is
+/// there.
+fn keep_latest(events: &mut HashMap<String, CalEvent>, event: CalEvent) {
+    let coord = format!("{}:{}:{}", KIND_CALENDAR_EVENT, event.host, event.d_tag);
+    if events
+        .get(&coord)
+        .is_none_or(|held| held.created_at <= event.created_at)
+    {
+        events.insert(coord, event);
+    }
+}
+
 fn parse_event(ev: &NostrEvent) -> Option<CalEvent> {
     if ev.kind != KIND_CALENDAR_EVENT {
         return None;
@@ -112,14 +124,7 @@ pub fn EventsView() -> impl IntoView {
         let on_ev = Rc::new(move |ev: NostrEvent| {
             if ev.kind == KIND_CALENDAR_EVENT {
                 if let Some(ce) = parse_event(&ev) {
-                    let coord = format!("{}:{}:{}", KIND_CALENDAR_EVENT, ce.host, ce.d_tag);
-                    events.update(|m| {
-                        if m.get(&coord)
-                            .is_none_or(|held| held.created_at <= ce.created_at)
-                        {
-                            m.insert(coord, ce);
-                        }
-                    });
+                    events.update(|m| keep_latest(m, ce));
                 }
             } else if ev.kind == KIND_CALENDAR_RSVP {
                 if let (Some(a), Some(status)) = (tag_val(&ev, "a"), tag_val(&ev, "status")) {
@@ -422,5 +427,33 @@ pub fn EventsView() -> impl IntoView {
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_replaces_only_an_older_one_of_its_author() {
+        let mut events = HashMap::new();
+        for (author, at) in [("a", 5), ("b", 9), ("a", 7), ("a", 6)] {
+            let event = NostrEvent {
+                id: at.to_string(),
+                pubkey: author.into(),
+                created_at: at,
+                kind: KIND_CALENDAR_EVENT,
+                tags: vec![vec!["d".into(), "x".into()]],
+                content: String::new(),
+                sig: String::new(),
+            };
+            keep_latest(&mut events, parse_event(&event).unwrap());
+        }
+        let mut held: Vec<_> = events
+            .values()
+            .map(|e| (e.host.as_str(), e.created_at))
+            .collect();
+        held.sort_unstable();
+        assert_eq!(held, [("a", 7), ("b", 9)]);
     }
 }
