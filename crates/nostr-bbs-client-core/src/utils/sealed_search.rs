@@ -782,7 +782,8 @@ where
             break;
         }
         last = load(m).await;
-        if last.is_ok() {
+        // A signer that has stopped answering would keep each one waiting.
+        if last.is_ok() || matches!(last, Err(Failure::SignerSilent)) {
             break;
         }
     }
@@ -1965,6 +1966,18 @@ mod tests {
         ));
         assert_eq!(got, Ok(1));
         assert_eq!(*tried.borrow(), [5, 1]);
+        // A signer that has stopped answering is not asked for the next one.
+        tried.borrow_mut().clear();
+        let got = poll_ready(first_loadable(
+            vec![c(5), c(1)],
+            |m| {
+                tried.borrow_mut().push(m.content.index_version);
+                async { Err::<u64, _>(Failure::SignerSilent) }
+            },
+            || false,
+        ));
+        assert_eq!(got, Err(Failure::SignerSilent));
+        assert_eq!(*tried.borrow(), [5]);
         // A session that ended stops trying.
         let got = poll_ready(first_loadable(
             vec![c(5), c(1)],

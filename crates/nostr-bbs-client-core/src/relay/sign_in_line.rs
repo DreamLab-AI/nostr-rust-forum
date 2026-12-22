@@ -293,4 +293,20 @@ mod tests {
             "signed in"
         );
     }
+
+    #[test]
+    fn a_button_that_goes_hands_its_focus_on_once() {
+        let (_owner, relay, line) = page(true);
+        silent_extension(&relay);
+        challenge(&relay);
+        clock::advance(SIGNER_NOTICE_DELAY_MS as u64);
+        assert!(line.shown.get_untracked().is_some());
+        line.focus_taken();
+        clock::settle();
+        assert!(line.focused.get_value(), "the button is still there");
+        relay.test_socket_closed();
+        clock::settle();
+        assert_eq!(line.shown.get_untracked(), None);
+        assert!(!line.focused.get_value(), "handed on to the notice");
+    }
 }

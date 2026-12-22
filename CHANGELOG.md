@@ -17,10 +17,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The BBS shows the same notice and button. A board whose topics never arrive stops at the same fifteen-second limit as
     the forum, says why and offers "Try again", instead of reading "Loading topics…" for ever. The notice's logic is
     shared (`relay::sign_in_line`).
+  - The notice says which of these happened: the extension has not answered, did not sign, or signed with a different
+    account; the relay refused the sign-in, or has not answered it. A new sign-in starts without an earlier one's
+    failure. While a request is open, "Ask again" adds no other for a minute, and says it is waiting. Keyboard focus
+    stays with the notice when its button goes. A page's fifteen seconds start again once a late sign-in is accepted.
+  - A signer set for one kind of session no longer stays in use after signing in with another kind.
   - Behaviour change: in a session that signs with an extension the encrypted-zone search indexes load at the first
     message search, not at sign-in, in both clients. Each index read is a signature request, two or more per zone. The
     first search says it is preparing. Other sessions sign without asking, so they still load at sign-in and their first
-    search is ready. An index that fails to load is now reported as that, not as "no results".
+    search is ready. An index that fails to load, or loads for some zones only, is now
+    reported as that with "Try again", not as "no results". A request the pod does not accept (401, say one approved
+    after more than a minute) counts as a failure to try again, not as a missing index. All zones are asked for at once,
+    and a signature is waited for no longer than the minute it would be valid (`sealed_search::Failure`).
     A zone key that arrives during a session now makes its zone searchable without a reload.
   - Behaviour change: the relay list (kind 10002) is signed after the relay sign-in, for every session.
   - The forum index says "Posts not loaded yet" until the relay has answered for a section, instead of "No posts yet";

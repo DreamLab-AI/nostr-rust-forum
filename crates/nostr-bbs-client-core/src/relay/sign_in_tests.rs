@@ -222,6 +222,18 @@ fn a_signature_never_given_releases_held_posts() {
 }
 
 #[test]
+fn a_relay_that_never_asks_for_a_sign_in_releases_held_posts() {
+    let c = RelayConnection::for_tests();
+    clock::settle();
+    c.test_socket_opened();
+    clock::advance(AUTH_SIGN_TIMEOUT_MS as u64 - 1);
+    assert!(!c.inner.borrow().auth_refused);
+    clock::advance(1);
+    assert!(c.inner.borrow().auth_refused);
+    assert_eq!(state(&c), SignIn::Idle, "nothing to tell the member");
+}
+
+#[test]
 fn a_new_socket_starts_the_sign_in_afresh() {
     let (c, ext) = waiting();
     c.test_socket_closed();
