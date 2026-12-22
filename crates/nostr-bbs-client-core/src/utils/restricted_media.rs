@@ -688,6 +688,50 @@ pub async fn fetch_restricted_attachment(
         .map_err(|e| RestrictedFetchError::Failed(format!("{e:?}")))
 }
 
+/// Download and open an encrypted attachment (ADR-2052). The stored object is
+/// fetched like any other zone object; what comes back is the decrypted file,
+/// typed by what it is. Nothing of it is returned unless all of it is right.
+pub async fn fetch_sealed_attachment(
+    link: &crate::utils::sealed_attachment::SealedLink,
+    signer: &dyn nostr_bbs_core::signer::Signer,
+) -> Result<web_sys::Blob, RestrictedFetchError> {
+    let resp = fetch_restricted_response(&link.object_url, signer).await?;
+    let header = |name: &str| resp.headers().get(name).ok().flatten();
+    let over = || RestrictedFetchError::Failed("attachment over its cap".into());
+    let cap = sealed_answer_cap(
+        link,
+        header("content-type").as_deref(),
+        size_from_header(header("content-length").as_deref()),
+    )
+    .map_err(|e| RestrictedFetchError::Failed(e.into()))?;
+    let stored = response_blob(&resp)
+        .await
+        .map_err(RestrictedFetchError::Failed)?;
+    if stored.size() as u64 > cap {
+        return Err(over());
+    }
+    crate::utils::sealed_attachment::open_blob(stored, link)
+        .await
+        .map_err(RestrictedFetchError::Failed)
+}
+
+/// The most the stored object of `link` may weigh, once the pod's answer has
+/// the type and size of one (`declared`: its `Content-Length`, if known).
+fn sealed_answer_cap(
+    link: &crate::utils::sealed_attachment::SealedLink,
+    served: Option<&str>,
+    declared: Option<u64>,
+) -> Result<u64, &'static str> {
+    if !is_sealed_object_type(served) {
+        return Err("not an encrypted attachment");
+    }
+    let cap = link.max_stored_bytes();
+    if declared.is_some_and(|n| n > cap) {
+        return Err("attachment over its cap");
+    }
+    Ok(cap)
+}
+
 /// The size in bytes of a zone object, from a NIP-98 signed `HEAD`
 /// (`Content-Length`, a CORS-safelisted header).
 pub async fn head_restricted_size(
@@ -826,6 +870,23 @@ mod tests {
 
     const POD: &str = "https://pods.example.com";
     const PK: &str = "75876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
+
+    #[test]
+    fn an_answer_that_cannot_be_the_sealed_object_is_refused_unread() {
+        use crate::utils::sealed_attachment::{test_link, SealedLink};
+        use nostr_bbs_core::attachment::{sealed_size_limit, PICTURE_MAX_BYTES};
+        let link = |name: &str| SealedLink::parse(&test_link(name), "https://pods.example.com");
+        let picture = link("a.jpg").unwrap();
+        let cap = sealed_size_limit(PICTURE_MAX_BYTES);
+        let answer = |served, size| sealed_answer_cap(&picture, served, size);
+        assert_eq!(answer(Some(SEALED_OBJECT_TYPE), Some(cap)), Ok(cap));
+        assert_eq!(answer(Some(SEALED_OBJECT_TYPE), None), Ok(cap));
+        assert!(answer(Some(SEALED_OBJECT_TYPE), Some(cap + 1)).is_err());
+        for served in [None, Some("text/html"), Some("image/jpeg")] {
+            assert!(answer(served, Some(9)).is_err(), "{served:?}");
+        }
+        assert!(link("a.epub").unwrap().max_stored_bytes() > cap);
+    }
 
     #[test]
     fn a_discarded_upload_is_looked_for_again_until_it_is_removed() {

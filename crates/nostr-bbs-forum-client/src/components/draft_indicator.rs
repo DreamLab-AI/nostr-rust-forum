@@ -66,13 +66,20 @@ pub fn load_draft(owner: &Owner, channel_id: &str) -> Option<String> {
 }
 
 /// Save `owner`'s draft for a channel. Removes the key if content is empty.
+/// An encrypted attachment is kept by name only: local storage outlives the
+/// session, and the key belongs nowhere but in the encrypted message.
 pub fn save_draft(owner: &Owner, channel_id: &str, content: &str) {
     let key = draft_key(owner, channel_id);
     if content.trim().is_empty() {
         gloo::storage::LocalStorage::delete(&key);
     } else {
-        let _ = gloo::storage::LocalStorage::set(&key, content.to_string());
+        let _ = gloo::storage::LocalStorage::set(&key, draft_text(content));
     }
+}
+
+/// The text of a draft as it is stored.
+fn draft_text(content: &str) -> String {
+    crate::utils::sealed_attachment::name_sealed_links(content)
 }
 
 /// Clear `owner`'s stored draft for a channel.
@@ -98,6 +105,14 @@ pub fn drop_legacy_drafts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_draft_holds_no_attachment_key() {
+        for link in crate::utils::sealed_attachment::test_links("a book.epub") {
+            assert_eq!(draft_text(&format!("Read\n{link}")), "Read\n[a book.epub]");
+        }
+        assert_eq!(draft_text("Read this "), "Read this ");
+    }
 
     #[test]
     fn draft_keys_are_per_owner_and_legacy_ones_are_recognised() {

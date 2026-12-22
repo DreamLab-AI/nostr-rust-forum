@@ -16,12 +16,12 @@ use crate::components::mention_autocomplete::{
 };
 use crate::utils::attachment::{
     check_contents, format_size, judge_file, Accepted, AttachmentKind, AttachmentRefusal, Place,
-    MAGIC_HEAD_BYTES, SEALED_PICTURE_NOTE,
+    ENCRYPTED_ATTACHMENT_NOTE, MAGIC_HEAD_BYTES, PICTURE_MAX_BYTES,
 };
 use crate::utils::image_compress::{compress_image_default, generate_thumbnail};
 use crate::utils::pod_client::{
     attachment_upload_url, read_file_head, upload_file_xhr, upload_image_with_thumbnail_signer,
-    UploadError, UploadHandle,
+    upload_sealed_xhr, UploadError, UploadHandle,
 };
 use crate::utils::restricted_media::{discard_upload, MediaTarget};
 
@@ -123,6 +123,58 @@ fn still_there(started: &Destination, now: Option<&Destination>) -> bool {
     now == Some(started)
 }
 
+/// How an attachment is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// Encrypted on this device, whatever it is.
+    Encrypted,
+    /// A video or an EPUB, as it is.
+    File(AttachmentKind),
+    /// A picture, resized, with a thumbnail.
+    Picture,
+}
+
+/// How a staged attachment (`None`: a picture) is sent from `place`, if at all.
+/// Nothing but [`Route::Encrypted`] leaves an encrypted zone.
+fn route(place: Place, kind: Option<AttachmentKind>) -> Result<Route, AttachmentRefusal> {
+    match (place, kind) {
+        (Place::SealedZone, _) => Err(AttachmentRefusal::SealedZone),
+        (Place::EncryptedZone, _) => Ok(Route::Encrypted),
+        (Place::Zone, Some(kind)) => Ok(Route::File(kind)),
+        (Place::PicturesOnly, Some(_)) => Err(AttachmentRefusal::NotHere),
+        (Place::Zone | Place::PicturesOnly, None) => Ok(Route::Picture),
+    }
+}
+
+/// What an upload needs, whichever way it goes: the file, how it was staged, the
+/// member's key and signer, where the composer was, and the target there with
+/// its container.
+type Sending = (
+    web_sys::File,
+    ImageAttachment,
+    String,
+    std::rc::Rc<dyn nostr_bbs_core::signer::Signer>,
+    Destination,
+    MediaTarget,
+    String,
+);
+
+/// Send `it` the way `route` says: the only place where the ways part, so that
+/// the choice cannot be passed over.
+fn send_by<T>(
+    route: Route,
+    it: T,
+    encrypted: impl FnOnce(T),
+    file: impl FnOnce(T, AttachmentKind),
+    picture: impl FnOnce(T),
+) {
+    match route {
+        Route::Encrypted => encrypted(it),
+        Route::File(kind) => file(it, kind),
+        Route::Picture => picture(it),
+    }
+}
+
 /// What a finished upload leaves the composer to do.
 #[derive(Debug, PartialEq, Eq)]
 enum Finished {
@@ -147,7 +199,9 @@ async fn finish_upload(
     match result {
         Ok(urls) if !stayed => {
             for url in &urls {
-                remove(url).await;
+                // The object alone: the rest of an encrypted file's link is
+                // its key.
+                remove(url.split('#').next().unwrap_or(url)).await;
             }
             Finished::Keep(Some(MOVED_AWAY.into()))
         }
@@ -367,7 +421,7 @@ pub(crate) fn MessageInput(
         }
     });
     // Where a message sent now would go.
-    let here = move || -> Option<Destination> {
+    let going_to = move || -> Option<Destination> {
         Some(Destination {
             page: match destination {
                 Some(d) => d.try_get_untracked()?,
@@ -386,8 +440,9 @@ pub(crate) fn MessageInput(
             }
         });
     }
-    // What may be attached here: everything in a plain zone, pictures only in
-    // an end-to-end encrypted zone and outside zones (see `Place`).
+    // What may be attached here (see `Place`). Whether the zone's key is held is
+    // tracked, so a key that arrives while the composer is open counts.
+    let zone_keys = crate::zone_crypto::store::try_use_zone_key_store();
     let place = Memo::new(move |_| {
         media_target
             .and_then(|t| {
@@ -396,6 +451,12 @@ pub(crate) fn MessageInput(
                         t,
                         &crate::stores::zones::load_zones(),
                         crate::zone_crypto::encryption_enabled(),
+                        |zone| {
+                            zone_keys.is_some_and(|k| {
+                                k.latest_tracked(zone).is_some()
+                                    && matches!(k.current_send_key(zone), Ok(Some(_)))
+                            })
+                        },
                     )
                 })
             })
@@ -800,14 +861,13 @@ pub(crate) fn MessageInput(
                 let kind = a.kind;
                 // Staging refused this already; checked again here so nothing
                 // is ever uploaded in clear to an encrypted zone.
-                if kind.is_some() && place.get_untracked() != Place::Zone {
-                    let refusal = match place.get_untracked() {
-                        Place::SealedZone => AttachmentRefusal::SealedZone,
-                        _ => AttachmentRefusal::NotHere,
-                    };
-                    upload_error.set(Some(refusal.message()));
-                    return;
-                }
+                let route = match route(place.get_untracked(), kind) {
+                    Ok(route) => route,
+                    Err(refusal) => {
+                        upload_error.set(Some(refusal.message()));
+                        return;
+                    }
+                };
                 let pk = match auth.pubkey().get_untracked() {
                     Some(p) if !p.is_empty() => p,
                     _ => {
@@ -822,79 +882,117 @@ pub(crate) fn MessageInput(
                         return;
                     }
                 };
-                let Some(started) = here() else {
+                let Some(started) = going_to() else {
                     return;
                 };
                 let target = started.target.clone();
-                if target.container_path().is_none() {
+                let Some(container) = target.container_path() else {
                     upload_error.set(Some(
                         "This section is not in a zone, so images cannot be attached here".into(),
                     ));
                     return;
-                }
+                };
                 upload_error.set(None);
                 uploading.set(true);
-                if let (Some(kind), Some(container)) = (kind, target.container_path()) {
+                // Where a video, an EPUB or any encrypted upload ends.
+                let done = move |finished: Finished| {
+                    // A composer that unmounted meanwhile has aborted the
+                    // request; nothing below may touch it.
+                    if attachment.try_get_untracked().is_none() {
+                        return;
+                    }
+                    upload_handle.try_set_value(None);
+                    progress.try_set(0.0);
+                    settle(finished);
+                };
+                let on_progress = move |loaded: f64, total: f64| {
+                    if total > 0.0 {
+                        progress.try_set((loaded / total).clamp(0.0, 1.0));
+                    }
+                };
+                let encrypted = move |(file, a, pk, signer, started, _, container): Sending| {
+                    let uploader = signer.clone();
+                    progress.set(0.0);
+                    spawn_local(async move {
+                        let upload = async {
+                            // A picture is still resized, which also drops the
+                            // camera's metadata, and is a JPEG afterwards.
+                            let (body, name) = if kind.is_some() {
+                                (web_sys::Blob::from(file), a.name)
+                            } else {
+                                let small = compress_image_default(&file).await.map_err(|e| {
+                                    UploadError::Failed(format!("Compression failed: {e}"))
+                                })?;
+                                if small.size() as u64 > PICTURE_MAX_BYTES {
+                                    let refusal = AttachmentRefusal::PictureTooLarge;
+                                    return Err(UploadError::Failed(refusal.message()));
+                                }
+                                (small, jpeg_name(&a.name))
+                            };
+                            // Left while the picture was resized: nothing to
+                            // abort yet, so nothing is sent.
+                            if !still_there(&started, going_to().as_ref()) {
+                                return Err(UploadError::Cancelled);
+                            }
+                            let to = (pk.as_str(), container.as_str());
+                            let (handle, upload) =
+                                upload_sealed_xhr(&body, &name, kind, to, signer, on_progress);
+                            upload_handle
+                                .try_set_value(Some(send_wrapper::SendWrapper::new(handle)));
+                            upload.await.map(|url| vec![url])
+                        };
+                        let discard =
+                            async |url: &str| discard_upload(url, uploader.as_ref()).await;
+                        done(finish_upload(started.clone(), upload, going_to, discard).await);
+                    });
+                };
+                let plain = move |(file, a, pk, signer, started, _, container): Sending, kind| {
+                    let uploader = signer.clone();
                     // Video or EPUB: PUT the File as it is, with progress. The
                     // name is stamped now, so a retry after a cancel or a
                     // failure never reuses a name the first try may have made.
                     progress.set(0.0);
                     let url = attachment_upload_url(&a.name, kind, &pk, &container, None);
-                    let (handle, upload) = upload_file_xhr(
-                        &file,
-                        &url,
-                        kind.canonical_type(),
-                        kind,
-                        signer.clone(),
-                        move |loaded, total| {
-                            if total > 0.0 {
-                                progress.try_set((loaded / total).clamp(0.0, 1.0));
-                            }
-                        },
-                    );
+                    let (handle, upload) = upload_file_xhr(&file, &url, kind, signer, on_progress);
                     upload_handle.set_value(Some(send_wrapper::SendWrapper::new(handle)));
                     spawn_local(async move {
-                        let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
+                        let discard =
+                            async |url: &str| discard_upload(url, uploader.as_ref()).await;
                         let upload = async { upload.await.map(|url| vec![url]) };
-                        let finished = finish_upload(started, upload, here, discard).await;
-                        // A composer that unmounted meanwhile has aborted the
-                        // request; nothing below may touch it.
-                        if attachment.try_get_untracked().is_none() {
-                            return;
-                        }
-                        upload_handle.try_set_value(None);
-                        progress.try_set(0.0);
-                        settle(finished);
+                        done(finish_upload(started, upload, going_to, discard).await);
                     });
-                    return;
-                }
-                spawn_local(async move {
-                    let upload = async {
-                        let failed = |what: &str, e: String| {
-                            UploadError::Failed(format!("{what} failed: {e}"))
+                };
+                let picture = move |(file, _, pk, signer, started, target, _): Sending| {
+                    spawn_local(async move {
+                        let upload = async {
+                            let failed = |what: &str, e: String| {
+                                UploadError::Failed(format!("{what} failed: {e}"))
+                            };
+                            let compressed = compress_image_default(&file)
+                                .await
+                                .map_err(|e| failed("Compression", e))?;
+                            let thumbnail = generate_thumbnail(&file)
+                                .await
+                                .map_err(|e| failed("Thumbnail", e))?;
+                            let (image_url, thumb_url) = upload_image_with_thumbnail_signer(
+                                &compressed,
+                                &thumbnail,
+                                &file.name(),
+                                &pk,
+                                signer.as_ref(),
+                                &target,
+                            )
+                            .await
+                            .map_err(|e| failed("Upload", e))?;
+                            Ok(vec![image_url, thumb_url])
                         };
-                        let compressed = compress_image_default(&file)
-                            .await
-                            .map_err(|e| failed("Compression", e))?;
-                        let thumbnail = generate_thumbnail(&file)
-                            .await
-                            .map_err(|e| failed("Thumbnail", e))?;
-                        let (image_url, thumb_url) = upload_image_with_thumbnail_signer(
-                            &compressed,
-                            &thumbnail,
-                            &file.name(),
-                            &pk,
-                            signer.as_ref(),
-                            &target,
-                        )
-                        .await
-                        .map_err(|e| failed("Upload", e))?;
-                        Ok(vec![image_url, thumb_url])
-                    };
-                    // Only zone objects can be removed; a public one stays.
-                    let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
-                    settle(finish_upload(started, upload, here, discard).await);
-                });
+                        // Only zone objects can be removed; a public one stays.
+                        let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
+                        settle(finish_upload(started, upload, going_to, discard).await);
+                    });
+                };
+                let it = (file, a, pk, signer, started, target, container);
+                send_by(route, it, encrypted, plain, picture);
                 return;
             }
         }
@@ -1206,6 +1304,13 @@ pub(crate) fn MessageInput(
             {move || {
                 attachment.get().map(|att| {
                     let kind = att.kind;
+                    // A video, an EPUB and any encrypted upload report progress
+                    // and can be cancelled.
+                    let cancellable = move || {
+                        uploading.try_get().unwrap_or(false)
+                            && (kind.is_some()
+                                || place.try_get() == Some(Place::EncryptedZone))
+                    };
                     let size_text = format_size(att.size);
                     let name = att.name.clone();
                     let data_url = att.data_url.clone();
@@ -1245,9 +1350,6 @@ pub(crate) fn MessageInput(
                                 {match kind {
                                     None => view! {
                                         <p class="text-[10px] text-gray-600">"Will be compressed & uploaded"</p>
-                                        {move || (place.get() == Place::SealedZone).then(|| view! {
-                                            <p class="text-[10px] text-amber-400">{SEALED_PICTURE_NOTE}</p>
-                                        })}
                                     }
                                     .into_any(),
                                     Some(k) => view! {
@@ -1255,7 +1357,13 @@ pub(crate) fn MessageInput(
                                         {k.is_video().then(|| view! {
                                             <p class="text-[10px] text-gray-500">{VIDEO_LIFETIME_NOTE}</p>
                                         })}
-                                        <Show when=move || uploading.try_get().unwrap_or(false)>
+                                    }
+                                    .into_any(),
+                                }}
+                                {move || (place.get() == Place::EncryptedZone).then(|| view! {
+                                    <p class="text-[10px] text-gray-500">{ENCRYPTED_ATTACHMENT_NOTE}</p>
+                                })}
+                                        <Show when=move || cancellable()>
                                             <div
                                                 class="mt-1 h-1.5 w-full rounded bg-gray-700 overflow-hidden"
                                                 role="progressbar"
@@ -1269,12 +1377,9 @@ pub(crate) fn MessageInput(
                                                 ></div>
                                             </div>
                                         </Show>
-                                    }
-                                    .into_any(),
-                                }}
                             </div>
                             {move || {
-                                if uploading.try_get().unwrap_or(false) && kind.is_some() {
+                                if cancellable() {
                                     view! {
                                         <button
                                             type="button"
@@ -1502,6 +1607,17 @@ pub(crate) fn MessageInput(
 
 // -- Tests --------------------------------------------------------------------
 
+/// The name a picture goes out under once it has been resized to a JPEG.
+fn jpeg_name(name: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = if stem.trim().is_empty() {
+        "photo"
+    } else {
+        stem
+    };
+    format!("{stem}.jpg")
+}
+
 /// The message to send once its attachment is stored: the text with the link
 /// on a line of its own.
 fn with_link(text: &str, url: &str) -> String {
@@ -1547,6 +1663,49 @@ mod tests {
     }
 
     #[test]
+    fn nothing_leaves_an_encrypted_zone_unencrypted() {
+        let book = Some(AttachmentKind::Epub);
+        for kind in [None, book] {
+            assert_eq!(route(Place::EncryptedZone, kind), Ok(Route::Encrypted));
+            assert_eq!(
+                route(Place::SealedZone, kind),
+                Err(AttachmentRefusal::SealedZone)
+            );
+        }
+        assert_eq!(route(Place::Zone, None), Ok(Route::Picture));
+        assert_eq!(
+            route(Place::Zone, book),
+            Ok(Route::File(AttachmentKind::Epub))
+        );
+        assert_eq!(route(Place::PicturesOnly, None), Ok(Route::Picture));
+        assert_eq!(
+            route(Place::PicturesOnly, book),
+            Err(AttachmentRefusal::NotHere)
+        );
+    }
+
+    #[test]
+    fn an_attachment_goes_the_way_that_was_chosen() {
+        let went = |place, kind| {
+            let way = std::cell::Cell::new("");
+            let route = route(place, kind).unwrap();
+            send_by(
+                route,
+                "a.epub",
+                |_| way.set("encrypted"),
+                |_, _| way.set("as it is"),
+                |_| way.set("picture"),
+            );
+            way.get()
+        };
+        let book = Some(AttachmentKind::Epub);
+        assert_eq!(went(Place::EncryptedZone, book), "encrypted");
+        assert_eq!(went(Place::EncryptedZone, None), "encrypted");
+        assert_eq!(went(Place::Zone, book), "as it is");
+        assert_eq!(went(Place::Zone, None), "picture");
+    }
+
+    #[test]
     fn a_finished_upload_is_posted_or_removed_by_where_the_composer_is() {
         use std::cell::RefCell;
         let at = |page: &str| Destination {
@@ -1569,12 +1728,12 @@ mod tests {
             ));
             (finished, removed.into_inner())
         };
-        let stored = || Ok(vec!["file".to_string(), "thumb".to_string()]);
+        let stored = || Ok(vec!["file#age=key".to_string(), "thumb".to_string()]);
         let moved = || Finished::Keep(Some(MOVED_AWAY.into()));
         let both = vec!["file".to_string(), "thumb".to_string()];
         assert_eq!(
             run(stored(), Some(at("topic-a"))),
-            (Finished::Post("file".into()), vec![])
+            (Finished::Post("file#age=key".into()), vec![])
         );
         assert_eq!(run(stored(), Some(at("topic-b"))), (moved(), both.clone()));
         assert_eq!(run(stored(), None), (moved(), both));

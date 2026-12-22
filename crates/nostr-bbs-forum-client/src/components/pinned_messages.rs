@@ -278,6 +278,7 @@ fn scroll_to_event(event_id: &str) {
 
 /// Truncate content to at most `max` characters, appending "..." if truncated.
 fn truncate_content(content: &str, max: usize) -> String {
+    let content = &crate::utils::sealed_attachment::name_sealed_links(content);
     if content.len() <= max {
         content.to_string()
     } else {
@@ -287,5 +288,15 @@ fn truncate_content(content: &str, max: usize) -> String {
             .map(|(i, _)| i)
             .unwrap_or(content.len());
         format!("{}...", &content[..end])
+    }
+}
+
+#[cfg(test)]
+mod attachment_key_tests {
+    #[test]
+    fn a_pinned_preview_shows_no_attachment_key() {
+        for link in crate::utils::sealed_attachment::test_links("a.epub") {
+            assert_eq!(super::truncate_content(&link, 120), "[a.epub]");
+        }
     }
 }

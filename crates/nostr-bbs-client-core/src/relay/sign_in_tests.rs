@@ -244,7 +244,7 @@ fn a_new_socket_starts_the_sign_in_afresh() {
     c.test_socket_opened();
     challenge(&c, "c2");
     ext.answer(Ok(signed("late")));
-    assert_eq!(auths(&c), 0, "it signs the old challenge");
+    assert_eq!(auths(&c), 0, "it signed the old challenge");
     ext.answer(Ok(signed("a2")));
     assert_eq!(auths(&c), 1);
 
@@ -260,6 +260,183 @@ fn a_new_socket_starts_the_sign_in_afresh() {
     assert_eq!(state(&c), SignIn::Idle);
     ext.answer(Ok(signed("late")));
     assert_eq!(auths(&c), 0, "signed out meanwhile");
+}
+
+#[test]
+fn reconnecting_does_not_stack_requests_in_a_silent_extension() {
+    let reconnect = |c: &RelayConnection, text: &str| {
+        c.test_socket_closed();
+        c.test_socket_opened();
+        challenge(c, text);
+    };
+    let (c, ext) = waiting();
+    reconnect(&c, "c2");
+    reconnect(&c, "c3");
+    assert_eq!(ext.requests(), 1, "the first is still open there");
+    assert_eq!(state(&c), SignIn::AwaitingSigner, "and still waited for");
+    // The extension is back: the challenge of this socket is signed next.
+    ext.answer(Ok(signed("late")));
+    assert_eq!((auths(&c), ext.requests()), (0, 1));
+    ext.answer(Ok(signed("a3")));
+    assert_eq!(auths(&c), 1);
+    relay_says(&c, "a3", true, "");
+    assert_eq!(state(&c), SignIn::Accepted);
+
+    // Refused: that is the answer, not a reason to ask again.
+    let (c, ext) = waiting();
+    reconnect(&c, "c2");
+    ext.answer(Err("User rejected".into()));
+    assert_eq!((state(&c), ext.requests()), (SignIn::SignerFailed, 0));
+
+    // Lost (a stopped extension worker): a socket still does not ask, however
+    // late. The member can.
+    let (c, ext) = waiting();
+    clock::advance(10 * ASK_AGAIN_AFTER_MS as u64);
+    reconnect(&c, "c2");
+    assert_eq!(ext.requests(), 1);
+    c.retry_sign_in();
+    clock::settle();
+    assert_eq!(ext.requests(), 2);
+}
+
+/// Drop the socket and let the relay send a new challenge, `n` times over.
+fn drop_sockets(c: &RelayConnection, n: usize) {
+    for i in 0..n {
+        clock::advance(100_000);
+        c.test_socket_closed();
+        c.test_socket_opened();
+        challenge(c, &format!("after drop {i}"));
+    }
+}
+
+#[test]
+fn a_locked_extension_is_asked_once_however_often_the_socket_drops() {
+    let (c, ext) = waiting();
+    ext.answer(Err("Podkey is locked".into()));
+    drop_sockets(&c, 150);
+    assert_eq!(ext.requests(), 0, "each would open a window");
+    assert_eq!(state(&c), SignIn::SignerFailed, "and the page says why");
+    assert!(state(&c).notice(true).unwrap().contains("unlock it"));
+    assert!(c.inner.borrow().auth_refused, "posts are not held for ever");
+    // The member asks: one request, and it signs in on this socket.
+    c.retry_sign_in();
+    clock::settle();
+    assert_eq!((ext.requests(), c.test_connects()), (1, 0));
+    ext.answer(Ok(signed("a2")));
+    relay_says(&c, "a2", true, "");
+    assert_eq!(state(&c), SignIn::Accepted);
+    // Unlocked: later sockets sign in unprompted again.
+    drop_sockets(&c, 1);
+    assert_eq!(ext.requests(), 1);
+}
+
+#[test]
+fn a_refusal_that_comes_between_sockets_counts() {
+    let (c, ext) = waiting();
+    c.test_socket_closed();
+    ext.answer(Err("Podkey is locked".into()));
+    c.test_socket_opened();
+    challenge(&c, "c2");
+    assert_eq!((state(&c), ext.requests()), (SignIn::SignerFailed, 0));
+}
+
+#[test]
+fn an_earlier_session_s_refusal_does_not_count_against_this_one() {
+    let (c, old) = waiting();
+    let new = Extension::attach(&c);
+    c.test_socket_closed();
+    old.answer(Err("Podkey is locked".into()));
+    c.test_socket_opened();
+    challenge(&c, "c2");
+    assert_eq!(new.requests(), 1);
+}
+
+#[test]
+fn an_extension_that_signs_something_else_is_asked_to_sign_in_once() {
+    let (c, ext) = waiting();
+    ext.answer(Err("Podkey is locked".into()));
+    crate::auth::nip07::it_answered();
+    clock::settle();
+    assert_eq!((state(&c), ext.requests()), (SignIn::AwaitingSigner, 1));
+    // It signs other things and not this one: the member's to sort out.
+    ext.answer(Err("User rejected".into()));
+    c.signer_cue(Cue::Signed);
+    clock::settle();
+    assert_eq!((state(&c), ext.requests()), (SignIn::SignerFailed, 0));
+
+    // Unlocked while there was no socket: the next one signs in.
+    let (c, ext) = waiting();
+    ext.answer(Err("Podkey is locked".into()));
+    c.test_socket_closed();
+    c.signer_cue(Cue::Signed);
+    c.test_socket_opened();
+    challenge(&c, "c2");
+    assert_eq!(ext.requests(), 1);
+}
+
+#[test]
+fn a_page_that_comes_back_into_view_asks_again_but_not_at_once() {
+    let (c, ext) = waiting();
+    ext.answer(Err("Podkey is locked".into()));
+    c.signer_cue(Cue::Visible);
+    clock::settle();
+    assert_eq!(ext.requests(), 0, "the extension's own window hid the page");
+    clock::advance(ASK_AGAIN_AFTER_MS as u64);
+    for _ in 0..3 {
+        c.signer_cue(Cue::Visible);
+        clock::settle();
+    }
+    assert_eq!(ext.requests(), 1);
+}
+
+#[test]
+fn a_signature_elsewhere_changes_nothing_while_the_sign_in_is_well() {
+    let (c, ext) = signed_in();
+    clock::advance(ASK_AGAIN_AFTER_MS as u64);
+    for cue in [Cue::Signed, Cue::Visible] {
+        c.signer_cue(cue);
+    }
+    clock::settle();
+    assert_eq!((state(&c), ext.requests()), (SignIn::Accepted, 0));
+    // Asked a moment ago: that request is still to be answered.
+    let (c, ext) = waiting();
+    c.signer_cue(Cue::Signed);
+    clock::settle();
+    assert_eq!(ext.requests(), 1);
+}
+
+#[test]
+fn a_key_held_by_the_page_is_tried_on_every_socket() {
+    // It opens no window, and may be back after the page was suspended.
+    let c = RelayConnection::for_tests();
+    c.set_auth_signer(Rc::new(|_| Err("No signing key available".into())));
+    challenge(&c, "c1");
+    assert_eq!(state(&c), SignIn::SignerFailed);
+    c.inner.borrow_mut().auth_signer = Some(Rc::new(|_| Ok(signed("k1"))));
+    drop_sockets(&c, 1);
+    assert_eq!(state(&c), SignIn::Confirming);
+}
+
+#[test]
+fn posts_held_for_a_silent_extension_are_released_after_a_reconnect_too() {
+    let (c, _ext) = waiting();
+    c.test_socket_closed();
+    c.test_socket_opened();
+    challenge(&c, "c2");
+    assert!(!c.inner.borrow().auth_refused);
+    clock::advance(AUTH_SIGN_TIMEOUT_MS as u64);
+    assert!(c.inner.borrow().auth_refused);
+}
+
+#[test]
+fn another_session_s_open_request_does_not_hold_up_this_one() {
+    let (c, _old) = waiting();
+    c.clear_auth_signer();
+    c.disconnect();
+    let new = Extension::attach(&c);
+    c.test_socket_opened();
+    challenge(&c, "c2");
+    assert_eq!(new.requests(), 1);
 }
 
 #[test]

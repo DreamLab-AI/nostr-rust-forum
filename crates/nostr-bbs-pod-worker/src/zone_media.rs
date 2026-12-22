@@ -39,6 +39,7 @@
 //!   admin-only, exactly as the relay's `cohorts_can_read`.
 //! - Unknown zone, or `ZONE_CONFIG` missing or malformed: owner and admins only.
 
+use crate::settings::Setting;
 use serde::Deserialize;
 
 /// Path prefix of the zone media containers inside a pod.
@@ -261,21 +262,17 @@ pub fn parse_zone_config(raw: Option<&str>) -> Option<Vec<ZoneRule>> {
     serde_json::from_str::<Vec<ZoneRule>>(raw).ok()
 }
 
-/// Whether `zone` is end-to-end encrypted, so that a file it could only store
-/// in clear is refused: the zone is flagged so, and the deployment's
-/// `ENCRYPTION_ENABLED` (`gate`) is not something other than `"true"`. A worker
-/// that was not given the variable counts it as on, so forgetting it cannot
-/// let unencrypted files through.
-pub fn requires_encryption(zones: Option<&[ZoneRule]>, gate: Option<&str>, zone: &str) -> bool {
-    gate.is_none_or(|g| g == "true")
-        && zones.is_some_and(|zs| zs.iter().any(|z| z.id == zone && z.encrypted))
+/// Whether files for `zone` must arrive encrypted (ADR-2052): the zone is
+/// flagged so, and the deployment's `ENCRYPTION_ENABLED` (`gate`) is on.
+pub fn requires_encryption(zones: Option<&[ZoneRule]>, gate: bool, zone: &str) -> bool {
+    gate && zones.is_some_and(|zs| zs.iter().any(|z| z.id == zone && z.encrypted))
 }
 
 /// Whether a write to `resource_path` may go ahead as far as `media/public/` is
 /// concerned: always outside it, and always on a deployment without zones.
 ///
 /// `media/public/` is world-readable, and the path does not say which board a
-/// picture is from. So with zones configured the request must
+/// picture is from. So with zones configured the request must say what it is for
 /// (`purpose`, the `for` parameter, [`nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM`]):
 /// `profile`, `dm`, or `zone:<id>` of a zone that is itself public. A client
 /// that predates the parameter is refused, whatever board it posts to. An
@@ -322,9 +319,9 @@ pub type Vars<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub struct ZonePolicy {
     /// `ZONE_CONFIG` (`None` = missing or malformed).
     pub zones: Option<Vec<ZoneRule>>,
-    /// `ENCRYPTION_ENABLED`, as given.
-    pub gate: Option<String>,
-    /// `ZONE_MEDIA_VIDEO_EPUB` is not `"off"`.
+    /// `ENCRYPTION_ENABLED`.
+    pub gate: bool,
+    /// `ZONE_MEDIA_VIDEO_EPUB`.
     pub video_epub: bool,
 }
 
@@ -333,15 +330,14 @@ impl ZonePolicy {
     pub fn from_vars(vars: Vars<'_>) -> Self {
         Self {
             zones: parse_zone_config(vars("ZONE_CONFIG").as_deref()),
-            gate: vars("ENCRYPTION_ENABLED"),
-            video_epub: vars("ZONE_MEDIA_VIDEO_EPUB")
-                .is_none_or(|v| !v.trim().eq_ignore_ascii_case("off")),
+            gate: Setting::Encryption.is_on(vars),
+            video_epub: Setting::VideoEpub.is_on(vars),
         }
     }
 
     /// [`requires_encryption`] for `zone`.
     pub fn requires_encryption(&self, zone: &str) -> bool {
-        requires_encryption(self.zones.as_deref(), self.gate.as_deref(), zone)
+        requires_encryption(self.zones.as_deref(), self.gate, zone)
     }
 }
 
@@ -373,29 +369,26 @@ pub enum Purpose {
 }
 
 /// Whether a request to `resource_path` may go ahead as far as `media/public/`
-/// is concerned ([`public_write_allowed`]). `writes`: the method stores
-/// something.
+/// is concerned ([`public_write_allowed`]).
 ///
-/// `MEDIA_PUBLIC_REQUIRE_FOR` is off when unset, empty, `off` or `false`: then
-/// a write that does not say what it is for passes as [`Purpose::Unstated`],
-/// to be counted, so that the worker can be deployed before every client has
-/// reloaded. Anything else turns it on. A purpose that is stated and does not
-/// hold is refused either way.
+/// While `MEDIA_PUBLIC_REQUIRE_FOR` is off, as it is when unset, a write that
+/// does not say what it is for passes as [`Purpose::Unstated`], to be counted,
+/// so that the worker can be deployed before every client has reloaded. A
+/// purpose that is stated and does not hold is refused either way.
 pub fn clear_write(
-    writes: bool,
+    method: &worker::Method,
     resource_path: &str,
     url: &worker::Url,
     vars: Vars<'_>,
 ) -> Result<(WriteCleared, Purpose), PurposeRequired> {
+    use worker::Method;
+    let writes = matches!(method, Method::Put | Method::Post | Method::Patch);
     let purpose = public_purpose(url);
     let zones = vars("ZONE_CONFIG");
     if !writes || public_write_allowed(resource_path, zones.as_deref(), purpose.as_deref()) {
         return Ok((WriteCleared(()), Purpose::Fine));
     }
-    let required = vars("MEDIA_PUBLIC_REQUIRE_FOR").is_some_and(|v| {
-        let v = v.trim();
-        !(v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-    });
+    let required = Setting::PublicPurpose.is_on(vars);
     if purpose.is_none() && !required {
         return Ok((WriteCleared(()), Purpose::Unstated));
     }
@@ -734,12 +727,11 @@ mod tests {
     fn a_zone_requires_encryption_by_its_flag_and_the_gate() {
         let z = zones();
         let at = |gate, zone| requires_encryption(Some(&z), gate, zone);
-        assert!(at(Some("true"), "zone2"));
-        assert!(at(None, "zone2"), "an unset gate fails closed");
-        assert!(!at(Some("false"), "zone2"));
-        assert!(!at(Some("true"), "zone1"));
-        assert!(!at(Some("true"), "nowhere"));
-        assert!(!requires_encryption(None, Some("true"), "zone2"));
+        assert!(at(true, "zone2"));
+        assert!(!at(false, "zone2"));
+        assert!(!at(true, "zone1"));
+        assert!(!at(true, "nowhere"));
+        assert!(!requires_encryption(None, true, "zone2"));
     }
 
     #[test]
@@ -747,9 +739,9 @@ mod tests {
         let config = r#"[{"id":"members","required_cohorts":["a"]},
             {"id":"members-inner","required_cohorts":["b"],"encrypted":true}]"#;
         let z = parse_zone_config(Some(config)).unwrap();
-        assert!(!requires_encryption(Some(&z), Some("true"), "members"));
-        assert!(requires_encryption(Some(&z), Some("true"), "members-inner"));
-        assert!(!requires_encryption(Some(&z), Some("true"), "members-inn"));
+        assert!(!requires_encryption(Some(&z), true, "members"));
+        assert!(requires_encryption(Some(&z), true, "members-inner"));
+        assert!(!requires_encryption(Some(&z), true, "members-inn"));
         for (zone, cohort, want) in [
             ("members", "a", Decision::Allow),
             ("members", "b", Decision::Forbidden),
@@ -797,10 +789,11 @@ mod tests {
 
     #[test]
     fn a_public_write_that_says_nothing_is_counted_until_the_switch_is_on() {
-        let clear = |writes, query: &str, switch: Option<&str>| {
+        use worker::Method;
+        let clear = |method: Method, query: &str, switch: Option<&str>| {
             let url = format!("https://pods.example.com/media/public/a.jpg{query}");
             clear_write(
-                writes,
+                &method,
                 "/media/public/a.jpg",
                 &worker::Url::parse(&url).unwrap(),
                 &|name| match name {
@@ -811,16 +804,35 @@ mod tests {
             )
             .map(|(_, purpose)| purpose)
         };
-        for off in [None, Some(""), Some("off"), Some(" False ")] {
-            assert_eq!(clear(true, "", off), Ok(Purpose::Unstated), "{off:?}");
+        for off in [
+            None,
+            Some(""),
+            Some("off"),
+            Some(" False "),
+            Some("0"),
+            Some("no"),
+            Some("disabled"),
+        ] {
+            assert_eq!(
+                clear(Method::Put, "", off),
+                Ok(Purpose::Unstated),
+                "{off:?}"
+            );
         }
-        for on in [Some("on"), Some("true"), Some("1"), Some("yes")] {
-            assert_eq!(clear(true, "", on), Err(PurposeRequired), "{on:?}");
+        // The last is not a value of a switch: the safer reading.
+        for on in ["on", "true", "1", "perhaps"].map(Some) {
+            assert_eq!(clear(Method::Put, "", on), Err(PurposeRequired), "{on:?}");
         }
         for switch in [None, Some("on")] {
-            assert_eq!(clear(true, "?for=dm", switch), Ok(Purpose::Fine));
-            assert_eq!(clear(true, "?for=nothing", switch), Err(PurposeRequired));
-            assert_eq!(clear(false, "", switch), Ok(Purpose::Fine), "a read");
+            assert_eq!(clear(Method::Put, "?for=dm", switch), Ok(Purpose::Fine));
+            assert_eq!(
+                clear(Method::Put, "?for=nothing", switch),
+                Err(PurposeRequired)
+            );
+            assert_eq!(clear(Method::Get, "", switch), Ok(Purpose::Fine), "a read");
+            for method in [Method::Post, Method::Patch] {
+                assert_ne!(clear(method, "", switch), Ok(Purpose::Fine));
+            }
         }
     }
 

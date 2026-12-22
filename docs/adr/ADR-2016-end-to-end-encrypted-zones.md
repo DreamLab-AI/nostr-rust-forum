@@ -278,3 +278,9 @@ approval list. Accepted deliveries enter the existing grant ledger. See
 ADR-2036 moved part of the forum client into `nostr-bbs-client-core` on 2026-11-26. `verified_paths` named files that
 no longer exist; it now names the same files at their new place. Read the older paths in the text the same way
 (`crates/nostr-bbs-forum-client/src/` is now `crates/nostr-bbs-client-core/src/`). Only that the files exist was checked.
+
+### 2026-12-22 — Attachments
+
+This record covers message text only. [ADR-2052](ADR-2052-attachments-in-encrypted-zones-are-age-files-keyed-by-the-message.md)
+(proposed) covers attached files: each is encrypted on the author's device under its own key, and that key travels inside
+the encrypted message, so files follow the membership rules above. Files attached before it are stored unencrypted.

@@ -6,6 +6,10 @@
 //! through a short-lived ticket link ([`RestrictedVideo`]) and a book is
 //! downloaded through a signed fetch into a blob ([`EpubCard`]). Neither ever
 //! navigates to the pod URL.
+//!
+//! An encrypted attachment (ADR-2052) uses the same three embeds: its link is
+//! read into a [`SealedLink`], the stored object is fetched whole and opened on
+//! this device, and only the object's own URL is ever requested.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,14 +21,16 @@ use wasm_bindgen::JsCast;
 use crate::stores::preferences::use_preferences;
 use crate::utils::attachment::{
     epub_title, format_size, url_file_name, video_life_for, video_title, VideoLife,
+    CLEAR_ATTACHMENT_NOTE,
 };
 use crate::utils::pod_client::POD_API;
 use crate::utils::restricted_media::{
     cache_blob, cached_blob, delete_restricted_object, fetch_restricted_attachment,
-    fetch_restricted_blob, head_restricted_size, is_restricted_media_url,
+    fetch_restricted_blob, fetch_sealed_attachment, head_restricted_size, is_restricted_media_url,
     is_restricted_media_url_for, mint_video_ticket, save_blob_as, RestrictedFetchError,
     TicketError,
 };
+use crate::utils::sealed_attachment::{carries_key, SealedLink};
 
 /// How many zone-restricted images in one post load on sight; later ones wait
 /// for a tap, so a single post cannot make every viewer sign many requests.
@@ -40,11 +46,29 @@ enum MediaType {
     /// An EPUB book, shown as a card with a Download button.
     Epub,
     YouTube(String), // video ID
+    /// A link with an attachment's key that is not whole. Never shown as text
+    /// or requested.
+    BrokenSealed,
     Unknown,
 }
 
 /// Detect what kind of media a URL points to.
 fn detect_media(url: &str) -> MediaType {
+    detect_media_on(url, POD_API)
+}
+
+/// [`detect_media`] with encrypted attachments looked for on `pod_base`.
+fn detect_media_on(url: &str, pod_base: &str) -> MediaType {
+    if carries_key(url) {
+        return match SealedLink::parse(url, pod_base) {
+            Some(link) => match link.kind() {
+                Some(kind) if kind.is_video() => MediaType::Video,
+                Some(_) => MediaType::Epub,
+                None => MediaType::Image,
+            },
+            None => MediaType::BrokenSealed,
+        };
+    }
     let lower = url.to_lowercase();
     // Strip any query string once for extension checks.
     let path = lower.split('?').next().unwrap_or(&lower);
@@ -156,8 +180,14 @@ pub(crate) fn MediaEmbed(
     /// images past [`RESTRICTED_AUTOLOAD_PER_POST`] are tap-to-load.
     #[prop(optional)]
     position: usize,
+    /// Whether the post is in an end-to-end encrypted zone, where a file that
+    /// was stored unencrypted is marked as such.
+    #[prop(optional)]
+    encrypted_zone: bool,
 ) -> impl IntoView {
     let media_type = detect_media(&url);
+    let sealed = SealedLink::parse(&url, POD_API);
+    let marked_clear = encrypted_zone && sealed.is_none() && is_restricted_media_url(&url);
 
     // Honour the "Show link previews" preference (#wire-settings): when off,
     // inline media derived from a posted link is gated out of the render (and
@@ -169,10 +199,15 @@ pub(crate) fn MediaEmbed(
         if !prefs.get().show_link_previews {
             return ().into_any();
         }
-        match media_type.clone() {
-            MediaType::Image if is_restricted_media_url(&url) => view! {
+        let embed = match media_type.clone() {
+            MediaType::BrokenSealed => view! {
+                <p class="text-xs text-gray-500">"This attachment's link is incomplete."</p>
+            }
+            .into_any(),
+            MediaType::Image if sealed.is_some() || is_restricted_media_url(&url) => view! {
                 <RestrictedImage
                     url=url.clone()
+                    sealed=sealed.clone()
                     auto_load=position < RESTRICTED_AUTOLOAD_PER_POST
                 />
             }
@@ -235,13 +270,15 @@ pub(crate) fn MediaEmbed(
             }
             .into_any()
             }
-            MediaType::Video if is_restricted_media_url_for(&url, POD_API) => view! {
-                <RestrictedVideo url=url.clone() />
+            MediaType::Video if sealed.is_some() || is_restricted_media_url_for(&url, POD_API) => {
+                view! {
+                    <RestrictedVideo url=url.clone() sealed=sealed.clone() />
+                }
+                .into_any()
             }
-            .into_any(),
             MediaType::Video => view! { <PlainVideo url=url.clone() /> }.into_any(),
             MediaType::Epub => view! {
-                <EpubCard url=url.clone() position=position />
+                <EpubCard url=url.clone() sealed=sealed.clone() position=position />
             }
             .into_any(),
             MediaType::YouTube(video_id) => {
@@ -270,7 +307,14 @@ pub(crate) fn MediaEmbed(
                 // Not a recognized media URL -- render nothing
                 view! { <span></span> }.into_any()
             }
+        };
+        view! {
+            {embed}
+            {marked_clear.then(|| view! {
+                <p class="text-[10px] text-amber-400">{CLEAR_ATTACHMENT_NOTE}</p>
+            })}
         }
+        .into_any()
     }
 }
 
@@ -300,8 +344,12 @@ enum RestrictedState {
 /// locked placeholder; the pod decides, at request time, from live membership.
 #[component]
 fn RestrictedImage(
-    /// The restricted URL (already checked to be on this deployment's pod).
+    /// The restricted URL (already checked to be on this deployment's pod), or
+    /// an encrypted picture's whole link. The cache is keyed by it, so a
+    /// picture opened from one link is never shown for another.
     url: String,
+    /// The link's parts, for an encrypted picture.
+    sealed: Option<SealedLink>,
     /// Fetch on sight (else wait for a tap).
     auto_load: bool,
 ) -> impl IntoView {
@@ -367,10 +415,14 @@ fn RestrictedImage(
             };
             state.try_set(RestrictedState::Loading);
             let url = url.clone();
+            let sealed = sealed.clone();
             let alive = alive.clone();
             let show = show.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let result = fetch_restricted_blob(&url, signer.as_ref()).await;
+                let result = match &sealed {
+                    Some(link) => fetch_sealed_attachment(link, signer.as_ref()).await,
+                    None => fetch_restricted_blob(&url, signer.as_ref()).await,
+                };
                 if !alive.get() {
                     return;
                 }
@@ -646,13 +698,46 @@ fn error_action(now_ms: u64, ticket_exp_ms: u64, remints_done: u8) -> ErrorActio
 struct VideoCtx {
     state: RwSignal<VideoState>,
     url: StoredValue<String>,
+    /// The link of an encrypted video, which plays from a decrypted copy.
+    sealed: StoredValue<Option<SealedLink>>,
+    /// That copy's object URL, revoked when the card goes.
+    object_url: StoredValue<Option<String>>,
     ticket_exp_ms: StoredValue<u64>,
     resume_at: StoredValue<f64>,
     remints: StoredValue<u8>,
     auth: crate::auth::AuthStore,
 }
 
-/// Mint a ticket and start (or resume) playback.
+/// Fetch and open an encrypted video and give the player a URL to the copy.
+/// `None` when the card went away meanwhile.
+async fn open_sealed_video(
+    ctx: VideoCtx,
+    link: &SealedLink,
+    signer: &dyn nostr_bbs_core::signer::Signer,
+) -> Option<VideoState> {
+    let result = fetch_sealed_attachment(link, signer).await;
+    // An object URL made now would never be revoked.
+    ctx.state.try_get_untracked()?;
+    Some(match result {
+        Ok(blob) => match web_sys::Url::create_object_url_with_blob(&blob) {
+            Ok(u) => {
+                if let Some(Some(old)) = ctx.object_url.try_update_value(|v| v.replace(u.clone())) {
+                    let _ = web_sys::Url::revoke_object_url(&old);
+                }
+                VideoState::Playing(u)
+            }
+            Err(_) => VideoState::Failed,
+        },
+        Err(RestrictedFetchError::Locked) => VideoState::Locked,
+        Err(RestrictedFetchError::Failed(e)) => {
+            web_sys::console::warn_1(&format!("[zone video] {e}").into());
+            VideoState::Failed
+        }
+    })
+}
+
+/// Start (or resume) playback: from a ticketed link, or for an encrypted video
+/// from a copy opened on this device.
 fn start_video(ctx: VideoCtx) {
     let Some(url) = ctx.url.try_get_value() else {
         return;
@@ -668,7 +753,16 @@ fn start_video(ctx: VideoCtx) {
         return;
     };
     ctx.state.try_set(VideoState::Minting);
+    let sealed = ctx.sealed.try_get_value().flatten();
     wasm_bindgen_futures::spawn_local(async move {
+        if let Some(link) = sealed {
+            if let Some(next) = open_sealed_video(ctx, &link, signer.as_ref()).await {
+                // A copy on this device has no ticket to lapse.
+                ctx.ticket_exp_ms.try_set_value(u64::MAX);
+                ctx.state.try_set(next);
+            }
+            return;
+        }
         let result = mint_video_ticket(&url, signer.as_ref()).await;
         let next = match result {
             Ok(ticket) => {
@@ -740,7 +834,10 @@ fn download_attachment(
     busy.try_set(true);
     error.try_set(None);
     wasm_bindgen_futures::spawn_local(async move {
-        let result = fetch_restricted_attachment(&url, signer.as_ref()).await;
+        let result = match SealedLink::parse(&url, POD_API) {
+            Some(link) => fetch_sealed_attachment(&link, signer.as_ref()).await,
+            None => fetch_restricted_attachment(&url, signer.as_ref()).await,
+        };
         let outcome = match result {
             Ok(blob) => save_blob_as(&blob, &file_name),
             Err(RestrictedFetchError::Locked) => {
@@ -819,12 +916,15 @@ fn RemoveAttachment(url: String, removed: RwSignal<bool>) -> impl IntoView {
 /// plays from it. Everything sits in the same 300 px `.post-media-box` as an
 /// image, with a fixed caption row, so no state changes the height. A name
 /// whose 14 days are up shows "Video expired" with no request at all.
+///
+/// An encrypted video (`sealed`) is downloaded whole and opened on this device
+/// on the same tap: no ticket could let a player read it.
 #[component]
-fn RestrictedVideo(url: String) -> impl IntoView {
+fn RestrictedVideo(url: String, sealed: Option<SealedLink>) -> impl IntoView {
     let auth = crate::auth::use_auth();
     let now = js_sys::Date::now() as u64;
-    let life = video_life_for(&url, POD_API, now);
-    let file_name = url_file_name(&url).to_string();
+    let (object, file_name) = object_and_name(&url, sealed.as_ref());
+    let life = video_life_for(&object, POD_API, now);
     let title = video_title(&file_name);
     let caption = match life {
         VideoLife::Until(at) => Some(available_until(at)),
@@ -832,13 +932,20 @@ fn RestrictedVideo(url: String) -> impl IntoView {
     };
 
     let ctx = VideoCtx {
-        state: RwSignal::new(initial_video_state(&url, POD_API, now)),
+        state: RwSignal::new(initial_video_state(&object, POD_API, now)),
         url: StoredValue::new(url.clone()),
+        sealed: StoredValue::new(sealed),
+        object_url: StoredValue::new(None),
         ticket_exp_ms: StoredValue::new(0),
         resume_at: StoredValue::new(0.0),
         remints: StoredValue::new(0),
         auth,
     };
+    on_cleanup(move || {
+        if let Some(Some(u)) = ctx.object_url.try_update_value(Option::take) {
+            let _ = web_sys::Url::revoke_object_url(&u);
+        }
+    });
     let removed = RwSignal::new(false);
     Effect::new(move |_| {
         if removed.try_get().unwrap_or(false) {
@@ -860,7 +967,7 @@ fn RestrictedVideo(url: String) -> impl IntoView {
 
     let busy = RwSignal::new(false);
     let dl_error = RwSignal::new(Option::<String>::None);
-    let remove_url = url.clone();
+    let remove_url = object;
     let dl_url = url;
     let dl_name = file_name;
 
@@ -996,6 +1103,15 @@ fn RestrictedVideo(url: String) -> impl IntoView {
     }
 }
 
+/// The URL to request for an attachment, and its file name: from the link for
+/// an encrypted one, whose stored name says neither.
+fn object_and_name(url: &str, sealed: Option<&SealedLink>) -> (String, String) {
+    match sealed {
+        Some(link) => (link.object_url.clone(), link.name.clone()),
+        None => (url.to_string(), url_file_name(url).to_string()),
+    }
+}
+
 /// What an EPUB card shows beside its title.
 fn epub_meta(size: Option<u64>, error: Option<&str>, removed: bool) -> String {
     if removed {
@@ -1021,10 +1137,15 @@ fn epub_meta(size: Option<u64>, error: Option<&str>, removed: bool) -> String {
 /// screen, stays within [`RESTRICTED_AUTOLOAD_PER_POST`], and is left to the
 /// Download tap for a NIP-07 signer (which may prompt per signature).
 #[component]
-fn EpubCard(url: String, #[prop(optional)] position: usize) -> impl IntoView {
+fn EpubCard(
+    url: String,
+    /// The link's parts, for an encrypted book.
+    sealed: Option<SealedLink>,
+    #[prop(optional)] position: usize,
+) -> impl IntoView {
     let auth = crate::auth::use_auth();
-    let restricted = is_restricted_media_url_for(&url, POD_API);
-    let file_name = url_file_name(&url).to_string();
+    let (object, file_name) = object_and_name(&url, sealed.as_ref());
+    let restricted = is_restricted_media_url_for(&object, POD_API);
     let title = epub_title(&file_name);
 
     let card = NodeRef::<leptos::html::Div>::new();
@@ -1036,7 +1157,7 @@ fn EpubCard(url: String, #[prop(optional)] position: usize) -> impl IntoView {
     if restricted && position < RESTRICTED_AUTOLOAD_PER_POST {
         let manual = auth.state().with_untracked(|st| st.is_nip07);
         if !manual {
-            let size_url = url.clone();
+            let size_url = object.clone();
             Effect::new(move |_| {
                 let Some(el) = card.get() else {
                     return;
@@ -1087,8 +1208,9 @@ fn EpubCard(url: String, #[prop(optional)] position: usize) -> impl IntoView {
 
     let download_url = url.clone();
     let download_name = file_name.clone();
-    let remove_url = url.clone();
-    let link_url = url;
+    // Never the message's own link: an encrypted one carries the key.
+    let link_url = object.clone();
+    let remove_url = object;
 
     view! {
         <div node_ref=card class="post-epub-card">
@@ -1295,6 +1417,40 @@ mod tests {
         format!("{POD}/pods/{PK}/media/zones/zone2/{ms}-00af-clip.mp4")
     }
 
+    /// An encrypted file's link as a message carries it.
+    fn sealed_url(token: &str, name: &str) -> String {
+        let (_, sealed) = crate::utils::sealed_attachment::Sealer::new()
+            .unwrap()
+            .finish()
+            .unwrap();
+        let object = format!("{POD}/pods/{PK}/media/zones/zone2/{MS}-00af-{token}.age");
+        sealed.link(&object, name, POD).unwrap().to_url()
+    }
+
+    #[test]
+    fn an_encrypted_file_gets_the_embed_its_name_says_and_only_its_object_is_requested() {
+        for (token, name, want) in [
+            ("temp", "clip.mp4", MediaType::Video),
+            ("keep", "My book.epub", MediaType::Epub),
+            ("keep", "photo.jpg", MediaType::Image),
+        ] {
+            for url in nostr_bbs_core::attachment::link_spellings(&sealed_url(token, name)) {
+                assert_eq!(detect_media_on(&url, POD), want, "{name}");
+                let link = SealedLink::parse(&url, POD);
+                let (object, shown) = object_and_name(&url, link.as_ref());
+                assert_eq!(shown, name);
+                assert!(
+                    !object.contains('#') && object.ends_with(".age"),
+                    "{object}"
+                );
+            }
+        }
+        // Kept from view and from every request even when it cannot be read.
+        let cut = sealed_url("keep", "a.epub").replace("&sha256=", "&x=");
+        assert_eq!(detect_media_on(&cut, POD), MediaType::BrokenSealed);
+        assert!(is_embed_url(&cut));
+    }
+
     #[test]
     fn an_expired_video_is_chosen_from_the_name_alone() {
         let day = 86_400_000;
@@ -1325,6 +1481,8 @@ mod tests {
     #[test]
     fn a_lapsed_ticket_is_re_minted_once_and_a_codec_failure_is_not() {
         let exp = 1_000_000;
+        // A copy opened on this device never lapses.
+        assert_eq!(error_action(exp, u64::MAX, 0), ErrorAction::CantPlay);
         // Mid-ticket: the file is the problem.
         assert_eq!(error_action(exp - 60_000, exp, 0), ErrorAction::CantPlay);
         // At or past the ticket's own expiry: mint once.

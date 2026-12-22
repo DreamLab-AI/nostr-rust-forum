@@ -51,7 +51,7 @@ fn worker_accepts(url: &str, config: Option<&str>) -> Result<(), &'static str> {
         "MEDIA_PUBLIC_REQUIRE_FOR" => Some("on".to_string()),
         _ => None,
     };
-    match pod::clear_write(true, path, &url, &vars) {
+    match pod::clear_write(&worker::Method::Put, path, &url, &vars) {
         Ok((_, Purpose::Fine)) => {}
         Ok((_, Purpose::Unstated)) | Err(_) => return Err("public_purpose_required"),
     }

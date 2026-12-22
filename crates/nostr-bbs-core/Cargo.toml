@@ -48,6 +48,7 @@ thiserror = { workspace = true }
 aes = { workspace = true }
 cbc = { workspace = true }
 bech32 = { workspace = true }
+percent-encoding = { workspace = true }
 async-trait = { workspace = true }
 # Canonical did:nostr types + payments (upstream).
 solid-pod-rs = { workspace = true, optional = true }

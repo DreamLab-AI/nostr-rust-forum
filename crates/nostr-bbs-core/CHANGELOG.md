@@ -17,6 +17,9 @@ Governance contract amendment 1.1 is new here; 1.0.0-beta.25 implements revision
 - `ontology_governance::proposal_expiry_refusal` also refuses content that is not a JSON object
   (`PROPOSAL_CONTENT_UNREADABLE`), an expiry only inside `fields` with no `level` tag, a misspelt `staleAfter`, and a time
   with no UTC offset, which was read as UTC.
+- `attachment`: the names, size limits and retention of the encrypted files of ADR-2052, which are ordinary age files;
+  this crate does no encryption of them. `name_sealed_links` and `carries_key` keep such a file's key out of text shown
+  or stored elsewhere (additive; new dependency: `percent-encoding`).
 
 ## [1.0.0-beta.25] — 2026-12-22
 

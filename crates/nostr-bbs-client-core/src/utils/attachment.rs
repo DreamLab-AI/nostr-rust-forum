@@ -19,6 +19,7 @@ pub use nostr_bbs_core::attachment::{
     NameParts, Video as VideoType, COMPOSER_PICTURE_TYPES, EPUB_MAX_BYTES, MAGIC_HEAD_BYTES, MIB,
     PICTURE_MAX_BYTES, VIDEO_LIFETIME_SECS, VIDEO_MAX_BYTES,
 };
+use nostr_bbs_core::attachment::{Retention, SealedName};
 
 /// A video is removed this long after the time in its name: 14 days.
 pub const VIDEO_LIFETIME_MS: u64 = VIDEO_LIFETIME_SECS * 1000;
@@ -33,48 +34,61 @@ pub const ACCEPT_IMAGES_ONLY: &str = "image/jpeg,image/png,image/webp,image/gif"
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
     /// A zone whose messages are not end-to-end encrypted: pictures, videos
-    /// and EPUB files.
+    /// and EPUB files, stored as they are.
     Zone,
-    /// An end-to-end encrypted zone (ADR-2016): pictures only. An attached
-    /// file is stored as it is on the author's pod, readable by zone members
-    /// and by whoever runs the server; the zone promises that the server
-    /// cannot read what is posted. Nothing encrypts a file to the zone key
-    /// yet, so videos and books are refused here, with the reason.
+    /// An end-to-end encrypted zone (ADR-2016) whose key is held: the same,
+    /// each encrypted on this device first (ADR-2052).
+    EncryptedZone,
+    /// An end-to-end encrypted zone whose key is not held: nothing. A file is
+    /// never stored unencrypted instead.
     SealedZone,
     /// DMs, deployments without zones, sections in no zone: pictures only.
     PicturesOnly,
 }
 
 impl Place {
-    /// The place a composer posts to: its media target, the configured zones
-    /// and the deployment's encryption gate. A zone id the configuration does
-    /// not name counts as encrypted while the gate is on.
-    pub fn of(target: &MediaTarget, zones: &[Zone], encryption_on: bool) -> Self {
+    /// The place a composer posts to: its media target, the configured zones,
+    /// the deployment's encryption gate, and whether a zone's key is held to
+    /// send under. A zone id the configuration does not name counts as
+    /// encrypted while the gate is on.
+    pub fn of(
+        target: &MediaTarget,
+        zones: &[Zone],
+        encryption_on: bool,
+        holds_key: impl FnOnce(&str) -> bool,
+    ) -> Self {
         let MediaTarget::Zone(id) = target else {
             return Self::PicturesOnly;
         };
         let flag = zones.iter().find(|z| z.id == *id).map(|z| z.encrypted);
-        if encryption_on && flag.unwrap_or(true) {
-            Self::SealedZone
-        } else {
+        if !(encryption_on && flag.unwrap_or(true)) {
             Self::Zone
+        } else if holds_key(id) {
+            Self::EncryptedZone
+        } else {
+            Self::SealedZone
         }
     }
 
-    /// The `accept` list of the file picker. An encrypted zone's picker still
+    /// The `accept` list of the file picker. Without the zone's key it still
     /// lists videos and books: greying them out would hide the reason that
     /// choosing one shows.
     pub fn accept(self) -> &'static str {
         match self {
-            Self::Zone | Self::SealedZone => ACCEPT_ZONE,
+            Self::Zone | Self::EncryptedZone | Self::SealedZone => ACCEPT_ZONE,
             Self::PicturesOnly => ACCEPT_IMAGES_ONLY,
         }
     }
 }
 
-/// The line shown with a picture staged in an encrypted zone.
-pub const SEALED_PICTURE_NOTE: &str =
-    "Not end-to-end encrypted: zone members and the server can see this picture.";
+/// The line shown with a file staged in an encrypted zone.
+pub const ENCRYPTED_ATTACHMENT_NOTE: &str =
+    "Encrypted on this device before it is sent. Only members who can read the message can open it.";
+
+/// The line shown under a file in an encrypted zone that was stored
+/// unencrypted, from before ADR-2052.
+pub const CLEAR_ATTACHMENT_NOTE: &str =
+    "Not end-to-end encrypted: the server can see this attachment.";
 
 /// The limit of `kind` as the user reads it ("Videos can be up to 40 MB.").
 pub fn too_large_message(kind: AttachmentKind) -> String {
@@ -97,7 +111,7 @@ pub enum AttachmentRefusal {
     PictureTooLarge,
     /// A video or EPUB in a place that takes pictures only.
     NotHere,
-    /// A video or EPUB in an end-to-end encrypted zone.
+    /// Any file in an end-to-end encrypted zone whose key is not held.
     SealedZone,
     /// The contents are not what the extension says.
     ContentMismatch(AttachmentKind),
@@ -114,9 +128,11 @@ impl AttachmentRefusal {
     /// where there is one.
     pub fn message(self) -> String {
         match self {
-            Self::WrongType(Place::Zone) => "That file type cannot be attached. Use a picture \
+            Self::WrongType(Place::Zone | Place::EncryptedZone) => {
+                "That file type cannot be attached. Use a picture \
                  (JPEG, PNG, WebP or GIF), a video (.mp4, .m4v, .webm or .mov) or a book (.epub)."
-                .into(),
+                    .into()
+            }
             Self::WrongType(_) => "That file type cannot be attached here. Use a picture \
                  (JPEG, PNG, WebP or GIF)."
                 .into(),
@@ -125,9 +141,9 @@ impl AttachmentRefusal {
                 format!("Pictures can be up to {} MB.", PICTURE_MAX_BYTES / MIB)
             }
             Self::NotHere => "Videos and EPUB files can only be attached in zone channels.".into(),
-            Self::SealedZone => "Videos and EPUB files cannot be attached in this zone. Its \
-                 messages are end-to-end encrypted, but an attached file would be stored \
-                 unencrypted on the server."
+            Self::SealedZone => "Files cannot be attached here yet: this zone is end-to-end \
+                 encrypted and you do not have its key, so a file would be stored unencrypted on \
+                 the server. An admin needs to grant you the key."
                 .into(),
             Self::ContentMismatch(kind) if kind.is_video() => {
                 "That file's contents do not match its name, so it cannot be attached as a video."
@@ -169,13 +185,15 @@ pub fn judge_file(
     size: u64,
     place: Place,
 ) -> Result<Accepted, AttachmentRefusal> {
+    if place == Place::SealedZone {
+        return Err(AttachmentRefusal::SealedZone);
+    }
     if let Some(kind) = kind_for_filename(name) {
         return match place {
             Place::PicturesOnly => Err(AttachmentRefusal::NotHere),
-            Place::SealedZone => Err(AttachmentRefusal::SealedZone),
-            Place::Zone if size > kind.max_bytes() => Err(AttachmentRefusal::TooLarge(kind)),
-            Place::Zone if size < kind.min_bytes() => Err(AttachmentRefusal::ContentMismatch(kind)),
-            Place::Zone => Ok(Accepted::File(kind)),
+            _ if size > kind.max_bytes() => Err(AttachmentRefusal::TooLarge(kind)),
+            _ if size < kind.min_bytes() => Err(AttachmentRefusal::ContentMismatch(kind)),
+            _ => Ok(Accepted::File(kind)),
         };
     }
     if !COMPOSER_PICTURE_TYPES.contains(&mime) {
@@ -227,14 +245,15 @@ pub fn url_file_name(url: &str) -> &str {
 /// the epoch: its name's upload time plus 14 days.
 ///
 /// `None` unless the URL is a zone object on this pod whose name is a valid
-/// video name (so foreign hosts, images, EPUBs and malformed stamps are all
+/// video name, or an encrypted file's that expires (so foreign hosts, images, EPUBs and malformed stamps are all
 /// `None`). The name alone decides, so no request is needed.
 pub fn video_expires_at_ms_for(url: &str, pod_base: &str) -> Option<u64> {
-    let parts = parse_name(zone_object_name(url, pod_base)?)?;
-    parts
-        .kind
-        .is_video()
-        .then(|| parts.ms.saturating_add(VIDEO_LIFETIME_MS))
+    let name = zone_object_name(url, pod_base)?;
+    let ms = match SealedName::parse(name) {
+        Some(n) => (n.retention == Retention::Temporary).then_some(n.ms)?,
+        None => parse_name(name).filter(|p| p.kind.is_video())?.ms,
+    };
+    Some(ms.saturating_add(VIDEO_LIFETIME_MS))
 }
 
 /// [`video_expires_at_ms_for`] against the build's pod API origin.
@@ -383,7 +402,7 @@ mod tests {
             "EPUB files can be up to 20 MB."
         );
         assert!(judge_file("a.epub", "", EPUB_MAX_BYTES, z).is_ok());
-        for place in [Place::Zone, Place::SealedZone, Place::PicturesOnly] {
+        for place in [Place::Zone, Place::EncryptedZone, Place::PicturesOnly] {
             assert_eq!(
                 said("a.png", "image/png", PICTURE_MAX_BYTES + 1, place).unwrap(),
                 "Pictures can be up to 5 MB."
@@ -402,7 +421,7 @@ mod tests {
                 let m = said(name, mime, 10, place).unwrap();
                 assert!(m.contains("cannot be attached"), "{m}");
                 // Only a place that takes them offers videos and books.
-                assert_eq!(m.contains(".epub"), place == Place::Zone, "{m}");
+                assert_eq!(m.contains(".epub"), place != Place::PicturesOnly, "{m}");
             }
         }
         for name in ["a.mp4", "a.epub"] {
@@ -417,11 +436,13 @@ mod tests {
     }
 
     #[test]
-    fn an_encrypted_zone_refuses_files_stored_in_clear_and_says_why() {
-        for name in ["a.mp4", "a.epub"] {
-            let m = said(name, "", 5000, Place::SealedZone).unwrap();
+    fn without_the_zones_key_every_file_is_refused_and_says_why() {
+        for (name, mime) in [("a.mp4", ""), ("a.epub", ""), ("a.png", "image/png")] {
+            let m = said(name, mime, 5000, Place::SealedZone).unwrap();
             assert!(m.contains("end-to-end encrypted"), "{m}");
             assert!(m.contains("unencrypted on the server"), "{m}");
+            // With it, all of them are taken.
+            assert!(judge_file(name, mime, 5000, Place::EncryptedZone).is_ok());
         }
         // The picker must let one be chosen, or the reason is never seen.
         assert!(Place::SealedZone.accept().contains(".epub"));
@@ -432,14 +453,21 @@ mod tests {
         let zone = |id: &str, encrypted: bool| -> Zone {
             serde_json::from_value(serde_json::json!({ "id": id, "encrypted": encrypted })).unwrap()
         };
-        let zones = [zone("zone1", false), zone("zone2", true)];
-        let at = |id: &str, on: bool| Place::of(&MediaTarget::Zone(id.into()), &zones, on);
+        let zones = [
+            zone("zone1", false),
+            zone("zone2", true),
+            zone("zone3", true),
+        ];
+        let at = |id: &str, on: bool| {
+            Place::of(&MediaTarget::Zone(id.into()), &zones, on, |z| z == "zone3")
+        };
         assert_eq!(at("zone1", true), Place::Zone);
         assert_eq!(at("zone2", true), Place::SealedZone);
         assert_eq!(at("zone2", false), Place::Zone);
+        assert_eq!(at("zone3", true), Place::EncryptedZone);
         assert_eq!(at("zone9", true), Place::SealedZone);
         for t in [MediaTarget::Public, MediaTarget::Unzoned] {
-            assert_eq!(Place::of(&t, &zones, true), Place::PicturesOnly);
+            assert_eq!(Place::of(&t, &zones, true, |_| true), Place::PicturesOnly);
         }
     }
 
@@ -473,6 +501,12 @@ mod tests {
             video_expires_at_ms_for(&zone_url(&format!("{MS}-00af-c.webm")), POD),
             Some(MS + VIDEO_LIFETIME_MS)
         );
+        let sealed = |t: &str| zone_url(&format!("{MS}-00af-{t}.age"));
+        assert_eq!(
+            video_expires_at_ms_for(&sealed("temp"), POD),
+            Some(MS + VIDEO_LIFETIME_MS)
+        );
+        assert_eq!(video_expires_at_ms_for(&sealed("keep"), POD), None);
         // Foreign host, image, EPUB, malformed stamp, public container, extra depth.
         for no in [
             format!("https://evil.example/pods/{PK}/media/zones/zone2/{name}"),
