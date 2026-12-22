@@ -2213,9 +2213,7 @@ async fn fetch_inner(
             if zone_path.is_none() && media_types::is_zone_only(&content_type, &resource_path) {
                 return zone_only_error(&env);
             }
-            if let Some(upload @ (media_types::Upload::Video { .. } | media_types::Upload::Epub)) =
-                zone_upload
-            {
+            if let Some(upload) = zone_upload.filter(|u| *u != media_types::Upload::Image) {
                 return put_zone_attachment(
                     &env,
                     &bucket,
@@ -2701,7 +2699,7 @@ async fn fetch_inner(
             // A zone video with an expiry row: delete the object, then the
             // refund batch (bytes from the row, returned once whoever runs it).
             if let Some(zone_media::ZoneMediaPath::Object { name, .. }) = &zone_path {
-                if media_types::is_video_name(name) {
+                if media_types::has_expiry(name) {
                     let row = match expiry::row_for_key(&quota_db, &r2_key).await {
                         Ok(row) => row,
                         Err(_) => {
@@ -2809,13 +2807,14 @@ fn exists_error(env: &Env) -> Result<Response> {
     json_error_with_reason(env, "Object already exists", 412, Some("exists"))
 }
 
-/// Store an accepted video or EPUB (see `media_types::check_zone_upload`).
+/// Store an accepted video, EPUB or encrypted file (see
+/// `media_types::check_zone_upload`).
 ///
-/// Video: reserve quota, write the `media_expiry` row, then the create-only
-/// R2 put, so an object never exists without its row; any later failure runs
-/// the refund batch. EPUB: reserve quota, then the create-only put. After a
-/// video put the row is re-read; if a racing DELETE took it, the object is
-/// removed again (409 `upload_cancelled`). A put error refunds only when a
+/// One that expires: reserve quota, write the `media_expiry` row, then the
+/// create-only R2 put, so an object never exists without its row; any later
+/// failure runs the refund batch. One that is kept: reserve quota, then the
+/// create-only put. After an expiring put the row is re-read; if a racing
+/// DELETE took it, the object is removed again (409 `upload_cancelled`). A put error refunds only when a
 /// head shows the object absent.
 #[allow(clippy::too_many_arguments)]
 async fn put_zone_attachment(
@@ -2836,8 +2835,8 @@ async fn put_zone_attachment(
         return reserve_error(env, &e.to_string());
     }
 
-    let video = match upload {
-        media_types::Upload::Video { expires_at } => {
+    let expiring = match upload.expires_at() {
+        Some(expires_at) => {
             match expiry::record_upload(quota_db, r2_key, owner_pubkey, data_len, expires_at).await
             {
                 Ok(expiry::RecordOutcome::Recorded) => true,
@@ -2858,7 +2857,7 @@ async fn put_zone_attachment(
                 }
             }
         }
-        _ => false,
+        None => false,
     };
     // The canonical type (parameters dropped): what the gate matched.
     let stored_type = content_type
@@ -2886,7 +2885,7 @@ async fn put_zone_attachment(
     } else {
         false
     };
-    match expiry::settle_after_put(put_result, video, absent) {
+    match expiry::settle_after_put(put_result, expiring, absent) {
         expiry::Settle::Keep => {}
         expiry::Settle::RefundReservation => {
             refund_reservation(quota_db, owner_pubkey, data_len, limit).await
@@ -2908,7 +2907,7 @@ async fn put_zone_attachment(
     // we just wrote would be unbilled and never swept: remove it. The refund
     // already happened, so there is none here. If D1 cannot say, the row is
     // taken to be there (the usual case) and the sweep stays the backstop.
-    if video && expiry::row_state(quota_db, r2_key).await == expiry::RowState::Gone {
+    if expiring && expiry::row_state(quota_db, r2_key).await == expiry::RowState::Gone {
         if bucket.delete(r2_key).await.is_err() {
             console_error!("{{\"media_upload\":{{\"error\":\"orphan delete failed\"}}}}");
         }
