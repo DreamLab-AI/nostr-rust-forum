@@ -20,6 +20,11 @@ state="$(mktemp -d)"
 wrangler_pid=""
 
 cleanup() {
+  local status=$?
+  if [ "$status" -ne 0 ] && [ -f "$state/wrangler.log" ]; then
+    log "failed; the worker's log ends:"
+    tail -40 "$state/wrangler.log" >&2
+  fi
   if [ -n "$wrangler_pid" ]; then
     kill "$wrangler_pid" 2>/dev/null || true
     wait "$wrangler_pid" 2>/dev/null || true

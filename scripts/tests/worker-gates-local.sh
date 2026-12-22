@@ -26,6 +26,11 @@ stop() {
   fi
 }
 cleanup() {
+  local status=$?
+  if [ "$status" -ne 0 ] && [ -f "$state/wrangler.log" ]; then
+    log "failed; the worker's log ends:"
+    tail -40 "$state/wrangler.log" >&2
+  fi
   stop
   rm -rf "$state"
 }
