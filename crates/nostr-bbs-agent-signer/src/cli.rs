@@ -258,6 +258,39 @@ fn require_terminal(what: &str) -> Result<(), Error> {
     }
 }
 
+/// Put the terminal into the mode the approval screen needs. It is put back
+/// when the first value is dropped, or by a signal that ends the program, for
+/// as long as the second is kept.
+fn line_mode() -> Result<(Arc<show::LineMode>, tokio::runtime::Runtime), Error> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let runtime = runtime()?;
+    // Listening starts before the change, so no signal falls between.
+    let mut listening = Vec::new();
+    {
+        let _inside = runtime.enter();
+        for kind in [
+            SignalKind::interrupt(),
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+            SignalKind::quit(),
+        ] {
+            let signals = signal(kind).map_err(|e| Error::Io(format!("signals: {e}")))?;
+            listening.push((kind.as_raw_value(), signals));
+        }
+    }
+    let mode = Arc::new(show::LineMode::set()?);
+    for (number, mut signals) in listening {
+        let mode = Arc::clone(&mode);
+        runtime.spawn(async move {
+            if signals.recv().await.is_some() {
+                mode.restore();
+                std::process::exit(128 + number);
+            }
+        });
+    }
+    Ok((mode, runtime))
+}
+
 /// Ask on the terminal, without echo.
 fn ask_secret(prompt: &str) -> Result<Zeroizing<String>, Error> {
     rpassword::prompt_password(prompt)
@@ -624,6 +657,7 @@ fn say_identity(item: &Waiting, created_at: u64) {
 
 fn pending(state: &Path) -> Result<(), Error> {
     check_operator(state)?;
+    let (_mode, _signals) = line_mode()?;
     show::check_columns()?;
     let items = approvals::list(state)?;
     for item in &items {
@@ -660,6 +694,7 @@ const TYPED_ID_CHARS: usize = 8;
 
 fn approve(args: &Decide) -> Result<(), Error> {
     require_terminal("approve")?;
+    let (_mode, _signals) = line_mode()?;
     show::check_size()?;
     let state = &args.state.state;
     let item = find_waiting(state, &args.id)?;

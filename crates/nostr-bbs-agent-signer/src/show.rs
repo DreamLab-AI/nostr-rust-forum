@@ -8,6 +8,11 @@
 //! other way to print; the compiler refuses `println!` in this crate.
 
 use std::io::IsTerminal;
+use std::os::fd::AsFd;
+
+use rustix::termios::{
+    tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, OutputModes, Termios,
+};
 
 use crate::engine::Budget;
 use crate::server::now_secs;
@@ -343,8 +348,79 @@ pub fn check_size() -> Result<usize, Error> {
     Ok(size.1)
 }
 
+/// A terminal in the mode the approval screen needs, until this is dropped or
+/// [`LineMode::restore`] is called.
+///
+/// Another program may have left it otherwise. Without line editing one read
+/// can hold many lines, and typed-ahead ones could no longer be dropped.
+/// Without output processing a row starts where the last one ended, not behind
+/// its margin.
+#[derive(Debug)]
+pub struct LineMode {
+    input: Option<Termios>,
+    output: Option<Termios>,
+}
+
+impl LineMode {
+    /// Set the mode on standard input and output, where they are terminals.
+    pub fn set() -> Result<Self, Error> {
+        let mut was = Self {
+            input: None,
+            output: None,
+        };
+        let (input, output) = (std::io::stdin(), std::io::stdout());
+        // Each is noted before it is changed, so dropping `was` undoes it.
+        if input.is_terminal() {
+            was.input = Some(tcgetattr(&input).map_err(mode_error)?);
+            use_lines(&input)?;
+        }
+        if output.is_terminal() {
+            was.output = Some(tcgetattr(&output).map_err(mode_error)?);
+            use_lines(&output)?;
+        }
+        Ok(was)
+    }
+
+    /// Put back what was there.
+    pub fn restore(&self) {
+        // The other way round: both are usually one terminal.
+        if let Some(mode) = &self.output {
+            let _ = tcsetattr(std::io::stdout(), OptionalActions::Now, mode);
+        }
+        if let Some(mode) = &self.input {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, mode);
+        }
+    }
+}
+
+impl Drop for LineMode {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn mode_error(e: rustix::io::Errno) -> Error {
+    Error::Io(format!("terminal: {}", std::io::Error::from(e)))
+}
+
+fn use_lines(terminal: impl AsFd) -> Result<(), Error> {
+    let mut mode = tcgetattr(&terminal).map_err(mode_error)?;
+    mode.input_modes.insert(InputModes::ICRNL);
+    mode.input_modes
+        .remove(InputModes::IGNCR | InputModes::INLCR);
+    mode.output_modes
+        .insert(OutputModes::OPOST | OutputModes::ONLCR);
+    mode.output_modes
+        .remove(OutputModes::OCRNL | OutputModes::ONLRET);
+    let edit = LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK;
+    mode.local_modes
+        .insert(LocalModes::ICANON | LocalModes::ISIG | edit);
+    tcsetattr(&terminal, OptionalActions::Now, &mode).map_err(mode_error)
+}
+
 /// Ask on the terminal and read a line, or nothing at the end of input. What
-/// was typed before the question was shown is dropped.
+/// was typed before the question was shown is dropped, if the terminal is in
+/// [`LineMode`].
 pub fn answer(prompt: &str) -> Result<Option<String>, Error> {
     let failed = |e: std::io::Error| Error::Io(format!("terminal: {e}"));
     let stdin = std::io::stdin();

@@ -4,12 +4,15 @@
 mod common;
 
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use common::terminal::{shown_id, Terminal, MORE, PROMPT};
 use common::{reply, waiting, Peer, Rig};
 use nostr_bbs_agent_signer::engine::Engine;
 use nostr_bbs_agent_signer::policy::{Draft, Grant};
 use nostr_bbs_agent_signer::server::now_secs;
+use rustix::process::Signal;
+use rustix::termios::{LocalModes, Termios};
 use unicode_general_category::{get_general_category, GeneralCategory as Category};
 
 /// A running signer with posts waiting under the default policy.
@@ -25,11 +28,19 @@ impl Desk {
         Self::with("", "", Grant::default())
     }
 
+    fn named(client: &str) -> Self {
+        Self::open("", "", Grant::default(), client)
+    }
+
     fn with(top: &str, tables: &str, grant: Grant) -> Self {
+        Self::open(top, tables, grant, "drafts")
+    }
+
+    fn open(top: &str, tables: &str, grant: Grant, client: &str) -> Self {
         let rig = Rig::new(top, tables);
         let now = now_secs();
         let mut engine = rig.start(now);
-        let peer = rig.client("drafts", grant, None, now);
+        let peer = rig.client(client, grant, None, now);
         peer.connect(&mut engine, now);
         Self {
             rig,
@@ -65,8 +76,12 @@ impl Desk {
     }
 }
 
-/// Press Enter until the question comes. False if the program ends first.
-fn read_to_the_question(screen: &mut Terminal) -> bool {
+/// Press Enter until the question comes, first of all if a page is `waiting`.
+/// False if the program ends first.
+fn read_to_the_question(screen: &mut Terminal, waiting: bool) -> bool {
+    if waiting {
+        screen.type_line("");
+    }
     loop {
         match screen.next(&[MORE, PROMPT]) {
             Some(0) => screen.type_line(""),
@@ -181,7 +196,7 @@ fn text_never_starts_where_the_programs_own_lines_do() {
     for width in [40, 60, 75, 76, 80] {
         for id in &ids {
             let mut screen = desk.approve(id, width, 24);
-            let asked = read_to_the_question(&mut screen);
+            let asked = read_to_the_question(&mut screen, false);
             check_rows(&screen.shown, usize::from(width));
             assert_eq!(asked, width >= 76, "{width} columns: {}", screen.shown);
             if !asked {
@@ -354,9 +369,127 @@ fn every_tag_is_shown() {
         content: "{}".into(),
     });
     let mut screen = desk.approve(&id, 80, 24);
-    assert!(read_to_the_question(&mut screen));
+    assert!(read_to_the_question(&mut screen, false));
     for i in 0..20 {
         let tag = format!("  tag | [\"t\",\"value-{i}-end\"]");
         assert!(screen.shown.contains(&tag), "{tag} not in {}", screen.shown);
     }
+}
+
+/// As a full-screen program that crashed leaves a terminal: no line editing, no
+/// echo, no line starts.
+fn raw(mode: &mut Termios) {
+    mode.make_raw();
+}
+
+fn modes(mode: &Termios) -> impl PartialEq + std::fmt::Debug {
+    (
+        mode.input_modes,
+        mode.output_modes,
+        mode.local_modes,
+        mode.control_modes,
+    )
+}
+
+/// In such a terminal one paste of Enters was many answers, and rows did not
+/// start at the left edge.
+#[test]
+fn a_terminal_left_in_raw_mode_is_put_right_and_back() {
+    let mut desk = Desk::new();
+    let id = desk.queue(&reply(&long_reply(), now_secs()));
+    let start = |command: &str| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
+        program.args([command, "--state", desk.state()]);
+        if command == "approve" {
+            program.arg(&id);
+        }
+        Terminal::with(program, 80, 24, raw)
+    };
+    let mut screen = start("approve");
+    let before = {
+        let mut mode = Terminal::with(Command::new("true"), 80, 24, raw).mode();
+        raw(&mut mode);
+        mode
+    };
+    assert_eq!(screen.next(&[MORE, PROMPT]), Some(0));
+    assert_eq!(
+        screen.shown.matches('\n').count(),
+        screen.shown.matches("\r\n").count()
+    );
+    // One write. The first Enter answers; the rest came before the question.
+    screen.type_line(&"\n".repeat(200));
+    assert_eq!(screen.next(&[MORE, PROMPT]), Some(0));
+    std::thread::sleep(Duration::from_secs(1));
+    let turned = screen.count(MORE);
+    assert!(turned <= 3, "{turned} pages for one write");
+    screen.type_line("q");
+    screen.until("Not approved. It is still waiting.");
+    screen.wait();
+    assert_eq!(modes(&screen.mode()), modes(&before), "put back at the end");
+
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP, Signal::QUIT] {
+        let mut screen = start("approve");
+        assert_eq!(screen.next(&[MORE, PROMPT]), Some(0));
+        assert_ne!(modes(&screen.mode()), modes(&before));
+        let status = screen.signal(signal);
+        assert!(!status.success());
+        assert_eq!(modes(&screen.mode()), modes(&before), "{signal:?}");
+    }
+
+    let mut screen = start("pending");
+    screen.until("1 waiting.");
+    screen.wait();
+    check_rows(&screen.shown, 80);
+    let rows = screen.shown.matches("\r\n").count();
+    assert_eq!(rows, screen.shown.matches('\n').count());
+    assert_eq!(modes(&screen.mode()), modes(&before));
+    assert_eq!(desk.signed(), 0);
+}
+
+/// Reading takes time. The event is dated when the question comes, so that the
+/// date is still one the policy accepts.
+#[test]
+fn the_event_is_dated_after_the_reading() {
+    let mut desk = Desk::new();
+    let text = "Z\n".repeat(30);
+    let id = desk.queue(&reply(&text, now_secs()));
+    let mut screen = desk.approve(&id, 80, 24);
+    assert_eq!(screen.next(&[MORE]), Some(0));
+    std::thread::sleep(Duration::from_secs(3));
+    let turned = now_secs();
+    assert!(read_to_the_question(&mut screen, true));
+    let dated = screen.shown.split("tags, dated ").nth(1).expect("a date");
+    let dated = dated.split_whitespace().next().expect("a date");
+    assert!(dated.parse::<u64>().expect("a number") >= turned, "{dated}");
+}
+
+/// The longest name a client can have, in wide characters, is two rows.
+#[test]
+fn the_row_that_says_who_asks_has_a_margin() {
+    let mut desk = Desk::named(&"本".repeat(64));
+    let id = desk.queue(&reply("x", now_secs()));
+    for width in [76, 80] {
+        let mut screen = desk.approve(&id, width, 24);
+        assert!(read_to_the_question(&mut screen, false));
+        check_rows(&screen.shown, usize::from(width));
+        assert_eq!(screen.shown.matches('本').count(), 64);
+    }
+}
+
+/// A crashed program may leave line editing off and the rest alone.
+#[test]
+fn one_paste_of_enters_turns_one_page() {
+    let mut desk = Desk::new();
+    let id = desk.queue(&reply(&long_reply(), now_secs()));
+    let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
+    program.args(["approve", "--state", desk.state(), &id]);
+    let mut screen = Terminal::with(program, 80, 24, |mode| {
+        mode.local_modes.remove(LocalModes::ICANON);
+    });
+    assert_eq!(screen.next(&[MORE, PROMPT]), Some(0));
+    screen.type_line(&"\n".repeat(200));
+    assert_eq!(screen.next(&[MORE, PROMPT]), Some(0));
+    std::thread::sleep(Duration::from_secs(1));
+    let shown = screen.count(MORE);
+    assert!(shown <= 3, "{shown} pages for one write");
 }
