@@ -14,6 +14,7 @@
 //! reads with [`super::kanban_gate::SELECT_BOARD_SQL`].
 
 use nostr_bbs_core::event::NostrEvent;
+use nostr_bbs_core::governance::{KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE};
 use nostr_bbs_core::{
     is_kanban_approval_d, is_kanban_approval_request, is_kanban_kind, parse_coord, read_zone_tag,
     KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
@@ -181,7 +182,7 @@ pub(crate) fn quoted(event: &NostrEvent) -> Option<Vec<(u64, String, String)>> {
             named.push(name);
         }
     }
-    let is_kanban_decision = event.kind == nostr_bbs_core::governance::KIND_ACTION_RESPONSE
+    let is_kanban_decision = event.kind == KIND_ACTION_RESPONSE
         && (event
             .tags
             .iter()
@@ -250,9 +251,7 @@ pub(crate) fn quote_refusal(event: &NostrEvent, boards: &[StoredBoard]) -> Optio
 /// Whether [`quote_refusal`] is asked of `event` before it is stored. A decision
 /// is not refused for its request's zone, and other kinds are gated on reading.
 pub(crate) fn is_quote_checked_on_write(event: &NostrEvent) -> bool {
-    event.kind == KIND_AGENT_INTENT
-        || is_kanban_approval_request(event)
-        || is_calendar_event(event.kind)
+    matches!(event.kind, KIND_AGENT_INTENT | KIND_ACTION_REQUEST) || is_calendar_event(event.kind)
 }
 
 impl NostrRelayDO {
@@ -354,9 +353,8 @@ impl NostrRelayDO {
         }
         let card = match self.kanban_card_event(pubkey, d).await {
             Ok(Some(card)) => card,
-            other => {
-                return StoredBoard::from_lookup(other.as_ref().map(|_| None).map_err(|()| ()))
-            }
+            Ok(None) => return StoredBoard::Absent,
+            Err(()) => return StoredBoard::Unknown,
         };
         let board = match board_of(&card) {
             Some((pubkey, d)) => self.stored_board(&pubkey, &d).await,
@@ -888,6 +886,36 @@ mod tests {
         }
     }
 
+    /// What the retro client sent before it used the shared builders: the board
+    /// as `a`, and no agent, card or `k`.
+    #[test]
+    fn the_older_shapes_naming_only_a_board_are_read_by_its_zone() {
+        let board = t(&["a", &format!("30301:{OWNER}:board1")]);
+        let zone = t(&["zone", "family"]);
+        let dispatch = vec![board.clone(), zone.clone(), t(&["t", "kanban-dispatch"])];
+        let request = vec![
+            t(&["d", "kanban-move-card1-1766400000"]),
+            board,
+            zone,
+            t(&["t", "kanban-approval"]),
+        ];
+        let family = [StoredBoard::Zone(Some("family".into()))];
+        for (kind, tags) in [(KIND_AGENT_INTENT, dispatch), (31402, request)] {
+            let e = event(kind, MEMBER, None, tags);
+            assert_eq!(
+                quoted(&e),
+                Some(vec![(30301, OWNER.into(), "board1".into())])
+            );
+            assert!(is_quote_checked_on_write(&e));
+            assert!(reads(&e, &family, &viewer(Some(MEMBER), &[])));
+            assert!(reads(&e, &family, &viewer(Some(OTHER), &["family"])));
+            assert!(!reads(&e, &family, &viewer(Some(AGENT), &[])));
+            for v in outsiders() {
+                assert!(!reads(&e, &family, &v), "{kind}");
+            }
+        }
+    }
+
     #[test]
     fn what_quotes_a_card_must_carry_its_boards_zone() {
         let family = [StoredBoard::Zone(Some("family".into()))];
@@ -912,6 +940,6 @@ mod tests {
         // A decision, and a request on any other subject, is not asked.
         assert!(!is_quote_checked_on_write(&decision(None)));
         let plain = event(31402, AGENT, None, vec![t(&["d", "x"])]);
-        assert!(!is_quote_checked_on_write(&plain));
+        assert_eq!(quoted(&plain), None);
     }
 }

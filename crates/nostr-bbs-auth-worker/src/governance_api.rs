@@ -329,29 +329,44 @@ pub(crate) fn redact_probe<'a>(state: &str, probe_digest: Option<&'a str>) -> Op
     probe_digest.filter(|_| case_is_decided(state))
 }
 
-/// Whether a case is a kanban approval's: its id is in the kanban namespace, or
-/// (one made before the namespace) its request's content names a card.
+/// Whether a case id is a kanban approval's: in the kanban namespace, or as the
+/// retro client named its requests before it used the shared builder.
+fn is_kanban_case_id(id: &str) -> bool {
+    nostr_bbs_core::is_kanban_approval_d(id) || id.starts_with("kanban-move-")
+}
+
+/// Whether a case is a kanban approval's: by its id, or (one made before the
+/// namespace) because its request's content names a card.
 fn is_kanban_case(id: &str, summary: &str) -> bool {
-    if nostr_bbs_core::is_kanban_approval_d(id) {
-        return true;
-    }
-    serde_json::from_str::<serde_json::Value>(summary)
-        .is_ok_and(|v| v["fields"]["card_d"].is_string() && v["fields"]["board"].is_string())
+    is_kanban_case_id(id)
+        || serde_json::from_str::<serde_json::Value>(summary)
+            .is_ok_and(|v| v["fields"]["card_d"].is_string() && v["fields"]["board"].is_string())
 }
 
 /// Whether `caller` is served a case. A kanban case quotes its card, whose zone
 /// this worker does not know, so only an admin and whoever asked are; the board
 /// itself reads the request from the relay, by zone.
-fn case_is_served(row: &CaseRow, caller: &str, is_admin: bool) -> bool {
-    is_admin
-        || row.created_by.eq_ignore_ascii_case(caller)
-        || !is_kanban_case(&row.id, &row.summary)
+pub(crate) fn case_is_served(
+    id: &str,
+    summary: &str,
+    created_by: &str,
+    caller: &str,
+    is_admin: bool,
+) -> bool {
+    is_admin || created_by.eq_ignore_ascii_case(caller) || !is_kanban_case(id, summary)
 }
 
-/// Whether a decision on case `case_id` is served: a kanban one repeats its
-/// request's board and card, and is for admins.
-fn decision_is_served(case_id: &str, is_admin: bool) -> bool {
-    is_admin || !nostr_bbs_core::is_kanban_approval_d(case_id)
+/// Whether a decision is served: a kanban one repeats its request's board and
+/// card, and is for admins. One made before the namespace is known by the `k`
+/// of its signed event.
+fn decision_is_served(case_id: &str, signed_event: Option<&str>, is_admin: bool) -> bool {
+    let is_about_a_card = || {
+        signed_event
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|event| event["tags"].as_array().cloned())
+            .is_some_and(|tags| tags.contains(&json!(["k", "30302"])))
+    };
+    is_admin || !(is_kanban_case_id(case_id) || is_about_a_card())
 }
 
 /// The wire shape of a case, with the probe redacted where it must be.
@@ -824,7 +839,7 @@ pub async fn handle_list_cases(
     let rows = result.results::<CaseRow>()?;
     let cases: Vec<serde_json::Value> = rows
         .iter()
-        .filter(|row| case_is_served(row, &caller, is_admin))
+        .filter(|row| case_is_served(&row.id, &row.summary, &row.created_by, &caller, is_admin))
         .map(case_json)
         .collect();
     json_response(env, &json!({ "cases": cases }), 200)
@@ -850,7 +865,9 @@ pub async fn handle_get_case(
         .first::<CaseRow>(None)
         .await?;
 
-    match case.filter(|row| case_is_served(row, &caller, is_admin)) {
+    match case
+        .filter(|row| case_is_served(&row.id, &row.summary, &row.created_by, &caller, is_admin))
+    {
         Some(row) => json_response(env, &json!({ "case": case_json(&row) }), 200),
         None => error_json(env, "case not found", 404),
     }
@@ -902,7 +919,7 @@ pub async fn handle_list_decisions(
     };
 
     let mut rows = result.results::<crate::decision_records::DecisionRow>()?;
-    rows.retain(|row| decision_is_served(&row.case_id, is_admin));
+    rows.retain(|row| decision_is_served(&row.case_id, row.signed_event.as_deref(), is_admin));
     json_response(
         env,
         &crate::decision_records::decisions_response(&rows, q.limit, q.offset),
@@ -1053,27 +1070,32 @@ mod tests {
 
     #[test]
     fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
-        let case = |id: &str, summary: &str| -> CaseRow {
-            serde_json::from_value(json!({
-                "id": id, "category": "c", "subject_kind": "opaque", "subject_id": "",
-                "title": "Untitled", "summary": summary, "state": "open", "priority": 0.0,
-                "created_by": "aa", "assigned_to": null, "nostr_event_id": null,
-                "created_at": 1.0, "updated_at": 1.0,
-            }))
-            .unwrap()
-        };
         let quotes = r#"{"fields":{"card_title":"T","card_d":"c","board":"30301:aa:b"}}"#;
-        for kanban in [case("kanban-approval:1", "{}"), case("3f2a", quotes)] {
-            assert!(!case_is_served(&kanban, "bb", false), "{}", kanban.id);
-            assert!(case_is_served(&kanban, "bb", true));
-            assert!(case_is_served(&kanban, "AA", false));
+        for (id, summary) in [
+            ("kanban-approval:1", "{}"),
+            ("kanban-move-c-1", "{}"),
+            ("3f2a", quotes),
+        ] {
+            assert!(!case_is_served(id, summary, "aa", "bb", false), "{id}");
+            assert!(case_is_served(id, summary, "aa", "bb", true));
+            assert!(case_is_served(id, summary, "aa", "AA", false));
         }
         for other in ["{}", "text", r#"{"fields":{"board":"a board"}}"#] {
-            assert!(case_is_served(&case("vc-elev-x", other), "bb", false));
+            assert!(case_is_served("vc-elev-x", other, "aa", "bb", false));
         }
-        assert!(!decision_is_served("kanban-approval:1", false));
-        assert!(decision_is_served("kanban-approval:1", true));
-        assert!(decision_is_served("vc-elev-x", false));
+    }
+
+    #[test]
+    fn a_kanban_decision_is_served_to_admins() {
+        let kanban = r#"{"tags":[["d","3f2a"],["k","30302"]]}"#;
+        let other = r#"{"tags":[["d","vc-elev-x"],["k","31400"]]}"#;
+        for (id, event) in [("kanban-approval:1", None), ("3f2a", Some(kanban))] {
+            assert!(!decision_is_served(id, event, false), "{id}");
+            assert!(decision_is_served(id, event, true));
+        }
+        for event in [None, Some(other), Some("not json")] {
+            assert!(decision_is_served("vc-elev-x", event, false));
+        }
     }
 
     #[test]
