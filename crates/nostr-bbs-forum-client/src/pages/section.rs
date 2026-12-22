@@ -62,7 +62,8 @@ use crate::topics::{
 };
 use crate::utils::capitalize;
 use crate::utils::lookup::{
-    deadline_for, key_state_memo, zone_is_encrypted, zone_is_gated, Lookup,
+    deadline_after_sign_in, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated,
+    Lookup,
 };
 use crate::utils::section_url::{canonical_section_path, find_by_section_slug};
 use crate::utils::zone_theme::zone_accent_style_cfg;
@@ -462,7 +463,12 @@ pub fn SectionPage() -> impl IntoView {
     // from cache) and so let "Section Not Found" and "No topics yet" show
     // before a cold deep link had synced.
     // Re-armed per section: the route component is reused across sections.
-    let deadline = deadline_for(move || (category_slug(), section_slug()));
+    // In a members-only zone the deadline starts again once signed in.
+    let deadline = deadline_after_sign_in(
+        move || (category_slug(), section_slug()),
+        move || zone_is_gated(&category_slug(), &load_zones()),
+        expect_context::<RelayConnection>().sign_in(),
+    );
     let section_lookup = Memo::new(move |_| {
         let gated = zone_is_gated(&category_slug(), &load_zones());
         Lookup::decide(
@@ -559,9 +565,10 @@ pub fn SectionPage() -> impl IntoView {
     }
     let hold_expired_here =
         Memo::new(move |_| visit.with(|v| hold_expired.with(|e| e.as_ref() == Some(v))));
+    let sign_in = expect_context::<RelayConnection>().sign_in();
     let branch = Memo::new(move |prev: Option<&ListBranch>| {
         let cid = channel_id.get();
-        list_branch(prev, topics_lookup.get(), cid.clone(), || {
+        let branch = list_branch(prev, topics_lookup.get(), cid.clone(), || {
             let window_settled = cid.as_deref().is_some_and(|c| {
                 store
                     .history_receipt(c)
@@ -573,7 +580,22 @@ pub fn SectionPage() -> impl IntoView {
                 section_stats_settled.get(),
                 hold_expired_here.get(),
             )
-        })
+        });
+        match branch {
+            ListBranch::Unavailable { heading, detail }
+                if topics_lookup.get() == Lookup::TimedOut =>
+            {
+                ListBranch::Unavailable {
+                    heading,
+                    detail: timeout_detail(
+                        zone_is_gated(&category_slug(), &load_zones()),
+                        sign_in.get().page_reason(auth.get().is_nip07),
+                        detail,
+                    ),
+                }
+            }
+            other => other,
+        }
     });
 
     // Display order (cause: every stats answer re-sorted the painted list).
@@ -920,7 +942,12 @@ pub fn SectionPage() -> impl IntoView {
                         }
                     })}
                     <crate::components::section_visitors::SectionVisitors members=visits />
-                    <span class="inline-block mt-2 text-xs text-gray-500 border border-gray-600 rounded px-1.5 py-0.5">
+                    <span
+                        class="inline-block mt-2 text-xs text-gray-500 border border-gray-600 rounded px-1.5 py-0.5"
+                        // Laid out but unseen until the list is known: "0
+                        // topics" is a claim a pending lookup cannot make.
+                        class:invisible=move || !matches!(branch.try_get(), Some(ListBranch::List(_)))
+                    >
                         // `try_*` in this page's nested closures: Leptos 0.7
                         // drops them a task hop after the route disposed the
                         // page, and a store write in between re-runs them

@@ -289,3 +289,6 @@ mod tests {
         assert!(foreground_update_due(5.0, Some(10_000.0), 60_000.0));
     }
 }
+
+#[cfg(test)]
+mod wiring_tests;

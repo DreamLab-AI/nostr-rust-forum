@@ -1,0 +1,114 @@
+//! Checks on view wiring that no unit test can reach: the views cannot be
+//! rendered natively (no DOM), so these read the source, whitespace aside, and
+//! fail when a view stops using the tested rule behind it.
+
+/// `src` above its tests, comment lines dropped, whitespace collapsed.
+fn code(src: &str) -> String {
+    let end = src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len());
+    src[..end]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The part of `src` between the first `from` and the next `to`.
+fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+    let rest = src
+        .split_once(from)
+        .unwrap_or_else(|| panic!("no {from}"))
+        .1;
+    rest.split_once(to).unwrap_or_else(|| panic!("no {to}")).0
+}
+
+#[test]
+fn every_page_has_the_sign_in_notice_above_its_content() {
+    let app = code(include_str!("app.rs"));
+    assert!(app
+        .contains("<crate::components::sign_in_notice::SignInNotice /> <main id=\"main-content\""));
+}
+
+#[test]
+fn the_notice_shows_its_line_and_its_button_asks_again() {
+    let view = code(include_str!("components/sign_in_notice.rs"));
+    let view = between(&view, "fn SignInNotice()", "</Show>");
+    assert!(view.contains("<div node_ref=sign_in.root tabindex=\"-1\""));
+    assert!(view.contains("<Show when=move || sign_in.shown.with(Option::is_some)>"));
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| sign_in.ask_again()"));
+    assert!(button.contains("on:focus=move |_| sign_in.focus_taken()"));
+    assert!(!button.contains(" disabled="), "it would drop the focus");
+}
+
+#[test]
+fn the_relay_list_is_not_signed_before_the_relay_sign_in() {
+    let app = code(include_str!("app.rs"));
+    let effect = between(&app, "let published_relay_list =", "let pubkey =");
+    assert!(effect.contains(
+        "let relay_authed = relay.authenticated(); let auth_k10002 = auth; \
+         Effect::new(move |_| { if !relay_authed.get() { return; }"
+    ));
+}
+
+#[test]
+fn a_page_that_timed_out_gives_the_sign_in_s_reason() {
+    for (page, reason) in [
+        (
+            include_str!("pages/category.rs"),
+            "relay_for_totals .with_value(|r| r.sign_in().get()) .page_reason(auth.get().is_nip07), \"",
+        ),
+        (
+            include_str!("pages/section.rs"),
+            "sign_in.get().page_reason(auth.get().is_nip07), detail,",
+        ),
+        (
+            include_str!("pages/thread.rs"),
+            "sign_in.try_get()?.page_reason(auth.state().try_get()?.is_nip07), \"",
+        ),
+    ] {
+        let page = code(page);
+        let gated = format!("timeout_detail( zone_is_gated(&category_slug(), &load_zones()), {reason}");
+        assert!(page.contains(&gated), "{reason}");
+        assert!(page.contains("= deadline_after_sign_in("), "{reason}");
+    }
+}
+
+#[test]
+fn counts_wait_for_an_answer_that_covers_the_zone() {
+    let forums = code(include_str!("pages/forums.rs"));
+    assert!(forums.contains(
+        "let posts_known = answered.settles(zone.visibility != ZoneVisibility::Public); match"
+    ));
+    let section = code(include_str!("pages/section.rs"));
+    assert!(section.contains(
+        "class:invisible=move || !matches!(branch.try_get(), Some(ListBranch::List(_))) >"
+    ));
+}
+
+#[test]
+fn the_first_message_search_loads_every_index_together() {
+    let search = code(include_str!("components/global_search.rs"));
+    let run = between(&search, "let do_search = move || {", "let relay =");
+    assert!(run.ends_with("searched.set(true); loading.set(true); "));
+    assert!(search.contains("loads_index(is_open.get(), extension.get(), searched.get())"));
+    let load = between(
+        &search,
+        "retries.track(); if !wants_index.get()",
+        "let failure =",
+    );
+    assert!(load.contains("sealed_search::load_all(&store, &*signer).await;"));
+    assert!(!load.contains("for zone in"));
+}
+
+#[test]
+fn a_failed_index_is_shown_with_a_way_to_try_again() {
+    let search = code(include_str!("components/global_search.rs"));
+    let line = between(&search, "{move || failure.get().map(|why| view! {", "})} <");
+    assert!(line.contains("{why} {readiness().can_retry().then(|| view! {"));
+    assert!(line.contains("on:click=retry_index>\"Try again\""));
+    assert!(search.contains("let retry_index = move |_| { retries.update("));
+    assert!(
+        search.contains("failure.with(Option::is_some) || search_error.with(Option::is_some))>")
+    );
+}

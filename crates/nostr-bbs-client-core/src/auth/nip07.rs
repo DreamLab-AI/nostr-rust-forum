@@ -163,6 +163,9 @@ pub async fn nip07_sign_event(
     Ok(signed)
 }
 
+/// The error when the extension signs as an account other than the session's.
+pub const WRONG_ACCOUNT: &str = "Extension signed with a different key than this session's";
+
 /// Accept an event returned by `window.nostr.signEvent()` only if it is the
 /// event that was asked for, signed by the session's key.
 ///
@@ -181,7 +184,7 @@ pub(crate) fn check_extension_event(
     nostr_bbs_core::event::verify_event_strict(got)
         .map_err(|e| format!("Extension returned an invalid signed event: {e}"))?;
     if session_pubkey.is_empty() || !got.pubkey.eq_ignore_ascii_case(session_pubkey) {
-        return Err("Extension signed with a different key than this session's".to_string());
+        return Err(WRONG_ACCOUNT.to_string());
     }
     if !asked.pubkey.is_empty() && !got.pubkey.eq_ignore_ascii_case(&asked.pubkey) {
         return Err("Extension signed with a different key than requested".to_string());
