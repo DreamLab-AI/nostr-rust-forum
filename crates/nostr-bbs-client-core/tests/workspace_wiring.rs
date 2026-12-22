@@ -3,8 +3,10 @@
 //! them: each test reads a view, comments and whitespace removed, and compares
 //! the guarding statement in its context with what the safety rule needs.
 //!
-//! - Small guards are compared whole, so any edit to one fails here. Read the
-//!   edit against the rule, then update the expected text.
+//! - Only the statements written below are checked. A guard that is not here
+//!   can be removed without a failure.
+//! - Those are compared whole, so any edit to one fails here, a reworded message
+//!   included. Read the edit against the rule, then update the expected text.
 //! - Input calls are counted, so another path to the PTY fails here too. A path
 //!   that writes to the socket under a new name would not be counted.
 //! - A pass shows that the text is as expected, not that a browser closes a
@@ -602,6 +604,65 @@ fn source_s3_voice_starts_only_from_its_buttons() {
 }
 
 #[test]
+fn source_s2_s4_the_shared_question_takes_only_yes_for_yes() {
+    controls().assert_block(
+        "pub(super) fn confirm(message: &str) -> bool {",
+        "web_sys::window()
+             .and_then(|w| w.confirm_with_message(message).ok())
+             .unwrap_or(false)",
+    );
+}
+
+/// The target, account and connection are asked about again after each wait.
+#[test]
+fn source_s1_s3_late_answers_for_another_target_are_dropped() {
+    let controls = controls();
+    assert!(controls.block("fn listen(self) {").starts_with(&squash(
+        "if !self.valid() || self.stage.get_untracked() != Stage::Ready { return; }"
+    )));
+    controls.assert_has(
+        "record(&m).await
+             .map_err(|_| \"Microphone unavailable. Check permission or type instead.\")?;
+         if !self.valid() { return Err(\"Recording cancelled.\"); }",
+    );
+    controls.assert_has(
+        "if !self.valid() || reply.status != 200 || reply.truncated { return Err(fail); }",
+    );
+
+    let speech = bbs_speech();
+    assert!(speech
+        .block("fn run(self, reply: Option<String>) {")
+        .starts_with(&squash(
+            "if !self.ready() || self.job.with_value(Option::is_some) { return; }"
+        )));
+    speech.assert_has(
+        "recognise_browser(&handle).await };
+         if !current() { return; }
+         let Ok(value) = result else {",
+    );
+
+    let bbs = bbs_view();
+    bbs.assert_has(
+        "if idx == selected_idx.get_untracked() { return; }
+         disconnect_ws.run(());",
+    );
+    bbs.assert_has("owner.get().is_some() && owner.get() != principal.get()");
+    bbs.assert_has("if generation.try_with_value(|n| *n) != Some(attempt) { return; }");
+    bbs.assert_has("let _ = self.socket.close();");
+
+    let forum = forum_view();
+    forum.assert_has(
+        "let message = EventListener::new(&socket, \"message\", move |event| {
+             if !self.current(epoch) { return; }",
+    );
+    forum.assert_has(
+        "let result = request_attach_ticket(&*signer, &node, grid.0, grid.1).await;
+         if !self.current(epoch) { return; }",
+    );
+    forum.assert_has("if actual == expected)");
+}
+
+#[test]
 fn source_s4_a_switch_is_confirmed_and_input_is_frozen() {
     let forum = forum_view();
     forum.assert_block(
@@ -628,6 +689,9 @@ fn source_s4_a_switch_is_confirmed_and_input_is_frozen() {
     assert_eq!(forum.code.matches("disabled=offline").count(), 2);
     assert!(forum
         .block("let submit = move || {")
+        .starts_with("ifswitching.get_untracked(){return;}"));
+    assert!(forum
+        .block("let edit = move |ev| {")
         .starts_with("ifswitching.get_untracked(){return;}"));
     forum.assert_has("windows::Action::Close => { self.stop(");
 
