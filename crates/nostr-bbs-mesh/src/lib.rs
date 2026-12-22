@@ -8,8 +8,10 @@
 //!
 //! # Status
 //!
-//! **Shipped (forum substrate) — 2026-08-15.** Supersedes the prior
-//! *"designed, not shipped"* scaffold. The building blocks:
+//! **The library is implemented and tested; no forum deployment federates
+//! yet.** The only [`transport::MeshSocket`] in this repository is the
+//! in-memory [`mock::MockSocket`]; the relay worker reads its `MESH_*` settings
+//! but opens no connection to a peer. The building blocks:
 //!
 //! | Module | PRD-010 clause | What it does |
 //! |--------|----------------|--------------|
@@ -20,7 +22,7 @@
 //! | [`transport`]  | §5.2, §5.4   | `MeshTransport` + Nostr relay wire + envelope send/recv + peer/fan-out mgmt |
 //! | [`mock`]       | §D15         | In-memory relay for loopback + cross-substrate conformance |
 //!
-//! The other substrates (VisionClaw Rust, agentbox JS) conform to *this* shape.
+//! Other implementations of the envelope conform to *this* shape.
 //!
 //! # Architecture sketch
 //!
@@ -34,8 +36,8 @@
 //! # CF-Workers compatibility
 //!
 //! All async is `#[async_trait(?Send)]` and there is no `tokio::spawn`. Byte
-//! I/O is abstracted behind [`transport::MeshSocket`]; the CF relay-worker
-//! implements it over `worker::WebSocket`, tests over [`mock::MockSocket`].
+//! I/O is abstracted behind [`transport::MeshSocket`]; a Worker
+//! can implement it over `worker::WebSocket`; the tests use [`mock::MockSocket`].
 //!
 //! [ADR-073]: https://github.com/DreamLab-AI/nostr-rust-forum/blob/main/docs/adr/ADR-073.md
 

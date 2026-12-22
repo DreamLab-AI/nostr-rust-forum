@@ -214,8 +214,8 @@ wasm-bindgen-test = "0.3"
 solid-pod-rs = { version = "0.5.0-alpha.27", default-features = false, features = ["core"] }
 
 # Internal crates (workspace path deps). core, config, mesh and rate-limit are
-# published to crates.io together (latest release 1.0.0-beta.23; 1.0.0-beta.24 is
-# prepared on this branch and not published); ascii is published too.
+# published to crates.io together (1.0.0-beta.24, 2026-12-21); ascii and
+# setup-skill are published too, at their own versions.
 # Each `version` is that crate's own manifest version.
 nostr-bbs-core = { path = "crates/nostr-bbs-core", version = "1.0.0-beta.24" }
 nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.24" }
