@@ -576,6 +576,9 @@ fn NotesModal(
     let notes = RwSignal::new(String::new());
     let is_loading = RwSignal::new(true);
     let is_saving = RwSignal::new(false);
+    // Saving before the stored notes were read would overwrite them.
+    let loaded = RwSignal::new(false);
+    let error_msg = RwSignal::new(None::<String>);
 
     // Load existing notes
     let pk_for_load = pubkey.clone();
@@ -588,14 +591,21 @@ fn NotesModal(
                     crate::utils::relay_url::relay_api_base(),
                     pk
                 );
-                if let Ok(body) =
-                    crate::auth::nip98::fetch_with_nip98_get_signer(&url, &*signer).await
-                {
-                    if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&body) {
-                        if let Some(n) = resp.get("notes").and_then(|v| v.as_str()) {
-                            notes.set(n.to_string());
-                        }
+                let answer = crate::auth::nip98::fetch_with_nip98_get_signer(&url, &*signer)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|body| {
+                        serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("notes")?.as_str().map(str::to_string))
+                            .ok_or_else(|| "unreadable answer".to_string())
+                    });
+                match answer {
+                    Ok(stored) => {
+                        notes.set(stored);
+                        loaded.set(true);
                     }
+                    Err(e) => error_msg.set(Some(format!("Could not load the notes: {e}"))),
                 }
                 is_loading.set(false);
             });
@@ -620,9 +630,12 @@ fn NotesModal(
                     "{}/api/admin/notes",
                     crate::utils::relay_url::relay_api_base()
                 );
-                let _ = fetch_with_nip98_post_signer(&url, &body_json, &*signer).await;
+                let saved = fetch_with_nip98_post_signer(&url, &body_json, &*signer).await;
                 is_saving.set(false);
-                close_fn();
+                match saved {
+                    Ok(_) => close_fn(),
+                    Err(e) => error_msg.set(Some(format!("Not saved: {e}"))),
+                }
             });
         }
     };
@@ -651,6 +664,10 @@ fn NotesModal(
                     </span>
                 </p>
 
+                {move || error_msg.get().map(|msg| view! {
+                    <div class="mb-3 bg-red-900/50 border border-red-700 rounded-lg px-3 py-2 text-red-200 text-sm">{msg}</div>
+                })}
+
                 <Show
                     when=move || !is_loading.get()
                     fallback=|| view! {
@@ -675,7 +692,7 @@ fn NotesModal(
                     </button>
                     <button
                         on:click=on_save
-                        disabled=move || is_saving.get()
+                        disabled=move || is_saving.get() || !loaded.get()
                         class="bg-amber-500 hover:bg-amber-400 disabled:bg-gray-600 text-gray-900 font-semibold px-4 py-2 rounded-lg transition-colors text-sm"
                     >
                         {move || if is_saving.get() { "Saving..." } else { "Save Notes" }}

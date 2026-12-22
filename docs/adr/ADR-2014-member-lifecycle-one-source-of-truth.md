@@ -340,3 +340,15 @@ that has not been run. No header field changes, and nothing of phase 2 is built.
   `added_at` kept, as D5 says, and each folded row is kept in `admin_log`. D5 is silent on the rest, and folding a row
   that never worked can grant what it never granted, so the fold keeps the strictest suspension and silence and **never
   raises an admin flag**. Steps: `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+## Status note, 2026-12-22: what the lower-case change missed
+
+In source and tested; not deployed, and the fold has not been run. No header field changes.
+
+- **Four relay routes.** Deleting a user, suspending, silencing and notes still matched the key as typed, and answered
+  success when they changed nothing. They now match any spelling and answer `404` when no member has the key.
+- **The relay's own `moderation_actions`.** Its ban gate reads that table in lower case, so a ban mirrored against an
+  upper-case key stayed unenforced after the fold. The fold now covers it, and the runbook counts it.
+- **Folding can restore a removed member.** A removal deletes the lower-case row; an upper-case row left behind becomes a
+  membership when folded. The fold now changes a member row only when an operator has recorded a review of that row in
+  `admin_log`, so skipping the preview changes no membership.

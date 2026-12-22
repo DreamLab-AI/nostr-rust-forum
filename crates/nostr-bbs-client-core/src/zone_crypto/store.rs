@@ -1919,14 +1919,12 @@ impl ZoneKeyStore {
     /// per sign-in, after every key a wrap can be addressed to is known, and
     /// never with `ZONE_GROUPS_ENABLED` off.
     async fn replay_unbound(&self, lease: &Lease, handler: EventCallback) {
-        if !super::tickets::zone_groups_enabled() {
-            return;
-        }
-        let Ok(db) = ForumDb::open().await else {
-            return;
+        let stored = async {
+            let db = ForumDb::open().await.ok()?;
+            db.unbound_tickets(lease.owner()).await.ok()
         };
-        let held = db.unbound_tickets(lease.owner()).await.unwrap_or_default();
-        for ticket in held {
+        let on = super::tickets::zone_groups_enabled();
+        for ticket in unbound_tickets::to_replay(on, stored).await {
             handler(ticket.wrap);
         }
     }

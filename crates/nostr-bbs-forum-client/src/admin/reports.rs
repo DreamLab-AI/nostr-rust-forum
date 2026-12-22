@@ -232,7 +232,7 @@ pub fn ReportsTab() -> impl IntoView {
 
     let reports = RwSignal::new(Vec::<Report>::new());
     let is_loading = RwSignal::new(true);
-    let queue = RwSignal::new(Queue::Unknown);
+    let queue = RwSignal::new(Queue::default());
     let action_error = RwSignal::new(Option::<String>::None);
     let action_success = RwSignal::new(Option::<String>::None);
 

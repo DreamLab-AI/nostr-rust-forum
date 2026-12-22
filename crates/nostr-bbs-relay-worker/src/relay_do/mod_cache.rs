@@ -105,6 +105,12 @@ pub struct ActionRow {
     pub created_at: i64,
 }
 
+/// The newest moderation actions on one member. Binds `?1` pubkey, lower case.
+pub(crate) const MOD_STATE_SQL: &str =
+    "SELECT action, expires_at, created_at FROM moderation_actions \
+     WHERE target_pubkey = ?1 AND action IN ('ban', 'mute', 'unban', 'unmute') \
+     ORDER BY created_at DESC LIMIT 40";
+
 async fn load_state(pubkey: &str, now: i64, env: &Env) -> Block {
     let Ok(db) = env.d1("DB") else {
         // P2: D1 binding unavailable — fail CLOSED (do not allow through).
@@ -112,14 +118,7 @@ async fn load_state(pubkey: &str, now: i64, env: &Env) -> Block {
     };
     // P0-4(b): read ban/mute AND unban/unmute rows so a lifted ban/mute is no
     // longer enforced. `resolve_block` applies latest-wins per target.
-    let Ok(stmt) = db
-        .prepare(
-            "SELECT action, expires_at, created_at FROM moderation_actions \
-             WHERE target_pubkey = ?1 AND action IN ('ban', 'mute', 'unban', 'unmute') \
-             ORDER BY created_at DESC LIMIT 40",
-        )
-        .bind(&[JsValue::from_str(pubkey)])
-    else {
+    let Ok(stmt) = db.prepare(MOD_STATE_SQL).bind(&[JsValue::from_str(pubkey)]) else {
         // P2: query prep/bind failure — fail CLOSED.
         return Block::Unknown;
     };

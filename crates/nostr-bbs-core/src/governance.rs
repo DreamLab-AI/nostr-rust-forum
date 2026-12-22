@@ -1751,6 +1751,39 @@ pub const DECISION_ACTIONS: [&str; 7] = [
     "precedent",
 ];
 
+/// Whether `action`, trimmed and lower-cased, is one of [`DECISION_ACTIONS`].
+fn is_decision_word(action: &str) -> bool {
+    DECISION_ACTIONS.contains(&action.trim().to_lowercase().as_str())
+}
+
+/// The reason a relay gives for a panel action that would replace another kind
+/// of response ([`panel_action_would_evict`]). It is not stored.
+pub const PANEL_ACTION_REPLACES_RESPONSE: &str = "blocked: panel_action_replaces_response";
+
+/// Whether storing a panel action would delete a response worth keeping.
+///
+/// A stored 31403 replaces its signer's earlier one with the same `d`. `tags`
+/// and `content` are those of a 31403 the signer already holds at the panel
+/// action's `d`. A supersession, a decision word ([`DECISION_ACTIONS`], as a
+/// kanban approval carries) or an action that cannot be read is worth keeping.
+/// Any other action decides nothing and may be replaced, whether or not it
+/// names its panel by address: acknowledgements once did not.
+///
+/// ```
+/// use nostr_bbs_core::governance::panel_action_would_evict;
+///
+/// assert!(panel_action_would_evict(&[], r#"{"action":"approve"}"#));
+/// assert!(!panel_action_would_evict(&[], r#"{"action":"acknowledge-alerts"}"#));
+/// ```
+pub fn panel_action_would_evict(tags: &[Vec<String>], content: &str) -> bool {
+    extract_supersedes_target(tags).is_some()
+        || serde_json::from_str::<serde_json::Value>(content)
+            .ok()
+            .as_ref()
+            .and_then(|c| c.get("action")?.as_str())
+            .is_none_or(is_decision_word)
+}
+
 /// The reason a relay gives for a panel action whose panel it does not hold,
 /// or that the panel it holds does not declare. It is not stored.
 pub const PANEL_ACTION_UNKNOWN: &str = "blocked: panel_action_unknown";
@@ -1769,7 +1802,8 @@ pub struct PanelAction<'a> {
 ///
 /// It is a kind-31403 with no `supersedes` tag whose single `a` tag is the
 /// canonical address of a panel (`31400:<pubkey>:<d>`) with the `d` the event
-/// itself carries, and whose `action` is not one of [`DECISION_ACTIONS`].
+/// itself carries, and whose `action`, trimmed and lower-cased, is not one of
+/// [`DECISION_ACTIONS`] (a reader that trims must not find a decision in it).
 /// `None` for anything else, which stays under the rules for decisions.
 ///
 /// ```
@@ -1813,7 +1847,7 @@ pub fn panel_action(response: &NostrEvent) -> Option<PanelAction<'_>> {
     }
     let content: serde_json::Value = serde_json::from_str(&response.content).ok()?;
     let action = content.get("action")?.as_str()?;
-    (!DECISION_ACTIONS.contains(&action)).then(|| PanelAction {
+    (!is_decision_word(action)).then(|| PanelAction {
         panel,
         action: action.to_string(),
     })

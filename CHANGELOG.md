@@ -7,6 +7,22 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The upper-case key fold covers the relay's bans, and folds only reviewed member rows (KF-62). Operator SQL, not run.**
+  Folding a row left behind by a removal makes that person a member again, so each member row now needs a recorded review.
+  Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **Admin routes match a member in any spelling (KF-62), `nostr-bbs-relay-worker`, `nostr-bbs-forum-client`.**
+  - Behaviour change: delete, suspend, silence and notes answer `404` when no member has the key. They answered success and
+    changed nothing. The delete reply gains `member_removed`.
+  - Fix: a ban or mute naming an upper-case key clears the cached state of the member it applies to.
+  - Fix: the notes window shows a failed load or save, and cannot overwrite notes it did not load.
+- **A proposal whose expiry would be ignored is refused (ADR-2013, KF-71), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
+  Behaviour change: a kind-31402 with an unreadable `stale_after`, or a `stale_after` and no `level` tag, is refused before
+  storage. It was taken as never expiring.
+- **An ontology case offers the one verb that applies it (ADR-2013), `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
+  `nostr-bbs-bbs-client`.** Demote on a demotion proposal, Promote on any other, each with Reject. New contract vectors
+  `proposal-decision-vectors.json`.
+- **A panel action cannot replace a decision (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`.** It is refused when its
+  signer holds a decision-like response at the same `d`, and `"approve "` is no longer read as a panel action.
 - **"Acknowledge all alerts" is accepted again (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
   `nostr-bbs-client-core`, `nostr-bbs-forum-client`.** The case binding of 1.0.0-beta.24 refused a panel's own button, which names
   no case. The relay now stores an admin's action that the stored panel declares, and it decides nothing.

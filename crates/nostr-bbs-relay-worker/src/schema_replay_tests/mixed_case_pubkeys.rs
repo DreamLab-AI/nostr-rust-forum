@@ -12,6 +12,34 @@ use crate::relay_do::WHITELIST_LOOKUP_SQL;
 const PREVIEW: &str = include_str!("../../../../scripts/sql/mixed-case-pubkeys-preview.sql");
 const FOLD: &str = include_str!("../../../../scripts/sql/normalise-mixed-case-pubkeys-relay.sql");
 
+const COUNTS: &str = include_str!("../../../../scripts/sql/mixed-case-pubkeys-counts-relay.sql");
+
+/// The runbook's review of every row the preview lists.
+fn review_all(db: &Connection) {
+    db.execute(
+        "INSERT INTO admin_log (actor_pubkey, action, target_pubkey, target_id, reason, created_at) \
+         SELECT 'operator', 'pubkey_case_reviewed', lower(pubkey), pubkey, 'checked', 1 \
+         FROM whitelist WHERE pubkey <> lower(pubkey)",
+        [],
+    )
+    .unwrap();
+}
+
+/// The runbook's counts, as `table=n`.
+fn counts(db: &Connection) -> Vec<String> {
+    let mut st = db.prepare(COUNTS).unwrap();
+    st.query_map([], |r| {
+        Ok(format!(
+            "{}={}",
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?
+        ))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
 fn key(byte: &str) -> String {
     byte.repeat(32)
 }
@@ -68,6 +96,7 @@ fn a_mixed_case_row_is_invisible_to_admission_until_it_is_folded() {
     add(&db, &key("AB"), r#"["members"]"#, 1, "");
     assert!(!found(&db, &key("ab")), "members present lower-case keys");
     assert_eq!(preview(&db), 1);
+    review_all(&db);
     db.execute_batch(FOLD).unwrap();
     assert!(found(&db, &key("ab")));
     assert_eq!(preview(&db), 0);
@@ -97,6 +126,7 @@ fn the_fold_merges_cohorts_and_keeps_every_restriction_and_raises_no_admin() {
     // Untouched.
     add(&db, &key("ef"), r#"["home"]"#, 7, "is_admin = 1");
     assert_eq!(preview(&db), 3);
+    review_all(&db);
 
     let folded = [
         format!(
@@ -146,7 +176,7 @@ fn a_run_cut_short_after_any_statement_is_finished_by_running_it_again() {
         db.execute_batch(FOLD).unwrap();
         whitelist(&db)
     };
-    assert_eq!(statements.len(), 4);
+    assert_eq!(statements.len(), 5);
     // `split_statements` blanks literals, so cut the text at the statements' own ends instead.
     let ends: Vec<usize> = FOLD
         .match_indices(";\n")
@@ -173,6 +203,82 @@ fn seed_collision(db: &Connection) {
         "silenced = 1, mod_actions_against = 2",
     );
     add(db, &key("CD"), r#"["home"]"#, 5, "user_notes = 'n'");
+    review_all(db);
+}
+
+/// A removed member whose upper-case row was left behind must not come back
+/// because an operator went straight to the fold.
+#[test]
+fn a_member_row_nobody_reviewed_is_left_alone() {
+    let db = deployed();
+    add(&db, &key("AB"), r#"["members"]"#, 1, "");
+    add(&db, &key("cd"), r#"["members"]"#, 9, "");
+    add(&db, &key("CD"), r#"["zone3"]"#, 1, "silenced = 1");
+    // An audit row of another kind that names the key is no review.
+    db.execute(
+        "INSERT INTO admin_log (actor_pubkey, action, target_pubkey, target_id, created_at) \
+         SELECT 'admin', 'user_delete', lower(pubkey), pubkey, 1 FROM whitelist",
+        [],
+    )
+    .unwrap();
+    let before = whitelist(&db);
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(whitelist(&db), before);
+    assert!(!found(&db, &key("ab")));
+    assert_eq!(counts(&db)[0], "whitelist=2");
+
+    // Reviewing one spelling of a key says nothing about another.
+    add(&db, &key("Cd"), r#"["zone4"]"#, 2, "");
+    db.execute(
+        "INSERT INTO admin_log (actor_pubkey, action, target_pubkey, target_id, created_at) \
+         VALUES ('operator', 'pubkey_case_reviewed', ?1, ?2, 1)",
+        [key("cd"), key("Cd")],
+    )
+    .unwrap();
+    db.execute_batch(FOLD).unwrap();
+    let rows = whitelist(&db);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows[2].starts_with(&format!(r#"{} ["members","zone4"] at=2"#, key("cd"))),
+        "{rows:?}"
+    );
+    assert!(rows[2].contains("silenced=0"), "{rows:?}");
+}
+
+/// The ban gate looks a member up in lower case in this very table.
+#[test]
+fn a_ban_on_an_upper_case_key_is_enforced_after_the_fold() {
+    use crate::relay_do::mod_cache::{resolve_block, ActionRow, Block, MOD_STATE_SQL};
+    let db = deployed();
+    db.execute(
+        "INSERT INTO moderation_actions (id, action, target_pubkey, performed_by, event_id, created_at) \
+         VALUES ('mirror:1', 'ban', ?1, 'admin', '1', 5)",
+        [key("AB")],
+    )
+    .unwrap();
+    let state = || {
+        let mut st = db.prepare(MOD_STATE_SQL).unwrap();
+        let rows: Vec<ActionRow> = st
+            .query_map([key("ab")], |r| {
+                Ok(ActionRow {
+                    action: r.get(0)?,
+                    expires_at: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        resolve_block(&rows, 10)
+    };
+    assert_eq!(state(), Block::None);
+    assert_eq!(counts(&db)[1], "moderation_actions=1");
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(state(), Block::Banned);
+    assert_eq!(
+        counts(&db),
+        ["whitelist=0", "moderation_actions=0", "events=0"]
+    );
 }
 
 #[test]

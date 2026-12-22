@@ -589,6 +589,17 @@ pub(crate) struct RecordPlan {
     pub unregistered: Vec<u32>,
 }
 
+impl RecordPlan {
+    /// What to write now: nothing unless the admin asked to `apply`.
+    pub fn to_write(&self, apply: bool) -> &[ExistingEpoch] {
+        if apply {
+            &self.new
+        } else {
+            &[]
+        }
+    }
+}
+
 /// Plan recording `entries` for `zone` against the whole `registry`. `Err`
 /// lists every reason to refuse; one refusal refuses the request, so a list is
 /// recorded whole or not at all.
@@ -2671,6 +2682,13 @@ mod tests {
             ])
         );
         assert_eq!(record(&c, "fam", &[(1, K1), (2, K2)]), Ok(2));
+
+        // A key another zone took after the plan was made is not taken twice.
+        let c = db();
+        let plan = plan_record("fam", &existing(&[(1, K1), (2, K2)]), &registry(&c)).unwrap();
+        assert_eq!(record(&c, "staff", &[(5, K1)]), Ok(1));
+        let written = run(&c, &record_stmts("fam", ADMIN1, &plan.new, 1_001)).unwrap();
+        assert_eq!(written, [0, 1]);
 
         // The statement holds the same rules when the plan is already stale.
         let c = db();
