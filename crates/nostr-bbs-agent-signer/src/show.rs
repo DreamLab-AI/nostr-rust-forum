@@ -7,6 +7,8 @@
 //! backslash as `\\`, so an escape cannot be faked either. The commands have no
 //! other way to print; the compiler refuses `println!` in this crate.
 
+use unicode_general_category::{get_general_category, GeneralCategory as Category};
+
 /// Characters Unicode calls default-ignorable: a font shows nothing for them.
 /// From `DerivedCoreProperties.txt`, plus U+2800, a braille cell with no dots.
 const IGNORABLE: [(u32, u32); 18] = [
@@ -36,18 +38,22 @@ const WIDTH: usize = 68;
 /// Whether a terminal shows nothing useful for `c`, or obeys it: a control, a
 /// format or ignorable character, a line or paragraph separator, a private-use
 /// or unassigned code point. Spaces other than U+0020 do not count.
+///
+/// The categories come from a crate with its own Unicode tables. Those in the
+/// standard library change with the compiler, and the policy must not.
 fn is_unseen(c: char) -> bool {
     let n = u32::from(c);
-    if c.is_control() || IGNORABLE.iter().any(|(a, b)| (*a..=*b).contains(&n)) {
-        return true;
-    }
-    if c.is_whitespace() {
-        return matches!(c, '\u{2028}' | '\u{2029}');
-    }
-    // The standard library knows what is printable. Behind a letter it leaves
-    // combining marks alone, as they are then part of what is seen.
-    let text: String = ['a', c].into_iter().collect();
-    text.escape_debug().count() != 2 && !matches!(c, '\'' | '"' | '\\')
+    IGNORABLE.iter().any(|(a, b)| (*a..=*b).contains(&n))
+        || matches!(
+            get_general_category(c),
+            Category::Control
+                | Category::Format
+                | Category::LineSeparator
+                | Category::ParagraphSeparator
+                | Category::PrivateUse
+                | Category::Surrogate
+                | Category::Unassigned
+        )
 }
 
 /// Whether `c` can take an emoji variation selector.
@@ -55,9 +61,12 @@ fn is_emoji_base(c: char, next: Option<char>) -> bool {
     match c {
         '0'..='9' | '#' | '*' => next == Some('\u{20e3}'),
         '\u{a9}' | '\u{ae}' | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' => true,
-        '\u{203c}'..='\u{2bff}' => {
-            !is_unseen(c) && !c.is_alphabetic() || c == '\u{2139}' || c == 'Ⓜ'
-        }
+        '\u{2139}' | '\u{24c2}' => true,
+        // Arrows, technical signs and symbols, and none of the letters there.
+        '\u{203c}'..='\u{2bff}' => matches!(
+            get_general_category(c),
+            Category::OtherSymbol | Category::MathSymbol | Category::OtherPunctuation
+        ),
         '\u{1f000}'..='\u{1faff}' => true,
         _ => false,
     }
@@ -223,15 +232,26 @@ mod tests {
 
     #[test]
     fn nothing_unseen_survives_for_any_character() {
-        for c in (0..=0x10_ffff).filter_map(char::from_u32) {
+        let all: Vec<char> = (0..=0x10_ffff).filter_map(char::from_u32).collect();
+        // Joined, so that each stands after another character.
+        for some in all.chunks(512) {
+            let text = String::from_iter(some);
             for shown in [
-                escape(&format!("x{c}y")),
-                content(&format!("x{c}y")).join(""),
-                ascii_json(&format!("x{c}y")).replace('\n', ""),
+                escape(&text),
+                content(&text).concat(),
+                ascii_json(&text).replace('\n', ""),
             ] {
-                let bad = shown.chars().find(|c| is_unseen(*c));
-                assert_eq!(bad, None, "{:x}", u32::from(c));
+                assert!(!hides_something(&shown), "from {:?}", some[0]);
             }
+        }
+    }
+
+    #[test]
+    fn the_unicode_data_is_ours_and_not_the_compilers() {
+        assert!(is_unseen('\u{378}'), "unassigned");
+        assert!(is_unseen('\u{e000}'), "private use");
+        for c in ['\u{301}', '\u{93f}', '\u{94d}', '\u{a0}', '本', '🙂'] {
+            assert!(!is_unseen(c), "{:x}", u32::from(c));
         }
     }
 
