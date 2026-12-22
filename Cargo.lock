@@ -3241,6 +3241,33 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "url",
+ "zeroize",
+]
+
+[[package]]
+name = "nostr-bbs-agent-signer"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hex",
+ "k256",
+ "nostr",
+ "nostr-bbs-core",
+ "rpassword",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "toml 0.8.23",
+ "unicode-general-category",
+ "zeroize",
 ]
 
 [[package]]
@@ -4808,6 +4835,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rqrr"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4839,6 +4877,16 @@ dependencies = [
  "syn 2.0.119",
  "syn_derive",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
