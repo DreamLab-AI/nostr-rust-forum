@@ -55,14 +55,14 @@ struct Template {
 }
 
 /// At most `max` hits in any `window` seconds.
-struct Budget {
+pub(crate) struct Budget {
     max: usize,
     window: u64,
     hits: VecDeque<u64>,
 }
 
 impl Budget {
-    fn new(max: usize, window: u64) -> Self {
+    pub(crate) fn new(max: usize, window: u64) -> Self {
         Self {
             max,
             window,
@@ -81,7 +81,7 @@ impl Budget {
         self.hits.len() < self.max
     }
 
-    fn take(&mut self, now: u64) -> bool {
+    pub(crate) fn take(&mut self, now: u64) -> bool {
         let room = self.has_room(now);
         if room {
             self.hits.push_back(now);
@@ -243,8 +243,11 @@ impl Engine {
         let client = match clients::load(&self.state_dir) {
             Ok(list) => list.into_iter().find(|c| c.pubkey == event.pubkey),
             Err(e) => {
-                // Without the list nobody is authorised.
-                show::note(&format!("client list: {e}"));
+                // Without the list nobody is authorised. Anyone can cause
+                // this line, so it counts as one about strangers.
+                if self.strangers.take(now) {
+                    show::note(&format!("client list: {e}"));
+                }
                 return None;
             }
         };

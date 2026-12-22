@@ -206,3 +206,50 @@ impl Wire {
         tokio::time::timeout(wait, next).await.expect("in time")
     }
 }
+
+/// A relay that means harm: once a client has subscribed, it sends `messages`
+/// over and over, as fast as they are taken, and reads nothing more.
+pub struct Flood {
+    pub url: String,
+    pub sent: Arc<std::sync::atomic::AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Flood {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Flood {
+    pub async fn run(messages: Vec<Value>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("listen");
+        let port = listener.local_addr().expect("address").port();
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&sent);
+        let frames: Vec<String> = messages.iter().map(Value::to_string).collect();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (frames, count) = (frames.clone(), Arc::clone(&count));
+                connections.spawn(async move {
+                    let Ok(mut ws) = accept_async(stream).await else {
+                        return;
+                    };
+                    let _ = ws.next().await;
+                    for frame in frames.iter().cycle() {
+                        if ws.send(Message::Text(frame.clone())).await.is_err() {
+                            return;
+                        }
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        Self {
+            url: format!("ws://127.0.0.1:{port}"),
+            sent,
+            task,
+        }
+    }
+}

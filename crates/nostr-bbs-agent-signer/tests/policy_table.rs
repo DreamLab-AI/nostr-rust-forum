@@ -554,3 +554,36 @@ fn unsafe_policies_do_not_load() {
         assert!(Policy::parse(&text).is_err(), "{name} must not load");
     }
 }
+
+#[test]
+fn the_number_of_values_in_one_tag_is_limited() {
+    let agent = "aa".repeat(32);
+    let policy = |tables: &str| {
+        Policy::parse(&format!(
+            "version = 1\nagent_pubkey = \"{agent}\"\n\
+             transport_relays = [\"ws://127.0.0.1:1\"]\nextra_kinds = [31402]\n{tables}"
+        ))
+    };
+    let grant = Grant {
+        zones: None,
+        kinds: Some(vec![31402, 22242]),
+    };
+    let ask = |policy: &Policy, values: usize| {
+        let draft = Draft {
+            kind: 31402,
+            created_at: NOW,
+            tags: vec![vec!["d".into(); values]],
+            content: "{}".into(),
+        };
+        policy.evaluate(&draft, &grant, NOW).map_err(|r| r.code)
+    };
+    let default = policy("").expect("loads");
+    assert!(ask(&default, 16).is_ok());
+    assert_eq!(ask(&default, 17).unwrap_err(), "too_many_tag_values");
+    let raised = policy("[limits]\nmax_tag_values = 100\n").expect("the ceiling");
+    assert!(ask(&raised, 100).is_ok());
+    assert_eq!(ask(&raised, 3_000).unwrap_err(), "too_many_tag_values");
+    for wrong in [0, 101] {
+        assert!(policy(&format!("[limits]\nmax_tag_values = {wrong}\n")).is_err());
+    }
+}

@@ -16,6 +16,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use nostr_bbs_core::NostrEvent;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -38,7 +39,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const SEND_WAIT: Duration = Duration::from_secs(45);
 /// Largest frame read from a relay.
 const MAX_FRAME_BYTES: usize = 512 * 1024;
-/// Messages held for a slow reader. Older ones are dropped, and asked again.
+/// Messages held from one relay for a slow reader. Older ones are dropped, and
+/// asked again.
 const INBOX: usize = 1_024;
 const OUTBOX: usize = 256;
 const SUBSCRIPTION: &str = "signing";
@@ -61,7 +63,8 @@ struct Outgoing {
 /// The relays in use. Dropping it closes the connections.
 pub(crate) struct Relays {
     outboxes: Vec<mpsc::Sender<Outgoing>>,
-    inbox: broadcast::Sender<NostrEvent>,
+    /// One for each relay, so that a flood on one drops only its own messages.
+    inboxes: Vec<broadcast::Sender<NostrEvent>>,
     subscribed: Vec<watch::Receiver<bool>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -91,25 +94,27 @@ impl Relays {
         // Named here because a build may hold more than one TLS provider. It
         // fails only if one is installed already, which serves as well.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let (inbox, _) = broadcast::channel(INBOX);
         let mut relays = Self {
             outboxes: Vec::new(),
-            inbox,
+            inboxes: Vec::new(),
             subscribed: Vec::new(),
             tasks: Vec::new(),
         };
         for url in urls {
             let (outbox, queue) = mpsc::channel(OUTBOX);
             let (ready, subscribed) = watch::channel(false);
+            let (inbox, _) = broadcast::channel(INBOX);
             let link = Link {
                 url: url.clone(),
                 addressed_to: addressed_to.map(str::to_owned),
                 sign_in: Arc::clone(&sign_in),
-                inbox: relays.inbox.clone(),
+                inbox: inbox.clone(),
                 ready,
                 queue,
                 unsent: VecDeque::new(),
+                notes: show::Notes::new(),
             };
+            relays.inboxes.push(inbox);
             relays.outboxes.push(outbox);
             relays.subscribed.push(subscribed);
             relays.tasks.push(tokio::spawn(link.run()));
@@ -134,8 +139,15 @@ impl Relays {
     }
 
     /// Messages from now on.
-    pub(crate) fn messages(&self) -> broadcast::Receiver<NostrEvent> {
-        self.inbox.subscribe()
+    pub(crate) fn messages(&self) -> Messages {
+        Messages {
+            inboxes: self
+                .inboxes
+                .iter()
+                .map(broadcast::Sender::subscribe)
+                .collect(),
+            next: 0,
+        }
     }
 
     /// Publish an event. Succeeds when one relay takes it.
@@ -180,6 +192,46 @@ impl Relays {
     }
 }
 
+/// The messages of every relay, one from each in turn.
+pub(crate) struct Messages {
+    inboxes: Vec<broadcast::Receiver<NostrEvent>>,
+    next: usize,
+}
+
+impl Messages {
+    /// The next message, or how many of one relay's were dropped because it
+    /// sent more than could be read. Nothing is lost if this is cancelled.
+    pub(crate) async fn recv(&mut self) -> Result<NostrEvent, RecvError> {
+        // With a flood there is always a message. Let other tasks run.
+        tokio::task::yield_now().await;
+        loop {
+            let count = self.inboxes.len();
+            let mut closed = 0;
+            for at in (0..count).map(|i| (self.next + i) % count) {
+                let got = match self.inboxes[at].try_recv() {
+                    Ok(event) => Ok(event),
+                    Err(TryRecvError::Lagged(n)) => Err(RecvError::Lagged(n)),
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Closed) => {
+                        closed += 1;
+                        continue;
+                    }
+                };
+                self.next = at + 1;
+                return got;
+            }
+            if closed == count {
+                return Err(RecvError::Closed);
+            }
+            let any = self.inboxes.iter_mut().map(|inbox| Box::pin(inbox.recv()));
+            match futures_util::future::select_all(any).await {
+                (Err(RecvError::Closed), _, _) => {}
+                (got, _, _) => return got,
+            }
+        }
+    }
+}
+
 /// One relay.
 struct Link {
     url: String,
@@ -190,6 +242,8 @@ struct Link {
     queue: mpsc::Receiver<Outgoing>,
     /// Given to us and not yet answered by the relay.
     unsent: VecDeque<Outgoing>,
+    /// For all this relay can make us print.
+    notes: show::Notes,
 }
 
 /// Where one connection stands with NIP-42.
@@ -211,7 +265,9 @@ impl Link {
             let started = Instant::now();
             let why = self.session().await;
             self.ready.send_replace(false);
-            show::note(&format!("{}: {why}; trying again", self.url));
+            let why = show::clip(&why);
+            self.notes
+                .note(&format!("{}: {why}; trying again", self.url));
             if started.elapsed() > MAX_BACKOFF {
                 backoff = FIRST_BACKOFF;
             }
@@ -234,7 +290,7 @@ impl Link {
         if let Some(at) = self.unsent.iter().position(|o| o.event.id == id) {
             if let Some(out) = self.unsent.remove(at) {
                 // The sender may have stopped waiting.
-                let _ = out.done.send(outcome);
+                let _ = out.done.send(outcome.map_err(|why| show::clip(&why)));
             }
         }
     }
@@ -376,7 +432,7 @@ impl Link {
                                 return format!("subscription closed: {}", word(2));
                             }
                         }
-                        "NOTICE" => show::note(&format!("{} says: {}", self.url, word(1))),
+                        "NOTICE" => self.notes.note(&format!("{} says: {}", self.url, word(1))),
                         _ => {}
                     }
                 }

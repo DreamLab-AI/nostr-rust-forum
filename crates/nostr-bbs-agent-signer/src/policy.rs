@@ -61,6 +61,8 @@ pub struct Limits {
     pub max_mentions: usize,
     /// Longest single tag value, in bytes.
     pub max_tag_value_bytes: usize,
+    /// Most values in one tag, its name included.
+    pub max_tag_values: usize,
     /// How far in the past `created_at` may lie, in seconds.
     pub past_secs: u64,
     /// How far in the future `created_at` may lie, in seconds.
@@ -76,6 +78,7 @@ impl Default for Limits {
             max_tags: 8,
             max_mentions: 2,
             max_tag_value_bytes: 256,
+            max_tag_values: 16,
             past_secs: 300,
             future_secs: 60,
             duplicate_window_secs: 86_400,
@@ -315,6 +318,7 @@ impl Policy {
             ("max_tags", l.max_tags as u64, 100),
             ("max_mentions", l.max_mentions as u64, 100),
             ("max_tag_value_bytes", l.max_tag_value_bytes as u64, 1_024),
+            ("max_tag_values", l.max_tag_values as u64, 100),
             ("past_secs", l.past_secs, 3_600),
             ("future_secs", l.future_secs, 900),
             ("duplicate_window_secs", l.duplicate_window_secs, 2_592_000),
@@ -432,6 +436,12 @@ impl Policy {
         for tag in &draft.tags {
             if tag.is_empty() {
                 return Err(Refusal::new("bad_tags", "a tag is empty"));
+            }
+            if tag.len() > limits.max_tag_values {
+                return Err(Refusal::new(
+                    "too_many_tag_values",
+                    format!("a tag holds more than {} values", limits.max_tag_values),
+                ));
             }
             for value in tag {
                 if value.len() > limits.max_tag_value_bytes && draft.kind != KIND_RELAY_AUTH {

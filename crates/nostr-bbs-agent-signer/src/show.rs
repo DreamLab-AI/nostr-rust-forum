@@ -9,6 +9,8 @@
 
 use std::io::IsTerminal;
 
+use crate::engine::Budget;
+use crate::server::now_secs;
 use crate::Error;
 use unicode_general_category::{get_general_category, GeneralCategory as Category};
 
@@ -239,6 +241,57 @@ pub fn note(line: &str) {
     eprintln!("{}", escape(line));
 }
 
+/// Characters of one line that a relay had a part in.
+const NOTE_CHARS: usize = 300;
+/// Such lines printed in a minute, for one source.
+const NOTES_PER_MINUTE: usize = 10;
+
+/// The start of `text`, and how much was left out.
+pub(crate) fn clip(text: &str) -> String {
+    match text.char_indices().nth(NOTE_CHARS) {
+        None => text.to_owned(),
+        Some((at, _)) => {
+            let more = text[at..].chars().count();
+            format!("{} ... ({more} more characters)", &text[..at])
+        }
+    }
+}
+
+/// Lines on standard error that somebody outside can cause: each is short, and
+/// there are few in a minute, so nobody can fill a disk with them.
+pub(crate) struct Notes {
+    budget: Budget,
+    held: usize,
+}
+
+impl Notes {
+    pub(crate) fn new() -> Self {
+        Self {
+            budget: Budget::new(NOTES_PER_MINUTE, 60),
+            held: 0,
+        }
+    }
+
+    /// What to print for `line` at `now`, if anything.
+    fn admit(&mut self, line: &str, now: u64) -> Option<String> {
+        if !self.budget.take(now) {
+            self.held += 1;
+            return None;
+        }
+        let line = clip(line);
+        Some(match std::mem::take(&mut self.held) {
+            0 => line,
+            held => format!("({held} lines not shown) {line}"),
+        })
+    }
+
+    pub(crate) fn note(&mut self, line: &str) {
+        if let Some(line) = self.admit(line, now_secs()) {
+            note(&line);
+        }
+    }
+}
+
 /// Ask on standard error, escaped, without a line end.
 #[allow(clippy::print_stderr)]
 pub fn ask(prompt: &str) {
@@ -361,6 +414,20 @@ mod tests {
         for c in ['\u{301}', '\u{93f}', '\u{94d}', '\u{a0}', '本', '🙂'] {
             assert!(!is_unseen(c), "{:x}", u32::from(c));
         }
+    }
+
+    #[test]
+    fn notes_are_short_and_few() {
+        let mut notes = Notes::new();
+        let long = "\u{1b}é".repeat(100_000);
+        let first = notes.admit(&long, 100).expect("printed");
+        assert!(first.ends_with(" ... (199700 more characters)"), "{first}");
+        assert!(escape(&first).len() < 10 * NOTE_CHARS);
+        let printed = (0..1_000).filter_map(|_| notes.admit("x", 159)).count();
+        assert_eq!(printed, NOTES_PER_MINUTE - 1);
+        let next = notes.admit("x", 160).expect("a minute later");
+        assert_eq!(next, "(991 lines not shown) x");
+        assert_eq!(notes.admit("x", 219).expect("room"), "x");
     }
 
     #[test]
