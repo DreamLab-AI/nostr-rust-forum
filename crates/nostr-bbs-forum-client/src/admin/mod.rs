@@ -20,6 +20,9 @@ pub mod settings;
 pub mod user_table;
 pub mod zone_encryption;
 
+use deletion::CleanUp;
+pub(crate) use deletion::Unfinished;
+use gloo::storage::{LocalStorage, Storage};
 use leptos::prelude::*;
 use std::rc::Rc;
 
@@ -116,6 +119,9 @@ pub enum MemberLoad {
     Failed(String),
 }
 
+/// Where this browser keeps [`AdminState::unfinished_deletions`].
+const UNFINISHED_DELETIONS_KEY: &str = "nostr_bbs_unfinished_deletions";
+
 /// Reactive admin state held in signals.
 #[derive(Clone)]
 pub struct AdminState {
@@ -132,6 +138,9 @@ pub struct AdminState {
     /// The last action's confirmation. A [`KeyedText`] so the member key it
     /// names renders as a click-to-copy [`CopyKey`](crate::components::copy_key::CopyKey).
     pub success: RwSignal<Option<KeyedText>>,
+    /// Deletions whose pod or auth clean-up failed, kept in this browser until
+    /// a retry finishes them.
+    pub(crate) unfinished_deletions: RwSignal<Vec<Unfinished>>,
     pub active_tab: RwSignal<AdminTab>,
     /// True while a channel-creation publish is awaiting relay confirmation.
     /// Drives the create form's pending state so it can reset on success,
@@ -177,6 +186,9 @@ impl AdminStore {
                 is_loading: RwSignal::new(false),
                 error: RwSignal::new(None),
                 success: RwSignal::new(None),
+                unfinished_deletions: RwSignal::new(
+                    LocalStorage::get(UNFINISHED_DELETIONS_KEY).unwrap_or_default(),
+                ),
                 active_tab: RwSignal::new(AdminTab::Overview),
                 channel_creating: RwSignal::new(false),
                 channel_bind: RwSignal::new(Default::default()),
@@ -459,42 +471,93 @@ impl AdminStore {
         self.state.error.set(None);
         self.state.success.set(None);
 
-        let at = deletion::Endpoints {
-            relay: Self::api_base(),
-            pod: crate::utils::relay_url::pod_api_base(),
-            auth: crate::utils::relay_url::auth_api_base(),
-        };
         let post = |url: String, body: String| async move {
             fetch_with_nip98_post_signer(&url, &body, signer).await
         };
-        match deletion::delete_member(post, &at, pubkey, delete_events).await {
-            Ok(warnings) => {
-                for w in warnings {
-                    web_sys::console::warn_1(
-                        &format!("[admin] {w} (the relay delete succeeded)").into(),
-                    );
-                }
-            }
+        let at = Self::deletion_endpoints();
+        let finished = match deletion::delete_member(post, &at, pubkey, delete_events).await {
+            Ok(left) => self.note_unfinished(pubkey, left),
             Err(msg) => {
                 self.state.error.set(Some(msg.clone()));
                 self.state.is_loading.set(false);
                 return Err(msg);
             }
-        }
+        };
 
-        self.state.success.set(Some(
-            KeyedText::new()
-                .text("Deleted ")
-                .key(pubkey, Abbrev::Long.apply(pubkey))
-                .text(if delete_events {
-                    " (and their messages)"
-                } else {
-                    ""
-                }),
-        ));
+        // Otherwise the page's list of unfinished deletions says what is left.
+        if finished {
+            self.state.success.set(Some(
+                KeyedText::new()
+                    .text("Deleted ")
+                    .key(pubkey, Abbrev::Long.apply(pubkey))
+                    .text(if delete_events {
+                        " (and their messages)"
+                    } else {
+                        ""
+                    }),
+            ));
+        }
         self.state.is_loading.set(false);
         let _ = self.fetch_whitelist_signer(signer).await;
         Ok(())
+    }
+
+    /// Try again what is left of an unfinished deletion. Refused, and the entry
+    /// dropped, when the relay lists the member again.
+    pub(crate) async fn finish_deletion_signer(&self, entry: &Unfinished, signer: &dyn Signer) {
+        self.state.is_loading.set(true);
+        self.state.error.set(None);
+        self.state.success.set(None);
+        let pubkey = &entry.pubkey;
+        if let Err(e) = self.fetch_whitelist_signer(signer).await {
+            self.state.error.set(Some(format!(
+                "Nothing was deleted: the member list could not be read ({e})"
+            )));
+        } else if self
+            .state
+            .users
+            .with_untracked(|users| deletion::is_member(users, pubkey))
+        {
+            self.note_unfinished(pubkey, Vec::new());
+            self.state.error.set(Some(
+                "Nothing was deleted: they are a member again. Delete them from the list if you still want to."
+                    .to_string(),
+            ));
+        } else {
+            let post = |url: String, body: String| async move {
+                fetch_with_nip98_post_signer(&url, &body, signer).await
+            };
+            let parts: Vec<CleanUp> = entry.left.iter().map(|(part, _)| *part).collect();
+            let at = Self::deletion_endpoints();
+            let left = deletion::clean_up(post, &at, pubkey, &parts).await;
+            if self.note_unfinished(pubkey, left) {
+                self.state.success.set(Some(
+                    KeyedText::new()
+                        .text("Finished deleting ")
+                        .key(pubkey, Abbrev::Long.apply(pubkey)),
+                ));
+            }
+        }
+        self.state.is_loading.set(false);
+    }
+
+    fn deletion_endpoints() -> deletion::Endpoints {
+        deletion::Endpoints {
+            relay: Self::api_base(),
+            pod: crate::utils::relay_url::pod_api_base(),
+            auth: crate::utils::relay_url::auth_api_base(),
+        }
+    }
+
+    /// Record what an attempt left behind, here and in the browser's storage.
+    /// Returns whether that is nothing.
+    fn note_unfinished(&self, pubkey: &str, left: Vec<(CleanUp, String)>) -> bool {
+        let finished = left.is_empty();
+        self.state.unfinished_deletions.update(|list| {
+            deletion::note(list, pubkey, left);
+            let _ = LocalStorage::set(UNFINISHED_DELETIONS_KEY, &*list);
+        });
+        finished
     }
 
     /// Link a newly-joining `new_pubkey` to a prior `old_pubkey` (Task #7
