@@ -142,14 +142,11 @@ impl Bge {
     }
 
     /// FP32 model from the original checkpoint directory (`pytorch_model.bin`,
-    /// `vocab.txt`). Native only (reads files).
+    /// `vocab.txt`). Native only (reads files). Refuses any checkpoint but
+    /// [`CHECKPOINT_SHA256`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_fp32_dir(dir: &std::path::Path) -> Res<Self> {
-        let tensors: HashMap<String, Tensor> =
-            candle_core::pickle::read_all(dir.join("pytorch_model.bin"))
-                .map_err(e)?
-                .into_iter()
-                .collect();
+        let tensors: HashMap<String, Tensor> = checkpoint_tensors(dir)?.into_iter().collect();
         let tok =
             WordPiece::from_vocab_txt(&std::fs::read_to_string(dir.join("vocab.txt")).map_err(e)?)?;
         let f = |n: &str| -> Res<Tensor> {
@@ -274,11 +271,48 @@ impl Bge {
     }
 }
 
+/// SHA-256 of the one checkpoint this crate reads: `pytorch_model.bin` of
+/// `BAAI/bge-small-en-v1.5` at revision
+/// `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, as its publisher lists it
+/// (133,508,397 bytes). Another file is another model, and its vectors do not
+/// compare with those of an index already built.
+#[cfg(not(target_arch = "wasm32"))]
+pub const CHECKPOINT_SHA256: &str =
+    "84868a67d847f7f37d1df745b73a4c20b5bc0a797c87a23b265f8a0131728b88";
+
+/// Hex SHA-256 of the file at `path`, read in pieces.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_sha256(path: &std::path::Path) -> Res<String> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::copy(&mut f, &mut hasher))
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// The tensors of the checkpoint in `dir`. `pytorch_model.bin` is a zip archive
+/// holding a pickle; neither parser sees a file that is not the pinned one.
+/// (It is opened again to be parsed, so whoever can replace it between the two
+/// must be trusted, as whoever can replace this program is.)
+#[cfg(not(target_arch = "wasm32"))]
+fn checkpoint_tensors(dir: &std::path::Path) -> Res<Vec<(String, Tensor)>> {
+    let path = dir.join("pytorch_model.bin");
+    let found = file_sha256(&path)?;
+    if found != CHECKPOINT_SHA256 {
+        return Err(format!(
+            "{} is not the pinned checkpoint: SHA-256 {found}, expected {CHECKPOINT_SHA256}",
+            path.display()
+        ));
+    }
+    candle_core::pickle::read_all(path).map_err(e)
+}
+
 /// Convert the FP32 checkpoint directory into the Q8 GGUF file the browser
 /// worker loads: Linear weights and word embeddings Q8_0, everything else F32.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn to_gguf_q8(dir: &std::path::Path) -> Res<Vec<u8>> {
-    let tensors = candle_core::pickle::read_all(dir.join("pytorch_model.bin")).map_err(e)?;
+    let tensors = checkpoint_tensors(dir)?;
     let mut q: Vec<(String, QTensor)> = Vec::new();
     for (name, t) in tensors {
         if name.starts_with("pooler.") || name.ends_with("position_ids") {
@@ -303,4 +337,45 @@ pub fn to_gguf_q8(dir: &std::path::Path) -> Res<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     gguf_file::write(&mut out, &[("general.name", &meta)], &refs).map_err(e)?;
     Ok(out.into_inner())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// A checkpoint that is not the pinned one is refused by its hash, before
+    /// the archive parser sees a byte of it.
+    #[test]
+    fn a_checkpoint_other_than_the_pinned_one_is_never_parsed() {
+        let dir = std::env::temp_dir().join(format!("nbss-checkpoint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vocab.txt"), "[UNK]\n").unwrap();
+        std::fs::write(dir.join("pytorch_model.bin"), b"PK\x03\x04 not the model").unwrap();
+        let loaded = Bge::load_fp32_dir(&dir).err();
+        let converted = to_gguf_q8(&dir).err();
+        std::fs::remove_file(dir.join("pytorch_model.bin")).unwrap();
+        let missing = to_gguf_q8(&dir).err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for refusal in [loaded, converted] {
+            let refusal = refusal.unwrap();
+            assert!(
+                refusal.contains("is not the pinned checkpoint"),
+                "{refusal}"
+            );
+        }
+        assert!(missing.unwrap().contains("pytorch_model.bin"));
+    }
+
+    #[test]
+    fn a_file_is_hashed_whole() {
+        let path = std::env::temp_dir().join(format!("nbss-hash-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let hash = file_sha256(&path);
+        std::fs::remove_file(&path).unwrap();
+        // FIPS 180-2, appendix B.1.
+        assert_eq!(
+            hash.unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 }
