@@ -73,6 +73,10 @@ members = [
     # and auth API and writes one receipt per probe. Pure library + native bin.
     "crates/nostr-bbs-governance-probe",
 
+    # NIP-46 remote signer for a forum agent (ADR-2053): holds the agent's key,
+    # signs only what a written policy allows. Native library + bin.
+    "crates/nostr-bbs-agent-signer",
+
     # Isolated VPS link-preview fetcher: NIP-59 request/reply with the preview
     # Worker over the public relay; outbound only. Native bin.
     "crates/nostr-bbs-preview-fetcher",

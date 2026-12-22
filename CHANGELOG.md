@@ -20,6 +20,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - When the browser's database does not answer within five seconds, the member is signed out, nothing is removed, and the
     next page says that the keys are still on the device.
   - A session that ends by itself removes nothing.
+- **A forum agent can post without its key being given to the agents that draft**, new crate
+  `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
+  (proposed). No worker, client or schema change.
+  - A NIP-46 remote signer holds the key in a NIP-49 file and signs only what a policy file names. By default that is
+    kind-42 replies in named sections, and each waits for the owner.
+  - Governance decisions (31403) are never signed. Decryption, key export and unknown methods are refused.
+  - The owner approves one event by its id, on a screen that writes out every character that cannot be seen. Text
+    stands behind a margin, long text comes in pages with the question after the last, and a terminal under 76 columns
+    is refused. An approval lapses after 15 minutes; a denial is remembered for a day.
+  - The signer refuses to run as root, or on files or directories that other users can change.
+  - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
+  - Every request is logged, and a signature leaves only after its log line is on disk.
+  - Operator steps are in `docs/runbooks/agent-signer.md`.
 - **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
   `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
   - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored
