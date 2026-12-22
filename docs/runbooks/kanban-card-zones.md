@@ -4,7 +4,9 @@
 > nothing. Removing anything it lists is an administrator's decision, row by row.
 
 A card belongs to its board, so its zone is its board's zone (ADR-2035, note of 2026-12-22). The relay refuses a card
-version whose zone tag says anything else, and a board keeps the zone it was first stored with.
+version whose zone tag says anything else, and a board keeps the zone it is stored with. Its author can still delete the
+board and publish it again with another zone; that gives no access to anyone else's zone, and its old cards then no longer
+match it.
 
 | Relay answer | Meaning |
 |---|---|
@@ -63,5 +65,18 @@ approve a move: cancel the move and ask again.
 
 A request to move a card now names the card's text, and an approval admits a move of that text only
 (`kanban_approval_text_changed`). Requests made before this change do not name it. While `KANBAN_APPROVAL_GATE` is `warn`
-their moves are stored and logged; before setting `enforce`, ask again for any move still pending. If a card's title or
+their moves are stored and logged. Guidance from the security review, awaiting the owner's ruling: do not set
+`KANBAN_APPROVAL_GATE` to `enforce` until the approver's check is in both clients as deployed and pending requests have been
+made again. If a card's title or
 description is edited while a request is pending, cancel it and ask again.
+
+Both clients show the approver the card as its board has it now, with the column asked for, and offer Approve only when
+the request names that text; Reject always works. The requester's own words are shown apart and marked as theirs. A request
+made before it named the text, or before the shared builder, is listed with the reason it cannot be approved: reject it and
+ask again. A request is not made for a card whose title or id, or a column whose id, is over 200 characters or holds control,
+separator, text-direction or invisible characters: change the title first.
+
+## Deleting
+
+A member deletes their own versions. An administrator, and a member an administrator has raised to trust level 3, may
+delete any card, in any zone (`docs/IDENTITY-keys-and-trust.md`). This is older than the zone rule and unchanged.
