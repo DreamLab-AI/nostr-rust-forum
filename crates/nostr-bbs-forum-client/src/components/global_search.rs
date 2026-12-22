@@ -261,6 +261,27 @@ fn shows_no_results(
     !loading && empty && !query.trim().is_empty() && !sealed_pending && !failed
 }
 
+/// What a key pressed anywhere in the search panel does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelKey {
+    Close,
+    Next,
+    Previous,
+    OpenSelected,
+}
+
+/// The panel's use of `key`, if any. Enter opens the selected result from the
+/// search box only: on a button it is that button's own key.
+fn panel_key(key: &str, in_search_box: bool) -> Option<PanelKey> {
+    match key {
+        "Escape" => Some(PanelKey::Close),
+        "ArrowDown" => Some(PanelKey::Next),
+        "ArrowUp" => Some(PanelKey::Previous),
+        "Enter" if in_search_box => Some(PanelKey::OpenSelected),
+        _ => None,
+    }
+}
+
 /// The line that some or all encrypted zones could not be searched, once a
 /// message search has asked for them and the load has ended.
 fn failure_line(
@@ -792,29 +813,22 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         }
     };
     let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
+        let in_search_box = ev
+            .target()
+            .is_some_and(|t| t.dyn_ref::<web_sys::HtmlInputElement>().is_some());
+        let Some(key) = panel_key(&ev.key(), in_search_box) else {
+            return;
+        };
+        ev.prevent_default();
         let n = results.get_untracked().len();
-        match ev.key().as_str() {
-            "Escape" => {
-                ev.prevent_default();
-                is_open.set(false);
+        match key {
+            PanelKey::Close => is_open.set(false),
+            PanelKey::Next if n > 0 => sel.update(|i| *i = (*i + 1) % n),
+            PanelKey::Previous if n > 0 => {
+                sel.update(|i| *i = if *i == 0 { n - 1 } else { *i - 1 });
             }
-            "ArrowDown" => {
-                ev.prevent_default();
-                if n > 0 {
-                    sel.update(|i| *i = (*i + 1) % n);
-                }
-            }
-            "ArrowUp" => {
-                ev.prevent_default();
-                if n > 0 {
-                    sel.update(|i| *i = if *i == 0 { n - 1 } else { *i - 1 });
-                }
-            }
-            "Enter" => {
-                ev.prevent_default();
-                nav_result(sel.get_untracked());
-            }
-            _ => {}
+            PanelKey::OpenSelected => nav_result(sel.get_untracked()),
+            PanelKey::Next | PanelKey::Previous => {}
         }
     };
     let tab_click = move |t: Tab| {
@@ -1153,6 +1167,19 @@ mod tests {
         assert!(loads_index(true, true, true));
         assert!(loads_index(true, false, false), "a held key loads on open");
         assert!(!loads_index(false, true, true), "panel closed");
+    }
+
+    #[test]
+    fn enter_on_a_button_of_the_search_panel_is_the_button_s() {
+        assert_eq!(panel_key("Enter", true), Some(PanelKey::OpenSelected));
+        for key in ["Enter", " "] {
+            assert_eq!(panel_key(key, false), None, "{key:?} on Try again");
+        }
+        for in_box in [true, false] {
+            assert_eq!(panel_key("Escape", in_box), Some(PanelKey::Close));
+            assert_eq!(panel_key("ArrowDown", in_box), Some(PanelKey::Next));
+            assert_eq!(panel_key("ArrowUp", in_box), Some(PanelKey::Previous));
+        }
     }
 
     #[test]
