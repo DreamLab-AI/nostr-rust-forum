@@ -1825,6 +1825,28 @@ async fn fetch_inner(
         };
     }
 
+    // Pictures from a zone's board never go to the world-readable container.
+    if matches!(method, Method::Put | Method::Post | Method::Patch) {
+        let purpose = url
+            .query_pairs()
+            .find(|(k, _)| k == nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM)
+            .map(|(_, v)| v.into_owned());
+        let zone_config = env.var("ZONE_CONFIG").ok().map(|v| v.to_string());
+        if !zone_media::public_write_allowed(
+            &resource_path,
+            zone_config.as_deref(),
+            purpose.as_deref(),
+        ) {
+            return json_error_with_reason(
+                &env,
+                "This would make the file public. Reload the forum and try again; other clients \
+                 must say what a public file is for (?for=profile, dm or zone:<public zone>)",
+                400,
+                Some("public_purpose_required"),
+            );
+        }
+    }
+
     // Authorised to change the pod: record that its key is known to this
     // server before anything is written or deleted (see
     // `ensure_row_before_change`).
@@ -2698,30 +2720,32 @@ async fn fetch_inner(
         }
 
         Method::Delete => {
-            // A zone video with an expiry row: delete the object, then the
-            // refund batch (bytes from the row, returned once whoever runs it).
+            // A zone video or EPUB: delete the object, then the refund batch
+            // (bytes from the row, returned once whoever runs it).
             if let Some(zone_media::ZoneMediaPath::Object { name, .. }) = &zone_path {
-                if media_types::is_video_name(name) {
-                    let row = match expiry::row_for_key(&quota_db, &r2_key).await {
+                if let Some(kind) = nostr_bbs_core::attachment::kind_for_name(name) {
+                    let mut row = expiry::row_for_key(&quota_db, &r2_key).await;
+                    if matches!(row, Ok(None)) && !kind.is_video() {
+                        // An EPUB from before EPUBs had rows.
+                        row = claim_unrecorded(&bucket, &quota_db, &owner_pubkey, &r2_key).await;
+                        if matches!(row, Ok(None)) {
+                            return json_error(&env, "Not found", 404);
+                        }
+                    }
+                    let row = match row {
                         Ok(row) => row,
                         Err(_) => {
                             // Without the row we cannot tell which refund
                             // applies; refunding by size could double-count
                             // against a later sweep.
-                            let mut resp = json_error_with_reason(
-                                &env,
-                                "storage temporarily unavailable, retry shortly",
-                                503,
-                                Some("quota_store_unavailable"),
-                            )?;
-                            resp.headers_mut().set("Retry-After", "2").ok();
-                            return Ok(resp);
+                            return storage_busy(&env);
                         }
                     };
                     if let Some(row) = row {
                         bucket.delete(&r2_key).await?;
-                        // On failure the row stays and the sweep refunds at
-                        // expiry; the object is already gone.
+                        // On failure the row stays; the object is already
+                        // gone. A video's sweep refunds at expiry, an EPUB's
+                        // bytes come back with the next DELETE.
                         expiry::refund_and_forget(&quota_db, &row.owner, row.bytes, &r2_key)
                             .await
                             .ok();
@@ -2804,19 +2828,57 @@ fn zone_only_error(env: &Env) -> Result<Response> {
     )
 }
 
+/// 503 `quota_store_unavailable`, to be tried again shortly.
+fn storage_busy(env: &Env) -> Result<Response> {
+    let mut resp = json_error_with_reason(
+        env,
+        "storage temporarily unavailable, retry shortly",
+        503,
+        Some("quota_store_unavailable"),
+    )?;
+    resp.headers_mut().set("Retry-After", "2").ok();
+    Ok(resp)
+}
+
 /// 412 `exists`: video and EPUB objects are create-only.
 fn exists_error(env: &Env) -> Result<Response> {
     json_error_with_reason(env, "Object already exists", 412, Some("exists"))
 }
 
+/// Give a stored object that has no `media_expiry` row one, so that however
+/// many DELETEs run together they share a single refund. `None`: there is no
+/// such object. A claim that is never followed up is due at once, and the
+/// sweep finishes the delete.
+async fn claim_unrecorded(
+    bucket: &Bucket,
+    db: &D1Database,
+    owner: &str,
+    r2_key: &str,
+) -> Result<Option<expiry::ExpiryRow>> {
+    let Some(object) = bucket.head(r2_key).await? else {
+        return Ok(None);
+    };
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    let claimed = expiry::record_upload(db, r2_key, owner, object.size(), now).await?;
+    // Another DELETE may have finished between the head and the claim. It
+    // removes the object before its row, so the object is then gone, and
+    // refunded.
+    if claimed == expiry::RecordOutcome::Recorded && bucket.head(r2_key).await?.is_none() {
+        expiry::forget(db, r2_key).await?;
+        return Ok(None);
+    }
+    expiry::row_for_key(db, r2_key).await
+}
+
 /// Store an accepted video or EPUB (see `media_types::check_zone_upload`).
 ///
-/// Video: reserve quota, write the `media_expiry` row, then the create-only
-/// R2 put, so an object never exists without its row; any later failure runs
-/// the refund batch. EPUB: reserve quota, then the create-only put. After a
-/// video put the row is re-read; if a racing DELETE took it, the object is
-/// removed again (409 `upload_cancelled`). A put error refunds only when a
-/// head shows the object absent.
+/// Reserve quota, write the `media_expiry` row, then the create-only R2 put,
+/// so an object never exists without its row; any later failure runs the
+/// refund batch. An EPUB's row is due within the hour until the put is
+/// confirmed, so one that never completes is swept. After the put the row is
+/// looked at again; if a racing DELETE took it, the object is removed again
+/// (409 `upload_cancelled`). A put error refunds only when a head shows the
+/// object absent.
 #[allow(clippy::too_many_arguments)]
 async fn put_zone_attachment(
     env: &Env,
@@ -2836,30 +2898,24 @@ async fn put_zone_attachment(
         return reserve_error(env, &e.to_string());
     }
 
-    let video = match upload {
-        media_types::Upload::Video { expires_at } => {
-            match expiry::record_upload(quota_db, r2_key, owner_pubkey, data_len, expires_at).await
-            {
-                Ok(expiry::RecordOutcome::Recorded) => true,
-                Ok(expiry::RecordOutcome::Exists) => {
-                    refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
-                    return exists_error(env);
-                }
-                Err(_) => {
-                    refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
-                    let mut resp = json_error_with_reason(
-                        env,
-                        "storage temporarily unavailable, retry shortly",
-                        503,
-                        Some("quota_store_unavailable"),
-                    )?;
-                    resp.headers_mut().set("Retry-After", "2").ok();
-                    return Ok(resp);
-                }
-            }
-        }
-        _ => false,
+    let (video, expires_at) = match upload {
+        media_types::Upload::Video { expires_at } => (true, expires_at),
+        _ => (
+            false,
+            (js_sys::Date::now() / 1000.0) as u64 + expiry::PENDING_SECS,
+        ),
     };
+    match expiry::record_upload(quota_db, r2_key, owner_pubkey, data_len, expires_at).await {
+        Ok(expiry::RecordOutcome::Recorded) => {}
+        Ok(expiry::RecordOutcome::Exists) => {
+            refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
+            return exists_error(env);
+        }
+        Err(_) => {
+            refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
+            return storage_busy(env);
+        }
+    }
     // The canonical type (parameters dropped): what the gate matched.
     let stored_type = content_type
         .split(';')
@@ -2886,11 +2942,8 @@ async fn put_zone_attachment(
     } else {
         false
     };
-    match expiry::settle_after_put(put_result, video, absent) {
+    match expiry::settle_after_put(put_result, absent) {
         expiry::Settle::Keep => {}
-        expiry::Settle::RefundReservation => {
-            refund_reservation(quota_db, owner_pubkey, data_len, limit).await
-        }
         expiry::Settle::RefundAndForget => {
             expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
                 .await
@@ -2906,9 +2959,23 @@ async fn put_zone_attachment(
     // A DELETE (or sweep) that ran while the put was in flight removed the
     // row and refunded the bytes, then found no object to delete. The object
     // we just wrote would be unbilled and never swept: remove it. The refund
-    // already happened, so there is none here. If D1 cannot say, the row is
-    // taken to be there (the usual case) and the sweep stays the backstop.
-    if video && expiry::row_state(quota_db, r2_key).await == expiry::RowState::Gone {
+    // already happened, so there is none here. If D1 cannot say, a video's row
+    // is taken to be there (the usual case) and the sweep stays the backstop;
+    // an EPUB may still be pending, so it is removed and not reported stored.
+    let state = if video {
+        expiry::row_state(quota_db, r2_key).await
+    } else {
+        expiry::confirm_upload(quota_db, r2_key).await
+    };
+    if !video && state == expiry::RowState::Unknown {
+        if bucket.delete(r2_key).await.is_ok() {
+            expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
+                .await
+                .ok();
+        }
+        return storage_busy(env);
+    }
+    if state == expiry::RowState::Gone {
         if bucket.delete(r2_key).await.is_err() {
             console_error!("{{\"media_upload\":{{\"error\":\"orphan delete failed\"}}}}");
         }
@@ -3521,10 +3588,11 @@ async fn zone_media_gate(
             }
             return Ok(Ok(None));
         }
-        let name = match path {
-            zone_media::ZoneMediaPath::Object { name, .. } => *name,
-            _ => "",
+        let (zone, name) = match path {
+            zone_media::ZoneMediaPath::Object { zone, name } => (*zone, *name),
+            _ => ("", ""),
         };
+        let gate = env.var("ENCRYPTION_ENABLED").ok().map(|v| v.to_string());
         let enabled = env
             .var("ZONE_MEDIA_VIDEO_EPUB")
             .map(|v| !v.to_string().trim().eq_ignore_ascii_case("off"))
@@ -3536,6 +3604,11 @@ async fn zone_media_gate(
             body: body.unwrap_or_default(),
             arrival_secs,
             enabled,
+            encrypted_zone: zone_media::requires_encryption(
+                zones.as_deref(),
+                gate.as_deref(),
+                zone,
+            ),
         }) {
             Ok(upload) => upload,
             Err(refusal) => {

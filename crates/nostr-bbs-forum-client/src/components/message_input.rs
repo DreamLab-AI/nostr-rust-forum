@@ -22,6 +22,7 @@ use crate::utils::pod_client::{
     attachment_upload_url, read_file_head, upload_file_xhr, upload_image_with_thumbnail_signer,
     UploadError, UploadHandle,
 };
+use crate::utils::restricted_media::{discard_upload, MediaTarget};
 
 /// The line the composer shows under a staged video.
 const VIDEO_LIFETIME_NOTE: &str = "Videos are removed after 14 days";
@@ -72,7 +73,7 @@ pub(crate) fn choose_file<F>(files: Vec<(bool, F)>, has_text: bool) -> Incoming<
 /// The files a `DataTransfer` holds. `items()` is read first (Safari exposes a
 /// pasted image reliably only there), `files()` as the fallback. A dropped
 /// folder has no `File` behind it and is not listed.
-fn transfer_files(dt: &web_sys::DataTransfer) -> Vec<(bool, web_sys::File)> {
+pub(crate) fn transfer_files(dt: &web_sys::DataTransfer) -> Vec<(bool, web_sys::File)> {
     let tagged = |f: web_sys::File| (f.type_().starts_with("image/"), f);
     let items = dt.items();
     let from_items: Vec<_> = (0..items.length())
@@ -106,6 +107,24 @@ pub(crate) fn pasted_file(ev: &web_sys::ClipboardEvent) -> Incoming<web_sys::Fil
         .unwrap_or(false);
     choose_file(transfer_files(&dt), has_text)
 }
+
+/// Where a message goes: what the page shows and the media container of its
+/// zone. Taken when Send is pressed; an upload can outlast the page it began on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Destination {
+    page: String,
+    target: MediaTarget,
+}
+
+/// Whether a message begun for `started` may be sent now that its upload is
+/// done. `None`: the composer is gone.
+fn still_there(started: &Destination, now: Option<&Destination>) -> bool {
+    now == Some(started)
+}
+
+/// Shown when it may not.
+const MOVED_AWAY: &str = "The upload was cancelled because you opened another page. Nothing was \
+     posted; your text and file are still here.";
 
 /// Maximum message length in characters.
 const MAX_CHARS: usize = 4096;
@@ -245,6 +264,12 @@ pub(crate) fn MessageInput(
     /// refused on one with zones (never silently public).
     #[prop(optional, into)]
     media_target: Option<Signal<crate::utils::restricted_media::MediaTarget>>,
+    /// The topic or section a message goes to, as the page's route names it.
+    /// The router keeps a page mounted when only its parameters change, so an
+    /// upload can outlive the topic it was started in: it is cancelled when
+    /// this changes, and its message is never sent anywhere else.
+    #[prop(optional, into)]
+    destination: Option<Signal<String>>,
     /// Optional initial textarea content. Used by the edit flow to pre-fill the
     /// composer with the post being edited. Existing call sites omit it and the
     /// composer opens empty (then restores any saved draft).
@@ -291,6 +316,30 @@ pub(crate) fn MessageInput(
             h.take().abort();
         }
     });
+    // Where a message sent now would go.
+    let here = move || -> Option<Destination> {
+        Some(Destination {
+            page: match destination {
+                Some(d) => d.try_get_untracked()?,
+                None => String::new(),
+            },
+            target: match media_target {
+                Some(t) => t.try_get_untracked()?,
+                None => crate::stores::zones::media_target_for_section(None),
+            },
+        })
+    };
+    if let Some(destination) = destination {
+        Effect::new(move |before: Option<String>| {
+            let now = destination.get();
+            if before.is_some_and(|b| b != now) {
+                if let Some(h) = upload_handle.try_get_value().flatten() {
+                    h.abort();
+                }
+            }
+            now
+        });
+    }
     // What may be attached here: everything in a plain zone, pictures only in
     // an end-to-end encrypted zone and outside zones (see `Place`).
     let place = Memo::new(move |_| {
@@ -711,9 +760,10 @@ pub(crate) fn MessageInput(
                         return;
                     }
                 };
-                let target = media_target
-                    .map(|t| t.get_untracked())
-                    .unwrap_or_else(|| crate::stores::zones::media_target_for_section(None));
+                let Some(started) = here() else {
+                    return;
+                };
+                let target = started.target.clone();
                 if target.container_path().is_none() {
                     upload_error.set(Some(
                         "This section is not in a zone, so images cannot be attached here".into(),
@@ -733,7 +783,7 @@ pub(crate) fn MessageInput(
                         &url,
                         kind.canonical_type(),
                         kind,
-                        signer,
+                        signer.clone(),
                         move |loaded, total| {
                             if total > 0.0 {
                                 progress.try_set((loaded / total).clamp(0.0, 1.0));
@@ -751,13 +801,22 @@ pub(crate) fn MessageInput(
                         upload_handle.try_set_value(None);
                         uploading.try_set(false);
                         progress.try_set(0.0);
+                        let stayed = still_there(&started, here().as_ref());
                         match result {
+                            Ok(url) if !stayed => {
+                                upload_error.try_set(Some(MOVED_AWAY.into()));
+                                discard_upload(&url, signer.as_ref()).await;
+                            }
                             Ok(url) => {
                                 attachment.try_set(None);
                                 finalize_send.run(with_link(&content.get_untracked(), &url));
                             }
                             // Cancel keeps the draft and the staged file.
-                            Err(UploadError::Cancelled) => {}
+                            Err(UploadError::Cancelled) => {
+                                if !stayed {
+                                    upload_error.try_set(Some(MOVED_AWAY.into()));
+                                }
+                            }
                             Err(UploadError::Failed(m)) => {
                                 upload_error.try_set(Some(m));
                             }
@@ -792,6 +851,14 @@ pub(crate) fn MessageInput(
                     )
                     .await
                     {
+                        Ok((image_url, thumb_url)) if !still_there(&started, here().as_ref()) => {
+                            uploading.try_set(false);
+                            upload_error.try_set(Some(MOVED_AWAY.into()));
+                            // Only zone objects can be removed; both calls do
+                            // nothing for a public one.
+                            discard_upload(&image_url, signer.as_ref()).await;
+                            discard_upload(&thumb_url, signer.as_ref()).await;
+                        }
                         Ok((image_url, _thumb_url)) => {
                             uploading.set(false);
                             attachment.set(None);
@@ -1434,6 +1501,40 @@ pub(crate) fn is_send_shortcut(key: &str, ctrl: bool, meta: bool, composing: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_is_posted_only_where_it_was_started() {
+        let at = |page: &str, zone: &str| Destination {
+            page: page.into(),
+            target: MediaTarget::Zone(zone.into()),
+        };
+        let started = at("lobby/chat/topic-a", "lobby");
+        assert!(still_there(&started, Some(&started.clone())));
+        for moved in [
+            at("lobby/chat/topic-b", "lobby"),
+            at("family/chat/topic-a", "family"),
+            // The same page, but its board moved to another zone meanwhile.
+            at("lobby/chat/topic-a", "family"),
+        ] {
+            assert!(!still_there(&started, Some(&moved)), "{moved:?}");
+        }
+        assert!(!still_there(&started, None));
+    }
+
+    /// Every composer on a page the router can reuse names its destination.
+    #[test]
+    fn the_page_composers_name_their_destination() {
+        for (page, src) in [
+            ("thread", include_str!("../pages/thread.rs")),
+            ("section", include_str!("../pages/section.rs")),
+            ("channel", include_str!("../pages/channel.rs")),
+        ] {
+            let composers = src.matches("<MessageInput").count();
+            let edits = src.matches("is_editing=true").count();
+            let pinned = src.matches("destination=").count();
+            assert_eq!(pinned, composers - edits, "{page}");
+        }
+    }
 
     #[test]
     fn plain_enter_inserts_a_new_line() {

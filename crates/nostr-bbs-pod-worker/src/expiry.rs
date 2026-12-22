@@ -1,7 +1,15 @@
-//! Automatic removal of zone videos 14 days after upload.
+//! The record of every zone video and EPUB: what it is billed at, and when it
+//! is removed.
 //!
-//! Each video upload writes a `media_expiry` row (in `REPLAY_DB`, beside
-//! `quota_usage`) BEFORE the R2 object, so a video never exists without a row.
+//! A video is removed 14 days after upload. An EPUB is kept, but its row starts
+//! out due within the hour ([`PENDING_SECS`]) and is made permanent
+//! ([`confirm_upload`]) only once the object is stored: an upload that does not
+//! complete, for whatever reason, is swept and its bytes returned without the
+//! client's help. Both are deleted through their row, so the bytes come back
+//! once however many DELETEs arrive together.
+//!
+//! Each upload writes a `media_expiry` row (in `REPLAY_DB`, beside
+//! `quota_usage`) BEFORE the R2 object, so an object never exists without a row.
 //! The hourly cron ([`sweep`]) deletes due objects and returns their bytes to
 //! the owner's quota. The refund is one D1 batch that updates `quota_usage`
 //! only while the row exists and then deletes the row, so however a sweep, a
@@ -34,6 +42,17 @@ pub const DDL_MEDIA_EXPIRY_INDEX: &str =
 pub const SQL_INSERT: &str = "INSERT INTO media_expiry \
      (r2_key, owner, bytes, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5) \
      ON CONFLICT(r2_key) DO NOTHING";
+
+/// How long an EPUB upload may stay unconfirmed: one hour. The body has been
+/// received before the row is written, so only the R2 put is waited for.
+pub const PENDING_SECS: u64 = 3600;
+
+/// `expires_at` of a file that is kept: the end of the year 9999.
+pub const NEVER: u64 = 253_402_300_799;
+
+/// Move a stored object's removal time. Binds: key, expires_at. Changes no row
+/// when a DELETE or a sweep has taken it.
+pub const SQL_CONFIRM: &str = "UPDATE media_expiry SET expires_at = ?2 WHERE r2_key = ?1";
 
 /// Refund half of the refund batch: return `?2` bytes to `?1` only while the
 /// row `?4` still exists. Binds: owner, bytes, now, key.
@@ -86,31 +105,24 @@ pub enum PutResult {
     Errored,
 }
 
-/// What to do with the reservation (and, for a video, the row) after a put.
+/// What to do with the reservation and the row after a put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settle {
     /// Leave both: the upload stands, or the outcome is unknown and the sweep
     /// is the backstop.
     Keep,
-    /// Return the reservation (an EPUB: no row exists).
-    RefundReservation,
-    /// Return the reservation and drop the row in one batch (a video).
+    /// Return the reservation and drop the row in one batch.
     RefundAndForget,
 }
 
 /// The post-put decision. `object_absent` is a head that verifiably found no
 /// object; it is consulted only for [`PutResult::Errored`], where a refund
 /// without it could leave a stored object unbilled.
-pub fn settle_after_put(put: PutResult, video: bool, object_absent: bool) -> Settle {
-    let refund = if video {
-        Settle::RefundAndForget
-    } else {
-        Settle::RefundReservation
-    };
+pub fn settle_after_put(put: PutResult, object_absent: bool) -> Settle {
     match put {
         PutResult::Written => Settle::Keep,
-        PutResult::Refused => refund,
-        PutResult::Errored if object_absent => refund,
+        PutResult::Refused => Settle::RefundAndForget,
+        PutResult::Errored if object_absent => Settle::RefundAndForget,
         PutResult::Errored => Settle::Keep,
     }
 }
@@ -147,6 +159,11 @@ pub fn insert_args(key: &str, owner: &str, bytes: u64, now: u64, expires_at: u64
         Arg::Int(now as i64),
         Arg::Int(expires_at as i64),
     ]
+}
+
+/// Arguments for [`SQL_CONFIRM`].
+pub fn confirm_args(key: &str) -> [Arg; 2] {
+    [Arg::Text(key.into()), Arg::Int(NEVER as i64)]
 }
 
 /// Arguments for [`SQL_REFUND_IF_ROW`].
@@ -230,7 +247,7 @@ pub enum RecordOutcome {
     Exists,
 }
 
-/// Write the row for a video about to be stored.
+/// Write the row for an object about to be stored.
 pub async fn record_upload(
     db: &D1Database,
     key: &str,
@@ -261,7 +278,7 @@ pub async fn row_for_key(db: &D1Database, key: &str) -> Result<Option<ExpiryRow>
         .await
 }
 
-/// Whether a video's row is still there once its object has been written.
+/// Whether an object's row is still there once the object has been written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowState {
     /// The row exists: the upload stands.
@@ -279,6 +296,35 @@ pub async fn row_state(db: &D1Database, key: &str) -> RowState {
         Ok(None) => RowState::Gone,
         Err(_) => RowState::Unknown,
     }
+}
+
+/// Keep a stored EPUB for good. [`RowState::Present`]: confirmed.
+/// [`RowState::Gone`]: a DELETE or a sweep took the row and refunded it.
+/// [`RowState::Unknown`]: it may still be pending, so the upload must not be
+/// reported as stored.
+pub async fn confirm_upload(db: &D1Database, key: &str) -> RowState {
+    let run = async {
+        let result = db
+            .prepare(SQL_CONFIRM)
+            .bind(&to_js(&confirm_args(key)))?
+            .run()
+            .await?;
+        Ok::<_, Error>(result.meta()?.and_then(|m| m.changes.or(m.rows_written)))
+    };
+    match run.await {
+        Ok(Some(0)) => RowState::Gone,
+        Ok(Some(_)) => RowState::Present,
+        Ok(None) | Err(_) => RowState::Unknown,
+    }
+}
+
+/// Drop the row for `key` without a refund.
+pub async fn forget(db: &D1Database, key: &str) -> Result<()> {
+    db.prepare(SQL_DELETE_ROW)
+        .bind(&to_js(&key_args(key)))?
+        .run()
+        .await?;
+    Ok(())
 }
 
 /// Delete every row of `owner`'s pod (deprovision; the objects and their
@@ -597,25 +643,86 @@ mod tests {
     }
 
     #[test]
-    fn settle_after_put_covers_every_outcome_for_video_and_epub() {
+    fn settle_after_put_covers_every_outcome() {
         use {PutResult::*, Settle::*};
-        for (put, video, absent, want) in [
-            (Written, true, false, Keep),
-            (Written, false, false, Keep),
-            (Refused, true, false, RefundAndForget),
-            (Refused, false, false, RefundReservation),
-            (Errored, true, true, RefundAndForget),
-            (Errored, false, true, RefundReservation),
-            // F5: an unverified error must not refund an EPUB that may exist.
-            (Errored, false, false, Keep),
-            (Errored, true, false, Keep),
+        for (put, absent, want) in [
+            (Written, false, Keep),
+            (Refused, false, RefundAndForget),
+            (Errored, true, RefundAndForget),
+            // F5: an unverified error must not refund a file that may exist.
+            (Errored, false, Keep),
         ] {
-            assert_eq!(
-                settle_after_put(put, video, absent),
-                want,
-                "{put:?} {video} {absent}"
-            );
+            assert_eq!(settle_after_put(put, absent), want, "{put:?} {absent}");
         }
+    }
+
+    fn confirm(db: &Connection, key: &str) -> usize {
+        db.execute(SQL_CONFIRM, params_from_iter(sql(&confirm_args(key))))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_epub_upload_that_never_completes_is_swept_and_refunded() {
+        const BOOK: &str = "pods/aaaa/media/zones/zone1/1800000000000-0a1b-book.epub";
+        let mut db = db();
+        // The worker stopped between the reservation and the end of the put,
+        // and the client is gone.
+        upload(&db, BOOK, 20 << 20, 1_000 + PENDING_SECS);
+        assert_eq!(sweep_once(&mut db, 1_000 + PENDING_SECS - 1), 0);
+        assert_eq!(sweep_once(&mut db, 1_000 + PENDING_SECS), 1);
+        assert_eq!(used(&db), 0);
+        // One that completes is kept for good.
+        upload(&db, BOOK, 500, 1_000 + PENDING_SECS);
+        assert_eq!(confirm(&db, BOOK), 1);
+        assert_eq!(sweep_once(&mut db, 4_000_000_000), 0);
+        assert_eq!(used(&db), 500);
+    }
+
+    #[test]
+    fn a_delete_during_an_epub_upload_leaves_nothing_to_confirm() {
+        let mut db = db();
+        upload(&db, KEY, 1000, PENDING_SECS);
+        refund(&mut db, OWNER, 1000, KEY);
+        assert_eq!(confirm(&db, KEY), 0, "so the upload removes its object");
+        assert_eq!(used(&db), 0);
+    }
+
+    #[test]
+    fn simultaneous_deletes_of_an_epub_refund_it_once() {
+        let mut db = db();
+        upload(&db, "other", 700, NEVER);
+        upload(&db, KEY, 1000, PENDING_SECS);
+        confirm(&db, KEY);
+        // Both requests read the row, then both run the refund batch.
+        refund(&mut db, OWNER, 1000, KEY);
+        refund(&mut db, OWNER, 1000, KEY);
+        assert_eq!(used(&db), 700);
+    }
+
+    #[test]
+    fn simultaneous_deletes_of_an_epub_from_before_rows_refund_it_once() {
+        // Such a file has no row: each DELETE first claims one.
+        let claim = |db: &Connection| {
+            db.execute(
+                SQL_INSERT,
+                params_from_iter(sql(&insert_args(KEY, OWNER, 1000, 9, 9))),
+            )
+            .unwrap()
+        };
+        let mut db = db();
+        db.execute("UPDATE quota_usage SET used_bytes = 1700", [])
+            .unwrap();
+        assert_eq!(claim(&db), 1);
+        assert_eq!(claim(&db), 0, "the second shares the first's row");
+        refund(&mut db, OWNER, 1000, KEY);
+        refund(&mut db, OWNER, 1000, KEY);
+        assert_eq!(used(&db), 700);
+        // One that claims after the first has finished finds the object gone
+        // and drops its claim without a refund.
+        assert_eq!(claim(&db), 1);
+        db.execute(SQL_DELETE_ROW, params_from_iter(sql(&key_args(KEY))))
+            .unwrap();
+        assert_eq!((used(&db), row_count(&db)), (700, 0));
     }
 
     #[test]

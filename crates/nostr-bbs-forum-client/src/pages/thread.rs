@@ -2025,6 +2025,9 @@ pub fn ThreadPage() -> impl IntoView {
                         on_send_with_mentions=send_callback
                         enable_image_upload=true
                         media_target=thread_media_target
+                        destination=Signal::derive(move || {
+                            format!("{}/{}/{}", category_slug(), section_param(), topic_param())
+                        })
                         restore_failed=restore_failed
                     />
                 </div>

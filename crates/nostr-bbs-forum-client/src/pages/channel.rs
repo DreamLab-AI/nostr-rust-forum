@@ -1306,6 +1306,7 @@ pub fn ChannelPage() -> impl IntoView {
                             on_send_with_mentions=send_callback
                             enable_image_upload=true
                             media_target=channel_media_target
+                            destination=Signal::derive(channel_id)
                             channel_id=channel_id()
                             restore_failed=restore_failed
                         />

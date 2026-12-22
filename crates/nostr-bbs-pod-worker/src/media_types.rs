@@ -74,6 +74,9 @@ pub enum Refusal {
     /// Name off-grammar, or a video's time too far from now: 400
     /// `bad_object_name`.
     BadObjectName,
+    /// A file the server could read, for an end-to-end encrypted zone: 415
+    /// `encryption_required`.
+    EncryptionRequired,
     /// No `Content-Length` on a zone object write: 411 `length_required`.
     LengthRequired,
 }
@@ -82,7 +85,10 @@ impl Refusal {
     /// HTTP status.
     pub fn status(self) -> u16 {
         match self {
-            Refusal::Disabled | Refusal::UnsupportedType | Refusal::ContentMismatch => 415,
+            Refusal::Disabled
+            | Refusal::UnsupportedType
+            | Refusal::ContentMismatch
+            | Refusal::EncryptionRequired => 415,
             Refusal::TooLarge => 413,
             Refusal::BadObjectName => 400,
             Refusal::LengthRequired => 411,
@@ -98,6 +104,7 @@ impl Refusal {
             Refusal::ContentMismatch => "content_mismatch",
             Refusal::BadObjectName => "bad_object_name",
             Refusal::LengthRequired => "length_required",
+            Refusal::EncryptionRequired => "encryption_required",
         }
     }
 
@@ -112,6 +119,9 @@ impl Refusal {
             Refusal::TooLarge => "Videos can be up to 40 MB; EPUB files up to 20 MB",
             Refusal::ContentMismatch => "File contents do not match its type",
             Refusal::BadObjectName => "Object name is not a valid attachment name",
+            Refusal::EncryptionRequired => {
+                "This zone is end-to-end encrypted, and the file would be stored unencrypted"
+            }
             Refusal::LengthRequired => "A Content-Length header is required for zone uploads",
         }
     }
@@ -146,6 +156,9 @@ pub struct UploadCheck<'a> {
     pub arrival_secs: u64,
     /// `ZONE_MEDIA_VIDEO_EPUB` is not `"off"`.
     pub enabled: bool,
+    /// Whether the zone is end-to-end encrypted
+    /// (`zone_media::requires_encryption`).
+    pub encrypted_zone: bool,
 }
 
 /// Decide from the headers alone, before the body is read, whether a zone
@@ -180,6 +193,9 @@ pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
     }
     if !c.enabled {
         return Err(Refusal::Disabled);
+    }
+    if c.encrypted_zone {
+        return Err(Refusal::EncryptionRequired);
     }
     let kind = match by_name {
         Some(k) if media_type(c.content_type) == k.canonical_type() => k,
@@ -272,6 +288,7 @@ mod tests {
             body,
             arrival_secs: NOW,
             enabled: true,
+            encrypted_zone: false,
         })
     }
 
@@ -307,6 +324,29 @@ mod tests {
             check(BOOK, "application/epub+zip", &epub(28)),
             Ok(Upload::Epub)
         );
+    }
+
+    #[test]
+    fn an_encrypted_zone_takes_no_video_or_epub() {
+        let put = |name: &str, content_type: &str, body: &[u8]| {
+            check_zone_upload(&UploadCheck {
+                name,
+                content_type,
+                declared_len: Some(body.len() as u64),
+                body,
+                arrival_secs: NOW,
+                enabled: true,
+                encrypted_zone: true,
+            })
+        };
+        let refused = Err(Refusal::EncryptionRequired);
+        assert_eq!(put(VIDEO, "video/mp4", &mp4()), refused);
+        assert_eq!(put(BOOK, "application/epub+zip", &epub(0)), refused);
+        // Named or typed to look like something else.
+        assert_eq!(put("a.png", "video/mp4", &mp4()), refused);
+        assert_eq!(put(VIDEO, "image/png", &mp4()), refused);
+        // Pictures are taken there as before.
+        assert_eq!(put("a.png", "image/png", b"x"), Ok(Upload::Image));
     }
 
     #[test]
@@ -355,6 +395,7 @@ mod tests {
             body: &mp4(),
             arrival_secs: NOW,
             enabled: true,
+            encrypted_zone: false,
         });
         assert_eq!(lying, Err(Refusal::TooLarge));
         let mut book = epub(0);
@@ -484,6 +525,7 @@ mod tests {
                 body,
                 arrival_secs: NOW,
                 enabled: false,
+                encrypted_zone: false,
             })
         };
         assert_eq!(off(VIDEO, "video/mp4", &mp4()), Err(Refusal::Disabled));
