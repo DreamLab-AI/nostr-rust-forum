@@ -146,6 +146,35 @@ fn route(place: Place, kind: Option<AttachmentKind>) -> Result<Route, Attachment
     }
 }
 
+/// What an upload needs, whichever way it goes: the file, how it was staged, the
+/// member's key and signer, where the composer was, and the target there with
+/// its container.
+type Sending = (
+    web_sys::File,
+    ImageAttachment,
+    String,
+    std::rc::Rc<dyn nostr_bbs_core::signer::Signer>,
+    Destination,
+    MediaTarget,
+    String,
+);
+
+/// Send `it` the way `route` says: the only place where the ways part, so that
+/// the choice cannot be passed over.
+fn send_by<T>(
+    route: Route,
+    it: T,
+    encrypted: impl FnOnce(T),
+    file: impl FnOnce(T, AttachmentKind),
+    picture: impl FnOnce(T),
+) {
+    match route {
+        Route::Encrypted => encrypted(it),
+        Route::File(kind) => file(it, kind),
+        Route::Picture => picture(it),
+    }
+}
+
 /// What a finished upload leaves the composer to do.
 #[derive(Debug, PartialEq, Eq)]
 enum Finished {
@@ -866,7 +895,6 @@ pub(crate) fn MessageInput(
                 upload_error.set(None);
                 uploading.set(true);
                 // Where a video, an EPUB or any encrypted upload ends.
-                let uploader = signer.clone();
                 let done = move |finished: Finished| {
                     // A composer that unmounted meanwhile has aborted the
                     // request; nothing below may touch it.
@@ -882,7 +910,8 @@ pub(crate) fn MessageInput(
                         progress.try_set((loaded / total).clamp(0.0, 1.0));
                     }
                 };
-                if route == Route::Encrypted {
+                let encrypted = move |(file, a, pk, signer, started, _, container): Sending| {
+                    let uploader = signer.clone();
                     progress.set(0.0);
                     spawn_local(async move {
                         let upload = async {
@@ -916,9 +945,9 @@ pub(crate) fn MessageInput(
                             async |url: &str| discard_upload(url, uploader.as_ref()).await;
                         done(finish_upload(started.clone(), upload, going_to, discard).await);
                     });
-                    return;
-                }
-                if let Route::File(kind) = route {
+                };
+                let plain = move |(file, a, pk, signer, started, _, container): Sending, kind| {
+                    let uploader = signer.clone();
                     // Video or EPUB: PUT the File as it is, with progress. The
                     // name is stamped now, so a retry after a cancel or a
                     // failure never reuses a name the first try may have made.
@@ -932,35 +961,38 @@ pub(crate) fn MessageInput(
                         let upload = async { upload.await.map(|url| vec![url]) };
                         done(finish_upload(started, upload, going_to, discard).await);
                     });
-                    return;
-                }
-                spawn_local(async move {
-                    let upload = async {
-                        let failed = |what: &str, e: String| {
-                            UploadError::Failed(format!("{what} failed: {e}"))
+                };
+                let picture = move |(file, _, pk, signer, started, target, _): Sending| {
+                    spawn_local(async move {
+                        let upload = async {
+                            let failed = |what: &str, e: String| {
+                                UploadError::Failed(format!("{what} failed: {e}"))
+                            };
+                            let compressed = compress_image_default(&file)
+                                .await
+                                .map_err(|e| failed("Compression", e))?;
+                            let thumbnail = generate_thumbnail(&file)
+                                .await
+                                .map_err(|e| failed("Thumbnail", e))?;
+                            let (image_url, thumb_url) = upload_image_with_thumbnail_signer(
+                                &compressed,
+                                &thumbnail,
+                                &file.name(),
+                                &pk,
+                                signer.as_ref(),
+                                &target,
+                            )
+                            .await
+                            .map_err(|e| failed("Upload", e))?;
+                            Ok(vec![image_url, thumb_url])
                         };
-                        let compressed = compress_image_default(&file)
-                            .await
-                            .map_err(|e| failed("Compression", e))?;
-                        let thumbnail = generate_thumbnail(&file)
-                            .await
-                            .map_err(|e| failed("Thumbnail", e))?;
-                        let (image_url, thumb_url) = upload_image_with_thumbnail_signer(
-                            &compressed,
-                            &thumbnail,
-                            &file.name(),
-                            &pk,
-                            signer.as_ref(),
-                            &target,
-                        )
-                        .await
-                        .map_err(|e| failed("Upload", e))?;
-                        Ok(vec![image_url, thumb_url])
-                    };
-                    // Only zone objects can be removed; a public one stays.
-                    let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
-                    settle(finish_upload(started, upload, going_to, discard).await);
-                });
+                        // Only zone objects can be removed; a public one stays.
+                        let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
+                        settle(finish_upload(started, upload, going_to, discard).await);
+                    });
+                };
+                let it = (file, a, pk, signer, started, target, container);
+                send_by(route, it, encrypted, plain, picture);
                 return;
             }
         }
@@ -1650,6 +1682,27 @@ mod tests {
             route(Place::PicturesOnly, book),
             Err(AttachmentRefusal::NotHere)
         );
+    }
+
+    #[test]
+    fn an_attachment_goes_the_way_that_was_chosen() {
+        let went = |place, kind| {
+            let way = std::cell::Cell::new("");
+            let route = route(place, kind).unwrap();
+            send_by(
+                route,
+                "a.epub",
+                |_| way.set("encrypted"),
+                |_, _| way.set("as it is"),
+                |_| way.set("picture"),
+            );
+            way.get()
+        };
+        let book = Some(AttachmentKind::Epub);
+        assert_eq!(went(Place::EncryptedZone, book), "encrypted");
+        assert_eq!(went(Place::EncryptedZone, None), "encrypted");
+        assert_eq!(went(Place::Zone, book), "as it is");
+        assert_eq!(went(Place::Zone, None), "picture");
     }
 
     #[test]
