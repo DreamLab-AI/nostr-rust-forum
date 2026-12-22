@@ -2576,7 +2576,10 @@ mod tests {
         let sign = |versions: &[KanbanCard], request: &NostrEvent| {
             card_to_approve(&board, versions.to_vec(), request)
         };
-        assert_eq!(sign(&[asked.clone()], &request), Ok(asked.clone()));
+        assert_eq!(
+            sign(std::slice::from_ref(&asked), &request),
+            Ok(asked.clone())
+        );
 
         // The newest version in the board's zone is what is shown.
         let mut edited = asked.clone();
@@ -2600,14 +2603,14 @@ mod tests {
         }
         let other_card = gate_request(R, BOARD_COORD, "card2", "done", true);
         assert_eq!(
-            sign(&[asked.clone()], &other_card),
+            sign(std::slice::from_ref(&asked), &other_card),
             Err(ApproveRefusal::CardNotShown)
         );
 
         let mut unnamed = request.clone();
         unnamed.tags.retain(|t| t[0] != CARD_TEXT_TAG);
         assert_eq!(
-            sign(&[asked.clone()], &unnamed),
+            sign(std::slice::from_ref(&asked), &unnamed),
             Err(ApproveRefusal::TextNotNamed)
         );
         for other in [
@@ -2615,7 +2618,7 @@ mod tests {
             gate_request(R, BOARD_COORD, "card1", "done", false),
         ] {
             assert_eq!(
-                sign(&[asked.clone()], &other),
+                sign(std::slice::from_ref(&asked), &other),
                 Err(ApproveRefusal::NotForThisBoard)
             );
         }
