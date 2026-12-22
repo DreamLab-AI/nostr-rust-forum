@@ -3,8 +3,8 @@
 //! BBS client (which READS them for the one-shot boot). See ADR-109 and
 //! `docs/prd/prd-zone-bound-bbs-pwa.md`.
 //!
-//! Everything here is portable pure Rust (no web-sys) so it compiles for the
-//! workers too and both clients reference ONE source of truth — the storage
+//! Everything here is portable pure Rust (no web-sys), and both clients
+//! reference ONE source of truth in this private crate — the storage
 //! key names and crypto parameters below are load-bearing: if the writer and
 //! reader ever disagreed, the installed app would silently boot signed-out.
 //!

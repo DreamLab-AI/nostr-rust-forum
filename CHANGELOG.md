@@ -10,8 +10,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 ## [1.0.0-beta.24] — 2026-12-21
 
 Published to crates.io: `nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`, in lockstep.
-Core and config changed since `1.0.0-beta.23`. Mesh has no source change, and rate-limit gains only a README; both move
-because a consumer pins the four at one version. `nostr-bbs-ascii` (1.0.0-beta.12) is unchanged and
+Core and config changed since `1.0.0-beta.23`. Mesh corrects its description, README and rustdoc, and rate-limit gains a
+README; neither has a code change, and both move because a consumer pins the four at one version. `nostr-bbs-ascii` (1.0.0-beta.12) is unchanged and
 `nostr-bbs-setup-skill` (1.0.0-beta.10) differs from its published source by one lint attribute, so neither is
 re-released. The workers and the forum and BBS clients are not published; deployments build them from source. Core's own
 changes are itemised in `crates/nostr-bbs-core/CHANGELOG.md`.
@@ -19,24 +19,29 @@ changes are itemised in `crates/nostr-bbs-core/CHANGELOG.md`.
 **Breaking changes for library users.** Pre-release semver allows them, and a `^1.0.0-beta.23` requirement admits this
 release, so read these first:
 
-1. **`nostr_bbs_core::sealed` is removed** (`OriginalSealer`, `SealedRef`, `SealError`, `seal_original`, `open_sealed`,
+1. **`nostr_bbs_core::boot_profile` is removed**, with its re-exports at the crate root (`BootProfile`,
+   `WrappedKeyEnvelope`, `is_pwa_boot`, `parse_boot_profile`, `resolve_pinned_zone_index`, and the `AES_*`, `BAKED_*`,
+   `BOOTPROFILE_*` and `PWA_QUERY_*` constants). It describes how the installed BBS app stores its wrapped key, which is
+   a project-specific construction and not a reusable format. It now lives in the private workspace crate
+   `nostr-bbs-client-core`; stored bytes and behaviour are unchanged.
+2. **`nostr_bbs_core::sealed` is removed** (`OriginalSealer`, `SealedRef`, `SealError`, `seal_original`, `open_sealed`,
    `open_sealed_with_conversation_key`, `parse_sealed`, `channel_of`, `reply_root_of`, `is_topic_root`,
    `has_sealed_tag`, `SEALED_TAG`, `SEALED_VERSION`, `TOPIC_MARKER`, and the re-exports at the crate root). The
    sealed-original envelope (ADR-2017) is a project-specific construction and now lives in the private workspace crate
    `nostr-bbs-sealed-original` (`publish = false`). Its wire format and behaviour are unchanged. There is no published
    replacement.
-2. **`nostr_bbs_core::KanbanError` is `#[non_exhaustive]`** and gains `RequestWithoutCase` and
+3. **`nostr_bbs_core::KanbanError` is `#[non_exhaustive]`** and gains `RequestWithoutCase` and
    `RequestOutsideKanbanNamespace`. A `match` on it needs a `_ =>` arm; later variants will then not break callers.
-3. **`nostr_bbs_core::create_card_approval_response_signer` refuses requests it used to accept**: a request with no `d`,
+4. **`nostr_bbs_core::create_card_approval_response_signer` refuses requests it used to accept**: a request with no `d`,
    or one that is not a kanban approval request with a `d` of the form `kanban-approval:<id>`. The decision it builds
    carries the request's `d` instead of a random one. Raise an older request again.
-4. **`nostr_bbs_config::Stratum::validate` is stricter.** `[[stratum.mesh_nodes]]` entries that share an alias (after
+5. **`nostr_bbs_config::Stratum::validate` is stricter.** `[[stratum.mesh_nodes]]` entries that share an alias (after
    trimming and lowercasing) or an origin without being identical, or that name another DID at the storage origin, are
    refused with the new `StratumError::MeshConflict` (the numeric `as` value of the variants after it moves up by one).
    The private storage pair alone no longer offers an interactive
    session: list the node in `[[stratum.mesh_nodes]]` to keep it (see the migration section of
    `crates/nostr-bbs-config/README.md`).
-5. **Gift-wrap plaintext bytes change.** The sealed rumor is serialised in one fixed key order. The rumor id does not
+6. **Gift-wrap plaintext bytes change.** The sealed rumor is serialised in one fixed key order. The rumor id does not
    change, and readers of earlier wraps are unaffected.
 
 **Changes a deployment will notice** when it rebuilds from this commit:

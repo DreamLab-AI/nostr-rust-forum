@@ -12,6 +12,7 @@ Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-
 
 **Breaking changes:**
 
+- the `boot_profile` module is removed;
 - the `sealed` module is removed;
 - `KanbanError` gains `RequestWithoutCase` and `RequestOutsideKanbanNamespace` and is now `#[non_exhaustive]`, so a
   `match` on it needs a wildcard arm;
@@ -20,6 +21,11 @@ Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-
 
 ### Removed
 
+- **Breaking: the installed-app boot profile and wrapped-key record are no longer part of this crate's public API.** The
+  `boot_profile` module and its root re-exports (`BootProfile`, `WrappedKeyEnvelope`, `is_pwa_boot`,
+  `parse_boot_profile`, `resolve_pinned_zone_index`, `AES_*`, `BAKED_*`, `BOOTPROFILE_*`, `PWA_QUERY_*`) moved unchanged
+  to the private workspace crate `nostr-bbs-client-core`. They are a project-specific construction, not a reusable
+  format. Stored bytes and behaviour are unchanged.
 - **Breaking: the sealed-original envelope is no longer part of this crate's public API** (owner ruling
   2026-12-20). The `sealed` module and its root re-exports (`channel_of`, `has_sealed_tag`, `open_sealed`,
   `parse_sealed`, `seal_original`, `SealError`, `SealedRef`, `SEALED_TAG`, `SEALED_VERSION`) moved unchanged to the
@@ -35,7 +41,7 @@ Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-
   `serde_json`'s `preserve_order` feature was unified into the build. The rumor id (NIP-01 array-form hash) is
   unchanged; the plaintext bytes, and so the seal ciphertext, differ from builds that put `id` first.
 - **Wire bytes: a kanban approval decision (kind 31403) carries its request's `d`** instead of a random one, the
-  binding the governance contract's 31403 uses (KF-37), so it joins the request's case. `create_card_approval_response_signer`
+  binding the governance contract's 31403 uses, so it joins the request's case. `create_card_approval_response_signer`
   refuses a request with no `d` with the new `KanbanError::RequestWithoutCase` (a new variant of a public enum).
 - **Breaking: `KanbanError` is `#[non_exhaustive]`** and gains `RequestWithoutCase` and
   `RequestOutsideKanbanNamespace`. A `match` on it outside this crate needs a wildcard arm (one breaking change,
@@ -62,7 +68,7 @@ Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-
   `is_case_prefix_char`, `CasePrefixError`, `CASE_PREFIX_MAX_LEN`, `CASE_ID_OUTSIDE_AGENT_NAMESPACE`,
   `AGENT_CASE_PREFIX_UNASSIGNED`: the per-agent case-id namespace rule (additive).
 - `governance::GOVERNANCE_EVENT_PROTECTED`, `PROJECTED_GOVERNANCE_KINDS`, `deletion_governance_addresses`: the relay's
-  kind-5 refusal for projected governance envelopes (KF-44; additive).
+  kind-5 refusal for projected governance envelopes (additive).
 - `kanban::create_card_approval_response_with_reasoning_signer` (re-exported at the crate root): a kanban 31403 that
   carries the admin's rationale as `reasoning`, for a case the relay will gate under FR2.2. The existing
   `create_card_approval_response_signer` delegates to it with no rationale; its output is byte-identical.
