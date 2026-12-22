@@ -352,3 +352,17 @@ In source and tested; not deployed, and the fold has not been run. No header fie
 - **Folding can restore a removed member.** A removal deletes the lower-case row; an upper-case row left behind becomes a
   membership when folded. The fold now changes a member row only when an operator has recorded a review of that row in
   `admin_log`, so skipping the preview changes no membership.
+
+## Second status note, 2026-12-22: reviews bind to the row, and bans are reviewed too
+
+In source and tested; not deployed, and the fold has not been run. No header field changes.
+
+- **Every membership, ban and unban the fold would change is printed first** by a read-only plan, and is changed only when
+  an operator has recorded a review of it with a reason. An unban filed later in upper case can no longer lift a ban
+  unseen.
+- **A review holds the whole row as it was read.** If the row changes afterwards the review no longer applies, and the row
+  is left. A review is used once. The note above said that a review names the key; that is no longer so.
+- **Each change is recorded,** in `admin_log` on the relay and in `pubkey_case_log`, a table the operator creates, on the
+  auth database. Steps: `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **Verification.** `verify_event_strict` refuses an event whose key or signature is not lower-case hex, so a relay login
+  can no longer use a second spelling of a key.

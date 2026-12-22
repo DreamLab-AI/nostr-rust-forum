@@ -7,6 +7,30 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The relay refuses a verb opposite to the proposal (ADR-2013, KF-74), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
+  Behaviour change, governance contract amendment 1.1: a `promote` of a demotion proposal, or a `demote` of any other,
+  first-order or superseding, answers `blocked: decision_level_mismatch` and is not stored. It used to close the case.
+- **A board, card or other named event is read under the `d` tag it is stored under (KF-72), `nostr-bbs-core`,
+  `nostr-bbs-relay-worker` and the clients.** A card move with an empty `d` tag before the real one was hidden from the
+  approval gate. Behaviour change: application data, boards, cards, moderation, governance and calendar events whose first
+  `d` tag is empty are refused with `invalid: event_unnamed`.
+- **Event verification is tighter (KF-73), `nostr-bbs-core`: the key and signature must be lower-case hex,** as NIP-01
+  spells them, for every user of `verify_event` and `verify_event_strict`. A relay login under an upper-case key used to
+  open a session for a second identity. An event already stored under an upper-case author no longer verifies.
+- **Every expiry the relay would ignore is refused (ADR-2013, KF-71), `nostr-bbs-core`.** Behaviour change: also one given
+  only inside `fields` with no `level` tag, one spelled `staleAfter`, a time with no UTC offset, and a kind-31402 with a
+  `level` tag whose content is not a JSON object.
+- **An ontology proposal with a missing or unknown level offers Reject alone (ADR-2013), `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.** It offered Promote, which nothing may apply.
+- **Deleting a member again finishes a deletion that stopped half way, `nostr-bbs-forum-client`.** The relay's `404` for a
+  member it no longer has no longer keeps the pod and the auth record from being cleared.
+- **The search index builder reads only the pinned model file, `nostr-bbs-search-build`.** It checks the SHA-256 of
+  `pytorch_model.bin` before parsing it.
+- **The relay's handlers are tested in a local worker:** `scripts/tests/relay-handlers-local-relay.sh`. Not part of CI.
+- **The upper-case key fold covers the relay's bans, and folds only reviewed rows (KF-62). Operator SQL, not run.**
+  Folding a row left behind by a removal makes that person a member again, and folding a ban or its lifting changes who may
+  post. So every member row, ban and unban needs a recorded review of the row as it was read, a read-only plan prints them,
+  and each change is logged. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 - **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
   `nostr-bbs-client-core`. No worker change.
   - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
@@ -67,10 +91,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
   most four statements per 1000 targets, before the per-event read gate; it used to run one or two for each, in
   series, whenever the 60-second memo was cold (new `relay_do::reference_lookup`).
-
-- **The upper-case key fold covers the relay's bans, and folds only reviewed member rows (KF-62). Operator SQL, not run.**
-  Folding a row left behind by a removal makes that person a member again, so each member row now needs a recorded review.
-  Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 - **Admin routes match a member in any spelling (KF-62), `nostr-bbs-relay-worker`, `nostr-bbs-forum-client`.**
   - Behaviour change: delete, suspend, silence and notes answer `404` when no member has the key. They answered success and
     changed nothing. The delete reply gains `member_removed`.
