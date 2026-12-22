@@ -13,6 +13,25 @@ use nostr_bbs_core::{NostrEvent, UnsignedEvent};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
+thread_local! {
+    static ANSWERED: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `then` each time the extension signs or decrypts something other than a
+/// relay sign-in, and so is there and unlocked. Replaces an earlier `then`.
+pub(crate) fn when_it_answers(then: std::rc::Rc<dyn Fn()>) {
+    ANSWERED.with(|a| *a.borrow_mut() = Some(then));
+}
+
+/// It has just done so.
+pub(crate) fn it_answered() {
+    let then = ANSWERED.with(|a| a.borrow().clone());
+    if let Some(then) = then {
+        then();
+    }
+}
+
 /// Check if a NIP-07 browser extension is available (`window.nostr` exists).
 pub fn has_nip07_extension() -> bool {
     if let Some(window) = web_sys::window() {
@@ -160,6 +179,9 @@ pub async fn nip07_sign_event(
     let signed = serde_json::from_str::<NostrEvent>(&result_str)
         .map_err(|e| format!("Failed to parse signed event: {e}"))?;
     check_extension_event(event, session_pubkey, &signed)?;
+    if event.kind != 22242 {
+        it_answered();
+    }
     Ok(signed)
 }
 
@@ -229,6 +251,7 @@ impl Signer for Nip07Signer {
     ) -> Result<String, SignerError> {
         nip07_nip44_encrypt(recipient_pubkey_hex, plaintext)
             .await
+            .inspect(|_| it_answered())
             .map_err(SignerError::EncryptionFailed)
     }
 
@@ -239,6 +262,7 @@ impl Signer for Nip07Signer {
     ) -> Result<String, SignerError> {
         nip07_nip44_decrypt(sender_pubkey_hex, ciphertext)
             .await
+            .inspect(|_| it_answered())
             .map_err(SignerError::DecryptionFailed)
     }
 
@@ -250,6 +274,7 @@ impl Signer for Nip07Signer {
         // Fall back to NIP-44 if NIP-04 is not available
         nip07_nip44_encrypt(recipient_pubkey_hex, plaintext)
             .await
+            .inspect(|_| it_answered())
             .map_err(SignerError::EncryptionFailed)
     }
 
@@ -262,6 +287,7 @@ impl Signer for Nip07Signer {
         // `nip07_nip04_decrypt` for why this is not simply NIP-44.
         nip07_nip04_decrypt(sender_pubkey_hex, ciphertext)
             .await
+            .inspect(|_| it_answered())
             .map_err(SignerError::DecryptionFailed)
     }
 }

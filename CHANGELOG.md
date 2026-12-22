@@ -7,8 +7,57 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
+  `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
+  - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored
+    key names that account as its granter (`zone_crypto::key_owner::{claimable, granted_by_owner}`). Before, the next
+    account to sign in on a shared browser could read encrypted posts with it.
+  - To find those grants, a device that still has such keys looks at every grant once more. With a signing extension this is
+    offered ("Check my keys"), with an estimate of the requests it may cost, and stops at the first message the extension does
+    not open. Until then the posts stay closed (`zone_crypto::key_check`).
+  - A grant from someone who is no longer an admin is refused when it is looked at again. Such a key stays on the device, and
+    the posts it opened stay closed until a current admin sends the key again.
+  - With an extension, a post whose key is missing no longer starts a run of decryption requests by itself; the same offer
+    is shown instead.
+  - Each stored key records the gift wrap that delivered it.
+- **Board cards: a version's zone must match its board's**, relay, both clients and `nostr-bbs-core` (KF-76, ADR-2035). No
+  schema change.
+  - The relay checks write access to a card against its stored board's zone and refuses a version tagged otherwise
+    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it was first stored with
+    (`blocked: kanban_board_zone_fixed`); an admin may still change their own.
+  - Versions stored earlier with another zone are served only to their author and admins, and neither client shows them.
+    They need no migration; `docs/runbooks/kanban-card-zones.md` lists them.
+- **An approved card move is for the text that was asked about** (KF-77). An approval request names the card's title and
+  description, and a move with other text is refused (`kanban_approval_text_changed`). `KANBAN_APPROVAL_GATE` still ships
+  as `warn`; ask again for moves already pending before setting `enforce`.
+- **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
+- The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
+
+## [1.0.0-beta.26] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed
+below; `-mesh` and `-rate-limit` are re-released without change, to keep one version across the four.
+
 None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
 
+- **A locked signing extension is asked once, not at every reconnect, and members-only pages fill once it is unlocked**,
+  `nostr-bbs-client-core` (both clients). No relay or schema change.
+  - Each new relay connection brings a new NIP-42 challenge, and each was put to the extension at once. A tab left open
+    with the extension locked therefore opened one approval or unlock window for every reconnect. After a refusal, or
+    while a request is unanswered, a reconnect now adds none.
+  - The extension is asked again when the member presses "Ask again" or "Try again", when it signs or decrypts something
+    else (once), and when the page comes back into view a minute or more after the last request. No timer asks. The
+    subscriptions are sent again once the relay accepts, so the page fills without a reload
+    (`relay::sign_in::{Cue, SignInLedger}`).
+  - The notice says that the extension may be locked. A key held by the page itself is still tried on every connection.
+- **Reloading one window no longer signs another account out, and a member signed out at load is told why**,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.
+  - Since 1.0.0-beta.25 a saved sign-in whose key is another account's is cleared at page load. The saved account is shared
+    by every window of the browser, but with "Stay signed in" unticked the key is kept by one window only. So a window
+    still holding an earlier account's key cleared the sign-in of the account that had since replaced it. Such a window
+    now drops only its own key.
+  - When the key saved for every window is another account's, the sign-in is still cleared. Both clients now say so, with
+    what to do and a link to sign in, instead of opening signed out without a word.
 - **A relay sign-in that is waiting for a signing extension says so, and can be asked for again**,
   `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`. No relay or schema change.
   - Until the relay accepts the NIP-42 sign-in it answers as it would a signed-out visitor. When a NIP-07 extension left
@@ -68,6 +117,56 @@ None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the govern
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+- **Attachments in end-to-end encrypted zones are encrypted**, `nostr-bbs-core`, `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`, `nostr-bbs-pod-worker` (ADR-2052, proposed). No schema change.
+  **Deploy in the order of
+  [the rollout runbook](docs/runbooks/encrypted-attachments-rollout.md)**: the index builder of this change, the
+  website without it, wait, this pod worker with `ENCRYPTION_ENABLED = "false"` on that worker only, this website, a short
+  wait, then `"true"`.
+  Going back to an earlier pod worker needs a step first: see the runbook.
+  - Pictures, videos and EPUB files attached there are encrypted on the author's device as standard age files, each
+    under its own key. The key travels in the link inside the encrypted message, so whoever can read the message can
+    open the file and the server cannot. The reader's client checks the digest, every age tag and the type before it
+    shows or saves anything.
+  - The pod worker stores an opaque `.age` object. It still decides membership, quota, size and the 14-day expiry; it
+    learns the uploader, zone, time, size and whether the file expires, not its name or type.
+    `ZONE_MEDIA_VIDEO_EPUB=off` stops all encrypted uploads, pictures included, and does not let unencrypted ones back in.
+  - Without the zone's key every attachment is refused, with the reason; nothing falls back to an unencrypted upload.
+    A message carrying an attachment's key cannot be sent to an unencrypted section.
+  - In a zone flagged `encrypted` the pod worker refuses every new file that does not have the form of an age file,
+    pictures included (415 `encryption_required`). It holds no key, so it cannot prove that one is encrypted. **In the
+    end give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on. Members on an older client
+    cannot attach pictures in those zones from then on until they reload.
+  - Outside the encrypted message a file's key is replaced by its name: search index, link cards, notifications, quotes,
+    titles, pins, drafts, exports and rendered text. No event that shows a key is sent to a relay. The
+    guard finds a key in any spelling the client can open.
+  - Files stored unencrypted in an encrypted zone before this stay, marked "Not end-to-end encrypted".
+  - The BBS client names an encrypted attachment and links to the forum to open it.
+  - Videos and EPUB files, refused in those zones until now, are taken there too. Removing an encrypted file is as
+    thorough as removing a stored video: nothing is left behind, and the refund is what its row records.
+  - **After deploying the pod worker**, upload a small EPUB on a zone board and check that it still downloads two hours
+    later. An EPUB is due for removal until the worker has confirmed it as stored; if that failed, the hourly sweep would
+    remove every new one.
+
+- **The pod worker's on/off variables are read strictly, by one parser**, `nostr-bbs-pod-worker`. On is `on`, `true` or
+  `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any other value logs
+  `unclear_setting` with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
+  - `ENCRYPTION_ENABLED`: `on` and `1` turned the rule **off**, as did any misspelling. They are on now, and an unclear
+    value counts as on.
+  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0`, `no`, `disabled` and empty left uploads on. They are off now, and an
+    unclear value counts as off.
+  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0`, `no` and `disabled` turned the rule on. They are off now; an unclear
+    value still counts as on.
+  - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
+  - No value set in the shipped `wrangler.toml` changes meaning.
+
+**Known in this release**
+
+- The BBS shows an encrypted attachment as a link to the forum, and cannot attach files in end-to-end encrypted zones.
+- "Switch to this account" keeps the earlier account's relay socket until the next connection.
+- A signing extension that answers in upper-case hex is refused, with a message that does not give that reason.
+- The passkey buttons in the BBS do not sign in.
 
 ## [1.0.0-beta.25] — 2026-12-22
 

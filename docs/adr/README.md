@@ -28,7 +28,7 @@ governing document **in the same change**, and regenerate this index
 
 The [historical closeout map](../adr-history-closeout.md) resolves each frozen record to its current governing surface and remaining acceptance work. [ADR-2010](ADR-2010-durable-governance-outcome-receipts.md) is a proposed governance receipt contract; its presence in this index does not ratify it.
 
-_48 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
+_49 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 
 | ID | Title | Date | Decision | Impl | Activation | Supersedes | Superseded by | Owner | Repo |
 |----|-------|------|----------|------|------------|------------|---------------|-------|------|
@@ -80,3 +80,4 @@ _48 record(s). Regenerate with_ `node scripts/adr-index-gen.js docs/adr`.
 | [ADR-2049](ADR-2049-link-previews-for-unlisted-sites-come-from-a-vps-fetcher-over-nip59.md) | Link previews for unlisted sites come from an isolated VPS fetcher reached over NIP-59 | 2026-12-20 | accepted | complete | staged | — | — | jjohare | nostr-rust-forum |
 | [ADR-2050](ADR-2050-a-retired-relay-refuses-every-write-and-stays-readable.md) | A retired relay refuses every write with a clear reason and stays readable | 2026-12-20 | accepted | partial | staged | — | — | jjohare | nostr-rust-forum |
 | [ADR-2051](ADR-2051-zone-key-grants-follow-issuer-receipts-and-admin-keys-are-grouped-privately.md) | Zone-key grants follow the issuing admin's invite receipts, and admins group a member's keys privately | 2026-12-20 | accepted | complete | staged | — | — | jjohare | nostr-rust-forum |
+| [ADR-2052](ADR-2052-attachments-in-encrypted-zones-are-age-files-keyed-by-the-message.md) | Attachments in encrypted zones are age files whose key travels inside the encrypted message | 2026-12-22 | proposed | complete | inactive | — | — | jjohare | nostr-rust-forum |

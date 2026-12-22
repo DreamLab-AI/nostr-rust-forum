@@ -172,6 +172,11 @@ falls back to an empty HMAC key, so a requesting agent can predict which
 requests are sampled; the relay logs a warning on every projection. Set it
 before relying on any calibration or probe-catch figure.
 
+The pod worker's other on/off variables take `on`, `true` or `1`, and `off`,
+`false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any
+other value logs `unclear_setting` and takes the safer reading; its
+`wrangler.toml` says which.
+
 **`DEVICE_KEYS_ENABLED` (ADR-099)** defaults to `false`. Only the exact string
 `"true"` enables revocable device keys, and it must be set in all three places
 together -- the auth-worker, the relay-worker, and the client's
@@ -186,6 +191,10 @@ cd crates/nostr-bbs-preview-worker && wrangler deploy
 cd crates/nostr-bbs-relay-worker && wrangler deploy
 cd crates/nostr-bbs-search-worker && wrangler deploy
 ```
+
+After every deploy of the pod worker, upload a small EPUB on a zone board and
+check that it still downloads **two hours later**. If confirming an upload
+failed, the hourly sweep would remove every new EPUB.
 
 ## 4. Configure DNS
 

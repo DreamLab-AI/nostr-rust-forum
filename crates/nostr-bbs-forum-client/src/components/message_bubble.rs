@@ -274,7 +274,7 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
 
                 // Media embeds (images, YouTube)
                 {media_urls.into_iter().enumerate().map(|(position, url)| {
-                    view! { <MediaEmbed url=url position=position /> }
+                    view! { <MediaEmbed url=url position=position encrypted_zone=zone_encrypted /> }
                 }).collect_view()}
 
                 // Link preview (first non-media URL only)
@@ -429,24 +429,34 @@ fn DeleteMessageButton(
     }
 }
 
-/// The zone video and EPUB links in a message that live in its author's own
+/// The zone videos and EPUB files in a message that live in its author's own
 /// pod: restricted pod URLs under `/pods/<author>/` whose extension is a video
-/// or a book. Pictures, and files in anyone else's pod, are not included.
+/// or a book, and the stored objects of encrypted attachments (pictures too:
+/// each is made for one message). Unencrypted pictures, and files in anyone
+/// else's pod, are not included.
 fn zone_attachment_urls(content: &str, author: &str) -> Vec<String> {
     let author = author.trim().to_ascii_lowercase();
     if author.len() != 64 || !author.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Vec::new();
     }
     let owned = format!("/pods/{author}/");
+    let pod = crate::utils::pod_client::POD_API;
     extract_urls(content)
         .into_iter()
+        .map(
+            |u| match crate::utils::sealed_attachment::SealedLink::parse(&u, pod) {
+                Some(link) => link.object_url,
+                None => u,
+            },
+        )
         .filter(|u| {
             u.to_ascii_lowercase().contains(&owned)
                 && crate::utils::restricted_media::is_restricted_media_url(u)
-                && crate::utils::attachment::kind_for_filename(
-                    crate::utils::attachment::url_file_name(u),
-                )
-                .is_some()
+                && {
+                    let name = crate::utils::attachment::url_file_name(u);
+                    crate::utils::attachment::kind_for_filename(name).is_some()
+                        || nostr_bbs_core::attachment::SealedName::parse(name).is_some()
+                }
         })
         .collect()
 }
@@ -519,5 +529,17 @@ mod attachment_tests {
         );
         assert_eq!(zone_attachment_urls(&text, PK), vec![video, book]);
         assert!(zone_attachment_urls("no links", PK).is_empty());
+    }
+
+    #[test]
+    fn a_delete_takes_down_encrypted_files_by_their_object_alone() {
+        let object = format!("{POD_API}/pods/{PK}/media/zones/zone2/1700000000000-00af-keep.age");
+        let (_, sealed) = crate::utils::sealed_attachment::Sealer::new()
+            .unwrap()
+            .finish()
+            .unwrap();
+        let link = sealed.link(&object, "photo.jpg", POD_API).unwrap();
+        let text = format!("look {}", link.to_url());
+        assert_eq!(zone_attachment_urls(&text, PK), vec![object]);
     }
 }

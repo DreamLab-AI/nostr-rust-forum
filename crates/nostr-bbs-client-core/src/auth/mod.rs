@@ -137,6 +137,9 @@ pub struct AuthStore {
     /// Set from sign-out until its navigation, while a last subscriptions
     /// publish may still be running; see [`Self::signing_out`].
     signing_out: RwSignal<bool>,
+    /// Why the restore at page load signed this window out; see
+    /// [`Self::signed_out_notice`].
+    signed_out_why: RwSignal<Option<&'static str>>,
 }
 
 impl AuthStore {
@@ -148,6 +151,7 @@ impl AuthStore {
             pod_url: RwSignal::new(None),
             web_id: RwSignal::new(None),
             signing_out: RwSignal::new(false),
+            signed_out_why: RwSignal::new(None),
         }
     }
 
@@ -169,6 +173,14 @@ impl AuthStore {
     /// can show "Signing out…" while this is true.
     pub fn signing_out(&self) -> ReadSignal<bool> {
         self.signing_out.read_only()
+    }
+
+    /// Why this window opened signed out although a sign-in was saved, and
+    /// what to do: the saved key was another account's. `None` once somebody
+    /// is signed in. Both clients show it on every page.
+    pub fn signed_out_notice(&self) -> Signal<Option<&'static str>> {
+        let (why, state) = (self.signed_out_why, self.state);
+        Signal::derive(move || why.get().filter(|_| !state.with(|s| s.is_authenticated)))
     }
 
     // -- Getters --------------------------------------------------------------

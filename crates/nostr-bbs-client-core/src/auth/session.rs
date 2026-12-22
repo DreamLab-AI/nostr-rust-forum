@@ -237,6 +237,77 @@ pub(super) fn restored_keypair(
     Some(nostr_bbs_core::keys::Keypair { secret, public })
 }
 
+/// What a restore does with the keys it finds beside the stored session.
+pub(super) enum StoredKey {
+    /// Sign in with this key: it is the session's own. `drop_kept`: the key
+    /// in localStorage is another account's and must go.
+    Use {
+        secret: zeroize::Zeroizing<Vec<u8>>,
+        keypair: nostr_bbs_core::keys::Keypair,
+        drop_kept: bool,
+    },
+    /// No key is stored.
+    Absent,
+    /// Only this window's own key (sessionStorage) is there, and it is another
+    /// account's: drop it and leave the shared session alone.
+    DropWindowKey,
+    /// The key in localStorage is another account's: clear the session.
+    Refuse,
+}
+
+impl StoredKey {
+    /// What to tell a member whom the restore leaves signed out because a
+    /// stored key was another account's.
+    pub(super) fn notice(&self) -> Option<&'static str> {
+        match self {
+            Self::Refuse => Some(
+                "You have been signed out here: the key saved on this device belongs to a different account from the one that was signed in. Your account and posts are not affected. Sign in again with your recovery key, sign-in sheet or passkey.",
+            ),
+            Self::DropWindowKey => Some(
+                "Another account has signed in from another window of this browser, so this window has been signed out. Sign in again to use your account here.",
+            ),
+            Self::Use { .. } | Self::Absent => None,
+        }
+    }
+}
+
+/// Judge the stored keys against the session's `pubkey`: `kept` is the hex in
+/// localStorage, `window` the hex in this window's sessionStorage.
+///
+/// The session is shared by every window of the browser and `window` is not.
+/// Where members do not stay signed in, one window can still hold the key of
+/// an account that another window has since replaced. That says nothing
+/// against the account now signed in, so it must not sign it out.
+pub(super) fn judge_stored_keys(
+    kept: Option<&str>,
+    window: Option<&str>,
+    pubkey: &str,
+) -> StoredKey {
+    let decode = |key: Option<&str>| {
+        key.and_then(|k| hex::decode(k).ok())
+            .map(zeroize::Zeroizing::new)
+    };
+    let (kept, window) = (decode(kept), decode(window));
+    let kept_is_other = kept
+        .as_ref()
+        .is_some_and(|secret| restored_keypair(secret, pubkey).is_none());
+    let window_present = window.is_some();
+    for secret in [kept, window].into_iter().flatten() {
+        if let Some(keypair) = restored_keypair(&secret, pubkey) {
+            return StoredKey::Use {
+                secret,
+                keypair,
+                drop_kept: kept_is_other,
+            };
+        }
+    }
+    match (kept_is_other, window_present) {
+        (true, _) => StoredKey::Refuse,
+        (false, true) => StoredKey::DropWindowKey,
+        (false, false) => StoredKey::Absent,
+    }
+}
+
 /// Store (or deliberately not store) the private key `hex` of `pubkey`
 /// according to `persistence` and the remember-me flag; see [`privkey_plan`].
 ///
@@ -271,29 +342,34 @@ pub(super) fn save_privkey_session(hex: &str, pubkey: &str, persistence: KeyPers
     }
 }
 
-/// Read privkey hex from storage. Checks localStorage first (the default
-/// persistence scope), then sessionStorage (remember-me=false sessions and
-/// sessions created before the localStorage migration).
+/// The private key hex in localStorage (the default scope, shared by every
+/// window) and in this window's sessionStorage ("stay signed in" unticked).
+fn stored_privkeys() -> [Option<zeroize::Zeroizing<String>>; 2] {
+    [local_storage(), session_storage()].map(|storage| {
+        storage
+            .and_then(|s| s.get_item(SESSION_PRIVKEY_KEY).ok())
+            .flatten()
+            .map(zeroize::Zeroizing::new)
+    })
+}
+
+/// The stored private key hex: localStorage's, else this window's.
 pub(super) fn read_privkey_session() -> Option<String> {
-    if let Some(hex) = local_storage()
-        .and_then(|s| s.get_item(SESSION_PRIVKEY_KEY).ok())
-        .flatten()
-    {
-        return Some(hex);
+    let [kept, window] = stored_privkeys();
+    kept.or(window).map(|hex| hex.to_string())
+}
+
+/// Remove the private key from one storage area.
+fn remove_privkey(storage: Option<web_sys::Storage>) {
+    if let Some(storage) = storage {
+        let _ = storage.remove_item(SESSION_PRIVKEY_KEY);
     }
-    session_storage()
-        .and_then(|s| s.get_item(SESSION_PRIVKEY_KEY).ok())
-        .flatten()
 }
 
 /// Clear privkey from both storage areas. Called on explicit logout.
 pub(super) fn clear_privkey_session() {
-    if let Some(storage) = local_storage() {
-        let _ = storage.remove_item(SESSION_PRIVKEY_KEY);
-    }
-    if let Some(storage) = session_storage() {
-        let _ = storage.remove_item(SESSION_PRIVKEY_KEY);
-    }
+    remove_privkey(local_storage());
+    remove_privkey(session_storage());
 }
 
 // -- Session persistence helpers ----------------------------------------------
@@ -461,76 +537,80 @@ impl AuthStore {
 
         if stored.is_local_key {
             if let Some(ref pubkey) = stored.public_key {
-                // Try to restore the persisted privkey (localStorage by
-                // default, sessionStorage for remember-me=false sessions).
-                // The hex string is zeroized in-place after decoding so it
-                // does not linger on the JS heap longer than necessary
-                // (audit B8 hardening).
-                if let Some(mut hex) = read_privkey_session() {
-                    let decoded = hex::decode(&hex);
-                    // Overwrite the hex string buffer; Rust's String does
-                    // not expose direct zeroize but writing ASCII zeros
-                    // before drop reduces residual exposure.
-                    unsafe {
-                        for b in hex.as_bytes_mut() {
-                            *b = 0;
+                // Restore the persisted privkey (localStorage by default,
+                // sessionStorage for remember-me=false sessions). It must
+                // derive the stored pubkey: a mismatch would show one identity
+                // while signing as another. The hex and any key not used are
+                // zeroized on drop (audit B8 hardening).
+                let [kept, window] = stored_privkeys();
+                let verdict = judge_stored_keys(
+                    kept.as_ref().map(|k| k.as_str()),
+                    window.as_ref().map(|k| k.as_str()),
+                    pubkey,
+                );
+                self.signed_out_why.set(verdict.notice());
+                match verdict {
+                    StoredKey::Use {
+                        mut secret,
+                        keypair,
+                        drop_kept,
+                    } => {
+                        if drop_kept {
+                            remove_privkey(local_storage());
                         }
+                        // Register a Signer for downstream features
+                        // (pod, search, NIP-98). Without this, the signer
+                        // was None after restore for local-key users and
+                        // every authed request silently no-op'd.
+                        let signer: Rc<dyn Signer> =
+                            Rc::new(nostr_bbs_core::signer::PrfSigner::new(keypair));
+                        self.signer.set_value(Some(SendWrapper::new(signer)));
+                        self.privkey.set_value(Some(std::mem::take(&mut *secret)));
+                        self.state.set(AuthState {
+                            state: AuthPhase::Authenticated,
+                            pubkey: Some(pubkey.clone()),
+                            is_authenticated: true,
+                            public_key: Some(pubkey.clone()),
+                            nickname: stored.nickname,
+                            avatar: stored.avatar,
+                            error: None,
+                            account_status: stored.account_status,
+                            nsec_backed_up: stored.nsec_backed_up,
+                            is_ready: true,
+                            is_nip07: false,
+                            is_passkey: false,
+                            is_local_key: true,
+                            extension_name: None,
+                        });
+                        // Refresh nickname/avatar from the relay so a
+                        // session persisted before the display name was
+                        // saved (or updated on another device) still shows
+                        // the real identity, not a truncated pubkey (QA
+                        // #11). Fire-and-forget, silent on failure, and
+                        // never overwrites an in-session edit.
+                        self.hydrate_profile_from_relay(pubkey.clone());
+                        return;
                     }
-                    if let Ok(mut bytes) = decoded {
-                        // The stored secret must derive the stored pubkey.
-                        // A mismatch (tampered storage, or one account's key
-                        // left under another's session) would show one
-                        // identity while signing as another: refuse the
-                        // session and clear it, so the member signs in again.
-                        let Some(keypair) = restored_keypair(&bytes, pubkey) else {
-                            bytes.iter_mut().for_each(|b| *b = 0);
-                            web_sys::console::warn_1(
-                                &"[auth] stored key does not match the stored session; signed out"
-                                    .into(),
-                            );
-                            clear_privkey_session();
-                            LocalStorage::delete(STORAGE_KEY);
-                            self.state.set(AuthState {
-                                is_ready: true,
-                                ..AuthState::default()
-                            });
-                            return;
-                        };
-                        {
-                            // Register a Signer for downstream features
-                            // (pod, search, NIP-98). Without this, the signer
-                            // was None after restore for local-key users and
-                            // every authed request silently no-op'd.
-                            let signer: Rc<dyn Signer> =
-                                Rc::new(nostr_bbs_core::signer::PrfSigner::new(keypair));
-                            self.signer.set_value(Some(SendWrapper::new(signer)));
-                            self.privkey.set_value(Some(bytes));
-                            self.state.set(AuthState {
-                                state: AuthPhase::Authenticated,
-                                pubkey: Some(pubkey.clone()),
-                                is_authenticated: true,
-                                public_key: Some(pubkey.clone()),
-                                nickname: stored.nickname,
-                                avatar: stored.avatar,
-                                error: None,
-                                account_status: stored.account_status,
-                                nsec_backed_up: stored.nsec_backed_up,
-                                is_ready: true,
-                                is_nip07: false,
-                                is_passkey: false,
-                                is_local_key: true,
-                                extension_name: None,
-                            });
-                            // Refresh nickname/avatar from the relay so a
-                            // session persisted before the display name was
-                            // saved (or updated on another device) still shows
-                            // the real identity, not a truncated pubkey (QA
-                            // #11). Fire-and-forget, silent on failure, and
-                            // never overwrites an in-session edit.
-                            self.hydrate_profile_from_relay(pubkey.clone());
-                            return;
-                        }
+                    StoredKey::Refuse => {
+                        web_sys::console::warn_1(
+                            &"[auth] stored key does not match the stored session; signed out"
+                                .into(),
+                        );
+                        clear_privkey_session();
+                        LocalStorage::delete(STORAGE_KEY);
+                        self.state.set(AuthState {
+                            is_ready: true,
+                            ..AuthState::default()
+                        });
+                        return;
                     }
+                    StoredKey::DropWindowKey => {
+                        web_sys::console::warn_1(
+                            &"[auth] this window's key is another account's; dropped it".into(),
+                        );
+                        remove_privkey(session_storage());
+                    }
+                    StoredKey::Absent => {}
                 }
 
                 // No persisted privkey — need re-login.
@@ -800,5 +880,63 @@ mod tests {
         assert!(restored_keypair(&sk[..31], &other_pk).is_none());
         // A stored pubkey that is not a key.
         assert!(restored_keypair(&sk, "").is_none());
+    }
+
+    fn key(n: u8) -> (String, String) {
+        let mut sk = [0u8; 32];
+        sk[31] = n;
+        let pk = nostr_bbs_core::keys::pubkey_hex(&sk).expect("valid key");
+        (hex::encode(sk), pk)
+    }
+
+    #[test]
+    fn a_window_s_leftover_key_does_not_sign_the_shared_account_out() {
+        // Window 1 holds A's key; window 2 has since signed in as B, whose key
+        // is in window 2 alone. Window 1 reloads.
+        let ((a, _), (_, b_pk)) = (key(1), key(2));
+        let verdict = judge_stored_keys(None, Some(&a), &b_pk);
+        assert!(matches!(verdict, StoredKey::DropWindowKey));
+        assert!(verdict.notice().unwrap().contains("another window"));
+    }
+
+    #[test]
+    fn the_key_that_is_the_session_s_own_is_used_wherever_it_is() {
+        let ((a, a_pk), (b, _)) = (key(1), key(2));
+        let used = |kept, window| match judge_stored_keys(kept, window, &a_pk) {
+            StoredKey::Use {
+                keypair, drop_kept, ..
+            } => Some((keypair.public.to_hex() == a_pk, drop_kept)),
+            _ => None,
+        };
+        assert_eq!(used(Some(&a), None), Some((true, false)));
+        assert_eq!(used(None, Some(&a)), Some((true, false)));
+        assert_eq!(used(Some(&a), Some(&b)), Some((true, false)));
+        assert_eq!(used(Some(&b), Some(&a)), Some((true, true)));
+        assert_eq!(used(Some("not hex"), Some(&a)), Some((true, false)));
+    }
+
+    #[test]
+    fn a_kept_key_of_another_account_still_clears_the_session() {
+        let ((a, _), (_, b_pk)) = (key(1), key(2));
+        for window in [None, Some(a.as_str())] {
+            let verdict = judge_stored_keys(Some(&a), window, &b_pk);
+            assert!(verdict.notice().unwrap().contains("Sign in again"));
+            assert!(matches!(verdict, StoredKey::Refuse));
+        }
+        let none = judge_stored_keys(None, None, &b_pk);
+        assert!(matches!(none, StoredKey::Absent) && none.notice().is_none());
+    }
+
+    #[test]
+    fn the_signed_out_notice_goes_once_somebody_is_signed_in() {
+        let owner = leptos::prelude::Owner::new();
+        owner.set();
+        let auth = AuthStore::new();
+        let notice = auth.signed_out_notice();
+        assert_eq!(notice.get_untracked(), None);
+        auth.signed_out_why.set(StoredKey::Refuse.notice());
+        assert_eq!(notice.get_untracked(), StoredKey::Refuse.notice());
+        auth.state.update(|s| s.is_authenticated = true);
+        assert_eq!(notice.get_untracked(), None);
     }
 }

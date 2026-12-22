@@ -24,6 +24,7 @@ pub mod restricted_media;
 pub mod resume;
 pub mod sanitize;
 pub mod scroll_anchor;
+pub mod sealed_attachment;
 pub mod sealed_search;
 pub mod section_url;
 pub mod slug_hash;

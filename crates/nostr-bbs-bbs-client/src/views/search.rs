@@ -154,7 +154,7 @@ pub fn SearchOverlay() -> impl IntoView {
                 .and_then(|c| ch_list.iter().find(|m| m.id == c))
                 .map(|c| c.name.as_str())
                 .unwrap_or("board");
-            let title: String = ev.content.chars().take(100).collect();
+            let title = crate::views::thread::snippet(&ev.content, 100);
             out.push(Hit {
                 kind: "POST",
                 title,
@@ -411,7 +411,7 @@ fn empty_label(line: Option<String>, searching: bool) -> String {
 fn sealed_rows(hits: Vec<sealed_search::SealedHit>, szones: &[String]) -> Vec<Hit> {
     hits.into_iter()
         .map(|h| {
-            let preview = h.event.content.chars().take(120).collect::<String>();
+            let preview = crate::views::thread::snippet(&h.event.content, 120);
             let zone_tag = h
                 .event
                 .tags

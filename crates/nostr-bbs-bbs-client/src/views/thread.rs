@@ -52,6 +52,7 @@ use nostr_bbs_client_core::utils::lookup::{
     deadline_after_sign_in, deadline_for, key_state_memo, timeout_detail, zone_is_gated,
 };
 use nostr_bbs_client_core::utils::scroll_anchor;
+use nostr_bbs_client_core::utils::sealed_attachment::{carries_key, name_sealed_links};
 use nostr_bbs_client_core::utils::{format_relative_time, set_timeout_once, shorten_pubkey};
 use nostr_bbs_client_core::zone_crypto::store::{
     restored_envelope_of, try_use_zone_key_store, ZoneWriter,
@@ -77,6 +78,11 @@ const BUILTIN_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉", "
 /// the window.
 const MAIN_PANE_ID: &str = "bbs-main";
 
+/// The text of a draft as it is stored.
+fn draft_text(text: &str) -> String {
+    name_sealed_links(text)
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn draft_key(pubkey: &str, scope: &str) -> String {
     format!("draft:v2:{pubkey}:{scope}")
@@ -98,7 +104,10 @@ fn load_draft(pubkey: Option<&str>, scope: &str) -> String {
     String::new()
 }
 
+/// Save the member's draft. An encrypted attachment is kept by name only: its
+/// key belongs nowhere but in the encrypted message.
 fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
+    let text = &draft_text(text);
     #[cfg(target_arch = "wasm32")]
     if let Some(pk) = pubkey {
         if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
@@ -114,7 +123,8 @@ fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
     let _ = (pubkey, scope, text);
 }
 
-fn snippet(content: &str, max: usize) -> String {
+pub(crate) fn snippet(content: &str, max: usize) -> String {
+    let content = name_sealed_links(content);
     let line = content
         .lines()
         .map(str::trim)
@@ -1837,7 +1847,11 @@ fn PostCard(
     let author_pk = post.pubkey.clone();
     let is_e2e = has_zk_tag(&post.tags);
     let is_edited = post.edited;
-    let imgs = extract_image_urls(&post.content);
+    // An encrypted attachment (ADR-2052) is named here and opened in the forum;
+    // its link holds the file's key and is never shown or requested.
+    let has_sealed_file = carries_key(&post.content);
+    let shown_text = name_sealed_links(&post.content);
+    let imgs = extract_image_urls(&shown_text);
     // The post in the forum, for images the BBS cannot render: its
     // canonical topic URL, focused on this post.
     let post_forum_href = {
@@ -2091,8 +2105,15 @@ fn PostCard(
                     </div>
                 }.into_any()
             } else {
-                view! { <MarkdownBody content=post.content.clone() /> }.into_any()
+                view! { <MarkdownBody content=shown_text.clone() /> }.into_any()
             }}
+
+            {has_sealed_file.then(|| view! {
+                <p class="tui-muted">
+                    "Encrypted attachment. "
+                    <a href=post_forum_href.clone() target="_blank" rel="noopener">"Open it in the forum"</a>
+                </p>
+            })}
 
             {(!imgs.is_empty()).then(|| view! {
                 <div class="tui-stack">
@@ -2699,6 +2720,18 @@ mod tests {
             None,
         );
         assert_eq!((empty.title, empty.retry), ("Board is empty", false));
+    }
+
+    #[test]
+    fn no_bbs_text_shows_or_stores_an_attachment_key() {
+        use nostr_bbs_client_core::utils::sealed_attachment::test_links;
+        for link in test_links("a.epub") {
+            assert_eq!(super::snippet(&link, 160), "[a.epub]");
+            assert_eq!(super::draft_text(&link), "[a.epub]");
+        }
+        for link in test_links("a.png") {
+            assert!(super::extract_image_urls(&super::name_sealed_links(&link)).is_empty());
+        }
     }
 
     /// The sheet's text with comments removed, for rule checks.

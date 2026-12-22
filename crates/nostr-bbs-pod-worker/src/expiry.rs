@@ -22,8 +22,10 @@
 //!
 //! Schema changes here are additive only (`CREATE … IF NOT EXISTS`).
 
-use nostr_bbs_core::d1_helpers::{js_i64, js_str};
 use worker::*;
+
+use crate::sql::{secs, Arg, Sql};
+use crate::zone_files::{Objects, Stored};
 
 /// The expiry table.
 pub const DDL_MEDIA_EXPIRY: &str = "CREATE TABLE IF NOT EXISTS media_expiry (\
@@ -130,29 +132,6 @@ pub fn settle_after_put(put: PutResult, object_absent: bool) -> Settle {
     }
 }
 
-/// A bind value, shared by the D1 calls and the SQLite tests so both run the
-/// same statements with the same arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Arg {
-    /// TEXT.
-    Text(String),
-    /// INTEGER.
-    Int(i64),
-}
-
-impl Arg {
-    fn to_js(&self) -> wasm_bindgen::JsValue {
-        match self {
-            Arg::Text(s) => js_str(s),
-            Arg::Int(n) => js_i64(*n),
-        }
-    }
-}
-
-fn to_js(args: &[Arg]) -> Vec<wasm_bindgen::JsValue> {
-    args.iter().map(Arg::to_js).collect()
-}
-
 /// Arguments for [`SQL_INSERT`].
 pub fn insert_args(key: &str, owner: &str, bytes: u64, now: u64, expires_at: u64) -> [Arg; 5] {
     [
@@ -226,14 +205,15 @@ impl SweepStats {
 
 /// Create the expiry table and index (idempotent; errors ignored, as the
 /// other bootstraps do).
-pub async fn ensure_media_schema(db: &D1Database) {
+pub async fn ensure_media_schema(db: &impl Sql) {
     for ddl in [DDL_MEDIA_EXPIRY, DDL_MEDIA_EXPIRY_INDEX] {
-        let _ = db.prepare(ddl).run().await;
+        let _ = db.run((ddl, vec![])).await;
     }
 }
 
-pub fn now_secs() -> u64 {
-    (js_sys::Date::now() / 1000.0) as u64
+/// The database's clock in unix seconds, the unit of every column here.
+pub fn now_secs(db: &impl Sql) -> u64 {
+    secs(db.now_ms())
 }
 
 /// Outcome of [`record_upload`].
@@ -247,18 +227,15 @@ pub enum RecordOutcome {
 
 /// Write the row for an object about to be stored.
 pub async fn record_upload(
-    db: &D1Database,
+    db: &impl Sql,
     key: &str,
     owner: &str,
     bytes: u64,
     expires_at: u64,
 ) -> Result<RecordOutcome> {
-    let args = insert_args(key, owner, bytes, now_secs(), expires_at);
-    let result = db.prepare(SQL_INSERT).bind(&to_js(&args))?.run().await?;
-    let changed = match result.meta()? {
-        Some(meta) => meta.changes.or(meta.rows_written),
-        None => None,
-    };
+    let args = insert_args(key, owner, bytes, now_secs(db), expires_at);
+    let done = db.run((SQL_INSERT, args.into())).await?;
+    let changed = done.changes.or(done.rows_written);
     match changed {
         Some(0) => Ok(RecordOutcome::Exists),
         Some(_) => Ok(RecordOutcome::Recorded),
@@ -269,11 +246,9 @@ pub async fn record_upload(
 }
 
 /// The row for `key`, if any.
-pub async fn row_for_key(db: &D1Database, key: &str) -> Result<Option<ExpiryRow>> {
-    db.prepare(SQL_ROW_FOR_KEY)
-        .bind(&to_js(&key_args(key)))?
-        .first::<ExpiryRow>(None)
-        .await
+pub async fn row_for_key(db: &impl Sql, key: &str) -> Result<Option<ExpiryRow>> {
+    let rows = db.rows((SQL_ROW_FOR_KEY, key_args(key).into())).await?;
+    Ok(rows.into_iter().next())
 }
 
 /// Whether an object's row is still there once the object has been written.
@@ -291,16 +266,9 @@ pub enum RowState {
 /// [`RowState::Gone`]: a DELETE or a sweep took the row and refunded it.
 /// [`RowState::Unknown`]: it may still be pending, so the upload must not be
 /// reported as stored.
-pub async fn confirm_upload(db: &D1Database, key: &str) -> RowState {
-    let run = async {
-        let result = db
-            .prepare(SQL_CONFIRM)
-            .bind(&to_js(&confirm_args(key)))?
-            .run()
-            .await?;
-        Ok::<_, Error>(result.meta()?.and_then(|m| m.changes.or(m.rows_written)))
-    };
-    match run.await {
+pub async fn confirm_upload(db: &impl Sql, key: &str) -> RowState {
+    let done = db.run((SQL_CONFIRM, confirm_args(key).into())).await;
+    match done.map(|d| d.changes.or(d.rows_written)) {
         Ok(Some(0)) => RowState::Gone,
         Ok(Some(_)) => RowState::Present,
         Ok(None) | Err(_) => RowState::Unknown,
@@ -308,153 +276,116 @@ pub async fn confirm_upload(db: &D1Database, key: &str) -> RowState {
 }
 
 /// Drop the row for `key` without a refund.
-pub async fn forget(db: &D1Database, key: &str) -> Result<()> {
-    db.prepare(SQL_DELETE_ROW)
-        .bind(&to_js(&key_args(key)))?
-        .run()
-        .await?;
+pub async fn forget(db: &impl Sql, key: &str) -> Result<()> {
+    db.run((SQL_DELETE_ROW, key_args(key).into())).await?;
     Ok(())
 }
 
 /// Delete every row of `owner`'s pod (deprovision; the objects and their
 /// bytes are accounted for by the caller, so no refund happens here).
-pub async fn forget_pod(db: &D1Database, owner: &str) -> Result<()> {
-    db.prepare(SQL_DELETE_POD_ROWS)
-        .bind(&to_js(&[Arg::Text(pod_prefix(owner))]))?
-        .run()
+pub async fn forget_pod(db: &impl Sql, owner: &str) -> Result<()> {
+    db.run((SQL_DELETE_POD_ROWS, vec![Arg::Text(pod_prefix(owner))]))
         .await?;
     Ok(())
 }
 
 /// The refund batch: return the bytes of the row for `key`, if there is one,
 /// and delete the row, in one D1 transaction.
-pub async fn refund_and_forget(db: &D1Database, key: &str) -> Result<()> {
-    let refund = db
-        .prepare(SQL_REFUND_IF_ROW)
-        .bind(&to_js(&refund_args(key, now_secs())))?;
-    let forget = db.prepare(SQL_DELETE_ROW).bind(&to_js(&key_args(key)))?;
-    db.batch(vec![refund, forget]).await?;
-    Ok(())
+pub async fn refund_and_forget(db: &impl Sql, key: &str) -> Result<()> {
+    db.transaction(vec![
+        (SQL_REFUND_IF_ROW, refund_args(key, now_secs(db)).into()),
+        (SQL_DELETE_ROW, key_args(key).into()),
+    ])
+    .await
 }
 
 /// The first [`SWEEP_PAGE`] rows due now.
-pub async fn due_rows(db: &D1Database) -> Result<Vec<ExpiryRow>> {
-    db.prepare(SQL_DUE)
-        .bind(&to_js(&[Arg::Int(now_secs() as i64)]))?
-        .all()
-        .await?
-        .results::<ExpiryRow>()
+pub async fn due_rows(db: &impl Sql) -> Result<Vec<ExpiryRow>> {
+    db.rows((SQL_DUE, vec![now_secs(db).into()])).await
 }
 
-/// The hourly sweep: schema first (a cron isolate may run before any fetch),
-/// then up to [`MAX_SWEEP_PAGES`] pages of due rows; per row, R2 delete then the refund batch. A
-/// failure keeps the row for the next run. Logs one line.
+/// The hourly sweep ([`run_sweep`]) on the worker's bindings.
 pub async fn sweep(env: &Env) {
     crate::payments::ensure_payment_schema(env, "REPLAY_DB").await;
     let Ok(db) = env.d1("REPLAY_DB") else {
         console_error!("{{\"media_sweep\":{{\"error\":\"REPLAY_DB unbound\"}}}}");
         return;
     };
-    ensure_media_schema(&db).await;
     let Ok(bucket) = env.bucket("PODS") else {
         console_error!("{{\"media_sweep\":{{\"error\":\"PODS unbound\"}}}}");
         return;
     };
-    let files = crate::zone_files::Stored {
-        bucket: &bucket,
-        db: &db,
-        quota_limit: 0,
-    };
-    let stats = crate::zone_files::sweep(&files).await;
+    let stats = run_sweep(&bucket, &db).await;
     console_log!("{}", stats.log_line());
+}
+
+/// Schema first (a cron isolate may run before any fetch), then up to
+/// [`MAX_SWEEP_PAGES`] pages of due rows; per row, R2 delete then the refund
+/// batch. A failure keeps the row for the next run.
+pub async fn run_sweep(bucket: &impl Objects, db: &impl Sql) -> SweepStats {
+    ensure_media_schema(db).await;
+    // The sweep reserves nothing, so it needs no quota limit.
+    crate::zone_files::sweep(&Stored {
+        bucket,
+        db,
+        quota_limit: 0,
+    })
+    .await
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
     use crate::pay_ledger::{DDL_QUOTA_USAGE, DDL_QUOTA_USAGE_LIMIT_EXPLICIT};
-    use rusqlite::{params_from_iter, types::Value, Connection};
+    use crate::sql::sqlite::Sqlite;
 
     pub(crate) const OWNER: &str =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const KEY: &str = "pods/aaaa/media/zones/zone1/1800000000000-0a1b-clip.mp4";
 
-    pub(crate) fn sql(args: &[Arg]) -> Vec<Value> {
-        args.iter()
-            .map(|a| match a {
-                Arg::Text(s) => Value::Text(s.clone()),
-                Arg::Int(n) => Value::Integer(*n),
-            })
-            .collect()
+    fn done<T>(f: impl std::future::Future<Output = T>) -> T {
+        futures::FutureExt::now_or_never(f).expect("SQLite never waits")
     }
 
-    pub(crate) fn db() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(DDL_QUOTA_USAGE).unwrap();
-        db.execute_batch(DDL_QUOTA_USAGE_LIMIT_EXPLICIT).unwrap();
-        db.execute_batch(DDL_MEDIA_EXPIRY).unwrap();
-        db.execute_batch(DDL_MEDIA_EXPIRY_INDEX).unwrap();
+    pub(crate) fn db() -> Sqlite {
+        let db = Sqlite::new();
+        db.script(DDL_QUOTA_USAGE);
+        db.script(DDL_QUOTA_USAGE_LIMIT_EXPLICIT);
         // Idempotent: a second bootstrap changes nothing.
-        db.execute_batch(DDL_MEDIA_EXPIRY).unwrap();
-        db.execute_batch(DDL_MEDIA_EXPIRY_INDEX).unwrap();
-        db.execute(
-            "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at) VALUES (?1, ?2, ?3, 0)",
-            rusqlite::params![OWNER, 1_i64 << 31, 0],
-        )
-        .unwrap();
+        for _ in 0..2 {
+            done(ensure_media_schema(&db));
+        }
+        db.script(&format!(
+            "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at) \
+             VALUES ('{OWNER}', {}, 0, 0)",
+            1_u64 << 31
+        ));
         db
     }
 
     /// Reserve + record, as the upload path does.
-    fn upload(db: &Connection, key: &str, bytes: u64, expires_at: u64) -> usize {
-        db.execute(
-            "UPDATE quota_usage SET used_bytes = used_bytes + ?2 WHERE pubkey = ?1",
-            rusqlite::params![OWNER, bytes as i64],
-        )
-        .unwrap();
-        db.execute(
-            SQL_INSERT,
-            params_from_iter(sql(&insert_args(key, OWNER, bytes, 1, expires_at))),
-        )
-        .unwrap()
+    fn upload(db: &Sqlite, key: &str, bytes: u64, expires_at: u64) -> RecordOutcome {
+        done(crate::quota::check_and_reserve_d1(db, OWNER, bytes, 0)).unwrap();
+        done(record_upload(db, key, OWNER, bytes, expires_at)).unwrap()
     }
 
-    /// The refund batch as one transaction, with the production binds.
-    pub(crate) fn refund(db: &mut Connection, key: &str) {
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            SQL_REFUND_IF_ROW,
-            params_from_iter(sql(&refund_args(key, 9))),
-        )
-        .unwrap();
-        tx.execute(SQL_DELETE_ROW, params_from_iter(sql(&key_args(key))))
-            .unwrap();
-        tx.commit().unwrap();
+    pub(crate) fn refund(db: &Sqlite, key: &str) {
+        done(refund_and_forget(db, key)).unwrap();
     }
 
-    fn due(db: &Connection, now: u64) -> Vec<(String, String, u64)> {
-        let mut stmt = db.prepare(SQL_DUE).unwrap();
-        stmt.query_map(params_from_iter(sql(&[Arg::Int(now as i64)])), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+    fn due(db: &Sqlite, now: u64) -> Vec<ExpiryRow> {
+        db.ms.set(now as f64 * 1000.0);
+        done(due_rows(db)).unwrap()
     }
 
-    pub(crate) fn used(db: &Connection) -> i64 {
-        db.query_row(
-            "SELECT used_bytes FROM quota_usage WHERE pubkey = ?1",
-            [OWNER],
-            |r| r.get(0),
-        )
-        .unwrap()
+    pub(crate) fn used(db: &Sqlite) -> i64 {
+        db.number("SELECT used_bytes FROM quota_usage")
     }
 
-    fn sweep_once(db: &mut Connection, now: u64) -> usize {
+    fn sweep_once(db: &Sqlite, now: u64) -> usize {
         let rows = due(db, now);
-        for (key, _, _) in &rows {
-            refund(db, key);
+        for row in &rows {
+            refund(db, &row.r2_key);
         }
         rows.len()
     }
@@ -462,127 +393,103 @@ pub(crate) mod tests {
     #[test]
     fn a_duplicate_key_records_nothing() {
         let db = db();
-        assert_eq!(upload(&db, KEY, 100, 50), 1);
-        assert_eq!(upload(&db, KEY, 100, 50), 0, "conflict changes no row");
+        assert_eq!(upload(&db, KEY, 100, 50), RecordOutcome::Recorded);
+        assert_eq!(upload(&db, KEY, 100, 50), RecordOutcome::Exists);
     }
 
     #[test]
     fn a_double_sweep_refunds_exactly_once() {
-        let mut db = db();
+        let db = db();
         upload(&db, KEY, 1000, 50);
         upload(&db, "other", 7, 10_000);
         assert_eq!(used(&db), 1007);
-        assert_eq!(sweep_once(&mut db, 100), 1);
+        assert_eq!(sweep_once(&db, 100), 1);
         assert_eq!(used(&db), 7);
         // The R2 delete succeeded but suppose the log was lost and the batch
         // is replayed for the same row: nothing more comes back.
-        refund(&mut db, KEY);
-        assert_eq!(sweep_once(&mut db, 100), 0);
+        refund(&db, KEY);
+        assert_eq!(sweep_once(&db, 100), 0);
         assert_eq!(used(&db), 7);
     }
 
     #[test]
     fn sweep_and_owner_delete_refund_once_between_them() {
-        let mut db = db();
+        let db = db();
         upload(&db, KEY, 1000, 50);
         // Both read the row before either deletes it.
         let rows = due(&db, 100);
-        refund(&mut db, KEY); // owner/admin DELETE
-        for (key, _, _) in &rows {
-            refund(&mut db, key); // sweep
+        refund(&db, KEY); // owner/admin DELETE
+        for row in &rows {
+            refund(&db, &row.r2_key); // sweep
         }
         assert_eq!(used(&db), 0);
-        let rows: i64 = db
-            .query_row("SELECT COUNT(*) FROM media_expiry", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 0);
+        assert_eq!(row_count(&db), 0);
     }
 
     #[test]
     fn an_orphan_row_returns_its_reservation() {
         // Crash between the row insert and the R2 put: the reservation and the
         // row exist, the object does not. The sweep returns the bytes.
-        let mut db = db();
+        let db = db();
         upload(&db, KEY, 4096, 50);
         assert_eq!(used(&db), 4096);
-        assert_eq!(sweep_once(&mut db, 50), 1, "due at expires_at");
+        assert_eq!(sweep_once(&db, 50), 1, "due at expires_at");
         assert_eq!(used(&db), 0);
     }
 
     #[test]
     fn rows_not_yet_due_are_left() {
-        let mut db = db();
+        let db = db();
         upload(&db, KEY, 10, 500);
-        assert_eq!(sweep_once(&mut db, 499), 0);
+        assert_eq!(sweep_once(&db, 499), 0);
         assert_eq!(used(&db), 10);
     }
 
     #[test]
     fn refunds_clamp_at_zero_and_never_touch_other_accounts() {
-        let mut db = db();
+        let db = db();
         upload(&db, KEY, 10, 50);
-        db.execute(
-            "UPDATE quota_usage SET used_bytes = 3 WHERE pubkey = ?1",
-            [OWNER],
-        )
-        .unwrap();
-        refund(&mut db, KEY);
+        db.script("UPDATE quota_usage SET used_bytes = 3");
+        refund(&db, KEY);
         assert_eq!(used(&db), 0);
     }
 
     #[test]
     fn the_due_page_is_bounded_and_oldest_first() {
-        let mut db = db();
+        let db = db();
         for i in 0..150u64 {
             upload(&db, &format!("k{i:03}"), 1, 1000 - i);
         }
         let page = due(&db, 10_000);
         assert_eq!(page.len(), SWEEP_PAGE, "SQL_DUE's LIMIT matches SWEEP_PAGE");
-        assert_eq!(page[0].0, "k149");
-        sweep_once(&mut db, 10_000);
+        assert_eq!(page[0].r2_key, "k149");
+        sweep_once(&db, 10_000);
         assert_eq!(due(&db, 10_000).len(), 50);
     }
 
-    pub(crate) fn row_count(db: &Connection) -> i64 {
-        db.query_row("SELECT COUNT(*) FROM media_expiry", [], |r| r.get(0))
-            .unwrap()
+    pub(crate) fn row_count(db: &Sqlite) -> i64 {
+        db.number("SELECT COUNT(*) FROM media_expiry")
     }
 
     #[test]
     fn a_delete_that_beat_the_put_leaves_no_row_to_confirm() {
         // F1: upload reserves and records, DELETE refunds and drops the row
         // while the R2 put is in flight; the post-put re-read must see Gone.
-        let mut db = db();
+        let db = db();
         upload(&db, KEY, 1000, 50);
-        refund(&mut db, KEY);
-        let found: Option<String> = db
-            .query_row(
-                SQL_ROW_FOR_KEY,
-                params_from_iter(sql(&key_args(KEY))),
-                |r| r.get(0),
-            )
-            .ok();
-        assert_eq!(
-            found, None,
-            "the row is gone, so the object must be removed"
-        );
+        refund(&db, KEY);
+        assert_eq!(done(row_for_key(&db, KEY)).unwrap(), None);
         assert_eq!(used(&db), 0, "refunded once, by the DELETE");
         // Without a race the row is there to be found.
         upload(&db, KEY, 1000, 50);
-        let found: String = db
-            .query_row(
-                SQL_ROW_FOR_KEY,
-                params_from_iter(sql(&key_args(KEY))),
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(found, KEY);
+        let found = done(row_for_key(&db, KEY)).unwrap().unwrap();
+        assert_eq!((found.r2_key.as_str(), found.bytes), (KEY, 1000));
     }
 
     #[test]
     fn deprovision_drops_only_that_pods_rows_so_a_sweep_cannot_refund_again() {
         // F3.
-        let mut db = db();
+        let db = db();
         let mine = "pods/aaaa/media/zones/z/1800000000000-0a1b-a.mp4";
         let mine2 = "pods/aaaa/media/zones/z/1800000000001-0a1b-b.mp4";
         let near = "pods/aaaab/media/zones/z/1800000000000-0a1b-c.mp4";
@@ -590,20 +497,15 @@ pub(crate) mod tests {
         for k in [mine, mine2, near, other] {
             upload(&db, k, 10, 50);
         }
-        db.execute(
-            SQL_DELETE_POD_ROWS,
-            params_from_iter(sql(&[Arg::Text(pod_prefix("aaaa"))])),
-        )
-        .unwrap();
+        done(forget_pod(&db, "aaaa")).unwrap();
         assert_eq!(row_count(&db), 2);
         // Deprovision already took the pod's bytes off; a later sweep finds
         // only the other pods' rows.
-        db.execute("UPDATE quota_usage SET used_bytes = 20", [])
-            .unwrap();
-        let mut keys: Vec<String> = due(&db, 100).into_iter().map(|r| r.0).collect();
+        db.script("UPDATE quota_usage SET used_bytes = 20");
+        let mut keys: Vec<String> = due(&db, 100).into_iter().map(|r| r.r2_key).collect();
         keys.sort();
         assert_eq!(keys, vec![near.to_string(), other.to_string()]);
-        assert_eq!(sweep_once(&mut db, 100), 2);
+        assert_eq!(sweep_once(&db, 100), 2);
         assert_eq!(used(&db), 0);
     }
 
@@ -621,72 +523,71 @@ pub(crate) mod tests {
         }
     }
 
-    fn confirm(db: &Connection, key: &str) -> usize {
-        db.execute(SQL_CONFIRM, params_from_iter(sql(&confirm_args(key))))
-            .unwrap()
+    fn confirm(db: &Sqlite, key: &str) -> RowState {
+        done(confirm_upload(db, key))
     }
 
     #[test]
     fn an_epub_upload_that_never_completes_is_swept_and_refunded() {
         const BOOK: &str = "pods/aaaa/media/zones/zone1/1800000000000-0a1b-book.epub";
-        let mut db = db();
+        let db = db();
         // The worker stopped between the reservation and the end of the put,
         // and the client is gone.
         upload(&db, BOOK, 20 << 20, 1_000 + PENDING_SECS);
-        assert_eq!(sweep_once(&mut db, 1_000 + PENDING_SECS - 1), 0);
-        assert_eq!(sweep_once(&mut db, 1_000 + PENDING_SECS), 1);
+        assert_eq!(sweep_once(&db, 1_000 + PENDING_SECS - 1), 0);
+        assert_eq!(sweep_once(&db, 1_000 + PENDING_SECS), 1);
         assert_eq!(used(&db), 0);
         // One that completes is kept for good.
         upload(&db, BOOK, 500, 1_000 + PENDING_SECS);
-        assert_eq!(confirm(&db, BOOK), 1);
-        assert_eq!(sweep_once(&mut db, 4_000_000_000), 0);
+        assert_eq!(confirm(&db, BOOK), RowState::Present);
+        assert_eq!(sweep_once(&db, 4_000_000_000), 0);
         assert_eq!(used(&db), 500);
     }
 
     #[test]
     fn a_delete_during_an_epub_upload_leaves_nothing_to_confirm() {
-        let mut db = db();
+        let db = db();
         upload(&db, KEY, 1000, PENDING_SECS);
-        refund(&mut db, KEY);
-        assert_eq!(confirm(&db, KEY), 0, "so the upload removes its object");
+        refund(&db, KEY);
+        assert_eq!(
+            confirm(&db, KEY),
+            RowState::Gone,
+            "so the upload removes its object"
+        );
         assert_eq!(used(&db), 0);
     }
 
     #[test]
     fn simultaneous_deletes_of_an_epub_refund_it_once() {
-        let mut db = db();
+        let db = db();
         upload(&db, "other", 700, NEVER);
         upload(&db, KEY, 1000, PENDING_SECS);
         confirm(&db, KEY);
         // Both requests read the row, then both run the refund batch.
-        refund(&mut db, KEY);
-        refund(&mut db, KEY);
+        refund(&db, KEY);
+        refund(&db, KEY);
         assert_eq!(used(&db), 700);
     }
 
     #[test]
     fn simultaneous_deletes_of_an_epub_from_before_rows_refund_it_once() {
         // Such a file has no row: each DELETE first claims one.
-        let claim = |db: &Connection| {
-            db.execute(
-                SQL_INSERT,
-                params_from_iter(sql(&insert_args(KEY, OWNER, 1000, 9, 9))),
-            )
-            .unwrap()
-        };
-        let mut db = db();
-        db.execute("UPDATE quota_usage SET used_bytes = 1700", [])
-            .unwrap();
-        assert_eq!(claim(&db), 1);
-        assert_eq!(claim(&db), 0, "the second shares the first's row");
-        refund(&mut db, KEY);
-        refund(&mut db, KEY);
+        let claim = |db| done(record_upload(db, KEY, OWNER, 1000, 9)).unwrap();
+        let db = db();
+        db.script("UPDATE quota_usage SET used_bytes = 1700");
+        assert_eq!(claim(&db), RecordOutcome::Recorded);
+        assert_eq!(
+            claim(&db),
+            RecordOutcome::Exists,
+            "the second shares the first's row"
+        );
+        refund(&db, KEY);
+        refund(&db, KEY);
         assert_eq!(used(&db), 700);
         // One that claims after the first has finished finds the object gone
         // and drops its claim without a refund.
-        assert_eq!(claim(&db), 1);
-        db.execute(SQL_DELETE_ROW, params_from_iter(sql(&key_args(KEY))))
-            .unwrap();
+        assert_eq!(claim(&db), RecordOutcome::Recorded);
+        done(forget(&db, KEY)).unwrap();
         assert_eq!((used(&db), row_count(&db)), (700, 0));
     }
 

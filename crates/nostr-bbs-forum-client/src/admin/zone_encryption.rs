@@ -1755,7 +1755,7 @@ fn ZoneKeyCard(
                                 on:click=move |_| {
                                     let asked = keys.recheck_grants();
                                     status.set(Some(if asked {
-                                        "Asked the relay for your grants again. A key found is adopted automatically.".into()
+                                        "Asked the relay for your grants again. A key found is adopted automatically; if your signing extension has to open messages for it, the page offers that first.".into()
                                     } else {
                                         "Not connected to the relay yet; try again in a moment.".into()
                                     }));

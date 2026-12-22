@@ -123,3 +123,20 @@ force needs: the relay tombstones it under its author and deletes it, the `kanba
 that the move was admitted, and the attestation is kept in the audit log, because that table has no column for a removal
 record and the schema is not changed. Commit `b668d8ed`; test
 `a_spent_legacy_kanban_approval_is_removable_with_an_attestation`.
+
+## Note (2026-12-22): a card's zone is its board's, and an approval is for the card's text
+
+The text above is unchanged and no header field changes. Not deployed.
+
+- **Zone.** The relay checks write access to a card against the zone of its stored board, and refuses a version whose zone
+  tag differs, whoever signs it (`relay_do/kanban_zone.rs`). It serves such a version, if already stored, only to its
+  author and to admins; both clients leave it out (`KanbanBoard::holds`, `fold_board_cards`). A board keeps the zone it was
+  first stored with. Only the key in its coordinate can replace it, and of those keys only an admin's may change the zone;
+  its cards must then be published again. A card whose board is not stored is judged by its own tag, as before.
+- **Authors.** Unchanged: whoever may write to the zone may replace any card on its boards, and the newest version wins
+  across authors. That is the shared board the `kanban` module documents; this record assumes it and does not decide it.
+- **Approval.** A request names the title and description it asks about (`card_text`), and an approval admits a move of
+  that text only. Assignees, due date and rank may change meanwhile. A request without the tag approves no move, so moves
+  pending from before must be asked for again before `KANBAN_APPROVAL_GATE` is set to `enforce`.
+
+Operator steps: `docs/runbooks/kanban-card-zones.md`.

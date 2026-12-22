@@ -32,7 +32,19 @@ use receipt::{
     req_wire_id, route, watch_due, wire_id, AuthReply, HandshakeView, ReqLedger, Route, Watch,
     WatchDue, AUTH_ANSWER_TIMEOUT_MS, AUTH_SIGN_TIMEOUT_MS,
 };
-use sign_in::{AskAgain, RelayFault, SignIn, SignInLedger, SignerAnswer, Unsigned};
+use sign_in::{AskAgain, Cue, RelayFault, SignIn, SignInLedger, SignerAnswer, Unsigned};
+
+/// Why an event that shows an attachment's key is not sent.
+const KEY_IN_CLEAR: &str = "Not sent: it contains the link of an encrypted attachment, and would \
+     be readable by the server. Remove the link.";
+
+/// Whether `event` would show a relay the key of an encrypted attachment
+/// (ADR-2052). Every event passes here before it leaves, of any kind: an
+/// encrypted one holds only ciphertext, so a key found is a key in clear.
+fn shows_attachment_key(event: &NostrEvent) -> bool {
+    use nostr_bbs_core::attachment::carries_key;
+    carries_key(&event.content) || event.tags.iter().flatten().any(|v| carries_key(v))
+}
 
 /// Default relay URL when VITE_RELAY_URL is not set.
 const DEFAULT_RELAY_URL: &str = "wss://relay.example.com";
@@ -575,6 +587,9 @@ impl RelayConnection {
                 AskAgain::Sign if !socket_open(&inner) => AskAgain::Reconnect,
                 ask => ask,
             };
+            if ask != AskAgain::Wait {
+                inner.sign_in.member_asked();
+            }
             if ask == AskAgain::Sign {
                 // Unresolved again: writes wait for the answer once more.
                 inner.auth_refused = false;
@@ -612,6 +627,7 @@ impl RelayConnection {
     pub fn set_auth_signer(&self, signer: AuthSignCallback) {
         self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(false);
             inner.auth_signer = Some(signer);
             inner.auth_signer_async = None;
         });
@@ -622,15 +638,59 @@ impl RelayConnection {
     pub fn set_auth_signer_async(&self, signer: AuthSignAsyncCallback) {
         self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(true);
             inner.auth_signer = None;
             inner.auth_signer_async = Some(signer);
         });
+        let conn = self.clone();
+        crate::auth::nip07::when_it_answers(Rc::new(move || conn.signer_cue(Cue::Signed)));
+        self.watch_visibility();
+    }
+
+    /// Tell the sign-in each time the page comes back into view.
+    fn watch_visibility(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            thread_local!(static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            if WATCHING.replace(true) {
+                return;
+            }
+            let conn = self.clone();
+            let page = doc.clone();
+            gloo::events::EventListener::new(&doc, "visibilitychange", move |_| {
+                if !page.hidden() {
+                    conn.signer_cue(Cue::Visible);
+                }
+            })
+            .forget();
+        }
+    }
+
+    /// `cue` suggests the signer would sign now: ask it, on the same socket,
+    /// if the sign-in is waiting for it ([`SignInLedger::on_cue`]).
+    pub(crate) fn signer_cue(&self, cue: Cue) {
+        let ask = self.with_inner(|rc| {
+            let mut inner = rc.borrow_mut();
+            let ask = inner.sign_in.on_cue(cue, host::now_ms()) && socket_open(&inner);
+            if ask {
+                inner.auth_refused = false;
+                inner.auth_note = None;
+            }
+            ask
+        });
+        if ask {
+            self.with_inner(ask_auth_signature);
+        }
     }
 
     /// Nobody is signed in: a challenge from here on has no signer.
     pub fn clear_auth_signer(&self) {
         self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(false);
             inner.auth_signer = None;
             inner.auth_signer_async = None;
         });
@@ -1108,11 +1168,16 @@ impl RelayConnection {
         self.send_raw(&close_msg);
     }
 
-    /// Publish a signed event to the relay.
+    /// Publish a signed event to the relay. One that carries an attachment's
+    /// key in clear is dropped.
     pub fn publish(&self, event: &NostrEvent) {
-        let msg = serde_json::json!(["EVENT", event]);
-        let serialized = serde_json::to_string(&msg).unwrap_or_default();
-        self.send_or_defer_write(&serialized);
+        match event_frame(event) {
+            Ok(frame) => self.send_or_defer_write(&frame),
+            Err(_why) => {
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::error_1(&_why.into());
+            }
+        }
     }
 
     /// Send an EVENT (write) frame, or DEFER it until NIP-42 AUTH completes.
@@ -1155,13 +1220,24 @@ impl RelayConnection {
         event: &NostrEvent,
         on_ok: Option<PublishCallback>,
     ) -> Result<(), String> {
+        let frame = match event_frame(event) {
+            Ok(frame) => frame,
+            // Answered as a refusal by the relay is, which every caller shows.
+            Err(why) if why == KEY_IN_CLEAR => {
+                if let Some(cb) = on_ok {
+                    cb(false, why);
+                }
+                return Ok(());
+            }
+            Err(why) => return Err(why),
+        };
         let event_id = event.id.clone();
         self.with_inner(|rc| {
             rc.borrow_mut()
                 .pending_publishes
                 .insert(event_id, PendingPublish { on_ok });
         });
-        self.send_or_defer_write(&event_frame(event)?);
+        self.send_or_defer_write(&frame);
         Ok(())
     }
 
@@ -1333,7 +1409,15 @@ pub async fn publish_to(url: &str, event: &NostrEvent, timeout_ms: i32) -> Resul
 
 /// The wire frame that publishes `event`. A function of the event alone, so
 /// every relay it is sent to receives the same bytes.
+///
+/// # Errors
+///
+/// An event that would show a relay the key of an encrypted attachment has no
+/// frame, so there is nothing to send.
 pub fn event_frame(event: &NostrEvent) -> Result<String, String> {
+    if shows_attachment_key(event) {
+        return Err(KEY_IN_CLEAR.to_string());
+    }
     serde_json::to_string(&serde_json::json!(["EVENT", event]))
         .map_err(|e| format!("serialize error: {e}"))
 }
@@ -1995,6 +2079,7 @@ fn on_auth_signature(
         (SignerAnswer::GiveUp, Err((_, reason))) => {
             refuse_auth(inner_rc, RelayFault::Silent, &reason);
         }
+        (SignerAnswer::Ask, _) => ask_auth_signature(inner_rc),
         _ => {}
     }
 }
@@ -2276,7 +2361,7 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
         "AUTH" => {
             if arr.len() >= 2 {
                 if let Some(challenge) = arr[1].as_str() {
-                    {
+                    let held = {
                         let mut inner = inner_rc.borrow_mut();
                         if !inner.sign_in.challenged(challenge) {
                             return;
@@ -2286,8 +2371,22 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
                         // `sent_at` must not drive this handshake's clock.
                         inner.pending_auth = None;
                         inner.auth_refused = false;
+                        // The handshake is bounded while it waits as well.
+                        let held = inner.sign_in.holds_back();
+                        if held {
+                            inner.auth_challenge_at = Some(host::now_ms());
+                        }
+                        held
+                    };
+                    if !held {
+                        ask_auth_signature(inner_rc);
+                    } else if inner_rc.borrow().sign_in.state().is_waiting() {
+                        publish_sign_in(inner_rc);
+                        arm_auth_stall_check(inner_rc, AUTH_SIGN_TIMEOUT_MS);
+                    } else {
+                        let why = "the signer did not sign earlier, and has not been asked again";
+                        refuse_auth(inner_rc, RelayFault::Silent, why);
                     }
-                    ask_auth_signature(inner_rc);
                 }
             }
         }
@@ -2863,5 +2962,56 @@ impl RelayConnection {
                 cb(authed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_key_tests {
+    use super::*;
+
+    /// Reports, quotes, pins, calendar entries, profiles: whatever the kind,
+    /// a key in clear is not sent, in the text or in a tag.
+    #[test]
+    fn no_event_of_any_kind_takes_an_attachments_key_out_in_clear() {
+        let link = format!(
+            "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=a.epub",
+            "Q".repeat(58)
+        );
+        let event = |kind: u64, content: &str, tag: &str| NostrEvent {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1,
+            kind,
+            tags: vec![vec!["report".into(), tag.into()]],
+            content: content.into(),
+            sig: "c".repeat(128),
+        };
+        for kind in [0, 1, 41, 42, 1984, 31923] {
+            for link in nostr_bbs_core::attachment::link_spellings(&link) {
+                let refused = Err(KEY_IN_CLEAR.to_string());
+                assert_eq!(event_frame(&event(kind, &format!("x {link}"), "")), refused);
+                assert_eq!(event_frame(&event(kind, "", &link)), refused);
+            }
+            assert!(event_frame(&event(kind, "https://x.test/a.png", "spam")).is_ok());
+        }
+        let quiet = RelayConnection::to_url("wss://relay.example.com");
+        quiet.publish(&event(1, &link, ""));
+        assert_eq!(quiet.queued_frames(), 0);
+        quiet.publish(&event(1, "hello", ""));
+        assert_eq!(quiet.queued_frames(), 1);
+        let answer = Rc::new(RefCell::new(None));
+        let seen = answer.clone();
+        let relay = RelayConnection::to_url("wss://relay.example.com");
+        relay
+            .publish_with_ack(
+                &event(1984, "", &link),
+                Some(Rc::new(move |ok, why| *seen.borrow_mut() = Some((ok, why)))),
+            )
+            .unwrap();
+        assert_eq!(
+            answer.borrow().clone(),
+            Some((false, KEY_IN_CLEAR.to_string()))
+        );
+        assert_eq!(relay.queued_frames(), 0);
     }
 }

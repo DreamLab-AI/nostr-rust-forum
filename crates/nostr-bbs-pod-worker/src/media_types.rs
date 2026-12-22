@@ -75,7 +75,7 @@ pub enum Refusal {
     /// Name off-grammar, or a video's time too far from now: 400
     /// `bad_object_name`.
     BadObjectName,
-    /// A file the server could read, for an end-to-end encrypted zone: 415
+    /// An unencrypted file for an end-to-end encrypted zone: 415
     /// `encryption_required`.
     EncryptionRequired,
     /// No `Content-Length` on a zone object write: 411 `length_required`.
@@ -121,7 +121,8 @@ impl Refusal {
             Refusal::ContentMismatch => "File contents do not match its type",
             Refusal::BadObjectName => "Object name is not a valid attachment name",
             Refusal::EncryptionRequired => {
-                "This zone is end-to-end encrypted, and the file would be stored unencrypted"
+                "This zone is end-to-end encrypted, so files must be encrypted before upload. \
+                 Update or reload the forum and try again"
             }
             Refusal::LengthRequired => "A Content-Length header is required for zone uploads",
         }
@@ -140,6 +141,46 @@ pub enum Upload {
     },
     /// An EPUB (kept like images).
     Epub,
+    /// An encrypted file from an end-to-end encrypted zone (ADR-2052). What is
+    /// in it is unknown here.
+    Sealed {
+        /// Removal time, for a temporary one.
+        expires_at: Option<u64>,
+    },
+}
+
+impl Upload {
+    /// Removal time (unix seconds) of an object that has one.
+    pub fn expires_at(self) -> Option<u64> {
+        match self {
+            Upload::Video { expires_at } => Some(expires_at),
+            Upload::Sealed { expires_at } => expires_at,
+            Upload::Epub | Upload::Image => None,
+        }
+    }
+
+    /// Whether the object is stored through a `media_expiry` row: everything
+    /// but a plain picture. The same files as [`has_row`] by name.
+    pub fn has_row(self) -> bool {
+        self != Upload::Image
+    }
+}
+
+/// Whether an object name is an encrypted attachment's (by extension; the
+/// grammar is [`SealedName`]).
+fn is_sealed_file(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(SEALED_SUFFIX)
+}
+
+/// Whether objects of this name are removed on a date.
+pub fn has_expiry(name: &str) -> bool {
+    is_video_name(name) || SealedName::parse(name).is_some_and(|n| n.expires_at().is_some())
+}
+
+/// Whether objects of this name are stored and deleted through a
+/// `media_expiry` row: videos, EPUBs and encrypted files.
+pub fn has_row(name: &str) -> bool {
+    kind_for_name(name).is_some() || is_sealed_file(name)
 }
 
 /// Inputs to [`check_zone_upload`].
@@ -155,9 +196,9 @@ pub struct UploadCheck<'a> {
     pub body: &'a [u8],
     /// Request-arrival clock (unix seconds).
     pub arrival_secs: u64,
-    /// `ZONE_MEDIA_VIDEO_EPUB` is not `"off"`.
+    /// `ZONE_MEDIA_VIDEO_EPUB`.
     pub enabled: bool,
-    /// Whether the zone is end-to-end encrypted
+    /// Whether the zone takes only encrypted files
     /// (`zone_media::requires_encryption`).
     pub encrypted_zone: bool,
 }
@@ -192,16 +233,6 @@ pub fn judge_zone_put(policy: &ZonePolicy, put: &ZonePut<'_>) -> Result<Upload, 
     })
 }
 
-impl Upload {
-    /// Removal time (unix seconds) of an object that has one.
-    pub fn expires_at(self) -> Option<u64> {
-        match self {
-            Upload::Video { expires_at } => Some(expires_at),
-            Upload::Epub | Upload::Image => None,
-        }
-    }
-}
-
 /// Decide from the headers alone, before the body is read, whether a zone
 /// object write can be refused: a video or EPUB name with no `Content-Length`
 /// is 411, and a length above the largest cap that could apply to `name` is
@@ -214,10 +245,12 @@ pub fn precheck_declared_length(
     declared_len: Option<u64>,
     other_cap: u64,
 ) -> Result<(), Refusal> {
-    let kind = kind_for_name(name);
-    let cap = kind.map_or(other_cap, Kind::max_bytes);
+    let own_cap = kind_for_name(name)
+        .map(Kind::max_bytes)
+        .or_else(|| SealedName::parse(name).map(|n| n.retention.max_sealed_bytes()));
+    let cap = own_cap.unwrap_or(other_cap);
     match declared_len {
-        None if kind.is_some() => Err(Refusal::LengthRequired),
+        None if own_cap.is_some() => Err(Refusal::LengthRequired),
         None => Ok(()),
         Some(n) if n > cap => Err(Refusal::TooLarge),
         Some(_) => Ok(()),
@@ -228,15 +261,20 @@ pub fn precheck_declared_length(
 /// against extension, size, magic bytes, name. Anything that is neither by
 /// extension nor by declared type is [`Upload::Image`].
 pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
+    if is_sealed_file(c.name) {
+        return check_sealed_upload(c);
+    }
+    // Pictures too, and whatever the switch says: with it off nothing at all
+    // can be attached in an encrypted zone.
+    if c.encrypted_zone {
+        return Err(Refusal::EncryptionRequired);
+    }
     let by_name = kind_for_name(c.name);
     if by_name.is_none() && !is_video_or_epub_type(c.content_type) {
         return Ok(Upload::Image);
     }
     if !c.enabled {
         return Err(Refusal::Disabled);
-    }
-    if c.encrypted_zone {
-        return Err(Refusal::EncryptionRequired);
     }
     let kind = match by_name {
         Some(k) if media_type(c.content_type) == k.canonical_type() => k,
@@ -264,6 +302,32 @@ pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
             })
         }
     }
+}
+
+/// The rules for an encrypted file: the switch, the opaque type, the name, its
+/// size class, and that it has the form of an age file. Whether it really is
+/// one, and what it holds, cannot be checked here; the clients check it before encrypting and after decrypting.
+/// The switch stops all of them, because a picture cannot be told from a book.
+fn check_sealed_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
+    if !c.enabled {
+        return Err(Refusal::Disabled);
+    }
+    if media_type(c.content_type) != SEALED_TYPE {
+        return Err(Refusal::UnsupportedType);
+    }
+    let name = SealedName::parse(c.name).ok_or(Refusal::BadObjectName)?;
+    let cap = name.retention.max_sealed_bytes();
+    if c.declared_len.is_some_and(|n| n > cap) || c.body.len() as u64 > cap {
+        return Err(Refusal::TooLarge);
+    }
+    if !has_age_form(c.body) {
+        return Err(Refusal::ContentMismatch);
+    }
+    let expires_at = name.expires_at();
+    if expires_at.is_some() && (name.ms / 1000).abs_diff(c.arrival_secs) > NAME_CLOCK_SKEW_SECS {
+        return Err(Refusal::BadObjectName);
+    }
+    Ok(Upload::Sealed { expires_at })
 }
 
 /// The type to serve for a stored zone object of one of these kinds:
@@ -367,6 +431,14 @@ mod tests {
         );
     }
 
+    fn sealed(len: usize) -> Vec<u8> {
+        let line = "Q".repeat(43);
+        let mut v = AGE_MAGIC.to_vec();
+        v.extend(format!("-> X25519 {line}\n{line}\n--- {line}\n").bytes());
+        v.resize(len, 0x5A);
+        v
+    }
+
     #[test]
     fn the_deployments_settings_reach_the_rules() {
         let zones = r#"[{"id":"plain"},{"id":"sealed","encrypted":true}]"#;
@@ -397,30 +469,155 @@ mod tests {
         assert_eq!(put("sealed", None, None), refused, "an unset gate is on");
         assert_eq!(put("sealed", Some("true"), Some("on")), refused);
         assert_eq!(put("sealed", Some("false"), None), Ok(Upload::Epub));
-        assert_eq!(put("plain", None, Some(" OFF ")), Err(Refusal::Disabled));
+        for on in ["1", "on", "True", "enabled", "perhaps"] {
+            assert_eq!(put("sealed", Some(on), None), refused, "{on}");
+        }
+        for off in ["", "off", "0", "no", "disabled", " False "] {
+            assert_eq!(put("sealed", Some(off), None), Ok(Upload::Epub), "{off}");
+        }
+        for off in [" OFF ", "false", "0", "", "disabled", "yes"] {
+            assert_eq!(
+                put("plain", None, Some(off)),
+                Err(Refusal::Disabled),
+                "{off}"
+            );
+        }
     }
 
     #[test]
-    fn an_encrypted_zone_takes_no_video_or_epub() {
-        let put = |name: &str, content_type: &str, body: &[u8]| {
+    fn encrypted_files_are_taken_unseen_by_size_class_and_kept_or_expired() {
+        const TEMP: &str = "1800000000000-0a1b-temp.age";
+        const KEEP: &str = "1700000000000-0a1b-keep.age";
+        let exp = NOW + VIDEO_LIFETIME_SECS;
+        assert_eq!(
+            check(TEMP, SEALED_TYPE, &sealed(300)),
+            Ok(Upload::Sealed {
+                expires_at: Some(exp)
+            })
+        );
+        assert_eq!(
+            check(KEEP, SEALED_TYPE, &sealed(300)),
+            Ok(Upload::Sealed { expires_at: None })
+        );
+        // Each class has its own cap, checked from the header alone too.
+        for (name, retention) in [(TEMP, Retention::Temporary), (KEEP, Retention::Kept)] {
+            let cap = retention.max_sealed_bytes();
+            assert!(check(name, SEALED_TYPE, &sealed(cap as usize)).is_ok());
+            assert_eq!(
+                check(name, SEALED_TYPE, &sealed(cap as usize + 1)),
+                Err(Refusal::TooLarge)
+            );
+            assert_eq!(precheck_declared_length(name, Some(cap), 1), Ok(()));
+            assert_eq!(
+                precheck_declared_length(name, Some(cap + 1), u64::MAX),
+                Err(Refusal::TooLarge)
+            );
+            assert_eq!(
+                precheck_declared_length(name, None, u64::MAX),
+                Err(Refusal::LengthRequired)
+            );
+        }
+        // Not an age file, a telling type, an off-grammar name, a stale clock.
+        for (name, ct, body, want) in [
+            (KEEP, SEALED_TYPE, epub(0), Refusal::ContentMismatch),
+            (
+                KEEP,
+                "application/epub+zip",
+                sealed(300),
+                Refusal::UnsupportedType,
+            ),
+            (
+                "1700000000000-0a1b-my_book.age",
+                SEALED_TYPE,
+                sealed(300),
+                Refusal::BadObjectName,
+            ),
+            (
+                "1700000000000-0a1b-temp.age",
+                SEALED_TYPE,
+                sealed(300),
+                Refusal::BadObjectName,
+            ),
+        ] {
+            assert_eq!(check(name, ct, &body), Err(want), "{name} {ct}");
+        }
+        let off = UploadCheck {
+            name: KEEP,
+            content_type: SEALED_TYPE,
+            declared_len: None,
+            body: &sealed(300),
+            arrival_secs: NOW,
+            enabled: false,
+            encrypted_zone: false,
+        };
+        assert_eq!(check_zone_upload(&off), Err(Refusal::Disabled));
+        assert!(has_expiry(TEMP) && has_expiry(VIDEO));
+        assert!(!has_expiry(KEEP) && !has_expiry(BOOK));
+        assert!([TEMP, KEEP, VIDEO, BOOK].into_iter().all(has_row) && !has_row("a.png"));
+        for upload in [
+            Upload::Sealed { expires_at: None },
+            Upload::Sealed {
+                expires_at: Some(1),
+            },
+            Upload::Video { expires_at: 1 },
+            Upload::Epub,
+        ] {
+            assert!(upload.has_row(), "{upload:?}");
+        }
+        assert!(!Upload::Image.has_row());
+    }
+
+    #[test]
+    fn an_encrypted_zone_takes_no_unencrypted_file() {
+        let put = |name: &str, content_type: &str, body: &[u8], enabled: bool| {
             check_zone_upload(&UploadCheck {
                 name,
                 content_type,
                 declared_len: Some(body.len() as u64),
                 body,
                 arrival_secs: NOW,
-                enabled: true,
+                enabled,
                 encrypted_zone: true,
             })
         };
-        let refused = Err(Refusal::EncryptionRequired);
-        assert_eq!(put(VIDEO, "video/mp4", &mp4()), refused);
-        assert_eq!(put(BOOK, "application/epub+zip", &epub(0)), refused);
-        // Named or typed to look like something else.
-        assert_eq!(put("a.png", "video/mp4", &mp4()), refused);
-        assert_eq!(put(VIDEO, "image/png", &mp4()), refused);
-        // Pictures are taken there as before.
-        assert_eq!(put("a.png", "image/png", b"x"), Ok(Upload::Image));
+        let clear: [(&str, &str, Vec<u8>); 6] = [
+            // Named or typed to look like something else.
+            ("a.png", "video/mp4", mp4()),
+            (VIDEO, "image/png", mp4()),
+            ("1700000000000-0a1b-pic.jpg", "image/jpeg", vec![0xFF; 2000]),
+            ("pic.png", "application/octet-stream", vec![0; 2000]),
+            (VIDEO, "video/mp4", mp4()),
+            (BOOK, "application/epub+zip", epub(0)),
+        ];
+        for (name, ct, body) in &clear {
+            // The kill switch does not let them in again.
+            for enabled in [true, false] {
+                assert_eq!(
+                    put(name, ct, body, enabled),
+                    Err(Refusal::EncryptionRequired),
+                    "{name} {enabled}"
+                );
+            }
+        }
+        // Calling a clear file encrypted does not get it in, nor does the first
+        // line of an age file put before one.
+        let mut dressed = AGE_MAGIC.to_vec();
+        dressed.extend(b"<!doctype html><p>readable</p>".repeat(20));
+        assert_eq!(
+            put("1700000000000-0a1b-keep.age", SEALED_TYPE, &dressed, true),
+            Err(Refusal::ContentMismatch)
+        );
+        assert_eq!(
+            put("1700000000000-0a1b-keep.age", SEALED_TYPE, &epub(0), true),
+            Err(Refusal::ContentMismatch)
+        );
+        assert!(put(
+            "1700000000000-0a1b-keep.age",
+            SEALED_TYPE,
+            &sealed(300),
+            true
+        )
+        .is_ok());
     }
 
     #[test]

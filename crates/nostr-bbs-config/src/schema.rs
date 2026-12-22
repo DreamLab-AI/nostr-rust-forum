@@ -142,7 +142,7 @@ impl Preview {
 /// plain string env var `ENCRYPTION_ENABLED` (`"true"` / `"false"`) into the relay
 /// and pod workers' `[vars]` and the forum client's `window.__ENV__`; anything
 /// other than the exact string `"true"` means off (the pod worker takes an unset
-/// variable as on, so it never stores a clear file by omission). Turning the gate off stops
+/// variable as on, so it never stores a clear file by omission, ADR-2052). Turning the gate off stops
 /// new messages being encrypted but never makes history unreadable: clients
 /// still decrypt `zk`-tagged messages with any key they hold.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

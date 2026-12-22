@@ -45,6 +45,7 @@ pub(crate) mod governance_evidence_tests;
 #[cfg(test)]
 pub(crate) mod governance_harness;
 mod kanban_gate;
+mod kanban_zone;
 #[cfg(test)]
 mod moderator_removal_tests;
 #[cfg(test)]
@@ -194,6 +195,9 @@ pub struct NostrRelayDO {
     pub(crate) ref_memos: reference_lookup::TargetMemos,
     /// Short-TTL memo of channels with no channel_zones row (finding 4).
     pub(crate) channel_zone_none_cache: TtlCache<()>,
+    /// Short-TTL memo of the zone of each stored kanban board, by coordinate,
+    /// for reading its cards.
+    pub(crate) board_zone_cache: TtlCache<kanban_zone::StoredBoard>,
     /// Memory copy of message-count snapshots per `(value, since)`; the
     /// durable copy is in DO storage (`count_snap:` keys).
     pub(crate) count_cache: TtlCache<read_cache::CountSnapshot>,
@@ -256,6 +260,7 @@ impl DurableObject for NostrRelayDO {
                 NEGATIVE_LOOKUP_TTL_SECS,
             ),
             channel_zone_none_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
+            board_zone_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
             count_cache: TtlCache::new(read_cache::COUNT_CACHE_TTL_SECS),
             count_inflight: RefCell::new(std::collections::HashSet::new()),
             count_full_running: std::cell::Cell::new(0),

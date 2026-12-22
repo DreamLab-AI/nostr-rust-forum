@@ -844,7 +844,8 @@ pub async fn harvest<R: Relay>(
         } else {
             rows.push(ZoneRow {
                 id,
-                text: r.text,
+                // Indexed by an attachment's name, never by its key.
+                text: Zeroizing::new(nostr_bbs_core::attachment::name_sealed_links(&r.text)),
                 epoch: r.epoch,
                 zone_pk: r.zone_pk,
                 created_at: r.created_at,

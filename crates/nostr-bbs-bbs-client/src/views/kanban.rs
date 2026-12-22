@@ -2,7 +2,7 @@
 //!
 //! Speaks Kanbanstr-compatible addressable kind-30301 (board) and kind-30302
 //! (card) scoped by `["zone", id]` using `nostr_bbs_core::kanban`, with:
-//! - Multi-author newest-wins card folding (`fold_cards`)
+//! - Multi-author newest-wins card folding (`fold_board_cards`)
 //! - Mobile-friendly column filter tabs + desktop horizontal column grid
 //! - Create card, move card across columns (including approval-gated columns
 //!   raising kind-31402 ActionRequest), and kind-38000 "Send to agent" dispatch!
@@ -18,12 +18,19 @@ use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 use nostr_bbs_core::governance::KIND_ACTION_REQUEST;
 use nostr_bbs_core::kanban::{
-    fold_cards, KanbanBoard, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
-    PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
+    fold_board_cards, KanbanBoard, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD,
+    KIND_KANBAN_CARD, PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
 };
 
 use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
 use crate::router::{use_router, Route};
+
+/// The cards `board` shows, from every card version received.
+fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCard> {
+    let mut cards = fold_board_cards(board, versions);
+    cards.retain(|c| !c.deleted);
+    cards
+}
 
 /// Per-zone Kanban board (`#/z/<zone>/kanban`).
 #[component]
@@ -342,15 +349,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                     return view! { <EmptyCard title="Loading board…" body="Waiting for board definition." /> }.into_any();
                 };
 
-                let all_folded: Vec<KanbanCard> = fold_cards(
-                    raw_cards
-                        .get()
-                        .into_iter()
-                        .filter(|c| c.board == coord),
-                )
-                .into_iter()
-                .filter(|c| !c.deleted)
-                .collect();
+                let all_folded = visible_cards(&board, raw_cards.get());
 
                 let filter_sel = col_filter.get();
                 let cols_for_tabs = board.columns.clone();
@@ -470,5 +469,53 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: u64, at: u64, zone: Option<&str>, tags: Vec<Vec<String>>) -> NostrEvent {
+        let mut tags = tags;
+        tags.extend(zone.map(|z| vec!["zone".into(), z.into()]));
+        NostrEvent {
+            id: format!("{at:064}"),
+            pubkey: "22".repeat(32),
+            created_at: at,
+            kind,
+            tags,
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_board_shows_the_newest_version_in_its_own_zone() {
+        let board_tags = vec![
+            vec!["d".into(), "board1".into()],
+            vec!["col".into(), "todo".into(), "To do".into(), "0".into()],
+        ];
+        let board = event(KIND_KANBAN_BOARD, 1, Some("family"), board_tags);
+        let board = KanbanBoard::from_event(&board).unwrap();
+        let card = |at: u64, zone: Option<&str>| {
+            let tags = vec![
+                vec!["d".into(), "card1".into()],
+                vec!["a".into(), board.coord()],
+                vec![STATUS_TAG.into(), "todo".into()],
+            ];
+            KanbanCard::from_event(&event(KIND_KANBAN_CARD, at, zone, tags)).unwrap()
+        };
+        let old = card(5, Some("family"));
+        let new = card(6, Some("family"));
+        for zone in [None, Some("public")] {
+            assert_eq!(
+                visible_cards(&board, vec![old.clone(), new.clone(), card(9, zone)]),
+                vec![new.clone()]
+            );
+        }
+        let mut gone = card(9, Some("family"));
+        gone.deleted = true;
+        assert!(visible_cards(&board, vec![new, gone]).is_empty());
     }
 }

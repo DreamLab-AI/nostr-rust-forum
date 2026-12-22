@@ -83,6 +83,7 @@ mod grant_paging_local_relay;
 #[cfg(test)]
 mod grant_sync_sim;
 pub mod inbox_key;
+pub mod key_check;
 pub mod key_owner;
 pub mod keyset;
 pub mod nip171;
@@ -737,6 +738,20 @@ pub fn write_plan(
         .ok_or_else(|| missing_key_message(zone_display_name))
 }
 
+/// Let an event out unencrypted, unless its text carries the key of an
+/// encrypted attachment (ADR-2052): published in clear, that key would open the
+/// file for the server.
+pub fn plain_outgoing(unsigned: UnsignedEvent) -> Result<UnsignedEvent, String> {
+    if crate::utils::sealed_attachment::carries_key(&unsigned.content) {
+        return Err(
+            "This message links to an attachment from an encrypted zone, and this section is not \
+             encrypted. Remove the link, or attach the file again here."
+                .into(),
+        );
+    }
+    Ok(unsigned)
+}
+
 /// Apply `plan` to an outgoing unsigned kind-42: encrypt its content to the
 /// zone key through the author's signer (local key or NIP-07
 /// `window.nostr.nip44.encrypt`) and add the `zk` tag. Plain plans pass the
@@ -747,7 +762,7 @@ pub async fn apply_write_plan(
     mut unsigned: UnsignedEvent,
 ) -> Result<UnsignedEvent, String> {
     let WritePlan::Encrypt(key) = plan else {
-        return Ok(unsigned);
+        return plain_outgoing(unsigned);
     };
     if unsigned.content.is_empty() {
         return Err("An encrypted message cannot be empty.".into());

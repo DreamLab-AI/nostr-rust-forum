@@ -29,6 +29,19 @@ fn every_screen_has_the_sign_in_notice_above_its_content() {
 }
 
 #[test]
+fn a_member_signed_out_at_load_is_told_why_and_where_to_sign_in() {
+    let view = code(include_str!("components.rs"));
+    let view = view.split_once("fn SignInNotice()").unwrap().1;
+    let view = between(
+        view,
+        "<Show when=move || signed_out.with(Option::is_some)>",
+        "</Show>",
+    );
+    assert!(view.contains("{move || signed_out.get()}"));
+    assert!(view.contains("href=\"#/settings\""));
+}
+
+#[test]
 fn the_notice_shows_its_line_and_its_button_asks_again() {
     let view = code(include_str!("components.rs"));
     let view = between(&view, "fn SignInNotice()", "</Show>");
@@ -61,4 +74,20 @@ fn the_palette_asks_for_the_index_and_offers_to_try_again() {
     assert!(!load.contains("use_auth") && !load.contains("use_zone_key_store"));
     assert!(search.contains("state.can_retry().then(|| view! { <button"));
     assert!(search.contains("on:click=retry"));
+}
+
+#[test]
+fn the_key_check_is_offered_with_a_button_that_starts_it() {
+    let view = code(include_str!("components.rs"));
+    let view = view.split_once("fn SignInNotice()").unwrap().1;
+    let view = between(
+        view,
+        "<Show when=move || keys.shown.with(Option::is_some)>",
+        "</Show>",
+    );
+    assert!(view.contains("{move || keys.shown.get().map(|s| s.text)}"));
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| keys.check()"));
+    assert!(button.contains("keys.shown.get().map(|s| s.button)"));
+    assert!(!button.contains(" disabled="), "it would drop the focus");
 }

@@ -6,6 +6,16 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- New `KanbanBoard::holds` and `fold_board_cards`: a board's cards, from the versions in its own zone. Use them instead of
+  filtering by board before `fold_cards`, which is unchanged.
+- **Behaviour change: `check_approved_entry` refuses a move whose title or description is not what the request asked
+  about** (new `ApprovalRefusal::TextChanged`; a `match` on the enum needs the new arm). Requests built by this crate name
+  the text in a `card_text` tag (`CARD_TEXT_TAG`, `card_text_digest`); one without it approves no move.
+
+## [1.0.0-beta.26] — 2026-12-22
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
 Governance contract amendment 1.1 is new here; 1.0.0-beta.25 implements revision 1.0.
 
 - **Behaviour change: `verify_event` and `verify_event_strict` refuse a public key or signature that is not lower-case
@@ -18,6 +28,9 @@ Governance contract amendment 1.1 is new here; 1.0.0-beta.25 implements revision
 - `ontology_governance::proposal_expiry_refusal` also refuses content that is not a JSON object
   (`PROPOSAL_CONTENT_UNREADABLE`), an expiry only inside `fields` with no `level` tag, a misspelt `staleAfter`, and a time
   with no UTC offset, which was read as UTC.
+- `attachment`: the names, size limits and retention of the encrypted files of ADR-2052, which are ordinary age files;
+  this crate does no encryption of them. `name_sealed_links` and `carries_key` keep such a file's key out of text shown
+  or stored elsewhere (additive; new dependency: `percent-encoding`).
 
 ## [1.0.0-beta.25] — 2026-12-22
 

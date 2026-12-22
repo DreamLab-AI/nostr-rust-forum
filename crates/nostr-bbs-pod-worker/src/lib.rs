@@ -33,9 +33,12 @@ mod payments;
 mod provision;
 mod quota;
 mod remote_storage;
+mod settings;
+mod sql;
 mod ticket;
 mod webid;
 mod zone_files;
+mod zone_gate;
 mod zone_media;
 
 // JSS Phase 1 staging (ADR-086/087): inert re-export shim for the upstream
@@ -232,7 +235,7 @@ fn non_container_post_gate(
 }
 
 /// Return a quota reservation that will not be used (refused or failed write).
-async fn refund_reservation(db: &D1Database, account: &str, bytes: u64, limit: u64) {
+async fn refund_reservation(db: &impl sql::Sql, account: &str, bytes: u64, limit: u64) {
     if bytes > 0 {
         quota::update_usage_d1(db, account, -(bytes as i64), limit)
             .await
@@ -314,6 +317,11 @@ fn method_str(m: &Method) -> &'static str {
         Method::Trace => "TRACE",
         _ => "GET",
     }
+}
+
+/// The worker's variables by name, for the code that must run without an `Env`.
+fn worker_vars(env: &Env) -> impl Fn(&str) -> Option<String> + '_ {
+    |name| env.var(name).ok().map(|v| v.to_string())
 }
 
 /// Build CORS headers from the `EXPECTED_ORIGIN` env var.
@@ -734,7 +742,7 @@ fn schema_check_due(last_ms: f64, now_ms: f64) -> bool {
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // The request-arrival clock, read before any D1 call or body read: the
     // NIP-98 tolerance, the video-name time check and ticket expiry use it.
-    let arrival_secs = (js_sys::Date::now() / 1000.0) as u64;
+    let arrival_secs = sql::secs(js_sys::Date::now());
 
     // Zone media paths get their serving rules applied to EVERY response,
     // preflights and errors included, so no early return can miss them.
@@ -1751,12 +1759,13 @@ async fn fetch_inner(
     // gets the same answer whether or not the object exists.
     // -----------------------------------------------------------------------
     let zone_path = zone_media::classify(&resource_path);
-    let mut zone_upload: Option<media_types::Upload> = None;
+    let mut attachment: Option<zone_files::Attachment> = None;
     if let Some(ref zp) = zone_path {
         // `owner_pubkey` was folded to lower case at the route, so a zone
         // object has one spelling.
-        let gate = ZoneGateInput {
+        let gate = zone_gate::Input {
             method: &method,
+            resource_path: &resource_path,
             owner_pubkey: &owner_pubkey,
             requester: requester_pubkey.as_deref(),
             nip98_reason: nip98_reason.as_deref(),
@@ -1771,9 +1780,12 @@ async fn fetch_inner(
             arrival_secs,
             ticketed,
         };
-        match zone_media_gate(&env, zp, &gate).await? {
-            Ok(upload) => zone_upload = upload,
-            Err(resp) => return Ok(resp),
+        let relay = env.d1("RELAY_DB").ok();
+        match zone_gate::judge(&worker_vars(&env), relay.as_ref(), zp, &gate).await {
+            Ok(accepted) => attachment = accepted,
+            Err(no) => {
+                return json_error_with_reason(&env, &no.message, no.status, no.reason.as_deref())
+            }
         }
     }
 
@@ -1844,10 +1856,7 @@ async fn fetch_inner(
 
     // Pictures from a zone's board never go to the world-readable container.
     // The writes below need `cleared`.
-    let writes = matches!(method, Method::Put | Method::Post | Method::Patch);
-    let cleared = zone_media::clear_write(writes, &resource_path, &url, &|name| {
-        env.var(name).ok().map(|v| v.to_string())
-    });
+    let cleared = zone_media::clear_write(&method, &resource_path, &url, &worker_vars(&env));
     // One line per write that says nothing, so the operator can see when old
     // clients have gone. No key, name or path.
     if !matches!(cleared, Ok((_, zone_media::Purpose::Fine))) {
@@ -1881,7 +1890,7 @@ async fn fetch_inner(
     let is_container_path = container::is_container(&resource_path);
 
     // R2 operations
-    let r2_key = format!("pods/{owner_pubkey}{resource_path}");
+    let r2_key = zone_files::r2_key(&owner_pubkey, &resource_path);
 
     match method {
         Method::Get | Method::Head => {
@@ -2254,19 +2263,15 @@ async fn fetch_inner(
             if zone_path.is_none() && media_types::is_zone_only(&content_type, &resource_path) {
                 return zone_only_error(&env);
             }
-            if let Some(upload @ (media_types::Upload::Video { .. } | media_types::Upload::Epub)) =
-                zone_upload
-            {
+            if let Some(file) = &attachment {
                 return put_zone_attachment(
                     &env,
                     &bucket,
                     &kv,
                     &quota_db,
+                    file,
                     &owner_pubkey,
                     &resource_path,
-                    &r2_key,
-                    upload,
-                    &content_type,
                     data,
                 )
                 .await;
@@ -2743,8 +2748,8 @@ async fn fetch_inner(
         }
 
         Method::Delete => {
-            // A zone video or EPUB: the object, then the refund batch (bytes
-            // from the row, returned once whoever runs it).
+            // A zone video, EPUB or encrypted file: the object, then the refund
+            // batch (bytes from the row, returned once whoever runs it).
             if let Some(zone_media::ZoneMediaPath::Object { name, .. }) = &zone_path {
                 let files = zone_files::Stored {
                     bucket: &bucket,
@@ -2840,33 +2845,24 @@ fn exists_error(env: &Env) -> Result<Response> {
     json_error_with_reason(env, "Object already exists", 412, Some("exists"))
 }
 
-/// Store an accepted video or EPUB ([`zone_files::store`]).
+/// Store an accepted video, EPUB or encrypted file ([`zone_files::store`]).
 #[allow(clippy::too_many_arguments)]
 async fn put_zone_attachment(
     env: &Env,
     bucket: &Bucket,
     kv: &kv::KvStore,
     quota_db: &D1Database,
+    file: &zone_files::Attachment,
     owner_pubkey: &str,
     resource_path: &str,
-    r2_key: &str,
-    upload: media_types::Upload,
-    content_type: &str,
     data: Vec<u8>,
 ) -> Result<Response> {
-    // The canonical type (parameters dropped): what the gate matched.
-    let stored_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
     let files = zone_files::Stored {
         bucket,
         db: quota_db,
         quota_limit: quota::default_quota(env),
     };
-    match zone_files::store(&files, owner_pubkey, r2_key, upload, &stored_type, data).await {
+    match zone_files::store(&files, file, data).await {
         zone_files::Outcome::Stored => {}
         zone_files::Outcome::NotReserved(message) => return reserve_error(env, &message),
         zone_files::Outcome::Exists => return exists_error(env),
@@ -3277,13 +3273,7 @@ fn extract_webid_tag_from_header(auth_header: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn load_pay_config(env: &Env) -> payments::PayConfig {
-    let enabled = env
-        .var("PAY_ENABLED")
-        .map(|v| {
-            let s = v.to_string();
-            s == "true" || s == "1"
-        })
-        .unwrap_or(false);
+    let enabled = settings::Setting::Pay.is_on(&worker_vars(env));
     let cost_sats = env
         .var("PAY_COST_SATS")
         .ok()
@@ -3328,261 +3318,6 @@ fn load_pay_config(env: &Env) -> payments::PayConfig {
             payments::ChainConfig::bitcoin_signet(),
         ],
     }
-}
-
-// ---------------------------------------------------------------------------
-// Zone media gate
-// ---------------------------------------------------------------------------
-
-/// The request facts [`zone_media_gate`] needs.
-struct ZoneGateInput<'a> {
-    method: &'a Method,
-    owner_pubkey: &'a str,
-    requester: Option<&'a str>,
-    nip98_reason: Option<&'a str>,
-    content_type: &'a str,
-    content_length: Option<u64>,
-    body: Option<&'a [u8]>,
-    arrival_secs: u64,
-    /// A valid media ticket was presented ([`judge_ticket`]).
-    ticketed: bool,
-}
-
-/// Decide a request on a zone media path. `Ok(Ok(upload))` lets the request
-/// through to the ordinary resource handling (with the WAC walk skipped);
-/// `upload` is the accepted class of a zone object PUT. `Ok(Err)` is the
-/// refusal to return.
-async fn zone_media_gate(
-    env: &Env,
-    path: &zone_media::ZoneMediaPath<'_>,
-    input: &ZoneGateInput<'_>,
-) -> Result<std::result::Result<Option<media_types::Upload>, Response>> {
-    use zone_media::{Access, AccessRequest, Decision};
-
-    // A valid ticket (GET/HEAD on a zone video object, checked in `fetch`)
-    // stands in for NIP-98 and membership.
-    if input.ticketed {
-        return Ok(Ok(None));
-    }
-    let ZoneGateInput {
-        method,
-        owner_pubkey,
-        requester,
-        nip98_reason,
-        content_type,
-        content_length,
-        body,
-        arrival_secs,
-        ticketed: _,
-    } = *input;
-    let method_name = method_str(method);
-    let access = zone_media::access_for_method(method_name);
-    let policy =
-        zone_media::ZonePolicy::from_vars(&|name| env.var(name).ok().map(|v| v.to_string()));
-    let zones = &policy.zones;
-    let static_admin = requester.is_some_and(|pk| {
-        zone_media::is_static_admin(
-            env.var("ADMIN_PUBKEYS")
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-            pk,
-        )
-    });
-    let now = (js_sys::Date::now() / 1000.0) as i64;
-    let archivist = requester.is_some_and(|pk| {
-        zone_media::is_static_admin(
-            env.var("SEARCH_ARCHIVISTS")
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-            pk,
-        )
-    });
-
-    let mut req = AccessRequest {
-        access,
-        owner: owner_pubkey,
-        requester,
-        static_admin,
-        archivist,
-        requester_row: None,
-        device_owner_row: None,
-        zones: zones.as_deref(),
-        now,
-    };
-
-    // Rows only when the decision can depend on them; a failed authority read
-    // refuses (503) rather than guessing.
-    let requester_row;
-    let device_owner_row;
-    if zone_media::needs_whitelist(path, &req) {
-        let Ok(db) = env.d1("RELAY_DB") else {
-            return json_error(env, "Membership authority unavailable", 503).map(Err);
-        };
-        let pk = requester.unwrap_or_default();
-        requester_row = match load_whitelist_row(&db, pk).await {
-            Ok(r) => r,
-            Err(_) => return json_error(env, "Membership authority unavailable", 503).map(Err),
-        };
-        let device_keys_enabled = env
-            .var("DEVICE_KEYS_ENABLED")
-            .map(|v| v.to_string().trim() == "true")
-            .unwrap_or(false);
-        device_owner_row = if device_keys_enabled {
-            match device_owner_of(&db, pk).await {
-                Some(owner) => match load_whitelist_row(&db, &owner).await {
-                    Ok(r) => Some(r),
-                    Err(_) => {
-                        return json_error(env, "Membership authority unavailable", 503).map(Err)
-                    }
-                },
-                None => None,
-            }
-        } else {
-            None
-        };
-        req.requester_row = requester_row.as_ref();
-        req.device_owner_row = device_owner_row.as_ref().map(|r| r.as_ref());
-    }
-
-    match zone_media::decide(path, &req) {
-        Decision::Allow => {}
-        Decision::Unauthenticated => {
-            return json_error_with_reason(env, "Authentication required", 401, nip98_reason)
-                .map(Err)
-        }
-        Decision::Forbidden => return json_error(env, "Forbidden", 403).map(Err),
-        Decision::NotFound => return json_error(env, "Not found", 404).map(Err),
-    }
-
-    if access == Access::Write {
-        // Objects in a zone container are written whole (PUT) or removed
-        // (DELETE, its own access class); POST/PATCH have no meaning here.
-        if *method != Method::Put {
-            return json_error(env, "Method not allowed; use PUT or DELETE", 405).map(Err);
-        }
-        if let zone_media::ZoneMediaPath::Search { zone, name } = path {
-            if !zone_media::is_allowed_search_upload_type(content_type, name) {
-                return json_error(
-                    env,
-                    "Search objects: application/octet-stream (.age) or application/json (m.json)",
-                    415,
-                )
-                .map(Err);
-            }
-            if content_length.is_some_and(|n| n > zone_media::MAX_SEARCH_OBJECT_BYTES) {
-                return json_error(env, "Search object exceeds 32 MB", 413).map(Err);
-            }
-            let known = zones
-                .as_deref()
-                .is_some_and(|zs| zs.iter().any(|z| z.id == *zone));
-            if !known {
-                return json_error(env, "Unknown zone", 400).map(Err);
-            }
-            return Ok(Ok(None));
-        }
-        let (zone, name) = match path {
-            zone_media::ZoneMediaPath::Object { zone, name } => (*zone, *name),
-            _ => ("", ""),
-        };
-        let upload = match media_types::judge_zone_put(
-            &policy,
-            &media_types::ZonePut {
-                zone,
-                name,
-                content_type,
-                declared_len: content_length,
-                body: body.unwrap_or_default(),
-                arrival_secs,
-            },
-        ) {
-            Ok(upload) => upload,
-            Err(refusal) => {
-                return json_error_with_reason(
-                    env,
-                    refusal.message(),
-                    refusal.status(),
-                    Some(refusal.reason()),
-                )
-                .map(Err)
-            }
-        };
-        if upload == media_types::Upload::Image && !zone_media::is_allowed_upload_type(content_type)
-        {
-            return json_error(
-                env,
-                "Zone media accepts image/jpeg, image/png, image/webp, image/gif or image/avif",
-                415,
-            )
-            .map(Err);
-        }
-        let zone_known = match path {
-            zone_media::ZoneMediaPath::Object { zone, .. } => zones
-                .as_deref()
-                .is_some_and(|zs| zs.iter().any(|z| z.id == *zone)),
-            _ => false,
-        };
-        if !zone_known {
-            return json_error(env, "Unknown zone", 400).map(Err);
-        }
-        return Ok(Ok(Some(upload)));
-    }
-    Ok(Ok(None))
-}
-
-/// The relay `whitelist` row for `pubkey` (via `RELAY_DB`), or `None` when
-/// there is none. A D1 error is an `Err`, which the gate turns into a 503.
-async fn load_whitelist_row(
-    db: &D1Database,
-    pubkey: &str,
-) -> std::result::Result<Option<zone_media::WhitelistRow>, String> {
-    #[derive(serde::Deserialize)]
-    struct Row {
-        cohorts: Option<String>,
-        is_admin: Option<f64>,
-        suspended_until: Option<f64>,
-        expires_at: Option<f64>,
-    }
-    let stmt = db
-        .prepare(
-            "SELECT cohorts, is_admin, suspended_until, expires_at FROM whitelist WHERE pubkey = ?1",
-        )
-        .bind(&[wasm_bindgen::JsValue::from_str(pubkey)])
-        .map_err(|e| e.to_string())?;
-    let row = stmt.first::<Row>(None).await.map_err(|e| e.to_string())?;
-    Ok(row.map(|r| zone_media::WhitelistRow {
-        cohorts: r
-            .cohorts
-            .as_deref()
-            .and_then(|c| serde_json::from_str(c).ok())
-            .unwrap_or_default(),
-        is_admin: r.is_admin.is_some_and(|v| v as i64 == 1),
-        suspended_until: r.suspended_until.map(|v| v as i64),
-        expires_at: r.expires_at.map(|v| v as i64),
-    }))
-}
-
-/// The owner of a registered, unrevoked device key (relay `device_keys`), as
-/// the relay's `device_owner`. A missing table or query error reads as "not a
-/// device", which then needs the key's own whitelist row (fail-safe).
-async fn device_owner_of(db: &D1Database, pubkey: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct OwnerRow {
-        owner_pubkey: String,
-    }
-    let stmt = db
-        .prepare(
-            "SELECT owner_pubkey FROM device_keys WHERE device_pubkey = ?1 AND revoked = 0 LIMIT 1",
-        )
-        .bind(&[wasm_bindgen::JsValue::from_str(pubkey)])
-        .ok()?;
-    stmt.first::<OwnerRow>(None)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.owner_pubkey)
-        .filter(|o| o.len() == 64 && o.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 // ---------------------------------------------------------------------------
