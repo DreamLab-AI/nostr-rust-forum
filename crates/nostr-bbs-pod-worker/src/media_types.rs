@@ -472,6 +472,7 @@ mod tests {
         assert_eq!(put("plain", None, Some(" OFF ")), Err(Refusal::Disabled));
     }
 
+    #[test]
     fn encrypted_files_are_taken_unseen_by_size_class_and_kept_or_expired() {
         const TEMP: &str = "1800000000000-0a1b-temp.age";
         const KEEP: &str = "1700000000000-0a1b-keep.age";
