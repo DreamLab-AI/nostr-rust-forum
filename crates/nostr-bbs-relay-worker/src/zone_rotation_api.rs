@@ -619,6 +619,12 @@ struct RecordBody {
     apply: bool,
 }
 
+/// Why a record request is refused before the registry is read: only an
+/// encrypted zone has epochs.
+fn record_refusal(zones: &ZoneConfig, body: &RecordBody) -> Option<&'static str> {
+    (!zones.is_encrypted(&body.zone)).then_some("Unknown zone, or not encrypted")
+}
+
 #[derive(Deserialize)]
 struct RegisteredRaw {
     zone: String,
@@ -648,8 +654,8 @@ async fn handle_record(mut req: Request, env: &Env) -> Result<Response> {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if !ZoneConfig::load(env).is_encrypted(&body.zone) {
-        return fail(env, 400, "Unknown zone, or not encrypted");
+    if let Some(reason) = record_refusal(&ZoneConfig::load(env), &body) {
+        return fail(env, 400, reason);
     }
     let db = match db_of(env) {
         Ok(d) => d,
@@ -673,8 +679,9 @@ async fn handle_record(mut req: Request, env: &Env) -> Result<Response> {
         }
     };
     let epochs: Vec<u32> = plan.new.iter().map(|e| e.epoch).collect();
-    if body.apply && !plan.new.is_empty() {
-        let stmts = rot::record_stmts(&body.zone, &admin, &plan.new, auth::js_now_secs());
+    let to_write = plan.to_write(body.apply);
+    if !to_write.is_empty() {
+        let stmts = rot::record_stmts(&body.zone, &admin, to_write, auth::js_now_secs());
         let written = match run_batch(&db, &stmts).await {
             Ok(results) => results.iter().map(rot::changes_of).sum::<usize>(),
             Err(e) => {
@@ -824,6 +831,40 @@ mod tests {
             ("/api/admin/zone-rotation/", Method::Get, false),
         ] {
             assert_eq!(is_route(path, &method), want, "{path} {method:?}");
+        }
+    }
+
+    /// Only an encrypted zone has epochs, and a request that does not say
+    /// `apply` writes nothing.
+    #[test]
+    fn recording_epochs_is_for_encrypted_zones_and_a_dry_run_by_default() {
+        let zones = ZoneConfig::from_json(
+            r#"[{"id": "fam", "display_name": "F", "encrypted": true,
+                 "required_cohorts": ["family"], "write_cohorts": ["family"]},
+                {"id": "plain", "display_name": "P",
+                 "required_cohorts": ["family"], "write_cohorts": ["family"]}]"#,
+        )
+        .with_encryption(true);
+        let body = |zone: &str, extra: &str| -> RecordBody {
+            let key = "ab".repeat(32);
+            serde_json::from_str(&format!(
+                r#"{{"zone": "{zone}", "epochs": [{{"epoch": 1, "pubkey": "{key}"}}]{extra}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(record_refusal(&zones, &body("fam", "")), None);
+        assert!(record_refusal(&zones, &body("plain", "")).is_some());
+        assert!(record_refusal(&zones, &body("nowhere", "")).is_some());
+
+        for (extra, written) in [
+            ("", 0),
+            (r#", "apply": false"#, 0),
+            (r#", "apply": true"#, 1),
+        ] {
+            let body = body("fam", extra);
+            let plan = rot::plan_record(&body.zone, &body.epochs, &[]).unwrap();
+            assert_eq!(plan.new.len(), 1);
+            assert_eq!(plan.to_write(body.apply).len(), written, "{extra}");
         }
     }
 }

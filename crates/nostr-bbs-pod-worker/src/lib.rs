@@ -1797,20 +1797,20 @@ async fn fetch_inner(
     // For `.acl` sidecars we coerce write-class methods up to acl:Control so
     // a principal with mere acl:Write cannot escalate by overwriting the
     // sidecar (audit C3). Non-acl resources retain the standard mapping.
-    // The ACL that decides is the protected resource's (`access_target`).
-    let (access_path, required_mode) = acl::access_target(&resource_path, method_str(&method));
+    // The ACL that decides is the protected resource's (`acl::authorise`).
+    let (access_path, _) = acl::access_target(&resource_path, method_str(&method));
     let (acl_doc, has_access) = if zone_path.is_some() {
         // Already decided by the zone gate above; no ACL document applies.
         (None, true)
     } else {
-        let acl_doc = find_effective_acl(&bucket, &kv, &owner_pubkey, &access_path).await;
-        let has_access = evaluate_access(
-            acl_doc.as_ref(),
+        let (bucket, kv, owner) = (&bucket, &kv, &owner_pubkey);
+        acl::authorise(
+            &resource_path,
+            method_str(&method),
             agent_uri.as_deref(),
-            &access_path,
-            required_mode,
-        );
-        (acl_doc, has_access)
+            |target| async move { find_effective_acl(bucket, kv, owner, &target).await },
+        )
+        .await
     };
 
     if !has_access {
