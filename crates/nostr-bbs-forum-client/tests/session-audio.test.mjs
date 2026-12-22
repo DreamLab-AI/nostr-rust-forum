@@ -10,8 +10,10 @@ const {media, cancelMedia, record, finish, prepare, play, selectedReply} =
   await import("data:text/javascript;base64," + (await readFile(url)).toString("base64"));
 
 // Installs the globals the adapter reads; returns what the fakes observed.
-function browser({grant = () => Promise.resolve(), recorderFails = false} = {}) {
-  const seen = {asked: 0, stopped: 0, recorderStops: 0, sources: 0, closed: 0, constraints: null};
+// A real recorder reports `stop` later, so the fake waits for `seen.settle()`.
+function browser({grant = () => Promise.resolve(), recorderFails = false, during = {}} = {}) {
+  const seen = {asked: 0, stopped: 0, recorderStops: 0, sources: 0, closed: 0, constraints: null,
+    decoded: 0, settle: () => {}};
   const track = {stop() { seen.stopped++; }};
   const stream = {getTracks: () => [track]};
   globalThis.document = {hidden: false};
@@ -22,7 +24,26 @@ function browser({grant = () => Promise.resolve(), recorderFails = false} = {}) 
   globalThis.MediaRecorder = class {
     constructor() { if (recorderFails) throw Error("no recorder"); this.state = "inactive"; }
     start() { this.state = "recording"; }
-    stop() { this.state = "inactive"; seen.recorderStops++; this.onstop(); }
+    stop() {
+      this.state = "inactive";
+      seen.recorderStops++;
+      seen.settle = () => this.onstop();
+    }
+  };
+  globalThis.OfflineAudioContext = class {
+    async decodeAudioData() {
+      seen.decoded++;
+      during.decode?.();
+      return {duration: 1, length: 960, numberOfChannels: 1, getChannelData: () => new Float32Array(960)};
+    }
+  };
+  globalThis.AudioData = class { close() {} };
+  globalThis.AudioEncoder = class {
+    constructor({output}) { this.output = output; this.state = "configured"; }
+    configure() {}
+    encode() { this.output({duration: 20000, byteLength: 3, copyTo() {}}); }
+    async flush() { during.flush?.(); }
+    close() { this.state = "closed"; }
   };
   globalThis.AudioContext = class {
     resume() { return Promise.resolve(); }
@@ -53,6 +74,10 @@ test("a hidden page or missing encoder never asks for the microphone", async () 
   assert.equal(seen.asked, 0);
   seen = browser();
   delete globalThis.AudioEncoder;
+  await assert.rejects(record(media()));
+  assert.equal(seen.asked, 0);
+  seen = browser();
+  delete globalThis.MediaRecorder;
   await assert.rejects(record(media()));
   assert.equal(seen.asked, 0);
 });
@@ -88,20 +113,54 @@ test("cancel stops the track and the recorder", async (t) => {
   await record(m);
   assert.equal(seen.stopped, 0);
   cancelMedia(m);
+  // At once, not when the recorder gets round to reporting that it stopped.
   assert.equal(seen.stopped, 1);
   assert.equal(m.recorder.state, "inactive");
 });
 
-test("stop closes the microphone before any decoding", async (t) => {
+// Records, gives the recorder a clip and leaves it recording.
+async function recorded(t, options) {
   t.mock.timers.enable({apis: ["setTimeout"]});
-  const seen = browser();
+  const seen = browser(options?.(() => m));
   const m = media();
   await record(m);
-  // The fake recorder yields an empty clip, which finish refuses.
+  m.recorder.ondataavailable({data: new Blob(["clip"])});
+  return {seen, m};
+}
+
+test("stop closes the microphone before the recorder reports or anything decodes", async (t) => {
+  const {seen, m} = await recorded(t);
   const done = finish(m);
   assert.equal(seen.stopped, 1);
-  await assert.rejects(done);
+  assert.equal(seen.decoded, 0);
+  seen.settle();
+  assert.equal((await done).length, 1);
 });
+
+test("a recorder error closes the microphone", async (t) => {
+  const {seen, m} = await recorded(t);
+  m.recorder.onerror();
+  assert.equal(seen.stopped, 1);
+  assert.equal(await m.blob, null);
+});
+
+test("a clip cancelled while the recorder stops is never decoded", async (t) => {
+  const {seen, m} = await recorded(t);
+  const done = finish(m);
+  cancelMedia(m);
+  seen.settle();
+  await assert.rejects(done);
+  assert.equal(seen.decoded, 0);
+});
+
+for (const step of ["decode", "flush"]) {
+  test(`a clip cancelled during ${step} yields no packets`, async (t) => {
+    const {seen, m} = await recorded(t, (handle) => ({during: {[step]: () => cancelMedia(handle())}}));
+    const done = finish(m);
+    seen.settle();
+    await assert.rejects(done);
+  });
+}
 
 test("the microphone closes by itself after 5.1 s", async (t) => {
   t.mock.timers.enable({apis: ["setTimeout"]});
