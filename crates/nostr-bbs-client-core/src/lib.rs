@@ -8,6 +8,7 @@
 pub mod agent_disclosure;
 pub mod auth;
 pub mod base;
+pub mod boot_profile;
 pub mod dm;
 pub mod emoji;
 pub mod name_cache;

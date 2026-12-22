@@ -130,9 +130,9 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current in-tree version is **`1.0.0-beta.24`**, prepared on 2026-12-20 and not yet published
+current version, in the tree and on crates.io, is **`1.0.0-beta.24`** (2026-12-21)
 (`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.24` in
-`Cargo.toml:220-223`). The latest published release is `1.0.0-beta.23` (2026-12-19).
+`Cargo.toml:220-223`). The release before it was `1.0.0-beta.23` (2026-12-19).
 `solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.27` with `default-features =
 false` and `features = ["core"]` (`Cargo.toml:211`; `Cargo.lock` resolves `0.5.0-alpha.27`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
@@ -168,7 +168,7 @@ Until then every release stays a `1.0.0-beta.N`.
 #### Release checklist: one version, one source (added 2026-12-21)
 
 A published crate's version names exactly the files crates.io holds for it. Two revisions of
-`nostr-bbs-config` carry `1.0.0-beta.23`: the published crate, packaged from `8cd57019`, and the
+`nostr-bbs-config` carried `1.0.0-beta.23`: the published crate, packaged from `8cd57019`, and the
 source from `5dcdc6fd` on, which added `Stratum::session_targets` (`src/stratum.rs`, `src/schema.rs`,
 `src/client_env.rs`, `README.md` differ) without a version bump. A deployment that builds clients from
 the kit source and links the library from crates.io, as the DreamLab website does, then runs two
@@ -182,10 +182,10 @@ different `nostr-bbs-config`s under one number. So, for every change to a publis
    tag, so a new file is not left out of the package.
 3. After publishing, consumers that pin a kit commit move to a commit whose crate sources equal the
    published crates. The website checks this itself: `scripts/check-kit-crate-parity.mjs`, run by its
-   `kit-pin-guard.yml` (website commit `d87e789b`, on its branch `fix/estate-audit-2026-12-20`), compares the published `.crate` files with the kit source at its `KIT_REF` by
-   file hash and fails on any difference (it reports crates.io being unreachable as skipped, not as a
-   pass). It is red today for `nostr-bbs-config` and turns green when `1.0.0-beta.24` (prepared in
-   `b50eb7a9`, unpublished) is published and the website's pins move to it.
+   `kit-pin-guard.yml` (website commit `d87e789b`), compares the published `.crate`
+   files with the kit source at its `KIT_REF` by file hash and fails on any difference (it reports crates.io being unreachable as skipped, not as a
+   pass). It is red for `nostr-bbs-config` at `1.0.0-beta.23` and turns green when the website's
+   pins move to `1.0.0-beta.24` and its `KIT_REF` to that release's commit.
 
 ### Client surfaces
 

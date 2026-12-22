@@ -29,8 +29,55 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   most four statements per 1000 targets, before the per-event read gate; it used to run one or two for each, in
   series, whenever the 60-second memo was cold (new `relay_do::reference_lookup`).
 
-- **A moderator's removal stays removed, and the report route says what it did (independent review of
-  21 December 2026), `nostr-bbs-relay-worker`, `nostr-bbs-core`, `nostr-bbs-forum-client`. No schema change.**
+## [1.0.0-beta.24] — 2026-12-21
+
+Published to crates.io: `nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`, in lockstep.
+Core and config changed since `1.0.0-beta.23`. Mesh corrects its description, README and rustdoc, and rate-limit gains a
+README; neither has a code change, and both move because a consumer pins the four at one version. `nostr-bbs-ascii` (1.0.0-beta.12) is unchanged and
+`nostr-bbs-setup-skill` (1.0.0-beta.10) differs from its published source by one lint attribute, so neither is
+re-released. The workers and the forum and BBS clients are not published; deployments build them from source. Core's own
+changes are itemised in `crates/nostr-bbs-core/CHANGELOG.md`.
+
+**Breaking changes for library users.** Pre-release semver allows them, and a `^1.0.0-beta.23` requirement admits this
+release, so read these first:
+
+1. **`nostr_bbs_core::boot_profile` is removed**, with its re-exports at the crate root (`BootProfile`,
+   `WrappedKeyEnvelope`, `is_pwa_boot`, `parse_boot_profile`, `resolve_pinned_zone_index`, and the `AES_*`, `BAKED_*`,
+   `BOOTPROFILE_*` and `PWA_QUERY_*` constants). It describes how the installed BBS app stores its wrapped key, which is
+   a project-specific construction and not a reusable format. It now lives in the private workspace crate
+   `nostr-bbs-client-core`; stored bytes and behaviour are unchanged.
+2. **`nostr_bbs_core::sealed` is removed** (`OriginalSealer`, `SealedRef`, `SealError`, `seal_original`, `open_sealed`,
+   `open_sealed_with_conversation_key`, `parse_sealed`, `channel_of`, `reply_root_of`, `is_topic_root`,
+   `has_sealed_tag`, `SEALED_TAG`, `SEALED_VERSION`, `TOPIC_MARKER`, and the re-exports at the crate root). The
+   sealed-original envelope (ADR-2017) is a project-specific construction and now lives in the private workspace crate
+   `nostr-bbs-sealed-original` (`publish = false`). Its wire format and behaviour are unchanged. There is no published
+   replacement.
+3. **`nostr_bbs_core::KanbanError` is `#[non_exhaustive]`** and gains `RequestWithoutCase` and
+   `RequestOutsideKanbanNamespace`. A `match` on it needs a `_ =>` arm; later variants will then not break callers.
+4. **`nostr_bbs_core::create_card_approval_response_signer` refuses requests it used to accept**: a request with no `d`,
+   or one that is not a kanban approval request with a `d` of the form `kanban-approval:<id>`. The decision it builds
+   carries the request's `d` instead of a random one. Raise an older request again.
+5. **`nostr_bbs_config::Stratum::validate` is stricter.** `[[stratum.mesh_nodes]]` entries that share an alias (after
+   trimming and lowercasing) or an origin without being identical, or that name another DID at the storage origin, are
+   refused with the new `StratumError::MeshConflict` (the numeric `as` value of the variants after it moves up by one).
+   The private storage pair alone no longer offers an interactive
+   session: list the node in `[[stratum.mesh_nodes]]` to keep it (see the migration section of
+   `crates/nostr-bbs-config/README.md`).
+6. **Gift-wrap plaintext bytes change.** The sealed rumor is serialised in one fixed key order. The rumor id does not
+   change, and readers of earlier wraps are unaffected.
+
+**Changes a deployment will notice** when it rebuilds from this commit:
+
+- Clients: a stored local-key session whose secret does not derive its stored pubkey is refused and cleared, so that
+  member signs in again. An event a NIP-07 extension returns is checked before use.
+- Clients: the native Stratum panel for delegated members at `/stratum`, with private window switching on nodes that
+  support it, and opt-in session speech in the panel and the BBS (off until the member starts it).
+- Relay and auth workers: the governance refusals, evidence rules and two additive D1 columns described below. They take
+  effect only when those workers are deployed; follow `docs/runbooks/applying-pending-relay-schema-changes.md`.
+
+### Detail
+
+- **A moderator's removal stays removed, and the report route says what it did, `nostr-bbs-relay-worker`, `nostr-bbs-core`, `nostr-bbs-forum-client`. No schema change.**
   - Behaviour change: a 31403 whose decision row records a moderator's removal is refused at ingest, before storage,
     with `blocked: decision_removed_by_moderation` (new `nostr_bbs_core::moderation_events::{DECISION_REMOVED_BY_MODERATION,
     removed_decision_refusal}`), whatever the tombstones hold, so neither a resend by anyone who kept the original nor
@@ -45,75 +92,72 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Behaviour change: a kanban approval from before kanban approvals joined their case (a 31403 with a random `d`, no
     decision row) that admitted a card move can be removed by a report "delete" again: it needs the same signed
     kind-30914 attestation, is tombstoned under its author and deleted, `kanban_move_approvals` keeps the move's
-    record, and the attestation is kept in the audit log (`admin_log.new_value`). Between review 17's pass and this
-    one no route could remove it, and the report was closed as if it had been.
+    record, and the attestation is kept in the audit log (`admin_log.new_value`).
   - The envelope repair ignores an id tombstone written no later than the relay accepted the decision (a signer's
     kind-5 that ran between the ingest's check and the projection), so it restores such a decision once its envelope
     is lost.
-  - Behaviour change (from review 17's pass, not listed there): the forum client's calendar RSVP, badge and profile
+  - Behaviour change: the forum client's calendar RSVP, badge and profile
     readers read addressable coordinates with `nostr_bbs_core::coordinate` and ignore a non-canonical one; they used
     to take everything after the last colon.
   - The forum client's admin reports page can list and resolve reports again (it read the list with the wrong field
-    types and sent `action` where the route reads `resolution`, which predates this branch), and its "delete" builds
+    types and sent `action` where the route reads `resolution`), and its "delete" builds
     and signs the removal attestation with the moderator's session signer. Its "Warn" button is gone (the route has
     no such resolution).
   - The private `nostr-bbs-sealed-original` workspace dependency carries its version, so `cargo deny check` passes
     (`wildcards = "deny"`).
 
-- **A deliberate removal is a fact (review 17), `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
+- **A deliberate removal is a fact, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
   `nostr-bbs-client-core`, `nostr-bbs-forum-client`. No schema change** (one new `settings` key,
   `governance_envelope_repair_cursor`). Nothing automatic may bring back what a moderator removed or what a signer
-  replaced; see the ADR-2010 note "after review 17".
+  replaced; see the notes in ADR-2010.
   - A moderator's report "delete" of a decision is one D1 batch (redaction, tombstones, DELETE) and removes nothing when
     the target cannot be read (`503`, report left pending); the envelope repair honours tombstones, removal records and
-    cleared content (R17-1).
+    cleared content.
   - The repair restores a decision only if the decision rows say it is its signer's decision in force on the case; a
-    removed newer decision no longer resurrects the superseded one (R17-2).
-  - Every kind-5 deleter statement and tombstone carries the "taken effect" predicate itself (R17-6).
+    removed newer decision no longer resurrects the superseded one.
+  - Every kind-5 deleter statement and tombstone carries the "taken effect" predicate itself.
   - Behaviour change: a supersession or appeal must name its target by its full lower-case id
     (`invalid: supersession_target_malformed`, `invalid: appeal_target_malformed`) and is matched on the whole id; the
     clients read every coordinate with `nostr_bbs_core::coordinate`, so a non-canonical panel `a` tag is skipped as the
-    relay skips it (R17-7). Vectors `contracts/governance/v1/target-id-vectors.json`.
+    relay skips it. Vectors `contracts/governance/v1/target-id-vectors.json`.
   - Behaviour change: removing a decision's content needs the moderator's signed kind-30914 removal attestation
-    (`moderation_action`), kept in the record; `GET /api/governance/decisions` adds `link_status` and `removal` (R17-3).
+    (`moderation_action`), kept in the record; `GET /api/governance/decisions` adds `link_status` and `removal`.
     New `nostr_bbs_core::moderation_events::{build_removal_attestation, removal_attestation_refusal}`. Vectors
     `contracts/governance/v1/removal-vectors.json`.
-  - A request a projected decision cites, and a kanban approval that admitted a card move, are evidence (R17-4, item 8).
-  - The repair pages with a durable cursor (R17-5) and restores decisions older than an hour without broadcasting them
-    (R17-10); the `signed_event` backfill is keyed, batched and resumes after a rollback (R17-8); a missing
-    `signed_event` column no longer refuses every kind-5 by `e` (R17-9).
+  - A request a projected decision cites, and a kanban approval that admitted a card move, are evidence.
+  - The repair pages with a durable cursor and restores decisions older than an hour without broadcasting them; the
+    `signed_event` backfill is keyed, batched and resumes after a rollback; a missing `signed_event` column no longer
+    refuses every kind-5 by `e`.
 
-- **Governance evidence (review r13), `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`. No schema
+- **Governance evidence, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`. No schema
   change in this group.** A governance event that has taken effect (a request a case holds, a decision or supersession
   with a decision row, an admitted appeal) is now kept, verifiable, for as long as its effect stands; every exit from the
-  store is tabled in the ADR-2010 note "after review r13". Each choice the review left open is the coordinator's
-  recommendation; the owner may reverse it.
+  store is tabled in ADR-2010.
   - One parser for an addressable coordinate (`nostr_bbs_core::coordinate`). Behaviour change: a kind-5 naming an `e` id
     that is not 64 lower-case hex, or an `a` coordinate not in canonical form (`31403.0`, `+31403`, `031403`, an
-    upper-case pubkey...), is refused for every signer with `invalid: deletion_target_malformed` (R13-1).
-  - NIP-40 expiry no longer deletes or hides a governance event that has taken effect, whatever its case's state
-    (R13-3). VisionClaw's 14-day `vault propose` requests are kept while their cases hold them.
-  - Every undo and withdraw is conditional, in its own statement, on what it undoes not having taken effect (R13-2, R13-5,
-    R13-4's double failure).
+    upper-case pubkey...), is refused for every signer with `invalid: deletion_target_malformed`.
+  - NIP-40 expiry no longer deletes or hides a governance event that has taken effect, whatever its case's state.
+    VisionClaw's 14-day `vault propose` requests are kept while their cases hold them.
+  - Every undo and withdraw is conditional, in its own statement, on what it undoes not having taken effect.
   - A decision in force with no stored envelope is restored from its decision row by a cron-driven repair inside the
     relay's Durable Object and broadcast once (within one cron interval after its first minute); it is protected from
-    deletion meanwhile; a resend records a lost delegation (R13-4). Pre-`0021` decision rows are backfilled, verified,
-    from stored envelopes (R13-7).
+    deletion meanwhile; a resend records a lost delegation. Pre-`0021` decision rows are backfilled, verified,
+    from stored envelopes.
   - A 31402 store never prunes a request a case holds or an admitted appeal; an appeal whose `d` is a case id is refused
-    with `blocked: appeal_d_names_a_case` (R13-6).
+    with `blocked: appeal_d_names_a_case`.
   - Operator routes: the user purge keeps governance evidence and reports `governance_events_kept`; the database reset
     reports what it removed; a moderator's report "delete" of a decision leaves a redacted record (no content) that the
-    decisions API serves as `envelope_removed` with `signed_event: null` (R13-8).
+    decisions API serves as `envelope_removed` with `signed_event: null`.
   - `POST /api/governance/agents/case-prefix` answers `409` with `foreign_cases` for a prefix covering another key's
     cases unless `acknowledge_existing_cases` is sent; the pre-storage probe needs `case_prefix` only for a 31402 under
-    `enforce` and `signed_event` only for a 31403 (R13-9).
+    `enforce` and `signed_event` only for a 31403.
   - Vectors `contracts/governance/v1/evidence-vectors.json`.
 
 - **Schema (relay D1), two additive nullable columns, applied by the next relay deploy's schema pass:**
   `agent_registry.case_prefix TEXT` (migration `0020`) and `broker_decisions.signed_event TEXT` (migration `0021`). See
   `docs/runbooks/applying-pending-relay-schema-changes.md`.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`:** a per-agent case-id namespace (ADR-2024
-  option 2, the coordinator's recommendation; the owner may reverse it). An admin assigns each registered agent a unique
+  option 2). An admin assigns each registered agent a unique
   prefix (`POST /api/governance/agents/case-prefix`); a non-kanban, non-appeal 31402 must have a `d` inside its author's
   prefix. Relay var `GOVERNANCE_CASE_NAMESPACE` (NIP-11 `nostr_bbs.case_namespace`): `warn` (default) admits and logs;
   `enforce` refuses with `blocked: case_id_outside_agent_namespace` or `blocked: agent_case_prefix_unassigned`. The
@@ -158,25 +202,24 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **`nostr-bbs-forum-client`, `nostr-bbs-core`:** a board card whose pending move rests on a kanban request made before the
   `kanban-approval:` namespace now shows an "ask again" badge, the notice "This request predates the current format: ask
   again." and an "Ask again" button that raises a new request, instead of Approve and Reject buttons that only failed
-  (the decision builder refuses such a request; review r3, suspected S4). Decided legacy requests can still be finalised.
+  (the decision builder refuses such a request). Decided legacy requests can still be finalised.
   `nostr_bbs_core::kanban_request_predates_namespace` is the shared test. Nothing changes for data the relay holds; the
   runbook `docs/runbooks/governance-case-ownership.md` gives the count query.
 - **`nostr-bbs-relay-worker`:** an event whose projection needs a table the schema pass has not completed is refused
   before storage with `error: relay schema incomplete (<table>); retry later`, instead of being stored and acknowledged
-  without its projection (review r3, suspected S3, confirmed for `broker_cases.stale_after`: the event insert ran and the
-  case upsert failed, its error discarded). Applies to 31402, 31403, 1984, the moderation kinds, kind 0 and kind 40; each
+  without its projection. Applies to 31402, 31403, 1984, the moderation kinds, kind 0 and kind 40; each
   table is probed once per isolate with every column the pass gives it. A 31402 whose case upsert fails after storage is
   now withdrawn and refused (`error: the relay could not record the request's case; retry`). Tests take every column the
   pass adds away in turn, and whole projection and flag-gated tables.
 - **`nostr-bbs-relay-worker`:** an isolate runs one schema pass at a time. Requests that arrive while a pass is awaiting
   skip the gate (served with the schema the database has) instead of each starting another pass, so the five-attempt cap
-  and the backoff now hold under concurrent requests (review r3 finding 13). A request dropped mid-pass releases the claim
+  and the backoff now hold under concurrent requests. A request dropped mid-pass releases the claim
   without counting an attempt.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay answers `OK false` with `blocked: case_held_by_another_request`,
   and does not store the request, when a kind-31402's case would not take it: the case named by its `d` belongs to another
   author, is decided, or holds a request at least as new. Before, the request was stored and acknowledged while the case
   kept the other author's request (the result of the case upsert was discarded), so a publisher whose predictable case id
-  another registered agent had taken could not tell, and every decision bound to the other request (review r3 finding 6).
+  another registered agent had taken could not tell, and every decision bound to the other request.
   The request is now projected before the `OK` and the case read back; a request that lost a race to another first
   request is withdrawn and refused the same way. New contract vectors
   `contracts/governance/v1/request-case-holding-vectors.json`, no existing golden file changed. New read-only admin route
@@ -188,14 +231,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   the error said (as the auth worker's bootstrap does); a pass that still fails is retried by each isolate at most five times,
   30 s, 1, 2 and 4 minutes apart, and each failed attempt logs one `schema_gate:` line naming the failing statements. Before,
   an unrecognised error wording, or a transient D1 "overloaded", reran the whole pass (triggers, the probe-blinding `DELETE`,
-  indexes) on every request in every isolate (review r2 finding 4). Runbook notes and its "if something goes wrong" table
+  indexes) on every request in every isolate. Runbook notes and its "if something goes wrong" table
   updated.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay refuses a kind-31402 at ingest when it breaks the kanban
   namespace, whoever signs it: a kanban approval request (`k=30302`) whose `d` is not `kanban-approval:<id>`
   (`blocked: kanban_request_outside_namespace`), and any other 31402 whose `d` starts with `kanban-approval:`
   (`blocked: kanban_namespace_reserved`). Before, any member could publish a kanban request with a governance case's `d`
   before the agent asked; the case then belonged to the member, the agent's request never took it over, and every human
-  decision on the agent's request was refused before storage (KF-39; review r2 finding 2). The rule is
+  decision on the agent's request was refused before storage (KF-39). The rule is
   `nostr_bbs_core::kanban_namespace_refusal`; new contract vectors `contracts/governance/v1/request-namespace-vectors.json`,
   no existing golden file changed. A case already opened by a member's request under a governance id stays as it is.
 - **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** the relay's schema pass ignores only `duplicate column name` from an
@@ -240,30 +283,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   list returns each member's trust level, suspension and silence, and the member table shows them instead of a fixed `TL0`
   and an always-off silence switch; the relay's whitelist writers store pubkeys in lower case. No schema change.
 
-## [1.0.0-beta.24] — prepared 2026-12-20, not published or tagged
-
-**Two breaking changes for `nostr-bbs-core` users** (allowed by pre-release semver, so a `^1.0.0-beta.23`
-requirement admits this release; read these first):
-
-1. **The `sealed` module is removed** from `nostr-bbs-core` (`OriginalSealer`, `SealedRef`, `SealError`,
-   `seal_original`, `open_sealed*`, `parse_sealed`, `channel_of`, `reply_root_of`, `is_topic_root`,
-   `has_sealed_tag` and its constants); it lives on unchanged in the private workspace crate
-   `nostr-bbs-sealed-original`. Details below.
-2. **`nostr_bbs_core::kanban::KanbanError` gained two variants** (`RequestWithoutCase`,
-   `RequestOutsideKanbanNamespace`), which breaks any exhaustive `match` on it, **and is now `#[non_exhaustive]`**,
-   which breaks every `match` without a wildcard arm once. Add a `_ =>` arm; later variants will then not break
-   callers.
-
-No crate outside this workspace that we know of (VisionClaw, the website) uses either.
-
-`nostr-bbs-core` and `nostr-bbs-config` changed public API since `1.0.0-beta.23` (`config` gained
-`Stratum::session_targets` in `5dcdc6fd`); `nostr-bbs-mesh` and `nostr-bbs-rate-limit` move with them in
-lockstep as the workspace pins them. See `crates/nostr-bbs-core/CHANGELOG.md` for the core detail.
-
-- **Breaking for `nostr-bbs-core` users:** the sealed-original envelope (`nostr_bbs_core::sealed`, ADR-2017) moved
-  out of the published crate into the private workspace crate `nostr-bbs-sealed-original` (`publish = false`), by
-  owner ruling 2026-12-20. The relay worker, both clients, `client-core`, `zone-migrate` and `search-build` depend on
-  it by path. Wire format and behaviour are unchanged.
 - **`nostr-bbs-core`:** gift-wrap rumor serialised in a fixed key order (plaintext bytes change, rumor id does not);
   kanban 31403 decisions carry the request's `d` and so join its case (KF-37); ADR-2024 `effective_tier_bound` and
   panel addresses; `contracts/nip98/v1/` conformance corpus; the ontology deadline parser no longer panics on
