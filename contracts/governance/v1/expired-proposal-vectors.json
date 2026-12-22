@@ -21,7 +21,298 @@
       ]
     ]
   },
-  "rule": "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule.",
+  "requests": [
+    {
+      "admitted": true,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":\"2026-09-22T14:00:00+01:00\"}",
+        "created_at": 1790078400,
+        "id": "d58328a4eafa3d53b44db346194297aceda78e2a85aab9e8270789ce78f492c8",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "75dab3e27f3554ee3c9976cbcade9d6979d58b709b9e0dcc43c68b4ab5eb3c2dca7b189825f50db7f6ef1cedda91b9e145d554071354ac26f5eb611c2e392c6b",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "rfc3339-with-offset",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":1790082000}",
+        "created_at": 1790078400,
+        "id": "d0df5ccd0d8ec1a1aba757945de42e92da4d1a4aadbc837fc887db3ca7e5efb1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "3d7c10b95277e8a3d135522020da3c27ac74267cc9d63ae960b5834391b24f612ba7ee4ce511600a7ce63d6c857846220f764fb7ea1c63bfc8bad319ac7c4a32",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "unix-seconds",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":\"2126-09-22T13:00:00Z\"}",
+        "created_at": 1790078400,
+        "id": "87c13bb0247d22e682e2354d5327405c14c46b2c0dc35b4c70b86991dd7587cc",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "e8c586d7a07c1528147b3124fe6df173c216c8e75c94fa57ddb49b8964989dc82c4d98b90932af42a99ab1cadf34b4fe1e42e4255080e6a82e558f1b4f9ad19e",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "a-century-away",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\"}",
+        "created_at": 1790078400,
+        "id": "d2275c971f446dd3d4f7aec2715dfe4e95073ea480f163ec75190fc3034ac370",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "83ab7e504653aca8f1f5ec4322e38360c5da2fa0137cadcfc09a452dc84c587f03b74078343d260f4aefe598322a6c27ebfa059f084ee4c1a6df4077584c023b",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "no-expiry",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\"}",
+        "created_at": 1790078400,
+        "id": "dd9416aa73d5ebdc20cc239fbf75d7e8d0be4f1601dc95d10df233fe5e024ac3",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "37c3986a845f6b4e6ece93b4567059524b21570664c84c945f6e240efd2144124e580595abd5a46480cb618e7cd54b97c71848f33abc72ea004cc45205e33f0c",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ]
+        ]
+      },
+      "name": "no-expiry-and-no-level",
+      "refusal": null
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":\"2026-09-22\"}",
+        "created_at": 1790078400,
+        "id": "01a5b39d8e5800a9a4976b285300f6aafaa7bacebdee44f25dad2549bec11638",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "f835c4f4239607c9085975343a784f399276c24e6e5ed053fe06708ec071019e0542fb0e99e14198d441e765c9c5bae4803e66d95af62e50eb02b133636ddf55",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "date-without-a-time",
+      "refusal": "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":1790082000.5}",
+        "created_at": 1790078400,
+        "id": "77b530d2adac1aceeb53660e4c59c0c94a61d28cc728c3cd2103a3a0d1860705",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "3306a4fcb324a143a73f8ec5c00c567f78af4f48b7f6367b12e11d3a0273845b2c514f845e62f82065ceaea42178b35017599120b64b30e13efb522150e23b05",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "fractional-unix-seconds",
+      "refusal": "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":\"1790082000\"}",
+        "created_at": 1790078400,
+        "id": "2bc23bb01d8344686aa22306a9ab8370521c22ad011a4625af7b908b487c4546",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "1fbc5454cb2b63a1d23076aeb01c1c1bd86bfede3ce05a2ef39ed613234ca85c4b1aba2d0957dee481d65f6792fad77cd16c9619b85eca19304e23c808070ae1",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "digits-in-a-string",
+      "refusal": "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":null}",
+        "created_at": 1790078400,
+        "id": "2dbe5017f5815198a6090cded5b32b9127f577d4dd17541f726b792d43fdc543",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "6d2ed50f588e7630e523d6fda32bddef889f35358fd489182b3c17bb1c5928793fabfa972f81d02715d28ba9687a76612ab6942dc7014a42ef4c810b035f8d83",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "null-expiry",
+      "refusal": "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"fields\":{\"stale_after\":\"2026-09-22T13:00:00Z\"},\"iri\":\"urn:ngm:class:golden-example\"}",
+        "created_at": 1790078400,
+        "id": "27c9bea5373913fe35b8da67fa2ffe4b5aa7ba4d74599599f38a928e6c9f3df9",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "a1794c303f1f3d4c1371058dd1d6bd90f2f549f0fa6198270ce51a8c5d55b4115a06c1c833d986c5f90b26e2de7fc25447089f0286b576c21b82f6648e4e8f65",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "level",
+            "content"
+          ]
+        ]
+      },
+      "name": "expiry-only-inside-fields",
+      "refusal": "invalid: proposal_expiry_unreadable (stale_after must be a top-level RFC 3339 date and time with an offset, or whole unix seconds)"
+    },
+    {
+      "admitted": false,
+      "event": {
+        "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"stale_after\":\"2026-09-22T13:00:00Z\"}",
+        "created_at": 1790078400,
+        "id": "b24aed4e7f21c32e033b7eea7502a063efb335faaf047dae3aa9de0e64285f19",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "7b709723e1652c24295043bcf88c89280fa95a907b75c45b9801ba88f7a3ea5992f5fcbbafe42565ec9202c336ac56f2983ba70b6b86df39c0ac8c2def87dc6f",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ]
+        ]
+      },
+      "name": "expiry-without-a-level",
+      "refusal": "invalid: proposal_level_missing (a request with stale_after needs a level tag)"
+    }
+  ],
+  "rule": "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule. The requests list pins which expiry a relay accepts on a new 31402: with a level tag, a stale_after that is not a whole number of unix seconds or an RFC 3339 date and time with an offset, or that appears only inside fields, is refused with proposal_expiry_unreadable; a stale_after without a level tag is refused with proposal_level_missing. A proposal without a stale_after is admitted and never expires, and this contract sets no upper bound on an expiry.",
   "vectors": [
     {
       "admitted": true,

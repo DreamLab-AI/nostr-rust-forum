@@ -55,7 +55,9 @@ use wasm_bindgen::JsValue;
 
 use super::broadcast::EventTreatment;
 use super::decision_binding::{binds_by_request, response_binding_refusal, CaseRequest};
-use super::nip_handlers::{plan_action_response, BrokerCaseRow};
+use super::nip_handlers::{
+    plan_action_response, response_action_and_reasoning, response_admission, BrokerCaseRow,
+};
 use super::receipts::{self, Commit, ProjectionCommit, ReceiptCorrelation, ReceiptOutcome};
 use super::storage::Stored;
 use super::NostrRelayDO;
@@ -315,6 +317,17 @@ pub(crate) trait GovernanceIo {
     /// The content of the kind-31400 held at `(pubkey, d)`
     /// ([`PANEL_DEFINITION_SQL`]).
     async fn panel_definition(&self, pubkey: &str, d: &str) -> Result<Option<String>, ()>;
+    /// The tags and content of every 31403 `pubkey` holds at `d`
+    /// ([`HELD_RESPONSES_SQL`]).
+    async fn held_responses(&self, pubkey: &str, d: &str) -> Result<Vec<HeldResponse>, ()>;
+    /// Whether `pubkey` holds the `reviewer` role.
+    async fn reviewer(&self, pubkey: &str) -> bool;
+    /// Whether an admin has delegated `case_id` to `pubkey`.
+    async fn delegated(&self, case_id: &str, pubkey: &str) -> bool;
+    /// The request the case holds.
+    async fn held_request(&self, case_id: &str) -> CaseRequest;
+    /// The case's effective tier, when it has one.
+    async fn effective_tier(&self, case_id: &str) -> Option<governance::RiskTier>;
     /// Run the ADR-2010 stage machine with this commit.
     async fn commit(&self, correlation: &ReceiptCorrelation, commit: Commit<'_>) -> ReceiptOutcome;
     /// Run an undo batch: whether its first statement changed a row.
@@ -338,6 +351,65 @@ pub(crate) trait GovernanceIo {
         decision_id: &str,
         at: u64,
     );
+}
+
+/// A 31403 row of [`HELD_RESPONSES_SQL`]: its tags (JSON) and content.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct HeldResponse {
+    pub(crate) tags: String,
+    pub(crate) content: String,
+}
+
+/// Every 31403 a signer holds at a `d`. Binds `?1` pubkey, `?2` d.
+pub(crate) const HELD_RESPONSES_SQL: &str =
+    "SELECT tags, content FROM events WHERE kind = 31403 AND pubkey = ?1 AND d_tag = ?2";
+
+/// The first checks of a kind-31403, before every other gate: who may send it,
+/// that it cites its case's request, and that it carries the rationale its
+/// case needs. `Some(reason)` refuses it before storage.
+///
+/// - Only an admin may decide, or a reviewer on a case an admin delegated to
+///   them (FR6.2). A panel's own action names no case, so no delegation covers
+///   it: only an admin's is taken.
+/// - A first-order decision must cite the request its case holds. Storing a
+///   31403 evicts the signer's earlier one with the same `d`, so one that
+///   cites another request would replace their real decision on that case.
+/// - A decision on a consequential case carries the human's own words (FR2.2).
+///   Any client can publish a 31403, so the forum's own form is not enough.
+pub(crate) async fn response_ingest_refusal<I: GovernanceIo + ?Sized>(
+    io: &I,
+    event: &NostrEvent,
+    is_admin: bool,
+) -> Option<&'static str> {
+    let case_id = governance::extract_d_tag(&event.tags).unwrap_or_default();
+    let panel_action = governance::panel_action(event).is_some();
+    let (is_reviewer, delegated) = if is_admin || case_id.is_empty() || panel_action {
+        (false, false)
+    } else {
+        (
+            io.reviewer(&event.pubkey).await,
+            io.delegated(case_id, &event.pubkey).await,
+        )
+    };
+    let admission = response_admission(is_admin, is_reviewer, delegated);
+    if !admission.is_admitted() {
+        return Some(admission.reason());
+    }
+    // `admit` checks a panel action.
+    if !panel_action && binds_by_request(event) {
+        let held = io.held_request(case_id).await;
+        if let Some(reason) = response_binding_refusal(event, &held) {
+            return Some(reason);
+        }
+    }
+    if case_id.is_empty() {
+        return None;
+    }
+    let tier = io.effective_tier(case_id).await?;
+    let (action, reasoning) = response_action_and_reasoning(&event.content);
+    governance::check_rationale(tier, &action?, reasoning.as_deref())
+        .err()
+        .map(|e| e.reason())
 }
 
 /// The panel definition held at an address. Binds `?1` pubkey, `?2` d.
@@ -422,7 +494,25 @@ pub(crate) async fn admit<I: GovernanceIo + ?Sized>(
                 .map_err(|()| DECISION_LOOKUP_FAILED.to_string())?;
             let refusal =
                 governance::panel_action_refusal(&action, &event.pubkey, definition.as_deref());
-            return refusal.map_or(Ok(None), |reason| Err(reason.to_string()));
+            if let Some(reason) = refusal {
+                return Err(reason.to_string());
+            }
+            // No case, but the signer can hold another kind of response there
+            // (a kanban approval, a decision whose case row is gone).
+            let held = io
+                .held_responses(&event.pubkey, action.panel.d)
+                .await
+                .map_err(|()| DECISION_LOOKUP_FAILED.to_string())?;
+            let evicts = held.iter().any(|h| {
+                serde_json::from_str::<Vec<Vec<String>>>(&h.tags).map_or(true, |tags| {
+                    governance::panel_action_would_evict(&tags, &h.content)
+                })
+            });
+            return if evicts {
+                Err(governance::PANEL_ACTION_REPLACES_RESPONSE.to_string())
+            } else {
+                Ok(None)
+            };
         }
     }
     // The projection's view of the row: the plan below reads it, and the
@@ -711,6 +801,33 @@ impl GovernanceIo for NostrRelayDO {
             .await
             .map(|row| row.map(|r| r.content))
             .map_err(|_| ())
+    }
+
+    async fn held_responses(&self, pubkey: &str, d: &str) -> Result<Vec<HeldResponse>, ()> {
+        let db = self.env.d1("DB").map_err(|_| ())?;
+        db.prepare(HELD_RESPONSES_SQL)
+            .bind(&[JsValue::from_str(pubkey), JsValue::from_str(d)])
+            .map_err(|_| ())?
+            .all()
+            .await
+            .and_then(|r| r.results())
+            .map_err(|_| ())
+    }
+
+    async fn reviewer(&self, pubkey: &str) -> bool {
+        self.is_reviewer(pubkey).await
+    }
+
+    async fn delegated(&self, case_id: &str, pubkey: &str) -> bool {
+        self.is_delegated_for_case(case_id, pubkey).await
+    }
+
+    async fn held_request(&self, case_id: &str) -> CaseRequest {
+        self.case_request(case_id).await
+    }
+
+    async fn effective_tier(&self, case_id: &str) -> Option<governance::RiskTier> {
+        self.case_effective_tier(case_id).await
     }
 
     async fn decision_record(&self, event_id: &str) -> Result<Option<String>, ()> {

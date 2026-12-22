@@ -1,4 +1,5 @@
--- NOT A MIGRATION. No worker and no deploy runs this file; an operator does, once.
+-- NOT A MIGRATION. No worker and no deploy runs this file; an operator does, after
+-- reading what it will change (step 1 of the runbook).
 -- Steps: docs/runbooks/normalising-mixed-case-pubkeys.md.
 --
 -- Auth database. The same fold for the tables an admin's typed key reached. As in the relay file, an

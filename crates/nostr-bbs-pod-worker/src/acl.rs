@@ -130,6 +130,24 @@ pub fn access_target(path: &str, method: &str) -> (String, AccessMode) {
     effective_acl_target(path, method_to_mode(method))
 }
 
+/// Decide a request on `path`: the ACL that applies and whether it lets
+/// `agent` through. `find` looks up the effective ACL of the path it is given,
+/// which is the one [`access_target`] names, never a sidecar's own.
+pub async fn authorise<F>(
+    path: &str,
+    method: &str,
+    agent: Option<&str>,
+    find: impl FnOnce(String) -> F,
+) -> (Option<AclDocument>, bool)
+where
+    F: std::future::Future<Output = Option<AclDocument>>,
+{
+    let (target, mode) = access_target(path, method);
+    let acl = find(target.clone()).await;
+    let allowed = evaluate_access(acl.as_ref(), agent, &target, mode);
+    (acl, allowed)
+}
+
 // ---------------------------------------------------------------------------
 // Kit-specific: stricter 64 KiB ACL document cap + R2/KV resolver
 // ---------------------------------------------------------------------------
@@ -1433,9 +1451,18 @@ mod tests {
         method: &str,
         path: &str,
     ) -> bool {
-        let (target, mode) = access_target(path, method);
-        let acl = resolve_effective_acl(r2_candidates_for(&target, store), None);
-        evaluate_access(acl.as_ref(), Some(agent), &target, mode)
+        let find = |target: String| {
+            std::future::ready(resolve_effective_acl(
+                r2_candidates_for(&target, store),
+                None,
+            ))
+        };
+        let mut decision = std::pin::pin!(authorise(path, method, Some(agent), find));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(decision.as_mut(), &mut cx) {
+            std::task::Poll::Ready((_, allowed)) => allowed,
+            std::task::Poll::Pending => panic!("parked"),
+        }
     }
 
     /// `/shared/` gives the delegate Control; `/shared/x` has its own ACL that
