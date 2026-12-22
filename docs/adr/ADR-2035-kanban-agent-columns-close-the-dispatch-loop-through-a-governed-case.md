@@ -138,5 +138,8 @@ The text above is unchanged and no header field changes. Not deployed.
 - **Approval.** A request names the title and description it asks about (`card_text`), and an approval admits a move of
   that text only. Assignees, due date and rank may change meanwhile. A request without the tag approves no move, so moves
   pending from before must be asked for again before `KANBAN_APPROVAL_GATE` is set to `enforce`.
+- **What refers to a card.** Intents, kanban approval requests and decisions are read by the zone of the board they name,
+  and must carry it. The agent in an intent's `p` may read that intent; it reads the board and its cards only with a cohort
+  that may read the zone, so an agent without one works from the intent's text alone and cannot see later versions.
 
 Operator steps: `docs/runbooks/kanban-card-zones.md`.
