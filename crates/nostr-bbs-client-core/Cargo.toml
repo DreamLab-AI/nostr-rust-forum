@@ -9,8 +9,6 @@ repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 keywords = ["nostr", "bbs", "leptos", "wasm"]
 categories = ["web-programming", "wasm"]
 rust-version = "1.85"
-# Reads the forum client's source by relative path, so it builds only in the workspace.
-exclude = ["tests/workspace_wiring.rs"]
 
 [features]
 default = []
