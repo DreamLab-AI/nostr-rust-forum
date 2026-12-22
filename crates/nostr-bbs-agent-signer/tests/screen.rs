@@ -277,6 +277,30 @@ fn the_question_comes_only_after_every_row_was_shown() {
     assert_eq!(desk.signed(), 1);
 }
 
+/// Whatever is left for the last page, the question does not push any of it off.
+#[test]
+fn no_page_is_longer_than_the_window() {
+    let mut desk = Desk::new();
+    let height = 10;
+    for lines in 1..=usize::from(height) {
+        let text = vec![format!("line of {lines}"); lines].join("\n");
+        let id = desk.queue(&reply(&text, now_secs()));
+        let mut screen = desk.approve(&id, 80, height);
+        let (mut start, mut echo) = (0, 0);
+        loop {
+            let next = screen.next(&[MORE, PROMPT]).expect("a question");
+            let page = screen.shown[start..].matches('\n').count() - echo;
+            assert!(page < usize::from(height), "{lines} lines: {page} rows");
+            if next == 1 {
+                break;
+            }
+            start = screen.shown.len();
+            echo = 1;
+            screen.type_line("");
+        }
+    }
+}
+
 #[test]
 fn stopping_before_the_end_approves_nothing() {
     let mut desk = Desk::new();
