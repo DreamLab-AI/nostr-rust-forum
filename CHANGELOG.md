@@ -9,6 +9,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
 
+- **Reloading one window no longer signs another account out, and a member signed out at load is told why**,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.
+  - Since 1.0.0-beta.25 a saved sign-in whose key is another account's is cleared at page load. The saved account is shared
+    by every window of the browser, but with "Stay signed in" unticked the key is kept by one window only. So a window
+    still holding an earlier account's key cleared the sign-in of the account that had since replaced it. Such a window
+    now drops only its own key.
+  - When the key saved for every window is another account's, the sign-in is still cleared. Both clients now say so, with
+    what to do and a link to sign in, instead of opening signed out without a word.
 - **A relay sign-in that is waiting for a signing extension says so, and can be asked for again**,
   `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`. No relay or schema change.
   - Until the relay accepts the NIP-42 sign-in it answers as it would a signed-out visitor. When a NIP-07 extension left

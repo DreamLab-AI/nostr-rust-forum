@@ -218,6 +218,7 @@ pub fn SignInNotice() -> impl IntoView {
     use nostr_bbs_client_core::relay::sign_in_line::{use_sign_in_line, Shown};
     let sign_in = use_sign_in_line();
     let can_ask = move || sign_in.shown.get().is_some_and(|s| s.can_ask);
+    let signed_out = nostr_bbs_client_core::auth::use_auth().signed_out_notice();
     view! {
         <div node_ref=sign_in.root tabindex="-1" style="outline:none" role="status" aria-live="polite">
             <Show when=move || sign_in.shown.with(Option::is_some)>
@@ -233,6 +234,12 @@ pub fn SignInNotice() -> impl IntoView {
                         on:focus=move |_| sign_in.focus_taken()
                         on:click=move |_| sign_in.ask_again()
                     >"[ "{move || sign_in.shown.get().map(Shown::button)}" ]"</button>
+                </div>
+            </Show>
+            <Show when=move || signed_out.with(Option::is_some)>
+                <div class="tui-card" data-testid="signed-out-notice">
+                    <p class="tui-muted">{move || signed_out.get()}</p>
+                    <a class="bbs-btn bbs-btn-sm" href="#/settings">"[ Sign in ]"</a>
                 </div>
             </Show>
         </div>

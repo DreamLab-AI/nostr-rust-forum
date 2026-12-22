@@ -30,6 +30,19 @@ fn every_page_has_the_sign_in_notice_above_its_content() {
 }
 
 #[test]
+fn a_member_signed_out_at_load_is_told_why_and_where_to_sign_in() {
+    let view = code(include_str!("components/sign_in_notice.rs"));
+    let view = view.split_once("fn SignInNotice()").unwrap().1;
+    let view = between(
+        view,
+        "<Show when=move || signed_out.with(Option::is_some)>",
+        "</Show>",
+    );
+    assert!(view.contains("{move || signed_out.get()}"));
+    assert!(view.contains("href=base_href(\"/login\")"));
+}
+
+#[test]
 fn the_notice_shows_its_line_and_its_button_asks_again() {
     let view = code(include_str!("components/sign_in_notice.rs"));
     let view = between(&view, "fn SignInNotice()", "</Show>");
