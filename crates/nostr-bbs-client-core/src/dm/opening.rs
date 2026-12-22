@@ -23,6 +23,12 @@
 //! missing or fails for a reason of its own fails the test as well, and
 //! counts as a refusal, because the next message would fare no better.
 //!
+//! The text is sent through NIP-44 whatever the message was, since that is
+//! what nearly every message needs: an extension that refuses only the older
+//! NIP-04 still works. One without NIP-44 gets it through NIP-04. It can open
+//! no gift wrap, so those are set aside for as long as the page is open and
+//! the rest of the run goes on.
+//!
 //! Messages set aside are remembered on the device (ids only), are not
 //! counted with the others and are tried again only when the member asks for
 //! that.
@@ -93,9 +99,9 @@ enum Answer {
     Done(Outcome),
     /// The extension works and cannot open this one.
     Damaged,
-    Refused {
-        no_nip44: bool,
-    },
+    /// The extension has no NIP-44, which this one needs.
+    Unsupported,
+    Refused,
     Unanswered,
 }
 
@@ -161,7 +167,7 @@ struct Book {
     held: KeyCheck<Job>,
     /// Every message not dealt with: held, being opened, or set aside.
     waiting: HashMap<String, Waiting>,
-    /// Those set aside.
+    /// Those set aside: damaged, or not for this extension.
     aside: BTreeMap<String, Job>,
     marks: Marks,
     done: HashMap<String, Outcome>,
@@ -242,7 +248,6 @@ impl Book {
     }
 
     fn set_aside(&mut self, id: &str, job: Job) {
-        self.marks.set(&self.account, id, Some(true));
         self.held.opened();
         self.aside.insert(id.to_string(), job);
     }
@@ -282,14 +287,20 @@ impl Book {
                 self.done.insert(id.to_string(), outcome);
                 return self.waiting.remove(id).map(|w| w.retry).unwrap_or_default();
             }
-            Answer::Damaged => self.set_aside(id, job),
-            Answer::Refused { no_nip44 } => {
-                self.no_nip44 = no_nip44;
-                self.stop(job, Why::Refused);
+            Answer::Damaged => {
+                self.marks.set(&self.account, id, Some(true));
+                self.set_aside(id, job);
             }
+            // Not remembered: another extension may open it.
+            Answer::Unsupported => {
+                self.no_nip44 = true;
+                self.set_aside(id, job);
+            }
+            Answer::Refused => self.stop(job, Why::Refused),
             // Once is the extension's silence; the same message twice may be
             // the message, which must not turn the choice off each time.
             Answer::Unanswered if self.marks.get(id).is_some() => {
+                self.marks.set(&self.account, id, Some(true));
                 self.set_aside(id, job);
                 self.held.pause();
             }
@@ -526,25 +537,24 @@ async fn in_time<T>(answer: impl Future<Output = T>) -> Option<T> {
 /// Said to the extension after a failure; it may show it to the member.
 const TEST_TEXT: &str = "A test: your extension can open messages.";
 
-/// Whether the extension opens a text encrypted to the member just now, by a
-/// throwaway key and in the way `job` is.
+/// Whether the extension opens a text encrypted to the member just now by a
+/// throwaway key.
 async fn opens_a_test(job: &Job) -> bool {
     let Ok(key) = generate_keypair() else {
         return false;
     };
     let from = PrfSigner::new(key);
     let me = job.signer.public_key();
-    let opened = if job.event.kind == KIND_GIFT_WRAP {
-        let Ok(text) = from.nip44_encrypt(me, TEST_TEXT).await else {
-            return false;
-        };
-        in_time(job.signer.nip44_decrypt(from.public_key(), &text)).await
-    } else {
+    let Ok(text) = from.nip44_encrypt(me, TEST_TEXT).await else {
+        return false;
+    };
+    let mut opened = in_time(job.signer.nip44_decrypt(from.public_key(), &text)).await;
+    if matches!(&opened, Some(Err(e)) if super::lacks_nip44(e)) {
         let Ok(text) = from.nip04_encrypt(me, TEST_TEXT).await else {
             return false;
         };
-        in_time(job.signer.nip04_decrypt(from.public_key(), &text)).await
-    };
+        opened = in_time(job.signer.nip04_decrypt(from.public_key(), &text)).await;
+    }
     matches!(opened, Some(Ok(t)) if t == TEST_TEXT)
 }
 
@@ -557,14 +567,12 @@ async fn ask_extension(job: &Job) -> Answer {
         return Answer::Done(outcome);
     };
     match &**e {
-        SignerGiftWrapError::Signer(_) if super::signer_lacks_nip44(e) => {
-            Answer::Refused { no_nip44: true }
-        }
+        SignerGiftWrapError::Signer(e) if super::lacks_nip44(e) => Answer::Unsupported,
         SignerGiftWrapError::Signer(_) => {
             if opens_a_test(job).await {
                 Answer::Damaged
             } else {
-                Answer::Refused { no_nip44: false }
+                Answer::Refused
             }
         }
         // Another kind of content is a zone key or table traffic, and a wrap
@@ -641,13 +649,17 @@ fn shown(s: Status) -> Option<Shown> {
         Stage::Running => {
             "Opening your messages. Your signing extension may ask you about each one.".to_string()
         }
-        Stage::Stopped if s.no_nip44 => format!("{messages} not opened. Your signing extension doesn't support NIP-44 encryption, which they need. Update it, or sign in with a key kept on this device."),
         Stage::Stopped => format!("{messages} not opened. Your signing extension may be locked, or the request was refused."),
     };
     if s.aside > 0 {
         text.push_str(&format!(
-            " {} could not be opened and may be damaged.",
-            count(s.aside)
+            " {} could not be opened{}",
+            count(s.aside),
+            if s.no_nip44 {
+                ". Your signing extension doesn't support NIP-44 encryption, which private messages need. Update it, or sign in with a key kept on this device."
+            } else {
+                " and may be damaged."
+            }
         ));
     }
     if let Some(why) = s.turned_off {
@@ -743,6 +755,17 @@ mod tests {
         asked: Rc<Cell<usize>>,
         refuse_from: Rc<Cell<usize>>,
         during: During,
+        lacks: Rc<Cell<Lacks>>,
+    }
+
+    /// A method the extension does not offer, or always refuses.
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum Lacks {
+        #[default]
+        Nothing,
+        Nip04,
+        RefusesNip04,
+        Nip44,
     }
 
     /// Runs once, while the extension is being asked.
@@ -760,6 +783,11 @@ mod tests {
             self.key.nip44_encrypt(p, t).await
         }
         async fn nip44_decrypt(&self, p: &str, t: &str) -> Result<String, SignerError> {
+            if self.lacks.get() == Lacks::Nip44 {
+                return Err(SignerError::DecryptionFailed(
+                    "window.nostr.nip44 not supported by this extension".into(),
+                ));
+            }
             self.asked.set(self.asked.get() + 1);
             if let Some(f) = self.during.borrow_mut().take() {
                 f();
@@ -773,7 +801,14 @@ mod tests {
             self.key.nip04_encrypt(p, t).await
         }
         async fn nip04_decrypt(&self, p: &str, t: &str) -> Result<String, SignerError> {
+            if self.lacks.get() == Lacks::Nip04 {
+                // The page then tries NIP-44, which cannot open it.
+                return self.nip44_decrypt(p, t).await;
+            }
             self.asked.set(self.asked.get() + 1);
+            if self.lacks.get() == Lacks::RefusesNip04 {
+                return Err(SignerError::DecryptionFailed("denied".into()));
+            }
             self.key.nip04_decrypt(p, t).await
         }
     }
@@ -784,18 +819,22 @@ mod tests {
         refuse_from: Rc<Cell<usize>>,
         told: Rc<Cell<usize>>,
         during: During,
+        lacks: Rc<Cell<Lacks>>,
     }
 
     fn extension() -> Setup {
         let (asked, refuse_from) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(usize::MAX)));
         let during = During::default();
+        let lacks = Rc::<Cell<Lacks>>::default();
         Setup {
             during: during.clone(),
+            lacks: lacks.clone(),
             signer: Rc::new(Extension {
                 key: PrfSigner::new(generate_keypair().unwrap()),
                 asked: asked.clone(),
                 refuse_from: refuse_from.clone(),
                 during,
+                lacks,
             }),
             asked,
             refuse_from,
@@ -1097,6 +1136,124 @@ mod tests {
         assert_eq!(text(s.open(&good)), "a");
     }
 
+    impl Setup {
+        /// A legacy message this account can open.
+        fn legacy(&self, text: &str) -> (NostrEvent, String) {
+            let from = PrfSigner::new(generate_keypair().unwrap());
+            let content = block_on(from.nip04_encrypt(self.signer.public_key(), text)).unwrap();
+            let ev = NostrEvent {
+                kind: 4,
+                content,
+                ..self.mail("x")
+            };
+            (ev, from.public_key().to_string())
+        }
+        fn open_legacy(&self, (ev, peer): &(NostrEvent, String)) -> Outcome {
+            block_on(open(ev, peer, &self.signer, || {}))
+        }
+        /// The messages set aside.
+        fn aside(&self) -> usize {
+            BOOK.with(|b| b.borrow().status()).aside
+        }
+    }
+
+    #[test]
+    fn an_old_legacy_message_does_not_stop_an_extension_without_nip04() {
+        for lacks in [Lacks::Nip04, Lacks::RefusesNip04] {
+            let s = extension();
+            s.lacks.set(lacks);
+            s.choose(true);
+            let (good, old) = (s.mail("a"), s.legacy("old"));
+            let _ = s.open(&good);
+            // Tried first.
+            let _ = s.open_legacy(&old);
+            block_on(open_held(false));
+            assert_eq!(text(s.open(&good)), "a");
+            assert_eq!(s.auto(), (true, None, true));
+            assert_eq!(s.aside(), 1);
+            s.reload();
+            let _ = s.open_legacy(&old);
+            assert_eq!(s.status().0, 0, "not asked about again");
+        }
+    }
+
+    #[test]
+    fn an_extension_without_nip44_still_opens_what_it_can() {
+        let s = extension();
+        s.lacks.set(Lacks::Nip44);
+        s.choose(true);
+        let (wrap, old) = (s.mail("a"), s.legacy("old"));
+        let damaged = (
+            NostrEvent {
+                kind: 4,
+                ..s.unreadable()
+            },
+            wrap.pubkey.clone(),
+        );
+        let _ = s.open_legacy(&old);
+        let _ = s.open_legacy(&damaged);
+        let _ = s.open(&wrap);
+        block_on(open_held(false));
+        assert_eq!(text(s.open_legacy(&old)), "old");
+        assert_eq!(s.auto(), (true, None, true));
+        assert_eq!((s.status().0, s.aside()), (0, 2));
+        assert_eq!(s.asked.get(), 3, "each legacy message, and the test");
+        let line = shown(BOOK.with(|b| b.borrow().status())).unwrap().text;
+        assert!(line.contains("doesn't support NIP-44"), "{line}");
+        // The wrap is not at fault: with an extension that can, it opens.
+        s.lacks.set(Lacks::Nothing);
+        s.reload();
+        let _ = s.open(&wrap);
+        block_on(open_held(false));
+        assert_eq!(text(s.open(&wrap)), "a");
+    }
+
+    #[test]
+    fn a_message_that_opens_and_is_wrong_inside_is_damaged_and_no_refusal() {
+        let s = extension();
+        let from = PrfSigner::new(generate_keypair().unwrap());
+        let me = s.signer.public_key().to_string();
+        let wrapped = |inside: &str| {
+            let content = block_on(from.nip44_encrypt(&me, inside)).unwrap();
+            s.wrap_of(&from, content)
+        };
+        let seal = |kind, content: &str| UnsignedEvent {
+            pubkey: from.public_key().into(),
+            created_at: 1_790_000_000,
+            kind,
+            tags: vec![],
+            content: block_on(from.nip44_encrypt(&me, content)).unwrap(),
+        };
+        let signed = |u| block_on(from.sign_event(u)).unwrap();
+        let mut forged = signed(seal(13, "{}"));
+        forged.sig = "0".repeat(128);
+        let other = PrfSigner::new(generate_keypair().unwrap());
+        let anothers = serde_json::json!({
+            "pubkey": other.public_key(), "created_at": 1, "kind": 14, "tags": [], "content": "x",
+        });
+        let json = |ev: &NostrEvent| serde_json::to_string(ev).unwrap();
+        for (what, inside, asked) in [
+            ("no JSON", "x".to_string(), 1),
+            ("no seal", json(&signed(seal(1, "{}"))), 1),
+            ("a forged seal", json(&forged), 1),
+            ("no message in the seal", json(&signed(seal(13, "x"))), 2),
+            (
+                "another author",
+                json(&signed(seal(13, &anothers.to_string()))),
+                2,
+            ),
+        ] {
+            s.reload();
+            s.asked.set(0);
+            s.choose(true);
+            let _ = s.open(&wrapped(&inside));
+            block_on(open_held(false));
+            assert_eq!(s.auto(), (true, None, true), "{what}");
+            assert_eq!((s.status().0, s.aside()), (0, 1), "{what}");
+            assert_eq!(s.asked.get(), asked, "{what}: it answered, so no test");
+        }
+    }
+
     #[test]
     fn a_message_that_could_not_be_opened_is_not_asked_about_again_after_a_reload() {
         let s = extension();
@@ -1261,7 +1418,9 @@ mod tests {
         assert!(stopped.text.contains("refused") && stopped.button.unwrap().can_ask);
         let old = Status {
             no_nip44: true,
-            ..s(2, 4, Stage::Stopped)
+            aside: 2,
+            aside_requests: 4,
+            ..s(0, 0, Stage::Offered)
         };
         assert!(shown(old).unwrap().text.contains("NIP-44"));
         // Nothing held: the switch stays, and so does why it went off.

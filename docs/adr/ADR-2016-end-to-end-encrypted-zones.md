@@ -321,8 +321,10 @@ as messages.
 **A message that cannot be opened.** What an extension says when it fails does not tell a refusal from a message it cannot
 decrypt. After a failure the message list therefore asks for one short text encrypted to the member on the spot. If that
 opens, the message is set aside: it stops no run, leaves the choice to open new messages alone, and its id is remembered on
-the device so that it is not asked about again unless the member presses "Try again". If it does not open, that is a refusal,
-so a locked extension is asked twice before the list stops.
+the device so that it is not asked about again unless the member presses "Try it again". If it does not open, that is a
+refusal, so a locked extension is asked twice before the list stops. The text is sent through NIP-44 whatever the message
+was, because an extension may refuse only the older NIP-04. An extension without NIP-44 gets it through NIP-04; gift wraps,
+which it cannot open, are set aside until the page is reloaded and do not stop the rest.
 
 **When the granter is no longer an admin.** A grant looked at again is checked like a new one, so it is refused unless its
 sender is an admin now. A key stored without an owner whose granter has since lost that role therefore cannot be confirmed: it

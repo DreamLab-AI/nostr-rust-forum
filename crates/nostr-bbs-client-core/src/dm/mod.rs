@@ -2152,13 +2152,13 @@ pub fn use_dm_store() -> DMStore {
 /// messages are fixed strings about layers, and only the signer backend
 /// reports the extension's capabilities.
 fn signer_lacks_nip44(e: &nostr_bbs_core::gift_wrap::SignerGiftWrapError) -> bool {
-    match e {
-        nostr_bbs_core::gift_wrap::SignerGiftWrapError::Signer(se) => {
-            let msg = se.to_string();
-            msg.contains("nip44 not supported") || msg.contains("window.nostr.nip44")
-        }
-        _ => false,
-    }
+    matches!(e, nostr_bbs_core::gift_wrap::SignerGiftWrapError::Signer(se) if lacks_nip44(se))
+}
+
+/// Whether the extension offers no NIP-44 (our own wording, `auth::nip07`).
+fn lacks_nip44(e: &nostr_bbs_core::signer::SignerError) -> bool {
+    let msg = e.to_string();
+    msg.contains("nip44 not supported") || msg.contains("window.nostr.nip44")
 }
 
 /// What to tell the user (and the console) when a DM could not be wrapped.
