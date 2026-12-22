@@ -9,7 +9,7 @@
 //! receives them; this page only follows (ADR-022).
 //!
 //! Collaboration model: a card's identity is `(board coordinate, d tag)` and
-//! the newest version across authors wins ([`nostr_bbs_core::fold_cards`]), so
+//! the newest version across authors wins ([`nostr_bbs_core::fold_board_cards`]), so
 //! any zone member can move any card — the intended semantic for a shared
 //! zone board.
 //!
@@ -32,7 +32,7 @@ use std::rc::Rc;
 
 use nostr_bbs_core::governance::extract_d_tag;
 use nostr_bbs_core::{
-    fold_cards, parse_approval_decision, BoardColumn, CardInput, KanbanBoard, KanbanCard,
+    fold_board_cards, parse_approval_decision, BoardColumn, CardInput, KanbanBoard, KanbanCard,
     NostrEvent, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
 };
 
@@ -273,6 +273,19 @@ fn input_from(card: &KanbanCard) -> CardInput {
     }
 }
 
+/// Whether a board or card event belongs on the page of `zone`.
+fn in_page_zone(event: &NostrEvent, zone: &str) -> bool {
+    nostr_bbs_core::read_zone_tag(event) == Some(zone)
+}
+
+/// The cards `board` shows, from every card version received.
+fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCard> {
+    let mut cards = fold_board_cards(board, versions);
+    // Deletion tombstones win the fold (newest version), then hide here.
+    cards.retain(|c| !c.deleted);
+    cards
+}
+
 #[component]
 pub fn BoardPage() -> impl IntoView {
     let auth = use_auth();
@@ -360,8 +373,7 @@ pub fn BoardPage() -> impl IntoView {
         // when the viewer can read several zones.
         let zid_events = zid.clone();
         let on_kanban = Rc::new(move |event: NostrEvent| {
-            let event_zone = nostr_bbs_core::read_zone_tag(&event).unwrap_or("");
-            if event_zone != zid_events {
+            if !in_page_zone(&event, &zid_events) {
                 return;
             }
             match event.kind {
@@ -461,11 +473,7 @@ pub fn BoardPage() -> impl IntoView {
         let Some(board) = active_board.get() else {
             return Vec::new();
         };
-        let coord = board.coord();
-        let mut cards = fold_cards(card_versions.get().into_iter().filter(|c| c.board == coord));
-        // Deletion tombstones win the fold (newest version), then hide here.
-        cards.retain(|c| !c.deleted);
-        cards
+        visible_cards(&board, card_versions.get())
     });
 
     // -- View --------------------------------------------------------------------
@@ -1706,9 +1714,9 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{pending_view_state, signs_as_admin, PendingState};
+    use super::{in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState};
     use nostr_bbs_core::event::NostrEvent;
-    use nostr_bbs_core::PendingMoveState;
+    use nostr_bbs_core::{KanbanBoard, KanbanCard, PendingMoveState};
 
     fn request(d: &str) -> NostrEvent {
         NostrEvent {
@@ -1720,6 +1728,66 @@ mod tests {
             content: String::new(),
             sig: String::new(),
         }
+    }
+
+    fn board_event(zone: &str) -> NostrEvent {
+        let mut e = request("board1");
+        e.kind = 30301;
+        e.tags = vec![
+            vec!["d".into(), "board1".into()],
+            vec!["col".into(), "todo".into(), "To do".into(), "0".into()],
+            vec!["zone".into(), zone.into()],
+        ];
+        e
+    }
+
+    fn card_event(id: &str, at: u64, zone: Option<&str>, extra: Vec<Vec<String>>) -> NostrEvent {
+        let mut e = request("card1");
+        e.id = id.repeat(32);
+        e.pubkey = id.repeat(32);
+        e.created_at = at;
+        e.kind = 30302;
+        e.tags = vec![
+            vec!["d".into(), "card1".into()],
+            vec!["a".into(), format!("30301:{}:board1", "22".repeat(32))],
+            vec!["s".into(), "todo".into()],
+        ];
+        e.tags.extend(zone.map(|z| vec!["zone".into(), z.into()]));
+        e.tags.extend(extra);
+        e
+    }
+
+    /// A card version in another zone than the page's, or in none, never
+    /// reaches the page.
+    #[test]
+    fn the_page_takes_only_events_of_its_zone() {
+        assert!(in_page_zone(&board_event("family"), "family"));
+        assert!(in_page_zone(
+            &card_event("33", 5, Some("family"), vec![]),
+            "family"
+        ));
+        for zone in [None, Some("public")] {
+            assert!(!in_page_zone(&card_event("44", 9, zone, vec![]), "family"));
+        }
+    }
+
+    /// Nor does the board show one that did.
+    #[test]
+    fn a_board_shows_the_newest_version_in_its_own_zone() {
+        let board = KanbanBoard::from_event(&board_event("family")).unwrap();
+        let card = |e: NostrEvent| KanbanCard::from_event(&e).unwrap();
+        let real = card(card_event("33", 5, Some("family"), vec![]));
+        for zone in [None, Some("public")] {
+            let deleted = vec![vec!["deleted".to_string(), "1".to_string()]];
+            let stray = card(card_event("44", 9, zone, deleted));
+            assert_eq!(
+                visible_cards(&board, vec![real.clone(), stray]),
+                vec![real.clone()]
+            );
+        }
+        let deleted = vec![vec!["deleted".to_string(), "1".to_string()]];
+        let gone = card(card_event("44", 9, Some("family"), deleted));
+        assert!(visible_cards(&board, vec![real, gone]).is_empty());
     }
 
     /// A kanban request stored before the `kanban-approval:` namespace cannot

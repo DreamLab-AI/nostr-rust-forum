@@ -30,6 +30,8 @@
 //! the security boundary: zone-tagged kanban events require zone write access
 //! to publish and zone read access (member / admin / owner) to receive. An
 //! untagged board is unscoped (public read), mirroring the calendar posture.
+//! A card's zone is its board's: a version tagged otherwise is refused, and is
+//! not one of the board's cards ([`KanbanBoard::holds`]).
 //!
 //! ## Collaboration model (multi-author cards)
 //!
@@ -270,6 +272,12 @@ impl KanbanBoard {
         self.approval_columns.iter().any(|c| c == col_id)
     }
 
+    /// Whether `card` is a version of a card on this board: it names the
+    /// board's coordinate and carries the board's zone.
+    pub fn holds(&self, card: &KanbanCard) -> bool {
+        card.board == self.coord() && card.zone == self.zone
+    }
+
     /// Parse a kind-30301 event. Returns `None` for other kinds or a board
     /// with no `d` tag / no columns.
     pub fn from_event(event: &NostrEvent) -> Option<Self> {
@@ -408,6 +416,15 @@ impl KanbanCard {
             created_at: event.created_at,
         })
     }
+}
+
+/// The cards of `board`, folded ([`fold_cards`]) from the versions it holds
+/// ([`KanbanBoard::holds`]). Clients show this, never the bare fold.
+pub fn fold_board_cards<I: IntoIterator<Item = KanbanCard>>(
+    board: &KanbanBoard,
+    versions: I,
+) -> Vec<KanbanCard> {
+    fold_cards(versions.into_iter().filter(|c| board.holds(c)))
 }
 
 /// Fold raw card versions into the authoritative card set.
@@ -2113,6 +2130,39 @@ mod tests {
         assert_eq!(entry.board, BOARD_COORD);
         assert_eq!(entry.card_d, "card1");
         assert_eq!(entry.target_col, "done");
+    }
+
+    #[test]
+    fn a_board_folds_only_versions_in_its_own_zone() {
+        let board = gate_board(&[]);
+        let real = gate_card("real", "todo", None);
+        for zone in [None, Some("public".to_string())] {
+            let mut stray = gate_card("stray", "doing", None);
+            stray.created_at = 99;
+            stray.title = "Other".into();
+            stray.zone = zone;
+            assert!(!board.holds(&stray));
+            assert_eq!(
+                fold_board_cards(&board, [real.clone(), stray]),
+                vec![real.clone()]
+            );
+        }
+        // Of versions in its zone the newest wins, whoever wrote it.
+        let mut newer = gate_card("newer", "doing", None);
+        newer.created_at = 99;
+        newer.pubkey = "ee".into();
+        assert_eq!(fold_board_cards(&board, [newer.clone(), real]), vec![newer]);
+        // Another board's card in the same zone is not this board's.
+        let mut elsewhere = gate_card("else", "todo", None);
+        elsewhere.board = "30301:bb:board1".into();
+        assert!(fold_board_cards(&board, [elsewhere]).is_empty());
+        // A board of no zone holds cards of no zone.
+        let mut open = gate_board(&[]);
+        open.zone = None;
+        let mut card = gate_card("open", "todo", None);
+        assert!(!open.holds(&card));
+        card.zone = None;
+        assert!(open.holds(&card));
     }
 
     #[test]
