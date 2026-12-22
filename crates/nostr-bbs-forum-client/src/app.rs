@@ -516,8 +516,9 @@ pub fn App() -> impl IntoView {
     nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     crate::stores::subs_panel::provide_subs_panel();
-    // Encrypted-zone search loads at sign-in, not at the first search, and
-    // its worker lives as long as the page (in-app navigation keeps it).
+    // Encrypted-zone search loads at sign-in (at the first search in a session
+    // that signs with an extension), and its worker lives as long as the page
+    // (in-app navigation keeps it).
     crate::utils::sealed_search::autoload();
     #[cfg(feature = "alloc-stats")]
     crate::alloc_stats::install_store_stats(
@@ -540,18 +541,19 @@ pub fn App() -> impl IntoView {
                 let async_signer: crate::relay::AuthSignAsyncCallback =
                     std::rc::Rc::new(move |event| {
                         let auth = a2;
-                        Box::pin(async move { auth.sign_event_async(event).await.ok() })
+                        Box::pin(async move { auth.sign_event_async(event).await })
                     });
                 r.set_auth_signer_async(async_signer);
             } else {
                 let sync_signer = std::rc::Rc::new(move |event: nostr_bbs_core::UnsignedEvent| {
-                    a.sign_event(event).ok()
+                    a.sign_event(event)
                 });
                 r.set_auth_signer(sync_signer);
             }
             r.connect();
         } else {
             let r = expect_context::<RelayConnection>();
+            r.clear_auth_signer();
             r.disconnect();
         }
     });
@@ -770,10 +772,13 @@ pub fn App() -> impl IntoView {
     // This is a replaceable event, so publishing again is idempotent.
     {
         let published_relay_list = RwSignal::new(false);
-        let relay_state = relay.connection_state();
+        let relay_authed = relay.authenticated();
         let auth_k10002 = auth;
         Effect::new(move |_| {
-            if relay_state.get() != ConnectionState::Connected {
+            // Not before the relay has signed us in: the relay refuses the
+            // write until then, and a signing extension that answers one
+            // request at a time should be asked for the sign-in first.
+            if !relay_authed.get() {
                 return;
             }
             if !is_authed.get() {
@@ -1546,6 +1551,7 @@ fn Layout(children: Children) -> impl IntoView {
             // data, so the footer starts at the fold instead of sitting in
             // view and being pushed down (a large cumulative layout shift)
             // when posts or topics arrive. style.css re-bases it on `100dvh`.
+            <crate::components::sign_in_notice::SignInNotice />
             <main id="main-content" class="flex-1 min-h-[calc(100vh-64px)]" role="main">
                 {children()}
             </main>

@@ -16,7 +16,7 @@
 
 use crate::components::copy_key::KeyGlyph;
 use crate::relay::{Filter, RelayConnection};
-use crate::utils::sealed_search::IndexState;
+use crate::utils::sealed_search::{preparing_notice, readiness, IndexState, Readiness};
 use gloo::events::EventListener;
 use gloo::storage::{LocalStorage, Storage};
 use leptos::prelude::*;
@@ -231,6 +231,13 @@ fn sealed_notice(state: IndexState, tab: &Tab, query: &str) -> bool {
     state == IndexState::Loading && searches_messages(tab) && !query.trim().is_empty()
 }
 
+/// Whether the open panel should load the encrypted index now: on opening, or
+/// for an `extension` session, where each index read is a signature request,
+/// once the member has `searched` messages.
+fn loads_index(open: bool, extension: bool, searched: bool) -> bool {
+    open && (!extension || searched)
+}
+
 /// Whether the index load that moved `prev` to `next` should re-run the
 /// query in the open panel, so results appear without retyping.
 fn rerun_on_ready(prev: IndexState, next: IndexState, open: bool, query: &str, tab: &Tab) -> bool {
@@ -241,10 +248,52 @@ fn rerun_on_ready(prev: IndexState, next: IndexState, open: bool, query: &str, t
         && !query.trim().is_empty()
 }
 
-/// Whether to say "No results found": not while searching, and not while
-/// encrypted zones are still to come (the notice says so instead).
-fn shows_no_results(loading: bool, empty: bool, query: &str, sealed_pending: bool) -> bool {
-    !loading && empty && !query.trim().is_empty() && !sealed_pending
+/// Whether to say "No results found": not while searching, not while
+/// encrypted zones are still to come, and not when a search or an index
+/// failed (the notices say so instead).
+fn shows_no_results(
+    loading: bool,
+    empty: bool,
+    query: &str,
+    sealed_pending: bool,
+    failed: bool,
+) -> bool {
+    !loading && empty && !query.trim().is_empty() && !sealed_pending && !failed
+}
+
+/// What a key pressed anywhere in the search panel does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelKey {
+    Close,
+    Next,
+    Previous,
+    OpenSelected,
+}
+
+/// The panel's use of `key`, if any. Enter opens the selected result from the
+/// search box only: on a button it is that button's own key.
+fn panel_key(key: &str, in_search_box: bool) -> Option<PanelKey> {
+    match key {
+        "Escape" => Some(PanelKey::Close),
+        "ArrowDown" => Some(PanelKey::Next),
+        "ArrowUp" => Some(PanelKey::Previous),
+        "Enter" if in_search_box => Some(PanelKey::OpenSelected),
+        _ => None,
+    }
+}
+
+/// The line that some or all encrypted zones could not be searched, once a
+/// message search has asked for them and the load has ended.
+fn failure_line(
+    sealed: IndexState,
+    searched: bool,
+    tab: &Tab,
+    readiness: &Readiness,
+    extension: bool,
+) -> Option<String> {
+    (sealed != IndexState::Loading && searched && searches_messages(tab))
+        .then(|| readiness.failure(extension))
+        .flatten()
 }
 
 /// At most this many rows per local source (sections, topics, members).
@@ -456,6 +505,11 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     let auth = crate::auth::use_auth();
     let sealed = RwSignal::new(IndexState::Idle);
     let sealed_in_flight = StoredValue::new(false);
+    // Whether messages were searched since the panel opened.
+    let searched = RwSignal::new(false);
+    // Counts the times the member asked to load a failed index again.
+    let retries = RwSignal::new(0u32);
+    let extension = Memo::new(move |_| auth.get().is_nip07);
     let navigate = StoredValue::new(use_navigate());
 
     // Cmd/Ctrl+K global listener
@@ -488,6 +542,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
             results.set(Vec::new());
             sel.set(0);
             search_error.set(None);
+            searched.set(false);
         }
     });
 
@@ -554,6 +609,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
             loading.set(false);
             return;
         }
+        searched.set(true);
         loading.set(true);
         let relay = relay_handle.with_value(|r| r.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -672,13 +728,18 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         trigger();
     };
 
-    // Sealed per-zone search (encrypted zones): on open, load each sealed
-    // zone's verified index into the search worker. Nothing is sent to a
-    // search server; the query is embedded in the worker, on this device.
+    // Sealed per-zone search (encrypted zones): on open (at the first search
+    // with a signing extension), load each sealed zone's verified index into
+    // the search worker. Nothing is sent to a search server; the query is
+    // embedded in the worker, on this device. A Memo, so the load is asked
+    // for once per opening, not once per keystroke.
     // Tracks the key store's readiness too, so a panel opened before the
     // member's keys are read starts the load once they are.
+    let wants_index =
+        Memo::new(move |_| loads_index(is_open.get(), extension.get(), searched.get()));
     Effect::new(move |_| {
-        if !is_open.get() {
+        retries.track();
+        if !wants_index.get() {
             return;
         }
         let (Some(store), Some(signer)) = (zone_store, auth.get_signer()) else {
@@ -688,7 +749,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         let zones = crate::utils::sealed_search::sealed_zones();
         let searchable = !zones.is_empty() && !crate::utils::sealed_search::publishers().is_empty();
         let keys_ready = store.ready_for(auth.pubkey().get().as_deref());
-        let holds_key = keys_ready && zones.iter().any(|z| !store.all_for_zone(z).is_empty());
+        let holds_key = keys_ready && zones.iter().any(|z| store.latest_tracked(z).is_some());
         let ready_now = crate::utils::sealed_search::ready();
         sealed.set(crate::utils::sealed_search::state_on_open(
             searchable, keys_ready, holds_key, ready_now,
@@ -698,13 +759,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         }
         sealed_in_flight.set_value(true);
         wasm_bindgen_futures::spawn_local(async move {
-            for zone in zones {
-                if let Err(e) =
-                    crate::utils::sealed_search::ensure_zone(&zone, &store, &*signer).await
-                {
-                    web_sys::console::warn_1(&format!("[sealed-search] {zone}: {e}").into());
-                }
-            }
+            crate::utils::sealed_search::load_all(&store, &*signer).await;
             let _ = sealed_in_flight.try_set_value(false);
             let next = if crate::utils::sealed_search::ready() {
                 IndexState::Ready
@@ -728,6 +783,23 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         });
     });
 
+    let failure = Memo::new(move |_| {
+        failure_line(
+            sealed.get(),
+            searched.get(),
+            &tab.get(),
+            &readiness(),
+            extension.get(),
+        )
+    });
+    let retry_index = move |_| {
+        retries.update(|n| *n += 1);
+        // The button goes while the index loads: back to the search box.
+        if let Some(el) = input_ref.get_untracked() {
+            let _ = el.focus();
+        }
+    };
+
     // Results open in the app (router), as notification rows do, never by a
     // full document load; Enter takes the same path as a click.
     let nav_result = move |idx: usize| {
@@ -741,29 +813,22 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         }
     };
     let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
+        let in_search_box = ev
+            .target()
+            .is_some_and(|t| t.dyn_ref::<web_sys::HtmlInputElement>().is_some());
+        let Some(key) = panel_key(&ev.key(), in_search_box) else {
+            return;
+        };
+        ev.prevent_default();
         let n = results.get_untracked().len();
-        match ev.key().as_str() {
-            "Escape" => {
-                ev.prevent_default();
-                is_open.set(false);
+        match key {
+            PanelKey::Close => is_open.set(false),
+            PanelKey::Next if n > 0 => sel.update(|i| *i = (*i + 1) % n),
+            PanelKey::Previous if n > 0 => {
+                sel.update(|i| *i = if *i == 0 { n - 1 } else { *i - 1 });
             }
-            "ArrowDown" => {
-                ev.prevent_default();
-                if n > 0 {
-                    sel.update(|i| *i = (*i + 1) % n);
-                }
-            }
-            "ArrowUp" => {
-                ev.prevent_default();
-                if n > 0 {
-                    sel.update(|i| *i = if *i == 0 { n - 1 } else { *i - 1 });
-                }
-            }
-            "Enter" => {
-                ev.prevent_default();
-                nav_result(sel.get_untracked());
-            }
-            _ => {}
+            PanelKey::OpenSelected => nav_result(sel.get_untracked()),
+            PanelKey::Next | PanelKey::Previous => {}
         }
     };
     let tab_click = move |t: Tab| {
@@ -820,9 +885,17 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                         <Show when=move || sealed_notice(sealed.get(), &tab.get(), &query.get())>
                             <div class="mx-1 mt-2 flex items-center gap-2 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 text-xs text-amber-300" role="status" aria-live="polite">
                                 <span class="animate-pulse w-1.5 h-1.5 rounded-full bg-amber-400 flex-shrink-0"></span>
-                                "Encrypted zones are still loading; results will appear here"
+                                {move || preparing_notice(extension.get())}
                             </div>
                         </Show>
+                        {move || failure.get().map(|why| view! {
+                            <div class="mx-1 mt-2 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-xs text-red-300" role="alert">
+                                {why}
+                                {readiness().can_retry().then(|| view! {
+                                    <button type="button" class="ml-2 underline hover:text-white" on:click=retry_index>"Try again"</button>
+                                })}
+                            </div>
+                        })}
                         <Show when=move || loading.get()>
                             <div class="flex items-center justify-center py-8"><div class="animate-spin w-6 h-6 border-2 border-amber-400 border-t-transparent rounded-full"></div></div>
                         </Show>
@@ -851,7 +924,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                                 </div> }
                             }).collect_view() }}</div>
                         </Show>
-                        <Show when=move || shows_no_results(loading.get(), results.get().is_empty(), &query.get(), sealed_notice(sealed.get(), &tab.get(), &query.get()))>
+                        <Show when=move || shows_no_results(loading.get(), results.get().is_empty(), &query.get(), sealed_notice(sealed.get(), &tab.get(), &query.get()), failure.with(Option::is_some) || search_error.with(Option::is_some))>
                             <p class="text-center text-gray-500 text-sm py-8">{move || format!("No results found for '{}'", query.get())}</p>
                         </Show>
                         <Show when=move || !loading.get() && query.get().trim().is_empty()>
@@ -1089,6 +1162,45 @@ mod tests {
     }
 
     #[test]
+    fn an_extension_session_loads_the_index_at_the_first_search() {
+        assert!(!loads_index(true, true, false), "opening asks for nothing");
+        assert!(loads_index(true, true, true));
+        assert!(loads_index(true, false, false), "a held key loads on open");
+        assert!(!loads_index(false, true, true), "panel closed");
+    }
+
+    #[test]
+    fn enter_on_a_button_of_the_search_panel_is_the_button_s() {
+        assert_eq!(panel_key("Enter", true), Some(PanelKey::OpenSelected));
+        for key in ["Enter", " "] {
+            assert_eq!(panel_key(key, false), None, "{key:?} on Try again");
+        }
+        for in_box in [true, false] {
+            assert_eq!(panel_key("Escape", in_box), Some(PanelKey::Close));
+            assert_eq!(panel_key("ArrowDown", in_box), Some(PanelKey::Next));
+            assert_eq!(panel_key("ArrowUp", in_box), Some(PanelKey::Previous));
+        }
+    }
+
+    #[test]
+    fn a_failed_index_says_so_and_not_that_nothing_was_found() {
+        use crate::utils::sealed_search::Unavailable;
+        let failed = Readiness::Unavailable(Unavailable::Failed("HTTP 500".into()));
+        let part = Readiness::Partial("HTTP 500".into());
+        let (idle, ready, loading) = (IndexState::Idle, IndexState::Ready, IndexState::Loading);
+        let line = |sealed, searched, tab: &Tab, r| failure_line(sealed, searched, tab, r, true);
+        let all = line(idle, true, &Tab::All, &failed).unwrap();
+        assert!(all.starts_with("Encrypted zones could not"), "{all}");
+        let some = line(ready, true, &Tab::Messages, &part).unwrap();
+        assert!(some.starts_with("Some encrypted zones"), "{some}");
+        assert_eq!(line(loading, true, &Tab::All, &failed), None, "trying");
+        assert_eq!(line(idle, false, &Tab::All, &failed), None, "no search yet");
+        assert_eq!(line(idle, true, &Tab::Users, &failed), None);
+        assert_eq!(line(ready, true, &Tab::All, &Readiness::Ready), None);
+        assert!(!shows_no_results(false, true, "x", false, true));
+    }
+
+    #[test]
     fn the_query_reruns_once_the_index_becomes_ready() {
         let (l, r, i) = (IndexState::Loading, IndexState::Ready, IndexState::Idle);
         assert!(rerun_on_ready(l, r, true, "Glastonbury", &Tab::All));
@@ -1111,14 +1223,17 @@ mod tests {
 
     #[test]
     fn no_results_waits_for_encrypted_zones() {
-        assert!(shows_no_results(false, true, "x", false));
+        assert!(shows_no_results(false, true, "x", false, false));
         assert!(
-            !shows_no_results(false, true, "x", true),
+            !shows_no_results(false, true, "x", true, false),
             "notice says more"
         );
-        assert!(!shows_no_results(true, true, "x", false), "still searching");
-        assert!(!shows_no_results(false, false, "x", false));
-        assert!(!shows_no_results(false, true, " ", false));
+        assert!(
+            !shows_no_results(true, true, "x", false, false),
+            "still searching"
+        );
+        assert!(!shows_no_results(false, false, "x", false, false));
+        assert!(!shows_no_results(false, true, " ", false, false));
     }
 
     // Pure tests only: the overlay itself is Leptos/wasm, but the wire contract
