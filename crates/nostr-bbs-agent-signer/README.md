@@ -28,12 +28,16 @@ auth_relays = ["wss://forum-relay.example"]  # the agent may sign in here
 approval = "manual"                          # or "automatic"
 approval_timeout_secs = 86400                # an unanswered request ends after a day
 approval_valid_secs = 900                    # an approval not acted on lapses
+approve_with_passphrase = false              # if true, each approval needs the passphrase
 allow_hidden_characters = false              # if true, approval writes them out
 extra_kinds = []                             # each always waits for the owner
 
 [limits]
 max_content_bytes = 4000
 max_mentions = 2
+max_tags = 8
+max_tag_values = 16      # in one tag, its name included
+max_tag_value_bytes = 256
 
 [rate]
 per_minute = 3

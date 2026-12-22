@@ -1,0 +1,62 @@
+# The agent signer as a systemd service. Setting it up, and what each group of
+# settings is for: docs/runbooks/agent-signer.md.
+[Unit]
+Description=Forum agent signer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=agent-signer
+LoadCredentialEncrypted=passphrase:/etc/agent-signer/passphrase.cred
+ExecStart=/usr/local/bin/nostr-bbs-agent-signer serve --policy /etc/agent-signer/policy.toml --state /var/lib/agent-signer/state --passphrase-file %d/passphrase
+Restart=on-failure
+RestartSec=10
+
+# The key stays in memory: not in a core file, not in swap.
+LimitCORE=0
+MemorySwapMax=0
+
+# It reads its policy and writes its state, and nothing else.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agent-signer
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+
+# It needs no privilege and cannot gain one.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+KeyringMode=private
+
+# It does not see or change the rest of the machine.
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RemoveIPC=yes
+
+# It is a network client: ordinary calls, IP sockets, and the local sockets
+# that name lookup may use.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+# Its own lines are few. This holds even if that were wrong.
+LogRateLimitIntervalSec=60
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=multi-user.target

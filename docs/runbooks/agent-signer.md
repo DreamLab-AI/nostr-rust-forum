@@ -6,10 +6,34 @@ The decision and its limits are in [ADR-2053](../adr/ADR-2053-a-forum-agent-sign
 **Do steps 1 to 3 yourself, on a terminal.** Never paste the private key into a chat, an agent's session, a file or a
 command line. `init` refuses to run without a terminal, but it cannot tell whether an agent is driving one.
 
+## Checklist before a real key
+
+Tick every line before you run `init` with a real key.
+
+- [ ] **Its own user.** The signer runs as a user of its own, and no agent can become it: not by `sudo`, a container
+      runtime, a shared password or a shared SSH key.
+- [ ] **You install the key yourself**, with `init`, on a terminal, with no agent driving it. The passphrase is several
+      random words.
+- [ ] **You have tried the whole flow with a throwaway key first**: `init`, the service, a client, a post approved, one
+      denied, `audit`, `client revoke`. Then you deleted that state directory and policy and began again.
+- [ ] **Your window tells its true size** (`stty size` prints rows and columns). You read every page, do not hold Enter
+      down, and deny a short post with a large number of rows.
+- [ ] **Approval stays manual**, and the relay that carries the requests is one you control.
+- [ ] **Swap is encrypted or off** (`swapon --show` lists it). The unit keeps the service out of swap; it does not cover
+      `init`, `approve` or a signer you start by hand, nor a machine that hibernates.
+- [ ] **You accept what is left.** Letters that look alike are shown as they are, so read addresses with care. Root, and
+      anyone who can act as the signer's user, can approve requests. Older copies of the key elsewhere are as good as this
+      one.
+
 ## Before you start
 
 - **A separate user on the host**, here `agent-signer`. No agent may run as it, or use `sudo` to become it. This is what
   keeps the key away from the agents: any process of that user can approve posts.
+
+  ```bash
+  sudo useradd --system --home-dir /var/lib/agent-signer --shell /usr/sbin/nologin agent-signer
+  ```
+
 - **What the program checks.** It refuses to run as root, or if others can write the user's home. It refuses the policy,
   the state directory or any file in it if another user owns it, group or others can write to it, or it is a link. The
   directories above are checked too. **What it cannot check:** who can become that user through `sudo`, a container
@@ -66,20 +90,41 @@ passphrase. With systemd, encrypt it once:
 systemd-ask-password -n "Signer passphrase:" | sudo systemd-creds encrypt --name=passphrase - /etc/agent-signer/passphrase.cred
 ```
 
-```ini
-[Service]
-User=agent-signer
-LoadCredentialEncrypted=passphrase:/etc/agent-signer/passphrase.cred
-ExecStart=/usr/local/bin/nostr-bbs-agent-signer serve --policy /etc/agent-signer/policy.toml --state /var/lib/agent-signer/state --passphrase-file %d/passphrase
-Restart=on-failure
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-ReadWritePaths=/var/lib/agent-signer
+Then install the unit from this repository, which reads that credential:
+
+```bash
+sudo install -m 644 crates/nostr-bbs-agent-signer/agent-signer.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now agent-signer
+sudo systemctl status agent-signer
+systemd-analyze security agent-signer
 ```
 
-The signer accepts a passphrase file only if it belongs to its own user or root and nobody else can read it. This unit
-has not been run.
+The signer accepts a passphrase file only if it belongs to its own user or root and nobody else can read it. What the unit
+sets, and why:
+
+| Settings | Why |
+|---|---|
+| `LimitCORE=0`, `MemorySwapMax=0` | The key is in this process's memory. It must reach the disk neither in a core file nor in swap. The program turns core files off as well |
+| `ProtectSystem=strict`, `ReadWritePaths`, `PrivateTmp`, `PrivateDevices`, `UMask=0077` | It writes to its state directory and nowhere else |
+| `ProtectHome=yes` | It needs nobody's home. See below for its own |
+| `NoNewPrivileges`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`, `RestrictNamespaces` | It needs no privilege, and a flaw in it should not gain one |
+| `ProtectProc`, `ProcSubset`, `ProtectKernel*`, `ProtectClock`, `ProtectHostname`, `ProtectControlGroups` | It has no business with other processes or the machine's settings |
+| `SystemCallFilter=@system-service` without `@privileged` and `@resources` | systemd's list for ordinary services. A call outside it fails |
+| `RestrictAddressFamilies` | IP for the relays; local sockets because name lookup may use them |
+| `MemoryDenyWriteExecute`, `LockPersonality`, `RestrictRealtime`, `SystemCallArchitectures=native` | It never makes code at run time |
+| `LogRateLimit*` | A second limit on the journal. The program already prints at most ten short lines a minute for each relay |
+
+`PrivateUsers=yes` is left out on purpose: it makes files of other users look like nobody's, and the program's owner checks
+rely on seeing them.
+
+**The signer's user needs a home outside `/home`, or none.** `ProtectHome=yes` hides `/home`, `/root` and `/run/user`. The
+program checks that nobody else can write its user's home, and it does not start if it cannot look. The user made under
+"Before you start" has `/var/lib/agent-signer`.
+
+CI installs this unit on a throwaway machine with a published test key: it checks that the signer starts, connects,
+looks up names, stops cleanly and refuses a home under `/home`
+([`agent-signer-unit.sh`](../../scripts/tests/agent-signer-unit.sh)). It has not been run on a real host.
 
 ## 3. Authorise a client
 
@@ -135,6 +180,15 @@ like a line of the program, so they refuse. They also refuse if the terminal giv
 consoles do. Set the real size there, for example with `stty cols 80 rows 24`; a wrong one defeats the check.
 `pending` can also be piped or written to a file, in the same rows of at most 76 columns: read that in a window as wide.
 It does not stop between pages, so use `approve` for the reading that counts.
+
+`approve` puts the terminal into its ordinary line mode first and puts back what was there at the end, also after Ctrl-C.
+Only `kill -9` can leave the ordinary mode behind.
+
+**To be asked for the passphrase at each approval**, set `approve_with_passphrase = true` in the policy and restart. The
+signer then honours no approval made without it. This helps against a program that runs as the signer's user and writes
+the approval file itself. It is an extra step and not a boundary: such a program could still change the policy and wait for
+a restart, or watch your terminal. It adds nothing where the passphrase is in a file that user can read, and the service's
+credential is one. So it is for a signer you start by hand.
 
 - The signer must be running. If it is not, `approve` says so and approves nothing.
 - The signer acts within seconds. If it cannot, for example because of the rate limit, the approval lapses after 15 minutes
@@ -235,6 +289,7 @@ forum too, because whoever has the key does not need the signer.
 | `kind_not_allowed`, `zone_not_allowed`, `thread_not_allowed` | The policy does not name it |
 | `not_a_reply` | The section allows replies only, and the draft has no `reply_to` |
 | `content_control_characters`, `content_hidden_characters`, `content_empty` | Remove what cannot be seen. A joined emoji counts: it holds a zero-width joiner |
+| `too_many_tags`, `too_many_tag_values`, `tag_too_long` | A tag limit under `[limits]` in the policy |
 | `tag_extra_text` | An `e` or `p` tag holds a relay hint, a name or other text |
 | `denied` | You turned this post down within the last day |
 | `client_revoked`, `client_expired`, `not_connected` | Add the client again, or run `connect` |

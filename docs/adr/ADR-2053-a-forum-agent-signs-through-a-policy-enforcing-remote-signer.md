@@ -59,7 +59,9 @@ connection secret, and it stops serving when a message is not valid JSON.
 11. **What the owner approves is what is signed.** `approve` shows the event with its final date and id, and the owner types
     the start of that id. The approval file, which must not exist before, holds the request id, the event id, the date and
     the time. The signer computes the event id again from its own stored copy and signs only on a match. An approval
-    lapses after 15 minutes, and one found at start is discarded. A denial wins, and is remembered for a day.
+    lapses after 15 minutes, and one found at start is discarded. A denial wins, and is remembered for a day. With
+    `approve_with_passphrase` the approval also carries an event signed with the transport key, which only the passphrase
+    unlocks. That is an extra step, off by default, and not a boundary.
 12. **Text a person cannot see is refused**: control characters except line feed and tab always, and invisible, direction
     and private-use characters unless `allow_hidden_characters` is set. Whatever the program prints passes through one
     escaping module, so nothing in a post, tag, name or relay message can send a terminal a control sequence.
@@ -67,8 +69,10 @@ connection secret, and it stops serving when a message is not valid JSON.
     **Nor may it pass for the program's own lines, or scroll away.** Text stands behind a margin in rows of 76 columns at
     most. A narrower terminal would break those rows again, so `approve`, and `pending` on a terminal, refuse to show
     anything there or where the size is unknown. `approve` shows a page at a time, checks the size again for each page and
-    before it accepts the answer, and asks its question only after the last page. The number of rows stands before and
+    before it accepts the answer, and asks its question only after the last page. It puts the terminal into line mode first, and back afterwards. The number of rows stands before and
     after the text. The program believes the size the terminal reports.
+    **Relays cannot flood the owner's log or each other.** What one relay can make the signer print is cut to 300
+    characters a line and ten lines a minute. Each relay has its own inbox, and they are read in turn.
 13. **The operating system user is the boundary, and the program checks it.** It refuses to run as root, or if others can
     write the user's home, the policy, any state file or a directory above them. Links are refused.
 
