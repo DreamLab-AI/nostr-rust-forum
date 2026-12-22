@@ -34,6 +34,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     `ZONE_MEDIA_VIDEO_EPUB=off` stops all encrypted uploads, pictures included.
   - Without the zone's key every attachment is refused, with the reason; nothing falls back to an unencrypted upload.
     A message carrying an attachment's key cannot be sent to an unencrypted section.
+  - The pod worker refuses a new unencrypted file, pictures included, in a zone flagged `encrypted` (415
+    `encryption_required`). **Give the pod worker the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as
+    on. Members on an older client cannot attach pictures in those zones until they reload.
+  - Outside the encrypted message a file's key is replaced by its name: search index, link cards, notifications, quotes,
+    titles, pins, drafts, exports and rendered text. No event that shows a key is sent to a relay.
   - Files stored unencrypted in an encrypted zone before this stay, marked "Not end-to-end encrypted".
   - The BBS client names an encrypted attachment and links to the forum to open it.
 

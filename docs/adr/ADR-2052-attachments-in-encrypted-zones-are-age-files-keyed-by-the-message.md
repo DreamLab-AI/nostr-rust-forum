@@ -7,12 +7,12 @@ implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: 0b027c38 (branch feat/encrypted-attachments-2026-12-22, built on feat/uploads-client-2026-12-21 b77b4c6b)
+verified_commit: 66c4e0a2 (branch feat/encrypted-attachments-2026-12-22, built on feat/uploads-client-2026-12-21 b77b4c6b)
 owner: jjohare
 review_trigger: the owner ratifying or reversing this record; a change to how zone messages are encrypted (ADR-2016, ADR-2028); the pod worker being given a way to refuse unencrypted files in an encrypted zone; an age format v2
 repo: nostr-rust-forum
 evidence_class: source+test
-acceptance_boundary: Established at 0b027c38 by native unit and integration tests, clippy -D warnings and a wasm32 workspace check - the age round trip, that the stored bytes and the published event hold neither the file nor its key, refusal with another file key or the zone key, refusal of changed, cut and substituted bytes, the type check after decrypting, the size classes and expiry in the pod worker rules, refusal without the zone key, refusal of a link in an unencrypted publish, and native memory use for 40 MiB. Not established - any browser run (upload, playback, saving, iPhone Safari, memory in wasm), and behaviour against deployed R2 and D1.
+acceptance_boundary: Established at 66c4e0a2 by native unit and integration tests, clippy -D warnings and a wasm32 workspace check - the age round trip, that the stored bytes and the published event hold neither the file nor its key, refusal with another file key or the zone key, refusal of changed, cut and substituted bytes, the type check after decrypting, the size classes and expiry in the pod worker rules, refusal without the zone key, refusal of a link in an unencrypted publish, and native memory use for 40 MiB. Not established - any browser run (upload, playback, saving, iPhone Safari, memory in wasm), and behaviour against deployed R2 and D1.
 ---
 
 # ADR-2052 — Attachments in encrypted zones are age files whose key travels inside the encrypted message
@@ -47,7 +47,14 @@ who can read that message. Sealed search (ADR-2047) already stores `age` files o
    Pictures already stored unencrypted stay where they are and are marked as not end-to-end encrypted.
 6. **Never a plaintext fallback.** When the client holds no key for the zone, or the server does not take encrypted
    files, the attachment is refused with the reason. Unencrypted zones are unchanged.
-7. **Keys stay out of clear text.** A message going to an unencrypted channel is refused if it contains such a link.
+7. **Keys stay out of clear text.** A message going to an unencrypted channel is refused if it contains such a link, and
+   the relay connection drops any event, of any kind, that shows one in its content or a tag. Outside the encrypted
+   message a link is replaced by the file's name (see "Where the key can go").
+8. **The worker refuses unencrypted files too.** A new upload to a zone flagged `encrypted` in `ZONE_CONFIG` must be an
+   encrypted file: anything else, pictures included, gets 415 `encryption_required`. Without this, any client that does
+   not encrypt would downgrade the zone silently. The rule is on while `ZONE_MEDIA_VIDEO_EPUB` is on, and follows
+   `ENCRYPTION_ENABLED`; a pod worker without that variable counts it as on, so an omission refuses rather than admits.
+   Files already stored are still served and can be deleted.
 
 ### Threat model
 
@@ -62,6 +69,37 @@ saved, and the keys in messages they could already read, which would open old fi
 bytes. After the rotation that a removal owes (ADR-2040) they cannot read new messages, so they never get new files'
 keys. **A new member** can open the files of exactly the messages whose epoch keys they were granted.
 
+### Where the key can go
+
+The key sits only in the URL fragment (`#age=…`) of the link in the message text. A fragment is not part of an HTTP
+request or a `Referer`, and the pages send no `Referer` at all. The client splits the link before using it: requests,
+NIP-98 tokens, deletions and every `href` get the object's URL alone, and an opened picture or video is a `blob:` URL.
+
+| Path | What it gets |
+|---|---|
+| Sealed search index | The index is built from the file's name. (It holds vectors and ids, not text, and is itself encrypted.) |
+| Public search, AI triage | Unencrypted posts only, which cannot carry a key (decision 7) |
+| Search queries and recent searches | A pasted link becomes the name first |
+| Link cards | A link with a key is never sent to the preview worker, in any zone |
+| Notification list | No text at all from an encrypted zone; a name otherwise |
+| Push | No content: a push only wakes the client, and the relay holds only ciphertext |
+| Quotes, topic titles, pins, bookmarks, previews, direct-message lists | The name |
+| Rendered text, in the forum and the BBS | The name; never a link that could be clicked into the browser history |
+| Reports, pins, calendar entries, any other event | Dropped before sending if a key is in it |
+| Drafts in local storage | The name. A draft restored after a reload has lost the attachment |
+| Exports | The name |
+| Logs | The link's debug form omits the key; the workers never receive it |
+| Analytics | There are none |
+
+**Inherent, not closed:**
+
+- The key and the opened file are in the memory of a page that shows the message, as the message's own text is.
+- A reader who gets the raw link, from an edit box or an older client, can paste it anywhere. Opened in an address bar it
+  stays in that browser's history, and in any history sync, and the server still sees only the object's URL.
+- A client from before this change shows the raw link as a clickable link, with the same effect on that reader's device.
+- Other software that holds the zone key (an agent, another Nostr client) sees the message text whole.
+- A file saved to disk, or shared from there, is an ordinary unencrypted file.
+
 As with ADR-2016 there is no forward secrecy within an epoch: a leaked epoch secret opens that epoch's messages, and
 through them its files.
 
@@ -70,11 +108,16 @@ through them its files.
 - The worker can no longer refuse a mislabelled or unwanted file in an encrypted zone; moderation is by removal.
 - A video must be downloaded and decrypted whole before it plays; the short-lived playback tickets do not apply to it.
 - The kill switch `ZONE_MEDIA_VIDEO_EPUB=off` stops every encrypted upload, pictures included, because the worker
-  cannot tell them apart.
+  cannot tell them apart. It also lifts decision 8, so older clients could again store unencrypted pictures there; this
+  client still would not.
 - Deploy the pod worker before the client. In the other order uploads in encrypted zones are refused with a message.
+  Between the two, and for members on an older client after it, pictures in encrypted zones are refused.
+- The deployment must give the pod worker the same `ENCRYPTION_ENABLED` as the relay worker. A deployment whose gate is
+  off but whose zones are flagged `encrypted` must set it to `"false"`, or pictures there are refused.
+- Decision 8 covers zone containers. The worker cannot tell which zone a file in `media/public` is meant for, so a client
+  that uploads there and links it from an encrypted zone is not stopped by it.
 - A client from before this change shows the link as text and cannot open the file.
-- Not decided here: the worker refusing unencrypted files in an encrypted zone, encrypting the pictures already stored,
-  and padding to hide sizes.
+- Not decided here: encrypting the pictures already stored, and padding to hide sizes.
 - Alternatives not taken: encrypting files to the zone key directly (every file would share the epoch secret, and the
   stored object would have to name the epoch); NIP-17 kind-15 file messages (AES-GCM over a whole file in memory, and
   tags that channel messages publish in clear); chunked AES through WebCrypto (an envelope of our own).
@@ -94,6 +137,15 @@ At the commit in `verified_commit`:
 - The tests were written with the code, not run before it. They were then checked by breaking the code: leaking
   plaintext into the output, and removing the digest check, the type check, the unencrypted-publish guard, the key test
   in `Place::of` and the worker's age-header check. At least one test failed for each.
+- The worker's refusal: `an_encrypted_zone_takes_no_unencrypted_file` (`media_types.rs`) and
+  `a_zone_requires_encryption_by_its_flag_and_the_gate` (`zone_media.rs`). The wiring between them runs only in a Worker
+  and is checked by reading.
+- Where the key can go: `a_key_never_survives_in_text` (core), `an_attachments_key_never_reaches_the_index`
+  (search-build), `an_attachment_key_never_becomes_a_link`, `no_event_of_any_kind_takes_an_attachments_key_out_in_clear`
+  and `text_views_show_the_name_and_never_the_key` (client-core), `a_link_with_an_attachment_key_never_gets_a_card`,
+  `a_stored_draft_holds_no_attachment_key`, `a_pinned_preview_shows_no_attachment_key`,
+  `an_export_holds_no_attachment_key`, `an_encrypted_file_gets_the_embed_its_name_says_and_only_its_object_is_requested`
+  (forum) and `no_bbs_text_shows_or_stores_an_attachment_key` (BBS). Push, triage and analytics were checked by reading.
 - Memory: `crates/nostr-bbs-client-core/tests/sealed_attachment_memory.rs` counts allocations for a 40 MiB file. The
   peak was 5.4 MB while encrypting and 2.3 MB while decrypting, in a native debug build. The stored and the opened file
   are held by the browser as Blobs, outside wasm memory.
