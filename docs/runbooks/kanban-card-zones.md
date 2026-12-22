@@ -69,14 +69,14 @@ any still pending and ask again: a decision on one is read only by its author an
 ## Approvals
 
 A request to move a card now names the card's text, and an approval admits a move of that text only
-(`kanban_approval_text_changed`). Requests made before this change do not name it. While `KANBAN_APPROVAL_GATE` is `warn`
-their moves are stored and logged. Guidance from the security review, awaiting the owner's ruling: do not set
-`KANBAN_APPROVAL_GATE` to `enforce` until the approver's check is in both clients as deployed and pending requests have been
-made again. If a card's title or
-description is edited while a request is pending, cancel it and ask again.
+(`kanban_approval_text_changed`). Requests made before this change do not name it. While `KANBAN_APPROVAL_GATE` is
+`warn` their moves are stored and logged. Accepted condition (ruling of 22 December 2026; the ADR text follows in the
+agent-columns change): do not set `KANBAN_APPROVAL_GATE` to `enforce` until the approver's check is in both clients as
+deployed and pending requests have been made again. If a card's title or description is edited while a request is
+pending, cancel it and ask again.
 
 Both clients show the approver the card as its board has it now, with the column asked for, and offer Approve only when
-the request names that text; Reject always works. A request that says something twice or leaves it blank, that also
+the request names that text; Reject always works. A request that says something twice, blank or not at all, that also
 names another panel or case, or that names a column the board does not have is listed with that reason and cannot be
 approved. A kanban request is never amended, delegated or promoted. The requester's own words are shown apart and marked
 as theirs. A request made before it named the text, or before the shared builder, is listed with the reason it cannot be
