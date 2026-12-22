@@ -70,8 +70,9 @@ pub fn SearchOverlay() -> impl IntoView {
         asked: StoredValue::new(false),
         failed: RwSignal::new(false),
     };
+    let zone_store = nostr_bbs_client_core::zone_crypto::store::try_use_zone_key_store();
     let retry = move |_| {
-        run.load_index();
+        load_index(zone_store, auth);
         // The button goes while the index loads: back to the search box.
         if let Some(el) = input_ref.get_untracked() {
             let _ = el.focus();
@@ -298,6 +299,17 @@ struct SealedRun {
     failed: RwSignal<bool>,
 }
 
+/// Load the indexes that are not loaded yet. The stores are handed in: a click
+/// handler has no reactive owner to look them up from.
+fn load_index(
+    store: Option<nostr_bbs_client_core::zone_crypto::store::ZoneKeyStore>,
+    auth: nostr_bbs_client_core::auth::AuthStore,
+) {
+    if let (Some(store), Some(signer)) = (store, auth.get_signer()) {
+        sealed_search::start(store, signer);
+    }
+}
+
 impl SealedRun {
     /// Whether this search must start the index load itself: see
     /// [`asks_for_index`]. Says so once.
@@ -308,15 +320,6 @@ impl SealedRun {
             self.asked.set_value(true);
         }
         asks
-    }
-
-    /// Load the indexes that are not loaded yet.
-    fn load_index(self) {
-        let store = nostr_bbs_client_core::zone_crypto::store::try_use_zone_key_store();
-        let signer = nostr_bbs_client_core::auth::use_auth().get_signer();
-        if let (Some(store), Some(signer)) = (store, signer) {
-            sealed_search::start(store, signer);
-        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -335,7 +338,7 @@ impl SealedRun {
         };
         // The first search starts a load that did not start at sign-in.
         if self.takes_up_loading() {
-            self.load_index();
+            load_index(zk_opt, nostr_bbs_client_core::auth::use_auth());
         }
         self.busy.set_value(true);
         self.searching.set(true);

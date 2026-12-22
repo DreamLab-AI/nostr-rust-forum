@@ -53,8 +53,12 @@ fn try_again_on_a_board_asks_the_relay_and_starts_the_wait_again() {
 #[test]
 fn the_palette_asks_for_the_index_and_offers_to_try_again() {
     let search = code(include_str!("views/search.rs"));
-    assert!(search.contains("if self.takes_up_loading() { self.load_index(); }"));
-    assert!(search.contains("let retry = move |_| { run.load_index();"));
+    assert!(search.contains("if self.takes_up_loading() { load_index("));
+    // A click handler has no owner: what it needs is looked up beforehand.
+    let retry = between(&search, "let retry = move |_| {", "};");
+    assert!(retry.contains("load_index(zone_store, auth);"));
+    let load = between(&search, "fn load_index(", "impl SealedRun");
+    assert!(!load.contains("use_auth") && !load.contains("use_zone_key_store"));
     assert!(search.contains("state.can_retry().then(|| view! { <button"));
     assert!(search.contains("on:click=retry"));
 }
