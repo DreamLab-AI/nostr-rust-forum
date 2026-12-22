@@ -26,6 +26,7 @@ struct CalEvent {
     start: u64,
     location: String,
     host: String,
+    created_at: u64,
     is_busy: bool,
     venue: String,
     poker: bool,
@@ -59,6 +60,7 @@ fn parse_event(ev: &NostrEvent) -> Option<CalEvent> {
         start,
         location: tag_val(ev, "location").unwrap_or("").to_string(),
         host: ev.pubkey.clone(),
+        created_at: ev.created_at,
         is_busy,
         venue: tag_val(ev, "venue").unwrap_or("").to_string(),
         poker,
@@ -112,7 +114,11 @@ pub fn EventsView() -> impl IntoView {
                 if let Some(ce) = parse_event(&ev) {
                     let coord = format!("{}:{}:{}", KIND_CALENDAR_EVENT, ce.host, ce.d_tag);
                     events.update(|m| {
-                        m.insert(coord, ce);
+                        if m.get(&coord)
+                            .is_none_or(|held| held.created_at <= ce.created_at)
+                        {
+                            m.insert(coord, ce);
+                        }
                     });
                 }
             } else if ev.kind == KIND_CALENDAR_RSVP {
