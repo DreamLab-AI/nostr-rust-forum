@@ -3,6 +3,7 @@
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::emoji::COMPOSER_QUICK;
+use std::future::Future;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -120,6 +121,55 @@ struct Destination {
 /// done. `None`: the composer is gone.
 fn still_there(started: &Destination, now: Option<&Destination>) -> bool {
     now == Some(started)
+}
+
+/// What a finished upload leaves the composer to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Finished {
+    /// Post the message with this link.
+    Post(String),
+    /// Post nothing, and say so; the draft and the staged file stay.
+    Keep(Option<String>),
+}
+
+/// Wait for an upload begun for `started`, whose files are at the URLs it
+/// yields (the one to post first), and decide what becomes of it. If the
+/// composer is somewhere else by then nothing is posted, and the files are
+/// removed again.
+async fn finish_upload(
+    started: Destination,
+    upload: impl Future<Output = Result<Vec<String>, UploadError>>,
+    here: impl Fn() -> Option<Destination>,
+    remove: impl AsyncFn(&str),
+) -> Finished {
+    let result = upload.await;
+    let stayed = still_there(&started, here().as_ref());
+    match result {
+        Ok(urls) if !stayed => {
+            for url in &urls {
+                remove(url).await;
+            }
+            Finished::Keep(Some(MOVED_AWAY.into()))
+        }
+        Ok(urls) => match urls.into_iter().next() {
+            Some(url) => Finished::Post(url),
+            None => Finished::Keep(None),
+        },
+        Err(UploadError::Cancelled) => Finished::Keep((!stayed).then(|| MOVED_AWAY.into())),
+        Err(UploadError::Failed(message)) => Finished::Keep(Some(message)),
+    }
+}
+
+/// Run `cancel` whenever `destination` becomes another one.
+fn cancel_on_move(destination: Signal<String>, cancel: impl Fn() + Send + Sync + 'static) {
+    let before = StoredValue::new(destination.get_untracked());
+    Effect::new_isomorphic(move |_| {
+        let now = destination.get();
+        if before.try_get_value().is_some_and(|b| b != now) {
+            before.try_set_value(now);
+            cancel();
+        }
+    });
 }
 
 /// Shown when it may not.
@@ -330,14 +380,10 @@ pub(crate) fn MessageInput(
         })
     };
     if let Some(destination) = destination {
-        Effect::new(move |before: Option<String>| {
-            let now = destination.get();
-            if before.is_some_and(|b| b != now) {
-                if let Some(h) = upload_handle.try_get_value().flatten() {
-                    h.abort();
-                }
+        cancel_on_move(destination, move || {
+            if let Some(h) = upload_handle.try_get_value().flatten() {
+                h.abort();
             }
-            now
         });
     }
     // What may be attached here: everything in a plain zone, pictures only in
@@ -717,6 +763,22 @@ pub(crate) fn MessageInput(
         }
     });
 
+    let settle = move |finished: Finished| {
+        uploading.try_set(false);
+        match finished {
+            Finished::Post(url) => {
+                attachment.try_set(None);
+                if let Some(text) = content.try_get_untracked() {
+                    finalize_send.run(with_link(&text, &url));
+                }
+            }
+            Finished::Keep(Some(message)) => {
+                upload_error.try_set(Some(message));
+            }
+            Finished::Keep(None) => {}
+        }
+    };
+
     let do_send = Callback::new(move |()| {
         let att = attachment.get_untracked();
 
@@ -792,83 +854,46 @@ pub(crate) fn MessageInput(
                     );
                     upload_handle.set_value(Some(send_wrapper::SendWrapper::new(handle)));
                     spawn_local(async move {
-                        let result = upload.await;
+                        let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
+                        let upload = async { upload.await.map(|url| vec![url]) };
+                        let finished = finish_upload(started, upload, here, discard).await;
                         // A composer that unmounted meanwhile has aborted the
                         // request; nothing below may touch it.
                         if attachment.try_get_untracked().is_none() {
                             return;
                         }
                         upload_handle.try_set_value(None);
-                        uploading.try_set(false);
                         progress.try_set(0.0);
-                        let stayed = still_there(&started, here().as_ref());
-                        match result {
-                            Ok(url) if !stayed => {
-                                upload_error.try_set(Some(MOVED_AWAY.into()));
-                                discard_upload(&url, signer.as_ref()).await;
-                            }
-                            Ok(url) => {
-                                attachment.try_set(None);
-                                finalize_send.run(with_link(&content.get_untracked(), &url));
-                            }
-                            // Cancel keeps the draft and the staged file.
-                            Err(UploadError::Cancelled) => {
-                                if !stayed {
-                                    upload_error.try_set(Some(MOVED_AWAY.into()));
-                                }
-                            }
-                            Err(UploadError::Failed(m)) => {
-                                upload_error.try_set(Some(m));
-                            }
-                        }
+                        settle(finished);
                     });
                     return;
                 }
                 spawn_local(async move {
-                    let compressed = match compress_image_default(&file).await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            uploading.set(false);
-                            upload_error.set(Some(format!("Compression failed: {e}")));
-                            return;
-                        }
+                    let upload = async {
+                        let failed = |what: &str, e: String| {
+                            UploadError::Failed(format!("{what} failed: {e}"))
+                        };
+                        let compressed = compress_image_default(&file)
+                            .await
+                            .map_err(|e| failed("Compression", e))?;
+                        let thumbnail = generate_thumbnail(&file)
+                            .await
+                            .map_err(|e| failed("Thumbnail", e))?;
+                        let (image_url, thumb_url) = upload_image_with_thumbnail_signer(
+                            &compressed,
+                            &thumbnail,
+                            &file.name(),
+                            &pk,
+                            signer.as_ref(),
+                            &target,
+                        )
+                        .await
+                        .map_err(|e| failed("Upload", e))?;
+                        Ok(vec![image_url, thumb_url])
                     };
-                    let thumbnail = match generate_thumbnail(&file).await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            uploading.set(false);
-                            upload_error.set(Some(format!("Thumbnail failed: {e}")));
-                            return;
-                        }
-                    };
-                    match upload_image_with_thumbnail_signer(
-                        &compressed,
-                        &thumbnail,
-                        &file.name(),
-                        &pk,
-                        signer.as_ref(),
-                        &target,
-                    )
-                    .await
-                    {
-                        Ok((image_url, thumb_url)) if !still_there(&started, here().as_ref()) => {
-                            uploading.try_set(false);
-                            upload_error.try_set(Some(MOVED_AWAY.into()));
-                            // Only zone objects can be removed; both calls do
-                            // nothing for a public one.
-                            discard_upload(&image_url, signer.as_ref()).await;
-                            discard_upload(&thumb_url, signer.as_ref()).await;
-                        }
-                        Ok((image_url, _thumb_url)) => {
-                            uploading.set(false);
-                            attachment.set(None);
-                            finalize_send.run(with_link(&content.get_untracked(), &image_url));
-                        }
-                        Err(e) => {
-                            uploading.set(false);
-                            upload_error.set(Some(format!("Upload failed: {e}")));
-                        }
-                    }
+                    // Only zone objects can be removed; a public one stays.
+                    let discard = async |url: &str| discard_upload(url, signer.as_ref()).await;
+                    settle(finish_upload(started, upload, here, discard).await);
                 });
                 return;
             }
@@ -1521,6 +1546,70 @@ mod tests {
         assert!(!still_there(&started, None));
     }
 
+    #[test]
+    fn a_finished_upload_is_posted_or_removed_by_where_the_composer_is() {
+        use std::cell::RefCell;
+        let at = |page: &str| Destination {
+            page: page.into(),
+            target: MediaTarget::Zone("lobby".into()),
+        };
+        let run = |result: Result<Vec<String>, UploadError>, now: Option<Destination>| {
+            let place = RefCell::new(Some(at("topic-a")));
+            let removed = RefCell::new(Vec::new());
+            // The member moves while the upload runs.
+            let upload = async {
+                *place.borrow_mut() = now;
+                result
+            };
+            let finished = futures::executor::block_on(finish_upload(
+                at("topic-a"),
+                upload,
+                || place.borrow().clone(),
+                async |url: &str| removed.borrow_mut().push(url.to_string()),
+            ));
+            (finished, removed.into_inner())
+        };
+        let stored = || Ok(vec!["file".to_string(), "thumb".to_string()]);
+        let moved = || Finished::Keep(Some(MOVED_AWAY.into()));
+        let both = vec!["file".to_string(), "thumb".to_string()];
+        assert_eq!(
+            run(stored(), Some(at("topic-a"))),
+            (Finished::Post("file".into()), vec![])
+        );
+        assert_eq!(run(stored(), Some(at("topic-b"))), (moved(), both.clone()));
+        assert_eq!(run(stored(), None), (moved(), both));
+        let cancelled = || Err(UploadError::Cancelled);
+        assert_eq!(
+            run(cancelled(), Some(at("topic-a"))),
+            (Finished::Keep(None), vec![])
+        );
+        assert_eq!(run(cancelled(), Some(at("topic-b"))), (moved(), vec![]));
+    }
+
+    #[tokio::test]
+    async fn moving_cancels_a_running_upload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _ = any_spawner::Executor::init_tokio();
+        let owner = Owner::new();
+        owner.set();
+        let page = RwSignal::new("topic-a".to_string());
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let count = cancels.clone();
+        cancel_on_move(page.into(), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        settle().await;
+        assert_eq!(cancels.load(Ordering::SeqCst), 0);
+        page.set("topic-b".into());
+        settle().await;
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        page.set("topic-b".into());
+        settle().await;
+        assert_eq!(cancels.load(Ordering::SeqCst), 1, "the same page");
+    }
+
     /// Every composer on a page the router can reuse names its destination.
     #[test]
     fn the_page_composers_name_their_destination() {
@@ -1740,8 +1829,11 @@ mod attach_tests {
     fn text_typed_during_an_upload_is_not_lost() {
         let code = include_str!("message_input.rs");
         let code = &code[..code.find("mod attach_tests").unwrap()];
+        let settle = &code[code.find("let settle = ").unwrap()..];
+        let read = settle.find("content.try_get_untracked()").unwrap();
+        assert!(read < settle.find("with_link(&text, &url)").unwrap());
         assert_eq!(
-            code.matches("with_link(&content.get_untracked()").count(),
+            code.matches(" with_link(").count() + code.matches("(with_link(").count(),
             2
         );
         assert!(code.contains("readonly=move || uploading.get()"));

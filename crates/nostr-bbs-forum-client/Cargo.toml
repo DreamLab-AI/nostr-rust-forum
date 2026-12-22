@@ -232,3 +232,5 @@ futures = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+# Runs reactive effects in native tests.
+any_spawner = { version = "0.2", features = ["tokio"] }
