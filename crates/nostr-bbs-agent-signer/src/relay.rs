@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::policy::KIND_REMOTE_SIGNING;
+use crate::protocol::MAX_MESSAGE_BYTES;
 use crate::server::now_secs;
 use crate::{show, Error};
 
@@ -39,9 +40,13 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const SEND_WAIT: Duration = Duration::from_secs(45);
 /// Largest frame read from a relay.
 const MAX_FRAME_BYTES: usize = 512 * 1024;
-/// Messages held from one relay for a slow reader. Older ones are dropped, and
-/// asked again.
-const INBOX: usize = 1_024;
+/// Messages held from one relay for a slow reader. Older ones are dropped. With
+/// [`MAX_HELD_BYTES`] this bounds what one relay can make the program hold to
+/// 34 MiB; the unit's `MemoryMax` counts on it.
+const INBOX: usize = 256;
+/// Memory one held message may take: the longest that is read, and room for its
+/// ids and address. A longer one would be refused later anyway.
+const MAX_HELD_BYTES: usize = MAX_MESSAGE_BYTES + 8 * 1024;
 const OUTBOX: usize = 256;
 const SUBSCRIPTION: &str = "signing";
 /// Stored signing messages asked for on connecting.
@@ -232,6 +237,19 @@ impl Messages {
     }
 }
 
+/// Whether an event takes at most [`MAX_HELD_BYTES`]. Short JSON can take much
+/// more memory than its own length: `[]` is a list of 24 bytes.
+fn fits(event: &NostrEvent) -> bool {
+    let list = std::mem::size_of::<Vec<String>>();
+    let text = std::mem::size_of::<String>();
+    let tag = |t: &Vec<String>| t.capacity() * text + t.iter().map(String::len).sum::<usize>();
+    let texts = [&event.id, &event.pubkey, &event.sig, &event.content];
+    let held = event.tags.capacity() * list
+        + event.tags.iter().map(tag).sum::<usize>()
+        + texts.iter().map(|t| t.len()).sum::<usize>();
+    held <= MAX_HELD_BYTES
+}
+
 /// One relay.
 struct Link {
     url: String,
@@ -265,7 +283,6 @@ impl Link {
             let started = Instant::now();
             let why = self.session().await;
             self.ready.send_replace(false);
-            let why = show::clip(&why);
             self.notes
                 .note(&format!("{}: {why}; trying again", self.url));
             if started.elapsed() > MAX_BACKOFF {
@@ -289,7 +306,8 @@ impl Link {
     fn settle(&mut self, id: &str, outcome: Result<(), String>) {
         if let Some(at) = self.unsent.iter().position(|o| o.event.id == id) {
             if let Some(out) = self.unsent.remove(at) {
-                // The sender may have stopped waiting.
+                // The sender may have stopped waiting. It prints the reason, and
+                // `post` does so without the limits of `Notes`.
                 let _ = out.done.send(outcome.map_err(|why| show::clip(&why)));
             }
         }
@@ -376,14 +394,17 @@ impl Link {
                         Some(Ok(Message::Text(text))) => text,
                         Some(Ok(_)) => continue,
                     };
-                    let Ok(Value::Array(message)) = serde_json::from_str(&text) else { continue };
+                    let Ok(Value::Array(mut message)) = serde_json::from_str(&text) else { continue };
                     let word = |i: usize| message.get(i).and_then(Value::as_str).unwrap_or_default();
                     match word(0) {
                         "EVENT" if word(1) == SUBSCRIPTION => {
-                            let event = message.get(2).cloned().map(serde_json::from_value);
-                            if let Some(Ok(event)) = event {
+                            let event = message.get_mut(2).map(|e| serde_json::from_value(e.take()));
+                            match event {
                                 // Nobody listening is not an error.
-                                let _ = self.inbox.send(event);
+                                Some(Ok(event)) if fits(&event) => {
+                                    let _ = self.inbox.send(event);
+                                }
+                                _ => {}
                             }
                         }
                         "EOSE" => { self.ready.send_replace(true); }
@@ -455,6 +476,62 @@ mod tests {
             "tags": [], "content": content
         }))
         .expect("event")
+    }
+
+    /// A sender is told why a relay refused, and prints it.
+    #[test]
+    fn a_relays_reason_is_cut_before_it_is_passed_on() {
+        let (inbox, _) = broadcast::channel(1);
+        let (ready, _) = watch::channel(false);
+        let (_, queue) = mpsc::channel(1);
+        let (done, mut answer) = oneshot::channel();
+        struct Nobody;
+        impl SignIn for Nobody {
+            fn sign_in(&self, _: String, _: String) -> Signing<'_> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let mut link = Link {
+            url: String::new(),
+            addressed_to: None,
+            sign_in: Arc::new(Nobody),
+            inbox,
+            ready,
+            queue,
+            unsent: VecDeque::from([Outgoing {
+                event: event(""),
+                done,
+            }]),
+            notes: show::Notes::new(),
+        };
+        link.settle("", Err("x".repeat(400_000)));
+        let why = answer.try_recv().expect("an answer").expect_err("refused");
+        assert!(why.len() < 1_000, "{} bytes", why.len());
+    }
+
+    /// What one relay can make this program hold.
+    #[tokio::test]
+    async fn a_full_inbox_is_bounded_in_bytes() {
+        let own = "x".repeat(128 * 1024);
+        assert!(fits(&event(&own)), "the longest message that is read");
+        assert!(!fits(&event(&"x".repeat(140 * 1024))));
+        // Short in JSON and long in memory.
+        let mut tags = event("");
+        tags.tags = vec![Vec::new(); 100_000];
+        assert!(!fits(&tags));
+        tags.tags = vec![vec![String::new(); 100_000]];
+        assert!(!fits(&tags));
+        tags.tags = vec![vec!["p".into(), "x".repeat(200_000)]];
+        assert!(!fits(&tags));
+        for field in ["id", "pubkey", "sig"] {
+            let mut long = json!(event(""));
+            long[field] = "x".repeat(200_000).into();
+            assert!(
+                !fits(&serde_json::from_value(long).expect("event")),
+                "{field}"
+            );
+        }
+        const { assert!(INBOX * MAX_HELD_BYTES <= 36 * 1024 * 1024) };
     }
 
     /// On one thread: a reader that never waits would keep every other task

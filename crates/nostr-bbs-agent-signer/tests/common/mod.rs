@@ -205,6 +205,20 @@ pub fn deny(rig: &Rig, id: &str) {
     approvals::deny(rig.state(), id).expect("deny");
 }
 
+/// Build a C library in `dir` that a test loads into the program with
+/// `LD_PRELOAD`.
+pub fn preloaded(dir: &Path, name: &str, source: &str) -> std::path::PathBuf {
+    let library = dir.join(format!("{name}.so"));
+    let file = dir.join(format!("{name}.c"));
+    std::fs::write(&file, source).expect("write");
+    let built = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()))
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&library, &file])
+        .status();
+    assert!(built.expect("a C compiler").success());
+    library
+}
+
 /// The ids now waiting.
 pub fn waiting(rig: &Rig) -> Vec<String> {
     approvals::list(rig.state())

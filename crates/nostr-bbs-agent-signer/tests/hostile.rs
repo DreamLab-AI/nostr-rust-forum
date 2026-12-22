@@ -22,6 +22,10 @@ struct Served {
 
 impl Served {
     fn start(rig: &Rig) -> Self {
+        Self::with(rig, |_| {})
+    }
+
+    fn with(rig: &Rig, set: impl Fn(&mut Command)) -> Self {
         let path = |name: &str| rig.state().join(name);
         let policy = toml::to_string(&rig.policy).expect("toml");
         std::fs::write(path("policy.toml"), policy).expect("write");
@@ -29,7 +33,9 @@ impl Served {
             .expect("write");
         let printed = path("printed");
         let file = std::fs::File::create(&printed).expect("create");
-        let child = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"))
+        let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
+        set(&mut program);
+        let child = program
             .arg("serve")
             .arg("--policy")
             .arg(path("policy.toml"))
@@ -112,6 +118,105 @@ fn junk(signer: &str) -> Vec<Value> {
     let sealed = protocol::seal(&request("1", "ping", &[]), signer, &stranger, now_secs());
     let event = |e: Value| json!(["EVENT", "signing", e]);
     vec![event(forged), event(json!(sealed.expect("seal")))]
+}
+
+/// A disk that takes a second for each sync.
+#[cfg(target_os = "linux")]
+const SLOW_DISK: &str = r#"
+#include <unistd.h>
+int fsync(int fd) { (void)fd; sleep(1); return 0; }
+int fdatasync(int fd) { (void)fd; sleep(1); return 0; }
+"#;
+
+/// The signer waits for the disk while the relay goes on sending. What it holds
+/// meanwhile has a bound, for messages long in JSON and for those that are
+/// short there and long in memory.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_and_a_slow_disk_do_not_fill_the_memory() {
+    let rig = Rig::new("", "");
+    // A new key for each: the signer logs ten strangers a minute, and syncs.
+    let strangers = (0..20).flat_map(|_| junk(&rig.transport));
+    let mut messages: Vec<Value> = strangers.collect();
+    let mut many_tags = messages[0][2].clone();
+    let tags = many_tags["tags"].as_array_mut().expect("tags");
+    tags.extend(vec![json!([]); 30_000]);
+    let mut long = messages[0][2].clone();
+    long["content"] = "x".repeat(128 * 1024).into();
+    // As large as a frame may be, of the JSON that takes most to read.
+    let mut costly = messages[0][2].clone();
+    costly["more"] = vec![json!({"": 0}); 60_000].into();
+    let event = |e: &Value| json!(["EVENT", "signing", e]);
+    messages.extend(vec![[event(&many_tags), event(&long)]; 200].concat());
+    messages.push(event(&costly));
+    let flood = Flood::run(messages).await;
+    let mut rig = rig;
+    rig.policy.transport_relays = vec![flood.url.clone()];
+    let library = common::preloaded(rig.state(), "slow", SLOW_DISK);
+    let served = Served::with(&rig, |program| {
+        program.env("LD_PRELOAD", &library);
+    });
+    // It reads from then on.
+    said(&served, "no relay has answered yet").await;
+    flooded(&flood, 4_000).await;
+    let status = format!("/proc/{}/status", served.child.id());
+    let status = std::fs::read_to_string(status).expect("running");
+    let peak = status.split("VmHWM:").nth(1).expect("a peak");
+    let peak = peak.split_whitespace().next().expect("a number");
+    let peak: u64 = peak.parse().expect("a number");
+    // The unit's MemoryMax counts on this: 34 MiB of messages held and 60 for
+    // the one being read. The rest is the program itself.
+    assert!(peak < 128 * 1024, "{peak} KiB at the most");
+}
+
+/// Wait up to half a minute, within which no allowance comes back, until
+/// `text` was printed.
+async fn said(served: &Served, text: &str) -> String {
+    for _ in 0..300 {
+        let printed = served.printed();
+        if printed.contains(text) {
+            return printed;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{text:?} not in {}", served.printed());
+}
+
+/// Both lines depend on what relays do. A flood must not use up the lines that
+/// say an answer was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_does_not_hide_an_answer_that_was_not_delivered() {
+    let rig = Rig::new("", "");
+    let peer = rig.client("drafts", Default::default(), None, now_secs());
+    // Far more junk than the signer holds, then one request, often enough that
+    // some copy of it is read. Only the first copy read is answered.
+    let mut messages = vec![junk(&rig.transport); 10_000].concat();
+    let ping = peer.seal(&request("1", "ping", &[]), now_secs());
+    messages.extend(vec![json!(["EVENT", "signing", ping]); 3_000]);
+    let flood = Flood::refusing(messages, "blocked: not today").await;
+    let mut rig = rig;
+    rig.policy.transport_relays = vec![flood.url.clone()];
+    let served = Served::start(&rig);
+    let printed = said(&served, "response not delivered: blocked: not today").await;
+    let missed = printed.matches("messages were missed").count();
+    assert_eq!(missed, 10, "their allowance was not used up: {printed}");
+}
+
+/// Anyone can cause the line that says the client list cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_cannot_repeat_the_line_about_the_client_list() {
+    let rig = Rig::new("", "");
+    let flood = Flood::run(junk(&rig.transport)).await;
+    let mut rig = rig;
+    rig.policy.transport_relays = vec![flood.url.clone()];
+    let served = Served::start(&rig);
+    said(&served, "Signing for").await;
+    std::fs::write(rig.state().join("clients.json"), "not a list").expect("write");
+    said(&served, "client list: ").await;
+    flooded(&flood, 2_000).await;
+    let lines = served.printed().matches("client list: ").count();
+    // Two minutes' worth, if the flood falls into two.
+    assert!((1..=20).contains(&lines), "{lines} lines");
 }
 
 #[tokio::test(flavor = "multi_thread")]

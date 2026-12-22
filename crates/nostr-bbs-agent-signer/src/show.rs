@@ -184,6 +184,15 @@ pub fn tag(tag: &[String]) -> Vec<String> {
     out
 }
 
+/// The first row of `text` behind a margin that starts with `label`, and
+/// whether that is all of it.
+pub fn first_row(label: &str, text: &str) -> (String, bool) {
+    let mut out = Vec::new();
+    wrap(label, text, &mut out);
+    let whole = out.len() == 1;
+    (out.swap_remove(0), whole)
+}
+
 /// A post's content for the approval screen: numbered lines, each wrapped behind
 /// a margin.
 /// Runs of empty lines are counted, not printed. That only saves rows: what

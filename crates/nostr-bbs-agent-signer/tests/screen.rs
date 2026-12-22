@@ -134,7 +134,8 @@ fn has_margin(row: &str) -> bool {
         return false;
     };
     let name = label.trim_start();
-    label.len() == 5 && (matches!(name, "tag" | "from") || name.parse::<u32>().is_ok())
+    let names = ["tag", "from", "card", "board", "to"];
+    label.len() == 5 && (names.contains(&name) || name.parse::<u32>().is_ok())
 }
 
 /// Text that a terminal of `width` columns would break so that lines like the
@@ -635,9 +636,132 @@ fn a_long_kanban_request_is_shown_whole_and_page_by_page() {
             assert!(whole.contains(&tag), "{} is not shown whole", &tag[..12]);
         }
         let tag_rows = shown.split("rows follow").nth(1).expect("rows");
+        let tag_rows = tag_rows.split("  END of the").next().expect("rows");
         let tag_rows = tag_rows.lines().filter(|l| has_margin(l)).count() - 1;
-        assert_eq!((tag_rows, pages), (11 * 16, 8), "as the runbook says");
+        assert_eq!((tag_rows, pages), (11 * 16, 9), "as the runbook says");
     }
+}
+
+/// What a kanban request asks can lie pages back among its other tags. It is
+/// said again beside the question, with what makes it unclear.
+#[test]
+fn a_kanban_request_says_beside_the_question_what_it_moves_where() {
+    let kinds = Some(vec![31402]);
+    let limits = "[limits]\nmax_tags = 40\nmax_tag_value_bytes = 1024";
+    let grant = Grant { zones: None, kinds };
+    let mut desk = Desk::with("extra_kinds = [31402]", limits, grant);
+    let long = format!("Z{}", forged_for(75));
+    // Tags of the request, the rows expected and rows that must not be there.
+    let clear = [
+        ["k", "30302"],
+        ["d", "kanban-approval:1"],
+        ["a", "30302:x:y"],
+        ["card_d", "Zcard"],
+        ["board", "Zboard\\"],
+        ["target_col", "Zdone"],
+    ];
+    let with = |more: &[&[&str]]| {
+        let mut tags: Vec<Vec<String>> = vec![vec!["title".into(), "Z".repeat(900)]; 5];
+        let own = |t: &[&str]| t.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        tags.extend(clear.iter().map(|t| own(t)));
+        tags.extend(vec![vec!["title".into(), "Z".repeat(900)]; 5]);
+        tags.extend(more.iter().map(|t| own(t)));
+        tags
+    };
+    let without = |name: &str, other: &[&[&str]]| {
+        let mut tags = with(other);
+        let at = tags.iter().position(|t| t[0] == name).expect("there");
+        tags.remove(at);
+        tags
+    };
+    let nine = [
+        "k",
+        "a",
+        "board",
+        "card_d",
+        "target_col",
+        "card_text",
+        "zone",
+        "d",
+        "e",
+    ];
+    let twice = nine.map(|n| [n, "x"]);
+    let twice: Vec<&[&str]> = twice.iter().chain(&twice).map(|t| &t[..]).collect();
+    let empty = nine.map(|n| [n]);
+    let empty: Vec<&[&str]> = empty.iter().chain(&empty).map(|t| &t[..]).collect();
+    let all = nine.join(", ");
+    let card = " card | Zcard";
+    let cases: Vec<(Vec<Vec<String>>, Vec<String>, &str)> = vec![
+        (
+            with(&[]),
+            vec![
+                card.into(),
+                "board | Zboard\\\\".into(),
+                "   to | Zdone".into(),
+            ],
+            "WARNING",
+        ),
+        (
+            with(&[&["target_col", "Zreview"]]),
+            vec![card.into(), "  WARNING: repeated: target_col".into()],
+            "   to | ",
+        ),
+        (
+            without("target_col", &[]),
+            vec![card.into(), "  WARNING: no value: target_col".into()],
+            "   to | ",
+        ),
+        (
+            without("board", &[&["board", " "]]),
+            vec![card.into(), "  WARNING: no value: board".into()],
+            "board | ",
+        ),
+        (
+            without("card_d", &[&["card_d", &long]]),
+            vec![" card | Z".into(), "  WARNING: cut here: card_d".into()],
+            "WARNING: no",
+        ),
+        (
+            with(&twice),
+            vec![format!("  WARNING: repeated: {all}")],
+            " card | ",
+        ),
+        (
+            with(&empty),
+            vec![
+                format!("  WARNING: repeated: {all}"),
+                format!("  WARNING: no value: {all}"),
+            ],
+            " card | ",
+        ),
+    ];
+    for (tags, wanted, unwanted) in cases {
+        let id = desk.queue(&Draft {
+            kind: 31402,
+            created_at: now_secs(),
+            tags,
+            content: "{}".into(),
+        });
+        for height in [10, 24] {
+            let mut screen = desk.approve(&id, 76, height);
+            let mut start = 0;
+            while screen.next(&[MORE, PROMPT]).expect("a question") == 0 {
+                start = screen.shown.len();
+                screen.type_line("");
+            }
+            check_rows(&screen.shown, 76);
+            let last = screen.shown[start..].replace('\r', "");
+            assert!(last.matches('\n').count() <= usize::from(height));
+            for row in &wanted {
+                assert!(last.contains(row.as_str()), "{row:?} not in {last}");
+            }
+            assert!(!last.contains(unwanted), "{unwanted:?} in {last}");
+        }
+    }
+    let mut listed = Terminal::sized(&["pending", "--state", desk.state()], 76, 24);
+    listed.next(&["never printed"]);
+    check_rows(&listed.shown, 76);
+    assert_eq!(listed.shown.matches("  WARNING: repeated: ").count(), 3);
 }
 
 /// `approve`, with the terminal as its controlling one: the passphrase is read
@@ -716,13 +840,7 @@ fn an_approval_is_synced_before_it_appears() {
     let mut desk = Desk::new();
     let id = desk.queue(&reply("x", now_secs()));
     let dir = tempfile::tempdir().expect("dir");
-    let (source, library) = (dir.path().join("record.c"), dir.path().join("record.so"));
-    std::fs::write(&source, RECORDER).expect("write");
-    let built = Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()))
-        .args(["-shared", "-fPIC", "-o"])
-        .args([&library, &source])
-        .status();
-    assert!(built.expect("a C compiler").success());
+    let library = common::preloaded(dir.path(), "record", RECORDER);
     let record = dir.path().join("record");
     let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
     program.args(["approve", "--state", desk.state(), &id]);

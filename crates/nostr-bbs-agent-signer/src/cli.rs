@@ -19,7 +19,7 @@ use nostr_bbs_agent_signer::engine::{Engine, RUNNING_LOCK};
 use nostr_bbs_agent_signer::files::{self, Lock};
 use nostr_bbs_agent_signer::keys::{self, AgentKeys, TransportKey};
 use nostr_bbs_agent_signer::policy::{
-    Approval, Draft, Grant, Limits, Permit, Policy, Rate, Zone, POLICY_VERSION,
+    self, Approval, Draft, Grant, Limits, Permit, Policy, Rate, Zone, POLICY_VERSION,
 };
 use nostr_bbs_agent_signer::server::{self, now_secs};
 use nostr_bbs_agent_signer::{audit, clients, show, Error};
@@ -412,6 +412,7 @@ fn new_policy(args: &Init) -> Result<Policy, Error> {
         approval_valid_secs: 900,
         approve_with_passphrase: false,
         allow_hidden_characters: false,
+        refuse_unclear_requests: false,
         extra_kinds: Vec::new(),
         limits: Limits::default(),
         rate: Rate::default(),
@@ -649,12 +650,50 @@ fn request_rows(state: &Path, item: &Waiting) -> Result<Vec<String>, Error> {
     Ok(rows)
 }
 
-/// The event a request becomes if it is dated `created_at`.
+/// Which card a kanban request moves where, from the tags that are signed, and
+/// what is unclear about it. [`request_rows`] shows the same tags whole; this
+/// stands beside the question, because there they may lie pages back.
+fn card_rows(draft: &Draft) -> Vec<String> {
+    let Some(unclear) = policy::unclear_tags(draft) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let mut cut = Vec::new();
+    for (name, label) in policy::CARD_TAGS.into_iter().zip(["card", "board", "to"]) {
+        // Nothing here says which of two is meant, so neither is shown.
+        if unclear.repeated.contains(&name) || unclear.without_value.contains(&name) {
+            continue;
+        }
+        let tag = draft.tags.iter().find(|t| t[0] == name);
+        let value = tag.and_then(|t| t.get(1)).map_or("", String::as_str);
+        let (row, whole) = show::first_row(label, value);
+        rows.push(row);
+        if !whole {
+            cut.push(name);
+        }
+    }
+    for (what, names) in [
+        ("repeated", unclear.repeated),
+        ("no value", unclear.without_value),
+        ("cut here", cut),
+    ] {
+        if !names.is_empty() {
+            rows.push(format!("  WARNING: {what}: {}", names.join(", ")));
+        }
+    }
+    rows
+}
+
+/// What stands beside the question, on one page with it: for a kanban request
+/// [`card_rows`], and the event a request becomes if it is dated `created_at`.
 fn identity_rows(item: &Waiting, created_at: u64) -> Vec<String> {
-    vec![
-        format!("  {} tags, dated {created_at}", item.draft.tags.len()),
-        format!("  event id {}", item.event_id(created_at)),
-    ]
+    let mut rows = card_rows(&item.draft);
+    rows.push(format!(
+        "  {} tags, dated {created_at}",
+        item.draft.tags.len()
+    ));
+    rows.push(format!("  event id {}", item.event_id(created_at)));
+    rows
 }
 
 fn pending(state: &Path) -> Result<(), Error> {

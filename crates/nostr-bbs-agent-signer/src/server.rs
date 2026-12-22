@@ -70,15 +70,11 @@ fn send_soon(relays: &Arc<Relays>, notes: &Arc<Mutex<Notes>>, event: NostrEvent)
     let (relays, notes) = (Arc::clone(relays), Arc::clone(notes));
     tokio::spawn(async move {
         if let Err(e) = relays.send(&event).await {
-            note(&notes, &format!("response not delivered: {e}"));
+            let notes = notes.lock();
+            let mut notes = notes.unwrap_or_else(PoisonError::into_inner);
+            notes.note(&format!("response not delivered: {e}"));
         }
     });
-}
-
-/// Print a line whose number depends on what others send.
-fn note(notes: &Mutex<Notes>, line: &str) {
-    let notes = notes.lock();
-    notes.unwrap_or_else(PoisonError::into_inner).note(line);
 }
 
 /// Serve until `stop` resolves. Lost connections are tried again.
@@ -90,7 +86,9 @@ pub async fn serve(mut engine: Engine, stop: impl Future<Output = ()>) -> Result
     let urls = engine.policy().transport_relays.clone();
     let relays = join(&engine.transport_key(), &urls).await;
     let mut incoming = relays.messages();
-    let notes = Arc::new(Mutex::new(Notes::new()));
+    // Two allowances, so that a flood cannot hide that an answer was lost.
+    let undelivered = Arc::new(Mutex::new(Notes::new()));
+    let mut missed = Notes::new();
     let mut tick = tokio::time::interval(POLL_EVERY);
     tokio::pin!(stop);
     loop {
@@ -98,16 +96,16 @@ pub async fn serve(mut engine: Engine, stop: impl Future<Output = ()>) -> Result
             () = &mut stop => break,
             _ = tick.tick() => {
                 for event in engine.poll(now_secs()) {
-                    send_soon(&relays, &notes, event);
+                    send_soon(&relays, &undelivered, event);
                 }
             }
             message = incoming.recv() => match message {
                 Ok(event) => {
                     if let Some(reply) = engine.receive(&event, now_secs()) {
-                        send_soon(&relays, &notes, reply);
+                        send_soon(&relays, &undelivered, reply);
                     }
                 }
-                Err(RecvError::Lagged(n)) => note(&notes, &format!("{n} messages were missed")),
+                Err(RecvError::Lagged(n)) => missed.note(&format!("{n} messages were missed")),
                 Err(RecvError::Closed) => break,
             }
         }

@@ -587,3 +587,72 @@ fn the_number_of_values_in_one_tag_is_limited() {
         assert!(policy(&format!("[limits]\nmax_tag_values = {wrong}\n")).is_err());
     }
 }
+
+/// The forum's clients refuse a kanban request that leaves open what it asks.
+/// The signer can as well, before it troubles the owner.
+#[test]
+fn an_unclear_kanban_request_can_be_refused() {
+    let policy = |top: &str| {
+        let text = policy_text().replace("extra_kinds", &format!("{top}\nextra_kinds"));
+        Policy::parse(&text.replace("[limits]", "[limits]\nmax_tags = 20")).expect("loads")
+    };
+    let grant = Grant {
+        zones: None,
+        kinds: Some(vec![31402]),
+    };
+    let ask = |policy: &Policy, tags: Vec<Vec<String>>| {
+        let draft = Draft {
+            kind: 31402,
+            created_at: NOW,
+            tags,
+            content: "{}".into(),
+        };
+        policy.evaluate(&draft, &grant, NOW).map_err(|r| r.code)
+    };
+    let names = [
+        "k",
+        "a",
+        "board",
+        "card_d",
+        "target_col",
+        "card_text",
+        "zone",
+        "d",
+        "e",
+    ];
+    let clear: Vec<Vec<String>> = names.iter().map(|n| t(&[n, "x"])).collect();
+    let strict = policy("refuse_unclear_requests = true");
+    assert!(ask(&strict, clear.clone()).is_ok());
+    let mut unclear = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        for more in [t(&[name, "y"]), t(&[name])] {
+            unclear.push([clear.clone(), vec![more]].concat());
+        }
+        for instead in [t(&[name]), t(&[name, ""]), t(&[name, " "])] {
+            let mut tags = clear.clone();
+            tags[i] = instead;
+            unclear.push(tags);
+        }
+    }
+    for missing in ["board", "card_d", "target_col"] {
+        let mut tags = clear.clone();
+        tags.retain(|t| t[0] != missing);
+        unclear.push(tags);
+    }
+    for tags in unclear {
+        assert!(ask(&policy(""), tags.clone()).is_ok(), "off by default");
+        assert_eq!(
+            ask(&strict, tags.clone()).unwrap_err(),
+            "unclear_request",
+            "{tags:?}"
+        );
+    }
+    // Two people named, or a kind 31402 that is not about a card.
+    let named = [clear, vec![t(&["p", "x"]), t(&["p", "y"])]].concat();
+    assert!(ask(&strict, named).is_ok());
+    assert!(ask(
+        &strict,
+        vec![t(&["d", "x"]), t(&["e", "x"]), t(&["e", "y"])]
+    )
+    .is_ok());
+}

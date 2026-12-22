@@ -26,6 +26,24 @@ pub const KIND_REMOTE_SIGNING: u64 = 24133;
 /// A governance decision. Never signed, whatever the policy says.
 pub const KIND_GOVERNANCE_DECISION: u64 = 31403;
 
+/// A request for a decision, on a kanban card among other things.
+pub const KIND_DECISION_REQUEST: u64 = 31402;
+/// The tags that say which card such a request moves where.
+pub const CARD_TAGS: [&str; 3] = ["card_d", "board", "target_col"];
+/// Tags a kanban request may have once, and then with a value. Of two, the
+/// forum reads one, and the owner may have read the other.
+const SINGLE_TAGS: [&str; 9] = [
+    "k",
+    "a",
+    "board",
+    "card_d",
+    "target_col",
+    "card_text",
+    "zone",
+    "d",
+    "e",
+];
+
 /// The policy file version this crate reads.
 pub const POLICY_VERSION: u32 = 1;
 
@@ -181,6 +199,10 @@ pub struct Policy {
     /// screen writes each one out. Control characters stay refused.
     #[serde(default)]
     pub allow_hidden_characters: bool,
+    /// Refuse a kanban request (kind 31402) that leaves open what it asks, as
+    /// [`unclear_tags`] finds it. Without this the approval screen warns.
+    #[serde(default)]
+    pub refuse_unclear_requests: bool,
     /// Any further kinds. Each always waits for the owner, and a client may
     /// ask for one only if its own grant names it.
     #[serde(default)]
@@ -271,6 +293,65 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.detail)
     }
+}
+
+/// What leaves open which card a kanban request moves where: names of tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unclear {
+    /// Given more than once.
+    pub repeated: Vec<&'static str>,
+    /// Given without a value that can be seen, or, for one of [`CARD_TAGS`],
+    /// not given.
+    pub without_value: Vec<&'static str>,
+}
+
+/// What is unclear in a kanban request, or `None` if `draft` is not one. Any
+/// event of kind 31402 with a `k` tag or one of [`CARD_TAGS`] counts.
+///
+/// ```
+/// use nostr_bbs_agent_signer::policy::{unclear_tags, Draft};
+/// let tag = |name: &str, value: &str| vec![name.to_owned(), value.to_owned()];
+/// let draft = Draft {
+///     kind: 31402,
+///     created_at: 0,
+///     tags: vec![
+///         tag("board", "b"),
+///         tag("card_d", ""),
+///         tag("target_col", "review"),
+///         tag("target_col", "done"),
+///     ],
+///     content: String::new(),
+/// };
+/// let unclear = unclear_tags(&draft).expect("a kanban request");
+/// assert_eq!(unclear.repeated, ["target_col"]);
+/// assert_eq!(unclear.without_value, ["card_d"]);
+/// ```
+pub fn unclear_tags(draft: &Draft) -> Option<Unclear> {
+    let values = |name: &str| {
+        let named = draft
+            .tags
+            .iter()
+            .filter(|t| t.first().is_some_and(|n| n == name));
+        named.map(|t| t.get(1)).collect::<Vec<_>>()
+    };
+    let about_a_card = std::iter::once("k")
+        .chain(CARD_TAGS)
+        .any(|name| !values(name).is_empty());
+    if draft.kind != KIND_DECISION_REQUEST || !about_a_card {
+        return None;
+    }
+    let mut unclear = Unclear::default();
+    for name in SINGLE_TAGS {
+        let values = values(name);
+        if values.len() > 1 {
+            unclear.repeated.push(name);
+        }
+        let blank = values.iter().any(|v| v.is_none_or(|v| show::is_blank(v)));
+        if blank || (values.is_empty() && CARD_TAGS.contains(&name)) {
+            unclear.without_value.push(name);
+        }
+    }
+    Some(unclear)
 }
 
 /// Whether `s` is a 32-byte value in canonical lower-case hex.
@@ -424,6 +505,13 @@ impl Policy {
         }
         self.check_content(draft, extra)?;
         if extra {
+            let clear = unclear_tags(draft).is_none_or(|u| u == Unclear::default());
+            if self.refuse_unclear_requests && !clear {
+                return Err(Refusal::new(
+                    "unclear_request",
+                    "a tag of this kanban request is missing, repeated or has no value",
+                ));
+            }
             return Ok(Permit::Extra);
         }
         self.evaluate_post(draft, grant)

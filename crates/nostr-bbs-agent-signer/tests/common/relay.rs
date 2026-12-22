@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use nostr_bbs_core::NostrEvent;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
@@ -223,6 +223,15 @@ impl Drop for Flood {
 
 impl Flood {
     pub async fn run(messages: Vec<Value>) -> Self {
+        Self::start(messages, None).await
+    }
+
+    /// One that reads as well, and refuses every event for this reason.
+    pub async fn refusing(messages: Vec<Value>, why: &str) -> Self {
+        Self::start(messages, Some(why.to_owned())).await
+    }
+
+    async fn start(messages: Vec<Value>, refusal: Option<String>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("listen");
         let port = listener.local_addr().expect("address").port();
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -232,12 +241,26 @@ impl Flood {
             let mut connections = JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
                 let (frames, count) = (frames.clone(), Arc::clone(&count));
+                let refusal = refusal.clone();
                 connections.spawn(async move {
                     let Ok(mut ws) = accept_async(stream).await else {
                         return;
                     };
                     let _ = ws.next().await;
                     for frame in frames.iter().cycle() {
+                        while let Some(why) = &refusal {
+                            let Some(Some(Ok(got))) = ws.next().now_or_never() else {
+                                break;
+                            };
+                            let Message::Text(text) = got else { continue };
+                            let got: Value = serde_json::from_str(&text).expect("json");
+                            if got[0] == "EVENT" {
+                                let no = json!(["OK", got[1]["id"], false, why]);
+                                if ws.send(Message::Text(no.to_string())).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
                         if ws.send(Message::Text(frame.clone())).await.is_err() {
                             return;
                         }

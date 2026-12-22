@@ -16,6 +16,12 @@ RestartSec=10
 LimitCORE=0
 MemorySwapMax=0
 
+# Opening the key takes 256 MiB for a moment, before it connects. After that,
+# each relay in the policy can make it hold 34 MiB of messages, and up to 60 MiB
+# while it reads one built to be large. More than this is a fault: it ends and
+# starts again.
+MemoryMax=512M
+
 # It reads its policy and writes its state, and nothing else.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/agent-signer
