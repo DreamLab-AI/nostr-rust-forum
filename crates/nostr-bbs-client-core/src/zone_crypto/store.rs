@@ -1923,8 +1923,7 @@ impl ZoneKeyStore {
             let db = ForumDb::open().await.ok()?;
             db.unbound_tickets(lease.owner()).await.ok()
         };
-        let on = super::tickets::zone_groups_enabled();
-        for ticket in unbound_tickets::to_replay(on, stored).await {
+        for ticket in unbound_tickets::to_replay(stored).await {
             handler(ticket.wrap);
         }
     }

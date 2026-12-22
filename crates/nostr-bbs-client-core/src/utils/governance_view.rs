@@ -501,6 +501,11 @@ pub const REJECT_ONLY_NOTE: &str = "This proposal has no level this forum knows,
      can apply it. Reject it and ask its author to propose it again.";
 
 impl DecisionControls {
+    /// What the card's Approve button signs; `None` where it has none.
+    pub fn approve(&self) -> Option<DecisionOutcome> {
+        matches!(self, Self::ApproveReject).then_some(DecisionOutcome::Approve)
+    }
+
     /// The subject of an ontology case and the decision that adopts it.
     pub fn ontology(&self) -> Option<(String, DecisionOutcome)> {
         let Self::Ontology { iri, demotion } = self else {
@@ -2074,14 +2079,19 @@ mod tests {
                 ),
             ] {
                 match decision_controls(&tags, &fields, Some(PANEL_ONTOLOGY_GOVERNANCE)) {
-                    DecisionControls::ApproveReject => assert!(adopts(level, "approve"), "{level}"),
-                    DecisionControls::RejectOnly => {
+                    card @ DecisionControls::ApproveReject => {
+                        assert_eq!(card.approve(), Some(DecisionOutcome::Approve));
+                        assert!(adopts(level, "approve"), "{level}");
+                    }
+                    card @ DecisionControls::RejectOnly => {
+                        assert_eq!(card.approve(), None);
                         for verb in ["approve", "promote", "demote"] {
                             assert!(!adopts(level, verb), "{level}-{verb}");
                         }
                         rejected_only.push(level.clone());
                     }
                     ontology => {
+                        assert_eq!(ontology.approve(), None);
                         let (_, outcome) = ontology.ontology().unwrap();
                         assert!(adopts(level, outcome.action_str()), "{level}");
                     }
