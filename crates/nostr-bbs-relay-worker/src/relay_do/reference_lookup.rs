@@ -22,6 +22,7 @@ use super::nip_handlers::{
     is_reference_kind, parse_trusted_sealers, reference_targets, stored_target_channel,
     MAX_REFERENCE_TARGETS,
 };
+use super::read_cache::TtlCache;
 use super::NostrRelayDO;
 use crate::auth;
 
@@ -97,6 +98,18 @@ pub(crate) struct TargetShape {
     pub(crate) next: Vec<String>,
 }
 
+impl TargetShape {
+    /// This placement for a caller with `hops` left: a target that is placed
+    /// through its own targets is refused to one with none.
+    pub(crate) fn within(self, hops: u8) -> Result<Self, ()> {
+        if self.next.is_empty() || hops > 0 {
+            Ok(self)
+        } else {
+            Err(())
+        }
+    }
+}
+
 /// Read the placement of one target from the events stored for it. `Err` when
 /// it cannot be placed: a reference without a usable target list, or several
 /// envelopes that disagree on their channel.
@@ -139,6 +152,50 @@ pub(crate) enum Resolution {
     Missing,
     /// Placed through its own targets, or stored but not placeable.
     Settled(Placement),
+}
+
+/// Memos of [`Resolution`]s, by target id.
+pub(crate) struct TargetMemos {
+    /// Targets placed by their own tags. Unknown ones are kept apart and for
+    /// less time: they may arrive later.
+    pub(crate) direct: TtlCache<Vec<String>>,
+    unknown: TtlCache<()>,
+    settled: TtlCache<Placement>,
+}
+
+impl TargetMemos {
+    /// Direct placements are kept `ttl` seconds, everything else `short`.
+    pub(crate) fn new(ttl: u64, short: u64) -> Self {
+        Self {
+            direct: TtlCache::new(ttl),
+            unknown: TtlCache::new(short),
+            settled: TtlCache::new(short),
+        }
+    }
+
+    pub(crate) fn remember(&self, id: &str, resolution: Resolution, now: u64) {
+        match resolution {
+            Resolution::Direct(channels) => self.direct.insert(id, channels, now),
+            Resolution::Missing => self.unknown.insert(id, (), now),
+            Resolution::Settled(answer) => self.settled.insert(id, answer, now),
+        }
+    }
+
+    /// What the memos say about target `id` for a caller with `hops` left.
+    /// Answers that needed a hop serve only callers that have one, so a result
+    /// never depends on the budget it was memoised under.
+    pub(crate) fn get(&self, id: &str, hops: u8, now: u64) -> Option<Placement> {
+        if let Some(hit) = self.direct.get(id, now) {
+            return Some(Ok(hit));
+        }
+        if self.unknown.get(id, now).is_some() {
+            return Some(Err(()));
+        }
+        if hops == 1 {
+            return self.settled.get(id, now);
+        }
+        None
+    }
 }
 
 /// The two statements a batch runs, so the same code runs against D1 and
@@ -348,7 +405,7 @@ impl NostrRelayDO {
     /// failed statement memoises nothing.
     pub(crate) async fn prefetch_reference_targets(&self, events: &[NostrEvent]) {
         let now = auth::js_now_secs();
-        let known = |id: &str| self.memoised_target_channels(id, 1, now);
+        let known = |id: &str| self.ref_memos.get(id, 1, now);
         let wanted = wanted_targets(events, &known);
         // One target costs the per-event path no more than a batch would.
         if wanted.len() < 2 {
@@ -367,36 +424,11 @@ impl NostrRelayDO {
         let Ok(trusted) = serde_json::to_string(&trusted) else {
             return;
         };
-        let direct = |id: &str| self.memoised_target_channels(id, 0, now);
+        let direct = |id: &str| self.ref_memos.get(id, 0, now);
         for (id, resolution) in resolve_batch(&D1Reference { db, trusted }, &wanted, &direct).await
         {
-            match resolution {
-                Resolution::Direct(channels) => self.ref_target_cache.insert(&id, channels, now),
-                Resolution::Missing => self.ref_unknown_cache.insert(&id, (), now),
-                Resolution::Settled(answer) => self.ref_settled_cache.insert(&id, answer, now),
-            }
+            self.ref_memos.remember(&id, resolution, now);
         }
-    }
-
-    /// What the memos say about target `id` for a caller with `hops` left.
-    /// Answers that needed a hop serve only callers that have one, so a result
-    /// never depends on the budget it was memoised under.
-    pub(crate) fn memoised_target_channels(
-        &self,
-        id: &str,
-        hops: u8,
-        now: u64,
-    ) -> Option<Placement> {
-        if let Some(hit) = self.ref_target_cache.get(id, now) {
-            return Some(Ok(hit));
-        }
-        if self.ref_unknown_cache.get(id, now).is_some() {
-            return Some(Err(()));
-        }
-        if hops == 1 {
-            return self.ref_settled_cache.get(id, now);
-        }
-        None
     }
 }
 

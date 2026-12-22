@@ -3395,25 +3395,23 @@ impl NostrRelayDO {
         id: &str,
         hops: u8,
     ) -> Result<Vec<String>, ()> {
+        use super::reference_lookup::Resolution;
         let now = auth::js_now_secs();
-        if let Some(answer) = self.memoised_target_channels(id, hops, now) {
+        if let Some(answer) = self.ref_memos.get(id, hops, now) {
             return answer;
         }
         let targets = match self.lookup_target_events(id).await {
             Ok(t) => t,
             Err(()) => {
-                self.ref_unknown_cache.insert(id, (), now);
+                self.ref_memos.remember(id, Resolution::Missing, now);
                 return Err(());
             }
         };
-        let shape = super::reference_lookup::target_shape(&targets)?;
+        let shape = super::reference_lookup::target_shape(&targets)?.within(hops)?;
         if shape.next.is_empty() {
-            self.ref_target_cache
-                .insert(id, shape.channels.clone(), now);
+            self.ref_memos
+                .remember(id, Resolution::Direct(shape.channels.clone()), now);
             return Ok(shape.channels);
-        }
-        if hops == 0 {
-            return Err(());
         }
         let mut channels = shape.channels;
         for next in shape.next {
@@ -3435,7 +3433,7 @@ impl NostrRelayDO {
     async fn stored_channel_known(&self, channel_id: &str) -> Result<(), TargetLookupError> {
         use TargetLookupError::Unavailable as U;
         let now = auth::js_now_secs();
-        if let Some(hit) = self.ref_target_cache.get(channel_id, now) {
+        if let Some(hit) = self.ref_memos.direct.get(channel_id, now) {
             return if hit.len() == 1 && hit[0] == channel_id {
                 Ok(())
             } else {
@@ -3456,7 +3454,8 @@ impl NostrRelayDO {
             .map_err(|_| U)?;
         match row {
             Some(r) if r.id == channel_id => {
-                self.ref_target_cache
+                self.ref_memos
+                    .direct
                     .insert(channel_id, vec![channel_id.to_string()], now);
                 Ok(())
             }

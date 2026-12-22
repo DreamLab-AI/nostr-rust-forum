@@ -123,10 +123,7 @@ impl Sqlite {
                 return Err(());
             }
         }
-        let shape = target_shape(&found)?;
-        if !shape.next.is_empty() && hops == 0 {
-            return Err(());
-        }
+        let shape = target_shape(&found)?.within(hops)?;
         let mut channels = shape.channels;
         for next in shape.next {
             for c in self.one_by_one(&next, hops - 1)? {
@@ -412,5 +409,72 @@ fn req_and_count_resolve_their_targets_before_the_per_event_gate() {
     for (at, _) in src.match_indices(looped) {
         let before = &src[at.saturating_sub(200)..at];
         assert!(before.contains("self.prefetch_reference_targets(&events).await;"));
+    }
+}
+
+/// Who may read depends on the memos as much as on the lookup.
+#[test]
+fn the_memos_never_answer_more_than_was_found() {
+    let memos = TargetMemos::new(60, 5);
+    let placed = || Ok(vec!["chan".to_string()]);
+    memos.remember("post", Resolution::Direct(vec!["chan".into()]), 100);
+    memos.remember("gone", Resolution::Missing, 100);
+    memos.remember("comment", Resolution::Settled(placed()), 100);
+    memos.remember("split", Resolution::Settled(Err(())), 100);
+    for hops in [0, 1] {
+        assert_eq!(memos.get("post", hops, 101), Some(placed()));
+        assert_eq!(memos.get("gone", hops, 101), Some(Err(())), "refused");
+        assert_eq!(memos.get("never-seen", hops, 101), None);
+    }
+    // An answer that took a hop is for callers that have one.
+    assert_eq!(memos.get("comment", 1, 101), Some(placed()));
+    assert_eq!(memos.get("comment", 0, 101), None);
+    assert_eq!(memos.get("split", 1, 101), Some(Err(())), "stays refused");
+    assert_eq!(memos.get("split", 0, 101), None);
+    // Only what is placed by its own tags is kept for long.
+    assert_eq!(memos.get("post", 1, 110), Some(placed()));
+    for id in ["gone", "comment", "split"] {
+        assert_eq!(memos.get(id, 1, 110), None, "{id}");
+    }
+}
+
+#[test]
+fn a_caller_without_hops_is_refused_a_reference_to_a_reference() {
+    let direct = TargetShape {
+        channels: vec!["chan".into()],
+        next: vec![],
+    };
+    let onward = TargetShape {
+        channels: vec!["chan".into()],
+        next: vec!["post".into()],
+    };
+    assert!(direct.within(0).is_ok());
+    assert!(onward.within(0).is_err());
+    let onward = TargetShape {
+        channels: vec![],
+        next: vec!["post".into()],
+    };
+    assert!(onward.within(1).is_ok());
+}
+
+/// An envelope whose `sealed` tag has no epoch number places nothing, in the
+/// batch as one at a time.
+#[test]
+fn a_malformed_sealed_tag_places_nothing() {
+    for epoch in ["", "x", "1x", "-1", "1 "] {
+        let db = Sqlite::new();
+        db.put(
+            "env",
+            "admin",
+            42,
+            &[
+                &["e", "chan", "", "root"],
+                &["zk", "zone2", "1", "pk"],
+                &["sealed", "original", epoch],
+            ],
+        );
+        let ids = ["original".to_string()];
+        assert_eq!(answers(&db, &ids)["original"], Err(()), "{epoch:?}");
+        assert_eq!(db.one_by_one("original", 1), Err(()), "{epoch:?}");
     }
 }
