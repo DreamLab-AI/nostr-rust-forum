@@ -4,7 +4,7 @@
 //! card version carries must say the same, and it is the board's zone that write
 //! access is checked against. "The board" is the version stored at the
 //! coordinate the card names; only that key can replace it, and it keeps the
-//! zone it was first stored with.
+//! zone it is stored with until its author deletes it.
 //!
 //! The same holds for what quotes a card: an agent intent, an approval request
 //! or its decision, a due date in the calendar. Those are read by the zone of
