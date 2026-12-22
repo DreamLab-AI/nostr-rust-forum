@@ -1908,6 +1908,16 @@ impl NostrRelayDO {
             }
         }
 
+        // An intent, a kanban approval request or a due date carries the zone of
+        // the board it is about (`kanban_zone.rs`).
+        if let Some(reason) = self
+            .kanban_quote_refusal(&event, &principal, is_admin)
+            .await
+        {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
+
         // Kanban approval columns: a non-admin card version that enters an
         // approval column must follow a stored, admin-approved, unspent request
         // (see `kanban_gate.rs`). `warn` (default) logs and admits; `enforce`
@@ -4022,6 +4032,15 @@ impl NostrRelayDO {
             }
         }
 
+        // An event that quotes a card (agent intents, kanban approval requests
+        // and decisions, due dates) is not for anyone who may not read the
+        // card's board. Whoever may goes on to the rules of its own kind.
+        if let Some(readers) = self.kanban_quote_readers(event).await {
+            if !kanban_zone::permits(&readers, event, ctx, zones) {
+                return ReadDecision::Withhold;
+            }
+        }
+
         if calendar_projection::is_projected_calendar_kind(event.kind) {
             return match self
                 .project_calendar_for_viewer(
@@ -4045,20 +4064,8 @@ impl NostrRelayDO {
         // outside its board's zone goes to its author and admins only.
         // Deny-by-default for unknown zones, exactly like the projector.
         if nostr_bbs_core::is_kanban_kind(event.kind) {
-            let zone = match self.kanban_readers(event).await {
-                kanban_zone::Readers::Everyone => return ReadDecision::Deliver,
-                kanban_zone::Readers::Zone(zone) => Some(zone),
-                kanban_zone::Readers::AuthorOnly => None,
-            };
-            let is_owner = ctx
-                .access_pubkey
-                .as_deref()
-                .map(|pk| pk == event.pubkey)
-                .unwrap_or(false);
-            let is_member = zone.is_some_and(|z| {
-                zones.is_public_read(&z) || zones.cohorts_can_read(&z, &ctx.viewer_cohorts)
-            });
-            return if ctx.viewer_is_admin || is_owner || is_member {
+            let readers = self.kanban_readers(event).await;
+            return if kanban_zone::permits(&readers, event, ctx, zones) {
                 ReadDecision::Deliver
             } else {
                 ReadDecision::Withhold

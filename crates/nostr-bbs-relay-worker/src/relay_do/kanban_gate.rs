@@ -325,6 +325,21 @@ impl NostrRelayDO {
         Ok(rows.into_iter().next())
     }
 
+    /// The card version `pubkey` holds at `d`.
+    pub(super) async fn kanban_card_event(
+        &self,
+        pubkey: &str,
+        d: &str,
+    ) -> std::result::Result<Option<NostrEvent>, ()> {
+        let rows = self
+            .kanban_query_events(
+                SELECT_CARD_BY_ADDRESS_SQL,
+                &[JsValue::from_str(pubkey), JsValue::from_str(d)],
+            )
+            .await?;
+        Ok(rows.into_iter().next())
+    }
+
     /// A non-admin kind-5 that would delete a card version and so expose an
     /// older approval-column version as the card's current one is an entry
     /// without an approval. Looks at `e` targets and at the signer's own `a`

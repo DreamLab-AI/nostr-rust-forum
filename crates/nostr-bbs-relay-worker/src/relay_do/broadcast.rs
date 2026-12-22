@@ -6,6 +6,7 @@ use worker::*;
 
 use super::calendar_projection;
 use super::filter::{event_matches_filters, tag_value, NostrFilter};
+use super::kanban_zone;
 #[cfg(test)]
 use super::nip42::protected_read_permitted;
 use super::nip42::{is_protected_read_kind, protected_read_permitted_with_keys};
@@ -83,10 +84,10 @@ impl NostrRelayDO {
         };
 
         // Only zone-scoped kinds (kind-40 defs, kind-42 content, NIP-52 calendar,
-        // kanban boards/cards) require the per-recipient read gate. Everything
+        // kanban boards/cards) and events that quote a card require the per-recipient read gate. Everything
         // else broadcasts to every matching subscriber as before, so the common
         // hot path adds no async work.
-        let needs_gate = needs_read_gate(event.kind);
+        let needs_gate = needs_read_gate(event.kind) || kanban_zone::quoted(event).is_some();
 
         // Snapshot delivery candidates so we never hold the `sessions` borrow
         // across the async zone/cohort lookups in the read gate below.
