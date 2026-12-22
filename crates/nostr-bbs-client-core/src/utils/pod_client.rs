@@ -804,7 +804,7 @@ fn media_content_type(blob: &Blob, filename: &str) -> String {
 }
 
 /// Generate a thumbnail filename from the original: "photo.jpg" -> "photo_thumb.jpg"
-fn thumb_filename(filename: &str) -> String {
+pub fn thumb_filename(filename: &str) -> String {
     if let Some(dot_pos) = filename.rfind('.') {
         format!("{}_thumb{}", &filename[..dot_pos], &filename[dot_pos..])
     } else {
