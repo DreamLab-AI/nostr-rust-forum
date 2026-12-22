@@ -2307,7 +2307,7 @@ mod key_spelling_tests {
     }
 
     #[test]
-    fn an_author_spelled_in_upper_case_verifies_but_is_refused() {
+    fn an_author_spelled_in_upper_case_is_refused() {
         let author = hex::encode(
             signing_key_from_bytes(&[7; 32])
                 .unwrap()
@@ -2320,10 +2320,7 @@ mod key_spelling_tests {
         assert!(event_shape_ok(&plain, 1));
 
         let shouted = signed_as(&author.to_ascii_uppercase());
-        assert!(
-            nostr_bbs_core::verify_event_strict(&shouted).is_ok(),
-            "the signature check does not catch it"
-        );
+        assert!(nostr_bbs_core::verify_event_strict(&shouted).is_err());
         assert!(!identifiers_ok(&shouted));
         assert!(!event_shape_ok(&shouted, 1));
     }
