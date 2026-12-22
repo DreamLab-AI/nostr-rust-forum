@@ -247,3 +247,22 @@ fn a_reviewer_cannot_press_a_panel_button() {
     );
     assert_eq!(ingest(&relay, &decision), Ok(Stored::New));
 }
+
+/// A stored response whose tags cannot be read may be a decision: it is kept.
+#[test]
+fn a_response_with_unreadable_tags_is_not_replaced() {
+    let (relay, _) = Relay::with_case("open", None);
+    let panel = publish_panel(&relay, 60, PANEL, ACK_ALERTS_ACTION);
+    let first = press(DECIDER, 100, &panel, PANEL, ACK_ALERTS_ACTION);
+    let second = press(DECIDER, 101, &panel, PANEL, ACK_ALERTS_ACTION);
+    let third = press(DECIDER, 102, &panel, PANEL, ACK_ALERTS_ACTION);
+    assert_eq!(ingest(&relay, &first), Ok(Stored::New));
+    assert_eq!(ingest(&relay, &second), Ok(Stored::New));
+    let spoil = "UPDATE events SET tags = '[1]' WHERE id = ?1";
+    assert_eq!(relay.conn.execute(spoil, [&second.id]).unwrap(), 1);
+    assert_eq!(
+        ingest(&relay, &third),
+        Err(governance::PANEL_ACTION_REPLACES_RESPONSE.to_string())
+    );
+    assert!(relay.stored(&second.id));
+}
