@@ -6,13 +6,23 @@
 //! coordinate the card names; only that key can replace it, and it keeps the
 //! zone it was first stored with.
 //!
+//! The same holds for what quotes a card: an agent intent, an approval request
+//! or its decision, a due date in the calendar. Those are read by the zone of
+//! the board they concern ([`quote_readers`]), not only by their own tag.
+//!
 //! The rules are pure functions over the stored board's zone, which this module
 //! reads with [`super::kanban_gate::SELECT_BOARD_SQL`].
 
 use nostr_bbs_core::event::NostrEvent;
-use nostr_bbs_core::{parse_coord, read_zone_tag, KanbanCard, KIND_KANBAN_BOARD};
+use nostr_bbs_core::governance::{KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE};
+use nostr_bbs_core::{
+    decision_request_link, is_kanban_approval_d, is_kanban_approval_request, is_kanban_kind,
+    parse_coord, read_zone_tag, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
+};
 
+use super::nip_handlers::ViewerContext;
 use super::NostrRelayDO;
+use crate::zone_config::ZoneConfig;
 
 /// Boards remembered at once for reading.
 const BOARD_ZONE_CACHE_MAX: usize = 1024;
@@ -22,6 +32,9 @@ pub(crate) const CARD_ZONE_REFUSAL: &str = "blocked: kanban_card_zone_mismatch";
 
 /// Refusal: a board version's zone tag is not the stored board's.
 pub(crate) const BOARD_ZONE_REFUSAL: &str = "blocked: kanban_board_zone_fixed";
+
+/// Refusal: an event about a card or board does not carry its board's zone.
+pub(crate) const QUOTE_ZONE_REFUSAL: &str = "blocked: kanban_reference_zone_mismatch";
 
 /// Refusal: the board could not be looked up.
 pub(crate) const BOARD_LOOKUP_REFUSAL: &str = "error: could not look up the board; retry";
@@ -92,8 +105,8 @@ pub(crate) fn write_zone(
 pub(crate) enum Readers {
     /// Everyone.
     Everyone,
-    /// Readers of this zone, the author and admins.
-    Zone(String),
+    /// Whoever may read every one of these zones, the author and admins.
+    Zones(Vec<String>),
     /// The author and admins.
     AuthorOnly,
 }
@@ -111,9 +124,176 @@ pub(crate) fn readers(event: &NostrEvent, board: &StoredBoard) -> Readers {
         }
     }
     match own {
-        Some(zone) => Readers::Zone(zone.to_string()),
+        Some(zone) => Readers::Zones(vec![zone.to_string()]),
         None => Readers::Everyone,
     }
+}
+
+/// Whether `ctx` may read `event`, given who its readers are. The agent an
+/// intent is addressed to (`p`) reads that intent, and nothing else by it.
+pub(crate) fn permits(
+    readers: &Readers,
+    event: &NostrEvent,
+    ctx: &ViewerContext,
+    zones: &ZoneConfig,
+) -> bool {
+    let is_viewer = |key: &str| {
+        ctx.session_pubkey.as_deref() == Some(key) || ctx.access_pubkey.as_deref() == Some(key)
+    };
+    let in_zones = match readers {
+        Readers::Everyone => true,
+        Readers::Zones(all) => all
+            .iter()
+            .all(|z| zones.can_read(z, &ctx.viewer_cohorts, false)),
+        Readers::AuthorOnly => false,
+    };
+    in_zones
+        || ctx.viewer_is_admin
+        || is_viewer(&event.pubkey)
+        || (event.kind == KIND_AGENT_INTENT
+            && event
+                .tags
+                .iter()
+                .any(|t| t.len() >= 2 && t[0] == "p" && is_viewer(&t[1])))
+}
+
+/// The most boards and cards an event may name and still be read by zone.
+const MAX_QUOTED: usize = 8;
+
+/// The board and card coordinates `event` names, as `(kind, pubkey, d)`, when it
+/// is one that can quote a card: it names one, or it is an agent intent or a
+/// kanban approval request or decision. `None` for every other event, for
+/// boards and cards themselves, and for a deletion, which every client that
+/// holds the event must receive.
+pub(crate) fn quoted(event: &NostrEvent) -> Option<Vec<(u64, String, String)>> {
+    if is_kanban_kind(event.kind) || event.kind == 5 {
+        return None;
+    }
+    let mut named: Vec<(u64, String, String)> = Vec::new();
+    for t in &event.tags {
+        if t.len() < 2 || !matches!(t[0].as_str(), "a" | "A" | "board") {
+            continue;
+        }
+        let Some((kind, pubkey, d)) = parse_coord(&t[1]) else {
+            continue;
+        };
+        let name = (kind, pubkey.to_string(), d.to_string());
+        if is_kanban_kind(kind) && !named.contains(&name) {
+            named.push(name);
+        }
+    }
+    let is_kanban_decision = event.kind == KIND_ACTION_RESPONSE
+        && (event
+            .tags
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == "k" && t[1] == KIND_KANBAN_CARD.to_string())
+            || is_kanban_approval_d(&super::filter::d_tag_value(event)));
+    let is_about_a_card =
+        event.kind == KIND_AGENT_INTENT || is_kanban_approval_request(event) || is_kanban_decision;
+    if named.is_empty() && !is_about_a_card {
+        return None;
+    }
+    // A board says where the card is. The card coordinate beside it is that of
+    // whoever wrote one version, which may have been replaced.
+    if named.iter().any(|(kind, ..)| *kind == KIND_KANBAN_BOARD) {
+        named.retain(|(kind, ..)| *kind == KIND_KANBAN_BOARD);
+    }
+    Some(named)
+}
+
+/// The id of the request a kanban decision answers, when the decision names no
+/// board or card itself (`named` is what [`quoted`] found). The governance pages
+/// sign such a decision: only its case (`d`) and its request (`e`).
+pub(crate) fn request_to_ask<'a>(
+    event: &'a NostrEvent,
+    named: &[(u64, String, String)],
+) -> Option<&'a str> {
+    (event.kind == KIND_ACTION_RESPONSE && named.is_empty())
+        .then(|| decision_request_link(event))
+        .flatten()
+}
+
+/// What stands for the board of a decision that names none: whatever its stored
+/// request is read by. `boards` are those the request names. A request that is
+/// not of the decision's own case says nothing, as if none were stored.
+pub(crate) fn board_of_request(
+    decision: &NostrEvent,
+    request: &NostrEvent,
+    boards: &[StoredBoard],
+) -> StoredBoard {
+    let case = super::filter::d_tag_value(decision);
+    if !is_kanban_approval_request(request) || super::filter::d_tag_value(request) != case {
+        return StoredBoard::Absent;
+    }
+    match quote_readers(request, boards) {
+        Readers::Everyone => StoredBoard::Zone(None),
+        Readers::Zones(mut zones) if zones.len() == 1 => StoredBoard::Zone(zones.pop()),
+        Readers::Zones(_) | Readers::AuthorOnly => StoredBoard::Unknown,
+    }
+}
+
+fn is_calendar_event(kind: u64) -> bool {
+    matches!(
+        kind,
+        nostr_bbs_core::KIND_CALENDAR_DATE_EVENT | nostr_bbs_core::KIND_CALENDAR_EVENT
+    )
+}
+
+/// Who may read an event that quotes a card, given each board it names: readers
+/// of the event's own zone and of every such board's (for a decision naming
+/// none, [`board_of_request`]). With no tag and no board
+/// found, or a failed lookup, its author and admins.
+///
+/// A calendar event in its board's zone is left to the calendar projection,
+/// which shows some viewers the time only.
+pub(crate) fn quote_readers(event: &NostrEvent, boards: &[StoredBoard]) -> Readers {
+    let own = read_zone_tag(event);
+    if boards.contains(&StoredBoard::Unknown) {
+        return Readers::AuthorOnly;
+    }
+    let found = |b: &&StoredBoard| matches!(b, StoredBoard::Zone(_));
+    if own.is_none() && (boards.is_empty() || !boards.iter().all(|b| found(&b))) {
+        return Readers::AuthorOnly;
+    }
+    let mut zones: Vec<String> = own.map(str::to_string).into_iter().collect();
+    for board in boards {
+        if let StoredBoard::Zone(Some(zone)) = board {
+            if !zones.contains(zone) {
+                zones.push(zone.clone());
+            }
+        }
+    }
+    if zones.is_empty() || (is_calendar_event(event.kind) && zones.len() == 1 && own.is_some()) {
+        return Readers::Everyone;
+    }
+    Readers::Zones(zones)
+}
+
+/// Why an intent, approval request or calendar event about a board is refused:
+/// its zone tag must be the zone of each stored board it names.
+pub(crate) fn quote_refusal(event: &NostrEvent, boards: &[StoredBoard]) -> Option<&'static str> {
+    let own = read_zone_tag(event);
+    boards.iter().find_map(|board| match board {
+        StoredBoard::Unknown => Some(BOARD_LOOKUP_REFUSAL),
+        StoredBoard::Zone(zone) if zone.as_deref() != own => Some(QUOTE_ZONE_REFUSAL),
+        StoredBoard::Zone(_) | StoredBoard::Absent => None,
+    })
+}
+
+/// Whether [`quote_refusal`] is asked of `event` before it is stored. A decision
+/// is not refused for its request's zone, and other kinds are gated on reading.
+pub(crate) fn is_quote_checked_on_write(event: &NostrEvent) -> bool {
+    matches!(event.kind, KIND_AGENT_INTENT | KIND_ACTION_REQUEST) || is_calendar_event(event.kind)
+}
+
+/// Whether an author with `cohorts` may store an event of `kind` about a board in
+/// `zone`. An intent sends work off a board, so it takes write access; an
+/// approval request asks for a move, so read access is enough. A calendar event
+/// has its own write gate.
+fn may_quote(kind: u64, zone: &str, cohorts: &[String], zones: &ZoneConfig) -> bool {
+    is_calendar_event(kind)
+        || zones.cohorts_can_write(zone, cohorts)
+        || (kind == KIND_ACTION_REQUEST && zones.can_read(zone, cohorts, false))
 }
 
 impl NostrRelayDO {
@@ -130,29 +310,135 @@ impl NostrRelayDO {
         write_zone(event, &board, is_admin)
     }
 
-    /// [`readers`] of a kanban event. The board's zone is remembered for a few
-    /// seconds, so a page of cards costs one lookup.
+    /// [`readers`] of a kanban event.
     pub(crate) async fn kanban_readers(&self, event: &NostrEvent) -> Readers {
-        if event.kind == KIND_KANBAN_BOARD {
-            return readers(event, &StoredBoard::Absent);
-        }
-        let Some((pubkey, d)) = board_of(event) else {
-            return readers(event, &StoredBoard::Absent);
+        let board = match board_of(event) {
+            Some((pubkey, d)) if event.kind != KIND_KANBAN_BOARD => {
+                self.remembered_board(KIND_KANBAN_BOARD, &pubkey, &d).await
+            }
+            _ => StoredBoard::Absent,
         };
-        let key = nostr_bbs_core::board_coord(&pubkey, &d);
+        readers(event, &board)
+    }
+
+    /// [`quote_readers`] of an event that quotes a card, `None` for any other.
+    pub(crate) async fn kanban_quote_readers(&self, event: &NostrEvent) -> Option<Readers> {
+        let named = quoted(event)?;
+        if named.len() > MAX_QUOTED {
+            return Some(Readers::AuthorOnly);
+        }
+        let mut boards = Vec::with_capacity(named.len());
+        for (kind, pubkey, d) in &named {
+            boards.push(self.remembered_board(*kind, pubkey, d).await);
+        }
+        if let Some(id) = request_to_ask(event, &named) {
+            boards.push(self.remembered_request_board(event, id).await);
+        }
+        Some(quote_readers(event, &boards))
+    }
+
+    /// [`board_of_request`] of the stored request `id`, remembered as
+    /// [`Self::remembered_board`] is.
+    async fn remembered_request_board(&self, decision: &NostrEvent, id: &str) -> StoredBoard {
+        let case = super::filter::d_tag_value(decision);
+        let key = format!("{KIND_ACTION_REQUEST}:{id}:{case}");
         let now = crate::auth::js_now_secs();
         if let Some(board) = self.board_zone_cache.get(&key, now) {
-            return readers(event, &board);
+            return board;
         }
-        let board = self.stored_board(&pubkey, &d).await;
-        if board != StoredBoard::Unknown {
-            // Cards may name any board, stored or not: keep the memo small.
-            if self.board_zone_cache.len() >= BOARD_ZONE_CACHE_MAX {
-                self.board_zone_cache.clear();
+        let board = match self.kanban_request_event(id).await {
+            Err(()) => StoredBoard::Unknown,
+            Ok(None) => StoredBoard::Absent,
+            Ok(Some(request)) => {
+                let named = quoted(&request).unwrap_or_default();
+                if named.len() > MAX_QUOTED {
+                    return StoredBoard::Unknown;
+                }
+                let mut boards = Vec::with_capacity(named.len());
+                for (kind, pubkey, d) in &named {
+                    boards.push(self.remembered_board(*kind, pubkey, d).await);
+                }
+                board_of_request(decision, &request, &boards)
             }
-            self.board_zone_cache.insert(&key, board.clone(), now);
+        };
+        self.remember_board(&key, &board, now);
+        board
+    }
+
+    /// Why `event` is refused for the zone of a card it quotes, or `None`.
+    /// Beyond its tag, its author must have the access [`may_quote`] asks for.
+    pub(crate) async fn kanban_quote_refusal(
+        &self,
+        event: &NostrEvent,
+        principal: &str,
+        is_admin: bool,
+    ) -> Option<&'static str> {
+        if !is_quote_checked_on_write(event) {
+            return None;
         }
-        readers(event, &board)
+        let named = quoted(event)?;
+        if named.len() > MAX_QUOTED {
+            return Some(QUOTE_ZONE_REFUSAL);
+        }
+        let mut boards = Vec::with_capacity(named.len());
+        for (kind, pubkey, d) in &named {
+            boards.push(self.quoted_board(*kind, pubkey, d).await);
+        }
+        if let Some(reason) = quote_refusal(event, &boards) {
+            return Some(reason);
+        }
+        let zone = read_zone_tag(event)?;
+        if is_admin {
+            return None;
+        }
+        let (cohorts, _) = self.cached_viewer_cohorts(principal).await;
+        let zones = ZoneConfig::load(&self.env);
+        (!may_quote(event.kind, zone, &cohorts, &zones)).then_some("blocked: zone access denied")
+    }
+
+    /// [`Self::quoted_board`], remembered for a few seconds, so a page of cards
+    /// costs one lookup.
+    async fn remembered_board(&self, kind: u64, pubkey: &str, d: &str) -> StoredBoard {
+        let key = format!("{kind}:{pubkey}:{d}");
+        let now = crate::auth::js_now_secs();
+        if let Some(board) = self.board_zone_cache.get(&key, now) {
+            return board;
+        }
+        let board = self.quoted_board(kind, pubkey, d).await;
+        self.remember_board(&key, &board, now);
+        board
+    }
+
+    fn remember_board(&self, key: &str, board: &StoredBoard, now: u64) {
+        if *board == StoredBoard::Unknown {
+            return;
+        }
+        // An event may name any board, stored or not: keep the memo small.
+        if self.board_zone_cache.len() >= BOARD_ZONE_CACHE_MAX {
+            self.board_zone_cache.clear();
+        }
+        self.board_zone_cache.insert(key, board.clone(), now);
+    }
+
+    /// The board at a coordinate, or the board of the card there. A card whose
+    /// board is not stored answers with its own zone.
+    async fn quoted_board(&self, kind: u64, pubkey: &str, d: &str) -> StoredBoard {
+        if kind == KIND_KANBAN_BOARD {
+            return self.stored_board(pubkey, d).await;
+        }
+        let card = match self.kanban_card_event(pubkey, d).await {
+            Ok(Some(card)) => card,
+            Ok(None) => return StoredBoard::Absent,
+            Err(()) => return StoredBoard::Unknown,
+        };
+        let board = match board_of(&card) {
+            Some((pubkey, d)) => self.stored_board(&pubkey, &d).await,
+            None => StoredBoard::Absent,
+        };
+        match board {
+            StoredBoard::Absent => StoredBoard::Zone(read_zone_tag(&card).map(str::to_string)),
+            known => known,
+        }
     }
 
     async fn stored_board(&self, pubkey: &str, d: &str) -> StoredBoard {
@@ -366,12 +652,12 @@ mod tests {
         let c = card(Some("family"));
         assert_eq!(
             readers(&c, &lookup(&family, &c)),
-            Readers::Zone("family".into())
+            Readers::Zones(vec!["family".into()])
         );
         let b = board(Some("family"));
         assert_eq!(
             readers(&b, &StoredBoard::Absent),
-            Readers::Zone("family".into())
+            Readers::Zones(vec!["family".into()])
         );
         assert_eq!(
             readers(&board(None), &StoredBoard::Absent),
@@ -391,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             readers(&card(Some("family")), &StoredBoard::Unknown),
-            Readers::Zone("family".into())
+            Readers::Zones(vec!["family".into()])
         );
     }
 
@@ -410,6 +696,17 @@ mod tests {
         let gate = &handler[gate..];
         let end = gate.find("\n    }\n").unwrap();
         assert!(gate[..end].contains("self.kanban_readers(event)"));
+        // What quotes a card: before any branch that could deliver it, on the
+        // live path too, and before it is stored.
+        let quotes = gate[..end]
+            .find("self.kanban_quote_readers(event)")
+            .unwrap();
+        assert!(quotes < gate[..end].find("ReadDecision::Deliver").unwrap());
+        assert!(include_str!("broadcast.rs").contains("|| kanban_zone::quoted(event).is_some()"));
+        let asked = handler
+            .find(".kanban_quote_refusal(&event, &principal, is_admin)")
+            .unwrap();
+        assert!(asked < handler.find("self.save_event(").unwrap());
     }
 
     /// The operator's query lists exactly the versions the rule leaves out.
@@ -448,5 +745,504 @@ mod tests {
                 .collect();
             assert_eq!(by_rule, expected);
         }
+    }
+
+    // -- What quotes a card ----------------------------------------------------
+
+    const AGENT: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const OTHER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    fn zones() -> ZoneConfig {
+        ZoneConfig::from_json(
+            r#"[{"id":"family","visibility":"locked","required_cohorts":["family"]},
+                {"id":"public","visibility":"public","required_cohorts":[]}]"#,
+        )
+    }
+
+    fn viewer(key: Option<&str>, cohorts: &[&str]) -> ViewerContext {
+        ViewerContext {
+            session_pubkey: key.map(str::to_string),
+            access_pubkey: key.map(str::to_string),
+            is_admin: false,
+            viewer_cohorts: cohorts.iter().map(|c| c.to_string()).collect(),
+            viewer_is_admin: false,
+            recipient_keys: vec![],
+        }
+    }
+
+    fn t(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// Whether `v` is sent `e`, of any kind that quotes a card.
+    fn reads(e: &NostrEvent, boards: &[StoredBoard], v: &ViewerContext) -> bool {
+        match quoted(e) {
+            Some(_) => permits(&quote_readers(e, boards), e, v, &zones()),
+            None => true,
+        }
+    }
+
+    fn intent(zone: Option<&str>) -> NostrEvent {
+        let board = format!("30301:{OWNER}:board1");
+        let tags = vec![t(&["p", AGENT]), t(&["board", &board]), t(&["d", "x"])];
+        event(KIND_AGENT_INTENT, MEMBER, zone, tags)
+    }
+
+    fn result_request(zone: Option<&str>) -> NostrEvent {
+        let mut e = event(
+            31402,
+            AGENT,
+            zone,
+            vec![
+                t(&["d", "kanban-approval:1"]),
+                t(&["k", "30302"]),
+                t(&["board", &format!("30301:{OWNER}:board1")]),
+                t(&["card_version", &"1".repeat(64)]),
+                t(&["result", "https://pod.example/r"]),
+            ],
+        );
+        e.content = r#"{"fields":{"card_title":"T"}}"#.into();
+        e
+    }
+
+    fn decision(zone: Option<&str>) -> NostrEvent {
+        let mut e = result_request(zone);
+        e.kind = 31403;
+        e.pubkey = OWNER.into();
+        e
+    }
+
+    /// Everyone who is neither the author nor the agent addressed.
+    fn outsiders() -> [ViewerContext; 3] {
+        [
+            viewer(None, &[]),
+            viewer(Some(OTHER), &[]),
+            viewer(Some(OTHER), &["friends"]),
+        ]
+    }
+
+    #[test]
+    fn an_intent_is_read_in_its_boards_zone_and_by_the_agent_it_names() {
+        let family = [StoredBoard::Zone(Some("family".into()))];
+        for tag in [Some("family"), None, Some("public")] {
+            let e = intent(tag);
+            assert!(reads(&e, &family, &viewer(Some(AGENT), &[])), "{tag:?}");
+            assert!(reads(&e, &family, &viewer(Some(MEMBER), &[])), "{tag:?}");
+            assert!(reads(&e, &family, &viewer(Some(OTHER), &["family"])));
+            for v in outsiders() {
+                assert!(!reads(&e, &family, &v), "{tag:?}");
+            }
+        }
+    }
+
+    /// Being named by an intent opens the intent, not the board or the card.
+    #[test]
+    fn an_agent_without_the_zone_reads_no_board_or_card() {
+        let agent = viewer(Some(AGENT), &[]);
+        let stored = [board(Some("family"))];
+        for mut e in [board(Some("family")), card(Some("family"))] {
+            e.tags.push(t(&["p", AGENT]));
+            let who = readers(&e, &lookup(&stored, &e));
+            assert!(!permits(&who, &e, &agent, &zones()));
+            assert!(permits(
+                &who,
+                &e,
+                &viewer(Some(AGENT), &["family"]),
+                &zones()
+            ));
+        }
+    }
+
+    #[test]
+    fn an_approval_request_and_its_decision_are_read_in_the_boards_zone() {
+        let family = [StoredBoard::Zone(Some("family".into()))];
+        for tag in [Some("family"), None] {
+            for mut e in [result_request(tag), decision(tag)] {
+                let author = e.pubkey.clone();
+                assert!(reads(&e, &family, &viewer(Some(&author), &[])));
+                assert!(reads(&e, &family, &viewer(Some(OTHER), &["family"])));
+                // Naming a key does not open it, as it does an intent.
+                e.tags.push(t(&["p", OTHER]));
+                for v in outsiders() {
+                    assert!(!reads(&e, &family, &v), "{} {tag:?}", e.kind);
+                }
+                let mut admin = viewer(Some(OTHER), &[]);
+                admin.viewer_is_admin = true;
+                assert!(reads(&e, &family, &admin));
+            }
+        }
+    }
+
+    /// Whether `v` is sent `e` from a database holding `stored`, looked up as the
+    /// handler does.
+    fn sent(stored: &[NostrEvent], e: &NostrEvent, v: &ViewerContext) -> bool {
+        let lookups = |e: &NostrEvent| -> Vec<StoredBoard> {
+            let named = quoted(e).unwrap_or_default();
+            named.iter().map(|_| lookup(stored, &board(None))).collect()
+        };
+        let mut boards = lookups(e);
+        if let Some(id) = request_to_ask(e, &quoted(e).unwrap_or_default()) {
+            boards.push(match stored.iter().find(|r| r.id == id) {
+                Some(request) => board_of_request(e, request, &lookups(request)),
+                None => StoredBoard::Absent,
+            });
+        }
+        reads(e, &boards, v)
+    }
+
+    /// A stored request, and a decision on it that names nothing but its `d` and
+    /// `e`, as the governance pages sign one.
+    fn request_and_bare_decision(zone: Option<&str>) -> (NostrEvent, NostrEvent) {
+        let mut request = result_request(zone);
+        request.id = format!("{:064}", 1);
+        let e = t(&["e", &request.id]);
+        let decision = event(31403, OWNER, None, vec![t(&["d", "kanban-approval:1"]), e]);
+        (request, decision)
+    }
+
+    /// Whether a bare decision on a request in a board's `zone` is sent to `v`.
+    fn sent_bare(zone: Option<&str>, v: &ViewerContext) -> bool {
+        let (request, decision) = request_and_bare_decision(zone);
+        sent(&[board(zone), request], &decision, v)
+    }
+
+    #[test]
+    fn a_bare_decision_on_an_open_board_reaches_the_requester() {
+        assert!(sent_bare(None, &viewer(Some(AGENT), &[])));
+    }
+
+    #[test]
+    fn a_bare_decision_on_an_open_board_reaches_everyone() {
+        for v in outsiders() {
+            assert!(sent_bare(None, &v));
+        }
+    }
+
+    #[test]
+    fn a_bare_decision_in_a_zone_reaches_the_requester() {
+        assert!(sent_bare(Some("family"), &viewer(Some(AGENT), &["family"])));
+    }
+
+    #[test]
+    fn a_bare_decision_in_a_zone_reaches_its_readers() {
+        assert!(sent_bare(Some("family"), &viewer(Some(OTHER), &["family"])));
+    }
+
+    #[test]
+    fn a_bare_decision_in_a_zone_reaches_no_one_outside_it() {
+        assert!(!sent_bare(Some("family"), &viewer(Some(AGENT), &[])));
+        for v in outsiders() {
+            assert!(!sent_bare(Some("family"), &v));
+        }
+    }
+
+    /// A decision may not take a wider audience than its own board or tag gives
+    /// it by pointing at another request.
+    #[test]
+    fn a_request_never_widens_a_decision_that_says_more() {
+        let family = viewer(Some(OTHER), &["family"]);
+        let (open, bare) = request_and_bare_decision(None);
+        let closed = [board(Some("family")), open.clone()];
+        // Its board is closed and its request untagged: the board decides.
+        assert!(sent(&closed, &bare, &family));
+        let on_open_board = [board(None), open.clone()];
+        // The decision's own tag.
+        let mut tagged = bare.clone();
+        tagged.tags.push(t(&["zone", "family"]));
+        assert!(sent(&on_open_board, &tagged, &family));
+        // A request of another case, one that is not stored, and a request of
+        // another kind of case.
+        let mut other_case = bare.clone();
+        other_case.tags[0] = t(&["d", "kanban-approval:2"]);
+        let mut not_stored = bare.clone();
+        not_stored.tags[1] = t(&["e", &"9".repeat(64)]);
+        let mut panel = open.clone();
+        panel.tags.retain(|t| t[0] != "k");
+        for v in outsiders() {
+            assert!(!sent(&closed, &bare, &v));
+            assert!(!sent(&on_open_board, &tagged, &v));
+            assert!(!sent(&on_open_board, &other_case, &v));
+            assert!(!sent(&on_open_board, &not_stored, &v));
+            assert!(!sent(&[board(None), panel.clone()], &bare, &v));
+        }
+        assert!(sent(&on_open_board, &other_case, &viewer(Some(OWNER), &[])));
+        // A decision that names its board is not asked for its request.
+        let mut names_board = decision(None);
+        names_board.tags.push(t(&["e", &open.id]));
+        let named = quoted(&names_board).unwrap();
+        assert_eq!(request_to_ask(&names_board, &named), None);
+        assert!(!sent(&closed, &names_board, &viewer(Some(OTHER), &[])));
+    }
+
+    #[test]
+    fn a_failed_lookup_keeps_a_bare_decision_with_its_author() {
+        let (request, bare) = request_and_bare_decision(None);
+        for boards in [
+            vec![StoredBoard::Unknown],
+            vec![StoredBoard::Absent],
+            vec![],
+            vec![
+                StoredBoard::Zone(Some("family".into())),
+                StoredBoard::Zone(Some("other".into())),
+            ],
+        ] {
+            let stands_for = [board_of_request(&bare, &request, &boards)];
+            assert!(!reads(
+                &bare,
+                &stands_for,
+                &viewer(Some(OTHER), &["family"])
+            ));
+            assert!(reads(&bare, &stands_for, &viewer(Some(OWNER), &[])));
+        }
+        // The lookup itself: only in the Workers runtime, so by its text.
+        let src = include_str!("kanban_zone.rs");
+        let body = &src[src.find("async fn remembered_request_board(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        for line in [
+            "Err(()) => StoredBoard::Unknown,",
+            "Ok(None) => StoredBoard::Absent,",
+            "return StoredBoard::Unknown;",
+            "board_of_request(decision, &request, &boards)",
+        ] {
+            assert!(body.contains(line), "{line}");
+        }
+        let readers = &src[src.find("fn kanban_quote_readers(").unwrap()..];
+        let asked = readers.find("if let Some(id) = request_to_ask(event, &named) {");
+        assert!(asked.unwrap() < readers.find("Some(quote_readers(event, &boards))").unwrap());
+    }
+
+    /// Governance decisions that are not about a card go to everyone as before,
+    /// and no request is looked up for them.
+    #[test]
+    fn other_decisions_are_not_judged_by_their_request() {
+        for d in ["panel-case-1", "vc-elev-1", "vault-proposal-1"] {
+            let tags = vec![t(&["d", d]), t(&["e", &"1".repeat(64)])];
+            let e = event(31403, OWNER, None, tags);
+            assert_eq!(quoted(&e), None, "{d}");
+            assert!(sent(&[], &e, &viewer(None, &[])), "{d}");
+        }
+    }
+
+    #[test]
+    fn what_quotes_a_card_of_an_unknown_board_stays_with_its_author() {
+        use StoredBoard::{Absent, Unknown, Zone};
+        let member = viewer(Some(OTHER), &["family"]);
+        let family = Some("family".to_string());
+        for (tag, boards, expected) in [
+            (None, vec![Absent], false),
+            (None, vec![Unknown], false),
+            (None, vec![], false),
+            (None, vec![Zone(family.clone()), Absent], false),
+            (Some("family"), vec![Unknown], false),
+            (Some("family"), vec![Absent], true),
+            (Some("family"), vec![], true),
+            (None, vec![Zone(None)], true),
+        ] {
+            assert_eq!(
+                reads(&result_request(tag), &boards, &member),
+                expected,
+                "{boards:?}"
+            );
+        }
+        // Each zone named must be readable.
+        let both = [Zone(Some("public".into())), Zone(Some("other".into()))];
+        assert!(!reads(
+            &result_request(None),
+            &both,
+            &viewer(Some(OTHER), &["family"])
+        ));
+        assert!(reads(&result_request(None), &both[..1], &viewer(None, &[])));
+    }
+
+    #[test]
+    fn other_events_are_not_judged_by_a_board() {
+        for kind in [1, 5, 7, 42, 31400, 31401, 31402, 31403, 31404, 31405] {
+            let plain = event(kind, MEMBER, None, vec![t(&["d", "x"]), t(&["title", "P"])]);
+            assert_eq!(quoted(&plain), None, "{kind}");
+            let panel = t(&["a", &format!("31400:{OWNER}:panel")]);
+            assert_eq!(
+                quoted(&event(kind, MEMBER, None, vec![panel])),
+                None,
+                "{kind}"
+            );
+        }
+        let card = t(&["a", &format!("30302:{OWNER}:card1")]);
+        assert_eq!(quoted(&event(5, MEMBER, None, vec![card.clone()])), None);
+        // Any other kind that names a card is.
+        for kind in [1, 7, 1111, 31402, 31403, 31923] {
+            let e = event(kind, MEMBER, None, vec![card.clone()]);
+            assert_eq!(
+                quoted(&e),
+                Some(vec![(30302, OWNER.into(), "card1".into())])
+            );
+        }
+        // Its board, when it names that too.
+        let mut e = intent(None);
+        e.tags.push(card);
+        assert_eq!(
+            quoted(&e),
+            Some(vec![(30301, OWNER.into(), "board1".into())])
+        );
+        // A kanban request or decision naming none is its author's.
+        for (kind, tag) in [
+            (31402, t(&["k", "30302"])),
+            (31403, t(&["k", "30302"])),
+            (31403, t(&["d", "kanban-approval:1"])),
+        ] {
+            let e = event(kind, MEMBER, None, vec![tag]);
+            assert_eq!(quoted(&e), Some(vec![]));
+            assert!(!reads(&e, &[], &viewer(Some(OTHER), &["family"])));
+        }
+        // An intent naming none is its author's and its agent's.
+        let bare = event(KIND_AGENT_INTENT, MEMBER, None, vec![t(&["p", AGENT])]);
+        assert!(reads(&bare, &[], &viewer(Some(AGENT), &[])));
+        assert!(!reads(&bare, &[], &viewer(Some(OTHER), &["family"])));
+    }
+
+    /// A due date in its board's zone keeps its free/busy view elsewhere.
+    #[test]
+    fn a_due_date_is_judged_by_its_board_only_when_its_tag_differs() {
+        let family = [StoredBoard::Zone(Some("family".into()))];
+        let due = |zone| {
+            let board = t(&["board", &format!("30301:{OWNER}:board1")]);
+            event(
+                31923,
+                MEMBER,
+                zone,
+                vec![t(&["d", "card-due-card1"]), board],
+            )
+        };
+        assert_eq!(
+            quote_readers(&due(Some("family")), &family),
+            Readers::Everyone
+        );
+        for zone in [None, Some("public")] {
+            assert!(!reads(&due(zone), &family, &viewer(Some(OTHER), &[])));
+        }
+    }
+
+    /// What the retro client sent before it used the shared builders: the board
+    /// as `a`, and no agent, card or `k`.
+    #[test]
+    fn the_older_shapes_naming_only_a_board_are_read_by_its_zone() {
+        let board = t(&["a", &format!("30301:{OWNER}:board1")]);
+        let zone = t(&["zone", "family"]);
+        let dispatch = vec![board.clone(), zone.clone(), t(&["t", "kanban-dispatch"])];
+        let request = vec![
+            t(&["d", "kanban-move-card1-1766400000"]),
+            board,
+            zone,
+            t(&["t", "kanban-approval"]),
+        ];
+        let family = [StoredBoard::Zone(Some("family".into()))];
+        for (kind, tags) in [(KIND_AGENT_INTENT, dispatch), (31402, request)] {
+            let e = event(kind, MEMBER, None, tags);
+            assert_eq!(
+                quoted(&e),
+                Some(vec![(30301, OWNER.into(), "board1".into())])
+            );
+            assert!(is_quote_checked_on_write(&e));
+            assert!(reads(&e, &family, &viewer(Some(MEMBER), &[])));
+            assert!(reads(&e, &family, &viewer(Some(OTHER), &["family"])));
+            assert!(!reads(&e, &family, &viewer(Some(AGENT), &[])));
+            for v in outsiders() {
+                assert!(!reads(&e, &family, &v), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_operators_query_counts_what_quotes_a_card() {
+        const QUERY: &str =
+            include_str!("../../../../scripts/sql/kanban-requests-by-board-zone.sql");
+        let plain = event(31402, AGENT, None, vec![t(&["d", "x"])]);
+        let conn = db(&[
+            board(Some("family")),
+            intent(Some("family")),
+            intent(None),
+            result_request(Some("public")),
+            plain,
+        ]);
+        let mut query = conn.prepare(QUERY).unwrap();
+        let rows: Vec<(i64, String, i64, i64)> = query
+            .query_map([], |r| {
+                Ok((
+                    r.get("kind")?,
+                    r.get("board_zone")?,
+                    r.get("events")?,
+                    r.get("other_tag")?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let family = || "family".to_string();
+        assert_eq!(rows, [(31402, family(), 1, 1), (38000, family(), 2, 1)]);
+    }
+
+    #[test]
+    fn an_intent_takes_write_access_and_a_request_read_access() {
+        let zones = ZoneConfig::from_json(
+            r#"[{"id":"family","visibility":"locked","required_cohorts":["family"],
+                 "write_cohorts":["editors"]}]"#,
+        );
+        let may = |kind, cohort: &str| may_quote(kind, "family", &[cohort.to_string()], &zones);
+        assert!(may(KIND_AGENT_INTENT, "editors"));
+        assert!(!may(KIND_AGENT_INTENT, "family"));
+        assert!(may(31402, "family"));
+        for kind in [KIND_AGENT_INTENT, 31402] {
+            assert!(!may(kind, "friends"), "{kind}");
+        }
+        assert!(may(31923, "friends"));
+    }
+
+    #[test]
+    fn an_event_that_names_too_many_boards_is_not_looked_up() {
+        let src = include_str!("kanban_zone.rs");
+        for (asks, answer) in [
+            (
+                "fn kanban_quote_readers(",
+                "return Some(Readers::AuthorOnly)",
+            ),
+            (
+                "fn kanban_quote_refusal(",
+                "return Some(QUOTE_ZONE_REFUSAL)",
+            ),
+        ] {
+            let body = &src[src.find(asks).unwrap()..];
+            let bound = body.find("if named.len() > MAX_QUOTED {").unwrap();
+            let lookup = body.find("Vec::with_capacity").unwrap();
+            assert!(
+                bound < lookup && body[bound..lookup].contains(answer),
+                "{asks}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_quotes_a_card_must_carry_its_boards_zone() {
+        let family = [StoredBoard::Zone(Some("family".into()))];
+        for make in [intent, result_request] {
+            assert!(is_quote_checked_on_write(&make(None)));
+            assert_eq!(quote_refusal(&make(Some("family")), &family), None);
+            for tag in [None, Some("public")] {
+                assert_eq!(quote_refusal(&make(tag), &family), Some(QUOTE_ZONE_REFUSAL));
+            }
+            assert_eq!(
+                quote_refusal(&make(Some("family")), &[StoredBoard::Unknown]),
+                Some(BOARD_LOOKUP_REFUSAL)
+            );
+            assert_eq!(quote_refusal(&make(None), &[StoredBoard::Absent]), None);
+        }
+        assert!(is_quote_checked_on_write(&event(
+            31923,
+            MEMBER,
+            None,
+            vec![]
+        )));
+        // A decision, and a request on any other subject, is not asked.
+        assert!(!is_quote_checked_on_write(&decision(None)));
+        let plain = event(31402, AGENT, None, vec![t(&["d", "x"])]);
+        assert_eq!(quoted(&plain), None);
     }
 }
