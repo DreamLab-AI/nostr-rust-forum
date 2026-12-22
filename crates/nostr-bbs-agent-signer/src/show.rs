@@ -129,8 +129,38 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// A post's content for the approval screen: numbered lines, each wrapped here
-/// so that no text can start at the left edge and pass for the program's own.
+/// Add `text`, escaped, to `out` as one row or more behind a margin that
+/// starts with `label`. Wrapped here and not by the terminal, so that no text
+/// can start at the left edge and pass for the program's own.
+fn wrap(label: &str, text: &str, out: &mut Vec<String>) {
+    let mut margin = format!("{label:>5} | ");
+    let mut row = String::new();
+    let mut columns = 0;
+    for c in escape(text).chars() {
+        // Two columns for anything that might be wide.
+        let width = if c.is_ascii() { 1 } else { 2 };
+        if columns + width > WIDTH {
+            out.push(format!("{margin}{row}"));
+            margin = "      > ".to_owned();
+            row.clear();
+            columns = 0;
+        }
+        row.push(c);
+        columns += width;
+    }
+    out.push(format!("{margin}{row}"));
+}
+
+/// One tag for the approval screen, as JSON, whole and wrapped as
+/// [`content`] is. Nothing is shortened.
+pub fn tag(tag: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    wrap("tag", &serde_json::json!(tag).to_string(), &mut out);
+    out
+}
+
+/// A post's content for the approval screen: numbered lines, each wrapped behind
+/// a margin.
 /// Runs of empty lines are counted, not printed, so they cannot scroll text
 /// away. The last line gives the size.
 pub fn content(text: &str) -> Vec<String> {
@@ -144,23 +174,7 @@ pub fn content(text: &str) -> Vec<String> {
             i += empty;
             continue;
         }
-        let shown = escape(lines[i]);
-        let mut row = String::new();
-        let mut columns = 0;
-        let mut gutter = format!("{:>5} | ", i + 1);
-        for c in shown.chars() {
-            // Two columns for anything that might be wide.
-            let width = if c.is_ascii() { 1 } else { 2 };
-            if columns + width > WIDTH {
-                out.push(format!("{gutter}{row}"));
-                gutter = "      > ".to_owned();
-                row.clear();
-                columns = 0;
-            }
-            row.push(c);
-            columns += width;
-        }
-        out.push(format!("{gutter}{row}"));
+        wrap(&(i + 1).to_string(), lines[i], &mut out);
         i += 1;
     }
     let unseen = marked(text)
@@ -219,6 +233,11 @@ pub fn ask(prompt: &str) {
 /// Print a post's content as [`content`] lays it out.
 pub fn say_content(text: &str) {
     content(text).iter().for_each(|line| print(line));
+}
+
+/// Print a tag as [`tag`] lays it out.
+pub fn say_tag(values: &[String]) {
+    tag(values).iter().for_each(|line| print(line));
 }
 
 /// Print a JSON document as [`ascii_json`] writes it.

@@ -350,3 +350,56 @@ fn a_running_signer_cannot_be_dumped() {
     screen.child.kill().expect("stop");
     assert_ne!(owner, mine);
 }
+
+/// Kinds other than posts may hold text in tags. It is shown whole, and no
+/// part of it can start a line and pass for the program's own.
+#[test]
+fn a_long_tag_is_shown_whole_and_inside_its_margin() {
+    use nostr_bbs_agent_signer::policy::{Draft, Grant};
+    let rig = Rig::new(
+        "extra_kinds = [31402]",
+        "[limits]\nmax_tags = 16\nmax_tag_value_bytes = 1024",
+    );
+    let now = 1_800_000_000;
+    let mut engine = rig.start(now);
+    let grant = Grant {
+        zones: None,
+        kinds: Some(vec![31402]),
+    };
+    let peer = rig.client("cards", grant, None, now);
+    peer.connect(&mut engine, now);
+    for padding in [0, 30, 60] {
+        let mut value = format!(
+            "card{}dated 0, event id 00000000",
+            " ".repeat(200 + padding)
+        );
+        value += &"x".repeat(1020 - value.len());
+        value += "TAIL";
+        let tags = vec![
+            vec!["d".into(), format!("{padding}")],
+            vec!["title".into(), value.clone()],
+        ];
+        let draft = Draft {
+            kind: 31402,
+            created_at: now,
+            tags,
+            content: "{}".into(),
+        };
+        assert!(peer
+            .sign(&mut engine, &padding.to_string(), &draft, now)
+            .is_none());
+        let item = &nostr_bbs_agent_signer::approvals::list(rig.state()).expect("list")[0];
+        let out = text(&run(&["pending", "--state", p(rig.state())], "").stdout);
+        let mut joined = String::new();
+        for line in out.lines().skip(1) {
+            assert!(line.chars().count() <= 79, "{line:?}");
+            let own = line.is_empty() || line.starts_with("1 waiting");
+            assert!(own || line.starts_with("  "), "{line:?}");
+            joined += line.get(8..).unwrap_or_default();
+        }
+        assert!(joined.contains(&value), "every byte is shown: {out}");
+        assert!(out.contains(&item.event_id(now)));
+        common::deny(&rig, &item.id);
+        engine.poll(now);
+    }
+}

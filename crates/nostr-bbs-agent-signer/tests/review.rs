@@ -289,7 +289,11 @@ fn a_sign_in_line_names_the_relay() {
     let mut engine = rig.start(NOW);
     let peer = rig.client("drafts", Grant::default(), None, NOW);
     peer.connect(&mut engine, NOW);
-    for (id, relay) in [("1", "wss://forum.example"), ("2", "wss://evil.example")] {
+    for (id, relay, logged) in [
+        ("1", "wss://forum.example", "wss://forum.example"),
+        ("2", "wss://evil.example", "wss://evil.example"),
+        ("3", "wss://x    1800000000 signed", "(not an address)"),
+    ] {
         let draft = Draft {
             kind: 22242,
             created_at: NOW,
@@ -301,7 +305,10 @@ fn a_sign_in_line_names_the_relay() {
         };
         peer.sign(&mut engine, id, &draft, NOW).expect("answer");
         let log = std::fs::read_to_string(rig.state().join("audit.jsonl")).expect("log");
-        assert!(log.lines().last().expect("line").contains(relay), "{relay}");
+        assert!(
+            log.lines().last().expect("line").contains(logged),
+            "{relay}"
+        );
     }
 }
 

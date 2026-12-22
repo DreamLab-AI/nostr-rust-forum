@@ -594,14 +594,14 @@ fn show_waiting(state: &Path, item: &Waiting, created_at: u64) -> Result<(), Err
         item.queued_at
     ));
     for tag in &item.draft.tags {
-        let tag = serde_json::to_string(tag).map_err(|e| Error::Invalid(format!("tag: {e}")))?;
-        show::say(&format!("  tag {tag}"));
+        show::say_tag(tag);
     }
     show::say_content(&item.draft.content);
     show::say(&format!(
-        "  dated {created_at}, event id {}",
-        item.event_id(created_at)
+        "  {} tags, dated {created_at}",
+        item.draft.tags.len()
     ));
+    show::say(&format!("  event id {}", item.event_id(created_at)));
     Ok(())
 }
 

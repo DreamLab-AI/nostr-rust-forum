@@ -487,7 +487,15 @@ impl Engine {
                 .iter()
                 .find(|t| t.first().is_some_and(|n| n == "relay"))
                 .and_then(|t| t.get(1))
-                .map(|relay| relay.chars().take(MAX_LOGGED_RELAY_CHARS).collect());
+                .map(|relay| {
+                    // An address has no spaces. With them, a long value could
+                    // wrap into what looks like another line of the log.
+                    if relay.contains(char::is_whitespace) {
+                        "(not an address)".to_owned()
+                    } else {
+                        relay.chars().take(MAX_LOGGED_RELAY_CHARS).collect()
+                    }
+                });
         }
         if template
             .pubkey
