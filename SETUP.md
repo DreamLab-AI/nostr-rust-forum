@@ -173,8 +173,9 @@ requests are sampled; the relay logs a warning on every projection. Set it
 before relying on any calibration or probe-catch figure.
 
 The pod worker's other on/off variables take `on`, `true` or `1`, and `off`,
-`false`, `0` or empty. A Worker cannot refuse to start, so any other value logs
-`unclear_setting` and takes the safer reading; its `wrangler.toml` says which.
+`false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any
+other value logs `unclear_setting` and takes the safer reading; its
+`wrangler.toml` says which.
 
 **`DEVICE_KEYS_ENABLED` (ADR-099)** defaults to `false`. Only the exact string
 `"true"` enables revocable device keys, and it must be set in all three places

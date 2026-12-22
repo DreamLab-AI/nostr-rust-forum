@@ -54,12 +54,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     messages, or attach pictures in the BBS; reloading restores all three.
 
 - **The pod worker's on/off variables are read strictly, by one parser**, `nostr-bbs-pod-worker`. On is `on`, `true` or
-  `1`; off is `off`, `false`, `0` or empty. A Worker cannot refuse to start, so any other value logs `unclear_setting`
-  with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
+  `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any other value logs
+  `unclear_setting` with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
   - `ENCRYPTION_ENABLED`: `on` and `1` turned the rule **off**, as did any misspelling. They are on now, and an unclear
     value counts as on.
-  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0` and empty left uploads on. They are off now, and an unclear value counts as off.
-  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0` turned the rule on. It is off now; an unclear value still counts as on.
+  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0`, `no`, `disabled` and empty left uploads on. They are off now, and an
+    unclear value counts as off.
+  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0`, `no` and `disabled` turned the rule on. They are off now; an unclear
+    value still counts as on.
   - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
   - No value set in the shipped `wrangler.toml` changes meaning.
 
@@ -75,8 +77,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **Attachments in end-to-end encrypted zones are encrypted**, `nostr-bbs-core`, `nostr-bbs-client-core`,
   `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`, `nostr-bbs-pod-worker` (ADR-2052, proposed). No schema change.
   **Deploy in the order of
-  [the rollout runbook](docs/runbooks/encrypted-attachments-rollout.md)**: index builder and the website without this
-  change, wait, this pod worker with `ENCRYPTION_ENABLED = "false"` on that worker only, this website, wait, then `"true"`.
+  [the rollout runbook](docs/runbooks/encrypted-attachments-rollout.md)**: the index builder of this change, the
+  website without it, wait, this pod worker with `ENCRYPTION_ENABLED = "false"` on that worker only, this website, a short
+  wait, then `"true"`.
+  Going back to an earlier pod worker needs a step first: see the runbook.
   - Pictures, videos and EPUB files attached there are encrypted on the author's device as standard age files, each
     under its own key. The key travels in the link inside the encrypted message, so whoever can read the message can
     open the file and the server cannot. The reader's client checks the digest, every age tag and the type before it

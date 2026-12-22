@@ -1,6 +1,6 @@
 //! The worker's on/off variables, all read by one strict parser.
 //!
-//! On: `on`, `true`, `1`. Off: `off`, `false`, `0` and empty. Upper case and
+//! On: `on`, `true`, `1`. Off: `off`, `false`, `0`, `no`, `disabled` and empty. Upper case and
 //! surrounding spaces do not matter. A Worker cannot refuse to start, so any
 //! other value logs an error and takes the setting's safer reading
 //! ([`Setting::safer`]).
@@ -64,7 +64,7 @@ impl Setting {
             return Ok(self.unset());
         };
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "off" | "false" | "0" => Ok(false),
+            "" | "off" | "false" | "0" | "no" | "disabled" => Ok(false),
             "on" | "true" | "1"
                 if self != Setting::DeviceKeys
                     || nostr_bbs_core::feature_gate::device_keys_enabled(Some(raw)) =>
@@ -104,11 +104,13 @@ mod tests {
     #[test]
     fn every_switch_reads_the_same_words() {
         for s in ALL {
-            for off in ["", " ", "off", "false", "0", "OFF", " False "] {
+            for off in [
+                "", " ", "off", "false", "0", "no", "disabled", "OFF", " False ",
+            ] {
                 assert_eq!(s.parse(Some(off)), Ok(false), "{s:?} {off:?}");
             }
             assert_eq!(s.parse(Some("true")), Ok(true), "{s:?}");
-            for unclear in ["no", "yes", "disabled", "enabled", "2", "\"true\"", "truee"] {
+            for unclear in ["yes", "enabled", "2", "\"true\"", "truee", "of"] {
                 assert_eq!(s.parse(Some(unclear)), Err(s.safer()), "{s:?} {unclear:?}");
             }
             for on in ["on", "1", "TRUE", " true "] {

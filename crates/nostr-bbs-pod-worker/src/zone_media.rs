@@ -804,15 +804,23 @@ mod tests {
             )
             .map(|(_, purpose)| purpose)
         };
-        for off in [None, Some(""), Some("off"), Some(" False "), Some("0")] {
+        for off in [
+            None,
+            Some(""),
+            Some("off"),
+            Some(" False "),
+            Some("0"),
+            Some("no"),
+            Some("disabled"),
+        ] {
             assert_eq!(
                 clear(Method::Put, "", off),
                 Ok(Purpose::Unstated),
                 "{off:?}"
             );
         }
-        // The last two are not values of a switch: the safer reading.
-        for on in ["on", "true", "1", "no", "disabled"].map(Some) {
+        // The last is not a value of a switch: the safer reading.
+        for on in ["on", "true", "1", "perhaps"].map(Some) {
             assert_eq!(clear(Method::Put, "", on), Err(PurposeRequired), "{on:?}");
         }
         for switch in [None, Some("on")] {
