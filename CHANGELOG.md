@@ -19,6 +19,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
   - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
   - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
+- **A forum agent can post without its key being given to the agents that draft**, new crate
+  `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
+  (proposed). No worker, client or schema change.
+  - A NIP-46 remote signer holds the key in a NIP-49 file and signs only what a policy file names. By default that is
+    kind-42 replies in named sections, and each waits for the owner.
+  - Governance decisions (31403) are never signed. Decryption, key export and unknown methods are refused.
+  - The owner approves one event by its id, on a screen that writes out every character that cannot be seen. Text
+    stands behind a margin, long text comes in pages with the question after the last, and a terminal under 76 columns
+    is refused. An approval lapses after 15 minutes; a denial is remembered for a day.
+  - The signer refuses to run as root, or on files or directories that other users can change.
+  - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
+  - Every request is logged, and a signature leaves only after its log line is on disk.
+  - Operator steps are in `docs/runbooks/agent-signer.md`.
 - **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
   `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
   - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored
@@ -42,8 +55,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **An approved card move is for the text that was asked about** (KF-77). An approval request names the card's title and
   description, and a move with other text is refused (`kanban_approval_text_changed`). `KANBAN_APPROVAL_GATE` still ships
   as `warn`; ask again for moves already pending before setting `enforce`.
+- **Kanban requests, decisions and intents carry and follow their board's zone** (KF-79). No schema change;
+  `docs/runbooks/kanban-card-zones.md` has the relay's answers and what agents and bridges need.
+  - The retro client sends intents and approval requests through the shared builders: "Agent" asks for the agent's key,
+    and a move keeps the card's due date.
 - **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
 - The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
+- **Deleting a member, `nostr-bbs-forum-client`.** When the pod or the auth record
+  could not be cleared, the admin page says which and offers to try again; it used to report success (KF-75).
+- **The relay names the governance contract revision it implements, `nostr-bbs-relay-worker`.** Its NIP-11 document has
+  `contract_version` and `contract_revision` under `nostr_bbs.agent_control_surface`.
+- **The relay's, pod's and search worker's handlers are tested in local workers, in CI:**
+  `scripts/tests/relay-handlers-local-relay.sh` and `scripts/tests/worker-gates-local.sh`, with `worker-build` 0.8.4 (0.8.5
+  does not build these workers).
+- **The upper-case key fold (KF-62). Operator SQL, not run.** A run folds one row per key, and a stopped run is finished only if the
+  row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
+  messages stored under an upper-case author, and nothing can restore them without their authors: count them before
+  deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 
 ## [1.0.0-beta.26] — 2026-12-22
 

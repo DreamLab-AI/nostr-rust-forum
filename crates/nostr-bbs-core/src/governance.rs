@@ -22,6 +22,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use thiserror::Error;
 
+// ── Contract version ────────────────────────────────────────────────────────
+
+/// Version of the governance contract (`contracts/governance/v1`) that this
+/// module implements. A new version may refuse or read differently what an
+/// older one applied.
+pub const CONTRACT_VERSION: u32 = 1;
+
+/// Revision of that version: its last amendment. A relay names both in its
+/// NIP-11 document, so a producer can tell which refusals to expect.
+pub const CONTRACT_REVISION: &str = "1.1";
+
 // ── Event kind constants ────────────────────────────────────────────────────
 
 pub const KIND_PANEL_DEFINITION: u64 = 31400;

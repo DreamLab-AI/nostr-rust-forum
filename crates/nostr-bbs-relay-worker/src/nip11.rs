@@ -4,8 +4,8 @@
 //! policies per <https://github.com/nostr-protocol/nips/blob/master/11.md>.
 
 use nostr_bbs_core::governance::{
-    RiskTier, KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE, KIND_PANEL_DEFINITION, KIND_PANEL_RETIRED,
-    KIND_PANEL_STATE, KIND_PANEL_UPDATE,
+    RiskTier, CONTRACT_REVISION, CONTRACT_VERSION, KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE,
+    KIND_PANEL_DEFINITION, KIND_PANEL_RETIRED, KIND_PANEL_STATE, KIND_PANEL_UPDATE,
 };
 use serde_json::json;
 use worker::Env;
@@ -76,6 +76,24 @@ pub(crate) fn panel_binding_block(raw_mode: Option<&str>) -> serde_json::Value {
     json!({
         "mode": crate::relay_do::panel_binding_mode_var(raw_mode).as_str(),
         "rationale_tiers": [RiskTier::High.as_str(), RiskTier::Critical.as_str()],
+    })
+}
+
+/// The governance protocol the relay speaks: its kinds, and who may publish them.
+pub(crate) fn agent_control_surface_block() -> serde_json::Value {
+    json!({
+        "enabled": true,
+        "registry_gated": true,
+        "contract_version": CONTRACT_VERSION,
+        "contract_revision": CONTRACT_REVISION,
+        "panel_definition_kind": KIND_PANEL_DEFINITION,
+        "panel_state_kind": KIND_PANEL_STATE,
+        "action_request_kind": KIND_ACTION_REQUEST,
+        "action_response_kind": KIND_ACTION_RESPONSE,
+        "panel_update_kind": KIND_PANEL_UPDATE,
+        "panel_retired_kind": KIND_PANEL_RETIRED,
+        "agent_auth": "nip98",
+        "agent_identity": "did:nostr",
     })
 }
 
@@ -291,18 +309,7 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
                 "protected_read_kinds": crate::relay_do::PROTECTED_READ_KINDS,
                 "rejection_message": write_rejection,
             },
-            "agent_control_surface": {
-                "enabled": true,
-                "registry_gated": true,
-                "panel_definition_kind": KIND_PANEL_DEFINITION,
-                "panel_state_kind": KIND_PANEL_STATE,
-                "action_request_kind": KIND_ACTION_REQUEST,
-                "action_response_kind": KIND_ACTION_RESPONSE,
-                "panel_update_kind": KIND_PANEL_UPDATE,
-                "panel_retired_kind": KIND_PANEL_RETIRED,
-                "agent_auth": "nip98",
-                "agent_identity": "did:nostr",
-            },
+            "agent_control_surface": agent_control_surface_block(),
             // ADR-2038: the `SECTION-STATS` request (one section's topics
             // with last activity and reply counts). Clients send it only to a
             // relay that advertises it here, so an old relay never sees an
@@ -388,6 +395,20 @@ mod tests {
     fn the_size_limits_are_the_enforced_ones() {
         assert_eq!(MAX_MESSAGE_LENGTH, 131_072);
         assert_eq!(MAX_CONTENT_LENGTH, 65_536);
+    }
+
+    /// A consumer can tell which refusals to expect from a running relay: the
+    /// revision is the one the contract's own manifest states.
+    #[test]
+    fn the_document_names_the_governance_contract_revision() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/governance/v1/manifest.json"
+        ))
+        .unwrap();
+        let block = agent_control_surface_block();
+        assert!(manifest["revision"].is_string());
+        assert_eq!(block["contract_revision"], manifest["revision"]);
+        assert_eq!(block["contract_version"], manifest["version"]);
     }
 
     #[test]

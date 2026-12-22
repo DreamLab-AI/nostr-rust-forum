@@ -1,0 +1,54 @@
+[package]
+name = "nostr-bbs-agent-signer"
+version = "0.1.0"
+edition = "2021"
+description = "NIP-46 remote signer for a forum agent: holds the agent's key, signs only what a written policy allows, and logs every request"
+license = "AGPL-3.0-only"
+repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
+homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
+readme = "README.md"
+rust-version = "1.85"
+# Laid out as a reusable library plus binary, but not released.
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nostr-bbs-agent-signer"
+path = "src/main.rs"
+
+# Native only: the crate uses Unix files, sockets and a terminal. On wasm32 the
+# library is empty and the binary is an empty `main`, so the workspace check
+# for that target still passes.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nostr-bbs-core = { workspace = true }
+nostr = { workspace = true, features = ["nip46", "nip49"] }
+futures-util = { workspace = true }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+k256 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+getrandom = { workspace = true }
+zeroize = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+clap = { version = "4.6", features = ["derive"] }
+rpassword = "7.5"
+unicode-general-category = "1.1"
+rustix = { version = "1.1", features = ["fs", "process", "termios"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "sync", "signal"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3"
+rustix = { version = "1.1", features = ["pty"] }
+tokio = { version = "1", default-features = false, features = ["net", "io-util"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+
+# Everything printed goes through src/show.rs.
+[lints.clippy]
+print_stdout = "deny"
+print_stderr = "deny"

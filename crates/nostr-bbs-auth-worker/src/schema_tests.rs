@@ -318,12 +318,14 @@ fn migrations_from_0012_on_have_no_unlisted_destructive_statement() {
     assert!(v.is_empty(), "{v:#?}");
 }
 
-/// The operator's fold of mixed-case keys (not a migration; nothing runs it but an operator).
+// The operator's fold of mixed-case keys (not a migration; nothing runs it but an operator).
+const FOLD: &str = include_str!("../../../scripts/sql/normalise-mixed-case-pubkeys-auth.sql");
+const PLAN: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-plan-auth.sql");
+const LOG: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-log-auth.sql");
+const UNDO: &str = include_str!("../../../scripts/sql/undo-mixed-case-pubkeys-auth.sql");
+
 #[test]
 fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
-    const FOLD: &str = include_str!("../../../scripts/sql/normalise-mixed-case-pubkeys-auth.sql");
-    const PLAN: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-plan-auth.sql");
-    const LOG: &str = include_str!("../../../scripts/sql/mixed-case-pubkeys-log-auth.sql");
     let db = fresh();
     ensure(&db);
     let (a, b) = ("ab".repeat(32), "cd".repeat(32));
@@ -372,7 +374,7 @@ fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
             "MAKES THE WEB-OF-TRUST ENTRY a manual_override",
             "adds a member record",
             "files the report under the member",
-            "BANS",
+            "BANS: was not banned, not muted; becomes banned, not muted",
             "ADDS TO THE WEB OF TRUST as referente",
         ]
     );
@@ -441,5 +443,312 @@ fn the_mixed_case_fold_merges_rows_without_raising_an_admin_flag() {
                 format!("wot_entries:{bu}"),
             ]
         );
+    }
+}
+
+fn strings(db: &Connection, sql: &str) -> Vec<String> {
+    let mut st = db.prepare(sql).unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Review every row the dry run lists, with a reason.
+fn review_all(db: &Connection) {
+    let reviews: Vec<String> = {
+        let mut st = db.prepare(PLAN).unwrap();
+        st.query_map([], |r| r.get("review_sql"))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for review in reviews {
+        db.execute_batch(&review.replace("<why>", "checked"))
+            .unwrap();
+    }
+}
+
+/// What became of each fold: `target_id new_value`.
+fn records(db: &Connection) -> Vec<String> {
+    strings(
+        db,
+        "SELECT target_id || ' ' || ifnull(new_value, 'open') FROM pubkey_case_log \
+         WHERE action = 'pubkey_case_merge' ORDER BY id",
+    )
+}
+
+/// The text of `sql` up to the end of each of its statements.
+fn cuts(sql: &str) -> Vec<&str> {
+    let ends: Vec<&str> = sql
+        .match_indices(";\n")
+        .map(|(i, _)| &sql[..=i])
+        .filter(|cut| !cut.lines().last().unwrap().starts_with("--"))
+        .collect();
+    assert_eq!(ends.len(), check::split_statements(sql).len());
+    ends
+}
+
+/// One ban stored under an upper-case key, `m1`, and the fold's log table.
+fn one_ban() -> (Connection, String) {
+    let db = fresh();
+    ensure(&db);
+    db.execute_batch(LOG).unwrap();
+    let key = "ab".repeat(32);
+    ban(&db, "m1", &key.to_uppercase(), 5);
+    (db, key)
+}
+
+fn ban(db: &Connection, id: &str, target: &str, at: i64) {
+    db.execute(
+        "INSERT INTO moderation_actions (id, action, target_pubkey, performed_by, event_id, created_at) \
+         VALUES (?1, 'ban', ?2, 'admin', ?1, ?3)",
+        rusqlite::params![id, target, at],
+    )
+    .unwrap();
+}
+
+/// Each reason for which the fold refuses a reviewed row, alone.
+#[test]
+fn the_auth_fold_refuses_what_is_not_as_it_was_reviewed() {
+    let none = Vec::<String>::new();
+    // The row changed, though its effect did not.
+    let (db, _) = one_ban();
+    review_all(&db);
+    db.execute("UPDATE moderation_actions SET reason = 'other'", [])
+        .unwrap();
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(records(&db), none);
+
+    // The effect changed, though the row did not: somebody banned them since.
+    let (db, key) = one_ban();
+    review_all(&db);
+    ban(&db, "m2", &key, 4);
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(records(&db), none);
+
+    // A review counts once: the same row, stored that way again, needs another.
+    let (db, key) = one_ban();
+    review_all(&db);
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(records(&db), ["moderation_actions:m1 folded"]);
+    db.execute(
+        "UPDATE moderation_actions SET target_pubkey = upper(target_pubkey)",
+        [],
+    )
+    .unwrap();
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(records(&db).len(), 1);
+    assert_eq!(
+        strings(&db, "SELECT target_pubkey FROM moderation_actions"),
+        [key.to_uppercase()]
+    );
+}
+
+/// A run stopped after its work list was written, and what the review rested
+/// on changed before the next run.
+#[test]
+fn a_stopped_auth_run_does_not_finish_a_change_that_is_no_longer_the_reviewed_one() {
+    const CHANGED: &str = "abandoned: the row, the member or the effect changed";
+    let key = "ab".repeat(32);
+    for change in [
+        "UPDATE moderation_actions SET reason = 'other' WHERE id = 'm1'".to_string(),
+        format!(
+            "INSERT INTO moderation_actions (id, action, target_pubkey, performed_by, event_id, created_at) \
+             VALUES ('m2', 'ban', '{key}', 'admin', 'e2', 4)"
+        ),
+    ] {
+        let (db, _) = one_ban();
+        review_all(&db);
+        db.execute_batch(cuts(FOLD)[1]).unwrap();
+        assert_eq!(records(&db), ["moderation_actions:m1 open"]);
+        db.execute_batch(&change).unwrap();
+        for _ in 0..2 {
+            db.execute_batch(FOLD).unwrap();
+            assert_eq!(
+                records(&db),
+                [format!("moderation_actions:m1 {CHANGED}")],
+                "{change}"
+            );
+            assert_eq!(
+                strings(&db, "SELECT target_pubkey FROM moderation_actions WHERE id = 'm1'"),
+                [key.to_uppercase()]
+            );
+        }
+    }
+    // The member's own row changed, though the effect did not.
+    let (db, _) = one_ban();
+    db.execute_batch(&format!(
+        "DELETE FROM moderation_actions; \
+         INSERT INTO members (pubkey, created_at) VALUES ('{key}', 1), (upper('{key}'), 2)"
+    ))
+    .unwrap();
+    review_all(&db);
+    db.execute_batch(cuts(FOLD)[1]).unwrap();
+    db.execute(
+        "UPDATE members SET first_seen_at = 7 WHERE pubkey = ?1",
+        [&key],
+    )
+    .unwrap();
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(
+        records(&db),
+        [format!("members:{} {CHANGED}", key.to_uppercase())]
+    );
+    // The same where the lower-case row is deleted: the entry stays away.
+    for cut in cuts(FOLD) {
+        let (db, _) = one_ban();
+        db.execute_batch(&format!(
+            "DELETE FROM moderation_actions; \
+             INSERT INTO wot_entries VALUES ('{key}', 1, 'referente'), (upper('{key}'), 2, 'manual_override')"
+        ))
+        .unwrap();
+        review_all(&db);
+        db.execute_batch(cut).unwrap();
+        db.execute("DELETE FROM wot_entries WHERE pubkey = ?1", [&key])
+            .unwrap();
+        db.execute_batch(FOLD).unwrap();
+        db.execute_batch(FOLD).unwrap();
+        assert!(
+            !strings(&db, "SELECT pubkey FROM wot_entries").contains(&key),
+            "cut at byte {}",
+            cut.len()
+        );
+    }
+}
+
+/// Two rows of one key take two runs, and come off in the reverse order; the
+/// newest review of a row is the one that counts; a later change survives.
+#[test]
+fn the_auth_fold_takes_one_row_per_key_and_undoes_the_newest_first() {
+    let db = fresh();
+    ensure(&db);
+    db.execute_batch(LOG).unwrap();
+    let key = "ab".repeat(32);
+    db.execute_batch(&format!(
+        "INSERT INTO members (pubkey, created_at)
+           VALUES ('{key}', 9), (upper('{key}'), 5), ('{}', 3)",
+        "aB".repeat(32)
+    ))
+    .unwrap();
+    let ages = || strings(&db, "SELECT created_at || '' FROM members ORDER BY pubkey");
+    let was = ages();
+    // A second review, with no reason yet, takes the first one's place.
+    review_all(&db);
+    let mut st = db.prepare(PLAN).unwrap();
+    let blank: Vec<String> = st
+        .query_map([], |r| r.get("review_sql"))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    db.execute_batch(&blank.concat()).unwrap();
+    db.execute_batch(FOLD).unwrap();
+    assert_eq!(records(&db).len(), 0);
+
+    for folds in 1..=2 {
+        review_all(&db);
+        db.execute_batch(FOLD).unwrap();
+        assert_eq!(records(&db).len(), folds);
+    }
+    assert_eq!(ages(), ["3"]);
+    let ask =
+        "INSERT INTO pubkey_case_log (actor_pubkey, action, target_pubkey, target_id, created_at)
+        SELECT 'operator', 'pubkey_case_undo', target_pubkey, id, 1
+        FROM pubkey_case_log WHERE action = 'pubkey_case_merge' AND new_value = 'folded'";
+    let answers =
+        "SELECT new_value FROM pubkey_case_log WHERE action = 'pubkey_case_undo' ORDER BY id";
+    db.execute(ask, []).unwrap();
+    db.execute_batch(UNDO).unwrap();
+    assert_eq!(
+        strings(&db, answers),
+        ["refused: undo the newer fold of this key first", "undone"]
+    );
+    db.execute(ask, []).unwrap();
+    db.execute_batch(UNDO).unwrap();
+    assert_eq!(ages(), was);
+
+    // Folded again, then changed by hand: the undo leaves that value alone.
+    review_all(&db);
+    db.execute_batch(FOLD).unwrap();
+    db.execute(
+        "UPDATE members SET created_at = 77 WHERE pubkey = ?1",
+        [&key],
+    )
+    .unwrap();
+    db.execute(ask, []).unwrap();
+    db.execute_batch(UNDO).unwrap();
+    let mine = format!("SELECT created_at || '' FROM members WHERE pubkey = '{key}'");
+    assert_eq!(strings(&db, &mine), ["77"]);
+}
+
+/// Every table the auth fold changes, stopped anywhere and run again, then
+/// undone, also stopped anywhere.
+#[test]
+fn the_auth_fold_finishes_after_a_stop_and_its_undo_puts_every_row_back() {
+    let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+    let (au, bu) = (a.to_uppercase(), b.to_uppercase());
+    let seeded = || {
+        let db = fresh();
+        ensure(&db);
+        db.execute_batch(LOG).unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO members (pubkey, is_admin, joined_via_invite_id, first_seen_at, created_at)
+               VALUES ('{a}', 0, NULL, 9, 20), ('{au}', 1, 'i', 3, 10), ('{bu}', 1, NULL, 4, 5);
+             INSERT INTO wot_entries VALUES ('{a}', 1, 'referente'), ('{au}', 2, 'manual_override'), ('{bu}', 3, 'referente');
+             INSERT INTO moderation_actions (id, action, target_pubkey, performed_by, event_id, created_at)
+               VALUES ('m1', 'ban', '{bu}', '{a}', 'e1', 1);
+             INSERT INTO mod_reports (id, reporter_pubkey, target_event_id, target_pubkey, reason, event_id, created_at)
+               VALUES ('r1', '{a}', 'e', '{bu}', 'spam', 'e2', 1);
+             UPDATE instance_settings SET wot_referente_pubkey = '{au}' WHERE id = 1;"
+        ))
+        .unwrap();
+        db
+    };
+    let state = |db: &Connection| {
+        strings(
+            db,
+            "SELECT json_array('m', pubkey, is_admin, joined_via_invite_id, first_seen_at, created_at) AS j FROM members \
+             UNION ALL SELECT json_array('w', pubkey, added_at, source) FROM wot_entries \
+             UNION ALL SELECT json_array('a', id, action, target_pubkey, created_at) FROM moderation_actions \
+             UNION ALL SELECT json_array('r', id, target_pubkey, status) FROM mod_reports \
+             UNION ALL SELECT json_array('i', id, wot_referente_pubkey) FROM instance_settings ORDER BY j",
+        )
+    };
+    let ask = |db: &Connection| {
+        db.execute(
+            "INSERT INTO pubkey_case_log (actor_pubkey, action, target_pubkey, target_id, reason, created_at) \
+             SELECT 'operator', 'pubkey_case_undo', target_pubkey, id, 'a mistake', 1 \
+             FROM pubkey_case_log WHERE action = 'pubkey_case_merge' AND new_value = 'folded'",
+            [],
+        )
+        .unwrap();
+    };
+    let whole = seeded();
+    let was = state(&whole);
+    review_all(&whole);
+    whole.execute_batch(FOLD).unwrap();
+    let folded = state(&whole);
+    assert_eq!(records(&whole).len(), 7);
+    for cut in cuts(FOLD) {
+        let db = seeded();
+        review_all(&db);
+        db.execute_batch(cut).unwrap();
+        db.execute_batch(FOLD).unwrap();
+        assert_eq!(state(&db), folded, "cut at byte {}", cut.len());
+        assert_eq!(records(&db).len(), 7);
+        assert!(records(&db).iter().all(|r| r.ends_with(" folded")));
+    }
+    assert_eq!(cuts(UNDO).len(), 12);
+    for cut in cuts(UNDO) {
+        let db = seeded();
+        review_all(&db);
+        db.execute_batch(FOLD).unwrap();
+        ask(&db);
+        for _ in 0..2 {
+            db.execute_batch(cut).unwrap();
+            db.execute_batch(UNDO).unwrap();
+            assert_eq!(state(&db), was, "cut at byte {}", cut.len());
+            assert!(records(&db).iter().all(|r| r.ends_with(" undone")));
+        }
     }
 }

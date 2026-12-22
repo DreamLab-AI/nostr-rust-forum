@@ -475,6 +475,41 @@ mod tests {
         ));
     }
 
+    /// Whether an event stored under an upper-case author could be served under
+    /// the canonical key: no. The author is part of the id, the id is what is
+    /// signed, so every respelt form fails one of the two checks, in any client.
+    #[test]
+    fn an_upper_case_author_cannot_be_respelt_without_signing_again() {
+        let sk = test_signing_key();
+        let mut stored = NostrEvent {
+            id: String::new(),
+            pubkey: hex::encode(sk.verifying_key().to_bytes()).to_uppercase(),
+            created_at: 1,
+            kind: 1,
+            tags: vec![],
+            content: "an old post".into(),
+            sig: String::new(),
+        };
+        let id = recompute_event_id(&stored);
+        stored.id = hex::encode(id);
+        stored.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+
+        let mut served = stored.clone();
+        served.pubkey = served.pubkey.to_lowercase();
+        assert!(matches!(
+            verify_event_strict(&served),
+            Err(EventError::IdMismatch { .. })
+        ));
+        // With the id its new spelling has, the old signature is over another id.
+        served.id = hex::encode(recompute_event_id(&served));
+        assert_ne!(served.id, stored.id);
+        assert!(verify_event_strict(&served).is_err());
+        // Only the key's holder can publish it again, as a new event.
+        let id = recompute_event_id(&served);
+        served.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+        assert!(verify_event_strict(&served).is_ok());
+    }
+
     #[test]
     fn tampered_content_fails_verification() {
         let sk = test_signing_key();

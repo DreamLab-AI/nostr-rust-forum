@@ -965,11 +965,11 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     // control block would fail to compile.
     let publish = StoredValue::new_local(Rc::new(publish) as Rc<dyn Fn(DecisionOutcome)>);
 
-    let on_approve = move |_| (publish.get_value())(DecisionOutcome::Approve);
     let on_reject = move |_| (publish.get_value())(DecisionOutcome::Reject);
     // ADR-2013: on an ontology case the signed decision names its subject in
     // its own bytes, so the applier never reads the IRI back off the request.
     let ontology = card.controls.ontology();
+    let approve = card.controls.approve();
     let reject_only = card.controls == DecisionControls::RejectOnly;
     let subject = ontology.as_ref().map(|(iri, _)| iri.clone());
     // Promote, or Demote on a demotion proposal: the one that applies it.
@@ -1070,11 +1070,11 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 .into_any()
                             } else {
                                 view! {
-                                    {(!reject_only).then(|| view! {
+                                    {approve.clone().map(|outcome| view! {
                                         <button
                                             class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
                                             disabled=blocked
-                                            on:click=on_approve
+                                            on:click=move |_| (publish.get_value())(outcome.clone())
                                         >
                                             {move || if pending.get().as_deref() == Some("approve") { "…" } else { "Approve" }}
                                         </button>
