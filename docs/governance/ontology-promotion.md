@@ -33,10 +33,9 @@ machine-confirmed          verified: [process:vault/<ver>]
       │                    tier = panel properties ⊔ level ⊔ agent declaration
       │                    level: schema|demotion  ⇒  stakes critical  ⇒  HIGH
       │
-      ├─ you sign 31403 Promote{iri} ──► case → promoted.
+      ├─ you sign 31403 Promote{iri} ──► case → promoted. (Demote{iri} on a demotion.)
       │                                  The page changes only when it is applied.
       ├─ you sign 31403 Reject ────────► receipt `rejected`. Nothing is written.
-      ├─ you sign 31403 Demote{iri} ───► case → decided. See "Demote" below.
       │
       └─ 14 d unattended ─────────────► `escalated-on-age` receipt, then
          (panel deadline = stale_after)     `expired` receipt: case CLOSED without
@@ -77,7 +76,7 @@ applies to a script publishing directly as much as to you in the forum.
 
 ## What each decision does
 
-### Approve → `Promote{iri}`
+### Promote → `Promote{iri}` (content and schema proposals)
 
 The forum publishes a kind-31403 whose content is
 `{"action":"promote","iri":"<iri>","reasoning":"…"}`. The IRI is in **your**
@@ -91,12 +90,15 @@ The case moves to promoted. The page does not change until the decision is appli
 Receipt `rejected`. Nothing is written. The proposal is
 dead; the proposer regenerates if it still believes the hypothesis.
 
-### Demote → `Demote{iri}`
+### Demote → `Demote{iri}` (demotion proposals)
 
-The forum records the decision and moves the case to decided. Nothing deprecates the page today (see the status note
-above). VisionClaw's own record of forum decisions counts `approve`, `accept` and `promote` as approval and a `demote`
-only as "reviewed" (`status_for_outcome`), so do not assume that a future apply step will act on **Demote**. How a
-demotion is to be signed is not settled between the two repositories.
+A `level: demotion` case offers **Demote** in place of **Promote**. Signing it agrees with the proposal: the case moves
+to decided, and the page is deprecated once an apply command that follows the contract applies it. Nothing does that
+today (see the status note above).
+
+Each proposal has one adopting verb, so a signature cannot mean the opposite of the change it was given for. `promote` on
+a demotion, or `demote` on any other proposal, is recorded by the relay and must be applied by nobody. `approve`, which a
+script may sign, adopts either. The rule and its vectors: `contracts/governance/v1/proposal-decision-vectors.json`.
 
 ### Do nothing
 

@@ -112,3 +112,22 @@ projected like any other. The relay now refuses it. In source and tested; not de
 - **The verification script is out of date.** `scripts/e2e-ontology-promotion.sh`, named in `verified_paths` and the
   review trigger, drives the apply path of the retired agent runtime. Its relay half (projection and expiry SQL) still
   describes this repository; its apply half proves nothing about the consumer in use. It was not run for this note.
+
+## Note 2026-12-22: an unreadable expiry is refused, and each proposal has one adopting verb
+
+In source and tested; not deployed.
+
+- **Expiry.** Decision 5 leaves a case with an unreadable `stale_after`, or without a `level` tag, out of the sweep. The
+  relay now refuses such a request before storage when it declares a `stale_after`: `invalid: proposal_expiry_unreadable`
+  or `invalid: proposal_level_missing`. This closes the "still open" item of the note above for a request that declares an
+  expiry. One that declares none is still admitted and never expires. A repeat of a request its case already holds is
+  acknowledged, and cases already open are not changed.
+- **No upper bound.** Neither this record nor the contract limits how far away an expiry may be, and none was added.
+- **Which verb adopts a proposal.** `promote` adopts a `content` or `schema` proposal, `demote` a `demotion`, `approve`
+  either; `promote` and `demote` must name the proposal's subject. The rule is
+  `nostr_bbs_core::ontology_governance::decision_adopts_proposal`, with vectors in
+  `contracts/governance/v1/proposal-decision-vectors.json`. It binds the consumer that applies decisions; the relay
+  records either verb as before.
+- **The panel.** The clients used to offer Promote, Demote and Reject on every ontology case, one of which could apply
+  nothing. They now offer **Demote and Reject** on a demotion proposal and **Promote and Reject** on any other. The panel
+  definition still declares all three actions. This follows a recommendation and is the owner's to reverse.

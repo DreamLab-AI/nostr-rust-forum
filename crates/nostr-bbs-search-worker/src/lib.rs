@@ -998,16 +998,27 @@ impl Route {
     fn admin_only(self) -> bool {
         !matches!(self, Self::Status)
     }
+
+    /// The refusal of a request to this route, if any. `admin_check` answers
+    /// `None` for an admin; it runs only where an admin is needed.
+    async fn denied<R>(
+        self,
+        admin_check: impl std::future::Future<Output = Result<Option<R>>>,
+    ) -> Result<Option<R>> {
+        if self.admin_only() {
+            admin_check.await
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 async fn route(req: &Request, env: &Env, path: &str) -> Result<Response> {
     let Some(route) = Route::of(&req.method(), path) else {
         return json_response(req, env, &serde_json::json!({ "error": "Not found" }), 404);
     };
-    if route.admin_only() {
-        if let Some(denied) = require_admin(req, env).await? {
-            return Ok(denied);
-        }
+    if let Some(denied) = route.denied(require_admin(req, env)).await? {
+        return Ok(denied);
     }
     match route {
         Route::Status => handle_status(req, env).await,
@@ -1021,6 +1032,17 @@ async fn route(req: &Request, env: &Env, path: &str) -> Result<Response> {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+    use std::future::Future as _;
+
+    /// What a caller who is not an admin is told.
+    fn denied(route: Route) -> Option<u16> {
+        let mut check = std::pin::pin!(route.denied(async { Ok(Some(401)) }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match check.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(answer) => answer.unwrap(),
+            std::task::Poll::Pending => panic!("parked"),
+        }
+    }
 
     #[test]
     fn every_route_but_status_needs_an_admin() {
@@ -1032,12 +1054,14 @@ mod route_tests {
         ] {
             assert_eq!(Route::of(&Method::Post, path), Some(route));
             assert!(route.admin_only(), "{path}");
+            assert_eq!(denied(route), Some(401), "{path}");
             assert_eq!(Route::of(&Method::Get, path), None);
         }
         for path in ["/", "/health", "/status"] {
             assert_eq!(Route::of(&Method::Get, path), Some(Route::Status));
         }
         assert!(!Route::Status.admin_only());
+        assert_eq!(denied(Route::Status), None);
         assert_eq!(Route::of(&Method::Post, "/admin/purge/"), None);
     }
 }

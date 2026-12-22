@@ -11,6 +11,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   includes the names, size limits and retention of the encrypted files of ADR-2052, which are ordinary age files; this
   crate does no encryption of them. `name_sealed_links` and `carries_key` keep such a file's key out of text shown or
   stored elsewhere (new dependency: `percent-encoding`).
+- New `ontology_governance::{proposal_expiry_refusal, PROPOSAL_EXPIRY_UNREADABLE, PROPOSAL_LEVEL_MISSING}` and
+  `ontology_governance::decision_adopts_proposal` (ADR-2013).
+- New `governance::{panel_action_would_evict, PANEL_ACTION_REPLACES_RESPONSE}`. `panel_action` compares decision words
+  trimmed and in lower case.
 - New `governance::{panel_action, panel_action_refusal, PanelAction, PANEL_ACTION_UNKNOWN, DECISION_ACTIONS}`: a panel's
   own action, which decides no case.
 - New `governance::{expired_proposal_refusal, PROPOSAL_EXPIRED}` (ADR-2013).

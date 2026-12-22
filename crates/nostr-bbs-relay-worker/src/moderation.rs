@@ -405,37 +405,13 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                     // (one transaction); each step after the redaction acts
                     // only if the row records the removal.
                     match remove_decision(&db, &report.reported_event_id, &record, now).await {
-                        Ok(done) if done.redacted => {
-                            deletion = Some(DeletionRecord {
-                                event_id: report.reported_event_id.clone(),
-                                stored: stored.map(|r| (r.pubkey, r.kind as u64)),
-                                tombstoned: done.tombstoned,
-                                delete_error: None,
-                                governance: Some(
-                                    crate::governance_evidence::EVIDENCE_DECISION_REDACTED,
-                                ),
-                                attestation: None,
-                                already_removed: false,
-                            });
-                        }
-                        Ok(done) if done.deleted => {
-                            // Removed before, and stored again since by a
-                            // delivery that was under way: this removed the
-                            // copy. The row keeps the first attestation, so
-                            // this one goes to the audit row.
-                            deletion = Some(DeletionRecord {
-                                event_id: report.reported_event_id.clone(),
-                                stored: stored.map(|r| (r.pubkey, r.kind as u64)),
-                                tombstoned: true,
-                                delete_error: None,
-                                governance: Some(
-                                    crate::governance_evidence::EVIDENCE_DECISION_COPY_REMOVED,
-                                ),
-                                attestation: Some(
-                                    json!({ "moderationAction": body.moderation_action }),
-                                ),
-                                already_removed: false,
-                            });
+                        Ok(done) if done.redacted || done.deleted => {
+                            deletion = Some(DeletionRecord::decision(
+                                &report.reported_event_id,
+                                stored.map(|r| (r.pubkey, r.kind as u64)),
+                                &done,
+                                json!({ "moderationAction": body.moderation_action }),
+                            ));
                         }
                         Ok(_) if already_removed(&db, &report.reported_event_id).await => {
                             // Another moderator removed it first (a race): the
@@ -556,16 +532,13 @@ pub async fn handle_resolve_report(mut req: Request, env: &Env) -> Result<Respon
                         .run()
                         .await;
                     // Claim a removal only when the DELETE ran.
-                    let record = DeletionRecord {
-                        event_id: report.reported_event_id.clone(),
-                        stored: stored.map(|r| (r.pubkey, r.kind as u64)),
+                    match DeletionRecord::plain(
+                        &report.reported_event_id,
+                        stored.map(|r| (r.pubkey, r.kind as u64)),
                         tombstoned,
-                        delete_error: run.err().map(|e| e.to_string()),
+                        run.err().map(|e| e.to_string()),
                         governance,
-                        attestation: None,
-                        already_removed: false,
-                    };
-                    match record.or_not_run() {
+                    ) {
                         Ok(record) => deletion = Some(record),
                         Err(reply) => {
                             worker::console_error!(
@@ -1059,15 +1032,57 @@ impl DeletionRecord {
 }
 
 impl DeletionRecord {
-    /// This record, or the `503` reply when its DELETE failed: the content is
-    /// still stored, so the report must stay pending.
-    fn or_not_run(self) -> std::result::Result<Self, serde_json::Value> {
-        let Some(error) = &self.delete_error else {
-            return Ok(self);
+    /// The record of a removal batch that changed something: the decision was
+    /// redacted, or it had been removed before and was stored again since by a
+    /// delivery that was under way, and this removed the copy. The row keeps
+    /// the first attestation, so the second one goes to the audit row.
+    fn decision(
+        event_id: &str,
+        stored: Option<(String, u64)>,
+        done: &RemovalDone,
+        attestation: serde_json::Value,
+    ) -> Self {
+        use crate::governance_evidence::{
+            EVIDENCE_DECISION_COPY_REMOVED, EVIDENCE_DECISION_REDACTED,
         };
-        let mut reply = removal_did_not_run_reply();
-        reply["deleteError"] = json!(error);
-        Err(reply)
+        DeletionRecord {
+            event_id: event_id.to_string(),
+            stored,
+            tombstoned: done.tombstoned || !done.redacted,
+            delete_error: None,
+            governance: Some(if done.redacted {
+                EVIDENCE_DECISION_REDACTED
+            } else {
+                EVIDENCE_DECISION_COPY_REMOVED
+            }),
+            attestation: (!done.redacted).then_some(attestation),
+            already_removed: false,
+        }
+    }
+
+    /// The record of a plain DELETE, or the `503` reply when it failed: the
+    /// content is still stored, so the report must stay pending.
+    fn plain(
+        event_id: &str,
+        stored: Option<(String, u64)>,
+        tombstoned: bool,
+        delete_error: Option<String>,
+        governance: Option<&'static str>,
+    ) -> std::result::Result<Self, serde_json::Value> {
+        if let Some(error) = delete_error {
+            let mut reply = removal_did_not_run_reply();
+            reply["deleteError"] = json!(error);
+            return Err(reply);
+        }
+        Ok(DeletionRecord {
+            event_id: event_id.to_string(),
+            stored,
+            tombstoned,
+            delete_error: None,
+            governance,
+            attestation: None,
+            already_removed: false,
+        })
     }
 
     /// `removed`: the row actually deleted, or `null` when no row was found or
@@ -1413,6 +1428,28 @@ mod removal_plan_tests {
         );
     }
 
+    /// A copy stored again after a removal is removed too, and the second
+    /// moderator's attestation is kept, as the row holds only the first.
+    #[test]
+    fn removing_a_copy_is_told_apart_from_the_first_removal() {
+        let of = |redacted| {
+            let done = RemovalDone {
+                redacted,
+                tombstoned: redacted,
+                deleted: true,
+            };
+            let d = DeletionRecord::decision("e1", None, &done, json!({ "a": 1 }));
+            assert!(d.tombstoned && !d.already_removed && d.delete_error.is_none());
+            (d.governance.unwrap(), d.attestation)
+        };
+        use crate::governance_evidence as g;
+        assert_eq!(of(true), (g::EVIDENCE_DECISION_REDACTED, None));
+        assert_eq!(
+            of(false),
+            (g::EVIDENCE_DECISION_COPY_REMOVED, Some(json!({ "a": 1 })))
+        );
+    }
+
     /// A "delete" that removed nothing answers a non-success status and says
     /// the report is still pending (it used to answer 200 `success: true` and
     /// close the report).
@@ -1421,10 +1458,11 @@ mod removal_plan_tests {
         assert_eq!(NOTHING_REMOVED_STATUS, 409);
         // A DELETE that failed used to answer 200 and close the report while
         // the content was still served.
-        let mut record = DeletionRecord::already_removed("e1");
-        assert!(record.clone().or_not_run().is_ok());
-        record.delete_error = Some("D1_ERROR: busy".into());
-        let reply = record.or_not_run().unwrap_err();
+        let plain = |error: Option<&str>| {
+            DeletionRecord::plain("e1", None, true, error.map(Into::into), None)
+        };
+        assert!(plain(None).is_ok_and(|r| r.tombstoned && !r.already_removed));
+        let reply = plain(Some("D1_ERROR: busy")).unwrap_err();
         assert_eq!(reply["deleteError"], "D1_ERROR: busy");
         assert!(reply["error"].as_str().unwrap().contains("still pending"));
 

@@ -350,8 +350,7 @@ pub fn AgentsView() -> impl IntoView {
                                     {(tab == "pending" && decidable).then(|| {
                                         let submit_approve = submit_decision.clone();
                                         let submit_reject = submit_decision.clone();
-                                        let submit_promote = submit_decision.clone();
-                                        let submit_demote = submit_decision.clone();
+                                        let submit_adopt = submit_decision.clone();
                                         let submit_delegate = Callback::new(submit_decision);
                                         let needs_why = rationale_required(effective);
 
@@ -370,26 +369,23 @@ pub fn AgentsView() -> impl IntoView {
                                                 />
                                                 <div class="tui-row">
                                                     {match controls {
-                                                        DecisionControls::PromoteDemote { iri } => {
-                                                            let iri_p = iri.clone();
-                                                            let iri_d = iri;
+                                                        DecisionControls::Ontology { .. } => {
+                                                            let adopt = controls.ontology().map(|(_, outcome)| outcome);
+                                                            let label = match &adopt {
+                                                                Some(DecisionOutcome::Demote { .. }) => "▼ Demote",
+                                                                _ => "▶ Promote",
+                                                            };
                                                             view! {
                                                                 <button
                                                                     type="button"
                                                                     class="bbs-btn bbs-btn-primary bbs-btn-sm"
                                                                     disabled=move || submitting.get()
-                                                                    on:click=move |_| submit_promote(DecisionOutcome::Promote {
-                                                                        iri: iri_p.clone(),
-                                                                    })
-                                                                >"▶ Promote"</button>
-                                                                <button
-                                                                    type="button"
-                                                                    class="bbs-btn bbs-btn-danger bbs-btn-sm"
-                                                                    disabled=move || submitting.get()
-                                                                    on:click=move |_| submit_demote(DecisionOutcome::Demote {
-                                                                        iri: iri_d.clone(),
-                                                                    })
-                                                                >"✗ Demote"</button>
+                                                                    on:click=move |_| {
+                                                                        if let Some(outcome) = adopt.clone() {
+                                                                            submit_adopt(outcome)
+                                                                        }
+                                                                    }
+                                                                >{label}</button>
                                                                 <button
                                                                     type="button"
                                                                     class="bbs-btn bbs-btn-sm"

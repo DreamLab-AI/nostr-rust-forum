@@ -1040,6 +1040,11 @@ mod tests {
             promote_after("UPDATE whitelist SET trust_level = 3, trust_level_updated_at = 50"),
             (3, vec![])
         );
+        // The same by a write that did not date it.
+        assert_eq!(
+            promote_after("UPDATE whitelist SET trust_level = 3"),
+            (3, vec![])
+        );
         // An admin confirmed the level it already had.
         assert_eq!(
             promote_after("UPDATE whitelist SET trust_level_updated_at = 50"),
