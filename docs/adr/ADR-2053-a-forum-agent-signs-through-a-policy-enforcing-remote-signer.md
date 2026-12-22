@@ -7,7 +7,7 @@ implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: "d04ae159b7b3077b1f9ecff3ccf71a1cd896970b"
+verified_commit: "9853a462e534aa3440c5f76d4141d34beda4835e"
 owner: jjohare
 review_trigger: a request to sign a kind the default policy leaves out; a request for encryption or decryption with an agent's key; approval switched to automatic on a live forum; a change to NIP-46 or NIP-49; a second agent on one signer
 repo: nostr-rust-forum
@@ -63,6 +63,7 @@ connection secret, and it stops serving when a message is not valid JSON.
 12. **Text a person cannot see is refused**: control characters except line feed and tab always, and invisible, direction
     and private-use characters unless `allow_hidden_characters` is set. Whatever the program prints passes through one
     escaping module, so nothing in a post, tag, name or relay message can draw on the approval screen.
+    Characters are judged by a crate with fixed Unicode data, so the answer does not change with the compiler.
 13. **The operating system user is the boundary, and the program checks it.** It refuses to run as root, or if others can
     write the user's home, the policy, any state file or a directory above them. Links are refused.
 
