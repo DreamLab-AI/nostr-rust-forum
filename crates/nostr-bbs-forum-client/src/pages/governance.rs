@@ -18,6 +18,9 @@ use crate::components::agent_badge::AgentBadge;
 use crate::components::copy_key::{CopyKey, KeyName};
 use crate::relay::RelayConnection;
 use crate::stores::case_projection::use_case_projection_store;
+use crate::stores::kanban_cases::{
+    is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
+};
 use crate::stores::panel_registry::{use_panel_registry, ActionEntry, DecisionView, PanelEntry};
 use crate::stores::receipts::use_receipt_store;
 use crate::stores::signer_admin::SignerAdminCache;
@@ -68,6 +71,14 @@ use wasm_bindgen_futures::spawn_local;
 pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoView {
     let registry = use_panel_registry();
     let state = registry.state;
+
+    // The cards behind kanban requests, for this page's life.
+    let kanban = KanbanCases::new();
+    provide_context(kanban);
+    let relay_for_kanban = StoredValue::new_local(expect_context::<RelayConnection>());
+    on_cleanup(move || {
+        let _ = relay_for_kanban.try_with_value(|relay| kanban.close(relay));
+    });
 
     // An admin who lands on the read-only member route gets a link across to the
     // write surface. Rendering a navigation link is not a write handler, so the
@@ -595,8 +606,12 @@ pub struct ActionCardData {
 
 /// Human-readable title for a request: its `title` tag, else a `title` or
 /// `page` field (an ontology proposal names its page, and its `d` is a digest),
-/// else its `d`-tag.
+/// else its `d`-tag. A kanban request gets a fixed one: its words are shown as
+/// the requester's, apart.
 fn card_title(item: &ActionEntry) -> String {
+    if is_kanban_case(item) {
+        return KANBAN_CASE_TITLE.to_string();
+    }
     nostr_bbs_core::governance::extract_tag(&item.tags, "title")
         .map(str::to_string)
         .or_else(|| {
@@ -606,6 +621,49 @@ fn card_title(item: &ActionEntry) -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| item.d_tag.clone())
+}
+
+/// A kanban request: the card as its board shows it, or why it may not be
+/// approved, then the requester's own words, marked as such.
+fn kanban_body(item: &ActionEntry) -> AnyView {
+    let cases = expect_context::<KanbanCases>();
+    cases.load(&expect_context::<RelayConnection>(), item);
+    let asked = item.clone();
+    let words = item.reasoning.clone().filter(|r| !r.trim().is_empty());
+    view! {
+        <div class="mb-2 space-y-2 text-sm">
+            {move || match cases.card(&asked) {
+                CaseCard::Loading => view! {
+                    <p class="text-gray-500">"Loading the card\u{2026}"</p>
+                }
+                .into_any(),
+                CaseCard::Refused(why) => view! {
+                    <p class="text-amber-400">{why}</p>
+                }
+                .into_any(),
+                CaseCard::Shown(shown) => view! {
+                    <dl class="space-y-1">
+                        <dt class="text-xs uppercase tracking-wide text-gray-500">"Card"</dt>
+                        <dd class="text-white font-medium break-words"><bdi>{shown.title}</bdi></dd>
+                        <dt class="text-xs uppercase tracking-wide text-gray-500">"Description"</dt>
+                        <dd class="text-gray-200 whitespace-pre-wrap break-words max-h-96 overflow-auto">
+                            <bdi>{shown.description}</bdi>
+                        </dd>
+                        <dt class="text-xs uppercase tracking-wide text-gray-500">"Move to column"</dt>
+                        <dd class="text-white break-words"><bdi>{shown.target}</bdi></dd>
+                    </dl>
+                }
+                .into_any(),
+            }}
+            {words.map(|w| view! {
+                <details class="border-l-2 border-gray-600 pl-2 text-xs text-gray-400" open=true>
+                    <summary>{REQUESTER_TEXT_LABEL}</summary>
+                    <p class="whitespace-pre-wrap break-words"><bdi>{w}</bdi></p>
+                </details>
+            })}
+        </div>
+    }
+    .into_any()
 }
 
 fn tier_class(tier: &str) -> &'static str {
@@ -709,10 +767,20 @@ fn card_body_parts(card: &ActionCardData) -> Vec<(CardSection, AnyView)> {
     }
     .into_any();
 
+    let is_kanban = is_kanban_case(item);
+    let header = if is_kanban {
+        view! { {header}{kanban_body(item)} }.into_any()
+    } else {
+        header
+    };
     let mut parts: Vec<(CardSection, AnyView)> = vec![(CardSection::Header, header)];
 
     // The agent's own prose, verbatim. Absent where it wrote none.
-    if let Some(reasoning) = item.reasoning.clone().filter(|r| !r.trim().is_empty()) {
+    if let Some(reasoning) = item
+        .reasoning
+        .clone()
+        .filter(|r| !is_kanban && !r.trim().is_empty())
+    {
         parts.push((
             CardSection::AgentReasoning,
             view! {
@@ -724,7 +792,7 @@ fn card_body_parts(card: &ActionCardData) -> Vec<(CardSection, AnyView)> {
 
     // FR2.1: the proposed change itself, pretty-printed, in full, never
     // truncated. The container scrolls; the text does not shorten.
-    if governance_view::has_proposal(&item.fields) {
+    if !is_kanban && governance_view::has_proposal(&item.fields) {
         let pretty = governance_view::pretty_fields(&item.fields);
         parts.push((
             CardSection::Proposal,
@@ -826,10 +894,12 @@ fn assemble_card(
 }
 
 fn has_context_url(item: &ActionEntry) -> bool {
-    item.context_url
-        .as_deref()
-        .and_then(governance_view::safe_context_url)
-        .is_some()
+    !is_kanban_case(item)
+        && item
+            .context_url
+            .as_deref()
+            .and_then(governance_view::safe_context_url)
+            .is_some()
 }
 
 fn has_agent_reasoning(item: &ActionEntry) -> bool {
@@ -965,7 +1035,17 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     // control block would fail to compile.
     let publish = StoredValue::new_local(Rc::new(publish) as Rc<dyn Fn(DecisionOutcome)>);
 
-    let on_approve = move |_| (publish.get_value())(DecisionOutcome::Approve);
+    // A kanban request is approved only for the card shown.
+    let cases = expect_context::<KanbanCases>();
+    let asked = card.item.clone();
+    let may_approve = Memo::new(move |_| {
+        !is_kanban_case(&asked) || matches!(cases.card(&asked), CaseCard::Shown(_))
+    });
+    let on_approve = move |_| {
+        if may_approve.get_untracked() {
+            (publish.get_value())(DecisionOutcome::Approve)
+        }
+    };
     let on_reject = move |_| (publish.get_value())(DecisionOutcome::Reject);
     // ADR-2013: on an ontology case the signed decision names its subject in
     // its own bytes, so the applier never reads the IRI back off the request.
@@ -1073,7 +1153,7 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                     {(!reject_only).then(|| view! {
                                         <button
                                             class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
-                                            disabled=blocked
+                                            disabled=move || blocked() || !may_approve.get()
                                             on:click=on_approve
                                         >
                                             {move || if pending.get().as_deref() == Some("approve") { "…" } else { "Approve" }}
@@ -1451,5 +1531,27 @@ fn DecisionChainRow(view: DecisionView) -> impl IntoView {
                 </span>
             })}
         </li>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The page needs a browser: hold that a kanban request is shown by its card,
+    /// and approved only when that may be.
+    #[test]
+    fn a_kanban_request_is_approved_only_as_shown() {
+        let page = include_str!("governance.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        for lines in [
+            r"!is_kanban_case(&asked) || matches!(cases.card(&asked), CaseCard::Shown(_))",
+            r"if may_approve.get_untracked() { (publish.get_value())(DecisionOutcome::Approve) }",
+            r"disabled=move || blocked() || !may_approve.get() on:click=on_approve",
+            r".filter(|r| !is_kanban && !r.trim().is_empty())",
+            r"if !is_kanban && governance_view::has_proposal(&item.fields)",
+            r"if is_kanban_case(item) { return KANBAN_CASE_TITLE.to_string(); }",
+        ] {
+            assert!(page.contains(lines), "{lines}");
+        }
     }
 }

@@ -17,8 +17,11 @@ use nostr_bbs_client_core::relay::RelayConnection;
 use nostr_bbs_client_core::stores::case_projection::{
     effective_tier_in, is_calibration_sample_in, use_case_projection_store,
 };
+use nostr_bbs_client_core::stores::kanban_cases::{
+    is_kanban_case, CaseCard, KanbanCases, KANBAN_CASE_TITLE, REQUESTER_TEXT_LABEL,
+};
 use nostr_bbs_client_core::stores::panel_registry::{
-    chain_steps, resolve_panel_for, use_panel_registry,
+    chain_steps, resolve_panel_for, use_panel_registry, ActionEntry,
 };
 use nostr_bbs_client_core::stores::receipts::use_receipt_store;
 use nostr_bbs_client_core::stores::zone_access::use_zone_access;
@@ -44,6 +47,37 @@ fn tier_badge_class(tier: RiskTier) -> &'static str {
     }
 }
 
+/// A kanban request: the card as its board shows it, or why it may not be
+/// approved, then the requester's own words, marked as such.
+fn kanban_body(cases: KanbanCases, act: &ActionEntry) -> AnyView {
+    let asked = act.clone();
+    let words = act.reasoning.clone().filter(|r| !r.trim().is_empty());
+    view! {
+        <div class="tui-stack">
+            {move || match cases.card(&asked) {
+                CaseCard::Loading => view! { <span class="tui-muted">"Loading the card…"</span> }.into_any(),
+                CaseCard::Refused(why) => view! { <span class="bbs-badge bbs-badge-warn">{why}</span> }.into_any(),
+                CaseCard::Shown(shown) => view! {
+                    <div class="tui-stack">
+                        <div><span class="tui-muted">"Card: "</span><strong><bdi>{shown.title}</bdi></strong></div>
+                        <div style="white-space:pre-wrap;overflow-wrap:anywhere">
+                            <span class="tui-muted">"Description: "</span><bdi>{shown.description}</bdi>
+                        </div>
+                        <div><span class="tui-muted">"Move to column: "</span><bdi>{shown.target}</bdi></div>
+                    </div>
+                }.into_any(),
+            }}
+            {words.map(|w| view! {
+                <details open=true>
+                    <summary class="tui-muted">{REQUESTER_TEXT_LABEL}</summary>
+                    <div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:0.82rem"><bdi>{w}</bdi></div>
+                </details>
+            })}
+        </div>
+    }
+    .into_any()
+}
+
 /// Governance Control Plane view (`#/agents`).
 #[component]
 pub fn AgentsView() -> impl IntoView {
@@ -54,6 +88,13 @@ pub fn AgentsView() -> impl IntoView {
     let auth = use_auth();
     let relay = expect_context::<RelayConnection>();
     let toasts = use_toasts();
+
+    // The cards behind kanban requests, for this page's life.
+    let kanban = KanbanCases::new();
+    let relay_for_kanban = StoredValue::new_local(relay.clone());
+    on_cleanup(move || {
+        let _ = relay_for_kanban.try_with_value(|relay| kanban.close(relay));
+    });
 
     let active_tab = RwSignal::new("pending"); // "pending" | "archive" | "panels"
     let show_low_tier = RwSignal::new(false);
@@ -233,7 +274,18 @@ pub fn AgentsView() -> impl IntoView {
                                 let ev_id = ev_id.clone();
                                 let agent_pk = agent_pk.clone();
                                 let relay = relay.clone();
+                                let asked = act.clone();
                                 move |outcome: DecisionOutcome| {
+                                    if matches!(outcome, DecisionOutcome::Approve)
+                                        && is_kanban_case(&asked)
+                                        && !matches!(
+                                            untrack(|| kanban.card(&asked)),
+                                            CaseCard::Shown(_)
+                                        )
+                                    {
+                                        toasts.show("This request cannot be approved as it stands", ToastVariant::Error);
+                                        return;
+                                    }
                                     let why = rationale.get_untracked();
                                     if !rationale_satisfied(effective, &why) {
                                         let rem = rationale_remaining(effective, &why);
@@ -285,13 +337,35 @@ pub fn AgentsView() -> impl IntoView {
                                 }
                             };
 
-                            let ctx_url = act.context_url.as_deref().and_then(safe_context_url);
-                            let pretty = pretty_fields(&act.fields);
-                            let title_str = act
-                                .reasoning
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| act.d_tag.clone());
+                            // A kanban request is shown by its card; its own
+                            // words come after, marked as the requester's.
+                            let is_kanban = is_kanban_case(&act);
+                            if is_kanban {
+                                kanban.load(&relay, &act);
+                            }
+                            let asked = act.clone();
+                            let may_approve = Memo::new(move |_| {
+                                !is_kanban || matches!(kanban.card(&asked), CaseCard::Shown(_))
+                            });
+                            let kanban_view = is_kanban.then(|| kanban_body(kanban, &act));
+                            let ctx_url = act
+                                .context_url
+                                .as_deref()
+                                .filter(|_| !is_kanban)
+                                .and_then(safe_context_url);
+                            let pretty = if is_kanban {
+                                String::new()
+                            } else {
+                                pretty_fields(&act.fields)
+                            };
+                            let title_str = if is_kanban {
+                                KANBAN_CASE_TITLE.to_string()
+                            } else {
+                                act.reasoning
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| act.d_tag.clone())
+                            };
 
                             view! {
                                 <div class="tui-card tui-card-accent tui-stack">
@@ -308,6 +382,7 @@ pub fn AgentsView() -> impl IntoView {
                                         <AuthorChip pubkey=act.agent_pubkey.clone() />
                                     </div>
 
+                                    {kanban_view}
                                     {(!pretty.is_empty()).then(|| view! {
                                         <pre style="margin:0;padding:0.5rem;background:var(--bg-input);border:1px solid var(--border);overflow-x:auto;font-size:0.8rem">
                                             {pretty}
@@ -407,7 +482,7 @@ pub fn AgentsView() -> impl IntoView {
                                                             <button
                                                                 type="button"
                                                                 class="bbs-btn bbs-btn-primary bbs-btn-sm"
-                                                                disabled=move || submitting.get()
+                                                                disabled=move || submitting.get() || !may_approve.get()
                                                                 on:click=move |_| submit_approve(DecisionOutcome::Approve)
                                                             >"▶ Approve"</button>
                                                             <button
@@ -461,5 +536,26 @@ pub fn AgentsView() -> impl IntoView {
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The page needs a browser: hold that a kanban request is shown by its card,
+    /// and approved only when that may be.
+    #[test]
+    fn a_kanban_request_is_approved_only_as_shown() {
+        let page = include_str!("governance.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        for lines in [
+            r"!is_kanban || matches!(kanban.card(&asked), CaseCard::Shown(_))",
+            r"disabled=move || submitting.get() || !may_approve.get()",
+            r"let title_str = if is_kanban { KANBAN_CASE_TITLE.to_string() }",
+            r"let pretty = if is_kanban { String::new() }",
+            r"&& !matches!( untrack(|| kanban.card(&asked)), CaseCard::Shown(_) ) {",
+        ] {
+            assert!(page.contains(lines), "{lines}");
+        }
     }
 }

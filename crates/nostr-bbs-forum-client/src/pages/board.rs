@@ -41,6 +41,7 @@ use crate::components::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use crate::components::member_picker::{member_key_hint_tracked, MemberName, MemberPicker};
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::relay::{ConnectionState, Filter, RelayConnection};
+use crate::stores::kanban_cases::{shown_move, ShownMove};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param, ZoneVisibility};
 
@@ -90,6 +91,8 @@ struct BoardCtx {
     /// Card currently being dragged (HTML5 drag-and-drop). Set on `dragstart`
     /// by the card, consumed on `drop` by the target column.
     dragging: RwSignal<Option<KanbanCard>>,
+    /// Every card version received, for what an approver is shown.
+    versions: RwSignal<Vec<KanbanCard>>,
 }
 
 /// Publish with an ack toast — the RSVP-buttons pattern.
@@ -278,6 +281,27 @@ fn in_page_zone(event: &NostrEvent, zone: &str) -> bool {
     nostr_bbs_core::read_zone_tag(event) == Some(zone)
 }
 
+/// What an approver is shown beside Approve: the card's own text and the column,
+/// or why the request may not be approved.
+fn approver_view(shown: Result<ShownMove, nostr_bbs_core::ApproveRefusal>) -> AnyView {
+    match shown {
+        Ok(shown) => view! {
+            <div class="w-full text-[11px] text-gray-300 border-l-2 border-amber-500/40 pl-2 break-words">
+                <div>"Card: "<bdi class="text-white">{shown.title}</bdi></div>
+                <div class="whitespace-pre-wrap max-h-48 overflow-auto">
+                    "Description: "<bdi>{shown.description}</bdi>
+                </div>
+                <div>"Move to column: "<bdi>{shown.target}</bdi></div>
+            </div>
+        }
+        .into_any(),
+        Err(refusal) => view! {
+            <div class="w-full text-[11px] text-amber-400">{refusal.message()}</div>
+        }
+        .into_any(),
+    }
+}
+
 /// The cards `board` shows, from every card version received.
 fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCard> {
     let mut cards = fold_board_cards(board, versions);
@@ -339,6 +363,7 @@ pub fn BoardPage() -> impl IntoView {
         approval_requests: RwSignal::new(HashMap::new()),
         decisions: RwSignal::new(HashMap::new()),
         dragging: RwSignal::new(None),
+        versions: card_versions,
     };
     provide_context(ctx);
     let toasts = use_toasts();
@@ -711,6 +736,7 @@ pub fn BoardPage() -> impl IntoView {
                                                             view! {
                                                                 <CardView
                                                                     card=card
+                                                                    board=board.clone()
                                                                     columns=board.columns.clone()
                                                                     approval_columns=board.approval_columns.clone()
                                                                     pending_state=pending_state
@@ -799,6 +825,7 @@ fn assignee_summary(assignees: &[String]) -> String {
 #[component]
 fn CardView(
     card: KanbanCard,
+    board: KanbanBoard,
     columns: Vec<BoardColumn>,
     approval_columns: Vec<String>,
     pending_state: Option<PendingState>,
@@ -889,6 +916,18 @@ fn CardView(
 
     // Admin decision on the pending request. `reasoning` is the admin's
     // rationale, sent when the relay will require one (see `needs_rationale`).
+    //
+    // What an approver is shown, and may sign for: the card the request names,
+    // as this board shows it.
+    let to_approve = StoredValue::new({
+        let board = board.clone();
+        move |request_id: &str| {
+            ctx.approval_requests.with(|all| {
+                let request = all.get(request_id)?;
+                Some(ctx.versions.with(|v| shown_move(&board, v, request)))
+            })
+        }
+    });
     let decide = {
         let relay = relay.clone();
         move |request_id: String, approve: bool, reasoning: Option<String>| {
@@ -904,6 +943,13 @@ fn CardView(
             if nostr_bbs_core::kanban_request_predates_namespace(&request) {
                 toasts.show(OUTDATED_REQUEST_NOTICE, ToastVariant::Error);
                 return;
+            }
+            if approve {
+                let shown = untrack(|| to_approve.with_value(|f| f(&request_id)));
+                if let Some(Err(refusal)) = shown {
+                    toasts.show(refusal.message(), ToastVariant::Error);
+                    return;
+                }
             }
             let Some(signer) = auth.get_signer() else {
                 toasts.show("Not authenticated", ToastVariant::Error);
@@ -1215,6 +1261,10 @@ fn CardView(
                                         <span class="text-[11px] text-amber-400">
                                             {format!("Awaiting approval \u{2192} {target}")}
                                         </span>
+                                        {is_admin.then(|| {
+                                            let req = req.clone();
+                                            move || to_approve.with_value(|f| f(&req)).map(approver_view)
+                                        })}
                                         <Show when=move || is_admin && needs_rationale.get()>
                                             <textarea
                                                 class="w-full text-[11px] bg-gray-900 border border-gray-600 rounded px-2 py-1 text-gray-100"
@@ -1832,5 +1882,20 @@ mod tests {
         assert!(!signs_as_admin(true, Some("ab12"), "device-key"));
         assert!(!signs_as_admin(false, Some("ab12"), "ab12"));
         assert!(!signs_as_admin(true, None, "ab12"));
+    }
+
+    /// The page needs a browser: hold that a kanban request is shown by its card,
+    /// and approved only when that may be.
+    #[test]
+    fn a_kanban_request_is_approved_only_as_shown() {
+        let page = include_str!("board.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        for lines in [
+            r"if approve { let shown = untrack(|| to_approve.with_value(|f| f(&request_id))); if let Some(Err(refusal)) = shown { toasts.show(refusal.message(), ToastVariant::Error); return; } }",
+            r"to_approve.with_value(|f| f(&req)).map(approver_view)",
+        ] {
+            assert!(page.contains(lines), "{lines}");
+        }
     }
 }
