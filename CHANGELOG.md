@@ -21,8 +21,26 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
   - Videos and EPUB files are refused, with the reason, in end-to-end encrypted zones: an attachment is stored as it
     is, readable by whoever runs the server. Pictures are still accepted there, now with a note that says so.
-  - An upload cancelled or cut off after its last byte removes the file the server may have stored, so it does not
-    use up the member's storage. Text can no longer be lost by typing while a file uploads.
+    The pod worker enforces this for videos and EPUB files (415 `encryption_required`), so a hand-made upload is refused
+    too. **Give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on.
+  - An upload that does not complete does not use up the member's storage. The worker owns this: an EPUB is recorded as
+    pending and swept after an hour unless it was stored, as videos already were. The client also asks for the file's
+    removal, more than once, because it may still be landing.
+  - Deleting an EPUB twice at the same moment returns its bytes once.
+  - An upload is posted only to the topic or section it was started in. Opening another one cancels it and says so.
+  - Text can no longer be lost by typing while a file uploads. A file that changes during the upload is reported as such,
+    not as an expired sign-in, and pasting or dropping several files into a direct message says why none was taken.
+
+- **The pod worker refuses a public upload that does not say what it is for**, `nostr-bbs-pod-worker`,
+  `nostr-bbs-client-core`. With zones configured, a write to `media/public/` needs `?for=profile`, `?for=dm` or
+  `?for=zone:<public zone>` in the signed URL (else 400 `public_purpose_required`), so a client that sends pictures from
+  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. **Deploy the
+  website before the pod worker**; until they reload, members on an older client cannot change their profile picture or
+  attach pictures to direct messages, or to anything in the BBS. Other tools that write there must add the parameter.
+
+- **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
+  `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of
+  the first, depending on their order: its pictures went to the wrong zone's folder. The longest matching id now wins.
 
 - **Reactions load without one database query each**, `nostr-bbs-relay-worker`. No schema change, no new index, no
   change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
