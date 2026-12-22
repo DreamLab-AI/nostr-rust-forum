@@ -1797,16 +1797,17 @@ async fn fetch_inner(
     // For `.acl` sidecars we coerce write-class methods up to acl:Control so
     // a principal with mere acl:Write cannot escalate by overwriting the
     // sidecar (audit C3). Non-acl resources retain the standard mapping.
+    // The ACL that decides is the protected resource's (`access_target`).
+    let (access_path, required_mode) = acl::access_target(&resource_path, method_str(&method));
     let (acl_doc, has_access) = if zone_path.is_some() {
         // Already decided by the zone gate above; no ACL document applies.
         (None, true)
     } else {
-        let required_mode = coerce_required_mode_for_acl(&resource_path, method_str(&method));
-        let acl_doc = find_effective_acl(&bucket, &kv, &owner_pubkey, &resource_path).await;
+        let acl_doc = find_effective_acl(&bucket, &kv, &owner_pubkey, &access_path).await;
         let has_access = evaluate_access(
             acl_doc.as_ref(),
             agent_uri.as_deref(),
-            &resource_path,
+            &access_path,
             required_mode,
         );
         (acl_doc, has_access)
@@ -1823,6 +1824,28 @@ async fn fetch_inner(
                 nip98_reason.as_deref(),
             )
         };
+    }
+
+    // Pictures from a zone's board never go to the world-readable container.
+    if matches!(method, Method::Put | Method::Post | Method::Patch) {
+        let purpose = url
+            .query_pairs()
+            .find(|(k, _)| k == nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM)
+            .map(|(_, v)| v.into_owned());
+        let zone_config = env.var("ZONE_CONFIG").ok().map(|v| v.to_string());
+        if !zone_media::public_write_allowed(
+            &resource_path,
+            zone_config.as_deref(),
+            purpose.as_deref(),
+        ) {
+            return json_error_with_reason(
+                &env,
+                "This would make the file public. Reload the forum and try again; other clients \
+                 must say what a public file is for (?for=profile, dm or zone:<public zone>)",
+                400,
+                Some("public_purpose_required"),
+            );
+        }
     }
 
     // Authorised to change the pod: record that its key is known to this
@@ -1860,7 +1883,7 @@ async fn fetch_inner(
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 add_cache_control(resp.headers(), &resource_path);
                 return Ok(resp);
@@ -1897,7 +1920,7 @@ async fn fetch_inner(
                         resp.headers(),
                         acl_doc.as_ref(),
                         agent_uri.as_deref(),
-                        &resource_path,
+                        &access_path,
                     );
                     add_cache_control(resp.headers(), &resource_path);
                     return Ok(resp);
@@ -1943,7 +1966,7 @@ async fn fetch_inner(
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 add_cache_control(resp.headers(), &resource_path);
                 return Ok(resp);
@@ -2012,7 +2035,7 @@ async fn fetch_inner(
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 return Ok(resp);
             }
@@ -2028,7 +2051,7 @@ async fn fetch_inner(
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 add_cache_control(resp.headers(), &resource_path);
                 return Ok(resp);
@@ -2096,7 +2119,7 @@ async fn fetch_inner(
                             resp.headers(),
                             acl_doc.as_ref(),
                             agent_uri.as_deref(),
-                            &resource_path,
+                            &access_path,
                         );
                         add_cache_control(resp.headers(), &resource_path);
                         return Ok(resp);
@@ -2176,7 +2199,7 @@ async fn fetch_inner(
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             add_cache_control(resp.headers(), &resource_path);
             Ok(resp)
@@ -2316,7 +2339,7 @@ async fn fetch_inner(
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
@@ -2353,7 +2376,7 @@ async fn fetch_inner(
                 let agent_has_write = evaluate_access(
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                     AccessMode::Write,
                 );
                 // Existence pre-check for Append-only agents. This is defence
@@ -2425,7 +2448,7 @@ async fn fetch_inner(
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 return Ok(resp);
             }
@@ -2570,7 +2593,7 @@ async fn fetch_inner(
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
@@ -2690,36 +2713,39 @@ async fn fetch_inner(
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
 
         Method::Delete => {
-            // A zone video with an expiry row: delete the object, then the
-            // refund batch (bytes from the row, returned once whoever runs it).
+            // A zone video, EPUB or encrypted file: delete the object, then the
+            // refund batch
+            // (bytes from the row, returned once whoever runs it).
             if let Some(zone_media::ZoneMediaPath::Object { name, .. }) = &zone_path {
-                if media_types::has_expiry(name) {
-                    let row = match expiry::row_for_key(&quota_db, &r2_key).await {
+                if media_types::has_row(name) {
+                    let mut row = expiry::row_for_key(&quota_db, &r2_key).await;
+                    if matches!(row, Ok(None)) && !media_types::has_expiry(name) {
+                        // An EPUB from before EPUBs had rows.
+                        row = claim_unrecorded(&bucket, &quota_db, &owner_pubkey, &r2_key).await;
+                        if matches!(row, Ok(None)) {
+                            return json_error(&env, "Not found", 404);
+                        }
+                    }
+                    let row = match row {
                         Ok(row) => row,
                         Err(_) => {
                             // Without the row we cannot tell which refund
                             // applies; refunding by size could double-count
                             // against a later sweep.
-                            let mut resp = json_error_with_reason(
-                                &env,
-                                "storage temporarily unavailable, retry shortly",
-                                503,
-                                Some("quota_store_unavailable"),
-                            )?;
-                            resp.headers_mut().set("Retry-After", "2").ok();
-                            return Ok(resp);
+                            return storage_busy(&env);
                         }
                     };
                     if let Some(row) = row {
                         bucket.delete(&r2_key).await?;
-                        // On failure the row stays and the sweep refunds at
-                        // expiry; the object is already gone.
+                        // On failure the row stays; the object is already
+                        // gone. The sweep refunds an expiring one, the next
+                        // DELETE one that is kept.
                         expiry::refund_and_forget(&quota_db, &row.owner, row.bytes, &r2_key)
                             .await
                             .ok();
@@ -2779,7 +2805,7 @@ async fn fetch_inner(
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
@@ -2802,20 +2828,58 @@ fn zone_only_error(env: &Env) -> Result<Response> {
     )
 }
 
+/// 503 `quota_store_unavailable`, to be tried again shortly.
+fn storage_busy(env: &Env) -> Result<Response> {
+    let mut resp = json_error_with_reason(
+        env,
+        "storage temporarily unavailable, retry shortly",
+        503,
+        Some("quota_store_unavailable"),
+    )?;
+    resp.headers_mut().set("Retry-After", "2").ok();
+    Ok(resp)
+}
+
 /// 412 `exists`: video and EPUB objects are create-only.
 fn exists_error(env: &Env) -> Result<Response> {
     json_error_with_reason(env, "Object already exists", 412, Some("exists"))
 }
 
+/// Give a stored object that has no `media_expiry` row one, so that however
+/// many DELETEs run together they share a single refund. `None`: there is no
+/// such object. A claim that is never followed up is due at once, and the
+/// sweep finishes the delete.
+async fn claim_unrecorded(
+    bucket: &Bucket,
+    db: &D1Database,
+    owner: &str,
+    r2_key: &str,
+) -> Result<Option<expiry::ExpiryRow>> {
+    let Some(object) = bucket.head(r2_key).await? else {
+        return Ok(None);
+    };
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    let claimed = expiry::record_upload(db, r2_key, owner, object.size(), now).await?;
+    // Another DELETE may have finished between the head and the claim. It
+    // removes the object before its row, so the object is then gone, and
+    // refunded.
+    if claimed == expiry::RecordOutcome::Recorded && bucket.head(r2_key).await?.is_none() {
+        expiry::forget(db, r2_key).await?;
+        return Ok(None);
+    }
+    expiry::row_for_key(db, r2_key).await
+}
+
 /// Store an accepted video, EPUB or encrypted file (see
 /// `media_types::check_zone_upload`).
 ///
-/// One that expires: reserve quota, write the `media_expiry` row, then the
-/// create-only R2 put, so an object never exists without its row; any later
-/// failure runs the refund batch. One that is kept: reserve quota, then the
-/// create-only put. After an expiring put the row is re-read; if a racing
-/// DELETE took it, the object is removed again (409 `upload_cancelled`). A put error refunds only when a
-/// head shows the object absent.
+/// Reserve quota, write the `media_expiry` row, then the create-only R2 put,
+/// so an object never exists without its row; any later failure runs the
+/// refund batch. The row of a file that is kept is due within the hour until the put is
+/// confirmed, so one that never completes is swept. After the put the row is
+/// looked at again; if a racing DELETE took it, the object is removed again
+/// (409 `upload_cancelled`). A put error refunds only when a head shows the
+/// object absent.
 #[allow(clippy::too_many_arguments)]
 async fn put_zone_attachment(
     env: &Env,
@@ -2835,30 +2899,21 @@ async fn put_zone_attachment(
         return reserve_error(env, &e.to_string());
     }
 
-    let expiring = match upload.expires_at() {
-        Some(expires_at) => {
-            match expiry::record_upload(quota_db, r2_key, owner_pubkey, data_len, expires_at).await
-            {
-                Ok(expiry::RecordOutcome::Recorded) => true,
-                Ok(expiry::RecordOutcome::Exists) => {
-                    refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
-                    return exists_error(env);
-                }
-                Err(_) => {
-                    refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
-                    let mut resp = json_error_with_reason(
-                        env,
-                        "storage temporarily unavailable, retry shortly",
-                        503,
-                        Some("quota_store_unavailable"),
-                    )?;
-                    resp.headers_mut().set("Retry-After", "2").ok();
-                    return Ok(resp);
-                }
-            }
+    let kept = upload.expires_at().is_none();
+    let expires_at = upload
+        .expires_at()
+        .unwrap_or_else(|| (js_sys::Date::now() / 1000.0) as u64 + expiry::PENDING_SECS);
+    match expiry::record_upload(quota_db, r2_key, owner_pubkey, data_len, expires_at).await {
+        Ok(expiry::RecordOutcome::Recorded) => {}
+        Ok(expiry::RecordOutcome::Exists) => {
+            refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
+            return exists_error(env);
         }
-        None => false,
-    };
+        Err(_) => {
+            refund_reservation(quota_db, owner_pubkey, data_len, limit).await;
+            return storage_busy(env);
+        }
+    }
     // The canonical type (parameters dropped): what the gate matched.
     let stored_type = content_type
         .split(';')
@@ -2885,11 +2940,8 @@ async fn put_zone_attachment(
     } else {
         false
     };
-    match expiry::settle_after_put(put_result, expiring, absent) {
+    match expiry::settle_after_put(put_result, absent) {
         expiry::Settle::Keep => {}
-        expiry::Settle::RefundReservation => {
-            refund_reservation(quota_db, owner_pubkey, data_len, limit).await
-        }
         expiry::Settle::RefundAndForget => {
             expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
                 .await
@@ -2905,9 +2957,23 @@ async fn put_zone_attachment(
     // A DELETE (or sweep) that ran while the put was in flight removed the
     // row and refunded the bytes, then found no object to delete. The object
     // we just wrote would be unbilled and never swept: remove it. The refund
-    // already happened, so there is none here. If D1 cannot say, the row is
-    // taken to be there (the usual case) and the sweep stays the backstop.
-    if expiring && expiry::row_state(quota_db, r2_key).await == expiry::RowState::Gone {
+    // already happened, so there is none here. If D1 cannot say, an expiring row
+    // is taken to be there (the usual case) and the sweep stays the backstop;
+    // a kept file may still be pending, so it is removed and not reported stored.
+    let state = if kept {
+        expiry::confirm_upload(quota_db, r2_key).await
+    } else {
+        expiry::row_state(quota_db, r2_key).await
+    };
+    if kept && state == expiry::RowState::Unknown {
+        if bucket.delete(r2_key).await.is_ok() {
+            expiry::refund_and_forget(quota_db, owner_pubkey, data_len, r2_key)
+                .await
+                .ok();
+        }
+        return storage_busy(env);
+    }
+    if state == expiry::RowState::Gone {
         if bucket.delete(r2_key).await.is_err() {
             console_error!("{{\"media_upload\":{{\"error\":\"orphan delete failed\"}}}}");
         }

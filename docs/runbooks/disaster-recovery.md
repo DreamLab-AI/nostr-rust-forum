@@ -76,9 +76,9 @@ reject the duplicates. Rules:
   (`DROP TRIGGER`) first, import, then recreate them from the export. This is the
   drop-only rule: the only permitted mid-restore schema change is dropping triggers;
   never delete or edit `event_tags` rows by hand.
-- `reset-db` deletes `events` and `whitelist`, and `event_tags` via
-  `trg_event_tags_ad`, but leaves `channel_zones`, `profiles` and `broker_*` orphaned.
-  It is not a restore tool; do not use it as the first step of one.
+- `reset-db` deletes `events`, `whitelist` and the tombstones (`deleted_events`, `deleted_addresses`), and `event_tags`
+  via `trg_event_tags_ad`. It leaves `channel_zones`, `profiles` and the governance tables, and the relay's cron later
+  restores decision envelopes from their decision rows. It is not a restore tool; do not use it as the first step of one.
 - After any restore compare `event_tags` against the source (4,527 at rehearsal) and
   the trigger count (3). A doubled `event_tags` is the signature of this hazard.
 

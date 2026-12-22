@@ -994,6 +994,7 @@ pub(crate) mod test_support {
             BROKER_DECISIONS_CREATE_SQL,
             GOVERNANCE_RECEIPTS_CREATE_SQL,
             "ALTER TABLE broker_cases ADD COLUMN effective_tier TEXT",
+            "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
             // Read by the "taken effect" predicate (spent kanban approvals).
             crate::relay_do::KANBAN_MOVE_APPROVALS_CREATE_SQL,
         ] {

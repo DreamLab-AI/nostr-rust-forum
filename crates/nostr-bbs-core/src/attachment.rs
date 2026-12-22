@@ -414,6 +414,23 @@ pub fn name_sealed_links(text: &str) -> String {
     out
 }
 
+/// The query parameter that says what a write to `media/public/` is for
+/// (`…/media/public/a.jpg?for=profile`). The URL is what NIP-98 signs, so the
+/// author vouches for it. A pod worker with zones configured refuses the write
+/// without one: `media/public/` is world-readable, and a picture from a zone's
+/// board belongs in `media/zones/<zone>/`.
+pub const PUBLIC_MEDIA_PARAM: &str = "for";
+
+/// [`PUBLIC_MEDIA_PARAM`] value: a profile picture.
+pub const PUBLIC_FOR_PROFILE: &str = "profile";
+
+/// [`PUBLIC_MEDIA_PARAM`] value: a picture in a direct message.
+pub const PUBLIC_FOR_DM: &str = "dm";
+
+/// [`PUBLIC_MEDIA_PARAM`] value prefix: a board in the zone whose id follows
+/// (`zone:lobby`). Accepted for zones with `visibility = "public"` only.
+pub const PUBLIC_FOR_ZONE_PREFIX: &str = "zone:";
+
 #[cfg(test)]
 mod tests {
     use super::*;

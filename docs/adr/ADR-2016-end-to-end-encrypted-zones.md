@@ -8,7 +8,7 @@ activation_status: live
 supersedes: []
 superseded_by: []
 verified_commit: a7e89dd
-verified_paths: [crates/nostr-bbs-forum-client/src/zone_crypto/mod.rs, crates/nostr-bbs-relay-worker/src/zone_config.rs, crates/nostr-bbs-forum-client/src/stores/zones.rs]
+verified_paths: [crates/nostr-bbs-client-core/src/zone_crypto/mod.rs, crates/nostr-bbs-relay-worker/src/zone_config.rs, crates/nostr-bbs-client-core/src/stores/zones.rs]
 owner: jjohare
 review_trigger: the first member removal that needs a rotation; an operator setting agent_keys = true; NIP-EE / MLS reaching a stable Nostr mapping
 repo: nostr-rust-forum
@@ -16,6 +16,11 @@ domain: BASELINE-architecture.md
 ---
 
 # ADR-2016 — A zone can be end-to-end encrypted with per-epoch zone keys granted by gift wrap, behind a deployment gate
+
+> **Note 2026-12-21.** Two statements below need correcting. The retro BBS client does hold zone keys: since ADR-2036 it reads
+> and posts in encrypted zones through the shared `ZoneKeyStore`, so it shows no placeholder for want of keys. And the
+> relay's ciphertext rule applies only to a channel bound to a zone; a plaintext post in an unbound channel is accepted as in
+> any unscoped channel.
 
 ## External review qualification — 2026-11-02
 
@@ -267,6 +272,12 @@ the issuer's invitation and its redeemer. A relay roster entry alone remains
 insufficient. Receipt checks fail closed and do not modify the device's
 approval list. Accepted deliveries enter the existing grant ledger. See
 [member access](../forum-access.md) for operation and recovery.
+
+## Path re-check, 2026-12-21
+
+ADR-2036 moved part of the forum client into `nostr-bbs-client-core` on 2026-11-26. `verified_paths` named files that
+no longer exist; it now names the same files at their new place. Read the older paths in the text the same way
+(`crates/nostr-bbs-forum-client/src/` is now `crates/nostr-bbs-client-core/src/`). Only that the files exist was checked.
 
 ### 2026-12-22 — Attachments
 

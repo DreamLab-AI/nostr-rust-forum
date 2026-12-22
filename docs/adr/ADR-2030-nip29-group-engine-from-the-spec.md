@@ -3,17 +3,21 @@ id: ADR-2030
 title: Serve NIP-29 groups from a relay-signed engine written from the spec in an AGPL crate, with zone cohorts as the one membership authority
 date: 2026-10-30
 decision_status: proposed
-implementation_status: none
+implementation_status: partial
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: 0065dd9fb0e98ccacfd29e344a3d00bb80b58a69
+verified_commit: "6ca6ce7b (status header re-check of 2026-12-21, read from source)"
 owner: jjohare
 review_trigger: Any commit that adds a nostr-bbs-groups crate or a NIP-29 write or read gate to the relay; a request to project an encrypted zone into a group; NIP-29 changing 39000-39003 or the visibility flags; a decision to publish the engine under a permissive licence; any code ported from obelisk-relay
 repo: nostr-rust-forum
 ---
 
 # ADR-2030 — Serve NIP-29 groups from a relay-signed engine written from the spec in an AGPL crate, with zone cohorts as the one membership authority
+
+> **Note 2026-12-21.** Decision 11 orders activation after ADR-2162, a record of the agent runtime. That runtime is retired and nothing in this
+> repository names a successor, so that step cannot be met as written. The order must be decided again before this record is
+> accepted. See also "Status re-check" at the end.
 
 ## Context
 
@@ -79,3 +83,9 @@ None: no implementation. Present-state claims were checked against the working t
 - Access tab: `nostr-bbs-forum-client/src/admin/section_requests.rs:68,88,337,383`.
 - Licences: `nostr-bbs-core/Cargo.toml:6`, `Cargo.toml:64`, `deny.toml`, `.github/workflows/ci.yml:235-257`.
 Adoption requires: a relay integration test that a non-member's kind 9 to a `closed` group is rejected (E1); a unit test that a client-submitted 39000 is refused and a `d`-tagged one from the relay key is served; a unit test that the fold follows admission order; for a zone-backed group, one test per event (9000 with and without `cohort`, 9001, 9005, 9009, 9021, 9022) showing it is refused or routed and never applied directly, and a test that a lagging projection denies access and that the home stops signing 39002 and records `proj` otherwise (the failing-projection test of ADR-2031 decision 10, with signer and network healthy); a unit test that every engine-signed 3900x carries a `rev` that increases on each state change; a test that a bridge key with a read grant reads a `private` group's kind 9 but cannot write and is absent from 39002, and that revoking the grant stops reads and ends any open read subscription within D; a test that `private` group kind 9 and 39002 are not served to a non-member; the `cargo tree` step failing on a deliberately added AGPL dependency; CI failing on a source file with no `own` or `derived` header; a NIP-11 test that `29` is absent until every applicable gate test passes and `source_url`, `licence` and `commit` are present after, and a client test that the footer link resolves to the deployed commit.
+
+## Status re-check, 2026-12-21
+
+`implementation_status` moves from `none` to `partial`: the first item of decision 8 is built. The relay does not
+advertise NIP-29 (`nip11.rs`, `SUPPORTED_NIPS`, test `nip_29_is_not_advertised`), so the first sentence of the Context is
+no longer true. The engine crate does not exist, and the record stays `proposed` and `inactive`.

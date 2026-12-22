@@ -12,10 +12,14 @@ owner: jjohare
 review_trigger: Phase 3 of the sealed-search design (a cohort check that lets the search worker serve unencrypted private zones to members); the first deployment that sets SEARCH_PUBLISHERS and runs the nightly update; a change to the manifest format or the per-epoch search key derivation; a proposal to give the search worker any key or plaintext of an encrypted zone
 repo: nostr-rust-forum
 evidence_class: source
-acceptance_boundary: Source on main shows the public search endpoints closed to admins, the per-zone mode and its validation, the sealed index objects served from the pod worker, the manifest verification and key derivation in the client, and a search worker that has no network code. It does not establish that any deployment has set SEARCH_PUBLISHERS, built or published an index, run the nightly update or purged the old server index, and no test was run for this record. activation_status is staged on that basis. implementation_status is partial because server mode for unencrypted private zones has no cohort check yet, so it answers admins only. Decision status stays proposed until the owner ratifies a decision recorded after the fact.
+acceptance_boundary: Source on main shows the public search endpoints closed to admins, the per-zone mode and its validation, the sealed index objects served from the pod worker, the manifest verification and key derivation in the client, and a search worker that has no network code. It does not establish that any deployment has set SEARCH_PUBLISHERS, built or published an index, run the nightly update or purged the old server index, and no test was run for this record. activation_status is staged on that basis. implementation_status is partial because server mode for unencrypted private zones has no cohort check yet, so it answers admins only. The owner accepted the decision on 2026-12-20.
 ---
 
 # ADR-2047 — Sealed per-zone search on the member's device replaces server search on encrypted zones
+
+> **Note 2026-12-21.** The stale rerank configuration named under Consequences is removed from the search worker's
+> `wrangler.toml`. The admin rule is now one table (`Route::admin_only` in `search-worker/src/lib.rs`), under test: every
+> route but the status one needs a NIP-98 admin.
 
 **Recorded after the fact on 20 December 2026.** The work below landed on main between 24 and 27 November 2026
 without a decision record; this record states what was built so that the owner can ratify, amend or reverse it.

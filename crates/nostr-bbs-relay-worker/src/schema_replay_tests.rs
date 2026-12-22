@@ -40,6 +40,9 @@ use nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL;
 mod check;
 use check::Migration;
 
+mod mixed_case_pubkeys;
+mod restore_drill;
+
 /// How `ensure_schema` treats the outcome of a statement.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
@@ -245,6 +248,14 @@ fn all_on() -> SchemaFlags {
 
 fn fresh() -> Connection {
     Connection::open_in_memory().expect("in-memory sqlite")
+}
+
+/// A database as a deployment has it: every migration file, then a boot.
+fn deployed() -> Connection {
+    let db = fresh();
+    apply_all(&db, &migrations());
+    ensure(&db, all_on());
+    db
 }
 
 /// Files that cannot run until another, later-numbered file has: `(file, needs, why)`. This is a

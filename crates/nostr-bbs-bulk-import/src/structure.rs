@@ -118,7 +118,7 @@ fn is_slug(s: &str) -> bool {
 /// The zone the forum client routes a kind-40 `section` to, given the
 /// deployment's zones in config order: a mirror of `section_to_zone` in
 /// `crates/nostr-bbs-forum-client/src/stores/zones.rs` (case-insensitive
-/// exact id, else the FIRST zone whose `<id>-` prefixes the section, else
+/// exact id, else the LONGEST zone id whose `<id>-` prefixes the section, else
 /// the first zone as a catch-all).
 pub fn section_to_zone<'a>(section: &str, zone_ids: &[&'a str]) -> Option<&'a str> {
     let sec = section.to_lowercase();
@@ -127,7 +127,8 @@ pub fn section_to_zone<'a>(section: &str, zone_ids: &[&'a str]) -> Option<&'a st
     }
     if let Some(z) = zone_ids
         .iter()
-        .find(|z| sec.starts_with(&format!("{}-", z.to_lowercase())))
+        .filter(|z| sec.starts_with(&format!("{}-", z.to_lowercase())))
+        .max_by_key(|z| z.len())
     {
         return Some(z);
     }
@@ -343,7 +344,10 @@ mod tests {
         assert!(!section_routes_to("zone2-", "zone2"));
         assert!(!section_routes_to("zone22-rants", "zone2"));
         assert!(!section_routes_to("minimoonoir-rants", "zone2"));
-        assert_eq!(section_to_zone("a-b-c", &["a", "a-b"]), Some("a"));
+        // Nested ids: the longest that matches, in either order.
+        assert_eq!(section_to_zone("a-b-c", &["a", "a-b"]), Some("a-b"));
+        assert_eq!(section_to_zone("a-b-c", &["a-b", "a"]), Some("a-b"));
+        assert_eq!(section_to_zone("a-c", &["a-b", "a"]), Some("a"));
         assert_eq!(
             section_to_zone("Zone2-X", &["zone1", "zone2"]),
             Some("zone2")

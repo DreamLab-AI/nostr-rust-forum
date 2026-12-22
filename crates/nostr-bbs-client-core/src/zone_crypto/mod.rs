@@ -92,6 +92,7 @@ pub mod rotation;
 pub mod rotation_run;
 pub mod store;
 pub mod tickets;
+pub mod unbound_tickets;
 pub mod wrap_queue;
 
 use nostr_bbs_core::signer::Signer;

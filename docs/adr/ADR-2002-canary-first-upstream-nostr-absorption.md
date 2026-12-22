@@ -63,3 +63,8 @@ The canary remains separate from the linked hand-rolled crypto. CI declares nati
 **Acceptance condition:** Record target, toolchain, features, dependency lock and executed known-answer receipts before Shape A. Separate compile success from runtime success and document each module replacement with rollback and consumer parity.
 
 Dependencies: CP-01 release identity and the relevant identity, governance and recovery journeys. Reopen when the governed source, dependency, deployment profile or consumer contract changes. See the [estate forum review](../../../VisionFlow/docs/estate-review/forum-decisions.md) and [current source/test receipt](../../../VisionFlow/docs/estate-review/evidence/forum-closeout-snapshot.json).
+
+## Re-check, 2026-12-21
+
+`crates/nostr-bbs-core/src/nip04.rs` and `nip44.rs` no longer hold hand-written cryptography: both are adapters over the
+upstream `nostr` crate. Read any statement above that they still do as history. No header field changes.

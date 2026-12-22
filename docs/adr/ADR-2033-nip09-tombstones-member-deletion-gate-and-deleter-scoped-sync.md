@@ -8,7 +8,7 @@ activation_status: staged
 supersedes: []
 superseded_by: []
 verified_commit: 3c48e26
-verified_paths: [crates/nostr-bbs-relay-worker/src/lib.rs, crates/nostr-bbs-relay-worker/src/relay_do/nip_handlers.rs, crates/nostr-bbs-relay-worker/src/moderation.rs, crates/nostr-bbs-relay-worker/src/admin_events.rs, crates/nostr-bbs-relay-worker/src/user_admin.rs, crates/nostr-bbs-forum-client/src/stores/deletion_sync.rs, crates/nostr-bbs-forum-client/src/stores/tombstones.rs]
+verified_paths: [crates/nostr-bbs-relay-worker/src/lib.rs, crates/nostr-bbs-relay-worker/src/relay_do/nip_handlers.rs, crates/nostr-bbs-relay-worker/src/moderation.rs, crates/nostr-bbs-relay-worker/src/admin_events.rs, crates/nostr-bbs-relay-worker/src/user_admin.rs, crates/nostr-bbs-client-core/src/stores/deletion_sync.rs, crates/nostr-bbs-client-core/src/stores/tombstones.rs]
 owner: jjohare
 review_trigger: the first moderator removal of a migrated post observed on a live deployment; an admin un-tombstone route or a record of original authors of migrated posts (sealed_authors) being built; any change to MAX_TIMESTAMP_DRIFT or to the relay's kind-5 handling; the first browser or live-relay run of the incremental sync
 repo: nostr-rust-forum
@@ -129,3 +129,9 @@ evidence here. Output is trimmed to the lines cited.
 - Client: `grep -n "pub const MAX_PAGES\|DELETION_SINCE_MARGIN_SECS: u64\|nostrbbs_deletion_sync_v3" crates/nostr-bbs-forum-client/src/stores/deletion_sync.rs` returned `:119`, `:123`, `:158`, `:159`; `grep -n "pub fn honoured" crates/nostr-bbs-forum-client/src/stores/tombstones.rs` returned `:114`; `grep -rn "fn fold_deletions" crates | wc -l` returned `0` and `grep -n "pub fn fold_deletion" crates/nostr-bbs-forum-client/src/stores/tombstones.rs` returned `:164`, so the name ADR-2017 and two relay comments (`admin_events.rs:18`, `nip_handlers.rs:2942`) cite is gone.
 - CI: `sed -n 113,114p .github/workflows/ci.yml` shows the step `cargo test --workspace --all-targets --all-features`, which covers both crates; `gh run list -R DreamLab-AI/nostr-rust-forum --commit 3c48e2656d7cabefa894a59b827f5f0d3a8b32b7 --json name,conclusion,databaseId` returned one run, "CI", id 45056144222, conclusion `success`. That the run executed those tests, rather than skipping a job, was not inspected beyond its conclusion.
 - Index: `node scripts/adr-index-gen.js docs/adr --check` returned `ok: 33 ADR(s) valid`.
+
+## Path re-check, 2026-12-21
+
+ADR-2036 moved part of the forum client into `nostr-bbs-client-core` on 2026-11-26. `verified_paths` named files that
+no longer exist; it now names the same files at their new place. Read the older paths in the text the same way
+(`crates/nostr-bbs-forum-client/src/` is now `crates/nostr-bbs-client-core/src/`). Only that the files exist was checked.

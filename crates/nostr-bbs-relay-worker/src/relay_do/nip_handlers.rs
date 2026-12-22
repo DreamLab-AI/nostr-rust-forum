@@ -799,6 +799,9 @@ pub(crate) struct SupersededDecisionRow {
     /// Its successor, if it has been superseded already.
     #[serde(default)]
     pub superseded_by: Option<String>,
+    /// When the proposal on that case expires (ADR-2013); `None` for never.
+    #[serde(default)]
+    pub stale_after: Option<f64>,
 }
 
 /// Why an appeal is refused (stage error `projection-failed`).
@@ -1507,7 +1510,10 @@ impl NostrRelayDO {
         // on the row. Everyone else is refused exactly as before.
         if event.kind == governance::KIND_ACTION_RESPONSE {
             let case_id = governance::extract_d_tag(&event.tags).unwrap_or_default();
-            let (is_reviewer, delegated) = if is_admin || case_id.is_empty() {
+            // A panel's own action names no case, so no delegation covers it:
+            // only an admin's is taken. `decision_gate::admit` checks the rest.
+            let panel_action = governance::panel_action(&event).is_some();
+            let (is_reviewer, delegated) = if is_admin || case_id.is_empty() || panel_action {
                 (false, false)
             } else {
                 (
@@ -1528,7 +1534,7 @@ impl NostrRelayDO {
             // member's kanban request reusing a live case's id) would replace
             // the signer's real decision on that case even though its
             // projection is then refused. See `decision_binding`.
-            if super::decision_binding::binds_by_request(&event) {
+            if !panel_action && super::decision_binding::binds_by_request(&event) {
                 let held = self.case_request(case_id).await;
                 if let Some(reason) =
                     super::decision_binding::response_binding_refusal(&event, &held)
@@ -2222,7 +2228,7 @@ impl NostrRelayDO {
     }
 
     fn validate_event(event: &NostrEvent) -> bool {
-        if event.id.len() != 64 || event.pubkey.len() != 64 || event.sig.len() != 128 {
+        if !identifiers_ok(event) {
             return false;
         }
 
@@ -2248,6 +2254,84 @@ impl NostrRelayDO {
         }
 
         timestamp_drift_ok(event, auth::js_now_secs())
+    }
+}
+
+/// The key a moderation event acts on, in lower case: `load_state` looks a
+/// member up by their own key, which [`identifiers_ok`] holds to that spelling.
+pub(crate) fn moderation_target(event: &NostrEvent) -> Option<String> {
+    filter::tag_value(event, "p").map(|p| p.to_ascii_lowercase())
+}
+
+/// Whether the id, author and signature have the shape NIP-01 gives them.
+///
+/// The author must be lower-case hex. The signature check alone does not see
+/// to that: the event id is a hash over the author as written, so an event
+/// whose author is spelled in upper case verifies, and every table here would
+/// then hold one key under two names (a ban or a removal on one spelling would
+/// not reach the other).
+pub(crate) fn identifiers_ok(event: &NostrEvent) -> bool {
+    event.id.len() == 64
+        && event.sig.len() == 128
+        && nostr_bbs_core::nip98::is_canonical_pubkey(&event.pubkey)
+}
+
+#[cfg(test)]
+mod key_spelling_tests {
+    use super::*;
+    use nostr_bbs_core::event::{compute_event_id, UnsignedEvent};
+    use nostr_bbs_core::keys::signing_key_from_bytes;
+
+    /// An event signed over its author as spelled, which is what a client that
+    /// wanted a second identity for one key would send.
+    fn signed_as(author: &str) -> NostrEvent {
+        let key = signing_key_from_bytes(&[7; 32]).unwrap();
+        let unsigned = UnsignedEvent {
+            pubkey: author.to_string(),
+            created_at: 1,
+            kind: 1,
+            tags: vec![vec!["p".into(), "AB".repeat(32)]],
+            content: String::new(),
+        };
+        let id = compute_event_id(&unsigned);
+        let sig = key.sign_raw(&id, &[0; 32]).unwrap();
+        NostrEvent {
+            id: hex::encode(id),
+            pubkey: unsigned.pubkey,
+            created_at: unsigned.created_at,
+            kind: unsigned.kind,
+            tags: unsigned.tags,
+            content: unsigned.content,
+            sig: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    #[test]
+    fn an_author_spelled_in_upper_case_verifies_but_is_refused() {
+        let author = hex::encode(
+            signing_key_from_bytes(&[7; 32])
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+        );
+        let plain = signed_as(&author);
+        assert!(nostr_bbs_core::verify_event_strict(&plain).is_ok());
+        assert!(identifiers_ok(&plain));
+
+        let shouted = signed_as(&author.to_ascii_uppercase());
+        assert!(
+            nostr_bbs_core::verify_event_strict(&shouted).is_ok(),
+            "the signature check does not catch it"
+        );
+        assert!(!identifiers_ok(&shouted));
+    }
+
+    #[test]
+    fn a_ban_is_recorded_against_the_lower_case_key() {
+        assert_eq!(
+            moderation_target(&signed_as(&"ab".repeat(32))),
+            Some("ab".repeat(32))
+        );
     }
 }
 
@@ -2724,6 +2808,21 @@ impl NostrRelayDO {
                 Self::send_ok(ws, &event.id, false, reason);
             }
         }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl crate::recipient_keys::RecipientIo for NostrRelayDO {
+    async fn is_epoch_key(&self, key: &str) -> bool {
+        self.cached_epoch_zone(key).await.is_some()
+    }
+
+    async fn registration(&self, key: &str) -> Option<crate::recipient_keys::KeyRow> {
+        self.cached_recipient_row(key).await
+    }
+
+    async fn is_member(&self, pubkey: &str) -> bool {
+        self.is_whitelisted(pubkey).await
     }
 }
 
@@ -3395,25 +3494,23 @@ impl NostrRelayDO {
         id: &str,
         hops: u8,
     ) -> Result<Vec<String>, ()> {
+        use super::reference_lookup::Resolution;
         let now = auth::js_now_secs();
-        if let Some(answer) = self.memoised_target_channels(id, hops, now) {
+        if let Some(answer) = self.ref_memos.get(id, hops, now) {
             return answer;
         }
         let targets = match self.lookup_target_events(id).await {
             Ok(t) => t,
             Err(()) => {
-                self.ref_unknown_cache.insert(id, (), now);
+                self.ref_memos.remember(id, Resolution::Missing, now);
                 return Err(());
             }
         };
-        let shape = super::reference_lookup::target_shape(&targets)?;
+        let shape = super::reference_lookup::target_shape(&targets)?.within(hops)?;
         if shape.next.is_empty() {
-            self.ref_target_cache
-                .insert(id, shape.channels.clone(), now);
+            self.ref_memos
+                .remember(id, Resolution::Direct(shape.channels.clone()), now);
             return Ok(shape.channels);
-        }
-        if hops == 0 {
-            return Err(());
         }
         let mut channels = shape.channels;
         for next in shape.next {
@@ -3435,7 +3532,7 @@ impl NostrRelayDO {
     async fn stored_channel_known(&self, channel_id: &str) -> Result<(), TargetLookupError> {
         use TargetLookupError::Unavailable as U;
         let now = auth::js_now_secs();
-        if let Some(hit) = self.ref_target_cache.get(channel_id, now) {
+        if let Some(hit) = self.ref_memos.direct.get(channel_id, now) {
             return if hit.len() == 1 && hit[0] == channel_id {
                 Ok(())
             } else {
@@ -3456,7 +3553,8 @@ impl NostrRelayDO {
             .map_err(|_| U)?;
         match row {
             Some(r) if r.id == channel_id => {
-                self.ref_target_cache
+                self.ref_memos
+                    .direct
                     .insert(channel_id, vec![channel_id.to_string()], now);
                 Ok(())
             }
@@ -3525,45 +3623,19 @@ impl NostrRelayDO {
         fresh
     }
 
-    /// The gift-wrap recipient gate. Feature off: `is_ingress`, else the
-    /// recipient must be whitelisted, with the historical refusal. Feature on:
-    /// ingress, else a registered inbox key judged by its owner's membership,
-    /// else the key itself must be a member.
+    /// The gift-wrap recipient gate: [`crate::recipient_keys::admit_recipient`]
+    /// with this deployment's flags and D1.
     async fn gift_wrap_recipient_verdict(
         &self,
         event: &NostrEvent,
         is_ingress: bool,
     ) -> std::result::Result<(), &'static str> {
-        use crate::recipient_keys::{route, verdict, Route, REASON_NOT_WHITELISTED};
-        let Some(pk) = gift_wrap_recipient(event) else {
-            return Err(REASON_NOT_WHITELISTED);
+        let flags = crate::recipient_keys::GateFlags {
+            recipient_keys: self.recipient_keys_enabled(),
+            zone_groups: self.zone_groups_enabled(),
         };
-        // ADR-2028 decision 8: a registered, unrevoked epoch key is a zone's
-        // recipient. There is no owner to check, so no whitelist read; ingress
-        // and the inbox route behave as before for every other key.
-        if !is_ingress && self.zone_groups_enabled() && self.cached_epoch_zone(&pk).await.is_some()
-        {
-            return Ok(());
-        }
-        if !self.recipient_keys_enabled() {
-            return if is_ingress || self.is_whitelisted(&pk).await {
-                Ok(())
-            } else {
-                Err(REASON_NOT_WHITELISTED)
-            };
-        }
-        let row = if is_ingress {
-            None
-        } else {
-            self.cached_recipient_row(&pk).await
-        };
-        let route = route(is_ingress, row.as_ref());
-        let member = match &route {
-            Route::OwnerMustBeMember(owner) => self.is_whitelisted(owner).await,
-            Route::RecipientMustBeMember => self.is_whitelisted(&pk).await,
-            _ => false,
-        };
-        verdict(&route, member)
+        let recipient = gift_wrap_recipient(event);
+        crate::recipient_keys::admit_recipient(self, flags, recipient.as_deref(), is_ingress).await
     }
 
     /// Phase 2: whether registered recipient keys are honoured. Only the exact
@@ -5881,7 +5953,7 @@ impl NostrRelayDO {
             _ => return,
         };
 
-        let Some(target) = filter::tag_value(event, "p") else {
+        let Some(target) = moderation_target(event) else {
             return;
         };
 

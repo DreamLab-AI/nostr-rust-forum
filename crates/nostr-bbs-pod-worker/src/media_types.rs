@@ -165,10 +165,15 @@ fn is_sealed_file(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(SEALED_SUFFIX)
 }
 
-/// Whether objects of this name are removed on a date, and so have a
-/// `media_expiry` row.
+/// Whether objects of this name are removed on a date.
 pub fn has_expiry(name: &str) -> bool {
     is_video_name(name) || SealedName::parse(name).is_some_and(|n| n.expires_at().is_some())
+}
+
+/// Whether objects of this name are stored and deleted through a
+/// `media_expiry` row: videos, EPUBs and encrypted files.
+pub fn has_row(name: &str) -> bool {
+    kind_for_name(name).is_some() || is_sealed_file(name)
 }
 
 /// Inputs to [`check_zone_upload`].
@@ -464,6 +469,7 @@ mod tests {
         assert_eq!(check_zone_upload(&off), Err(Refusal::Disabled));
         assert!(has_expiry(TEMP) && has_expiry(VIDEO));
         assert!(!has_expiry(KEEP) && !has_expiry(BOOK));
+        assert!([TEMP, KEEP, VIDEO, BOOK].into_iter().all(has_row) && !has_row("a.png"));
     }
 
     #[test]
@@ -479,7 +485,10 @@ mod tests {
                 encrypted_zone: true,
             })
         };
-        let clear: [(&str, &str, Vec<u8>); 4] = [
+        let clear: [(&str, &str, Vec<u8>); 6] = [
+            // Named or typed to look like something else.
+            ("a.png", "video/mp4", mp4()),
+            (VIDEO, "image/png", mp4()),
             ("1700000000000-0a1b-pic.jpg", "image/jpeg", vec![0xFF; 2000]),
             ("pic.png", "application/octet-stream", vec![0; 2000]),
             (VIDEO, "video/mp4", mp4()),

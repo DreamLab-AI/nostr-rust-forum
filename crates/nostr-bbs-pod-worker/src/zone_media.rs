@@ -44,6 +44,9 @@ use serde::Deserialize;
 /// Path prefix of the zone media containers inside a pod.
 pub const ZONE_MEDIA_ROOT: &str = "/media/zones";
 
+/// Path prefix of the world-readable media container.
+const PUBLIC_MEDIA_ROOT: &str = "/media/public/";
+
 /// Raster image types accepted into, and served from, zone containers (never
 /// SVG, an active document type).
 pub use nostr_bbs_core::attachment::ZONE_PICTURE_TYPES as ALLOWED_IMAGE_TYPES;
@@ -265,6 +268,42 @@ pub fn parse_zone_config(raw: Option<&str>) -> Option<Vec<ZoneRule>> {
 pub fn requires_encryption(zones: Option<&[ZoneRule]>, gate: Option<&str>, zone: &str) -> bool {
     gate.is_none_or(|g| g == "true")
         && zones.is_some_and(|zs| zs.iter().any(|z| z.id == zone && z.encrypted))
+}
+
+/// Whether a write to `resource_path` may go ahead as far as `media/public/` is
+/// concerned: always outside it, and always on a deployment without zones.
+///
+/// `media/public/` is world-readable, and the path does not say which board a
+/// picture is from. So with zones configured the request must say what it is for
+/// (`purpose`, the `for` parameter, [`nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM`]):
+/// `profile`, `dm`, or `zone:<id>` of a zone that is itself public. A client
+/// that predates the parameter is refused, whatever board it posts to. An
+/// author who lies publishes a file of their own, nobody else's.
+pub fn public_write_allowed(
+    resource_path: &str,
+    zone_config: Option<&str>,
+    purpose: Option<&str>,
+) -> bool {
+    use nostr_bbs_core::attachment::{PUBLIC_FOR_DM, PUBLIC_FOR_PROFILE, PUBLIC_FOR_ZONE_PREFIX};
+    if !resource_path.starts_with(PUBLIC_MEDIA_ROOT) {
+        return true;
+    }
+    let raw = zone_config.map(str::trim).unwrap_or_default();
+    // A configuration that does not parse still says there are zones.
+    let zones = parse_zone_config(zone_config);
+    if raw.is_empty() || zones.as_ref().is_some_and(Vec::is_empty) {
+        return true;
+    }
+    match purpose {
+        Some(PUBLIC_FOR_PROFILE | PUBLIC_FOR_DM) => true,
+        Some(p) => p.strip_prefix(PUBLIC_FOR_ZONE_PREFIX).is_some_and(|id| {
+            zones
+                .iter()
+                .flatten()
+                .any(|z| z.id == id && z.is_public() && z.required_cohorts.is_empty())
+        }),
+        None => false,
+    }
 }
 
 /// The relay `whitelist` columns the decision needs.
@@ -597,6 +636,62 @@ mod tests {
         assert!(!at(Some("true"), "zone1"));
         assert!(!at(Some("true"), "nowhere"));
         assert!(!requires_encryption(None, Some("true"), "zone2"));
+    }
+
+    #[test]
+    fn nested_zone_ids_never_stand_in_for_each_other() {
+        let config = r#"[{"id":"members","required_cohorts":["a"]},
+            {"id":"members-inner","required_cohorts":["b"],"encrypted":true}]"#;
+        let z = parse_zone_config(Some(config)).unwrap();
+        assert!(!requires_encryption(Some(&z), Some("true"), "members"));
+        assert!(requires_encryption(Some(&z), Some("true"), "members-inner"));
+        assert!(!requires_encryption(Some(&z), Some("true"), "members-inn"));
+        for (zone, cohort, want) in [
+            ("members", "a", Decision::Allow),
+            ("members", "b", Decision::Forbidden),
+            ("members-inner", "a", Decision::Forbidden),
+            ("members-inner", "b", Decision::Allow),
+            ("members-other", "a", Decision::Forbidden),
+        ] {
+            let path = ZoneMediaPath::Object {
+                zone,
+                name: "a.png",
+            };
+            assert_eq!(
+                decide(&path, &read(Some(OTHER), Some(&row(&[cohort])), &z)),
+                want,
+                "{zone} {cohort}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_public_upload_must_say_what_it_is_for_once_there_are_zones() {
+        const CONFIG: &str = r#"[{"id":"lobby","visibility":"public"},
+            {"id":"half","visibility":"public","required_cohorts":["x"]},
+            {"id":"members","visibility":"locked"}]"#;
+        let put = |purpose| public_write_allowed("/media/public/a.jpg", Some(CONFIG), purpose);
+        // What a client from before the parameter sends.
+        assert!(!put(None));
+        assert!(put(Some("profile")));
+        assert!(put(Some("dm")));
+        assert!(put(Some("zone:lobby")));
+        for refused in [
+            "zone:members",
+            "zone:half",
+            "zone:lob",
+            "zone:lobby-inner",
+            "zone:",
+            "",
+            "board",
+        ] {
+            assert!(!put(Some(refused)), "{refused}");
+        }
+        let bare = |config| public_write_allowed("/media/public/a.jpg", config, None);
+        assert!(bare(None) && bare(Some(" ")) && bare(Some("[]")));
+        assert!(!bare(Some("{not json")), "broken config fails closed");
+        assert!(public_write_allowed("/public/a", Some(CONFIG), None));
+        assert!(public_write_allowed("/media/private/a", Some(CONFIG), None));
     }
 
     fn row(cohorts: &[&str]) -> WhitelistRow {

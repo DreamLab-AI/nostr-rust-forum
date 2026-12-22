@@ -17,6 +17,10 @@ acceptance_boundary:
 
 # ADR-2035 — A kanban agent column dispatches its cards to a registered agent, and the agent's result returns as a governed case
 
+> **Note 2026-12-21.** The return path below is assigned to a responder in the agent runtime, and a review trigger waits for a runtime
+> setting. That runtime is retired and no responder exists. Of this design only the intent's `actor` tag and the relay's
+> approval-column gate (warn by default) are built; there is no agent column, registry picker or return path.
+
 ## Context
 - The parts of a shared agent workflow already exist: zone boards and cards (30301/30302, `kanban.rs`), approval columns that turn a move into a kanban-tagged 31402 (`APPROVAL_COL_TAG`, `kanban.rs:72`), and a 38000 agent intent (`create_agent_intent_signer`, `kanban.rs:802`).
 - Dispatch is manual and runs one way. "Send to agent" asks for a pasted 64-hex pubkey (`board.rs:1316`) although the registry is listed at `GET /api/governance/agents` (`auth-worker/src/lib.rs:511`). Nothing in agentbox reads or writes 30302, so a result never reaches the card.

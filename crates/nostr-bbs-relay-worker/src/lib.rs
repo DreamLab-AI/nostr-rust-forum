@@ -45,6 +45,18 @@ macro_rules! governance_projected {
     };
 }
 
+/// The condition, on a `broker_decisions` row aliased `rd` and the id bound
+/// as `?1`, that it is the row this event projected and records its removal
+/// (a redacted record with `removed`, whose `id` is the event's).
+macro_rules! removal_recorded_row {
+    () => {
+        "rd.decision_id = 'dec-' || substr(?1, 1, 16) \
+           AND json_valid(rd.signed_event) \
+           AND json_extract(rd.signed_event, '$.id') = ?1 \
+           AND json_type(rd.signed_event, '$.removed') = 'object'"
+    };
+}
+
 /// [`governance_projected!`] with the kind test: an `events` row aliased `e`
 /// is a governance event that has taken effect.
 macro_rules! governance_taken_effect {

@@ -12,6 +12,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Blob;
 
+use nostr_bbs_core::attachment::{PUBLIC_FOR_DM, PUBLIC_FOR_PROFILE, PUBLIC_MEDIA_PARAM};
+
 use crate::utils::attachment::{too_large_message, AttachmentKind, AttachmentRefusal};
 use crate::utils::restricted_media::MediaTarget;
 
@@ -21,8 +23,9 @@ pub const POD_API: &str = match option_env!("VITE_POD_API_URL") {
     None => "https://pod.example.com",
 };
 
-/// Upload a blob to the user's public media folder on their Solid pod, using a
-/// `Signer` for NIP-98 authentication. Returns the public URL on success.
+/// Upload a profile picture to the user's public media folder on their Solid
+/// pod, using a `Signer` for NIP-98 authentication. Returns the public URL on
+/// success.
 ///
 /// Self-healing: an unprovisioned pod's WAC gate denies the write with 403
 /// (deny-by-default) and a missing container yields 404. In either case the pod
@@ -36,8 +39,16 @@ pub async fn upload_to_pod_signer(
     signer: &dyn nostr_bbs_core::signer::Signer,
     pod_api_url: Option<&str>,
 ) -> Result<String, String> {
-    upload_to_pod_container_signer(blob, filename, pubkey, signer, pod_api_url, "media/public")
-        .await
+    upload_for(
+        blob,
+        filename,
+        pubkey,
+        signer,
+        pod_api_url,
+        "media/public",
+        Some(PUBLIC_FOR_PROFILE),
+    )
+    .await
 }
 
 /// [`upload_to_pod_signer`] into an explicit pod container (`media/public` or
@@ -52,14 +63,37 @@ pub async fn upload_to_pod_container_signer(
     pod_api_url: Option<&str>,
     container: &str,
 ) -> Result<String, String> {
+    upload_for(blob, filename, pubkey, signer, pod_api_url, container, None).await
+}
+
+/// The URL an upload to `object_url` is sent to: with what it is for, when it
+/// goes to `media/public/` (see [`PUBLIC_MEDIA_PARAM`]).
+fn request_url(object_url: &str, purpose: Option<&str>) -> String {
+    match purpose {
+        Some(p) => format!("{object_url}?{PUBLIC_MEDIA_PARAM}={p}"),
+        None => object_url.to_string(),
+    }
+}
+
+/// [`upload_to_pod_container_signer`], saying what a public file is for.
+#[allow(clippy::too_many_arguments)]
+async fn upload_for(
+    blob: &Blob,
+    filename: &str,
+    pubkey: &str,
+    signer: &dyn nostr_bbs_core::signer::Signer,
+    pod_api_url: Option<&str>,
+    container: &str,
+    purpose: Option<&str>,
+) -> Result<String, String> {
     let base_url = pod_api_url.unwrap_or(POD_API);
     // Zone containers need no provisioning: a 403 there is the membership
     // rule (not a missing pod), so it is reported, not retried.
     let self_heal = !container.starts_with("media/zones/");
-    match put_blob_signer(blob, filename, pubkey, signer, base_url, container).await {
+    match put_blob_signer(blob, filename, pubkey, signer, base_url, container, purpose).await {
         Err(e) if self_heal && (e.starts_with("HTTP 403") || e.starts_with("HTTP 404")) => {
             provision_pod_signer(pubkey, signer, base_url).await?;
-            put_blob_signer(blob, filename, pubkey, signer, base_url, container).await
+            put_blob_signer(blob, filename, pubkey, signer, base_url, container, purpose).await
         }
         other => other,
     }
@@ -101,6 +135,7 @@ pub async fn provision_pod_signer(
 
 /// The single PUT of a blob to the pod media path. `upload_to_pod_signer` wraps
 /// this with the provision-and-retry recovery above.
+#[allow(clippy::too_many_arguments)]
 async fn put_blob_signer(
     blob: &Blob,
     filename: &str,
@@ -108,6 +143,7 @@ async fn put_blob_signer(
     signer: &dyn nostr_bbs_core::signer::Signer,
     base_url: &str,
     container: &str,
+    purpose: Option<&str>,
 ) -> Result<String, String> {
     // The object name is signed into the NIP-98 `u` tag AND sent as the request
     // URL, and the browser percent-encodes the latter on the wire (space →
@@ -122,6 +158,7 @@ async fn put_blob_signer(
         container,
         encode_path_segment(filename)
     );
+    let put_url = request_url(&url, purpose);
 
     // Read blob into bytes for NIP-98 payload hash. A raw JsValue debug dump
     // here (e.g. `NotFoundError`) is meaningless to a user, so surface a
@@ -135,7 +172,7 @@ async fn put_blob_signer(
 
     // Create NIP-98 auth token via signer
     let token =
-        crate::auth::nip98::create_nip98_token_with_signer(signer, &url, "PUT", Some(&bytes))
+        crate::auth::nip98::create_nip98_token_with_signer(signer, &put_url, "PUT", Some(&bytes))
             .await
             .map_err(|e| format!("NIP-98 error: {e}"))?;
     let auth_header = format!("Nostr {}", token);
@@ -156,7 +193,8 @@ async fn put_blob_signer(
     init.set_headers(&headers);
     init.set_body(&js_sys::Uint8Array::from(bytes.as_slice()).into());
 
-    let req = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|e| format!("{e:?}"))?;
+    let req =
+        web_sys::Request::new_with_str_and_init(&put_url, &init).map_err(|e| format!("{e:?}"))?;
     // A network-layer failure (offline, DNS, CORS) rejects the fetch promise
     // with an opaque JsValue — give the user something actionable and keep the
     // detail in the console (#16).
@@ -290,6 +328,10 @@ pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> St
         (401, Some(r)) if r.to_ascii_lowercase().contains("expired") => {
             "The upload took too long, or your device clock is wrong. Check both and try again."
                 .to_string()
+        }
+        // The hash that was signed is not that of the bytes that arrived.
+        (401, Some(r)) if r.contains("payload") => {
+            "The file changed while it was being uploaded. Choose it again.".to_string()
         }
         (401, _) => "Sign-in expired, or your device clock is wrong. Sign in again.".to_string(),
         (403, _) => "You are not allowed to attach files in this zone.".to_string(),
@@ -451,7 +493,7 @@ enum AttemptEnd {
 }
 
 /// Resolve after `ms` milliseconds.
-async fn sleep_ms(ms: i32) {
+pub(crate) async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(w) = web_sys::window() {
             let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
@@ -707,9 +749,7 @@ async fn put_with_progress(
         if state.all_sent.get() && matches!(end, AttemptEnd::Aborted | AttemptEnd::Network) {
             let (url, signer) = (url.to_string(), signer.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                let _ =
-                    crate::utils::restricted_media::delete_restricted_object(&url, signer.as_ref())
-                        .await;
+                crate::utils::restricted_media::discard_upload(&url, signer.as_ref()).await;
             });
         }
         match end {
@@ -743,7 +783,7 @@ async fn put_with_progress(
 
 /// Upload both a compressed image and its thumbnail via `Signer`, returning (image_url, thumb_url).
 ///
-/// Both go to the container `target` names: `media/public` for DMs and
+/// Both go to the container `target` names: `media/public` for direct messages and
 /// deployments without zones, `media/zones/<zone-id>` for a zone channel. An
 /// [`MediaTarget::Unzoned`] target is refused before anything is uploaded.
 ///
@@ -770,11 +810,19 @@ pub async fn upload_image_with_thumbnail_signer(
     );
     let name = pod_object_name(filename, &stamp);
     let thumb_name = thumb_filename(&name);
+    let purpose = (*target == MediaTarget::DirectMessage).then_some(PUBLIC_FOR_DM);
     let image_url =
-        upload_to_pod_container_signer(image_blob, &name, pubkey, signer, None, &container).await?;
-    let thumb_url =
-        upload_to_pod_container_signer(thumb_blob, &thumb_name, pubkey, signer, None, &container)
-            .await?;
+        upload_for(image_blob, &name, pubkey, signer, None, &container, purpose).await?;
+    let thumb_url = upload_for(
+        thumb_blob,
+        &thumb_name,
+        pubkey,
+        signer,
+        None,
+        &container,
+        purpose,
+    )
+    .await?;
     Ok((image_url, thumb_url))
 }
 
@@ -875,6 +923,16 @@ fn thumb_filename(filename: &str) -> String {
 #[cfg(test)]
 mod object_name_tests {
     use super::{pod_object_name, thumb_filename};
+
+    #[test]
+    fn a_public_upload_says_what_it_is_for_in_the_signed_url() {
+        let object = "https://pods.example.com/pods/ab/media/public/me.png";
+        assert_eq!(
+            super::request_url(object, Some(super::PUBLIC_FOR_PROFILE)),
+            format!("{object}?for=profile")
+        );
+        assert_eq!(super::request_url(object, None), object);
+    }
 
     #[test]
     fn folds_the_characters_that_broke_the_nip98_url_match() {
@@ -991,6 +1049,14 @@ mod object_name_tests {
                 .contains("too long")
         );
         assert!(upload_error_message(401, "", book).contains("Sign in again"));
+        assert_eq!(
+            upload_error_message(401, r#"{"reason":"payload hash mismatch"}"#, book),
+            "The file changed while it was being uploaded. Choose it again."
+        );
+        assert!(
+            upload_error_message(415, r#"{"reason":"encryption_required"}"#, book)
+                .contains("end-to-end encrypted")
+        );
     }
 
     #[test]

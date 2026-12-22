@@ -22,8 +22,11 @@ use crate::utils::pod_client::POD_API;
 /// Where an upload from the composer goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaTarget {
-    /// `media/public/`: deployments without zone config, DMs, avatars.
+    /// `media/public/`: deployments without zone config.
     Public,
+    /// `media/public/` too: a direct message, which is in no zone. Told apart
+    /// because the worker of a deployment with zones wants to know.
+    DirectMessage,
     /// `media/zones/<zone-id>/`: a channel in a configured zone.
     Zone(String),
     /// Zones are configured but this channel's section names none: attaching an
@@ -36,7 +39,7 @@ impl MediaTarget {
     /// `None` when uploads must be refused.
     pub fn container_path(&self) -> Option<String> {
         match self {
-            MediaTarget::Public => Some("media/public".to_string()),
+            MediaTarget::Public | MediaTarget::DirectMessage => Some("media/public".to_string()),
             MediaTarget::Zone(z) if is_valid_zone_segment(z) => Some(format!("media/zones/{z}")),
             MediaTarget::Zone(_) | MediaTarget::Unzoned => None,
         }
@@ -63,12 +66,8 @@ pub fn media_target_for(section: Option<&str>, zone_ids: Option<&[String]>) -> M
     let Some(section) = section.map(str::to_lowercase).filter(|s| !s.is_empty()) else {
         return MediaTarget::Unzoned;
     };
-    ids.iter()
-        .find(|id| {
-            let id = id.to_lowercase();
-            section == id || section.starts_with(&format!("{id}-"))
-        })
-        .map(|id| MediaTarget::Zone(id.clone()))
+    crate::stores::zones::zone_id_naming(&section, ids.iter().map(String::as_str))
+        .map(|id| MediaTarget::Zone(id.to_string()))
         .unwrap_or(MediaTarget::Unzoned)
 }
 
@@ -675,21 +674,75 @@ fn size_from_header(value: Option<&str>) -> Option<u64> {
     value?.trim().parse::<u64>().ok().filter(|n| *n > 0)
 }
 
+/// What a `DELETE` that was not refused found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    /// The object was there and is gone.
+    Removed,
+    /// There was no such object.
+    Absent,
+}
+
 /// Delete a zone object with a NIP-98 signed `DELETE` (owner or admin; the pod
-/// decides). A 404 counts as done: the object is already gone.
-pub async fn delete_restricted_object(
+/// decides), telling an object removed from one that was not there.
+async fn delete_object(
     url: &str,
     signer: &dyn nostr_bbs_core::signer::Signer,
-) -> Result<(), RestrictedFetchError> {
+) -> Result<Deleted, RestrictedFetchError> {
     let pod = POD_API;
     if !is_restricted_media_url_for(url, pod) {
         return Err(RestrictedFetchError::Failed("not a zone object URL".into()));
     }
     let resp = signed_request("DELETE", url, signer).await?;
     match resp.status() {
-        404 => Ok(()),
-        s => classify_status(s),
+        404 => Ok(Deleted::Absent),
+        s => classify_status(s).map(|()| Deleted::Removed),
     }
+}
+
+/// Delete a zone object with a NIP-98 signed `DELETE` (owner or admin; the pod
+/// decides). A 404 counts as done: the object is already gone.
+pub async fn delete_restricted_object(
+    url: &str,
+    signer: &dyn nostr_bbs_core::signer::Signer,
+) -> Result<(), RestrictedFetchError> {
+    delete_object(url, signer).await.map(|_| ())
+}
+
+/// Waits before each try at removing an upload nobody will link, in
+/// milliseconds.
+const DISCARD_WAITS_MS: [i32; 4] = [0, 3_000, 12_000, 45_000];
+
+/// Remove an upload that was cut off or whose message will not be sent.
+///
+/// "Not there" is not the end of it: the file may still be on its way into
+/// storage. Each such answer, and each failure, is tried again after a longer
+/// wait, until the object was removed or the tries are used up. The worker
+/// cleans up what it never finished storing; this covers the upload it
+/// finishes after the page stopped listening.
+pub async fn discard_upload(url: &str, signer: &dyn nostr_bbs_core::signer::Signer) {
+    until_removed(
+        || delete_object(url, signer),
+        crate::utils::pod_client::sleep_ms,
+    )
+    .await;
+}
+
+/// The tries of [`discard_upload`]; whether one of them removed the object.
+async fn until_removed<D, S>(delete: impl Fn() -> D, sleep: impl Fn(i32) -> S) -> bool
+where
+    D: std::future::Future<Output = Result<Deleted, RestrictedFetchError>>,
+    S: std::future::Future<Output = ()>,
+{
+    for wait in DISCARD_WAITS_MS {
+        if wait > 0 {
+            sleep(wait).await;
+        }
+        if matches!(delete().await, Ok(Deleted::Removed)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Save `blob` to disk as `file_name` through a temporary object URL and a
@@ -734,6 +787,38 @@ mod tests {
 
     const POD: &str = "https://pods.example.com";
     const PK: &str = "75876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
+
+    #[test]
+    fn a_discarded_upload_is_looked_for_again_until_it_is_removed() {
+        use std::cell::{Cell, RefCell};
+        let run = |answers: Vec<Result<Deleted, RestrictedFetchError>>| {
+            let left = RefCell::new(answers.into_iter());
+            let tries = Cell::new(0);
+            let waited = Cell::new(0);
+            let removed = futures::executor::block_on(until_removed(
+                || {
+                    tries.set(tries.get() + 1);
+                    let answer = left.borrow_mut().next().unwrap_or(Ok(Deleted::Absent));
+                    async move { answer }
+                },
+                |ms| {
+                    waited.set(waited.get() + ms);
+                    async {}
+                },
+            ));
+            (removed, tries.get(), waited.get())
+        };
+        // There at once: one request.
+        assert_eq!(run(vec![Ok(Deleted::Removed)]), (true, 1, 0));
+        // Still landing when first asked for, then a failure, then there.
+        let down = || Err(RestrictedFetchError::Failed("offline".into()));
+        assert_eq!(
+            run(vec![Ok(Deleted::Absent), down(), Ok(Deleted::Removed)]),
+            (true, 3, 15_000)
+        );
+        // Never stored: it stops.
+        assert_eq!(run(vec![]), (false, 4, 60_000));
+    }
 
     #[test]
     fn sealed_search_object_paths_and_caps() {

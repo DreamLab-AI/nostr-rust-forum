@@ -48,15 +48,6 @@ pub async fn verify_nip98_replay(
     .await
 }
 
-/// Check whether a pubkey is listed in the `ADMIN_PUBKEYS` environment variable.
-pub fn is_admin(pubkey: &str, env: &Env) -> bool {
-    let raw = env
-        .var(nostr_bbs_core::ADMIN_PUBKEYS_VAR)
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    nostr_bbs_core::is_static_admin(pubkey, &raw)
-}
-
 /// Verify NIP-98 auth and assert the authenticated pubkey is an admin.
 ///
 /// Returns `Ok(pubkey_hex)` on success, or an error tuple `(json_body, status_code)`.
@@ -83,9 +74,34 @@ pub async fn require_nip98_admin(
             )
         })?;
 
-    if !is_admin(&token.pubkey, env) {
-        return Err((serde_json::json!({ "error": "Not authorized" }), 403));
-    }
-
+    let admins = env
+        .var(nostr_bbs_core::ADMIN_PUBKEYS_VAR)
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    admin_verdict(&token.pubkey, &admins)?;
     Ok(token.pubkey)
+}
+
+/// Whether a signer whose NIP-98 token verified may use an admin route.
+/// `admins` is the `ADMIN_PUBKEYS` variable; empty admits nobody.
+fn admin_verdict(pubkey: &str, admins: &str) -> Result<(), (serde_json::Value, u16)> {
+    if nostr_bbs_core::is_static_admin(pubkey, admins) {
+        Ok(())
+    } else {
+        Err((serde_json::json!({ "error": "Not authorized" }), 403))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_listed_admin_passes() {
+        let (admin, member) = ("a".repeat(64), "b".repeat(64));
+        assert!(admin_verdict(&admin, &format!("{member},{admin}")).is_ok());
+        for admins in ["", &member, &admin[..63], &format!("{admin}0")] {
+            assert_eq!(admin_verdict(&admin, admins).unwrap_err().1, 403);
+        }
+    }
 }

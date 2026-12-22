@@ -230,10 +230,7 @@ pub async fn handle_action(
     }
 
     // Extract the target pubkey (ban/mute) or pubkey:ts tuple (warn).
-    let target_pubkey = first_tag(&body.event, "p")
-        .ok_or_else(|| worker::Error::RustError("missing p tag".into()))
-        .unwrap_or_default()
-        .to_string();
+    let target_pubkey = action_target(&body.event);
     if target_pubkey.is_empty() {
         return error_json(env, "Event missing `p` tag (target pubkey)", 400);
     }
@@ -348,7 +345,7 @@ pub async fn handle_report(
             js_str(&row_id),
             js_str(&reporter),
             js_str(&body.target_event_id),
-            js_str(&body.target_pubkey),
+            js_str(&body.target_pubkey.to_ascii_lowercase()),
             js_str(&body.reason),
             js_str(&body.event.id),
             js_i64(now as i64),
@@ -388,10 +385,10 @@ pub async fn handle_list_actions(
         return json_response(env, &body, status);
     }
 
-    let target: Option<&str> = query
+    let target: Option<String> = query
         .iter()
         .find(|(k, _)| k == "target")
-        .map(|(_, v)| v.as_str());
+        .map(|(_, v)| v.to_ascii_lowercase());
     let action: Option<&str> = query
         .iter()
         .find(|(k, _)| k == "action")
@@ -409,7 +406,7 @@ pub async fn handle_list_actions(
     };
 
     // Hand-rolled query builder -- only 4 valid shapes, easy to audit.
-    let (sql, binds): (&str, Vec<JsValue>) = match (target, action) {
+    let (sql, binds): (&str, Vec<JsValue>) = match (target.as_deref(), action) {
         (Some(t), Some(a)) => (
             "SELECT id, action, target_pubkey, performed_by, reason, expires_at, event_id, created_at \
              FROM moderation_actions \
@@ -700,6 +697,15 @@ pub async fn handle_nip1984_reports(
 // ---------------------------------------------------------------------------
 
 /// Return the first single-letter tag value matching `name`, if present.
+/// The key an action is against, in lower case: a ban is looked up by the
+/// member's own key, which is only ever presented that way. Empty when the
+/// event names nobody.
+fn action_target(event: &NostrEvent) -> String {
+    first_tag(event, "p")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 fn first_tag<'a>(event: &'a NostrEvent, name: &str) -> Option<&'a str> {
     event
         .tags
@@ -874,6 +880,20 @@ mod tests {
             err,
             nostr_bbs_core::ModerationEventError::NotAdmin { .. }
         ));
+    }
+
+    #[test]
+    fn a_ban_naming_an_upper_case_key_is_stored_against_the_member() {
+        let ev = signed(build_ban(
+            &admin_pk(),
+            &target_pk().to_ascii_uppercase(),
+            "",
+            1_700_000_000,
+        ));
+        assert_eq!(action_target(&ev), target_pk());
+        let mut nobody = ev;
+        nobody.tags.clear();
+        assert_eq!(action_target(&nobody), "");
     }
 
     #[test]

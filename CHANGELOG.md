@@ -19,12 +19,29 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Picking, pasting and dropping share one check, and every refusal names its rule: type not accepted here, too
     large (with the limit), contents that do not match the name, several files at once, an upload in progress, a file
     that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
-  - An upload cancelled or cut off after its last byte removes the file the server may have stored, so it does not
-    use up the member's storage. Text can no longer be lost by typing while a file uploads.
+  - An upload that does not complete does not use up the member's storage. The worker owns this: an EPUB is recorded as
+    pending and swept after an hour unless it was stored, as videos already were. The client also asks for the file's
+    removal, more than once, because it may still be landing.
+  - Deleting an EPUB twice at the same moment returns its bytes once.
+  - An upload is posted only to the topic or section it was started in. Opening another one cancels it and says so.
+  - Text can no longer be lost by typing while a file uploads. A file that changes during the upload is reported as such,
+    not as an expired sign-in, and pasting or dropping several files into a direct message says why none was taken.
+
+- **The pod worker refuses a public upload that does not say what it is for**, `nostr-bbs-pod-worker`,
+  `nostr-bbs-client-core`. With zones configured, a write to `media/public/` needs `?for=profile`, `?for=dm` or
+  `?for=zone:<public zone>` in the signed URL (else 400 `public_purpose_required`), so a client that sends pictures from
+  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. **Deploy the
+  website before the pod worker**; until they reload, members on an older client cannot change their profile picture or
+  attach pictures to direct messages, or to anything in the BBS. Other tools that write there must add the parameter.
+
+- **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
+  `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of
+  the first, depending on their order: its pictures went to the wrong zone's folder. The longest matching id now wins.
 
 - **Attachments in end-to-end encrypted zones are encrypted**, `nostr-bbs-core`, `nostr-bbs-client-core`,
   `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`, `nostr-bbs-pod-worker` (ADR-2052, proposed). No schema change.
-  **Deploy the pod worker before the website**; in the other order these uploads are refused with a message.
+  **Deploy the website and the pod worker together, the website first**; until the worker
+  follows, these uploads are refused with a message.
   - Pictures, videos and EPUB files attached there are encrypted on the author's device as standard age files, each
     under its own key. The key travels in the link inside the encrypted message, so whoever can read the message can
     open the file and the server cannot. The reader's client checks the digest, every age tag and the type before it
@@ -46,6 +63,60 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
   most four statements per 1000 targets, before the per-event read gate; it used to run one or two for each, in
   series, whenever the 60-second memo was cold (new `relay_do::reference_lookup`).
+
+- **"Acknowledge all alerts" is accepted again (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`.** The case binding of 1.0.0-beta.24 refused a panel's own button, which names
+  no case. The relay now stores an admin's action that the stored panel declares, and it decides nothing.
+  New `nostr_bbs_core::governance::panel_action`.
+- **Two-origin test of the client's Stratum requests (ADR-2045), `nostr-bbs-client-core`.** The requests the forum builds,
+  checked against a real `stratum-gate` on another origin when `STRATUM_GATE_BIN` names one, and always against a copy of
+  its CORS rules. Tests only.
+- **The search worker's admin rule is one tested table (ADR-2047), `nostr-bbs-search-worker`.** No behaviour change: every
+  route but the status one needed an admin already. Its unused `JEV_*` variables are removed from `wrangler.toml`.
+- **An automatic promotion never overwrites a concurrent admin change (ADR-2006, KF-66), `nostr-bbs-relay-worker`.** The
+  promotion applies only to the row it read, and its audit row is written only with it, as for demotions. Both are now
+  tested with the production SQL.
+- **A `.meta` file is decided by the ACL of the resource it describes (ADR-2009, KF-65), `nostr-bbs-pod-worker`.**
+  - Behaviour change: `Control` of a folder no longer gives access to `x.meta` when `x` has its own ACL that does not
+    give it. Without an ACL of its own, `x.meta` still follows the folder's.
+- **Zone groups: two prerequisites of `ZONE_GROUPS_ENABLED` (ADR-2028), `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. The flags stay off. No schema change.**
+  - New admin route `POST /api/admin/zone-rotation/record` records the keys of epochs that predate the registry. It
+    exists only with `ZONE_ROTATION_ENABLED` on and writes only with `"apply": true`. Steps in
+    `docs/runbooks/deploy-phase-0-4.md`; not run anywhere.
+  - The client keeps a zone-key ticket that arrives before its signer's binding, still encrypted, and judges it again at
+    the next sign-in (KF-34).
+- **Pubkeys are stored and matched in lower case (ADR-2014), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: the relay refuses an event whose author is not lower-case hex (NIP-01).
+  - Fix: admin, web-of-trust and moderation routes store the key they are given in lower case, and removals match a row
+    stored in any case. Removing an admin by another spelling used to answer `ok` and change nothing.
+  - New operator steps, not run by any deploy, to fold rows already stored:
+    `docs/runbooks/normalising-mixed-case-pubkeys.md`. New `nostr_bbs_core::nip98::normalise_pubkey`.
+- **NIP-17 overlay: the adoption tests and restore drill ADR-2027 asks for, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. `RECIPIENT_KEYS_ENABLED` stays off and nothing changes with it off.**
+  - The recipient gate's decision is now `recipient_keys::admit_recipient`, run by the relay and by the tests.
+  - Fix, seen only with the flag on: the client recognises the relay's "not registered" refusal as the expected answer
+    for a non-member, as it does "not whitelisted".
+- **A decision signed after its proposal expired is refused (ADR-2013), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: a kind-31403 or an appeal signed after the case's `stale_after` is refused before storage with
+    `blocked: proposal_expired`. The relay used to take it until the five-minute sweep closed the case. The signed
+    `created_at` is compared; the expiry second is in time. A supersession that rejects is still taken.
+  - `GET /api/governance/decisions` entries gain `proposal_stale_after` and `signed_after_expiry`, which mark decisions
+    taken before this rule. They stay in force; `scripts/sql/decisions-signed-after-expiry.sql` lists them (read-only).
+  - New `nostr_bbs_core::governance::{expired_proposal_refusal, PROPOSAL_EXPIRED}` and vectors
+    `contracts/governance/v1/expired-proposal-vectors.json`.
+- **Content a moderator removed cannot come back or get stuck (KF-67, KF-69), `nostr-bbs-relay-worker`,
+  `nostr-bbs-forum-client`. No schema change.**
+  - Fix: a kind-31403 whose decision row records a removal is refused by the store itself, so a delivery or an envelope
+    repair already under way cannot store it again. A second "delete" of a removed decision deletes a copy that was stored.
+  - Fix: a decision removed between its projection and its store is not undone; it stands, with its removal record.
+  - Behaviour change: a report "delete" whose DELETE failed answers `503` with `deleteError` and leaves the report pending;
+    it answered `200` and closed the report. For a kanban approval with no decision row, the attestation is written with the
+    DELETE or neither is.
+  - The admin reports page no longer says "No pending reports" when the list could not be loaded, loads 200 reports rather
+    than 50, and says when there may be more.
 
 ## [1.0.0-beta.24] — 2026-12-21
 

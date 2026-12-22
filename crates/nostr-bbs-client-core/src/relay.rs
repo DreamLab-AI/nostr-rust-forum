@@ -1160,10 +1160,7 @@ impl RelayConnection {
                 .pending_publishes
                 .insert(event_id, PendingPublish { on_ok });
         });
-        let msg = serde_json::json!(["EVENT", event]);
-        let serialized =
-            serde_json::to_string(&msg).map_err(|e| format!("serialize error: {}", e))?;
-        self.send_or_defer_write(&serialized);
+        self.send_or_defer_write(&event_frame(event)?);
         Ok(())
     }
 
@@ -1336,7 +1333,13 @@ pub async fn publish_to(url: &str, event: &NostrEvent, timeout_ms: i32) -> Resul
     outcome
 }
 
-/// Parse and route incoming relay messages to the appropriate subscription callbacks.
+/// The wire frame that publishes `event`. A function of the event alone, so
+/// every relay it is sent to receives the same bytes.
+pub fn event_frame(event: &NostrEvent) -> Result<String, String> {
+    serde_json::to_string(&serde_json::json!(["EVENT", event]))
+        .map_err(|e| format!("serialize error: {e}"))
+}
+
 /// The wire frame of a NIP-45 COUNT request.
 fn count_frame(id: &str, filters: &[Filter]) -> String {
     let mut req = vec![Value::String("COUNT".into()), Value::String(id.into())];
@@ -1775,6 +1778,7 @@ fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
     }
 }
 
+/// Parse and route incoming relay messages to the appropriate subscription callbacks.
 fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,

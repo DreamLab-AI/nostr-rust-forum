@@ -1,7 +1,7 @@
 //! HTTP endpoints of the ADR-2040 rotation registry.
 //!
 //! Admin (NIP-98 admin): `GET /api/admin/zone-rotation`, and `POST` to
-//! `/api/admin/zone-rotation/{claim,heartbeat,complete,dismiss}`. Member
+//! `/api/admin/zone-rotation/{claim,heartbeat,complete,dismiss,record}`. Member
 //! (NIP-98, any whitelisted member): `GET /api/zone-rotation/pending`.
 //!
 //! The router only reaches this module when `ZONE_ROTATION_ENABLED` is
@@ -29,13 +29,16 @@ const PATH_CLAIM: &str = "/api/admin/zone-rotation/claim";
 const PATH_HEARTBEAT: &str = "/api/admin/zone-rotation/heartbeat";
 const PATH_COMPLETE: &str = "/api/admin/zone-rotation/complete";
 const PATH_DISMISS: &str = "/api/admin/zone-rotation/dismiss";
+const PATH_RECORD: &str = "/api/admin/zone-rotation/record";
 const PATH_PENDING: &str = "/api/zone-rotation/pending";
 
 /// Whether `path` and `method` name one of this module's endpoints.
 pub(crate) fn is_route(path: &str, method: &Method) -> bool {
     match path {
         PATH_LIST | PATH_PENDING => *method == Method::Get,
-        PATH_CLAIM | PATH_HEARTBEAT | PATH_COMPLETE | PATH_DISMISS => *method == Method::Post,
+        PATH_CLAIM | PATH_HEARTBEAT | PATH_COMPLETE | PATH_DISMISS | PATH_RECORD => {
+            *method == Method::Post
+        }
         _ => false,
     }
 }
@@ -48,6 +51,7 @@ pub(crate) async fn handle(req: Request, env: &Env, path: &str) -> Result<Respon
         PATH_CLAIM => handle_claim(req, env).await,
         PATH_HEARTBEAT => handle_heartbeat(req, env).await,
         PATH_COMPLETE => handle_complete(req, env).await,
+        PATH_RECORD => handle_record(req, env).await,
         _ => handle_dismiss(req, env).await,
     }
 }
@@ -602,6 +606,115 @@ async fn handle_dismiss(mut req: Request, env: &Env) -> Result<Response> {
 }
 
 // ---------------------------------------------------------------------------
+// POST /api/admin/zone-rotation/record
+// ---------------------------------------------------------------------------
+
+/// `{ "zone", "epochs": [{ "epoch", "pubkey" }], "apply": false }`
+#[derive(Deserialize)]
+struct RecordBody {
+    zone: String,
+    epochs: Vec<rot::ExistingEpoch>,
+    /// Absent or `false`: answer what would be written and write nothing.
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(Deserialize)]
+struct RegisteredRaw {
+    zone: String,
+    epoch: f64,
+    pubkey: String,
+    state: String,
+}
+
+async fn read_registry(db: &D1Database) -> std::result::Result<Vec<rot::RegisteredEpoch>, String> {
+    let raw: Vec<RegisteredRaw> = rows(db, rot::SELECT_REGISTRY_ALL_SQL).await?;
+    Ok(raw
+        .into_iter()
+        .map(|r| rot::RegisteredEpoch {
+            zone: r.zone,
+            epoch: r.epoch as u32,
+            pubkey: r.pubkey,
+            state: r.state,
+        })
+        .collect())
+}
+
+/// Record the keys of epochs that predate the registry. The admin names every
+/// key: the relay's own `zone_epoch_keys` holds whichever key a member named
+/// first, so it is never read here.
+async fn handle_record(mut req: Request, env: &Env) -> Result<Response> {
+    let (admin, body): (String, RecordBody) = match body_and_admin(&mut req, env).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !ZoneConfig::load(env).is_encrypted(&body.zone) {
+        return fail(env, 400, "Unknown zone, or not encrypted");
+    }
+    let db = match db_of(env) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let registry = match read_registry(&db).await {
+        Ok(r) => r,
+        Err(e) => {
+            console_warn!("zone rotation: reading the registry failed: {e}");
+            return fail(env, 503, "Registry unavailable");
+        }
+    };
+    let plan = match rot::plan_record(&body.zone, &body.epochs, &registry) {
+        Ok(p) => p,
+        Err(problems) => {
+            return json_response(
+                env,
+                &json!({ "error": "Nothing recorded", "problems": problems }),
+                409,
+            )
+        }
+    };
+    let epochs: Vec<u32> = plan.new.iter().map(|e| e.epoch).collect();
+    if body.apply && !plan.new.is_empty() {
+        let stmts = rot::record_stmts(&body.zone, &admin, &plan.new, auth::js_now_secs());
+        let written = match run_batch(&db, &stmts).await {
+            Ok(results) => results.iter().map(rot::changes_of).sum::<usize>(),
+            Err(e) => {
+                console_warn!("zone rotation: record failed for {}: {e}", body.zone);
+                return fail(env, 500, "Recording failed");
+            }
+        };
+        audit_log(
+            env,
+            &admin,
+            "zone_epochs_recorded",
+            &body.zone,
+            &json!({ "epochs": epochs, "written": written }),
+            None,
+        )
+        .await;
+        if written != epochs.len() {
+            return json_response(
+                env,
+                &json!({
+                    "error": "The registry changed meanwhile; send the same request again",
+                    "written": written,
+                }),
+                409,
+            );
+        }
+    }
+    json_response(
+        env,
+        &json!({
+            "applied": body.apply,
+            "recorded": epochs,
+            "already_registered": plan.already,
+            "still_unregistered": plan.unregistered,
+        }),
+        200,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // GET /api/zone-rotation/pending
 // ---------------------------------------------------------------------------
 
@@ -705,6 +818,8 @@ mod tests {
             (PATH_HEARTBEAT, Method::Post, true),
             (PATH_COMPLETE, Method::Post, true),
             (PATH_DISMISS, Method::Post, true),
+            (PATH_RECORD, Method::Post, true),
+            (PATH_RECORD, Method::Get, false),
             ("/api/admin/zone-rotation/other", Method::Post, false),
             ("/api/admin/zone-rotation/", Method::Get, false),
         ] {

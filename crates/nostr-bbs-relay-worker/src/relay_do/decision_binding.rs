@@ -159,7 +159,6 @@ mod tests {
             "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
             "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
-            "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
         ] {
             conn.execute(alter, []).unwrap();
         }

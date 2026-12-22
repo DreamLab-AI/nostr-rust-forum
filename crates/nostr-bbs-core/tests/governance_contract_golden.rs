@@ -1005,6 +1005,116 @@ fn first_order_vectors() -> Value {
     json!({ "rule": FIRST_ORDER_RULE, "request": request, "vectors": vectors })
 }
 
+/// File name of the expired-proposal vectors in the contract directory.
+const EXPIRED_FILE: &str = "expired-proposal-vectors.json";
+
+/// The rule the expired-proposal vectors pin, repeated in the contract README.
+const EXPIRED_RULE: &str = "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule.";
+
+/// The expired-proposal vectors: events either side of the expiry, and the
+/// relay's answer under [`EXPIRED_RULE`].
+fn expired_vectors() -> Value {
+    let request = signed(
+        AGENT_SECRET,
+        governance::KIND_ACTION_REQUEST,
+        NOW,
+        vec![
+            tag(&["d", CASE_ID]),
+            tag(&["level", "content"]),
+            tag(&["context_url", IRI]),
+        ],
+        canonical_json_string(&json!({ "iri": IRI, "stale_after": "2026-09-22T13:00:00Z" })),
+    );
+    let expiry = nostr_bbs_core::ontology_governance::stale_after_from_content(&request.content)
+        .expect("a readable expiry");
+    assert_eq!(expiry, NOW as i64 + 3_600);
+    let at = expiry as u64;
+    let approve = json!({ "action": "approve", "reasoning": HUMAN_RATIONALE });
+    let reject = json!({ "action": "reject", "reasoning": HUMAN_RATIONALE });
+    let respond = |at: u64, marker: Option<&NostrEvent>, content: &Value| {
+        let e = match marker {
+            Some(target) => tag(&["e", &target.id, "", "supersedes"]),
+            None => tag(&["e", &request.id]),
+        };
+        signed(
+            HUMAN_SECRET,
+            governance::KIND_ACTION_RESPONSE,
+            at,
+            vec![tag(&["d", CASE_ID]), e],
+            canonical_json_string(content),
+        )
+    };
+    let in_time = respond(at - 60, None, &approve);
+    let appeal = |at: u64| {
+        signed(
+            AGENT_SECRET,
+            governance::KIND_ACTION_REQUEST,
+            at,
+            vec![
+                tag(&["d", &format!("{CASE_ID}:appeal-1")]),
+                tag(&["case", CASE_ID]),
+                tag(&["e", &in_time.id, "", "appeal"]),
+            ],
+            canonical_json_string(&json!({ "fields": { "grounds": "Misread." } })),
+        )
+    };
+    let cases: Vec<(&str, Option<i64>, NostrEvent)> = vec![
+        ("decision-before-expiry", Some(expiry), in_time.clone()),
+        (
+            "decision-in-the-expiry-second",
+            Some(expiry),
+            respond(at, None, &approve),
+        ),
+        (
+            "decision-one-second-late",
+            Some(expiry),
+            respond(at + 1, None, &approve),
+        ),
+        (
+            "rejection-one-second-late",
+            Some(expiry),
+            respond(at + 1, None, &reject),
+        ),
+        (
+            "decision-on-a-case-with-no-expiry",
+            None,
+            respond(at + 1, None, &approve),
+        ),
+        (
+            "supersession-that-adopts-after-expiry",
+            Some(expiry),
+            respond(at + 1, Some(&in_time), &approve),
+        ),
+        (
+            "supersession-that-rejects-after-expiry",
+            Some(expiry),
+            respond(at + 1, Some(&in_time), &reject),
+        ),
+        ("appeal-in-the-expiry-second", Some(expiry), appeal(at)),
+        ("appeal-after-expiry", Some(expiry), appeal(at + 1)),
+    ];
+    let vectors: Vec<Value> = cases
+        .into_iter()
+        .map(|(name, stale_after, event)| {
+            let refusal = governance::expired_proposal_refusal(&event, stale_after);
+            json!({
+                "name": name,
+                "stale_after": stale_after,
+                "admitted": refusal.is_none(),
+                "refusal": refusal,
+                "event": event,
+            })
+        })
+        .collect();
+    let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
+    assert_eq!(
+        admitted,
+        [true, true, false, false, true, false, true, true, false]
+    );
+    assert_eq!(governance::PROPOSAL_EXPIRED, "blocked: proposal_expired");
+    json!({ "rule": EXPIRED_RULE, "request": request, "vectors": vectors })
+}
+
 /// File name of the appeal vectors in the contract directory.
 const APPEAL_FILE: &str = "appeal-vectors.json";
 
@@ -1956,6 +2066,7 @@ fn governance_golden_files_match_the_crate() {
     expected.push((CASE_HOLDING_FILE.into(), render(&case_holding_vectors())));
     expected.push((SUPERSESSION_FILE.into(), render(&supersession_vectors())));
     expected.push((FIRST_ORDER_FILE.into(), render(&first_order_vectors())));
+    expected.push((EXPIRED_FILE.into(), render(&expired_vectors())));
     expected.push((APPEAL_FILE.into(), render(&appeal_vectors())));
     expected.push((
         AGENT_NAMESPACE_FILE.into(),

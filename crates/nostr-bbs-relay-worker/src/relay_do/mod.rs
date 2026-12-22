@@ -44,11 +44,17 @@ mod kanban_gate;
 #[cfg(test)]
 mod moderator_removal_tests;
 #[cfg(test)]
+mod proposal_expiry_tests;
+#[cfg(test)]
 mod removal_is_a_fact_tests;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
 mod mod_cache;
+#[cfg(test)]
+mod nip17_adoption_tests;
 mod nip42;
 mod nip_handlers;
+#[cfg(test)]
+mod panel_action_tests;
 mod panel_binding;
 #[cfg(test)]
 mod panel_binding_tests;
@@ -81,6 +87,8 @@ pub(crate) use panel_binding::{
 use read_cache::{ActivityLedger, TtlCache, LOOKUP_TTL_SECS, NEGATIVE_LOOKUP_TTL_SECS};
 #[cfg(test)]
 pub(crate) use storage::ADDRESSABLE_INSERT_SQL;
+#[cfg(test)]
+pub(crate) use storage::WHITELIST_LOOKUP_SQL;
 
 #[cfg(feature = "test-exports")]
 #[doc(hidden)]
@@ -178,15 +186,8 @@ pub struct NostrRelayDO {
     pub(crate) admin_cache: AdminCache,
     /// ADR-2018: 60s-TTL memo of channel → zone (positive results only).
     pub(crate) channel_zone_cache: TtlCache<String>,
-    /// F4: 60s-TTL memo of a referenced event id -> its channel (`None`: the
-    /// target is stored but not channel-scoped). Unknown targets are not
-    /// cached (they may arrive later).
-    pub(crate) ref_target_cache: TtlCache<Vec<String>>,
-    /// F4: short-TTL memo of referenced ids that resolved to nothing stored.
-    pub(crate) ref_unknown_cache: TtlCache<()>,
-    /// F4: short-TTL memo of referenced ids that resolved through their own
-    /// targets, or are stored but cannot be placed (see `reference_lookup`).
-    pub(crate) ref_settled_cache: TtlCache<reference_lookup::Placement>,
+    /// F4: memos of the channels referenced event ids belong to.
+    pub(crate) ref_memos: reference_lookup::TargetMemos,
     /// Short-TTL memo of channels with no channel_zones row (finding 4).
     pub(crate) channel_zone_none_cache: TtlCache<()>,
     /// Memory copy of message-count snapshots per `(value, since)`; the
@@ -246,9 +247,10 @@ impl DurableObject for NostrRelayDO {
             mod_cache: ModCache::new(),
             admin_cache: AdminCache::new(),
             channel_zone_cache: TtlCache::new(LOOKUP_TTL_SECS),
-            ref_target_cache: TtlCache::new(LOOKUP_TTL_SECS),
-            ref_unknown_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
-            ref_settled_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
+            ref_memos: reference_lookup::TargetMemos::new(
+                LOOKUP_TTL_SECS,
+                NEGATIVE_LOOKUP_TTL_SECS,
+            ),
             channel_zone_none_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
             count_cache: TtlCache::new(read_cache::COUNT_CACHE_TTL_SECS),
             count_inflight: RefCell::new(std::collections::HashSet::new()),

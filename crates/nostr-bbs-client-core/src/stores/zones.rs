@@ -312,21 +312,15 @@ pub fn resolve_zone_param<'a>(param: &str, zones: &'a [Zone]) -> Option<&'a Zone
 /// prefixed by (`"<zone>-..."`). Falls back to the first zone so channels never
 /// silently disappear from the index.
 ///
+/// With nested ids (`members`, `members-inner`) the longest id that matches
+/// wins, whatever the config order ([`zone_id_naming`]).
+///
 /// This is the single canonical resolver — previously copied verbatim into
 /// `forums.rs`, `section.rs`, `category.rs` and `channel.rs` (audit M1), and
 /// the inverse predicate [`section_routes_to_zone`] is derived from it.
 pub fn section_to_zone(section: &str, zones: &[Zone]) -> Option<String> {
-    let sec = section.to_lowercase();
-    // Exact id match.
-    if let Some(z) = zones.iter().find(|z| z.id.to_lowercase() == sec) {
-        return Some(z.id.clone());
-    }
-    // Prefix match: "<zone-id>-suffix".
-    if let Some(z) = zones
-        .iter()
-        .find(|z| sec.starts_with(&format!("{}-", z.id.to_lowercase())))
-    {
-        return Some(z.id.clone());
+    if let Some(id) = zone_id_for_section(section, zones) {
+        return Some(id);
     }
     // Catch-all: first zone so unrouted channels remain visible.
     zones.first().map(|z| z.id.clone())
@@ -406,14 +400,25 @@ pub fn media_target_for_section(
 /// that writes: binding a channel on the relay (`channel_zones`) changes who may
 /// read and write it, so only a section that names its zone may be bound.
 pub fn zone_id_for_section(section: &str, zones: &[Zone]) -> Option<String> {
+    zone_id_naming(section, zones.iter().map(|z| z.id.as_str())).map(str::to_string)
+}
+
+/// The one of `ids` that `section` names: the id it equals, else the longest
+/// id it extends (`<id>-…`), case-insensitively. The longest, so that a
+/// section of zone `members-inner` is never taken for one of `members`.
+pub fn zone_id_naming<'a>(
+    section: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
     let sec = section.to_lowercase();
-    zones
-        .iter()
-        .find(|z| {
-            let id = z.id.to_lowercase();
-            sec == id || sec.starts_with(&format!("{id}-"))
+    ids.into_iter()
+        .filter(|id| {
+            !id.is_empty()
+                && sec
+                    .strip_prefix(&id.to_lowercase())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
         })
-        .map(|z| z.id.clone())
+        .max_by_key(|id| id.len())
 }
 
 /// Compare two section ids for zone-tile ordering. An operator-pinned section
@@ -639,6 +644,36 @@ mod tests {
             section_to_zone("home-lobby", &zones),
             Some("public".to_string())
         );
+    }
+
+    #[test]
+    fn nested_zone_ids_are_told_apart_in_any_order() {
+        use crate::utils::restricted_media::{media_target_for, MediaTarget};
+        let mut zones: Vec<Zone> = serde_json::from_value(serde_json::json!([
+            { "id": "members" }, { "id": "members-inner", "encrypted": true }, { "id": "mem" },
+        ]))
+        .unwrap();
+        for _ in 0..2 {
+            let ids: Vec<String> = zones.iter().map(|z| z.id.clone()).collect();
+            for (section, want) in [
+                ("members", "members"),
+                ("members-chat", "members"),
+                ("members-inner", "members-inner"),
+                ("Members-Inner-chat", "members-inner"),
+                ("members-innermost", "members"),
+                ("mem-a", "mem"),
+            ] {
+                assert_eq!(zone_id_for_section(section, &zones).as_deref(), Some(want));
+                assert_eq!(section_to_zone(section, &zones).as_deref(), Some(want));
+                assert_eq!(
+                    media_target_for(Some(section), Some(&ids)),
+                    MediaTarget::Zone(want.into()),
+                    "{section}"
+                );
+            }
+            assert_eq!(zone_id_for_section("membership", &zones), None);
+            zones.reverse();
+        }
     }
 
     #[test]
