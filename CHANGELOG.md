@@ -17,6 +17,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **An approved card move is for the text that was asked about** (KF-77). An approval request names the card's title and
   description, and a move with other text is refused (`kanban_approval_text_changed`). `KANBAN_APPROVAL_GATE` still ships
   as `warn`; ask again for moves already pending before setting `enforce`.
+- **What refers to a card follows its board's zone** (KF-79), relay, auth worker and retro client. No schema change.
+  - Agent intents, kanban approval requests and decisions, and other events that name a board or card are read by those
+    who may read the board, their author and admins; an intent also by the agent it names, once signed in. An intent,
+    request or calendar event must carry its board's zone (`blocked: kanban_reference_zone_mismatch`).
+  - `GET /api/governance/cases`, `/cases/{id}` and `/decisions`, and the rationale check, serve a kanban case only to
+    admins and to whoever asked, and a kanban decision only to admins. Other cases are unchanged.
+  - The retro client sends intents and approval requests through the shared builders: "Agent" asks for the agent's key,
+    and a move keeps the card's due date.
 - **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
 - The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
 

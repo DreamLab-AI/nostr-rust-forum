@@ -10,6 +10,7 @@ version whose zone tag says anything else, and a board keeps the zone it was fir
 |---|---|
 | `blocked: kanban_card_zone_mismatch` | the card version's zone is not its stored board's |
 | `blocked: kanban_board_zone_fixed` | the board version's zone is not the stored one's (an admin's own boards are exempt) |
+| `blocked: kanban_reference_zone_mismatch` | an intent, approval request or calendar event about a board does not carry that board's zone |
 | `error: could not look up the board; retry` | storage failed; nothing was stored |
 
 ## Versions stored before the rule
@@ -34,6 +35,26 @@ wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
 A card whose board is not stored is not listed; it is judged by its own zone tag until the board exists.
 
 The file names members' keys and private zones: delete it afterwards.
+
+## What refers to a card
+
+An agent intent (38000), a kanban approval request (31402) or decision (31403), and any other event that names a board or
+card is read by the zone of that board: by those who may read it, the event's author and admins. The agent an intent names
+in `p` reads that intent, on a signed-in connection, and nothing else by it. To let an agent read the board and its cards,
+add its key to the allow-list with a cohort that may read the zone.
+
+This applies at once to events already stored; there is nothing to migrate. To count them by board zone (no names, no
+text; `other_tag` is how many carry another zone tag or none):
+
+```
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
+  --command "$(grep -v '^--' scripts/sql/kanban-requests-by-board-zone.sql)"
+```
+
+An agent or bridge that reads intents must sign in to the relay (NIP-42). In the auth worker's governance routes, kanban
+cases go to admins and to whoever asked, and kanban decisions to admins; the board reads its requests from the relay.
+Every other case is served as before. The retro client's approval requests made before it used the shared builder cannot
+approve a move: cancel the move and ask again.
 
 ## Approvals
 

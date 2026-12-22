@@ -917,6 +917,35 @@ mod tests {
     }
 
     #[test]
+    fn the_operators_query_counts_what_quotes_a_card() {
+        const QUERY: &str =
+            include_str!("../../../../scripts/sql/kanban-requests-by-board-zone.sql");
+        let plain = event(31402, AGENT, None, vec![t(&["d", "x"])]);
+        let conn = db(&[
+            board(Some("family")),
+            intent(Some("family")),
+            intent(None),
+            result_request(Some("public")),
+            plain,
+        ]);
+        let mut query = conn.prepare(QUERY).unwrap();
+        let rows: Vec<(u64, String, u64, u64)> = query
+            .query_map([], |r| {
+                Ok((
+                    r.get("kind")?,
+                    r.get("board_zone")?,
+                    r.get("events")?,
+                    r.get("other_tag")?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let family = || "family".to_string();
+        assert_eq!(rows, [(31402, family(), 1, 1), (38000, family(), 2, 1)]);
+    }
+
+    #[test]
     fn what_quotes_a_card_must_carry_its_boards_zone() {
         let family = [StoredBoard::Zone(Some("family".into()))];
         for make in [intent, result_request] {
