@@ -21,6 +21,7 @@ use nostr_bbs_core::{
 };
 
 use super::nip_handlers::ViewerContext;
+use super::read_cache::TtlCache;
 use super::NostrRelayDO;
 use crate::zone_config::ZoneConfig;
 
@@ -296,25 +297,58 @@ fn may_quote(kind: u64, zone: &str, cohorts: &[String], zones: &ZoneConfig) -> b
         || (kind == KIND_ACTION_REQUEST && zones.can_read(zone, cohorts, false))
 }
 
-impl NostrRelayDO {
-    /// [`write_zone`] of an incoming kanban event, its board read from storage.
-    pub(crate) async fn kanban_write_zone(
+/// Where the stored boards, cards and requests an event names are read.
+/// `Err` is a storage failure.
+pub(crate) trait KanbanStore {
+    /// The board stored at `(pubkey, d)`.
+    async fn board(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()>;
+    /// The card version `pubkey` holds at `d`.
+    async fn card(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()>;
+    /// The kanban approval request `id`.
+    async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()>;
+}
+
+impl KanbanStore for NostrRelayDO {
+    async fn board(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
+        self.kanban_board_event(pubkey, d).await
+    }
+
+    async fn card(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
+        self.kanban_card_event(pubkey, d).await
+    }
+
+    async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()> {
+        self.kanban_request_event(id).await
+    }
+}
+
+/// The rules above, asked of what is stored. Boards read for reading are
+/// remembered for a few seconds, so a page of cards costs one lookup.
+pub(crate) struct Boards<'a, S> {
+    store: &'a S,
+    memory: &'a TtlCache<StoredBoard>,
+    now: u64,
+}
+
+impl<S: KanbanStore> Boards<'_, S> {
+    /// [`write_zone`] of an incoming kanban event.
+    async fn write_zone(
         &self,
         event: &NostrEvent,
         is_admin: bool,
     ) -> Result<Option<String>, &'static str> {
         let board = match board_of(event) {
-            Some((pubkey, d)) => self.stored_board(&pubkey, &d).await,
+            Some((pubkey, d)) => self.stored(&pubkey, &d).await,
             None => StoredBoard::Absent,
         };
         write_zone(event, &board, is_admin)
     }
 
     /// [`readers`] of a kanban event.
-    pub(crate) async fn kanban_readers(&self, event: &NostrEvent) -> Readers {
+    async fn readers(&self, event: &NostrEvent) -> Readers {
         let board = match board_of(event) {
             Some((pubkey, d)) if event.kind != KIND_KANBAN_BOARD => {
-                self.remembered_board(KIND_KANBAN_BOARD, &pubkey, &d).await
+                self.remembered(KIND_KANBAN_BOARD, &pubkey, &d).await
             }
             _ => StoredBoard::Absent,
         };
@@ -322,31 +356,40 @@ impl NostrRelayDO {
     }
 
     /// [`quote_readers`] of an event that quotes a card, `None` for any other.
-    pub(crate) async fn kanban_quote_readers(&self, event: &NostrEvent) -> Option<Readers> {
+    async fn quote_readers(&self, event: &NostrEvent) -> Option<Readers> {
         let named = quoted(event)?;
         if named.len() > MAX_QUOTED {
             return Some(Readers::AuthorOnly);
         }
-        let mut boards = Vec::with_capacity(named.len());
-        for (kind, pubkey, d) in &named {
-            boards.push(self.remembered_board(*kind, pubkey, d).await);
-        }
+        let mut boards = self.remembered_all(&named).await;
         if let Some(id) = request_to_ask(event, &named) {
-            boards.push(self.remembered_request_board(event, id).await);
+            boards.push(self.of_request(event, id).await);
         }
         Some(quote_readers(event, &boards))
     }
 
-    /// [`board_of_request`] of the stored request `id`, remembered as
-    /// [`Self::remembered_board`] is.
-    async fn remembered_request_board(&self, decision: &NostrEvent, id: &str) -> StoredBoard {
+    /// Why an event that quotes a card is refused before it is stored
+    /// ([`quote_refusal`]), its boards read afresh.
+    async fn quote_refusal(&self, event: &NostrEvent) -> Option<&'static str> {
+        let named = quoted(event)?;
+        if named.len() > MAX_QUOTED {
+            return Some(QUOTE_ZONE_REFUSAL);
+        }
+        let mut boards = Vec::with_capacity(named.len());
+        for (kind, pubkey, d) in &named {
+            boards.push(self.quoted(*kind, pubkey, d).await);
+        }
+        quote_refusal(event, &boards)
+    }
+
+    /// [`board_of_request`] of the stored request `id`, remembered.
+    async fn of_request(&self, decision: &NostrEvent, id: &str) -> StoredBoard {
         let case = super::filter::d_tag_value(decision);
         let key = format!("{KIND_ACTION_REQUEST}:{id}:{case}");
-        let now = crate::auth::js_now_secs();
-        if let Some(board) = self.board_zone_cache.get(&key, now) {
+        if let Some(board) = self.memory.get(&key, self.now) {
             return board;
         }
-        let board = match self.kanban_request_event(id).await {
+        let board = match self.store.request(id).await {
             Err(()) => StoredBoard::Unknown,
             Ok(None) => StoredBoard::Absent,
             Ok(Some(request)) => {
@@ -354,15 +397,96 @@ impl NostrRelayDO {
                 if named.len() > MAX_QUOTED {
                     return StoredBoard::Unknown;
                 }
-                let mut boards = Vec::with_capacity(named.len());
-                for (kind, pubkey, d) in &named {
-                    boards.push(self.remembered_board(*kind, pubkey, d).await);
-                }
-                board_of_request(decision, &request, &boards)
+                board_of_request(decision, &request, &self.remembered_all(&named).await)
             }
         };
-        self.remember_board(&key, &board, now);
+        self.remember(&key, &board);
         board
+    }
+
+    async fn remembered_all(&self, named: &[(u64, String, String)]) -> Vec<StoredBoard> {
+        let mut boards = Vec::with_capacity(named.len());
+        for (kind, pubkey, d) in named {
+            boards.push(self.remembered(*kind, pubkey, d).await);
+        }
+        boards
+    }
+
+    /// [`Self::quoted`], remembered.
+    async fn remembered(&self, kind: u64, pubkey: &str, d: &str) -> StoredBoard {
+        let key = format!("{kind}:{pubkey}:{d}");
+        if let Some(board) = self.memory.get(&key, self.now) {
+            return board;
+        }
+        let board = self.quoted(kind, pubkey, d).await;
+        self.remember(&key, &board);
+        board
+    }
+
+    /// A failed lookup is not remembered.
+    fn remember(&self, key: &str, board: &StoredBoard) {
+        if *board == StoredBoard::Unknown {
+            return;
+        }
+        // An event may name any board, stored or not: keep the memo small.
+        if self.memory.len() >= BOARD_ZONE_CACHE_MAX {
+            self.memory.clear();
+        }
+        self.memory.insert(key, board.clone(), self.now);
+    }
+
+    /// The board at a coordinate, or the board of the card there. A card whose
+    /// board is not stored answers with its own zone.
+    async fn quoted(&self, kind: u64, pubkey: &str, d: &str) -> StoredBoard {
+        if kind == KIND_KANBAN_BOARD {
+            return self.stored(pubkey, d).await;
+        }
+        let card = match self.store.card(pubkey, d).await {
+            Ok(Some(card)) => card,
+            Ok(None) => return StoredBoard::Absent,
+            Err(()) => return StoredBoard::Unknown,
+        };
+        let board = match board_of(&card) {
+            Some((pubkey, d)) => self.stored(&pubkey, &d).await,
+            None => StoredBoard::Absent,
+        };
+        match board {
+            StoredBoard::Absent => StoredBoard::Zone(read_zone_tag(&card).map(str::to_string)),
+            known => known,
+        }
+    }
+
+    async fn stored(&self, pubkey: &str, d: &str) -> StoredBoard {
+        StoredBoard::from_lookup(&self.store.board(pubkey, d).await)
+    }
+}
+
+impl NostrRelayDO {
+    fn boards(&self) -> Boards<'_, Self> {
+        Boards {
+            store: self,
+            memory: &self.board_zone_cache,
+            now: crate::auth::js_now_secs(),
+        }
+    }
+
+    /// The zone whose write access an incoming kanban event needs, or its refusal.
+    pub(crate) async fn kanban_write_zone(
+        &self,
+        event: &NostrEvent,
+        is_admin: bool,
+    ) -> Result<Option<String>, &'static str> {
+        self.boards().write_zone(event, is_admin).await
+    }
+
+    /// Who may read a kanban event.
+    pub(crate) async fn kanban_readers(&self, event: &NostrEvent) -> Readers {
+        self.boards().readers(event).await
+    }
+
+    /// Who may read an event that quotes a card, `None` for any other event.
+    pub(crate) async fn kanban_quote_readers(&self, event: &NostrEvent) -> Option<Readers> {
+        self.boards().quote_readers(event).await
     }
 
     /// Why `event` is refused for the zone of a card it quotes, or `None`.
@@ -376,17 +500,10 @@ impl NostrRelayDO {
         if !is_quote_checked_on_write(event) {
             return None;
         }
-        let named = quoted(event)?;
-        if named.len() > MAX_QUOTED {
-            return Some(QUOTE_ZONE_REFUSAL);
-        }
-        let mut boards = Vec::with_capacity(named.len());
-        for (kind, pubkey, d) in &named {
-            boards.push(self.quoted_board(*kind, pubkey, d).await);
-        }
-        if let Some(reason) = quote_refusal(event, &boards) {
+        if let Some(reason) = self.boards().quote_refusal(event).await {
             return Some(reason);
         }
+        quoted(event)?;
         let zone = read_zone_tag(event)?;
         if is_admin {
             return None;
@@ -395,60 +512,13 @@ impl NostrRelayDO {
         let zones = ZoneConfig::load(&self.env);
         (!may_quote(event.kind, zone, &cohorts, &zones)).then_some("blocked: zone access denied")
     }
-
-    /// [`Self::quoted_board`], remembered for a few seconds, so a page of cards
-    /// costs one lookup.
-    async fn remembered_board(&self, kind: u64, pubkey: &str, d: &str) -> StoredBoard {
-        let key = format!("{kind}:{pubkey}:{d}");
-        let now = crate::auth::js_now_secs();
-        if let Some(board) = self.board_zone_cache.get(&key, now) {
-            return board;
-        }
-        let board = self.quoted_board(kind, pubkey, d).await;
-        self.remember_board(&key, &board, now);
-        board
-    }
-
-    fn remember_board(&self, key: &str, board: &StoredBoard, now: u64) {
-        if *board == StoredBoard::Unknown {
-            return;
-        }
-        // An event may name any board, stored or not: keep the memo small.
-        if self.board_zone_cache.len() >= BOARD_ZONE_CACHE_MAX {
-            self.board_zone_cache.clear();
-        }
-        self.board_zone_cache.insert(key, board.clone(), now);
-    }
-
-    /// The board at a coordinate, or the board of the card there. A card whose
-    /// board is not stored answers with its own zone.
-    async fn quoted_board(&self, kind: u64, pubkey: &str, d: &str) -> StoredBoard {
-        if kind == KIND_KANBAN_BOARD {
-            return self.stored_board(pubkey, d).await;
-        }
-        let card = match self.kanban_card_event(pubkey, d).await {
-            Ok(Some(card)) => card,
-            Ok(None) => return StoredBoard::Absent,
-            Err(()) => return StoredBoard::Unknown,
-        };
-        let board = match board_of(&card) {
-            Some((pubkey, d)) => self.stored_board(&pubkey, &d).await,
-            None => StoredBoard::Absent,
-        };
-        match board {
-            StoredBoard::Absent => StoredBoard::Zone(read_zone_tag(&card).map(str::to_string)),
-            known => known,
-        }
-    }
-
-    async fn stored_board(&self, pubkey: &str, d: &str) -> StoredBoard {
-        StoredBoard::from_lookup(&self.kanban_board_event(pubkey, d).await)
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::kanban_gate::SELECT_BOARD_SQL;
+    use super::super::kanban_gate::{
+        SELECT_BOARD_SQL, SELECT_CARD_BY_ADDRESS_SQL, SELECT_REQUEST_SQL,
+    };
     use super::*;
     use nostr_bbs_core::KIND_KANBAN_CARD;
     use rusqlite::{params, Connection, OptionalExtension};
@@ -736,9 +806,16 @@ mod tests {
         let own = include_str!("kanban_zone.rs");
         let own = squeezed(&own[..own.find("#[cfg(test)]").unwrap()]);
         for lines in [
-            "async fn stored_board(&self, pubkey: &str, d: &str) -> StoredBoard { \
-             StoredBoard::from_lookup(&self.kanban_board_event(pubkey, d).await) }",
-            "Ok(None) => return StoredBoard::Absent, Err(()) => return StoredBoard::Unknown,",
+            "async fn board(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> { \
+             self.kanban_board_event(pubkey, d).await }",
+            "async fn card(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> { \
+             self.kanban_card_event(pubkey, d).await }",
+            "async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()> { \
+             self.kanban_request_event(id).await }",
+            "{ self.boards().write_zone(event, is_admin).await }",
+            "{ self.boards().readers(event).await }",
+            "{ self.boards().quote_readers(event).await }",
+            "if let Some(reason) = self.boards().quote_refusal(event).await { return Some(reason); }",
         ] {
             assert!(own.contains(lines), "{lines}");
         }
@@ -754,6 +831,10 @@ mod tests {
             );
             assert!(body.find(&ask).is_some_and(|at| at < 300), "{name}");
         }
+        assert!(gate.contains(
+            "let rows = self .kanban_query_events(SELECT_REQUEST_SQL, &[JsValue::from_str(id)]) \
+             .await?;"
+        ));
     }
 
     /// The operator's query lists exactly the versions the rule leaves out.
@@ -920,28 +1001,200 @@ mod tests {
         }
     }
 
-    /// Whether `v` is sent `e` from a database holding `stored`, looked up as the
-    /// handler does.
-    fn sent(stored: &[NostrEvent], e: &NostrEvent, v: &ViewerContext) -> bool {
-        let lookups = |e: &NostrEvent| -> Vec<StoredBoard> {
-            let named = quoted(e).unwrap_or_default();
-            named.iter().map(|_| lookup(stored, &board(None))).collect()
-        };
-        let mut boards = lookups(e);
-        if let Some(id) = request_to_ask(e, &quoted(e).unwrap_or_default()) {
-            boards.push(match stored.iter().find(|r| r.id == id) {
-                Some(request) => board_of_request(e, request, &lookups(request)),
-                None => StoredBoard::Absent,
-            });
+    /// A store of `events`, read with the Worker's own statements. It counts the
+    /// lookups, and fails those of the kinds in `failing`.
+    struct Stored {
+        conn: Connection,
+        failing: std::cell::RefCell<Vec<u64>>,
+        asked: std::cell::Cell<usize>,
+        memory: TtlCache<StoredBoard>,
+    }
+
+    impl Stored {
+        fn new(events: &[NostrEvent]) -> Self {
+            let conn = db(events);
+            // A request is found by its own id.
+            for (i, e) in events.iter().enumerate() {
+                if e.kind == KIND_ACTION_REQUEST {
+                    let ids = params![e.id, format!("{i:064}")];
+                    conn.execute("UPDATE events SET id = ?1 WHERE id = ?2", ids)
+                        .unwrap();
+                }
+            }
+            Self {
+                conn,
+                failing: Default::default(),
+                asked: Default::default(),
+                memory: TtlCache::new(5),
+            }
         }
-        reads(e, &boards, v)
+
+        fn at(&self, now: u64) -> Boards<'_, Self> {
+            Boards {
+                store: self,
+                memory: &self.memory,
+                now,
+            }
+        }
+
+        fn first(
+            &self,
+            kind: u64,
+            sql: &str,
+            with: &[&dyn rusqlite::ToSql],
+        ) -> Result<Option<NostrEvent>, ()> {
+            self.asked.set(self.asked.get() + 1);
+            if self.failing.borrow().contains(&kind) {
+                return Err(());
+            }
+            let row = self.conn.query_row(sql, with, |r| {
+                let tags: String = r.get("tags")?;
+                let pubkey: String = r.get("pubkey")?;
+                let mut e = event(kind, &pubkey, None, serde_json::from_str(&tags).unwrap());
+                e.id = r.get("id")?;
+                Ok(e)
+            });
+            Ok(row.optional().unwrap())
+        }
+    }
+
+    impl KanbanStore for Stored {
+        async fn board(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
+            self.first(KIND_KANBAN_BOARD, SELECT_BOARD_SQL, &[&pubkey, &d])
+        }
+
+        async fn card(&self, pubkey: &str, d: &str) -> Result<Option<NostrEvent>, ()> {
+            self.first(KIND_KANBAN_CARD, SELECT_CARD_BY_ADDRESS_SQL, &[&pubkey, &d])
+        }
+
+        async fn request(&self, id: &str) -> Result<Option<NostrEvent>, ()> {
+            self.first(KIND_ACTION_REQUEST, SELECT_REQUEST_SQL, &[&id])
+        }
+    }
+
+    /// Runs a future that never waits.
+    fn ready<F: std::future::Future>(future: F) -> F::Output {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("the store never waits"),
+        }
+    }
+
+    /// Whether `v` is sent `e` from a database holding `stored`.
+    fn sent(stored: &[NostrEvent], e: &NostrEvent, v: &ViewerContext) -> bool {
+        match ready(Stored::new(stored).at(0).quote_readers(e)) {
+            Some(readers) => permits(&readers, e, v, &zones()),
+            None => true,
+        }
+    }
+
+    /// An intent that names a card by its own coordinate and no board.
+    fn names_card(author: &str) -> NostrEvent {
+        let card = t(&["a", &format!("30302:{author}:card1")]);
+        event(KIND_AGENT_INTENT, OWNER, None, vec![card])
+    }
+
+    #[test]
+    fn a_card_named_alone_is_read_by_its_boards_zone() {
+        let member = viewer(Some(OTHER), &["family"]);
+        let stored = [board(Some("family")), card(Some("family"))];
+        assert!(sent(&stored, &names_card(MEMBER), &member));
+        for v in outsiders() {
+            assert!(!sent(&stored, &names_card(MEMBER), &v));
+        }
+        // On an open board, everyone.
+        let open = [board(None), card(None)];
+        assert!(sent(&open, &names_card(MEMBER), &viewer(None, &[])));
+        // Another author's card of that name is not stored.
+        assert!(!sent(&open, &names_card(OTHER), &viewer(None, &[])));
+        // A card whose board is not stored answers with its own zone.
+        for (own, zone) in [(Some("family"), Some("family".to_string())), (None, None)] {
+            let store = Stored::new(&[card(own)]);
+            assert_eq!(
+                ready(store.at(0).quoted(KIND_KANBAN_CARD, MEMBER, "card1")),
+                StoredBoard::Zone(zone)
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_lookup_is_an_unknown_board_and_is_not_remembered() {
+        let store = Stored::new(&[board(None), card(None)]);
+        for (kind, pubkey, d) in [
+            (KIND_KANBAN_BOARD, OWNER, "board1"),
+            (KIND_KANBAN_CARD, MEMBER, "card1"),
+        ] {
+            store.failing.replace(vec![kind]);
+            let boards = store.at(0);
+            assert_eq!(
+                ready(boards.remembered(kind, pubkey, d)),
+                StoredBoard::Unknown
+            );
+            store.failing.replace(vec![]);
+            assert_eq!(
+                ready(boards.remembered(kind, pubkey, d)),
+                StoredBoard::Zone(None)
+            );
+            // Remembered now: a failure no longer shows, until it expires.
+            store.failing.replace(vec![kind]);
+            let asked = store.asked.get();
+            assert_eq!(
+                ready(boards.remembered(kind, pubkey, d)),
+                StoredBoard::Zone(None)
+            );
+            assert_eq!(store.asked.get(), asked);
+            assert_eq!(
+                ready(store.at(5).remembered(kind, pubkey, d)),
+                StoredBoard::Unknown
+            );
+        }
+        // A write asks afresh, and is told to try again.
+        store.failing.replace(vec![KIND_KANBAN_BOARD]);
+        let writes = ready(store.at(0).write_zone(&card(None), false));
+        assert_eq!(writes, Err(BOARD_LOOKUP_REFUSAL));
+        let refused = ready(store.at(0).quote_refusal(&intent(None)));
+        assert_eq!(refused, Some(BOARD_LOOKUP_REFUSAL));
+        assert_eq!(ready(store.at(5).readers(&card(None))), Readers::AuthorOnly);
+    }
+
+    /// Two authors' boards of one name are two boards, remembered or not.
+    #[test]
+    fn a_board_is_remembered_under_its_author() {
+        let mut other = board(None);
+        other.pubkey = OTHER.into();
+        let store = Stored::new(&[board(Some("family")), other]);
+        for _ in 0..2 {
+            for (author, zone) in [(OWNER, Some("family".to_string())), (OTHER, None)] {
+                assert_eq!(
+                    ready(store.at(0).remembered(KIND_KANBAN_BOARD, author, "board1")),
+                    StoredBoard::Zone(zone)
+                );
+            }
+        }
+        assert_eq!(store.asked.get(), 2);
+    }
+
+    #[test]
+    fn an_upper_case_reference_to_a_card_counts() {
+        for coord in [
+            format!("30302:{MEMBER}:card1"),
+            format!("30301:{OWNER}:board1"),
+        ] {
+            let comment = event(1111, MEMBER, None, vec![t(&["A", &coord])]);
+            let stored = [board(Some("family")), card(Some("family"))];
+            for v in outsiders() {
+                assert!(!sent(&stored, &comment, &v), "{coord}");
+            }
+            assert!(sent(&stored, &comment, &viewer(Some(OTHER), &["family"])));
+        }
     }
 
     /// A stored request, and a decision on it that names nothing but its `d` and
     /// `e`, as the governance pages sign one.
     fn request_and_bare_decision(zone: Option<&str>) -> (NostrEvent, NostrEvent) {
         let mut request = result_request(zone);
-        request.id = format!("{:064}", 1);
+        request.id = "7".repeat(64);
         let e = t(&["e", &request.id]);
         let decision = event(31403, OWNER, None, vec![t(&["d", "kanban-approval:1"]), e]);
         (request, decision)
@@ -1041,21 +1294,20 @@ mod tests {
             ));
             assert!(reads(&bare, &stands_for, &viewer(Some(OWNER), &[])));
         }
-        // The lookup itself: only in the Workers runtime, so by its text.
-        let src = include_str!("kanban_zone.rs");
-        let body = &src[src.find("async fn remembered_request_board(").unwrap()..];
-        let body = &body[..body.find("\n    }\n").unwrap()];
-        for line in [
-            "Err(()) => StoredBoard::Unknown,",
-            "Ok(None) => StoredBoard::Absent,",
-            "return StoredBoard::Unknown;",
-            "board_of_request(decision, &request, &boards)",
-        ] {
-            assert!(body.contains(line), "{line}");
+        // The lookup itself, and that a failure is not remembered.
+        let store = Stored::new(&[board(None), request]);
+        for failing in [KIND_ACTION_REQUEST, KIND_KANBAN_BOARD] {
+            store.failing.replace(vec![failing]);
+            assert_eq!(
+                ready(store.at(0).quote_readers(&bare)),
+                Some(Readers::AuthorOnly)
+            );
         }
-        let readers = &src[src.find("fn kanban_quote_readers(").unwrap()..];
-        let asked = readers.find("if let Some(id) = request_to_ask(event, &named) {");
-        assert!(asked.unwrap() < readers.find("Some(quote_readers(event, &boards))").unwrap());
+        store.failing.replace(vec![]);
+        assert_eq!(
+            ready(store.at(0).quote_readers(&bare)),
+            Some(Readers::Everyone)
+        );
     }
 
     /// Governance decisions that are not about a card go to everyone as before,
@@ -1245,25 +1497,16 @@ mod tests {
 
     #[test]
     fn an_event_that_names_too_many_boards_is_not_looked_up() {
-        let src = include_str!("kanban_zone.rs");
-        for (asks, answer) in [
-            (
-                "fn kanban_quote_readers(",
-                "return Some(Readers::AuthorOnly)",
-            ),
-            (
-                "fn kanban_quote_refusal(",
-                "return Some(QUOTE_ZONE_REFUSAL)",
-            ),
-        ] {
-            let body = &src[src.find(asks).unwrap()..];
-            let bound = body.find("if named.len() > MAX_QUOTED {").unwrap();
-            let lookup = body.find("Vec::with_capacity").unwrap();
-            assert!(
-                bound < lookup && body[bound..lookup].contains(answer),
-                "{asks}"
-            );
-        }
+        let board = |n: usize| t(&["board", &format!("30301:{OWNER}:b{n}")]);
+        let mut e = event(KIND_AGENT_INTENT, MEMBER, None, (0..9).map(board).collect());
+        let store = Stored::new(&[]);
+        let boards = store.at(0);
+        assert_eq!(ready(boards.quote_readers(&e)), Some(Readers::AuthorOnly));
+        assert_eq!(ready(boards.quote_refusal(&e)), Some(QUOTE_ZONE_REFUSAL));
+        assert_eq!(store.asked.get(), 0);
+        e.tags.pop();
+        assert_eq!(ready(boards.quote_refusal(&e)), None);
+        assert_eq!(store.asked.get(), 8);
     }
 
     #[test]

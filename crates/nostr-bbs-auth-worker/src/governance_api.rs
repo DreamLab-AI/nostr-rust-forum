@@ -1093,14 +1093,34 @@ mod tests {
             let len = src[from..].find("\n}\n").unwrap();
             &src[from..from + len]
         };
+        // Word for word: whether the caller is an admin is asked of the caller, and
+        // that answer, never another, is what the rule is given.
         let here = include_str!("governance_api.rs");
-        assert!(body(here, "handle_list_cases").contains(".filter(|row| case_is_served("));
-        assert!(body(here, "handle_get_case").contains(".filter(|row| case_is_served("));
-        assert!(
-            body(here, "handle_list_decisions").contains("rows.retain(|row| decision_is_served(")
-        );
-        let check = body(include_str!("rationale_check.rs"), "handle_check");
-        assert!(check.contains("if !crate::governance_api::case_is_served("));
+        let check = include_str!("rationale_check.rs");
+        let case = ".filter(|row| case_is_served(&row.id, &row.summary, &row.created_by, &caller, is_admin))";
+        for (src, name, rule) in [
+            (here, "handle_list_cases", case),
+            (here, "handle_get_case", case),
+            (
+                here,
+                "handle_list_decisions",
+                "rows.retain(|row| decision_is_served(&row.case_id, row.signed_event.as_deref(), is_admin));",
+            ),
+            (
+                check,
+                "handle_check",
+                "if !crate::governance_api::case_is_served( case_id, &row.summary, \
+                 &row.created_by, &caller, is_admin, ) { \
+                 return error_json(env, \"case not found\", 404); }",
+            ),
+        ] {
+            let body = body(src, name).split_whitespace().collect::<Vec<_>>().join(" ");
+            let asks = "let is_admin = crate::admin::is_admin(&caller, env).await;";
+            assert!(body.contains(asks), "{name}");
+            assert!(body.contains(rule), "{name}");
+            assert_eq!(body.matches(" is_admin").count(), 2, "{name}");
+            assert!(body.contains("let caller = match require_authed("), "{name}");
+        }
     }
 
     #[test]
