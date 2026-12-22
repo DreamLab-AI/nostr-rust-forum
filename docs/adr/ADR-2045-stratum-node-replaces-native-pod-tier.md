@@ -230,8 +230,20 @@ the client builds, works out the preflight a browser would send for each, and ju
 - Session attach needs the forum's origin in `node.session_browser_origins`; `node.browser_origins` alone is refused.
 - For about five seconds after a gate restart, writes get a 503 with `Retry-After`. The join flow shows that as a lost answer
   and the member must check again.
-- Read, not run: the voice control posts to `/api/v1/sessions/voice`, which that Stratum release does not serve. The control
-  appears only when a node's attach ticket offers voice.
+- On 21 December, read and not run: the voice control posts to `/api/v1/sessions/voice`, which `b6c3af77` does not serve.
+  The control appears only when a node's attach ticket offers voice.
 
 Not shown: a real browser, TLS, the WebSocket stream, or Stratum's own controller and pod server, which are stand-ins here.
 `activation_status` stays `staged`.
+
+### Voice requests (2026-12-22)
+
+Run against the `stratum-gate` of Stratum commit `bb4bec94`, which serves `/api/v1/sessions/voice`. The test now sends
+the speak and transcribe requests as the speech control builds them, and its model lists the route.
+
+- 21 requests served to the listed forum origin, 24 refused to other origins. An origin listed for storage alone and an
+  unlisted origin are refused both voice requests, and nothing of a refused request is forwarded.
+- Voice, like session attach, needs the forum's origin in `node.session_browser_origins`.
+- Limits: loopback, a debug build of the gate, stand-ins for the controller and the pod server, no browser and no TLS.
+  The stand-in answers a voice request without judging it, so this says nothing about the node's speech grants, its
+  broker or any speech engine.

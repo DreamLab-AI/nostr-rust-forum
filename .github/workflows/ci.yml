@@ -22,6 +22,9 @@ on:
     branches: [main]
     paths:
       - 'crates/nostr-bbs-forum-client/js/**'
+      - 'crates/nostr-bbs-client-core/js/**'
+      - 'crates/nostr-bbs-forum-client/tests/**'
+      - 'scripts/tests/bbs_browser_speech.test.mjs'
       - 'crates/nostr-bbs-forum-client/tools/**'
       - '**/*.rs'
       - '**/Cargo.toml'
@@ -40,6 +43,9 @@ on:
     branches: [main]
     paths:
       - 'crates/nostr-bbs-forum-client/js/**'
+      - 'crates/nostr-bbs-client-core/js/**'
+      - 'crates/nostr-bbs-forum-client/tests/**'
+      - 'scripts/tests/bbs_browser_speech.test.mjs'
       - 'crates/nostr-bbs-forum-client/tools/**'
       - '**/*.rs'
       - '**/Cargo.toml'
@@ -125,6 +131,9 @@ jobs:
 
       - name: Forum client shell scripts (node --test)
         run: node --test crates/nostr-bbs-forum-client/tests/*.test.mjs
+
+      - name: BBS browser speech (node --test)
+        run: node --test scripts/tests/bbs_browser_speech.test.mjs
 
       - name: Validate configuration contract
         run: |
