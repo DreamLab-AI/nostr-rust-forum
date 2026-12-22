@@ -643,6 +643,161 @@ button.post-media-state {
     background: #000;
 }
 
+/* Zone video: one layer pinned over the 300px box (by `.post-media-box > *`),
+   split into a player area that may shrink and a caption row of fixed height,
+   so the placeholder, the player and every message state are the same size. */
+.post-video {
+    display: flex;
+    flex-direction: column;
+}
+
+.post-video-main {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.post-video-main > * {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+}
+
+.post-video-el {
+    object-fit: contain;
+    background: #000;
+}
+
+.post-video-play {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0.75rem;
+    text-align: center;
+    cursor: pointer;
+}
+
+.post-video-play:hover {
+    background: rgba(245, 158, 11, 0.08);
+}
+
+.post-video-title {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+}
+
+.post-video-caption {
+    box-sizing: border-box;
+    flex: 0 0 1.75rem;
+    height: 1.75rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0 0.5rem;
+    overflow: hidden;
+    white-space: nowrap;
+    border-top: 1px solid rgba(127, 127, 127, 0.2);
+}
+
+.post-video-until {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Admin-only "Remove attachment" (video caption row and EPUB card). */
+.post-attachment-remove {
+    flex: 0 0 auto;
+    font-size: 0.7rem;
+    color: #f87171;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.post-attachment-remove:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+/* EPUB card: a fixed 72px, whatever the title or state. */
+.post-epub-card {
+    --post-epub-h: 72px;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    height: var(--post-epub-h);
+    width: 100%;
+    max-width: 32rem;
+    margin-top: 0.5rem;
+    padding: 0 0.75rem;
+    overflow: hidden;
+    border-radius: 0.5rem;
+    border: 1px solid rgba(127, 127, 127, 0.28);
+    background: rgba(127, 127, 127, 0.12);
+}
+
+.post-epub-icon {
+    flex: 0 0 auto;
+    width: 2rem;
+    height: 2rem;
+    color: rgb(245, 158, 11);
+}
+
+.post-epub-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.125rem;
+}
+
+.post-epub-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.875rem;
+    font-weight: 600;
+}
+
+.post-epub-meta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.75rem;
+    opacity: 0.7;
+}
+
+.post-epub-actions {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.25rem;
+}
+
+.post-epub-download {
+    padding: 0.25rem 0.75rem;
+    border-radius: 0.375rem;
+    background: rgb(245, 158, 11);
+    color: #111827;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.post-epub-download:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .post-media-skeleton {
         animation: none;

@@ -34,6 +34,67 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The forum index says "Posts not loaded yet" until the relay has answered for a section, instead of "No posts yet";
     for a members-only section only an authenticated answer counts. A section's topic count is hidden until its list is
     known, instead of reading "0 topics".
+- **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
+  `nostr-bbs-client-core`. No worker change.
+  - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
+    encrypted ones included, and checked neither type nor size. It now uses the forum client's rules: a picture goes to
+    `media/zones/<zone>/`, readable by that zone's members, a board whose section names no zone refuses it, and types
+    and limits come from `nostr_bbs_core::attachment`.
+  - In an end-to-end encrypted zone the BBS refuses pictures, and says why, until attachments can be encrypted.
+  - Its private copies of the image compression, pod upload and NIP-98 code are gone; it uses client-core's.
+  - Pictures already uploaded are not moved by this change.
+
+- **Videos and EPUB books can be attached to messages, and a refused file says why**, `nostr-bbs-core`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-pod-worker`. Client half of the pod worker's zone
+  media. No schema change.
+  - In a zone channel or topic the composer takes MP4, WebM and QuickTime video (40 MB, removed after 14 days) and
+    EPUB (20 MB, kept), with progress, cancel and retry. A video plays in place through a short-lived ticket; an EPUB
+    is only ever a download. The file is hashed 2 MiB at a time and streamed, so it is never in memory whole.
+  - The accepted types, limits, name grammar and content checks are one table, `nostr_bbs_core::attachment`, read by
+    the pod worker and the client. The kind is decided by the extension and then by the file's first bytes, never by
+    the browser's MIME type, which is often empty for EPUB.
+  - Picking, pasting and dropping share one check, and every refusal names its rule: type not accepted here, too
+    large (with the limit), contents that do not match the name, several files at once, an upload in progress, a file
+    that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
+  - Videos and EPUB files are refused, with the reason, in end-to-end encrypted zones: an attachment is stored as it
+    is, readable by whoever runs the server. Pictures are still accepted there, now with a note that says so.
+    The pod worker enforces this for videos and EPUB files (415 `encryption_required`), so a hand-made upload is refused
+    too. **Give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on.
+  - An upload that does not complete does not use up the member's storage. The worker owns this: an EPUB is recorded as
+    pending and swept after an hour unless it was stored, as videos already were. The client also asks for the file's
+    removal, more than once, because it may still be landing.
+  - Deleting an EPUB twice at the same moment returns its bytes once.
+  - An upload is posted only to the topic or section it was started in. Opening another one cancels it and says so.
+  - Text can no longer be lost by typing while a file uploads. A file that changes during the upload is reported as such,
+    not as an expired sign-in, and pasting or dropping several files into a direct message says why none was taken.
+
+- **The pod worker refuses a public upload that does not say what it is for**, `nostr-bbs-pod-worker`,
+  `nostr-bbs-client-core`. With zones configured, a write to `media/public/` needs `?for=profile`, `?for=dm` or
+  `?for=zone:<public zone>` in the signed URL (else 400 `public_purpose_required`), so a client that sends pictures from
+  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. Other tools
+  that write there must add the parameter.
+  - The rule is off until `MEDIA_PUBLIC_REQUIRE_FOR = "on"` is set in the pod worker. While it is off, a write that
+    does not say what it is for is stored as before and logs `public_media_without_purpose` (no key, name or path), so
+    the operator can see when pages loaded before this release have gone. A purpose that is stated but does not hold
+    is refused either way. Nothing makes an open page reload, so allow some days.
+  - While it is off, a BBS page loaded before this release still puts pictures from members' boards in public media.
+    Once it is on, a page that has not been reloaded can no longer change a profile picture, attach pictures to direct
+    messages, or attach pictures in the BBS; reloading restores all three.
+
+- **Removing a stored video or EPUB leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing while a delete, the
+  sweep or a failed upload's clean-up was removing the same name could leave the file stored, without a row and
+  unbilled: all of them now delete it once more after the refund. The refund is what the file's row records, not a size
+  read earlier.
+
+- **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
+  `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of
+  the first, depending on their order: its pictures went to the wrong zone's folder. The longest matching id now wins.
+
+- **Reactions load without one database query each**, `nostr-bbs-relay-worker`. No schema change, no new index, no
+  change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
+  most four statements per 1000 targets, before the per-event read gate; it used to run one or two for each, in
+  series, whenever the 60-second memo was cold (new `relay_do::reference_lookup`).
+
 - **The upper-case key fold covers the relay's bans, and folds only reviewed member rows (KF-62). Operator SQL, not run.**
   Folding a row left behind by a removal makes that person a member again, so each member row now needs a recorded review.
   Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.

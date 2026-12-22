@@ -10,7 +10,7 @@ use crate::components::bookmarks_modal::use_bookmarks;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::copy_key::KeyGlyph;
 use crate::components::link_preview::LinkPreview;
-use crate::components::media_embed::MediaEmbed;
+use crate::components::media_embed::{is_embed_url, MediaEmbed};
 use crate::components::mention_text::MentionText;
 use crate::components::pinned_messages::PinButton;
 use crate::components::profile_popover::ProfilePopover;
@@ -80,7 +80,7 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
     // Extract URLs from content for media embeds and link previews
     let urls = extract_urls(&content);
     let (media_urls, link_urls): (Vec<_>, Vec<_>) =
-        urls.into_iter().partition(|url| is_media_url(url));
+        urls.into_iter().partition(|url| is_embed_url(url));
     // A zone-encrypted message gets a card only for a site on the preview
     // allow-list (ADR-2016, 2026-11-30): fetching one hands the URL to the
     // preview worker, outside the zone.
@@ -180,6 +180,7 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
     let event_id_thread = event_id.clone();
     let pk_report = msg_pubkey.clone();
     let pk_delete = msg_pubkey.clone();
+    let content_delete = content.clone();
     let pk_thread = msg_pubkey.clone();
     let channel_id_pin = channel_id.clone();
     // Comments (NIP-22 kind 1111) are published as plaintext, and the relay
@@ -229,7 +230,7 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
                         // Pin button (admin only)
                         <PinButton channel_id=channel_id_pin event_id=event_id_pin />
                         // Delete button (author or admin)
-                        <DeleteMessageButton event_id=event_id_delete pubkey=pk_delete />
+                        <DeleteMessageButton event_id=event_id_delete pubkey=pk_delete content=content_delete />
                         // Report button (TL1+)
                         <ReportButton event_id=event_id_report reported_pubkey=pk_report />
                         // Bookmark button
@@ -314,6 +315,10 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
 fn DeleteMessageButton(
     #[prop(into)] event_id: String,
     #[prop(into)] pubkey: String,
+    /// The message text, for the author's own zone video and EPUB links that
+    /// deleting the message takes down with it.
+    #[prop(into)]
+    content: String,
 ) -> impl IntoView {
     let can_delete = {
         let pubkey = pubkey.clone();
@@ -327,6 +332,7 @@ fn DeleteMessageButton(
     };
     let show_confirm = RwSignal::new(false);
     let eid = StoredValue::new(event_id);
+    let attachments = StoredValue::new(zone_attachment_urls(&content, &pubkey));
 
     // Context lookups happen inside the confirm handler (mirrors PinButton) so a
     // bubble rendered without a relay never panics at render time.
@@ -341,6 +347,13 @@ fn DeleteMessageButton(
         }
         let now = (js_sys::Date::now() / 1000.0) as u64;
         let target = eid.get_value();
+        // Deleting a message also removes the zone videos and books its
+        // author uploaded (best effort, and only once the relay has accepted
+        // the deletion). A link to someone else's file is never touched, so
+        // moderating a message cannot destroy a third member's upload.
+        // Pictures are left alone: the pod keeps those as it always has.
+        let doomed = attachments.get_value();
+        let cleanup_signer = auth.get_signer();
         let unsigned = nostr_bbs_core::UnsignedEvent {
             pubkey,
             created_at: now,
@@ -355,6 +368,25 @@ fn DeleteMessageButton(
                         if accepted {
                             store.remove_message(&target);
                             toasts.show("Message deleted", ToastVariant::Success);
+                            if let (false, Some(signer)) =
+                                (doomed.is_empty(), cleanup_signer.clone())
+                            {
+                                let doomed = doomed.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    for url in doomed {
+                                        if let Err(e) = crate::utils::restricted_media::delete_restricted_object(
+                                            &url,
+                                            signer.as_ref(),
+                                        )
+                                        .await
+                                        {
+                                            web_sys::console::warn_1(
+                                                &format!("[attachment cleanup] {e:?}").into(),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
                         } else {
                             let reason = if message.trim().is_empty() {
                                 "Delete rejected by relay".to_string()
@@ -397,6 +429,28 @@ fn DeleteMessageButton(
     }
 }
 
+/// The zone video and EPUB links in a message that live in its author's own
+/// pod: restricted pod URLs under `/pods/<author>/` whose extension is a video
+/// or a book. Pictures, and files in anyone else's pod, are not included.
+fn zone_attachment_urls(content: &str, author: &str) -> Vec<String> {
+    let author = author.trim().to_ascii_lowercase();
+    if author.len() != 64 || !author.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    let owned = format!("/pods/{author}/");
+    extract_urls(content)
+        .into_iter()
+        .filter(|u| {
+            u.to_ascii_lowercase().contains(&owned)
+                && crate::utils::restricted_media::is_restricted_media_url(u)
+                && crate::utils::attachment::kind_for_filename(
+                    crate::utils::attachment::url_file_name(u),
+                )
+                .is_some()
+        })
+        .collect()
+}
+
 /// Extract URLs from text content.
 fn extract_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
@@ -412,15 +466,58 @@ fn extract_urls(text: &str) -> Vec<String> {
     urls
 }
 
-/// Check if a URL points to a media resource (image or YouTube).
-fn is_media_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    let path = lower.split('?').next().unwrap_or(&lower);
-    let image_exts = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"];
-    for ext in &image_exts {
-        if path.ends_with(ext) {
-            return true;
+#[cfg(test)]
+mod attachment_tests {
+    use super::{extract_urls, zone_attachment_urls};
+    use crate::components::media_embed::is_embed_url;
+    use crate::utils::pod_client::POD_API;
+
+    const PK: &str = "75876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
+
+    #[test]
+    fn chat_classifies_video_and_epub_as_media() {
+        for u in [
+            "https://x.test/a.mp4",
+            "https://x.test/a.webm?x=1",
+            "https://x.test/a.MOV",
+            "https://x.test/a.m4v",
+            "https://x.test/book.epub",
+            "https://x.test/p.png",
+            "https://youtu.be/abc123",
+        ] {
+            assert!(is_embed_url(u), "{u}");
         }
+        assert!(!is_embed_url("https://x.test/page.html"));
+        assert_eq!(
+            extract_urls("see https://x.test/book.epub now"),
+            vec!["https://x.test/book.epub".to_string()]
+        );
     }
-    lower.contains("youtube.com/watch") || lower.contains("youtu.be/")
+
+    #[test]
+    fn a_delete_never_takes_down_a_file_in_someone_elses_pod() {
+        const OTHER: &str = "11876d9075c15bda6d724511ab9edcaabd53ebfa69ace15f918527e89e077968";
+        let theirs =
+            format!("{POD_API}/pods/{OTHER}/media/zones/zone2/1700000000000-00af-clip.mp4");
+        let mine = format!("{POD_API}/pods/{PK}/media/zones/zone2/1700000000000-00af-clip.mp4");
+        let text = format!("{theirs} {mine}");
+        assert_eq!(zone_attachment_urls(&text, PK), vec![mine.clone()]);
+        assert_eq!(zone_attachment_urls(&text, &PK.to_uppercase()), vec![mine]);
+        assert_eq!(zone_attachment_urls(&text, OTHER), vec![theirs]);
+        assert!(zone_attachment_urls(&text, "").is_empty());
+        assert!(zone_attachment_urls(&text, "not-a-key").is_empty());
+    }
+
+    #[test]
+    fn a_delete_takes_down_zone_videos_and_books_only() {
+        let base = format!("{POD_API}/pods/{PK}/media/zones/zone2");
+        let video = format!("{base}/1700000000000-00af-clip.mp4");
+        let book = format!("{base}/1700000000000-00af-book.epub");
+        let pic = format!("{base}/1700000000000-00af-pic.webp");
+        let text = format!(
+            "look {video} and {book} and {pic} and https://cdn.example/x.mp4 and {base}/../x.mp4"
+        );
+        assert_eq!(zone_attachment_urls(&text, PK), vec![video, book]);
+        assert!(zone_attachment_urls("no links", PK).is_empty());
+    }
 }

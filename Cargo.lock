@@ -174,6 +174,7 @@ checksum = "41058deaa38c9d9dd933d6d238d825227cffa668e2839b52879f6619c63eee3b"
 dependencies = [
  "futures",
  "thiserror 2.0.21",
+ "tokio",
  "wasm-bindgen-futures",
 ]
 
@@ -3277,7 +3278,6 @@ name = "nostr-bbs-bbs-client"
 version = "1.0.0-beta.10"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "colloquy-core",
  "colloquy-nostr",
  "colloquy-view",
@@ -3290,18 +3290,19 @@ dependencies = [
  "nostr-bbs-client-core",
  "nostr-bbs-config",
  "nostr-bbs-core",
+ "nostr-bbs-pod-worker",
  "nostr-bbs-poker",
  "nostr-bbs-sealed-original",
  "qrcode",
  "send_wrapper",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "solid-pod-rs",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "worker",
  "zeroize",
 ]
 
@@ -3433,6 +3434,7 @@ dependencies = [
 name = "nostr-bbs-forum-client"
 version = "1.0.0-beta.10"
 dependencies = [
+ "any_spawner",
  "async-trait",
  "base64 0.22.1",
  "bech32 0.11.1",
@@ -3532,6 +3534,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bitcoin",
+ "futures",
  "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",

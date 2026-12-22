@@ -15,7 +15,9 @@ use nostr_bbs_client_core::stores::channels::use_channel_store;
 use nostr_bbs_client_core::stores::notifications::use_notification_store;
 use nostr_bbs_client_core::stores::panel_registry::use_panel_registry;
 use nostr_bbs_client_core::stores::zone_access::use_zone_access;
-use nostr_bbs_client_core::stores::zones::{load_zones, zone_slug, ZoneVisibility};
+use nostr_bbs_client_core::stores::zones::{
+    load_zones, zone_id_for_section, zone_slug, ZoneVisibility,
+};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 
 use crate::components::{launch_sentry, BbsToastBar};
@@ -300,6 +302,7 @@ fn Sidebar() -> impl IntoView {
                 </div>
                 {move || {
                     let zones = load_zones();
+                    let zones_for_boards = zones.clone();
                     let pinned = router.pinned_zone.get();
                     let pwa = router.pwa_mode.get();
                     let is_admin = zone_access.is_admin.get();
@@ -334,7 +337,7 @@ fn Sidebar() -> impl IntoView {
                             let zone_active = matches!(&cur, Route::Zone { slug } if slug == &zslug || slug == &zid);
                             let zone_boards: Vec<_> = all_channels
                                 .iter()
-                                .filter(|c| c.section == zid || c.section.starts_with(&format!("{zid}-")))
+                                .filter(|c| zone_id_for_section(&c.section, &zones_for_boards).as_deref() == Some(zid.as_str()))
                                 .cloned()
                                 .collect();
                             let zid_nav = zslug.clone();

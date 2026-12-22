@@ -16,6 +16,7 @@ use crate::auth::use_auth;
 use crate::components::copy_key::KeyName;
 use crate::components::image_upload::ImageUpload;
 use crate::components::info_term::InfoTerm;
+use crate::components::message_input::{pasted_file, Incoming};
 use crate::dm::{provide_dm_store, use_dm_store, DMMessage};
 use crate::relay::{ConnectionState, RelayConnection};
 use crate::utils::{arrow_left_svg, format_relative_time, pubkey_color, set_timeout_once};
@@ -182,17 +183,20 @@ pub fn DmChatPage() -> impl IntoView {
     // that image staged for preview. Nothing is uploaded on paste; the panel's
     // own Upload button writes it to the pod (media/public) only once the
     // member has seen what they pasted.
-    let staged_image: RwSignal<Option<web_sys::File>> = RwSignal::new(None);
+    let staged_image = RwSignal::new(None::<Incoming<web_sys::File>>);
     let on_paste = move |ev: web_sys::Event| {
         let Some(cev) = ev.dyn_ref::<web_sys::ClipboardEvent>() else {
             return;
         };
-        let Some(file) = crate::components::message_input::pasted_image(cev) else {
+        // Any file is staged: the panel says why it cannot take one that is
+        // not a picture, or more than one.
+        let incoming = pasted_file(cev);
+        if matches!(incoming, Incoming::Nothing) {
             return;
-        };
+        }
         ev.prevent_default();
         show_image_upload.set(true);
-        staged_image.set(Some(file));
+        staged_image.set(Some(incoming));
     };
 
     let is_loading = dm_store.is_loading();

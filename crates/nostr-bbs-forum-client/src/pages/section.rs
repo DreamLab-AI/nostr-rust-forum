@@ -1029,6 +1029,9 @@ pub fn SectionPage() -> impl IntoView {
                 <div class="bg-gray-800 border border-gray-700 rounded-lg p-4 mb-5 space-y-2">
                     <MessageInput
                         media_target=topic_media_target
+                        destination=Signal::derive(move || {
+                            format!("{}/{}", category_slug(), section_slug())
+                        })
                         placeholder="Start a new topic — the first line becomes the title"
                         // Attach an image when starting a topic (parity with replies,
                         // which already set this). Without it the composer renders no
