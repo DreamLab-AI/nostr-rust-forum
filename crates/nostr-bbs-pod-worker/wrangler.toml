@@ -47,6 +47,13 @@ ZONE_MEDIA_VIDEO_EPUB = "on"
 # "true" here, so a deployment with `encrypted` zones and the gate off must set
 # "false".
 # ENCRYPTION_ENABLED = "false"
+# On a deployment with zones, a write to media/public/ should say what the file
+# is for (`?for=profile`, `dm` or `zone:<public zone>`). While this is "off", as
+# it is when unset, one that does not is stored all the same and logs
+# `public_media_without_purpose`: pages loaded before the parameter existed send
+# none. Set "on" once those lines stop; such writes then get 400
+# public_purpose_required.
+# MEDIA_PUBLIC_REQUIRE_FOR = "on"
 
 # Secret (not a var; set with `wrangler secret put MEDIA_TICKET_KEY`): 64 hex
 # characters (`openssl rand -hex 32`). Keys the 15-minute video links; while

@@ -44,9 +44,20 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **The pod worker refuses a public upload that does not say what it is for**, `nostr-bbs-pod-worker`,
   `nostr-bbs-client-core`. With zones configured, a write to `media/public/` needs `?for=profile`, `?for=dm` or
   `?for=zone:<public zone>` in the signed URL (else 400 `public_purpose_required`), so a client that sends pictures from
-  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. **Deploy the
-  website before the pod worker**; until they reload, members on an older client cannot change their profile picture or
-  attach pictures to direct messages, or to anything in the BBS. Other tools that write there must add the parameter.
+  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. Other tools
+  that write there must add the parameter.
+  - The rule is off until `MEDIA_PUBLIC_REQUIRE_FOR = "on"` is set in the pod worker. While it is off, a write that
+    does not say what it is for is stored as before and logs `public_media_without_purpose` (no key, name or path), so
+    the operator can see when pages loaded before this release have gone. A purpose that is stated but does not hold
+    is refused either way. Nothing makes an open page reload, so allow some days.
+  - While it is off, a BBS page loaded before this release still puts pictures from members' boards in public media.
+    Once it is on, a page that has not been reloaded can no longer change a profile picture, attach pictures to direct
+    messages, or attach pictures in the BBS; reloading restores all three.
+
+- **Removing a stored video or EPUB leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing while a delete, the
+  sweep or a failed upload's clean-up was removing the same name could leave the file stored, without a row and
+  unbilled: all of them now delete it once more after the refund. The refund is what the file's row records, not a size
+  read earlier.
 
 - **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
   `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of

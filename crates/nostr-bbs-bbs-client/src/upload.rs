@@ -10,6 +10,7 @@
 
 use nostr_bbs_client_core::stores::zones::Zone;
 use nostr_bbs_client_core::utils::attachment::{judge_file, Accepted, AttachmentRefusal, Place};
+use nostr_bbs_client_core::utils::pod_client::UploadTarget;
 use nostr_bbs_client_core::utils::restricted_media::MediaTarget;
 
 /// Why nothing can be attached in an end-to-end encrypted zone.
@@ -24,7 +25,7 @@ pub const UNZONED_REFUSAL: &str =
 pub const PICTURES_ONLY_REFUSAL: &str = "Only pictures can be attached here. Use the forum to \
      attach a video or a book.";
 
-/// The pod container a picked file goes to, or the reason to show instead.
+/// Where in the pod a picked file goes, or the reason to show instead.
 ///
 /// `target` is the board's media target (`media_target_for_section`): never
 /// `media/public` once the deployment declares zones.
@@ -39,7 +40,7 @@ pub fn plan_upload(
     target: &MediaTarget,
     zones: &[Zone],
     encryption_on: bool,
-) -> Result<String, String> {
+) -> Result<UploadTarget, String> {
     // Anything but a plain zone is refused, so a kind of encrypted zone added
     // later cannot fall through to an unencrypted upload.
     if matches!(target, MediaTarget::Zone(_))
@@ -47,9 +48,9 @@ pub fn plan_upload(
     {
         return Err(SEALED_ZONE_REFUSAL.into());
     }
-    let container = target.container_path().ok_or(UNZONED_REFUSAL)?;
+    let upload = UploadTarget::of(target).ok_or(UNZONED_REFUSAL)?;
     match judge_file(name, mime, size, Place::PicturesOnly) {
-        Ok(Accepted::Picture) => Ok(container),
+        Ok(Accepted::Picture) => Ok(upload),
         Ok(Accepted::File(_)) | Err(AttachmentRefusal::NotHere) => {
             Err(PICTURES_ONLY_REFUSAL.into())
         }
@@ -57,7 +58,7 @@ pub fn plan_upload(
     }
 }
 
-/// Compress one image and upload it, with a thumbnail, into `container` (from
+/// Compress one image and upload it, with a thumbnail, to `target` (from
 /// [`plan_upload`]) on the member's own pod. Returns the picture's URL.
 #[cfg(target_arch = "wasm32")]
 pub async fn compress_and_upload(
@@ -65,25 +66,24 @@ pub async fn compress_and_upload(
     pubkey: &str,
     signer: &dyn nostr_bbs_core::signer::Signer,
     pod_api: &str,
-    container: &str,
+    target: &UploadTarget,
 ) -> Result<String, String> {
     use nostr_bbs_client_core::utils::image_compress::{
         compress_image_default, generate_thumbnail,
     };
     use nostr_bbs_client_core::utils::pod_client::{
-        pod_object_name, thumb_filename, upload_stamp, upload_to_pod_container_signer,
+        pod_object_name, thumb_filename, upload_stamp, upload_to_target_signer,
     };
 
     let pod = Some(pod_api.trim_end_matches('/'));
     let blob = compress_image_default(file).await?;
     let name = pod_object_name(&file.name(), &upload_stamp());
-    let url = upload_to_pod_container_signer(&blob, &name, pubkey, signer, pod, container).await?;
+    let url = upload_to_target_signer(&blob, &name, pubkey, signer, pod, target).await?;
     // Best effort: the board draws the full picture as ASCII, so a failed
     // thumbnail must not fail the post.
     if let Ok(thumb) = generate_thumbnail(file).await {
         let thumb_name = thumb_filename(&name);
-        let _ = upload_to_pod_container_signer(&thumb, &thumb_name, pubkey, signer, pod, container)
-            .await;
+        let _ = upload_to_target_signer(&thumb, &thumb_name, pubkey, signer, pod, target).await;
     }
     Ok(url)
 }
@@ -109,6 +109,7 @@ mod tests {
         let ids: Vec<String> = zones.iter().map(|z| z.id.clone()).collect();
         let target = media_target_for(section, Some(&ids));
         plan_upload("cat.jpg", "image/jpeg", 1024, &target, &zones, true)
+            .map(|t| t.container().to_string())
     }
 
     #[test]
@@ -155,7 +156,9 @@ mod tests {
     fn a_deployment_without_zones_keeps_public_media() {
         let target = media_target_for(Some("general"), None);
         assert_eq!(
-            plan_upload("a.gif", "image/gif", 10, &target, &[], false).as_deref(),
+            plan_upload("a.gif", "image/gif", 10, &target, &[], false)
+                .as_ref()
+                .map(UploadTarget::container),
             Ok("media/public")
         );
     }

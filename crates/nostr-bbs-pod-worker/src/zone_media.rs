@@ -307,6 +307,105 @@ pub fn public_write_allowed(
     }
 }
 
+/// What a request says a public file is for (its `for` parameter).
+pub fn public_purpose(url: &worker::Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// The worker's variables by name.
+pub type Vars<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The variables that decide what a zone container takes.
+#[derive(Debug, Clone)]
+pub struct ZonePolicy {
+    /// `ZONE_CONFIG` (`None` = missing or malformed).
+    pub zones: Option<Vec<ZoneRule>>,
+    /// `ENCRYPTION_ENABLED`, as given.
+    pub gate: Option<String>,
+    /// `ZONE_MEDIA_VIDEO_EPUB` is not `"off"`.
+    pub video_epub: bool,
+}
+
+impl ZonePolicy {
+    /// Read the variables.
+    pub fn from_vars(vars: Vars<'_>) -> Self {
+        Self {
+            zones: parse_zone_config(vars("ZONE_CONFIG").as_deref()),
+            gate: vars("ENCRYPTION_ENABLED"),
+            video_epub: vars("ZONE_MEDIA_VIDEO_EPUB")
+                .is_none_or(|v| !v.trim().eq_ignore_ascii_case("off")),
+        }
+    }
+
+    /// [`requires_encryption`] for `zone`.
+    pub fn requires_encryption(&self, zone: &str) -> bool {
+        requires_encryption(self.zones.as_deref(), self.gate.as_deref(), zone)
+    }
+}
+
+/// Proof that a request went through [`clear_write`]. The ordinary writes of
+/// the resource handler go through [`WriteCleared::put`], so the handler
+/// cannot store anything without having asked.
+#[derive(Debug)]
+pub struct WriteCleared(());
+
+impl WriteCleared {
+    /// `bucket.put`.
+    pub fn put<'b>(
+        &self,
+        bucket: &'b worker::Bucket,
+        key: &str,
+        data: Vec<u8>,
+    ) -> worker::PutOptionsBuilder<'b> {
+        bucket.put(key, data)
+    }
+}
+
+/// How a request passed [`clear_write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Nothing to say, or said.
+    Fine,
+    /// It should have said what the file is for, and did not.
+    Unstated,
+}
+
+/// Whether a request to `resource_path` may go ahead as far as `media/public/`
+/// is concerned ([`public_write_allowed`]). `writes`: the method stores
+/// something.
+///
+/// `MEDIA_PUBLIC_REQUIRE_FOR` is off when unset, empty, `off` or `false`: then
+/// a write that does not say what it is for passes as [`Purpose::Unstated`],
+/// to be counted, so that the worker can be deployed before every client has
+/// reloaded. Anything else turns it on. A purpose that is stated and does not
+/// hold is refused either way.
+pub fn clear_write(
+    writes: bool,
+    resource_path: &str,
+    url: &worker::Url,
+    vars: Vars<'_>,
+) -> Result<(WriteCleared, Purpose), PurposeRequired> {
+    let purpose = public_purpose(url);
+    let zones = vars("ZONE_CONFIG");
+    if !writes || public_write_allowed(resource_path, zones.as_deref(), purpose.as_deref()) {
+        return Ok((WriteCleared(()), Purpose::Fine));
+    }
+    let required = vars("MEDIA_PUBLIC_REQUIRE_FOR").is_some_and(|v| {
+        let v = v.trim();
+        !(v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+    });
+    if purpose.is_none() && !required {
+        return Ok((WriteCleared(()), Purpose::Unstated));
+    }
+    Err(PurposeRequired)
+}
+
+/// Refusal of [`clear_write`]: 400 `public_purpose_required`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PurposeRequired;
+
 /// The relay `whitelist` columns the decision needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WhitelistRow {
@@ -627,6 +726,10 @@ mod tests {
         .unwrap()
     }
 
+    const CONFIG: &str = r#"[{"id":"lobby","visibility":"public"},
+            {"id":"half","visibility":"public","required_cohorts":["x"]},
+            {"id":"members","visibility":"locked"}]"#;
+
     #[test]
     fn a_zone_requires_encryption_by_its_flag_and_the_gate() {
         let z = zones();
@@ -668,9 +771,6 @@ mod tests {
 
     #[test]
     fn a_public_upload_must_say_what_it_is_for_once_there_are_zones() {
-        const CONFIG: &str = r#"[{"id":"lobby","visibility":"public"},
-            {"id":"half","visibility":"public","required_cohorts":["x"]},
-            {"id":"members","visibility":"locked"}]"#;
         let put = |purpose| public_write_allowed("/media/public/a.jpg", Some(CONFIG), purpose);
         // What a client from before the parameter sends.
         assert!(!put(None));
@@ -693,6 +793,35 @@ mod tests {
         assert!(!bare(Some("{not json")), "broken config fails closed");
         assert!(public_write_allowed("/public/a", Some(CONFIG), None));
         assert!(public_write_allowed("/media/private/a", Some(CONFIG), None));
+    }
+
+    #[test]
+    fn a_public_write_that_says_nothing_is_counted_until_the_switch_is_on() {
+        let clear = |writes, query: &str, switch: Option<&str>| {
+            let url = format!("https://pods.example.com/media/public/a.jpg{query}");
+            clear_write(
+                writes,
+                "/media/public/a.jpg",
+                &worker::Url::parse(&url).unwrap(),
+                &|name| match name {
+                    "ZONE_CONFIG" => Some(CONFIG.to_string()),
+                    "MEDIA_PUBLIC_REQUIRE_FOR" => switch.map(str::to_string),
+                    _ => None,
+                },
+            )
+            .map(|(_, purpose)| purpose)
+        };
+        for off in [None, Some(""), Some("off"), Some(" False ")] {
+            assert_eq!(clear(true, "", off), Ok(Purpose::Unstated), "{off:?}");
+        }
+        for on in [Some("on"), Some("true"), Some("1"), Some("yes")] {
+            assert_eq!(clear(true, "", on), Err(PurposeRequired), "{on:?}");
+        }
+        for switch in [None, Some("on")] {
+            assert_eq!(clear(true, "?for=dm", switch), Ok(Purpose::Fine));
+            assert_eq!(clear(true, "?for=nothing", switch), Err(PurposeRequired));
+            assert_eq!(clear(false, "", switch), Ok(Purpose::Fine), "a read");
+        }
     }
 
     fn row(cohorts: &[&str]) -> WhitelistRow {

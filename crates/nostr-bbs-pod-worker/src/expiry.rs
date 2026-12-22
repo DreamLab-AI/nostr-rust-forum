@@ -232,7 +232,7 @@ pub async fn ensure_media_schema(db: &D1Database) {
     }
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     (js_sys::Date::now() / 1000.0) as u64
 }
 
@@ -287,15 +287,6 @@ pub enum RowState {
     Unknown,
 }
 
-/// Re-read the row for `key` after the R2 put.
-pub async fn row_state(db: &D1Database, key: &str) -> RowState {
-    match row_for_key(db, key).await {
-        Ok(Some(_)) => RowState::Present,
-        Ok(None) => RowState::Gone,
-        Err(_) => RowState::Unknown,
-    }
-}
-
 /// Keep a stored EPUB for good. [`RowState::Present`]: confirmed.
 /// [`RowState::Gone`]: a DELETE or a sweep took the row and refunded it.
 /// [`RowState::Unknown`]: it may still be pending, so the upload must not be
@@ -337,7 +328,7 @@ pub async fn forget_pod(db: &D1Database, owner: &str) -> Result<()> {
 
 /// The refund batch: return the bytes of the row for `key`, if there is one,
 /// and delete the row, in one D1 transaction.
-async fn refund_and_forget(db: &D1Database, key: &str) -> Result<()> {
+pub async fn refund_and_forget(db: &D1Database, key: &str) -> Result<()> {
     let refund = db
         .prepare(SQL_REFUND_IF_ROW)
         .bind(&to_js(&refund_args(key, now_secs())))?;
@@ -346,68 +337,13 @@ async fn refund_and_forget(db: &D1Database, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// The storage a removal touches, so the same sequence runs against R2 and D1
-/// and against a model in tests.
-#[allow(async_fn_in_trait)]
-pub trait Files {
-    /// Delete the object (no error when there is none).
-    async fn delete_object(&self, key: &str) -> std::result::Result<(), ()>;
-    /// Return the bytes of the row for `key` and delete the row, as one step.
-    async fn refund(&self, key: &str) -> std::result::Result<(), ()>;
-}
-
-/// [`Files`] over the worker's bindings.
-pub struct Stored<'a> {
-    /// The pods' bucket.
-    pub bucket: &'a Bucket,
-    /// The database with `quota_usage` and `media_expiry`.
-    pub db: &'a D1Database,
-}
-
-impl Files for Stored<'_> {
-    async fn delete_object(&self, key: &str) -> std::result::Result<(), ()> {
-        self.bucket.delete(key).await.map_err(|_| ())
-    }
-    async fn refund(&self, key: &str) -> std::result::Result<(), ()> {
-        refund_and_forget(self.db, key).await.map_err(|_| ())
-    }
-}
-
-/// How far [`remove`] came.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Removal {
-    /// Nothing changed: the object could not be deleted.
-    ObjectKept,
-    /// The object is gone; its row and its bytes are still there.
-    NotRefunded,
-    /// All gone.
-    Done,
-}
-
-/// Remove an object that has a row, and return its bytes: every removal of a
-/// file with a row goes through here (DELETE, the sweep, an upload undone).
-///
-/// The object is deleted once more after the row is gone. An upload of the
-/// same name racing this has either not yet looked at its row, so it finds it
-/// gone and removes its own object, or has seen it present, in which case its
-/// write came before that look and so before the second delete, which removes
-/// it. A failed second delete is only logged: there is no row to retry by.
-pub async fn remove(files: &impl Files, key: &str) -> Removal {
-    if files.delete_object(key).await.is_err() {
-        return Removal::ObjectKept;
-    }
-    if files.refund(key).await.is_err() {
-        return Removal::NotRefunded;
-    }
-    if files.delete_object(key).await.is_err() {
-        log_second_delete_failed();
-    }
-    Removal::Done
-}
-
-fn log_second_delete_failed() {
-    #[cfg(target_arch = "wasm32")]
-    console_error!("{{\"media_delete\":{{\"error\":\"second delete failed\"}}}}");
+/// The first [`SWEEP_PAGE`] rows due now.
+pub async fn due_rows(db: &D1Database) -> Result<Vec<ExpiryRow>> {
+    db.prepare(SQL_DUE)
+        .bind(&to_js(&[Arg::Int(now_secs() as i64)]))?
+        .all()
+        .await?
+        .results::<ExpiryRow>()
 }
 
 /// The hourly sweep: schema first (a cron isolate may run before any fetch),
@@ -424,62 +360,26 @@ pub async fn sweep(env: &Env) {
         console_error!("{{\"media_sweep\":{{\"error\":\"PODS unbound\"}}}}");
         return;
     };
-    let mut stats = SweepStats::default();
-    let mut pages_read = 0;
-    loop {
-        let due = match db
-            .prepare(SQL_DUE)
-            .bind(&to_js(&[Arg::Int(now_secs() as i64)]))
-        {
-            Ok(stmt) => stmt.all().await.and_then(|r| r.results::<ExpiryRow>()),
-            Err(e) => Err(e),
-        };
-        let rows = match due {
-            Ok(rows) => rows,
-            Err(_) => {
-                console_error!("{{\"media_sweep\":{{\"error\":\"due query failed\"}}}}");
-                break;
-            }
-        };
-        pages_read += 1;
-        stats.due += rows.len();
-        let page_len = rows.len();
-        let mut progressed = 0;
-        for row in rows {
-            let files = Stored {
-                bucket: &bucket,
-                db: &db,
-            };
-            let removal = remove(&files, &row.r2_key).await;
-            match removal {
-                Removal::ObjectKept => stats.r2_failed += 1,
-                Removal::NotRefunded => {
-                    stats.deleted += 1;
-                    stats.d1_failed += 1;
-                }
-                Removal::Done => {
-                    stats.deleted += 1;
-                    progressed += 1;
-                }
-            }
-        }
-        if !read_next_page(page_len, progressed, pages_read) {
-            break;
-        }
-    }
+    let files = crate::zone_files::Stored {
+        bucket: &bucket,
+        db: &db,
+        quota_limit: 0,
+    };
+    let stats = crate::zone_files::sweep(&files).await;
     console_log!("{}", stats.log_line());
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pay_ledger::{DDL_QUOTA_USAGE, DDL_QUOTA_USAGE_LIMIT_EXPLICIT};
     use rusqlite::{params_from_iter, types::Value, Connection};
 
-    const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub(crate) const OWNER: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const KEY: &str = "pods/aaaa/media/zones/zone1/1800000000000-0a1b-clip.mp4";
 
-    fn sql(args: &[Arg]) -> Vec<Value> {
+    pub(crate) fn sql(args: &[Arg]) -> Vec<Value> {
         args.iter()
             .map(|a| match a {
                 Arg::Text(s) => Value::Text(s.clone()),
@@ -488,7 +388,7 @@ mod tests {
             .collect()
     }
 
-    fn db() -> Connection {
+    pub(crate) fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(DDL_QUOTA_USAGE).unwrap();
         db.execute_batch(DDL_QUOTA_USAGE_LIMIT_EXPLICIT).unwrap();
@@ -520,7 +420,7 @@ mod tests {
     }
 
     /// The refund batch as one transaction, with the production binds.
-    fn refund(db: &mut Connection, key: &str) {
+    pub(crate) fn refund(db: &mut Connection, key: &str) {
         let tx = db.transaction().unwrap();
         tx.execute(
             SQL_REFUND_IF_ROW,
@@ -542,7 +442,7 @@ mod tests {
         .collect()
     }
 
-    fn used(db: &Connection) -> i64 {
+    pub(crate) fn used(db: &Connection) -> i64 {
         db.query_row(
             "SELECT used_bytes FROM quota_usage WHERE pubkey = ?1",
             [OWNER],
@@ -643,7 +543,7 @@ mod tests {
         assert_eq!(due(&db, 10_000).len(), 50);
     }
 
-    fn row_count(db: &Connection) -> i64 {
+    pub(crate) fn row_count(db: &Connection) -> i64 {
         db.query_row("SELECT COUNT(*) FROM media_expiry", [], |r| r.get(0))
             .unwrap()
     }
@@ -719,70 +619,6 @@ mod tests {
         ] {
             assert_eq!(settle_after_put(put, absent), want, "{put:?} {absent}");
         }
-    }
-
-    /// The bucket and the database in memory; `between` runs once, between the
-    /// deletion of the object and the refund.
-    struct Model {
-        db: std::cell::RefCell<Connection>,
-        objects: std::cell::RefCell<std::collections::HashSet<String>>,
-        between: std::cell::Cell<Option<fn(&Model)>>,
-    }
-
-    impl Model {
-        fn new() -> Self {
-            Self {
-                db: std::cell::RefCell::new(db()),
-                objects: Default::default(),
-                between: Default::default(),
-            }
-        }
-        /// (stored, rows, billed bytes)
-        fn state(&self) -> (usize, i64, i64) {
-            let db = self.db.borrow();
-            (self.objects.borrow().len(), row_count(&db), used(&db))
-        }
-    }
-
-    impl Files for Model {
-        async fn delete_object(&self, key: &str) -> std::result::Result<(), ()> {
-            self.objects.borrow_mut().remove(key);
-            Ok(())
-        }
-        async fn refund(&self, key: &str) -> std::result::Result<(), ()> {
-            if let Some(f) = self.between.take() {
-                f(self);
-            }
-            refund(&mut self.db.borrow_mut(), key);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn an_upload_that_lands_during_a_removal_is_removed_with_it() {
-        // The put lands, and is confirmed, after the object was deleted and
-        // before the row is.
-        let land = |m: &Model| {
-            m.objects.borrow_mut().insert(KEY.into());
-            assert_eq!(confirm(&m.db.borrow(), KEY), 1);
-        };
-        let m = Model::new();
-        upload(&m.db.borrow(), KEY, 1000, PENDING_SECS);
-        m.between.set(Some(land));
-        let done = futures::executor::block_on(remove(&m, KEY));
-        assert_eq!(done, Removal::Done);
-        assert_eq!(m.state(), (0, 0, 0), "stored without a row, and unbilled");
-    }
-
-    #[test]
-    fn a_refund_is_what_the_row_says_not_what_was_read_before() {
-        // The removal was for a 20 MiB file; by the time it refunds, that file
-        // is gone and a 1,000-byte one has its name.
-        let m = Model::new();
-        upload(&m.db.borrow(), "other", 30 << 20, NEVER);
-        upload(&m.db.borrow(), KEY, 1000, NEVER);
-        futures::executor::block_on(remove(&m, KEY));
-        assert_eq!(m.state(), (0, 1, 30 << 20));
     }
 
     fn confirm(db: &Connection, key: &str) -> usize {
