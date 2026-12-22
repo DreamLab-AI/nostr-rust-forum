@@ -1,6 +1,12 @@
-//! Private files: an owner-only directory, whole-file replacement and a lock.
+//! Files nobody else can have written, and files nobody else can read.
+//!
+//! The signer trusts its policy, keys, client list, queue and log because only
+//! one operating system user can write them. This module checks that, and that
+//! nobody else could swap a directory on the way to them. It reads owners and
+//! mode bits. It cannot see who may become that user, what root does, or an
+//! access list that the group bits do not show.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -9,8 +15,146 @@ use rustix::fs::{flock, FlockOperation, OFlags};
 
 use crate::Error;
 
-/// Largest private file this crate reads.
+/// Largest private file this crate reads whole.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Never follow a link, and never block on a pipe.
+pub(crate) const PLAIN: i32 = OFlags::NOFOLLOW.union(OFlags::NONBLOCK).bits() as i32;
+
+const STICKY: u32 = 0o1000;
+const OTHERS_WRITE: u32 = 0o022;
+const OTHERS_ANY: u32 = 0o077;
+
+fn me() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn refuse(path: &Path, why: &str) -> Error {
+    Error::Invalid(format!("{}: {why}", path.display()))
+}
+
+/// Why a file or directory owned by `uid` with `mode` could have been changed
+/// by someone other than `me` or root.
+fn changeable(uid: u32, mode: u32, me: u32) -> Option<&'static str> {
+    if uid != me && uid != 0 {
+        Some("belongs to another user")
+    } else if mode & OTHERS_WRITE != 0 {
+        Some("other users can change it; remove write permission for group and others")
+    } else {
+        None
+    }
+}
+
+/// Why a private file could have been read by someone other than `me` or root.
+fn readable(uid: u32, gid: u32, mode: u32, me: u32) -> Option<&'static str> {
+    // systemd hands a credential over as root's own file with an access list
+    // for this user; the list's mask then shows as the group-read bit.
+    let others = if uid != me && uid == 0 && gid == 0 {
+        OTHERS_ANY & !0o040
+    } else {
+        OTHERS_ANY
+    };
+    (mode & others != 0).then_some("other users can read it; run chmod 600 on it")
+}
+
+/// Refuse to act for the operator as root, or as a user whose home others can
+/// write: they could then change what that user runs.
+///
+/// # Errors
+///
+/// As above.
+pub fn check_user() -> Result<(), Error> {
+    refuse_root(me())?;
+    let Some(home) = home_of(me()) else {
+        return Ok(());
+    };
+    match std::fs::metadata(&home) {
+        Ok(meta) => {
+            changeable(meta.uid(), meta.mode(), me()).map_or(Ok(()), |why| Err(refuse(&home, why)))
+        }
+        // Service users often have none.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("check", &home, e)),
+    }
+}
+
+fn refuse_root(uid: u32) -> Result<(), Error> {
+    if uid == 0 {
+        return Err(Error::Invalid(
+            "do not run the signer as root; give it a user of its own".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// From the user database, not `HOME`, which the caller sets.
+fn home_of(uid: u32) -> Option<PathBuf> {
+    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    users
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>())
+        .find(|f| f.len() > 5 && f[2].parse() == Ok(uid))
+        .map(|f| PathBuf::from(f[5]))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
+/// Require that nobody but this user and root can swap any directory above
+/// `path`, both as written and with links resolved. A sticky directory such as
+/// `/tmp` passes: others cannot rename what they do not own there.
+///
+/// # Errors
+///
+/// Names the first directory that fails.
+pub fn check_above(path: &Path) -> Result<(), Error> {
+    let fail = |e| Error::io("check", path, e);
+    let written = std::path::absolute(path).map_err(fail)?;
+    let parent = written.parent().unwrap_or(Path::new("/"));
+    let resolved = parent.canonicalize().map_err(fail)?;
+    for dir in parent.ancestors().chain(resolved.ancestors()) {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| Error::io("check", dir, e))?;
+        let mode = if meta.is_symlink() || meta.mode() & STICKY != 0 {
+            0
+        } else {
+            meta.mode()
+        };
+        if let Some(why) = changeable(meta.uid(), mode, me()) {
+            return Err(refuse(dir, why));
+        }
+    }
+    Ok(())
+}
+
+/// Check a state directory and all it holds: owned by this user or root,
+/// writable by nobody else, and no links.
+///
+/// # Errors
+///
+/// Names the first file or directory that fails.
+pub fn check_state(state_dir: &Path) -> Result<(), Error> {
+    check_private_dir(state_dir)?;
+    check_above(state_dir)?;
+    let mut dirs = vec![state_dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
+            let path = entry.map_err(|e| Error::io("read", &dir, e))?.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                // The running signer removes answered requests.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io("check", &path, e)),
+            };
+            if !meta.is_dir() && !meta.is_file() {
+                return Err(refuse(&path, "not a plain file (a link is refused)"));
+            }
+            if let Some(why) = changeable(meta.uid(), meta.mode(), me()) {
+                return Err(refuse(&path, why));
+            }
+            if meta.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Create `dir` with mode 0700 if it is missing, then check it.
 ///
@@ -35,17 +179,40 @@ pub fn create_private_dir(dir: &Path) -> Result<(), Error> {
 /// If it is missing, a symbolic link, another user's, or open to others.
 pub fn check_private_dir(dir: &Path) -> Result<(), Error> {
     let meta = std::fs::symlink_metadata(dir).map_err(|e| Error::io("open", dir, e))?;
-    let refuse = |why: &str| Err(Error::Invalid(format!("{}: {why}", dir.display())));
     if !meta.is_dir() {
-        return refuse("not a directory (a symbolic link is refused)");
+        return Err(refuse(dir, "not a directory (a symbolic link is refused)"));
     }
-    if meta.uid() != rustix::process::geteuid().as_raw() {
-        return refuse("belongs to another user");
+    if meta.uid() != me() {
+        return Err(refuse(dir, "belongs to another user"));
     }
-    if meta.mode() & 0o077 != 0 {
-        return refuse("other users can enter it; run chmod 700 on it");
+    if meta.mode() & OTHERS_ANY != 0 {
+        return Err(refuse(dir, "other users can enter it; run chmod 700 on it"));
     }
     Ok(())
+}
+
+fn open_plain(path: &Path) -> Result<(File, Metadata), Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(PLAIN)
+        .open(path)
+        .map_err(|e| Error::io("open", path, e))?;
+    let meta = file.metadata().map_err(|e| Error::io("open", path, e))?;
+    if !meta.is_file() {
+        return Err(refuse(path, "not a regular file"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(refuse(path, "too large"));
+    }
+    Ok((file, meta))
+}
+
+fn read_all(mut file: File, meta: &Metadata, path: &Path) -> Result<String, Error> {
+    // Sized up front so the buffer never moves and leaves a copy behind.
+    let mut text = String::with_capacity(meta.len() as usize + 1);
+    file.read_to_string(&mut text)
+        .map_err(|e| Error::io("read", path, e))?;
+    Ok(text)
 }
 
 /// Read a file only this user can read. Symbolic links are not followed.
@@ -54,35 +221,27 @@ pub fn check_private_dir(dir: &Path) -> Result<(), Error> {
 ///
 /// If it is missing, a link, another user's, readable by others, or too large.
 pub fn read_private(path: &Path) -> Result<zeroize::Zeroizing<String>, Error> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-        .map_err(|e| Error::io("open", path, e))?;
-    let meta = file.metadata().map_err(|e| Error::io("open", path, e))?;
-    let refuse = |why: &str| Err(Error::Invalid(format!("{}: {why}", path.display())));
-    if !meta.is_file() {
-        return refuse("not a regular file");
+    let (file, meta) = open_plain(path)?;
+    let (uid, gid, mode) = (meta.uid(), meta.gid(), meta.mode());
+    if let Some(why) = changeable(uid, mode, me()).or_else(|| readable(uid, gid, mode, me())) {
+        return Err(refuse(path, why));
     }
-    let mine = meta.uid() == rustix::process::geteuid().as_raw();
-    // systemd hands a credential over as root's own file with an access list for
-    // this user, and the list's mask then shows as the group-read bit.
-    let roots = meta.uid() == 0 && meta.gid() == 0;
-    if !mine && !roots {
-        return refuse("belongs to another user");
+    read_all(file, &meta, path).map(zeroize::Zeroizing::new)
+}
+
+/// Read a file others may read but only this user or root can have written,
+/// such as the policy. The directories above it are checked too.
+///
+/// # Errors
+///
+/// If it is missing, a link, too large, or others could have changed it.
+pub fn read_trusted(path: &Path) -> Result<String, Error> {
+    let (file, meta) = open_plain(path)?;
+    if let Some(why) = changeable(meta.uid(), meta.mode(), me()) {
+        return Err(refuse(path, why));
     }
-    let others = if mine { 0o077 } else { 0o037 };
-    if meta.mode() & others != 0 {
-        return refuse("other users can read it; run chmod 600 on it");
-    }
-    if meta.len() > MAX_FILE_BYTES {
-        return refuse("too large");
-    }
-    // Sized up front so the buffer never moves and leaves a copy behind.
-    let mut text = zeroize::Zeroizing::new(String::with_capacity(meta.len() as usize + 1));
-    file.read_to_string(&mut text)
-        .map_err(|e| Error::io("read", path, e))?;
-    Ok(text)
+    check_above(path)?;
+    read_all(file, &meta, path)
 }
 
 /// Create a 0600 file that must not exist yet, and sync it.
@@ -122,7 +281,7 @@ fn temporary(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn sync_parent(path: &Path) -> Result<(), Error> {
+pub(crate) fn sync_parent(path: &Path) -> Result<(), Error> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -143,6 +302,7 @@ impl Lock {
             .truncate(false)
             .write(true)
             .mode(0o600)
+            .custom_flags(PLAIN)
             .open(path)
             .map_err(|e| Error::io("open", path, e))
     }
@@ -171,5 +331,51 @@ impl Lock {
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
             Err(e) => Err(Error::io("lock", path, e.into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One process cannot make files as two users, so the rules are tables.
+    #[test]
+    fn who_could_have_changed_a_file() {
+        const ME: u32 = 1000;
+        for (uid, mode, fine) in [
+            (ME, 0o600, true),
+            (ME, 0o644, true),
+            (0, 0o644, true),
+            (1001, 0o600, false),
+            (1001, 0o644, false),
+            (ME, 0o664, false),
+            (ME, 0o646, false),
+            (0, 0o666, false),
+        ] {
+            assert_eq!(changeable(uid, mode, ME).is_none(), fine, "{uid} {mode:o}");
+        }
+    }
+
+    #[test]
+    fn who_could_have_read_a_private_file() {
+        const ME: u32 = 1000;
+        for (uid, gid, mode, fine) in [
+            (ME, ME, 0o600, true),
+            (ME, ME, 0o640, false),
+            (ME, ME, 0o604, false),
+            // A systemd credential.
+            (0, 0, 0o440, true),
+            (0, 0, 0o444, false),
+            (0, 50, 0o440, false),
+        ] {
+            assert_eq!(
+                readable(uid, gid, mode, ME).is_none(),
+                fine,
+                "{uid} {mode:o}"
+            );
+        }
+        assert!(refuse_root(0).is_err() && refuse_root(ME).is_ok());
+        // Root's own 0440 file is no exception when root is the reader.
+        assert!(readable(0, 0, 0o440, 0).is_some());
     }
 }

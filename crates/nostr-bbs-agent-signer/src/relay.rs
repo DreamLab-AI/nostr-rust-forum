@@ -1,0 +1,390 @@
+//! Connections to relays: one task for each relay, as the kit's other native
+//! services do it, over `tokio-tungstenite`.
+//!
+//! A task connects, subscribes if it has an inbox, publishes, and reconnects
+//! with a growing delay. It signs in (NIP-42) only when the relay refuses
+//! something for want of a sign-in. Nothing a relay sends is trusted here:
+//! events are checked by [`crate::protocol`], and a relay's own words reach
+//! the terminal only through [`crate::show`].
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use nostr_bbs_core::NostrEvent;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::policy::KIND_REMOTE_SIGNING;
+use crate::server::now_secs;
+use crate::{show, Error};
+
+const CONNECT_WAIT: Duration = Duration::from_secs(15);
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// No frame for this long means the connection is dead.
+const SILENCE: Duration = Duration::from_secs(95);
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long an event may wait for a relay to take it. A sign-in for the
+/// agent goes through the signer, so this leaves room for one.
+const SEND_WAIT: Duration = Duration::from_secs(45);
+/// Largest frame read from a relay.
+const MAX_FRAME_BYTES: usize = 512 * 1024;
+/// Messages held for a slow reader. Older ones are dropped, and asked again.
+const INBOX: usize = 1_024;
+const OUTBOX: usize = 256;
+const SUBSCRIPTION: &str = "signing";
+/// Stored signing messages asked for on connecting.
+const LOOKBACK_SECS: u64 = 60;
+
+type Signing<'a> = Pin<Box<dyn Future<Output = Result<NostrEvent, Error>> + Send + 'a>>;
+
+/// Makes the NIP-42 event for a relay that asks for one.
+pub(crate) trait SignIn: Send + Sync {
+    /// Sign in to `relay` with its `challenge`.
+    fn sign_in(&self, relay: String, challenge: String) -> Signing<'_>;
+}
+
+struct Outgoing {
+    event: NostrEvent,
+    done: oneshot::Sender<Result<(), String>>,
+}
+
+/// The relays in use. Dropping it closes the connections.
+pub(crate) struct Relays {
+    outboxes: Vec<mpsc::Sender<Outgoing>>,
+    inbox: broadcast::Sender<NostrEvent>,
+    subscribed: Vec<watch::Receiver<bool>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Relays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Relays")
+            .field("count", &self.tasks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Relays {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Relays {
+    /// Start connecting to `urls`. With `addressed_to`, subscribe to signing
+    /// messages for that key.
+    pub(crate) fn open(
+        urls: &[String],
+        addressed_to: Option<&str>,
+        sign_in: Arc<dyn SignIn>,
+    ) -> Self {
+        // Named here because a build may hold more than one TLS provider. It
+        // fails only if one is installed already, which serves as well.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (inbox, _) = broadcast::channel(INBOX);
+        let mut relays = Self {
+            outboxes: Vec::new(),
+            inbox,
+            subscribed: Vec::new(),
+            tasks: Vec::new(),
+        };
+        for url in urls {
+            let (outbox, queue) = mpsc::channel(OUTBOX);
+            let (ready, subscribed) = watch::channel(false);
+            let link = Link {
+                url: url.clone(),
+                addressed_to: addressed_to.map(str::to_owned),
+                sign_in: Arc::clone(&sign_in),
+                inbox: relays.inbox.clone(),
+                ready,
+                queue,
+                unsent: VecDeque::new(),
+            };
+            relays.outboxes.push(outbox);
+            relays.subscribed.push(subscribed);
+            relays.tasks.push(tokio::spawn(link.run()));
+        }
+        relays
+    }
+
+    /// Wait until one relay has answered the subscription, or `wait` is over.
+    pub(crate) async fn ready(&self, wait: Duration) -> bool {
+        let any = self.subscribed.iter().cloned().map(|mut r| {
+            Box::pin(async move {
+                if r.wait_for(|up| *up).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            })
+        });
+        let any: Vec<_> = any.collect();
+        !any.is_empty()
+            && tokio::time::timeout(wait, futures_util::future::select_all(any))
+                .await
+                .is_ok()
+    }
+
+    /// Messages from now on.
+    pub(crate) fn messages(&self) -> broadcast::Receiver<NostrEvent> {
+        self.inbox.subscribe()
+    }
+
+    /// Publish an event. Succeeds when one relay takes it.
+    pub(crate) async fn send(&self, event: &NostrEvent) -> Result<(), Error> {
+        let mut waiting = futures_util::stream::FuturesUnordered::new();
+        for outbox in &self.outboxes {
+            let (done, taken) = oneshot::channel();
+            let event = event.clone();
+            waiting.push(async move {
+                let full = || "too many events are waiting for the relay".to_owned();
+                outbox
+                    .try_send(Outgoing { event, done })
+                    .map_err(|_| full())?;
+                taken
+                    .await
+                    .unwrap_or_else(|_| Err("connection closed".into()))
+            });
+        }
+        let mut last = "no relay answered in time".to_owned();
+        let _ = tokio::time::timeout(SEND_WAIT, async {
+            while let Some(outcome) = waiting.next().await {
+                match outcome {
+                    Ok(()) => {
+                        last.clear();
+                        return;
+                    }
+                    Err(why) => last = why,
+                }
+            }
+        })
+        .await;
+        if last.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Network(last))
+        }
+    }
+
+    /// Close the connections.
+    pub(crate) fn close(&self) {
+        self.tasks.iter().for_each(JoinHandle::abort);
+    }
+}
+
+/// One relay.
+struct Link {
+    url: String,
+    addressed_to: Option<String>,
+    sign_in: Arc<dyn SignIn>,
+    inbox: broadcast::Sender<NostrEvent>,
+    ready: watch::Sender<bool>,
+    queue: mpsc::Receiver<Outgoing>,
+    /// Given to us and not yet answered by the relay.
+    unsent: VecDeque<Outgoing>,
+}
+
+/// Where one connection stands with NIP-42.
+enum Auth<'a> {
+    /// Not asked for yet; the latest challenge, if any.
+    Idle(Option<String>),
+    /// The sign-in is being signed.
+    Signing(Signing<'a>),
+    /// Sent; waiting for the relay's answer to this event id.
+    Sent(String),
+    /// Accepted.
+    Done,
+}
+
+impl Link {
+    async fn run(mut self) {
+        let mut backoff = FIRST_BACKOFF;
+        loop {
+            let started = Instant::now();
+            let why = self.session().await;
+            self.ready.send_replace(false);
+            show::note(&format!("{}: {why}; trying again", self.url));
+            if started.elapsed() > MAX_BACKOFF {
+                backoff = FIRST_BACKOFF;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    fn subscription(&self) -> Option<String> {
+        self.addressed_to.as_ref().map(|me| {
+            let since = now_secs().saturating_sub(LOOKBACK_SECS);
+            json!(["REQ", SUBSCRIPTION, {
+                "kinds": [KIND_REMOTE_SIGNING], "#p": [me], "since": since
+            }])
+            .to_string()
+        })
+    }
+
+    fn settle(&mut self, id: &str, outcome: Result<(), String>) {
+        if let Some(at) = self.unsent.iter().position(|o| o.event.id == id) {
+            if let Some(out) = self.unsent.remove(at) {
+                // The sender may have stopped waiting.
+                let _ = out.done.send(outcome);
+            }
+        }
+    }
+
+    /// One connection, until it fails. Returns why it ended.
+    async fn session(&mut self) -> String {
+        let config = WebSocketConfig {
+            max_message_size: Some(MAX_FRAME_BYTES),
+            max_frame_size: Some(MAX_FRAME_BYTES),
+            ..WebSocketConfig::default()
+        };
+        let connecting = connect_async_with_config(self.url.as_str(), Some(config), false);
+        let ws = match tokio::time::timeout(CONNECT_WAIT, connecting).await {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => return format!("could not connect: {e}"),
+            Err(_) => return "could not connect in time".into(),
+        };
+        let (mut sink, mut stream) = ws.split();
+        macro_rules! transmit {
+            ($message:expr) => {
+                if let Err(e) = sink.send($message).await {
+                    return e.to_string();
+                }
+            };
+        }
+        if let Some(subscription) = self.subscription() {
+            transmit!(Message::Text(subscription));
+        }
+        self.unsent.retain(|o| !o.done.is_closed());
+        let again: Vec<_> = self.unsent.iter().map(|o| publish(&o.event)).collect();
+        for message in again {
+            transmit!(message);
+        }
+        let sign_in = Arc::clone(&self.sign_in);
+        let mut auth = Auth::Idle(None);
+        let mut needed = false;
+        let mut refusals: HashMap<String, String> = HashMap::new();
+        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut heard = Instant::now();
+        loop {
+            if needed {
+                if let Auth::Idle(Some(challenge)) = &auth {
+                    auth = Auth::Signing(sign_in.sign_in(self.url.clone(), challenge.clone()));
+                }
+            }
+            let signing = async {
+                match &mut auth {
+                    Auth::Signing(signing) => signing.await,
+                    _ => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                signed = signing => match signed {
+                    Ok(event) => {
+                        transmit!(Message::Text(json!(["AUTH", event]).to_string()));
+                        auth = Auth::Sent(event.id);
+                    }
+                    Err(e) => {
+                        // Without a sign-in what was refused stays refused.
+                        for (id, why) in refusals.drain() {
+                            self.settle(&id, Err(format!("{why} ({e})")));
+                        }
+                        return format!("could not sign in: {e}");
+                    }
+                },
+                Some(out) = self.queue.recv() => {
+                    let message = publish(&out.event);
+                    self.unsent.retain(|o| !o.done.is_closed());
+                    self.unsent.push_back(out);
+                    transmit!(message);
+                }
+                _ = ping.tick() => {
+                    if heard.elapsed() > SILENCE {
+                        return "the relay went silent".into();
+                    }
+                    transmit!(Message::Ping(Vec::new()));
+                }
+                frame = stream.next() => {
+                    heard = Instant::now();
+                    let text = match frame {
+                        None | Some(Ok(Message::Close(_))) => return "the relay closed the connection".into(),
+                        Some(Err(e)) => return e.to_string(),
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(_)) => continue,
+                    };
+                    let Ok(Value::Array(message)) = serde_json::from_str(&text) else { continue };
+                    let word = |i: usize| message.get(i).and_then(Value::as_str).unwrap_or_default();
+                    match word(0) {
+                        "EVENT" if word(1) == SUBSCRIPTION => {
+                            let event = message.get(2).cloned().map(serde_json::from_value);
+                            if let Some(Ok(event)) = event {
+                                // Nobody listening is not an error.
+                                let _ = self.inbox.send(event);
+                            }
+                        }
+                        "EOSE" => { self.ready.send_replace(true); }
+                        "AUTH" => if matches!(auth, Auth::Idle(_)) {
+                            auth = Auth::Idle(Some(word(1).to_owned()));
+                        },
+                        "OK" => {
+                            let accepted = message.get(2).and_then(Value::as_bool).unwrap_or(false);
+                            let (id, why) = (word(1), word(3));
+                            if matches!(&auth, Auth::Sent(sent) if sent == id) {
+                                if !accepted {
+                                    for (id, _) in refusals.drain() {
+                                        self.settle(&id, Err(format!("sign-in refused: {why}")));
+                                    }
+                                    return format!("sign-in refused: {why}");
+                                }
+                                auth = Auth::Done;
+                                if let Some(subscription) = self.subscription() {
+                                    transmit!(Message::Text(subscription));
+                                }
+                                let again: Vec<_> = self
+                                    .unsent
+                                    .iter()
+                                    .filter(|o| refusals.contains_key(&o.event.id))
+                                    .map(|o| publish(&o.event))
+                                    .collect();
+                                refusals.clear();
+                                for message in again {
+                                    transmit!(message);
+                                }
+                            } else if accepted {
+                                self.settle(id, Ok(()));
+                            } else if why.starts_with("auth-required") && !matches!(auth, Auth::Done) {
+                                if self.unsent.iter().any(|o| o.event.id == id) {
+                                    refusals.insert(id.to_owned(), why.to_owned());
+                                    needed = true;
+                                }
+                            } else {
+                                self.settle(id, Err(why.to_owned()));
+                            }
+                        }
+                        "CLOSED" => {
+                            if word(2).starts_with("auth-required") && !matches!(auth, Auth::Done) {
+                                needed = true;
+                            } else {
+                                return format!("subscription closed: {}", word(2));
+                            }
+                        }
+                        "NOTICE" => show::note(&format!("{} says: {}", self.url, word(1))),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn publish(event: &NostrEvent) -> Message {
+    Message::Text(json!(["EVENT", event]).to_string())
+}

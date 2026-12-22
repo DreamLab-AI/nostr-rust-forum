@@ -1,6 +1,6 @@
 //! Command-line handling.
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +12,7 @@ use nostr_bbs_core::event::compute_event_id;
 use nostr_bbs_core::UnsignedEvent;
 use zeroize::Zeroizing;
 
-use nostr_bbs_agent_signer::approvals::{self, Decision, Waiting};
+use nostr_bbs_agent_signer::approvals::{self, Waiting};
 use nostr_bbs_agent_signer::client::{self, Connection, RemoteSigner, CLIENT_KEY_FILE};
 use nostr_bbs_agent_signer::draft::DraftFile;
 use nostr_bbs_agent_signer::engine::{Engine, RUNNING_LOCK};
@@ -22,7 +22,7 @@ use nostr_bbs_agent_signer::policy::{
     Approval, Draft, Grant, Limits, Permit, Policy, Rate, Zone, POLICY_VERSION,
 };
 use nostr_bbs_agent_signer::server::{self, now_secs};
-use nostr_bbs_agent_signer::{audit, clients, Error};
+use nostr_bbs_agent_signer::{audit, clients, show, Error};
 
 /// Holds a forum agent's key and signs only what a written policy allows.
 #[derive(Parser)]
@@ -205,13 +205,13 @@ pub(crate) fn main() -> ExitCode {
     if let Err(e) =
         rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
     {
-        eprintln!("could not turn off core dumps: {e}");
+        show::note(&format!("could not turn off core dumps: {e}"));
         return ExitCode::from(2);
     }
     match run(Cli::parse().command) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("{e}");
+            show::note(&format!("{e}"));
             ExitCode::from(1)
         }
     }
@@ -227,8 +227,8 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Approve(args) => approve(&args),
         Command::Deny(args) => {
             let item = find_waiting(&args.state.state, &args.id)?;
-            approvals::decide(&args.state.state, &item.id, Decision::Deny)?;
-            println!("Turned down {}.", item.id);
+            approvals::deny(&args.state.state, &item.id)?;
+            show::say(&format!("Turned down {}.", item.id));
             Ok(())
         }
         Command::Client(command) => client_command(command),
@@ -248,7 +248,8 @@ fn runtime() -> Result<tokio::runtime::Runtime, Error> {
 }
 
 fn require_terminal(what: &str) -> Result<(), Error> {
-    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+    let shown = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if std::io::stdin().is_terminal() && shown {
         Ok(())
     } else {
         Err(Error::Invalid(format!(
@@ -264,14 +265,24 @@ fn ask_secret(prompt: &str) -> Result<Zeroizing<String>, Error> {
         .map_err(|e| Error::Io(format!("terminal: {e}")))
 }
 
+/// The policy for a command that acts on it: nobody else may have changed it.
 fn load_policy(path: &Path) -> Result<Policy, Error> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Error::Io(format!("could not read {}: {e}", path.display())))?;
-    Policy::parse(&text)
+    Policy::parse(&files::read_trusted(path)?)
+}
+
+/// Every operator command starts here.
+fn check_operator(state: &Path) -> Result<(), Error> {
+    files::check_user()?;
+    files::check_state(state)
+}
+
+fn is_running(state: &Path) -> Result<bool, Error> {
+    Ok(Lock::attempt(&state.join(RUNNING_LOCK))?.is_none())
 }
 
 fn init(args: &Init) -> Result<(), Error> {
     require_terminal("init")?;
+    files::check_user()?;
     let existing = args.at.policy.exists();
     let policy = if existing {
         if !(args.transport_relays.is_empty()
@@ -295,9 +306,11 @@ fn init(args: &Init) -> Result<(), Error> {
     } else {
         new_policy(args)?
     };
+    files::check_above(&args.at.policy)?;
     files::create_private_dir(&args.at.state.state)?;
+    files::check_state(&args.at.state.state)?;
 
-    eprintln!("Agent public key: {}", policy.agent_pubkey);
+    show::note(&format!("Agent public key: {}", policy.agent_pubkey));
     let typed = ask_secret("Agent's private key (nsec or hex; not shown): ")?;
     let secret = keys::parse_secret(&typed)?;
     drop(typed);
@@ -320,13 +333,16 @@ fn init(args: &Init) -> Result<(), Error> {
     )?;
     if !existing {
         write_policy(&args.at.policy, &policy)?;
-        println!(
+        show::say(&format!(
             "Policy written to {}. Read it now.",
             args.at.policy.display()
-        );
+        ));
     }
-    println!("The key is encrypted in {}.", args.at.state.state.display());
-    println!("Signer's transport key: {transport}");
+    show::say(&format!(
+        "The key is encrypted in {}.",
+        args.at.state.state.display()
+    ));
+    show::say(&format!("Signer's transport key: {transport}"));
     Ok(())
 }
 
@@ -360,6 +376,8 @@ fn new_policy(args: &Init) -> Result<Policy, Error> {
             ApprovalArg::Automatic => Approval::Automatic,
         },
         approval_timeout_secs: 86_400,
+        approval_valid_secs: 900,
+        allow_hidden_characters: false,
         extra_kinds: Vec::new(),
         limits: Limits::default(),
         rate: Rate::default(),
@@ -385,9 +403,9 @@ fn write_policy(path: &Path, policy: &Policy) -> Result<(), Error> {
 }
 
 fn serve(args: &Serve) -> Result<(), Error> {
-    let policy = load_policy(&args.at.policy)?;
     let state = &args.at.state.state;
-    files::check_private_dir(state)?;
+    check_operator(state)?;
+    let policy = load_policy(&args.at.policy)?;
     let passphrase = match &args.passphrase_file {
         Some(path) => {
             let text = files::read_private(path)?;
@@ -406,11 +424,11 @@ fn serve(args: &Serve) -> Result<(), Error> {
         let fail = |e| Error::Io(format!("signals: {e}"));
         let mut term = signal(SignalKind::terminate()).map_err(fail)?;
         let mut int = signal(SignalKind::interrupt()).map_err(fail)?;
-        eprintln!(
+        show::note(&format!(
             "Signing for {} by policy {}. Stop with Ctrl-C.",
             engine.policy().agent_pubkey,
             args.at.policy.display()
-        );
+        ));
         server::serve(engine, async move {
             tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
         })
@@ -419,32 +437,41 @@ fn serve(args: &Serve) -> Result<(), Error> {
 }
 
 fn status(args: &Operator) -> Result<(), Error> {
-    let policy = load_policy(&args.policy)?;
     let state = &args.state.state;
-    files::check_private_dir(state)?;
+    check_operator(state)?;
+    let policy = load_policy(&args.policy)?;
     let now = now_secs();
-    let running = Lock::attempt(&state.join(RUNNING_LOCK))?.is_none();
-    println!("Signer:    {}", if running { "running" } else { "stopped" });
-    println!("Agent:     {}", policy.agent_pubkey);
-    println!(
+    let running = is_running(state)?;
+    show::say(&format!(
+        "Signer:    {}",
+        if running { "running" } else { "stopped" }
+    ));
+    show::say(&format!("Agent:     {}", policy.agent_pubkey));
+    show::say(&format!(
         "Key file:  {}",
         if state.join(keys::AGENT_KEY_FILE).exists() {
             "installed"
         } else {
             "missing; run init"
         }
-    );
-    println!("Requests:  {}", policy.transport_relays.join(", "));
-    println!("Sign-in:   {}", or_none(&policy.auth_relays.join(", ")));
-    println!(
+    ));
+    show::say(&format!(
+        "Requests:  {}",
+        policy.transport_relays.join(", ")
+    ));
+    show::say(&format!(
+        "Sign-in:   {}",
+        or_none(&policy.auth_relays.join(", "))
+    ));
+    show::say(&format!(
         "Approval:  {}",
         match policy.approval {
             Approval::Manual => "manual: every post waits for you",
             Approval::Automatic => "automatic: allowed posts are signed at once",
         }
-    );
+    ));
     for zone in &policy.zones {
-        println!(
+        show::say(&format!(
             "Zone:      {} kinds {:?}, {}{}",
             zone.name,
             zone.kinds,
@@ -458,27 +485,39 @@ fn status(args: &Operator) -> Result<(), Error> {
             } else {
                 format!(", {} named threads", zone.threads.len())
             }
-        );
+        ));
     }
     if !policy.extra_kinds.is_empty() {
-        println!(
+        show::say(&format!(
             "Extra:     kinds {:?}, each waits for you",
             policy.extra_kinds
-        );
+        ));
     }
     let list = clients::load(state)?;
     for client in &list {
-        println!("Client:    {} ({})", client.name, client.state(now));
+        show::say(&format!(
+            "Client:    {} ({})",
+            client.name,
+            client.state(now)
+        ));
     }
     if list.is_empty() {
-        println!("Client:    none");
+        show::say("Client:    none");
     }
-    println!("Waiting:   {}", approvals::list(state)?.len());
+    show::say(&format!(
+        "Hidden:    invisible characters are {}",
+        if policy.allow_hidden_characters {
+            "allowed, and written out when you approve"
+        } else {
+            "refused"
+        }
+    ));
+    show::say(&format!("Waiting:   {}", approvals::list(state)?.len()));
     let (entries, unreadable) = audit::read(state)?;
-    println!(
+    show::say(&format!(
         "Log:       {} entries, {unreadable} unreadable",
         entries.len()
-    );
+    ));
     Ok(())
 }
 
@@ -492,7 +531,7 @@ fn or_none(s: &str) -> &str {
 
 fn show_audit(args: &Audit) -> Result<(), Error> {
     let state = &args.state.state;
-    files::check_private_dir(state)?;
+    check_operator(state)?;
     let (entries, unreadable) = audit::read(state)?;
     let wanted: Vec<_> = entries
         .iter()
@@ -506,12 +545,12 @@ fn show_audit(args: &Audit) -> Result<(), Error> {
         if args.json {
             let line = serde_json::to_string(entry)
                 .map_err(|e| Error::Invalid(format!("audit entry: {e}")))?;
-            println!("{line}");
+            show::say_json(&line);
             continue;
         }
         let text = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
-        println!(
-            "{} {:<9} {} {} kind {} zone {} event {}{}",
+        show::say(&format!(
+            "{} {:<9} {} {} kind {} zone {} event {}{}{}",
             entry.at,
             format!("{:?}", entry.verdict).to_lowercase(),
             entry
@@ -524,52 +563,64 @@ fn show_audit(args: &Audit) -> Result<(), Error> {
             text(&entry.zone),
             text(&entry.event_id),
             entry
+                .relay
+                .as_ref()
+                .map(|r| format!(" relay {r}"))
+                .unwrap_or_default(),
+            entry
                 .reason
                 .as_ref()
                 .map(|r| format!(" ({r})"))
                 .unwrap_or_default(),
-        );
+        ));
     }
     if unreadable > 0 {
-        eprintln!("{unreadable} lines could not be read");
+        show::note(&format!("{unreadable} lines could not be read"));
     }
     Ok(())
 }
 
-fn show_waiting(state: &Path, item: &Waiting) -> Result<(), Error> {
+/// Show a request as it will be signed if it is dated `created_at`.
+fn show_waiting(state: &Path, item: &Waiting, created_at: u64) -> Result<(), Error> {
     let name = clients::load(state)?
         .into_iter()
         .find(|c| c.pubkey == item.client)
         .map_or_else(|| "unknown".into(), |c| c.name);
-    println!("Request {}", item.id);
-    println!(
+    show::say(&format!("Request {}", item.id));
+    show::say(&format!(
         "  from {name}, kind {}, zone {}, queued at {}",
         item.draft.kind,
         item.zone.as_deref().unwrap_or("none"),
         item.queued_at
-    );
+    ));
     for tag in &item.draft.tags {
-        println!("  tag {tag:?}");
+        let tag = serde_json::to_string(tag).map_err(|e| Error::Invalid(format!("tag: {e}")))?;
+        show::say(&format!("  tag {tag}"));
     }
-    for line in item.draft.content.lines() {
-        println!("  | {line}");
-    }
+    show::say_content(&item.draft.content);
+    show::say(&format!(
+        "  dated {created_at}, event id {}",
+        item.event_id(created_at)
+    ));
     Ok(())
 }
 
 fn pending(state: &Path) -> Result<(), Error> {
-    files::check_private_dir(state)?;
+    check_operator(state)?;
     let items = approvals::list(state)?;
     for item in &items {
-        show_waiting(state, item)?;
-        println!();
+        show_waiting(state, item, item.draft.created_at)?;
+        show::say("");
     }
-    println!("{} waiting", items.len());
+    show::say(&format!(
+        "{} waiting. The approve command dates the event, so its id changes.",
+        items.len()
+    ));
     Ok(())
 }
 
 fn find_waiting(state: &Path, prefix: &str) -> Result<Waiting, Error> {
-    files::check_private_dir(state)?;
+    check_operator(state)?;
     if prefix.len() < 8 {
         return Err(Error::Invalid(
             "give at least 8 characters of the id".into(),
@@ -585,23 +636,42 @@ fn find_waiting(state: &Path, prefix: &str) -> Result<Waiting, Error> {
     }
 }
 
+/// How much of the event id the owner types.
+const TYPED_ID_CHARS: usize = 8;
+
 fn approve(args: &Decide) -> Result<(), Error> {
     require_terminal("approve")?;
     let state = &args.state.state;
     let item = find_waiting(state, &args.id)?;
-    show_waiting(state, &item)?;
-    eprint!("Sign this as the agent? Type yes: ");
-    std::io::stderr().flush().ok();
-    let mut answer = String::new();
+    if !is_running(state)? {
+        return Err(Error::Invalid(
+            "no signer is running, so nothing was approved; start it, then approve".into(),
+        ));
+    }
+    let created_at = now_secs();
+    show_waiting(state, &item, created_at)?;
+    show::ask(&format!(
+        "To sign exactly this as the agent, type the first {TYPED_ID_CHARS} characters of the event id: "
+    ));
+    let mut typed = String::new();
     std::io::stdin()
-        .read_line(&mut answer)
+        .read_line(&mut typed)
         .map_err(|e| Error::Io(format!("terminal: {e}")))?;
-    if answer.trim() != "yes" {
-        println!("Not approved. It is still waiting.");
+    let typed = typed.trim();
+    if typed.len() < TYPED_ID_CHARS || !item.event_id(created_at).starts_with(typed) {
+        show::say("Not approved. It is still waiting.");
         return Ok(());
     }
-    approvals::decide(state, &item.id, Decision::Approve)?;
-    println!("Approved. The running signer signs it within a few seconds.");
+    let id = approvals::approve(state, &item, created_at, now_secs())?;
+    if is_running(state)? {
+        show::say(&format!(
+            "Approved. The running signer signs {id} within a few seconds."
+        ));
+    } else {
+        show::say(
+            "The signer has stopped. It will not honour this approval; approve again once it runs.",
+        );
+    }
     Ok(())
 }
 
@@ -615,9 +685,9 @@ fn client_command(command: ClientCommand) -> Result<(), Error> {
             kinds,
             days,
         } => {
-            let policy = load_policy(&at.policy)?;
             let state = &at.state.state;
-            files::check_private_dir(state)?;
+            check_operator(state)?;
+            let policy = load_policy(&at.policy)?;
             let now = now_secs();
             let some = |empty: bool| (!empty).then_some(());
             let uri = clients::add(
@@ -635,12 +705,12 @@ fn client_command(command: ClientCommand) -> Result<(), Error> {
                 },
                 now,
             )?;
-            eprintln!("Connection address, shown once. It works once, for that key only:");
-            println!("{uri}");
+            show::note("Connection address, shown once. It works once, for that key only:");
+            show::say(&uri);
             Ok(())
         }
         ClientCommand::List(args) => {
-            files::check_private_dir(&args.state)?;
+            check_operator(&args.state)?;
             for c in clients::load(&args.state)? {
                 let zones = c.grant.zones.as_ref().map_or("all".into(), |z| z.join(","));
                 let kinds = c
@@ -648,19 +718,24 @@ fn client_command(command: ClientCommand) -> Result<(), Error> {
                     .kinds
                     .as_ref()
                     .map_or("all".into(), |k| format!("{k:?}"));
-                println!(
+                show::say(&format!(
                     "{} {} {} zones {zones} kinds {kinds}",
                     c.name,
                     c.pubkey,
                     c.state(now_secs())
-                );
+                ));
             }
             Ok(())
         }
         ClientCommand::Revoke { state, name } => {
-            files::check_private_dir(&state.state)?;
+            check_operator(&state.state)?;
             clients::revoke(&state.state, &name, now_secs())?;
-            println!("Revoked {name}. Its next request is refused.");
+            show::say(&format!(
+                "Revoked {name}. Its waiting requests are gone and its next one is refused."
+            ));
+            show::say(
+                "A forum relay session it already opened as the agent stays open; see the runbook.",
+            );
             Ok(())
         }
     }
@@ -676,22 +751,25 @@ fn agent_key(dir: &Path) -> Result<(), Error> {
         key.store(&path)?;
         key
     };
-    println!("{}", key.pubkey());
+    show::say(key.pubkey());
     Ok(())
 }
 
 async fn connect(dir: &Path) -> Result<(), Error> {
     let key = TransportKey::load(&dir.join(CLIENT_KEY_FILE))?;
     // Standard input keeps the secret out of the process list.
-    eprintln!("Paste the bunker:// address, then press Enter:");
+    show::note("Paste the bunker:// address, then press Enter:");
     let mut uri = Zeroizing::new(String::new());
     std::io::stdin()
         .read_line(&mut uri)
         .map_err(|e| Error::Io(format!("standard input: {e}")))?;
     let (remote, connection) = RemoteSigner::connect(key, &uri).await?;
     connection.save(dir)?;
-    remote.close().await;
-    println!("Connected. The signer signs for {}.", connection.agent);
+    remote.close();
+    show::say(&format!(
+        "Connected. The signer signs for {}.",
+        connection.agent
+    ));
     Ok(())
 }
 
@@ -715,19 +793,28 @@ fn post(args: &Post) -> Result<ExitCode, Error> {
     runtime()?.block_on(async {
         let remote =
             Arc::new(RemoteSigner::open(key, &connection.signer, &connection.relays).await?);
-        eprintln!("Asked for a signature. If the owner must approve, this waits.");
+        show::note("Asked for a signature. If the owner must approve, this waits.");
         let event = remote
             .sign(&draft, &connection.agent, Duration::from_secs(args.wait))
             .await?;
         client::publish(&event, &relay, Arc::clone(&remote)).await?;
-        remote.close().await;
-        println!("Published {}", event.id);
+        remote.close();
+        show::say(&format!("Published {}", event.id));
         Ok(ExitCode::SUCCESS)
     })
 }
 
 fn dry_run(args: &Post, draft: &Draft) -> Result<ExitCode, Error> {
-    let policy = args.policy.as_deref().map(load_policy).transpose()?;
+    // A dry run signs nothing, and the policy belongs to the signer's user.
+    let policy = args
+        .policy
+        .as_deref()
+        .map(|path| {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| Error::Io(format!("could not read {}: {e}", path.display())))?;
+            Policy::parse(&text)
+        })
+        .transpose()?;
     let agent = match &policy {
         Some(policy) => policy.agent_pubkey.clone(),
         None => Connection::load(&args.client.client)?.agent,
@@ -741,10 +828,13 @@ fn dry_run(args: &Post, draft: &Draft) -> Result<ExitCode, Error> {
     };
     let text = serde_json::to_string_pretty(&unsigned)
         .map_err(|e| Error::Invalid(format!("event: {e}")))?;
-    println!("{text}");
-    println!("Event id: {}", hex::encode(compute_event_id(&unsigned)));
+    show::say_json(&text);
+    show::say(&format!(
+        "Event id: {}",
+        hex::encode(compute_event_id(&unsigned))
+    ));
     let Some(policy) = policy else {
-        println!("Verdict: unknown. Give --policy to judge it.");
+        show::say("Verdict: unknown. Give --policy to judge it.");
         return Ok(ExitCode::SUCCESS);
     };
     // The client's own grant is the signer's to know, so this judges the policy.
@@ -766,12 +856,12 @@ fn dry_run(args: &Post, draft: &Draft) -> Result<ExitCode, Error> {
             } else {
                 "at once"
             };
-            println!("Verdict: allowed{place}, signed {then}.");
-            println!("Not checked: this client's own limits, rate limits and duplicates.");
+            show::say(&format!("Verdict: allowed{place}, signed {then}."));
+            show::say("Not checked: this client's own limits, rate limits and duplicates.");
             ExitCode::SUCCESS
         }
         Err(refusal) => {
-            println!("Verdict: refused, {refusal}.");
+            show::say(&format!("Verdict: refused, {refusal}."));
             ExitCode::from(1)
         }
     })

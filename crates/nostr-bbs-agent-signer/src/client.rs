@@ -10,21 +10,18 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use nostr::event::Event;
-use nostr::nips::nip46::NostrConnectUri;
-use nostr::types::RelayUrl;
+use nostr::nips::nip46::NostrConnectURI;
 use nostr_bbs_core::{verify_event_strict, NostrEvent};
-use nostr_sdk::authenticator::Authenticator;
-use nostr_sdk::client::{Client, ClientNotification};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::files;
 use crate::keys::TransportKey;
 use crate::policy::{is_hex32, Draft, KIND_RELAY_AUTH};
 use crate::protocol::{self, Request, Response};
-use crate::server::{from_relay, join, now_secs, send, to_relay};
-use crate::Error;
+use crate::relay::{Relays, SignIn};
+use crate::server::{join, now_secs, sign_in_tags};
+use crate::{show, Error};
 
 /// The client's key file inside its directory.
 pub const CLIENT_KEY_FILE: &str = "client.key";
@@ -77,9 +74,9 @@ impl Connection {
 /// A connection to a remote signer.
 #[derive(Debug)]
 pub struct RemoteSigner {
-    key: TransportKey,
+    key: Arc<TransportKey>,
     signer: String,
-    pool: Client,
+    relays: Arc<Relays>,
 }
 
 impl RemoteSigner {
@@ -94,11 +91,12 @@ impl RemoteSigner {
                 "the signer key is not lower-case hex".into(),
             ));
         }
-        let pool = join(&key, relays).await?;
+        let key = Arc::new(key);
+        let relays = join(&key, relays).await;
         Ok(Self {
             key,
             signer: signer.to_owned(),
-            pool,
+            relays,
         })
     }
 
@@ -110,7 +108,7 @@ impl RemoteSigner {
     /// If the address is malformed or the signer refuses.
     pub async fn connect(key: TransportKey, bunker: &str) -> Result<(Self, Connection), Error> {
         let malformed = || Error::Invalid("that is not a bunker:// address".into());
-        let uri = NostrConnectUri::parse(bunker.trim()).map_err(|_| malformed())?;
+        let uri = NostrConnectURI::parse(bunker.trim()).map_err(|_| malformed())?;
         if !uri.is_bunker() {
             return Err(malformed());
         }
@@ -156,7 +154,7 @@ impl RemoteSigner {
             method: method.to_owned(),
             params,
         };
-        let mut incoming = self.pool.notifications();
+        let mut incoming = self.relays.messages();
         let mut resend = tokio::time::interval(RESEND_EVERY);
         let deadline = tokio::time::sleep(wait);
         tokio::pin!(deadline);
@@ -170,12 +168,12 @@ impl RemoteSigner {
                 _ = resend.tick() => {
                     let event =
                         protocol::seal(&request, &self.signer, &self.key, now_secs())?;
-                    if let Err(e) = send(&self.pool, &event).await {
-                        eprintln!("request not delivered, trying again: {e}");
+                    if let Err(e) = self.relays.send(&event).await {
+                        show::note(&format!("request not delivered, trying again: {e}"));
                     }
                 }
-                notification = incoming.next() => match notification {
-                    Some(ClientNotification::Event { event, .. }) => {
+                notification = incoming.recv() => match notification {
+                    Ok(event) => {
                         if let Some(answer) = self.read(&event, &request.id) {
                             return match (answer.result, answer.error) {
                                 (_, Some(error)) => Err(Error::Refused(error)),
@@ -184,22 +182,21 @@ impl RemoteSigner {
                             };
                         }
                     }
-                    Some(ClientNotification::Shutdown) | None => {
+                    Err(RecvError::Closed) => {
                         return Err(Error::Network("the relay connection closed".into()));
                     }
-                    Some(_) => {}
+                    Err(RecvError::Lagged(_)) => {}
                 }
             }
         }
     }
 
-    fn read(&self, event: &Event, id: &str) -> Option<Response> {
-        let event = from_relay(event)?;
+    fn read(&self, event: &NostrEvent, id: &str) -> Option<Response> {
         if event.pubkey != self.signer {
             return None;
         }
-        protocol::check_envelope(&event, self.key.pubkey(), now_secs()).ok()?;
-        protocol::open::<Response>(&event, &self.key)
+        protocol::check_envelope(event, self.key.pubkey(), now_secs()).ok()?;
+        protocol::open::<Response>(event, &self.key)
             .ok()
             .filter(|r| r.id == id)
     }
@@ -235,38 +232,31 @@ impl RemoteSigner {
     }
 
     /// Leave the relays.
-    pub async fn close(&self) {
-        self.pool.shutdown().await;
+    pub fn close(&self) {
+        self.relays.close();
     }
 }
 
 /// Signs in to a relay as the agent, through the signer.
-#[derive(Debug)]
-struct SignIn {
+struct AsAgent {
     remote: Arc<RemoteSigner>,
     agent: String,
 }
 
-impl Authenticator for SignIn {
-    fn make_auth_event<'a>(
-        &'a self,
-        relay_url: &'a RelayUrl,
-        challenge: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Event, nostr_sdk::error::Error>> + Send + 'a>> {
+impl SignIn for AsAgent {
+    fn sign_in(
+        &self,
+        relay: String,
+        challenge: String,
+    ) -> Pin<Box<dyn Future<Output = Result<NostrEvent, Error>> + Send + '_>> {
         Box::pin(async move {
             let draft = Draft {
                 kind: KIND_RELAY_AUTH,
                 created_at: now_secs(),
-                tags: vec![
-                    vec!["relay".into(), relay_url.to_string()],
-                    vec!["challenge".into(), challenge.to_owned()],
-                ],
+                tags: sign_in_tags(relay, challenge),
                 content: String::new(),
             };
-            let signed = self.remote.sign(&draft, &self.agent, QUICK).await;
-            signed
-                .and_then(|event| to_relay(&event))
-                .map_err(nostr_sdk::error::Error::other)
+            self.remote.sign(&draft, &self.agent, QUICK).await
         })
     }
 }
@@ -282,16 +272,14 @@ pub async fn publish(
     relay: &str,
     remote: Arc<RemoteSigner>,
 ) -> Result<(), Error> {
-    let net = |e: &dyn std::fmt::Display| Error::Network(format!("{relay}: {e}"));
     let agent = event.pubkey.clone();
-    let pool = Client::builder()
-        .authenticator(SignIn { remote, agent })
-        .build();
-    pool.add_relay(relay).await.map_err(|e| net(&e))?;
-    let sent = match pool.try_connect_relay(relay, Duration::from_secs(10)).await {
-        Ok(()) => send(&pool, event).await,
-        Err(e) => Err(Error::Network(e.to_string())),
-    };
-    pool.shutdown().await;
-    sent.map_err(|e| net(&e))
+    let relays = Relays::open(
+        &[relay.to_owned()],
+        None,
+        Arc::new(AsAgent { remote, agent }),
+    );
+    relays
+        .send(event)
+        .await
+        .map_err(|e| Error::Network(format!("{relay}: {e}")))
 }

@@ -148,5 +148,5 @@ pub fn seal<T: Serialize>(
 
 /// Whether a request id can be logged and echoed.
 pub(crate) fn usable_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_REQUEST_ID_BYTES && !id.chars().any(char::is_control)
+    !id.is_empty() && id.len() <= MAX_REQUEST_ID_BYTES && !crate::show::hides_something(id)
 }

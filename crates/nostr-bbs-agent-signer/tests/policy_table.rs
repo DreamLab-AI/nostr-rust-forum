@@ -356,8 +356,8 @@ fn content_that_hides_or_leaks() {
     for (text, want) in [
         ("a\u{0}b", "content_control_characters"),
         ("a\u{1b}[2Jb", "content_control_characters"),
-        ("a\u{202e}b", "content_control_characters"),
-        ("a\u{2066}b", "content_control_characters"),
+        ("a\u{202e}b", "content_hidden_characters"),
+        ("a\u{2066}b", "content_hidden_characters"),
         ("my key is nsec1qqqq", "content_looks_secret"),
         ("NSEC1QQQQ", "content_looks_secret"),
         ("ncryptsec1qqqq", "content_looks_secret"),
@@ -367,7 +367,7 @@ fn content_that_hides_or_leaks() {
         assert_eq!(code(&d), want, "{text:?}");
     }
     let mut d = reply();
-    d.content = "line\n\ttabbed\r\nnext 🙂".into();
+    d.content = "line\n\ttabbed\nnext 🙂".into();
     assert!(code(&d).starts_with("ALLOWED"));
     let mut d = reply();
     d.tags[2].push("a\u{1b}[2J".into());

@@ -8,10 +8,10 @@
 //! the time, and performs no I/O. Rate limits, duplicates and revocation need
 //! state and are applied by [`crate::engine::Engine`].
 
-use nostr::types::RelayUrl;
+use nostr::RelayUrl;
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
+use crate::{show, Error};
 
 /// A public note (NIP-01).
 pub const KIND_NOTE: u64 = 1;
@@ -36,6 +36,8 @@ const ZONE_KINDS: [u64; 3] = [KIND_NOTE, KIND_REACTION, KIND_CHANNEL_MESSAGE];
 const MAX_CHALLENGE_BYTES: usize = 512;
 /// Room for one emoji with modifiers, not for a sentence.
 const MAX_REACTION_BYTES: usize = 28;
+/// Longest client or zone name.
+const MAX_NAME_CHARS: usize = 64;
 
 /// Whether an allowed post is signed at once or waits for the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +143,10 @@ fn default_approval_timeout() -> u64 {
     86_400
 }
 
+fn default_approval_valid() -> u64 {
+    900
+}
+
 /// The whole written policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +166,14 @@ pub struct Policy {
     /// How long a queued request waits before it lapses, in seconds.
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
+    /// How long the owner's approval stays good if the signer cannot act on it
+    /// at once, in seconds.
+    #[serde(default = "default_approval_valid")]
+    pub approval_valid_secs: u64,
+    /// Allow invisible and text-direction characters in content. The approval
+    /// screen writes each one out. Control characters stay refused.
+    #[serde(default)]
+    pub allow_hidden_characters: bool,
     /// Any further kinds. Each always waits for the owner, and a client may
     /// ask for one only if its own grant names it.
     #[serde(default)]
@@ -309,6 +323,7 @@ impl Policy {
             ("per_day", r.per_day as u64, 100_000),
             ("auth_per_hour", r.auth_per_hour as u64, 10_000),
             ("approval_timeout_secs", self.approval_timeout_secs, 604_800),
+            ("approval_valid_secs", self.approval_valid_secs, 3_600),
         ];
         for (name, value, max) in bounded {
             if value == 0 || value > max {
@@ -330,7 +345,7 @@ impl Policy {
         }
         for (i, zone) in self.zones.iter().enumerate() {
             let name = &zone.name;
-            if name.is_empty() || name.chars().any(char::is_control) {
+            if !is_plain_name(name) {
                 return bad(format!("zone {} has no usable name", i + 1));
             }
             if !is_hex32(&zone.channel) || !zone.threads.iter().all(|t| is_hex32(t)) {
@@ -425,8 +440,8 @@ impl Policy {
                         format!("a tag value is over {} bytes", limits.max_tag_value_bytes),
                     ));
                 }
-                if value.chars().any(|c| c.is_control() || is_bidi_control(c)) {
-                    return Err(Refusal::new("bad_tags", "a tag holds control characters"));
+                if show::hides_something(value) {
+                    return Err(Refusal::new("bad_tags", "a tag holds unseen characters"));
                 }
             }
         }
@@ -453,18 +468,25 @@ impl Policy {
                 format!("content is over {max} bytes"),
             ));
         }
-        if content.trim().is_empty() && draft.kind != KIND_REACTION && !extra {
-            return Err(Refusal::new("content_empty", "content is empty"));
+        let may_be_empty = content.is_empty() && (draft.kind == KIND_REACTION || extra);
+        if show::is_blank(content) && !may_be_empty {
+            return Err(Refusal::new("content_empty", "content shows nothing"));
         }
         // Control characters can hide text from whoever approves the post, and
         // serialisers disagree on how to escape them, which changes the id.
         if content
             .chars()
-            .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi_control(c))
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
         {
             return Err(Refusal::new(
                 "content_control_characters",
-                "content holds control or text-direction characters",
+                "content holds a control character other than line feed or tab",
+            ));
+        }
+        if !self.allow_hidden_characters && show::hides_without_control(content) {
+            return Err(Refusal::new(
+                "content_hidden_characters",
+                "content holds invisible or text-direction characters",
             ));
         }
         let lower = content.to_ascii_lowercase();
@@ -534,6 +556,19 @@ impl Policy {
                     "e and p tags need 64 lower-case hex characters",
                 ));
             }
+            // A relay hint, a petname or anything after the marker is text the
+            // reader of a post may be shown and the owner might not notice.
+            let bare = match tag.as_slice() {
+                [_, _] => true,
+                [name, _, hint, _] => name == "e" && hint.is_empty(),
+                _ => false,
+            };
+            if !bare {
+                return Err(Refusal::new(
+                    "tag_extra_text",
+                    "e and p tags may hold an id and a marker, and no other text",
+                ));
+            }
         }
         let place = Place::read(draft)?;
         let zone = self
@@ -560,9 +595,11 @@ impl Policy {
             ));
         }
         if draft.kind != KIND_REACTION {
+            // The section itself is a place, not a post to answer.
             let target = place
                 .reply
-                .or(place.root.filter(|root| *root != zone.channel));
+                .or(place.root)
+                .filter(|target| *target != zone.channel);
             match target {
                 None if zone.replies_only || !zone.threads.is_empty() => {
                     return Err(Refusal::new(
@@ -638,15 +675,15 @@ impl<'a> Place<'a> {
     }
 }
 
-/// Characters that reorder displayed text (Unicode bidirectional controls).
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// Whether `name` can be shown and typed: some visible text, nothing hidden.
+pub(crate) fn is_plain_name(name: &str) -> bool {
+    !show::is_blank(name) && !show::hides_something(name) && name.chars().count() <= MAX_NAME_CHARS
 }
 
 fn check_relay_url(url: &str) -> Result<(), Error> {
     let bad = |why: &str| Error::Invalid(format!("policy: relay {url}: {why}"));
     RelayUrl::parse(url).map_err(|_| bad("not a ws:// or wss:// address"))?;
-    let parsed = nostr::types::Url::parse(url).map_err(|_| bad("not an address"))?;
+    let parsed = nostr::Url::parse(url).map_err(|_| bad("not an address"))?;
     let host = parsed.host_str().unwrap_or_default();
     if parsed.scheme() == "ws" && !["127.0.0.1", "[::1]", "localhost"].contains(&host) {
         return Err(bad(

@@ -9,7 +9,11 @@ command line. `init` refuses to run without a terminal, but it cannot tell wheth
 ## Before you start
 
 - **A separate user on the host**, here `agent-signer`. No agent may run as it, or use `sudo` to become it. This is what
-  keeps the key away from the agents.
+  keeps the key away from the agents: any process of that user can approve posts.
+- **What the program checks.** It refuses to run as root, or if others can write the user's home. It refuses the policy,
+  the state directory or any file in it if another user owns it, group or others can write to it, or it is a link. The
+  directories above are checked too. **What it cannot check:** who can become that user through `sudo`, a container
+  runtime or a shared password, and what root does. Check `sudo -l` for the agents' users yourself.
 - **The program**, built from this repository and installed where agents cannot replace it:
 
   ```bash
@@ -37,7 +41,9 @@ sudo -u agent-signer nostr-bbs-agent-signer init \
 ```
 
 `init` asks for the private key and
-then twice for a new passphrase of at least 12 characters. It shows neither. A private key that does not match
+then twice for a new passphrase of at least 15 characters. It shows neither. It refuses
+all digits, a few characters repeated and the best-known phrases, but it cannot tell a strong passphrase from a weak one:
+use several random words. A private key that does not match
 `--agent-pubkey` is refused and nothing is written.
 
 Read `/etc/agent-signer/policy.toml`. It allows replies only, in the sections you named, and every post waits for you.
@@ -90,8 +96,8 @@ sudo -u agent-signer nostr-bbs-agent-signer client add --name drafts --pubkey <i
   --policy /etc/agent-signer/policy.toml --state /var/lib/agent-signer/state
 ```
 
-This prints a `bunker://` address once. It works once, and only for that key, so it may be handed to the agent, which
-pastes it into:
+This prints a `bunker://` address once. It works once, within an hour, and only for that key, so it may be handed to
+the agent, which pastes it into:
 
 ```bash
 nostr-bbs-agent-signer connect --client ~/.agent-signer-client
@@ -116,9 +122,18 @@ sudo -u agent-signer nostr-bbs-agent-signer approve --state /var/lib/agent-signe
 sudo -u agent-signer nostr-bbs-agent-signer deny --state /var/lib/agent-signer/state <id>
 ```
 
+`approve` shows the post as it will be signed: each line numbered, every tag, the size, the date and the event id. A
+character that cannot be seen is written out, such as `\r` or `\u{202e}`; a real backslash is shown doubled. Type the first
+8 characters of the event id to approve. The id differs from the one in `pending` because approving dates the post.
+
+- The signer must be running. If it is not, `approve` says so and approves nothing.
+- The signer acts within seconds. If it cannot, for example because of the rate limit, the approval lapses after 15 minutes
+  (`approval_valid_secs`) and the request waits for you again. So does an approval found when the signer starts.
+- A denial holds for a day: the same post is refused under any date, from any client, and after a restart.
+
 `post` waits up to an hour (`--wait`), then publishes. If it stopped waiting, run it again with the same draft: it joins
 the waiting request, or gets the event already signed. It never makes a second post within a day. A request nobody
-answers lapses after a day.
+answers ends after a day.
 
 To let allowed posts go out without you, set `approval = "automatic"` in the policy and restart. Do that only once the
 drafts have earned it: nothing then checks what a post says.
@@ -130,8 +145,10 @@ sudo -u agent-signer nostr-bbs-agent-signer status --policy /etc/agent-signer/po
 sudo -u agent-signer nostr-bbs-agent-signer audit --state /var/lib/agent-signer/state --last 20
 ```
 
-On a file system that supports it, `sudo chattr +a /var/lib/agent-signer/state/audit.jsonl` makes the log append-only
-for the signer's own user too.
+A sign-in line names the relay. The log moves to `audit.1.jsonl` at 8 MiB and seven older files are kept. If the oldest
+still holds entries from the last day, the signer stops signing instead of dropping them. Do not set `chattr +a` on the
+log: it stops the move, and then nothing is signed. For a copy the signer's user cannot change, send the lines to another
+host or user.
 
 ## 6. Revoke
 
@@ -139,7 +156,22 @@ for the signer's own user too.
 sudo -u agent-signer nostr-bbs-agent-signer client revoke --name drafts --state /var/lib/agent-signer/state
 ```
 
-Its next request is refused, and so is anything of its that was waiting. No restart is needed. To stop everything, stop
+Its next request is refused and its waiting requests are deleted. Adding the same key again brings none of them back. No
+restart is needed.
+
+**Revoking does not end a forum relay session the client already opened as the agent.** Such a session cannot post, since
+every post needs a signature, but it can go on reading what the relay shows the agent. To end that:
+
+1. Remove the agent's key from the relay's whitelist. The relay looks this up again within a minute, so section access
+   ends. Messages addressed to the agent are still delivered to the open session, encrypted.
+2. To close the connection itself, deploy the relay worker with Cloudflare's `immediate`
+   [code update strategy](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
+   That disconnects everybody, and people reconnect. An ordinary deploy may leave the session open: the relay's sockets
+   hibernate, and Cloudflare keeps those across an update. This was read in its documentation and not tried here. The
+   revoked client cannot sign in again, because that needs the signer.
+3. Put the key back on the whitelist when the agent should post again.
+
+ To stop everything, stop
 the signer: nothing can be signed while it is down. If the key itself may have leaked, revoke the agent's access on the
 forum too, because whoever has the key does not need the signer.
 
@@ -149,8 +181,11 @@ forum too, because whoever has the key does not need the signer.
 |---|---|
 | `kind_not_allowed`, `zone_not_allowed`, `thread_not_allowed` | The policy does not name it |
 | `not_a_reply` | The section allows replies only, and the draft has no `reply_to` |
+| `content_control_characters`, `content_hidden_characters`, `content_empty` | Remove what cannot be seen. A joined emoji counts: it holds a zero-width joiner |
+| `tag_extra_text` | An `e` or `p` tag holds a relay hint, a name or other text |
+| `denied` | You turned this post down within the last day |
 | `client_revoked`, `client_expired`, `not_connected` | Add the client again, or run `connect` |
-| `bad_secret` | The address was used, or is for another key. Revoke, add again |
+| `bad_secret` | The address was used, or is for another key. It also ends an hour after it was made. Revoke, add again |
 | `created_at_out_of_range` | The two clocks disagree by more than five minutes |
 | `rate_limited` | Wait, or change `[rate]` |
 | `log_unavailable` | The disk is full or the log cannot be written; nothing is signed until it can |

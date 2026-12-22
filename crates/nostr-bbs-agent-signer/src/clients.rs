@@ -7,18 +7,20 @@
 
 use std::path::Path;
 
-use nostr::key::PublicKey;
-use nostr::nips::nip46::NostrConnectUri;
-use nostr::types::RelayUrl;
+use nostr::nips::nip46::NostrConnectURI;
+use nostr::PublicKey;
+use nostr::RelayUrl;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::files::{self, Lock};
-use crate::policy::{is_hex32, Grant, Policy, KIND_RELAY_AUTH};
-use crate::Error;
+use crate::policy::{is_hex32, is_plain_name, Grant, Policy, KIND_RELAY_AUTH};
+use crate::{approvals, Error};
 
 const CLIENTS_FILE: &str = "clients.json";
 const CLIENTS_LOCK: &str = "clients.lock";
+/// How long a connection address works if nobody uses it.
+pub const SECRET_VALID_SECS: u64 = 3_600;
 
 /// One authorised client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +50,13 @@ pub struct Client {
 }
 
 impl Client {
+    /// Whether `digest` is this client's unused connection secret, in time.
+    pub(crate) fn accepts_secret(&self, digest: &str, now: u64) -> bool {
+        self.revoked_at.is_none()
+            && self.secret_sha256.as_deref() == Some(digest)
+            && now.saturating_sub(self.added_at) < SECRET_VALID_SECS
+    }
+
     /// One word for listings.
     pub fn state(&self, now: u64) -> &'static str {
         if self.revoked_at.is_some() {
@@ -113,9 +122,10 @@ pub fn secret_digest(secret: &str) -> String {
 }
 
 /// Authorise a client. Returns its `bunker://` address, whose secret works
-/// once and is not stored.
+/// once, within [`SECRET_VALID_SECS`], and is not stored.
 ///
-/// Adding a revoked client's key again replaces the revoked entry.
+/// Adding a revoked client's key again replaces the revoked entry. It revives
+/// nothing the client asked for before.
 ///
 /// # Errors
 ///
@@ -135,7 +145,7 @@ pub fn add(
         expires_at,
     } = new;
     let bad = |why: String| Err(Error::Invalid(why));
-    if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if !is_plain_name(&name) || name.chars().any(char::is_whitespace) {
         return bad("a client name needs visible characters and no spaces".into());
     }
     if !is_hex32(&pubkey) || PublicKey::from_hex(&pubkey).is_err() {
@@ -161,7 +171,7 @@ pub fn add(
     let mut random = [0u8; 32];
     getrandom::getrandom(&mut random).map_err(|e| Error::Key(format!("randomness: {e}")))?;
     let secret = hex::encode(random);
-    let uri = NostrConnectUri::Bunker {
+    let uri = NostrConnectURI::Bunker {
         remote_signer_public_key: PublicKey::from_hex(transport_pubkey)
             .map_err(|_| Error::Key("the transport key is unusable".into()))?,
         relays: policy
@@ -171,6 +181,7 @@ pub fn add(
             .collect(),
         secret: Some(secret.clone()),
     };
+    approvals::forget_client(state_dir, &pubkey)?;
     update(state_dir, |clients| {
         clients.retain(|c| !(c.revoked_at.is_some() && (c.pubkey == pubkey || c.name == name)));
         if clients.iter().any(|c| c.pubkey == pubkey || c.name == name) {
@@ -193,19 +204,21 @@ pub fn add(
     Ok(uri.to_string())
 }
 
-/// Revoke a client by name.
+/// Revoke a client by name, and drop its waiting requests.
 ///
 /// # Errors
 ///
-/// If there is no such client, or it is revoked already.
+/// If there is no such client, it is revoked already, or its requests cannot
+/// be removed. It is revoked first, so it stays revoked in the last case.
 pub fn revoke(state_dir: &Path, name: &str, now: u64) -> Result<(), Error> {
-    update(state_dir, |clients| {
+    let pubkey = update(state_dir, |clients| {
         let client = clients
             .iter_mut()
             .find(|c| c.name == name && c.revoked_at.is_none())
             .ok_or_else(|| Error::Invalid(format!("no active client is named {name}")))?;
         client.revoked_at = Some(now);
         client.secret_sha256 = None;
-        Ok(())
-    })
+        Ok(client.pubkey.clone())
+    })?;
+    approvals::forget_client(state_dir, &pubkey)
 }

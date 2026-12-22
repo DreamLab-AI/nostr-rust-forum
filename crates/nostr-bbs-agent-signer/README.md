@@ -26,7 +26,9 @@ agent_pubkey = "<64 hex>"
 transport_relays = ["wss://relay.example"]   # carries the signing requests
 auth_relays = ["wss://forum-relay.example"]  # the agent may sign in here
 approval = "manual"                          # or "automatic"
-approval_timeout_secs = 86400
+approval_timeout_secs = 86400                # an unanswered request ends after a day
+approval_valid_secs = 900                    # an approval not acted on lapses
+allow_hidden_characters = false              # if true, approval writes them out
 extra_kinds = []                             # each always waits for the owner
 
 [limits]
@@ -46,6 +48,8 @@ threads = []          # if not empty, only replies to these
 replies_only = true
 ```
 
+The file and the directories above it must be writable by nobody but the signer's user and root.
+
 Anything not named is refused. An unknown field stops the file from loading. Kind 31403 (governance decisions) and kind
 24133 (signing messages) are never signed.
 
@@ -64,6 +68,7 @@ Thanks for the report. Which browser is it?
 
 `policy::Policy::evaluate` judges a draft with no I/O. `engine::Engine` is the signer with no network: one encrypted
 event in, at most one out. `server::serve` puts it on relays, and `client::RemoteSigner` is the other end. Any NIP-46
-client can connect; the tests use the one from `rust-nostr`.
+client can connect; the tests use one built from the message types of the `nostr` crate. `show` is the only way the
+program prints.
 
 Unix only. Licence: AGPL-3.0-only. Not published.

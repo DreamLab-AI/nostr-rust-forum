@@ -5,7 +5,7 @@
 mod common;
 
 use common::{refused, reply, request, signed, Rig, PASSPHRASE};
-use nostr_bbs_agent_signer::approvals::{self, Decision};
+use nostr_bbs_agent_signer::approvals;
 use nostr_bbs_agent_signer::audit::{self, Verdict};
 use nostr_bbs_agent_signer::clients::{self, NewClient};
 use nostr_bbs_agent_signer::engine::Engine;
@@ -397,12 +397,11 @@ fn manual_approval_signs_only_what_the_owner_approved() {
     let waiting = approvals::list(rig.state()).expect("list");
     assert_eq!(waiting.len(), 2);
     for item in &waiting {
-        let decision = if item.draft.content == "yes" {
-            Decision::Approve
+        if item.draft.content == "yes" {
+            common::approve(&rig, &item.id, NOW);
         } else {
-            Decision::Deny
-        };
-        approvals::decide(rig.state(), &item.id, decision).expect("decide");
+            common::deny(&rig, &item.id);
+        }
     }
     let answers: Vec<_> = engine
         .poll(NOW + 100)
@@ -414,7 +413,7 @@ fn manual_approval_signs_only_what_the_owner_approved() {
         if answer.id == "1" {
             let event = signed(Some(answer));
             assert_eq!(event.content, "yes");
-            assert_eq!(event.created_at, NOW, "still in range, so as asked");
+            assert_eq!(event.created_at, NOW, "dated when it was approved");
         } else {
             assert_eq!(refused(Some(answer)), "denied");
         }
@@ -440,13 +439,14 @@ fn a_late_approval_is_dated_when_signed_and_survives_a_restart() {
     assert!(peer.sign(&mut engine, "2", &reply("x", t), t).is_none());
     let waiting = approvals::list(rig.state()).expect("list");
     assert_eq!(waiting.len(), 1);
-    approvals::decide(rig.state(), &waiting[0].id, Decision::Approve).expect("approve");
+    let shown = common::approve(&rig, &waiting[0].id, t);
     let answers = engine.poll(t);
     let answer = peer.read(&answers[0], t);
     assert_eq!(answer.id, "2", "the latest request is answered");
     let event = signed(Some(answer));
     verify_event_strict(&event).expect("valid");
     assert_eq!(event.created_at, t);
+    assert_eq!(event.id, shown, "the id on the approval screen");
     let (log, _) = audit::read(rig.state()).expect("log");
     let line = log
         .iter()
@@ -467,7 +467,7 @@ fn an_approval_does_not_outrank_the_policy() {
     assert!(gone.sign(&mut engine, "1", &reply("a", NOW), NOW).is_none());
     assert!(peer.sign(&mut engine, "1", &reply("b", NOW), NOW).is_none());
     for item in approvals::list(rig.state()).expect("list") {
-        approvals::decide(rig.state(), &item.id, Decision::Approve).expect("approve");
+        common::approve(&rig, &item.id, NOW);
         if item.draft.content == "b" {
             // Someone edits the stored request after the owner read it.
             let path = rig.state().join(format!("pending/{}.json", item.id));
@@ -486,7 +486,7 @@ fn an_approval_does_not_outrank_the_policy() {
         codes.push(refused(Some(to.read(&event, NOW))));
     }
     codes.sort();
-    assert_eq!(codes, ["client_revoked", "id_mismatch"]);
+    assert_eq!(codes, ["id_mismatch"]);
 }
 
 #[test]

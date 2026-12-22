@@ -20,6 +20,9 @@ None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the govern
   - A NIP-46 remote signer holds the key in a NIP-49 file and signs only what a policy file names. By default that is
     kind-42 replies in named sections, and each waits for the owner.
   - Governance decisions (31403) are never signed. Decryption, key export and unknown methods are refused.
+  - The owner approves one event by its id, on a screen that writes out every character that cannot be seen. An approval
+    lapses after 15 minutes; a denial is remembered for a day.
+  - The signer refuses to run as root, or on files or directories that other users can change.
   - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
   - Every request is logged, and a signature leaves only after its log line is on disk.
   - Operator steps are in `docs/runbooks/agent-signer.md`.

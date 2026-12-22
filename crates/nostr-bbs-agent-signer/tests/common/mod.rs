@@ -1,8 +1,11 @@
 //! Shared set-up: a signer over a temporary directory, with generated keys.
 #![allow(dead_code)]
 
+pub mod relay;
+
 use std::path::Path;
 
+use nostr_bbs_agent_signer::approvals;
 use nostr_bbs_agent_signer::clients::{self, NewClient};
 use nostr_bbs_agent_signer::engine::Engine;
 use nostr_bbs_agent_signer::keys::{self, AgentKeys, TransportKey};
@@ -61,7 +64,7 @@ impl Rig {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .expect("mode");
-        let secret = nostr::key::Keys::generate().secret_key().clone();
+        let secret = nostr::Keys::generate().secret_key().clone();
         let agent = keys::public_key_of(&secret);
         let transport = keys::install(dir.path(), &secret, PASSPHRASE, LOG_N).expect("install");
         let policy = policy_for(&agent, relay, top, tables);
@@ -186,4 +189,26 @@ pub fn refused(response: Option<Response>) -> String {
     assert_eq!(response.result, None, "a refusal carries no result");
     let error = response.error.expect("an error");
     error.split(':').next().unwrap_or_default().to_owned()
+}
+
+/// Approve a waiting request as the owner's command does. Returns the id of
+/// the event shown.
+pub fn approve(rig: &Rig, id: &str, now: u64) -> String {
+    let items = approvals::list(rig.state()).expect("list");
+    let item = items.iter().find(|w| w.id == id).expect("waiting");
+    approvals::approve(rig.state(), item, now, now).expect("approve")
+}
+
+/// Turn a waiting request down as the owner's command does.
+pub fn deny(rig: &Rig, id: &str) {
+    approvals::deny(rig.state(), id).expect("deny");
+}
+
+/// The ids now waiting.
+pub fn waiting(rig: &Rig) -> Vec<String> {
+    approvals::list(rig.state())
+        .expect("list")
+        .into_iter()
+        .map(|w| w.id)
+        .collect()
 }

@@ -14,10 +14,19 @@
 //!   `sign_event`. There is no key export, and no `nip04_*` or `nip44_*`: no
 //!   setting turns them on, because they would let a client read the agent's
 //!   private messages. Governance decisions (kind 31403) are never signed.
-//! - **The owner's approval**, unless the policy says `automatic`.
+//! - **The owner's approval**, unless the policy says `automatic`. The owner
+//!   sees the exact event, with every character that cannot be seen written
+//!   out ([`show`]), and types the start of its id. Only that event is signed,
+//!   within a quarter of an hour, by the signer that was running then. A denied
+//!   draft stays denied for a day.
+//! - **Text a person can see.** Control characters are refused, and invisible
+//!   ones unless the policy allows them.
 //! - **Known clients only.** Each has its own key, on a list, and connects once
-//!   with a secret that works once. Revoking one takes effect at its next
-//!   request.
+//!   with a secret that works once and only for an hour. Revoking one drops
+//!   its waiting requests and takes effect at its next one.
+//! - **Files nobody else can write.** The policy, keys, client list, queue and
+//!   log are checked before use ([`files`]), and the program refuses to run as
+//!   root.
 //! - **Its own event id.** The id is computed from the canonical form. An id
 //!   the client sends is compared and never used.
 //! - **Limits** on size, mentions, time and rate, and no second signature for
@@ -27,7 +36,10 @@
 //! # What it cannot do
 //!
 //! It does not protect the key from root, or from another process that runs as
-//! the same user. It cannot judge whether an allowed post is true or kind.
+//! the same user: such a process can approve requests and rewrite the log. The
+//! operating system user is the boundary. The program checks owners and mode
+//! bits, and cannot see who may become that user through `sudo` or a shared
+//! password. It cannot judge whether an allowed post is true or kind.
 //! Run it as a user the agents cannot become, and keep approval manual until
 //! the drafts have earned trust.
 //!
@@ -82,7 +94,9 @@ pub mod files;
 pub mod keys;
 pub mod policy;
 pub mod protocol;
+mod relay;
 pub mod server;
+pub mod show;
 
 use std::path::Path;
 

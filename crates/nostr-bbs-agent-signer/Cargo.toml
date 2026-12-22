@@ -23,12 +23,10 @@ path = "src/main.rs"
 # for that target still passes.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 nostr-bbs-core = { workspace = true }
-# 0.45, not the workspace's 0.44: the 0.44 relay crates are unmaintained
-# (RUSTSEC-2026-0243) and nostr-sdk 0.45 is their successor. Events cross
-# between this crate and nostr-bbs-core as JSON.
-nostr = { version = "0.45.11", features = ["nip46", "nip49", "os-rng"] }
-nostr-sdk = { version = "0.45.7", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
-futures-util = { version = "0.3", default-features = false }
+nostr = { workspace = true, features = ["nip46", "nip49"] }
+futures-util = { workspace = true }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 k256 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -41,11 +39,15 @@ thiserror = { workspace = true }
 clap = { version = "4.6", features = ["derive"] }
 rpassword = "7.5"
 rustix = { version = "1.1", features = ["fs", "process"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "sync", "signal"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-# The upstream NIP-46 client, used as an independent peer, and an in-process relay.
-nostr-connect = "0.45.4"
-nostr-sdk = { version = "0.45.7", default-features = false, features = ["local-relay"] }
 tempfile = "3"
+rustix = { version = "1.1", features = ["pty"] }
 tokio = { version = "1", default-features = false, features = ["net", "io-util"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+
+# Everything printed goes through src/show.rs.
+[lints.clippy]
+print_stdout = "deny"
+print_stderr = "deny"

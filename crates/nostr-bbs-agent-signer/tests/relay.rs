@@ -6,18 +6,18 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::relay::{Relay, Wire};
 use common::{reply, Rig};
-use nostr::event::{AsyncSignEvent, FinalizeUnsignedEvent};
-use nostr::key::AsyncGetPublicKey;
-use nostr::nips::nip44::AsyncNip44;
-use nostr_bbs_agent_signer::approvals::{self, Decision};
+use nostr::nips::nip46::{
+    NostrConnectMessage, NostrConnectMethod, NostrConnectRequest, NostrConnectResponse,
+    NostrConnectURI,
+};
+use nostr::JsonUtil;
+use nostr_bbs_agent_signer::approvals;
 use nostr_bbs_agent_signer::client::{publish, RemoteSigner};
 use nostr_bbs_agent_signer::keys::TransportKey;
 use nostr_bbs_agent_signer::server::{now_secs, serve};
 use nostr_bbs_agent_signer::{clients, Error};
-use nostr_connect::client::NostrConnect;
-use nostr_sdk::client::Client;
-use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, LocalRelayBuilderNip42, MockRelay};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -61,14 +61,48 @@ fn client_key(rig: &Rig, peer: &common::Peer) -> TransportKey {
     TransportKey::load(&path).expect("load")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_upstream_client_connects_and_signs() {
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let rig = Rig::on(&url, "approval = \"automatic\"", "");
-    let running = Running::start(&rig);
+/// A NIP-46 client made of the `nostr` crate's own message types, encryption
+/// and signatures. It shares no code with this crate.
+struct Upstream {
+    keys: nostr::Keys,
+    signer: nostr::PublicKey,
+    wire: Wire,
+}
 
-    let keys = nostr::key::Keys::generate();
+impl Upstream {
+    async fn ask(&mut self, request: NostrConnectRequest) -> NostrConnectResponse {
+        let method = request.method();
+        let message = NostrConnectMessage::request(&request);
+        let id = message.id().to_owned();
+        let event = nostr::EventBuilder::nostr_connect(&self.keys, self.signer, message)
+            .expect("message")
+            .sign_with_keys(&self.keys)
+            .expect("sign");
+        self.wire
+            .send(&format!("[\"EVENT\",{}]", event.as_json()))
+            .await;
+        loop {
+            let event = self.wire.event().await;
+            let event = nostr::Event::from_json(event.to_string()).expect("event");
+            event.verify().expect("valid");
+            assert_eq!(event.pubkey, self.signer);
+            let text =
+                nostr::nips::nip44::decrypt(self.keys.secret_key(), &event.pubkey, &event.content)
+                    .expect("decrypts");
+            let message = NostrConnectMessage::from_json(text).expect("message");
+            if message.id() == id {
+                return message.to_response(method).expect("a response");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_independent_client_connects_and_signs() {
+    let relay = Relay::run(0, false).await;
+    let rig = Rig::on(&relay.url, "approval = \"automatic\"", "");
+    let running = Running::start(&rig);
+    let keys = nostr::Keys::generate();
     let uri = clients::add(
         rig.state(),
         &rig.policy,
@@ -82,46 +116,115 @@ async fn the_upstream_client_connects_and_signs() {
         now_secs(),
     )
     .expect("add");
-    let uri = nostr::nips::nip46::NostrConnectUri::parse(uri).expect("a standard address");
-    let upstream = NostrConnect::new(uri, keys, WAIT, None).expect("client");
-    let agent = upstream.get_public_key_async().await.expect("connects");
+    let uri = NostrConnectURI::parse(uri).expect("a standard address");
+    let signer = *uri.remote_signer_public_key().expect("bunker");
+    let mut wire = Wire::connect(uri.relays()[0].as_str()).await;
+    wire.subscribe(&keys.public_key().to_hex()).await;
+    // The signer subscribes at its own pace, and this client sends once.
+    relay.subscribers(2).await;
+    let mut upstream = Upstream { keys, signer, wire };
+
+    let connect = NostrConnectRequest::Connect {
+        remote_signer_public_key: signer,
+        secret: uri.secret().map(str::to_owned),
+    };
+    let ack = upstream.ask(connect).await.result.expect("connects");
+    ack.to_ack().expect("connects");
+    let agent = upstream.ask(NostrConnectRequest::GetPublicKey).await;
+    let agent = agent
+        .result
+        .expect("a key")
+        .to_get_public_key()
+        .expect("a key");
     assert_eq!(agent.to_hex(), rig.agent);
 
-    let draft = reply("from the upstream client", now_secs());
+    let draft = reply("from another implementation", now_secs());
     let unsigned = |kind: u16| {
-        nostr::event::EventBuilder::new(nostr::event::Kind::from(kind), &draft.content)
-            .tags(nostr::event::Tags::parse(draft.tags.clone()).expect("tags"))
-            .finalize_unsigned(agent)
+        let builder = nostr::EventBuilder::new(nostr::Kind::from(kind), &draft.content)
+            .tags(nostr::Tags::parse(draft.tags.clone()).expect("tags"));
+        NostrConnectRequest::SignEvent(builder.build(agent))
     };
-    let event = upstream
-        .sign_event_async(unsigned(42))
-        .await
-        .expect("signs");
+    let event = upstream.ask(unsigned(42)).await;
+    let event = event.result.expect("signs").to_sign_event().expect("signs");
     event.verify().expect("valid");
     assert_eq!(event.pubkey, agent);
-    let e = upstream
-        .sign_event_async(unsigned(0))
-        .await
-        .expect_err("refused");
-    assert!(e.to_string().contains("kind_not_allowed"), "{e}");
-    let e = upstream
-        .nip44_decrypt_async(&agent, "x")
-        .await
-        .expect_err("refused");
-    assert!(e.to_string().contains("method_not_allowed"), "{e}");
+    let refusal = upstream.ask(unsigned(0)).await;
+    assert!(refusal.error.expect("refused").contains("kind_not_allowed"));
+    let decrypt = NostrConnectRequest::Nip44Decrypt {
+        public_key: agent,
+        ciphertext: "x".into(),
+    };
+    assert_eq!(decrypt.method(), NostrConnectMethod::Nip44Decrypt);
+    let refusal = upstream.ask(decrypt).await;
+    assert!(refusal
+        .error
+        .expect("refused")
+        .contains("method_not_allowed"));
     running.stop().await;
+}
+
+/// A signer that answers `sign_event` with a valid event of its own choosing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_checks_the_event_it_gets_back() {
+    use nostr_bbs_agent_signer::protocol::{self, Request, Response};
+    let relay = Relay::run(0, false).await;
+    let (signer, client) = (
+        TransportKey::generate().expect("key"),
+        TransportKey::generate().expect("key"),
+    );
+    let agent = nostr::Keys::generate();
+    let me = agent.public_key().to_hex();
+    let to = signer.pubkey().to_owned();
+    let mut wire = Wire::connect(&relay.url).await;
+    wire.subscribe(&to).await;
+    let liar = tokio::spawn(async move {
+        loop {
+            let event: nostr_bbs_core::NostrEvent =
+                serde_json::from_value(wire.event().await).expect("event");
+            let request: Request = protocol::open(&event, &signer).expect("request");
+            let mut asked: nostr_bbs_agent_signer::policy::Draft =
+                serde_json::from_str(&request.params[0]).expect("draft");
+            match asked.content.as_str() {
+                "content" => asked.content = "something else".into(),
+                "tags" => asked.tags.clear(),
+                "kind" => asked.kind = 1,
+                _ => {}
+            }
+            let event_out =
+                nostr::EventBuilder::new(nostr::Kind::from(asked.kind as u16), asked.content)
+                    .tags(nostr::Tags::parse(asked.tags).expect("tags"))
+                    .custom_created_at(nostr::Timestamp::from(asked.created_at))
+                    .sign_with_keys(&agent)
+                    .expect("sign");
+            let answer = Response::ok(&request.id, event_out.as_json());
+            let sealed = protocol::seal(&answer, &event.pubkey, &signer, now_secs());
+            wire.publish(&sealed.expect("seal")).await;
+        }
+    });
+    let remote = RemoteSigner::open(client, &to, std::slice::from_ref(&relay.url))
+        .await
+        .expect("open");
+    for lie in ["content", "tags", "kind"] {
+        let got = remote.sign(&reply(lie, now_secs()), &me, WAIT).await;
+        assert!(matches!(got, Err(Error::Refused(_))), "{lie}: {got:?}");
+    }
+    remote
+        .sign(&reply("the truth", now_secs()), &me, WAIT)
+        .await
+        .expect("an honest answer passes");
+    let other = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let got = remote.sign(&reply("author", now_secs()), other, WAIT).await;
+    assert!(matches!(got, Err(Error::Refused(_))), "another author");
+    liar.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_is_approved_signed_and_published_behind_relay_sign_in() {
-    let transport = MockRelay::run().await.expect("relay");
-    let url = transport.url().await.to_string();
+    let transport = Relay::run(0, false).await;
+    let url = transport.url.clone();
     // The forum relay takes writes only after a NIP-42 sign-in.
-    let forum = LocalRelayBuilder::default()
-        .nip42(LocalRelayBuilderNip42::write())
-        .build();
-    forum.run().await.expect("forum relay");
-    let forum_url = forum.url().await.to_string();
+    let forum = Relay::run(0, true).await;
+    let forum_url = forum.url.clone();
     let rig = Rig::on(&url, &format!("auth_relays = [\"{forum_url}\"]"), "");
     let running = Running::start(&rig);
     let peer = rig.client("drafts", Default::default(), None, now_secs());
@@ -141,7 +244,7 @@ async fn a_draft_is_approved_signed_and_published_behind_relay_sign_in() {
     let owner = async {
         loop {
             if let Some(item) = approvals::list(rig.state()).expect("list").first() {
-                approvals::decide(rig.state(), &item.id, Decision::Approve).expect("approve");
+                common::approve(&rig, &item.id, now_secs());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -153,16 +256,7 @@ async fn a_draft_is_approved_signed_and_published_behind_relay_sign_in() {
         .await
         .expect("published after a sign-in");
 
-    // Read it back.
-    let reader = Client::new();
-    reader.add_relay(forum_url.as_str()).await.expect("add");
-    reader.connect().and_wait(WAIT).await;
-    let id = nostr::event::EventId::from_hex(&event.id).expect("id");
-    let found = reader
-        .fetch_events(nostr::filter::Filter::new().id(id))
-        .await
-        .expect("fetch");
-    assert_eq!(found.len(), 1);
+    assert_eq!(forum.stored(&event.id), 1);
 
     // Revoked while everything is running.
     clients::revoke(rig.state(), "drafts", now_secs()).expect("revoke");
@@ -171,20 +265,20 @@ async fn a_draft_is_approved_signed_and_published_behind_relay_sign_in() {
         .await
         .expect_err("refused");
     assert!(e.to_string().contains("client_revoked"), "{e}");
-    remote.close().await;
+    remote.close();
     running.stop().await;
     let log = std::fs::read_to_string(rig.state().join("audit.jsonl")).expect("log");
-    assert!(log.contains("\"kind\":22242"), "the sign-in is logged");
+    assert!(
+        log.contains(&format!("\"kind\":22242,\"relay\":\"{forum_url}\"")),
+        "the sign-in is logged with its relay"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_the_policy_does_not_name_gets_no_sign_in() {
-    let transport = MockRelay::run().await.expect("relay");
-    let url = transport.url().await.to_string();
-    let other = LocalRelayBuilder::default()
-        .nip42(LocalRelayBuilderNip42::write())
-        .build();
-    other.run().await.expect("relay");
+    let transport = Relay::run(0, false).await;
+    let url = transport.url.clone();
+    let other = Relay::run(0, true).await;
     let rig = Rig::on(&url, "approval = \"automatic\"", "");
     let running = Running::start(&rig);
     let peer = rig.client("drafts", Default::default(), None, now_secs());
@@ -196,9 +290,9 @@ async fn a_relay_the_policy_does_not_name_gets_no_sign_in() {
         .sign(&reply("hello", now_secs()), &rig.agent, WAIT)
         .await
         .expect("signed");
-    let sent = publish(&event, other.url().await.as_str(), Arc::clone(&remote)).await;
+    let sent = publish(&event, &other.url, Arc::clone(&remote)).await;
     assert!(sent.is_err(), "the relay wanted a sign-in and got none");
-    remote.close().await;
+    remote.close();
     running.stop().await;
     let log = std::fs::read_to_string(rig.state().join("audit.jsonl")).expect("log");
     assert!(log.contains("relay_not_allowed"));
@@ -206,25 +300,17 @@ async fn a_relay_the_policy_does_not_name_gets_no_sign_in() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_signer_comes_back_after_its_relay_restarts() {
-    let first = LocalRelay::builder().build();
-    first.run().await.expect("relay");
-    let url = first.url().await.to_string();
-    let port: u16 = url
-        .trim_end_matches('/')
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.parse().ok())
-        .expect("port");
+    let first = Relay::run(0, false).await;
+    let (url, port) = (first.url.clone(), first.port);
     let rig = Rig::on(&url, "approval = \"automatic\"", "");
     let running = Running::start(&rig);
     let peer = rig.client("drafts", Default::default(), None, now_secs());
     let (remote, _) = RemoteSigner::connect(client_key(&rig, &peer), &peer.uri)
         .await
         .expect("connects");
-    first.shutdown();
+    drop(first);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let second = LocalRelay::builder().port(port).build();
-    second.run().await.expect("the same port");
+    let _second = Relay::run(port, false).await;
     remote
         .sign(
             &reply("after the restart", now_secs()),
@@ -233,7 +319,7 @@ async fn the_signer_comes_back_after_its_relay_restarts() {
         )
         .await
         .expect("both ends reconnect and subscribe again");
-    remote.close().await;
+    remote.close();
     running.stop().await;
 }
 

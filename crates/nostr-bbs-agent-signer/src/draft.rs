@@ -35,7 +35,8 @@ pub struct DraftFile {
     /// Exact tags, instead of the three fields above.
     #[serde(default)]
     pub tags: Option<Vec<Vec<String>>>,
-    /// The text. White space at either end is dropped.
+    /// The text. White space at either end is dropped, and Windows line ends
+    /// become line feeds.
     pub content: String,
 }
 
@@ -95,7 +96,7 @@ impl DraftFile {
             kind: self.kind,
             created_at: now,
             tags,
-            content: self.content.trim().to_owned(),
+            content: self.content.replace("\r\n", "\n").trim().to_owned(),
         }
     }
 }

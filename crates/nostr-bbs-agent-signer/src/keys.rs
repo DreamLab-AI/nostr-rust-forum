@@ -11,11 +11,12 @@
 //! stranger sent.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use k256::schnorr::SigningKey;
-use nostr::key::SecretKey;
-use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
+use nostr::SecretKey;
+use nostr::{FromBech32, ToBech32};
 use nostr_bbs_core::keys::signing_key_from_bytes;
 use nostr_bbs_core::{sign_event, verify_event_strict, NostrEvent, UnsignedEvent};
 use zeroize::Zeroizing;
@@ -32,7 +33,26 @@ pub const TRANSPORT_PUBKEY_FILE: &str = "transport.pub";
 /// The scrypt cost written by default: 2^18, about 256 MiB for each unlock.
 pub const DEFAULT_LOG_N: u8 = 18;
 /// Shortest passphrase accepted.
-pub const MIN_PASSPHRASE_CHARS: usize = 12;
+pub const MIN_PASSPHRASE_CHARS: usize = 15;
+const MIN_DIFFERENT_CHARS: usize = 6;
+/// Long enough, and among the first anyone tries. Compared without case,
+/// spaces or punctuation.
+const WELL_KNOWN: [&str; 14] = [
+    "passwordpassword",
+    "passwordpassword1",
+    "passwordpassword123",
+    "password12345678",
+    "password123456789",
+    "password1234567890",
+    "mypasswordispassword",
+    "thisismypassword",
+    "thisisapassword",
+    "correcthorsebatterystaple",
+    "qwertyuiopasdfgh",
+    "qwertyuiopasdfghjkl",
+    "qwertyuiopasdfghjklzxcvbnm",
+    "abcdefghijklmnopqrstuvwxyz",
+];
 
 /// The agent's signing key and the signer's transport key, unlocked.
 ///
@@ -41,7 +61,7 @@ pub const MIN_PASSPHRASE_CHARS: usize = 12;
 pub struct AgentKeys {
     signing: SigningKey,
     agent_pubkey: String,
-    transport: TransportKey,
+    transport: Arc<TransportKey>,
 }
 
 impl std::fmt::Debug for AgentKeys {
@@ -140,7 +160,38 @@ pub fn parse_secret(typed: &str) -> Result<SecretKey, Error> {
 
 /// The public key of `secret`, lower-case hex.
 pub fn public_key_of(secret: &SecretKey) -> String {
-    nostr::key::Keys::new(secret.clone()).public_key().to_hex()
+    nostr::Keys::new(secret.clone()).public_key().to_hex()
+}
+
+/// Refuse a passphrase that is short, all digits, a few characters repeated,
+/// or well known. A floor, not a measure of strength.
+///
+/// # Errors
+///
+/// Says which rule it broke, never the passphrase.
+pub fn check_passphrase(passphrase: &str) -> Result<(), Error> {
+    let bad = |why: String| Err(Error::Key(format!("the passphrase {why}")));
+    if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+        return bad(format!("needs at least {MIN_PASSPHRASE_CHARS} characters"));
+    }
+    if passphrase.chars().all(|c| c.is_ascii_digit()) {
+        return bad("is all digits".into());
+    }
+    let different: std::collections::HashSet<char> = passphrase.chars().collect();
+    if different.len() < MIN_DIFFERENT_CHARS {
+        return bad("repeats a few characters".into());
+    }
+    let plain: Zeroizing<String> = Zeroizing::new(
+        passphrase
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect(),
+    );
+    if WELL_KNOWN.contains(&plain.as_str()) {
+        return bad("is one of the first anybody tries".into());
+    }
+    Ok(())
 }
 
 /// Encrypt the agent's key and a new transport key into `state_dir`.
@@ -148,18 +199,14 @@ pub fn public_key_of(secret: &SecretKey) -> String {
 ///
 /// # Errors
 ///
-/// If the passphrase is short, or a file exists or cannot be written.
+/// If the passphrase is weak, or a file exists or cannot be written.
 pub fn install(
     state_dir: &Path,
     agent: &SecretKey,
     passphrase: &str,
     log_n: u8,
 ) -> Result<String, Error> {
-    if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
-        return Err(Error::Key(format!(
-            "the passphrase needs at least {MIN_PASSPHRASE_CHARS} characters"
-        )));
-    }
+    check_passphrase(passphrase)?;
     for name in [AGENT_KEY_FILE, TRANSPORT_KEY_FILE, TRANSPORT_PUBKEY_FILE] {
         if state_dir.join(name).exists() {
             return Err(Error::Key(format!(
@@ -225,7 +272,9 @@ impl AgentKeys {
         Ok(Self {
             signing,
             agent_pubkey,
-            transport: TransportKey::from_secret(Zeroizing::new(transport.to_secret_bytes()))?,
+            transport: Arc::new(TransportKey::from_secret(Zeroizing::new(
+                transport.to_secret_bytes(),
+            ))?),
         })
     }
 
@@ -235,7 +284,7 @@ impl AgentKeys {
     }
 
     /// The signer's transport key.
-    pub fn transport(&self) -> &TransportKey {
+    pub fn transport(&self) -> &Arc<TransportKey> {
         &self.transport
     }
 
