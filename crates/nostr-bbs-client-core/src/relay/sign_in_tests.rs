@@ -86,9 +86,12 @@ fn signed_in() -> (RelayConnection, Extension) {
     (c, ext)
 }
 
+/// A kind of session, by name, and how it sets the connection's signer.
+type Session = (&'static str, fn(&RelayConnection));
+
 /// Each kind of session: an extension answers later; a pasted key and a
 /// passkey both sign inside the page, through the same call.
-fn sessions() -> [(&'static str, fn(&RelayConnection)); 2] {
+fn sessions() -> [Session; 2] {
     [
         ("extension", |c| {
             Extension::attach(c);
