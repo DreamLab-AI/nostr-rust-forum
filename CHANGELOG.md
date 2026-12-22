@@ -13,6 +13,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     them one at a time and stops at the first one refused or not answered within a minute (`dm::opening`).
   - "Open new messages automatically on this device" is off by default and kept per account and device. The first refused or
     unanswered message turns it off and says why.
+  - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
+    to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
+    for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
+  - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
   - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
   - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,

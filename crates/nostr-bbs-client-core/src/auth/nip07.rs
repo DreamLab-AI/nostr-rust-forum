@@ -410,17 +410,29 @@ fn lacks_namespace(e: &str) -> bool {
 /// better than refusing outright; it will fail on genuine NIP-04 ciphertext,
 /// which is the honest outcome.
 async fn nip07_nip04_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Result<String, String> {
-    match nip07_decrypt_via("nip04", sender_pubkey_hex, ciphertext).await {
-        Ok(plaintext) => Ok(plaintext),
-        // It has NIP-04 and did not open this: asking a second time would only
-        // be a second prompt.
-        Err(e) if !lacks_namespace(&e) => Err(e),
-        Err(nip04_err) => {
-            web_sys::console::warn_1(
-                &format!("[nip07] nip04.decrypt unavailable ({nip04_err}); trying nip44").into(),
-            );
-            nip07_nip44_decrypt(sender_pubkey_hex, ciphertext).await
-        }
+    let first = nip07_decrypt_via("nip04", sender_pubkey_hex, ciphertext).await;
+    or_without_namespace(first, |nip04_err| {
+        web_sys::console::warn_1(
+            &format!("[nip07] nip04.decrypt unavailable ({nip04_err}); trying nip44").into(),
+        );
+        nip07_nip44_decrypt(sender_pubkey_hex, ciphertext)
+    })
+    .await
+}
+
+/// `first`, or `second` if the extension lacks the namespace `first` needed.
+/// An extension that has it and did not open the message is not asked again:
+/// that would only be a second prompt.
+async fn or_without_namespace<F>(
+    first: Result<String, String>,
+    second: impl FnOnce(String) -> F,
+) -> Result<String, String>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    match first {
+        Err(e) if lacks_namespace(&e) => second(e).await,
+        answered => answered,
     }
 }
 
@@ -448,6 +460,25 @@ mod tests {
     fn signed_by(sk: &[u8; 32], event: UnsignedEvent) -> NostrEvent {
         let signing = nostr_bbs_core::keys::signing_key_from_bytes(sk).expect("key");
         sign_event(event, &signing).expect("sign")
+    }
+
+    #[test]
+    fn nip44_is_tried_only_when_the_extension_has_no_nip04() {
+        let run = |first: Result<&str, &str>| {
+            let asked = std::cell::Cell::new(0);
+            let got = futures::executor::block_on(or_without_namespace(
+                first.map(String::from).map_err(String::from),
+                |_| {
+                    asked.set(asked.get() + 1);
+                    async { Ok("second".to_string()) }
+                },
+            ));
+            (got.ok(), asked.get())
+        };
+        let missing = "window.nostr.nip04 not supported by this extension";
+        assert_eq!(run(Err(missing)), (Some("second".into()), 1));
+        assert_eq!(run(Err("nip04.decrypt() rejected: denied")), (None, 0));
+        assert_eq!(run(Ok("first")), (Some("first".into()), 0));
     }
 
     #[test]
