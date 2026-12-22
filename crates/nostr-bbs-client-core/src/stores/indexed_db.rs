@@ -22,6 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::zone_crypto::key_owner::{self, MintDecision, Owner, PutDecision};
+use crate::zone_crypto::log_out::{self, Plan};
 use crate::zone_crypto::unbound_tickets::{self, HeldTicket};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -584,6 +585,114 @@ impl ForumDb {
         .await
     }
 
+    /// `owner`'s stored refused list, or an error when a record is there and
+    /// cannot be read: it may hold the only copy of a key, so it must not pass
+    /// for an empty one.
+    pub async fn refused_keys_strict(
+        &self,
+        owner: &Owner,
+    ) -> Result<Vec<key_owner::RefusedKey>, JsValue> {
+        match self.get_zone_kv(&key_owner::refused_keys_id(owner)).await? {
+            None => Ok(Vec::new()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|_| JsValue::from_str("refused keys unreadable")),
+        }
+    }
+
+    /// Remove what `plan` says from the device, for `owner` signing out, in
+    /// one transaction: all of it or nothing.
+    ///
+    /// Each key is compared with storage again, so one that changed since it
+    /// was confirmed stays. The paging marks go with any key, and the grants
+    /// come off the list of wraps dealt with, so that the next sign-in finds
+    /// them again.
+    pub async fn remove_confirmed_keys(&self, owner: &Owner, plan: &Plan) -> Result<(), JsValue> {
+        let names = js_sys::Array::of2(
+            &JsValue::from_str(STORE_ZONE_KEYS),
+            &JsValue::from_str(STORE_ZONE_KV),
+        );
+        let tx = self
+            .db
+            .transaction_with_str_sequence_and_mode(&names, IdbTransactionMode::Readwrite)?;
+        let done = async {
+            let keys = tx.object_store(STORE_ZONE_KEYS)?;
+            let kv = tx.object_store(STORE_ZONE_KV)?;
+            for row in &plan.rows {
+                if row_in(&keys, &row.id)
+                    .await?
+                    .as_ref()
+                    .is_some_and(|now| log_out::same_key(now, row))
+                {
+                    idb_request_result(&keys.delete(&JsValue::from_str(&row.id))?).await?;
+                }
+            }
+            if !plan.refused.is_empty() {
+                let id = key_owner::refused_keys_id(owner);
+                let mut list: Vec<key_owner::RefusedKey> = list_in(&kv, &id).await?;
+                for gone in &plan.refused {
+                    key_owner::drop_refused(&mut list, &gone.key);
+                }
+                if list.is_empty() {
+                    idb_request_result(&kv.delete(&JsValue::from_str(&id))?).await?;
+                } else {
+                    put_list_in(&kv, &id, &list).await?;
+                }
+            }
+            let ids = idb_request_result(&kv.get_all_keys()?).await?;
+            let ids: js_sys::Array = ids.dyn_into().unwrap_or_else(|_| js_sys::Array::new());
+            for id in ids.iter().filter_map(|k| k.as_string()) {
+                if log_out::goes_with_keys(&id, owner, plan) {
+                    idb_request_result(&kv.delete(&JsValue::from_str(&id))?).await?;
+                } else if id.starts_with("processed_wraps") && !plan.unmark.is_empty() {
+                    let mut list: Vec<String> = list_in(&kv, &id).await?;
+                    list.retain(|w| !plan.unmark.contains(w));
+                    put_list_in(&kv, &id, &list).await?;
+                }
+            }
+            if !plan.unmark.is_empty() {
+                let id = key_owner::look_again_id(owner);
+                let mut list: Vec<String> = list_in(&kv, &id).await?;
+                list.extend(plan.unmark.iter().cloned());
+                put_list_in(&kv, &id, &list).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if done.is_err() {
+            let _ = tx.abort();
+        }
+        done
+    }
+
+    /// At `owner`'s sign-in, before the wraps dealt with are read: take the
+    /// grants of keys their last sign-out removed off that list again, with
+    /// the notes that would hide them ([`key_owner::look_again_id`]).
+    pub async fn look_again_at_removed(&self, owner: &Owner) -> Result<(), JsValue> {
+        let again = key_owner::look_again_id(owner);
+        if self.get_zone_kv(&again).await?.is_none() {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
+        let kv = tx.object_store(STORE_ZONE_KV)?;
+        let grants: Vec<String> = list_in(&kv, &again).await?;
+        let ids = idb_request_result(&kv.get_all_keys()?).await?;
+        let ids: js_sys::Array = ids.dyn_into().unwrap_or_else(|_| js_sys::Array::new());
+        for id in ids.iter().filter_map(|k| k.as_string()) {
+            if log_out::hides_grants(&id, owner) {
+                idb_request_result(&kv.delete(&JsValue::from_str(&id))?).await?;
+            } else if id.starts_with("processed_wraps") {
+                let mut list: Vec<String> = list_in(&kv, &id).await?;
+                list.retain(|w| !grants.contains(w));
+                put_list_in(&kv, &id, &list).await?;
+            }
+        }
+        // Last, so that a failure before it leaves the note for the next time.
+        idb_request_result(&kv.delete(&JsValue::from_str(&again))?).await?;
+        Ok(())
+    }
+
     /// Change `owner`'s held tickets ([`unbound_tickets`]) with `change`, which
     /// says whether it changed anything: read, change and write in one
     /// transaction, as [`add_refused_key`](Self::add_refused_key) does.
@@ -1023,6 +1132,7 @@ pub fn relay_scoped_kv(id: &str) -> bool {
         || id.starts_with("inbox_granted:")
         || id.starts_with("grant_cleanup_finished:")
         || id.starts_with(key_owner::KV_OWNERLESS_CHECKED)
+        || id.starts_with(key_owner::KV_LOOK_AGAIN)
         || id.starts_with(&format!(
             "{}:",
             crate::zone_crypto::grant_ledger::KV_GRANTS_SENT
@@ -1234,7 +1344,8 @@ mod tests {
     /// Storing a key deletes the row without an owner it takes over. That row
     /// may hold another account's DIFFERENT key, its only copy, so the delete
     /// must see only a row [`key_owner::claimable`] has accepted (same secret,
-    /// tested there). The transaction needs a browser, so its text is checked.
+    /// tested there). This reads the text, as an alarm in every host test run;
+    /// `tests/zone_key_storage.rs` runs the transaction in a browser.
     #[test]
     fn storing_a_key_deletes_no_ownerless_row_that_holds_another_key() {
         let src: String = include_str!("indexed_db.rs")

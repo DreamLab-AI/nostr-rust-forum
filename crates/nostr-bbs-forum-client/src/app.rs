@@ -1557,6 +1557,7 @@ fn Layout(children: Children) -> impl IntoView {
             </main>
 
             // Global overlays and layout components
+            <crate::components::sign_out_dialog::SignOutDialog />
             <ToastContainer />
             // Subscribed topics: a fixed column (desktop) or drawer (mobile),
             // overlaying the page so it never moves it; nothing signed out.
@@ -1611,15 +1612,17 @@ fn Layout(children: Children) -> impl IntoView {
 
 #[component]
 fn LogoutButton() -> impl IntoView {
-    let auth = use_auth();
+    let sign_out = crate::zone_crypto::sign_out::use_sign_out();
     let toasts = use_toasts();
 
     let on_logout = move |_| {
         // The page loads once a last subscriptions publish ends (≤ 3 s); a
         // repeat click meanwhile does nothing, so it shows nothing.
-        if auth.logout() == crate::auth::LogoutOutcome::Finishing {
-            toasts.show("Signing out\u{2026}", ToastVariant::Info);
-        }
+        sign_out.request(base_href("/"), move |outcome| {
+            if outcome == crate::auth::LogoutOutcome::Finishing {
+                toasts.show("Signing out\u{2026}", ToastVariant::Info);
+            }
+        });
     };
 
     view! {

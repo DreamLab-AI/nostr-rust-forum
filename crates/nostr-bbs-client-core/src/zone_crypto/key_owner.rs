@@ -146,6 +146,17 @@ pub fn ownerless_checked_id(owner: &Owner) -> String {
     format!("{KV_OWNERLESS_CHECKED}{owner}")
 }
 
+/// `zone_kv` id of the grants whose keys `owner`'s last sign-out removed. The
+/// next sign-in takes them off the list of wraps dealt with once more: a tab
+/// still open from before the sign-out writes that list whole, and may have
+/// put them back. Wrap ids only.
+pub fn look_again_id(owner: &Owner) -> String {
+    format!("{KV_LOOK_AGAIN}{owner}")
+}
+
+/// Prefix of [`look_again_id`].
+pub const KV_LOOK_AGAIN: &str = "look_again:v1:";
+
 /// Prefix of [`ownerless_checked_id`].
 pub const KV_OWNERLESS_CHECKED: &str = "ownerless_checked:v1:";
 

@@ -32,6 +32,7 @@ pub mod empty_state;
 pub mod info_term;
 pub mod modal;
 pub mod popover_coord;
+pub mod sign_out_dialog;
 pub mod toast;
 // Subscribed-topics panel and the topic-row subscribe controls.
 pub mod subscriptions_panel;

@@ -91,3 +91,15 @@ fn the_key_check_is_offered_with_a_button_that_starts_it() {
     assert!(button.contains("keys.shown.get().map(|s| s.button)"));
     assert!(!button.contains(" disabled="), "it would drop the focus");
 }
+
+#[test]
+fn signing_out_settles_the_stored_keys_first() {
+    assert!(code(include_str!("app.rs")).contains("<SignOutDialog />"));
+    let page = code(include_str!("views/system.rs"));
+    assert!(page.contains("sign_out.request("));
+    assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    let view = code(include_str!("components.rs"));
+    let dialog = view.split_once("fn SignOutDialog()").unwrap().1;
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+    assert!(dialog.contains("sign_out.choose(Choice::Stay)"));
+}
