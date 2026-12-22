@@ -275,6 +275,11 @@ pub fn upload_error_message(status: u16, body: &str, kind: AttachmentKind) -> St
         (415, Some("zone_only")) => {
             "Videos and EPUB files can only be attached in zone channels.".to_string()
         }
+        (415, Some("encryption_required")) => {
+            "This zone is end-to-end encrypted, so the file was not sent unencrypted. Reload the \
+             forum and try again."
+                .to_string()
+        }
         (415, Some("content_mismatch")) => AttachmentRefusal::ContentMismatch(kind).message(),
         (415, _) => format!("The server did not accept that file as a valid {what}."),
         (400, Some("bad_object_name")) => {

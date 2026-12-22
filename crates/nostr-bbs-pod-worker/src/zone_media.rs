@@ -216,6 +216,9 @@ pub struct ZoneRule {
     /// `"public"`, `"locked"` (the default) or `"hidden"`.
     #[serde(default)]
     pub visibility: Option<String>,
+    /// Whether the zone's messages are end-to-end encrypted (ADR-2016).
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 impl ZoneRule {
@@ -253,6 +256,15 @@ pub fn parse_zone_config(raw: Option<&str>) -> Option<Vec<ZoneRule>> {
         return None;
     }
     serde_json::from_str::<Vec<ZoneRule>>(raw).ok()
+}
+
+/// Whether files for `zone` must arrive encrypted (ADR-2052): the zone is
+/// flagged so, and the deployment's `ENCRYPTION_ENABLED` (`gate`) is not
+/// something other than `"true"`. A worker that was not given the variable
+/// counts it as on, so forgetting it cannot let unencrypted files through.
+pub fn requires_encryption(zones: Option<&[ZoneRule]>, gate: Option<&str>, zone: &str) -> bool {
+    gate.is_none_or(|g| g == "true")
+        && zones.is_some_and(|zs| zs.iter().any(|z| z.id == zone && z.encrypted))
 }
 
 /// The relay `whitelist` columns the decision needs.
@@ -573,6 +585,18 @@ mod tests {
                 {"id":"zone6","required_cohorts":[]}]"#,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_zone_requires_encryption_by_its_flag_and_the_gate() {
+        let z = zones();
+        let at = |gate, zone| requires_encryption(Some(&z), gate, zone);
+        assert!(at(Some("true"), "zone2"));
+        assert!(at(None, "zone2"), "an unset gate fails closed");
+        assert!(!at(Some("false"), "zone2"));
+        assert!(!at(Some("true"), "zone1"));
+        assert!(!at(Some("true"), "nowhere"));
+        assert!(!requires_encryption(None, Some("true"), "zone2"));
     }
 
     fn row(cohorts: &[&str]) -> WhitelistRow {

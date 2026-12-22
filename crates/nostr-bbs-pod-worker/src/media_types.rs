@@ -74,6 +74,9 @@ pub enum Refusal {
     /// Name off-grammar, or a video's time too far from now: 400
     /// `bad_object_name`.
     BadObjectName,
+    /// An unencrypted file for an end-to-end encrypted zone: 415
+    /// `encryption_required`.
+    EncryptionRequired,
     /// No `Content-Length` on a zone object write: 411 `length_required`.
     LengthRequired,
 }
@@ -82,7 +85,10 @@ impl Refusal {
     /// HTTP status.
     pub fn status(self) -> u16 {
         match self {
-            Refusal::Disabled | Refusal::UnsupportedType | Refusal::ContentMismatch => 415,
+            Refusal::Disabled
+            | Refusal::UnsupportedType
+            | Refusal::ContentMismatch
+            | Refusal::EncryptionRequired => 415,
             Refusal::TooLarge => 413,
             Refusal::BadObjectName => 400,
             Refusal::LengthRequired => 411,
@@ -98,6 +104,7 @@ impl Refusal {
             Refusal::ContentMismatch => "content_mismatch",
             Refusal::BadObjectName => "bad_object_name",
             Refusal::LengthRequired => "length_required",
+            Refusal::EncryptionRequired => "encryption_required",
         }
     }
 
@@ -112,6 +119,10 @@ impl Refusal {
             Refusal::TooLarge => "Videos can be up to 40 MB; EPUB files up to 20 MB",
             Refusal::ContentMismatch => "File contents do not match its type",
             Refusal::BadObjectName => "Object name is not a valid attachment name",
+            Refusal::EncryptionRequired => {
+                "This zone is end-to-end encrypted, so files must be encrypted before upload. \
+                 Update or reload the forum and try again"
+            }
             Refusal::LengthRequired => "A Content-Length header is required for zone uploads",
         }
     }
@@ -175,6 +186,9 @@ pub struct UploadCheck<'a> {
     pub arrival_secs: u64,
     /// `ZONE_MEDIA_VIDEO_EPUB` is not `"off"`.
     pub enabled: bool,
+    /// Whether the zone takes only encrypted files
+    /// (`zone_media::requires_encryption`).
+    pub encrypted_zone: bool,
 }
 
 /// Decide from the headers alone, before the body is read, whether a zone
@@ -207,6 +221,11 @@ pub fn precheck_declared_length(
 pub fn check_zone_upload(c: &UploadCheck<'_>) -> Result<Upload, Refusal> {
     if is_sealed_file(c.name) {
         return check_sealed_upload(c);
+    }
+    // Pictures too. With the switch off no encrypted file is taken either, so
+    // the rule is off with it.
+    if c.enabled && c.encrypted_zone {
+        return Err(Refusal::EncryptionRequired);
     }
     let by_name = kind_for_name(c.name);
     if by_name.is_none() && !is_video_or_epub_type(c.content_type) {
@@ -332,6 +351,7 @@ mod tests {
             body,
             arrival_secs: NOW,
             enabled: true,
+            encrypted_zone: false,
         })
     }
 
@@ -439,10 +459,56 @@ mod tests {
             body: &sealed(300),
             arrival_secs: NOW,
             enabled: false,
+            encrypted_zone: false,
         };
         assert_eq!(check_zone_upload(&off), Err(Refusal::Disabled));
         assert!(has_expiry(TEMP) && has_expiry(VIDEO));
         assert!(!has_expiry(KEEP) && !has_expiry(BOOK));
+    }
+
+    #[test]
+    fn an_encrypted_zone_takes_no_unencrypted_file() {
+        let put = |name: &str, content_type: &str, body: &[u8], enabled: bool| {
+            check_zone_upload(&UploadCheck {
+                name,
+                content_type,
+                declared_len: Some(body.len() as u64),
+                body,
+                arrival_secs: NOW,
+                enabled,
+                encrypted_zone: true,
+            })
+        };
+        let clear: [(&str, &str, Vec<u8>); 4] = [
+            ("1700000000000-0a1b-pic.jpg", "image/jpeg", vec![0xFF; 2000]),
+            ("pic.png", "application/octet-stream", vec![0; 2000]),
+            (VIDEO, "video/mp4", mp4()),
+            (BOOK, "application/epub+zip", epub(0)),
+        ];
+        for (name, ct, body) in &clear {
+            assert_eq!(
+                put(name, ct, body, true),
+                Err(Refusal::EncryptionRequired),
+                "{name}"
+            );
+            assert_ne!(
+                put(name, ct, body, false),
+                Err(Refusal::EncryptionRequired),
+                "off with the switch: {name}"
+            );
+        }
+        // Calling a clear file encrypted does not get it in.
+        assert_eq!(
+            put("1700000000000-0a1b-keep.age", SEALED_TYPE, &epub(0), true),
+            Err(Refusal::ContentMismatch)
+        );
+        assert!(put(
+            "1700000000000-0a1b-keep.age",
+            SEALED_TYPE,
+            &sealed(300),
+            true
+        )
+        .is_ok());
     }
 
     #[test]
@@ -491,6 +557,7 @@ mod tests {
             body: &mp4(),
             arrival_secs: NOW,
             enabled: true,
+            encrypted_zone: false,
         });
         assert_eq!(lying, Err(Refusal::TooLarge));
         let mut book = epub(0);
@@ -620,6 +687,7 @@ mod tests {
                 body,
                 arrival_secs: NOW,
                 enabled: false,
+                encrypted_zone: false,
             })
         };
         assert_eq!(off(VIDEO, "video/mp4", &mp4()), Err(Refusal::Disabled));

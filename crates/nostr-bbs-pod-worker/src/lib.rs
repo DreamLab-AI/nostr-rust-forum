@@ -3520,10 +3520,11 @@ async fn zone_media_gate(
             }
             return Ok(Ok(None));
         }
-        let name = match path {
-            zone_media::ZoneMediaPath::Object { name, .. } => *name,
-            _ => "",
+        let (zone, name) = match path {
+            zone_media::ZoneMediaPath::Object { zone, name } => (*zone, *name),
+            _ => ("", ""),
         };
+        let gate = env.var("ENCRYPTION_ENABLED").ok().map(|v| v.to_string());
         let enabled = env
             .var("ZONE_MEDIA_VIDEO_EPUB")
             .map(|v| !v.to_string().trim().eq_ignore_ascii_case("off"))
@@ -3535,6 +3536,11 @@ async fn zone_media_gate(
             body: body.unwrap_or_default(),
             arrival_secs,
             enabled,
+            encrypted_zone: zone_media::requires_encryption(
+                zones.as_deref(),
+                gate.as_deref(),
+                zone,
+            ),
         }) {
             Ok(upload) => upload,
             Err(refusal) => {
