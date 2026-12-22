@@ -369,7 +369,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
     let send_pty_bytes = move |bytes: &[u8]| -> bool {
         if bytes.is_empty()
             || !connected.get_untracked()
-            || windows.with_untracked(|w| w.pending.is_some())
+            || windows.with_untracked(windows::Windows::input_frozen)
             || owner.get_untracked() != principal.get_untracked()
         {
             return false;
@@ -470,8 +470,10 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
         if !connected.get_untracked() || owner.get_untracked() != principal.get_untracked() {
             return;
         }
-        if let Some(frame) = windows.try_update(|w| w.pin()).flatten() {
-            cmd_input.set(String::new());
+        let started = cmd_input
+            .try_update(|draft| windows.try_update(|w| w.pin_over(draft)).flatten())
+            .flatten();
+        if let Some(frame) = started {
             if !control(&frame) {
                 return disconnect_ws.run(());
             }
@@ -562,8 +564,12 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                             let arr = js_sys::Uint8Array::new(&ab);
                                             ingest_pty.run(arr.to_vec());
                                         } else if let Some(text) = ev.data().as_string() {
-                                            let Some(action) =
-                                                windows.try_update(|w| w.reply(&text))
+                                            let Some(action) = cmd_input
+                                                .try_update(|draft| {
+                                                    windows
+                                                        .try_update(|w| w.reply_over(draft, &text))
+                                                })
+                                                .flatten()
                                             else {
                                                 return;
                                             };
@@ -599,6 +605,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                         connecting.set(false);
                                         connected.set(false);
                                         advertised.set(false);
+                                        cmd_input.set(String::new());
                                         if active_tab.get_untracked() == StratumTab::Voice {
                                             active_tab.set(StratumTab::Text);
                                         }
@@ -615,6 +622,7 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                         connecting.set(false);
                                         connected.set(false);
                                         advertised.set(false);
+                                        cmd_input.set(String::new());
                                         if active_tab.get_untracked() == StratumTab::Voice {
                                             active_tab.set(StratumTab::Text);
                                         }
@@ -980,10 +988,11 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                         class="flex gap-2"
                         on:submit=move |ev: leptos::ev::SubmitEvent| {
                             ev.prevent_default();
-                            let text = cmd_input.get_untracked();
-                            let mut bytes = text.into_bytes();
-                            bytes.push(b'\r');
-                            if send_pty_bytes(&bytes) { cmd_input.set(String::new()); }
+                            let line = cmd_input
+                                .with_untracked(|draft| windows.with_untracked(|w| w.command_line(draft)));
+                            if line.is_some_and(|bytes| send_pty_bytes(&bytes)) {
+                                cmd_input.set(String::new());
+                            }
                         }
                     >
                         <input
@@ -992,9 +1001,19 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                             style=move || format!("border-color:{}; color:{};", active_palette.get().dim, active_palette.get().fg)
                             placeholder="Type command for active pane…"
                             prop:value=move || cmd_input.get()
-                            on:input=move |ev| cmd_input.set(event_target_value(&ev))
+                            disabled=move || windows.with(windows::Windows::input_frozen)
+                            on:input=move |ev| {
+                                let typed = event_target_value(&ev);
+                                cmd_input.update(|draft| {
+                                    windows.with_untracked(|w| w.type_into(draft, typed));
+                                });
+                            }
                         />
-                        <button type="submit" disabled=move || !connected.get() class="px-4 py-2 rounded border font-bold text-xs">
+                        <button
+                            type="submit"
+                            disabled=move || !connected.get() || windows.with(windows::Windows::input_frozen)
+                            class="px-4 py-2 rounded border font-bold text-xs"
+                        >
                             "RUN ↵"
                         </button>
                     </form>
