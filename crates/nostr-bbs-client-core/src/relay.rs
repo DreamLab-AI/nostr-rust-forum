@@ -32,7 +32,7 @@ use receipt::{
     req_wire_id, route, watch_due, wire_id, AuthReply, HandshakeView, ReqLedger, Route, Watch,
     WatchDue, AUTH_ANSWER_TIMEOUT_MS, AUTH_SIGN_TIMEOUT_MS,
 };
-use sign_in::{AskAgain, RelayFault, SignIn, SignInLedger, SignerAnswer, Unsigned};
+use sign_in::{AskAgain, Cue, RelayFault, SignIn, SignInLedger, SignerAnswer, Unsigned};
 
 /// Why an event that shows an attachment's key is not sent.
 const KEY_IN_CLEAR: &str = "Not sent: it contains the link of an encrypted attachment, and would \
@@ -587,6 +587,9 @@ impl RelayConnection {
                 AskAgain::Sign if !socket_open(&inner) => AskAgain::Reconnect,
                 ask => ask,
             };
+            if ask != AskAgain::Wait {
+                inner.sign_in.member_asked();
+            }
             if ask == AskAgain::Sign {
                 // Unresolved again: writes wait for the answer once more.
                 inner.auth_refused = false;
@@ -624,6 +627,7 @@ impl RelayConnection {
     pub fn set_auth_signer(&self, signer: AuthSignCallback) {
         self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(false);
             inner.auth_signer = Some(signer);
             inner.auth_signer_async = None;
         });
@@ -634,15 +638,59 @@ impl RelayConnection {
     pub fn set_auth_signer_async(&self, signer: AuthSignAsyncCallback) {
         self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(true);
             inner.auth_signer = None;
             inner.auth_signer_async = Some(signer);
         });
+        let conn = self.clone();
+        crate::auth::nip07::when_it_answers(Rc::new(move || conn.signer_cue(Cue::Signed)));
+        self.watch_visibility();
+    }
+
+    /// Tell the sign-in each time the page comes back into view.
+    fn watch_visibility(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            thread_local!(static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            if WATCHING.replace(true) {
+                return;
+            }
+            let conn = self.clone();
+            let page = doc.clone();
+            gloo::events::EventListener::new(&doc, "visibilitychange", move |_| {
+                if !page.hidden() {
+                    conn.signer_cue(Cue::Visible);
+                }
+            })
+            .forget();
+        }
+    }
+
+    /// `cue` suggests the signer would sign now: ask it, on the same socket,
+    /// if the sign-in is waiting for it ([`SignInLedger::on_cue`]).
+    pub(crate) fn signer_cue(&self, cue: Cue) {
+        let ask = self.with_inner(|rc| {
+            let mut inner = rc.borrow_mut();
+            let ask = inner.sign_in.on_cue(cue, host::now_ms()) && socket_open(&inner);
+            if ask {
+                inner.auth_refused = false;
+                inner.auth_note = None;
+            }
+            ask
+        });
+        if ask {
+            self.with_inner(ask_auth_signature);
+        }
     }
 
     /// Nobody is signed in: a challenge from here on has no signer.
     pub fn clear_auth_signer(&self) {
         self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(false);
             inner.auth_signer = None;
             inner.auth_signer_async = None;
         });
@@ -2031,6 +2079,7 @@ fn on_auth_signature(
         (SignerAnswer::GiveUp, Err((_, reason))) => {
             refuse_auth(inner_rc, RelayFault::Silent, &reason);
         }
+        (SignerAnswer::Ask, _) => ask_auth_signature(inner_rc),
         _ => {}
     }
 }
@@ -2312,7 +2361,7 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
         "AUTH" => {
             if arr.len() >= 2 {
                 if let Some(challenge) = arr[1].as_str() {
-                    {
+                    let held = {
                         let mut inner = inner_rc.borrow_mut();
                         if !inner.sign_in.challenged(challenge) {
                             return;
@@ -2322,8 +2371,22 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
                         // `sent_at` must not drive this handshake's clock.
                         inner.pending_auth = None;
                         inner.auth_refused = false;
+                        // The handshake is bounded while it waits as well.
+                        let held = inner.sign_in.holds_back();
+                        if held {
+                            inner.auth_challenge_at = Some(host::now_ms());
+                        }
+                        held
+                    };
+                    if !held {
+                        ask_auth_signature(inner_rc);
+                    } else if inner_rc.borrow().sign_in.state().is_waiting() {
+                        publish_sign_in(inner_rc);
+                        arm_auth_stall_check(inner_rc, AUTH_SIGN_TIMEOUT_MS);
+                    } else {
+                        let why = "the signer did not sign earlier, and has not been asked again";
+                        refuse_auth(inner_rc, RelayFault::Silent, why);
                     }
-                    ask_auth_signature(inner_rc);
                 }
             }
         }

@@ -9,6 +9,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
 
+- **A locked signing extension is asked once, not at every reconnect, and members-only pages fill once it is unlocked**,
+  `nostr-bbs-client-core` (both clients). No relay or schema change.
+  - Each new relay connection brings a new NIP-42 challenge, and each was put to the extension at once. A tab left open
+    with the extension locked therefore opened one approval or unlock window for every reconnect. After a refusal, or
+    while a request is unanswered, a reconnect now adds none.
+  - The extension is asked again when the member presses "Ask again" or "Try again", when it signs or decrypts something
+    else (once), and when the page comes back into view a minute or more after the last request. No timer asks. The
+    subscriptions are sent again once the relay accepts, so the page fills without a reload
+    (`relay::sign_in::{Cue, SignInLedger}`).
+  - The notice says that the extension may be locked. A key held by the page itself is still tried on every connection.
 - **Reloading one window no longer signs another account out, and a member signed out at load is told why**,
   `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.
   - Since 1.0.0-beta.25 a saved sign-in whose key is another account's is cleared at page load. The saved account is shared
