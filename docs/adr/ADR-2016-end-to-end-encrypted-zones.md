@@ -99,6 +99,9 @@ together, so the record is an in-memory set persisted by whole-set rewrites
 (`zone_crypto::grant_ledger`), never a per-ack read-modify-write, which lost a
 random subset of accepted grants and showed those members as missing.
 
+> Note 2026-12-22: rows written before owners existed are no longer shown to every identity; see
+> [the dated section below](#2026-12-22--stored-keys-without-an-owner). The rest of this paragraph stands.
+
 **Accounts sharing a browser.** Cached zone keys belong to the identity that
 received or created them (`zone_crypto::key_owner`): each IndexedDB row carries
 its owner in its `owner` field and in its id (`"<owner>/<store id>"`), so an
@@ -284,3 +287,40 @@ no longer exist; it now names the same files at their new place. Read the older 
 This record covers message text only. [ADR-2052](ADR-2052-attachments-in-encrypted-zones-are-age-files-keyed-by-the-message.md)
 (proposed) covers attached files: each is encrypted on the author's device under its own key, and that key travels inside
 the encrypted message, so files follow the membership rules above. Files attached before it are stored unencrypted.
+
+### 2026-12-22 — Stored keys without an owner
+
+Zone keys stored before 22 November carry no owner. Until now every account that signed in on the same browser saw them,
+so on a shared browser the next account could read the first account's encrypted posts if the relay served it those posts.
+
+**What changes.** A stored key without an owner is shown to no one. It passes to an account, and gains that owner, when
+
+- a grant addressed to that account carries the same key (same zone, epoch, secret and public key), or
+- the row names that account as its granter. Whoever created or granted a key held it, so the row tells them nothing new.
+  This field is local data. It is no boundary against someone who can edit the browser database, who could read the key
+  there anyway.
+
+**What stays, and why.** Nothing is deleted. The reason for the old rule holds: a device can have the only copy of a key
+that was never delivered. A row nobody claims stays where it is, unused, and still stops a second key being created for
+its epoch.
+
+**Finding the grant.** The relay keeps grants without a time limit, but a device skips the ones it has already handled. So
+where an unclaimed row covers a slot the account has no key for, every grant is looked at once more, and the device notes
+when that is complete (an empty answer is not noted, so an account without grants asks again at its next sign-in). A key
+held by the page does this unseen. A signing extension may ask about every message, twice each (the wrap and the seal inside
+it), and a grant looks like any private message until it is opened. NIP-07 has no call that opens several at once. There the
+page says that a key is missing and offers the check with an estimate of the requests it may cost: two for each message. It
+can be too low, because an epoch ticket (ADR-2028) is opened twice and costs four, and too high, because it can include
+messages opened moments earlier. It opens one message at a time and stops at the first one the extension does not open. The
+automatic re-check for a post at an epoch not held follows the same rule: with an extension it is offered, not run. The
+private-message list is separate: it still opens messages by itself, as before.
+
+**When the granter is no longer an admin.** A grant looked at again is checked like a new one, so it is refused unless its
+sender is an admin now. A key stored without an owner whose granter has since lost that role therefore cannot be confirmed: it
+stays on the device, unused, and the posts it opened stay closed until a current admin sends the member the key again.
+
+**Grant ids.** Each stored key now records the id of the gift wrap that delivered it, so that one grant can be asked for later.
+
+**What remains true.** Stored keys are not encrypted. While a member is signed in, or for any row still on the device after
+they sign out, someone with the device and its browser profile can copy the keys with the developer tools. Signing out does
+not yet remove stored keys. This is a browser, not a vault.

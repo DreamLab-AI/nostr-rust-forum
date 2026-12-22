@@ -11,6 +11,8 @@
 #   coverage  — measured workspace line/branch/function coverage (hard gate)
 #   deny      — cargo-deny licence/advisory/ban/source policy
 #   drift-gates — identity-vector parity (hard) + anti-drift lint (hard, ER-5b)
+#   worker-handlers — the relay, pod, search and auth workers run locally (workerd,
+#               no credentials) and are asked what their handlers answer (hard gate)
 #   ci-pass   — single required status check aggregator
 #
 # Separate audit.yml handles weekly RustSec advisory scans.
@@ -22,6 +24,9 @@ on:
     branches: [main]
     paths:
       - 'crates/nostr-bbs-forum-client/js/**'
+      - 'crates/nostr-bbs-client-core/js/**'
+      - 'crates/nostr-bbs-forum-client/tests/**'
+      - 'scripts/tests/bbs_browser_speech.test.mjs'
       - 'crates/nostr-bbs-forum-client/tools/**'
       - '**/*.rs'
       - '**/Cargo.toml'
@@ -34,12 +39,20 @@ on:
       - 'scripts/tests/test_stratum_surfaces.py'
       - 'scripts/check-worker-serde-order.sh'
       - 'scripts/identity-vector-parity.mjs'
+      - 'scripts/sql/**'
+      - 'scripts/tests/*-local*.sh'
+      - 'contracts/governance/**'
+      - 'crates/*/wrangler.toml'
+      - 'docs/runbooks/normalising-mixed-case-pubkeys.md'
       - 'crates/nostr-bbs-core/tests/vectors/**'
       - '.github/workflows/ci.yml'
   pull_request:
     branches: [main]
     paths:
       - 'crates/nostr-bbs-forum-client/js/**'
+      - 'crates/nostr-bbs-client-core/js/**'
+      - 'crates/nostr-bbs-forum-client/tests/**'
+      - 'scripts/tests/bbs_browser_speech.test.mjs'
       - 'crates/nostr-bbs-forum-client/tools/**'
       - '**/*.rs'
       - '**/Cargo.toml'
@@ -52,6 +65,11 @@ on:
       - 'scripts/tests/test_stratum_surfaces.py'
       - 'scripts/check-worker-serde-order.sh'
       - 'scripts/identity-vector-parity.mjs'
+      - 'scripts/sql/**'
+      - 'scripts/tests/*-local*.sh'
+      - 'contracts/governance/**'
+      - 'crates/*/wrangler.toml'
+      - 'docs/runbooks/normalising-mixed-case-pubkeys.md'
       - 'crates/nostr-bbs-core/tests/vectors/**'
       - '.github/workflows/ci.yml'
   workflow_dispatch:
@@ -125,6 +143,9 @@ jobs:
 
       - name: Forum client shell scripts (node --test)
         run: node --test crates/nostr-bbs-forum-client/tests/*.test.mjs
+
+      - name: BBS browser speech (node --test)
+        run: node --test scripts/tests/bbs_browser_speech.test.mjs
 
       - name: Validate configuration contract
         run: |
@@ -300,6 +321,52 @@ jobs:
         run: bash scripts/anti-drift-lint.sh
 
   # ---------------------------------------------------------------------------
+  # Worker handlers — the lines that call the tested rules run only inside the
+  # Workers runtime, so removing one of those calls fails no unit test. These
+  # scripts build the workers, start each on 127.0.0.1 (`wrangler dev --local`,
+  # throwaway keys and databases, no credentials) and ask it.
+  #
+  # worker-build is pinned at 0.8.4: from 0.8.5 on it adds an abort handler that
+  # these crates are not built for, and the build fails (SETUP.md).
+  # wrangler is pinned at a version these scripts pass with. The deploy steps use
+  # 3.114.17, which only uploads there; run locally by that version, the
+  # relay answered 500 to every WebSocket handshake.
+  # ---------------------------------------------------------------------------
+  worker-handlers:
+    name: worker handlers (local workerd)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: worker-handlers
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Install 32-bit libc headers (for secp256k1-sys cross-compile)
+        run: sudo apt-get update && sudo apt-get install -y libc6-dev-i386
+
+      - name: Install worker-build 0.8.4 and wrangler
+        run: |
+          worker-build --version 2>/dev/null | grep -qF 0.8.4 ||
+            cargo install worker-build --version 0.8.4 --locked --force
+          npm install --global wrangler@4.176.2
+
+      - name: Relay handlers
+        run: scripts/tests/relay-handlers-local-relay.sh
+
+      - name: Pod, search and auth gates
+        run: scripts/tests/worker-gates-local.sh
+
+  # ---------------------------------------------------------------------------
   # Aggregator — single required status check for branch protection.
   # Point GitHub branch protection at this job name: "CI required".
   # ---------------------------------------------------------------------------
@@ -316,6 +383,7 @@ jobs:
       - doc
       - coverage
       - deny
+      - worker-handlers
     steps:
       - name: Verify all jobs succeeded
         run: |
@@ -327,6 +395,7 @@ jobs:
           echo "doc:           ${{ needs.doc.result }}"
           echo "coverage:      ${{ needs.coverage.result }}"
           echo "deny:          ${{ needs.deny.result }}"
+          echo "worker-handlers: ${{ needs.worker-handlers.result }}"
 
           # Every listed quality and security job is a hard merge gate.
           for result in \
@@ -337,7 +406,8 @@ jobs:
             "${{ needs.test-security.result }}" \
             "${{ needs.doc.result }}" \
             "${{ needs.coverage.result }}" \
-            "${{ needs.deny.result }}"; do
+            "${{ needs.deny.result }}" \
+            "${{ needs.worker-handlers.result }}"; do
             if [[ "$result" != "success" ]]; then
               echo "A required CI job did not succeed."
               exit 1

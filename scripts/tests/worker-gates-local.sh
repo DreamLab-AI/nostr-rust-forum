@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Who the pod, search and auth workers let in, against LOCAL workers: that a pod
+# is torn down only by its owner or an admin, that every search route but the
+# status asks for an admin, and whom the auth worker serves a kanban case.
+#
+# Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
+# KV under a throwaway directory, no remote binding, no credentials) and
+# throwaway keys. The auth worker's rationale check is off, so no model is asked. It only ever starts its own workers on 127.0.0.1, and the tests
+# refuse any other address.
+#
+# Needs: wrangler, worker-build 0.8.4 (as grant-paging-local-relay.sh), openssl,
+# curl. Env: PORT (default 8797), SKIP_BUILD=1 to reuse build/worker.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+port="${PORT:-8797}"
+base="http://127.0.0.1:$port"
+state="$(mktemp -d)"
+store="$state"
+wrangler_pid=""
+
+stop() {
+  if [ -n "$wrangler_pid" ]; then
+    kill "$wrangler_pid" 2>/dev/null || true
+    wait "$wrangler_pid" 2>/dev/null || true
+    wrangler_pid=""
+  fi
+}
+cleanup() {
+  local status=$?
+  if [ "$status" -ne 0 ] && [ -f "$state/wrangler.log" ]; then
+    log "failed; the worker's log ends:"
+    tail -40 "$state/wrangler.log" >&2
+  fi
+  stop
+  rm -rf "$state"
+}
+trap cleanup EXIT
+
+log() { printf '[worker-gates-local] %s\n' "$*" >&2; }
+wrangle() {
+  CI=true wrangler "$@" --local --persist-to "$store" >"$state/step.log" 2>&1 ||
+    { cat "$state/step.log" >&2; exit 1; }
+}
+run_test() {
+  cargo test --manifest-path "$root/Cargo.toml" -p nostr-bbs-governance-probe \
+    --test worker_gates_local "$1" -- --ignored --nocapture
+}
+# start <path that answers when the worker is up> [wrangler arguments]
+start() {
+  local up="$1"
+  shift
+  log "starting wrangler dev --local in $(basename "$PWD") on $base"
+  wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$store" "$@" \
+    >"$state/wrangler.log" 2>&1 &
+  wrangler_pid=$!
+  for _ in $(seq 1 120); do
+    if curl -sS -o /dev/null "$base$up" 2>/dev/null; then return; fi
+    kill -0 "$wrangler_pid" 2>/dev/null || break
+    sleep 1
+  done
+  log "the worker did not start:"
+  tail -40 "$state/wrangler.log" >&2
+  exit 1
+}
+
+pod="$root/crates/nostr-bbs-pod-worker"
+search="$root/crates/nostr-bbs-search-worker"
+auth="$root/crates/nostr-bbs-auth-worker"
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  for worker in "$pod" "$search" "$auth"; do
+    log "building $(basename "$worker")"
+    (cd "$worker" && worker-build --release)
+  done
+fi
+
+GATES_ADMIN_SK="$(openssl rand -hex 32)"
+GATES_OWNER_SK="$(openssl rand -hex 32)"
+GATES_OTHER_SK="$(openssl rand -hex 32)"
+GATES_READER_SK="$(openssl rand -hex 32)"
+GATES_STRANGER_SK="$(openssl rand -hex 32)"
+export GATES_ADMIN_SK GATES_OWNER_SK GATES_OTHER_SK GATES_READER_SK GATES_STRANGER_SK
+export GATES_POD="$base" GATES_SEARCH="$base" GATES_AUTH="$base"
+keys="$(run_test print_the_keys)"
+key() { printf '%s\n' "$keys" | sed -n "s/^.*$1_PK=//p"; }
+admin_pk="$(key ADMIN)"
+owner_pk="$(key OWNER)"
+other_pk="$(key OTHER)"
+reader_pk="$(key READER)"
+[ ${#reader_pk} -eq 64 ] || { log "no reader pubkey: $keys"; exit 1; }
+[ ${#admin_pk} -eq 64 ] && [ ${#owner_pk} -eq 64 ] && [ ${#other_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
+
+cd "$pod"
+replay="CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
+wrangle d1 execute nostr-bbs-auth --command "$replay"
+wrangle d1 execute nostr-bbs-relay --command "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0, cohorts TEXT NOT NULL DEFAULT '[]', expires_at INTEGER); \
+  INSERT INTO whitelist (pubkey, is_admin) VALUES ('$admin_pk', 1), ('$owner_pk', 0), ('$other_pk', 0);"
+echo note >"$state/note.txt"
+for pk in "$owner_pk" "$other_pk"; do
+  wrangle r2 object put "nostr-bbs-pods/pods/$pk/note.txt" --file "$state/note.txt"
+done
+start /health
+log "running the pod test"
+run_test a_pod_is_torn_down_by_its_owner_or_an_admin
+stop
+
+cd "$search"
+wrangle d1 execute nostr-bbs-auth --command "$replay"
+start /health --var "ADMIN_PUBKEYS:$admin_pk"
+log "running the search test"
+run_test every_search_route_but_the_status_asks_for_an_admin
+stop
+
+# Three kanban cases, one of each form, and one other, all asked for by the owner.
+cd "$auth"
+store="$state/auth"
+wrangle d1 execute nostr-bbs-auth --command "$replay"
+for migration in 0002_governance 0005_governance_receipts 0006_augmentation_conditions \
+  0007_ontology_governance 0008_whitelist 0021_decision_signed_event; do
+  wrangle d1 execute nostr-bbs-relay --file "$root/crates/nostr-bbs-relay-worker/migrations/$migration.sql"
+done
+cat >"$state/cases.sql" <<SQL
+INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES
+  ('$admin_pk', 1, 1, '[]'), ('$owner_pk', 1, 0, '["a"]'),
+  ('$reader_pk', 1, 0, '["a"]'), ('$other_pk', 1, 0, '[]');
+INSERT INTO broker_cases (id, category, subject_kind, subject_id, title, summary, created_by, created_at, updated_at) VALUES
+  ('kanban-approval:1', 'c', 's', '1', 'kept', '{"fields":{"card_title":"kept"}}', '$owner_pk', 1, 1),
+  ('kanban-move-c-1', 'c', 's', '2', 'kept', '{}', '$owner_pk', 2, 2),
+  ('older-1', 'c', 's', '3', 'kept', '{"fields":{"card_d":"c","board":"b"}}', '$owner_pk', 3, 3),
+  ('panel-1', 'c', 's', '4', 'open', '{"fields":{}}', '$owner_pk', 4, 4);
+INSERT INTO broker_decisions (decision_id, case_id, outcome, broker_pubkey, reasoning, decided_at, signed_event) VALUES
+  ('d1', 'kanban-approval:1', 'approve', '$admin_pk', 'kept', 1, NULL),
+  ('d2', 'older-1', 'approve', '$admin_pk', 'kept', 2, '{"tags":[["k","30302"]]}'),
+  ('d3', 'panel-1', 'approve', '$admin_pk', 'open', 3, '{"tags":[["k","31400"]]}');
+SQL
+wrangle d1 execute nostr-bbs-relay --file "$state/cases.sql"
+start /health --var "JEV_RATIONALE_CHECK:0"
+log "running the auth test"
+run_test a_kanban_case_is_served_to_admins_and_whoever_asked
+log "passed"

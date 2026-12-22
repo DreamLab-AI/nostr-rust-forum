@@ -20,6 +20,7 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   the flags of England, Scotland and Wales are refused. Title and column are written as JSON strings
   (`quoted_request_text`).
 - New `approval_response_tags`: the tags of a decision on a kanban request, for a client that signs its own.
+- New `governance::{CONTRACT_VERSION, CONTRACT_REVISION}`: the governance contract this crate implements.
 
 ## [1.0.0-beta.26] — 2026-12-22
 

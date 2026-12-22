@@ -4,7 +4,7 @@
 //! carries `Authorization`, and hands the page an answer only if the gate
 //! names the page's origin on it. These tests take the requests the forum
 //! client really builds (`StratumRequest`, `StratumUrl`, `JoinFlow`, the
-//! steward and session bodies), work out what a browser would ask and check
+//! steward, session and voice bodies), work out what a browser would ask and check
 //! for each, and judge the gate's answers by the Fetch standard's rules.
 //!
 //! There are two tests, over one list of requests:
@@ -20,12 +20,18 @@
 //!   also compares the model with the real gate, so a stale copy is found.
 //!
 //! The model mirrors Stratum 0.1.0-alpha.30, commit
-//! `b6c3af77f2c3f841097b6b336dac06c012a85ecb`,
-//! `crates/stratum-gate/src/handler.rs`: the exposed fields (lines 72 to 74),
-//! the request fields (81 to 102), the methods of each route (119 to 140),
-//! which list of origins governs a route (156 to 195), the answer's fields
-//! (197 to 227), the `Origin` check (852 to 887) and the preflight decision
-//! (969 to 1013).
+//! `bb4bec94722cd3dca15132d2a18ce9429826526d`,
+//! `crates/stratum-gate/src/handler.rs`: the exposed fields (`CORS_EXPOSED`),
+//! the request fields (`POD_REQUEST_FIELDS`, `CONTROLLER_REQUEST_FIELDS`),
+//! the methods of each route and which list of origins governs it
+//! (`CorsRoute`, `Cors::judge`, `cors_route`), the answer's fields, the
+//! `Origin` check (`check_host_origin`) and the preflight decision
+//! (`preflight`). Session attach and voice are both governed by the session
+//! list.
+//!
+//! The voice requests are built here as the browser-only speech control builds
+//! them: its URL and its `speak` and `transcribe` bodies. That control's own
+//! code is not run.
 //!
 //! To run the real one, with a Stratum checkout at that commit:
 //!
@@ -38,7 +44,9 @@
 //! What neither test shows: a real browser (the Fetch rules here are this
 //! file's reading of the standard), TLS (the node's front end ends it; the
 //! gate listens in plain HTTP), or Stratum's controller and pod server, which
-//! are small stand-ins behind the real gate.
+//! are small stand-ins behind the real gate. So nothing here shows that the
+//! node's controller accepts or answers a voice request. The run recorded in
+//! ADR-2045 was a debug build of the gate, on loopback.
 #![cfg(all(unix, not(target_arch = "wasm32")))]
 
 use std::collections::HashMap;
@@ -53,6 +61,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::executor::block_on;
+use nostr_bbs_client_core::auth::nip98::sign_nip98_token;
 use nostr_bbs_client_core::stratum::admission::{
     check_notice, member_did, parse_invitation, AdmissionRoute,
 };
@@ -134,10 +143,27 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Where a request goes. The voice URL has no public constructor, so it is
+/// held as the text the speech control formats.
+#[derive(Clone)]
+enum Target {
+    Client(StratumUrl),
+    Voice(String),
+}
+
+impl Target {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Client(url) => url.as_str(),
+            Self::Voice(url) => url,
+        }
+    }
+}
+
 /// One request of the forum client, before it is signed.
 struct Shape {
     name: &'static str,
-    url: StratumUrl,
+    url: Target,
     /// `None` is the unsigned notice read, which sets no header.
     request: Option<StratumRequest>,
 }
@@ -150,8 +176,15 @@ fn shapes() -> Vec<Shape> {
     let file = pod_url(&me, "notes/hello.txt");
     let signed = |name, url: &StratumUrl, request| Shape {
         name,
-        url: url.clone(),
+        url: Target::Client(url.clone()),
         request: Some(request),
+    };
+    let voice = |name, body: serde_json::Value| Shape {
+        name,
+        url: Target::Voice(format!("{}/api/v1/sessions/voice", node().origin())),
+        request: Some(StratumRequest::PostJson {
+            body: body.to_string().into_bytes(),
+        }),
     };
     let get = |accept: &str| StratumRequest::Get {
         accept: accept.to_owned(),
@@ -181,7 +214,7 @@ fn shapes() -> Vec<Shape> {
     vec![
         Shape {
             name: "admission notice",
-            url: AdmissionRoute::Notice.url(&node()),
+            url: Target::Client(AdmissionRoute::Notice.url(&node())),
             request: None,
         },
         signed(
@@ -216,6 +249,14 @@ fn shapes() -> Vec<Shape> {
                 body: serde_json::to_vec(&attach).expect("json"),
             },
         ),
+        voice(
+            "voice speak",
+            serde_json::json!({"op":"speak","voice":"jarvis","text":"Ready."}),
+        ),
+        voice(
+            "voice transcribe",
+            serde_json::json!({"op":"transcribe","data":"T2dnUw=="}),
+        ),
     ]
 }
 
@@ -227,10 +268,10 @@ fn join_shapes() -> Vec<Shape> {
     let end = drive_join(|planned_name, url, request| {
         shapes.push(Shape {
             name: planned_name,
-            url: url.clone(),
+            url: Target::Client(url.clone()),
             request: Some(request.clone()),
         });
-        control.answer_unsigned(request, target_of(url), joiner().public_key())
+        control.answer_unsigned(request, target_of(url.as_str()), joiner().public_key())
     });
     assert_eq!(end, Next::Joined);
     shapes
@@ -276,21 +317,32 @@ struct Fetch {
     body: Option<Vec<u8>>,
 }
 
-fn target_of(url: &StratumUrl) -> &str {
-    url.as_str()
-        .strip_prefix(NODE_ORIGIN)
-        .expect("a URL on the node")
+fn target_of(url: &str) -> &str {
+    url.strip_prefix(NODE_ORIGIN).expect("a URL on the node")
 }
 
 /// The request `signed_fetch` would give the browser: `Authorization`, then
 /// `StratumRequest::headers`. A fresh nonce makes each call a new event, as
 /// in production.
-fn fetch_of(signer: &PrfSigner, url: &StratumUrl, request: Option<&StratumRequest>) -> Fetch {
+fn fetch_of(signer: &PrfSigner, url: &Target, request: Option<&StratumRequest>) -> Fetch {
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let mut headers = Vec::new();
     if let Some(request) = request {
         let nonce = format!("two-origin-{}", NONCE.fetch_add(1, Ordering::Relaxed));
-        let auth = block_on(authorization(signer, url, request, now(), &nonce)).expect("signed");
+        let auth = match url {
+            Target::Client(url) => block_on(authorization(signer, url, request, now(), &nonce)),
+            // What `authorization` does, for the URL it cannot be given.
+            Target::Voice(url) => block_on(sign_nip98_token(
+                signer,
+                url,
+                request.method(),
+                request.body(),
+                now(),
+                &nonce,
+            ))
+            .map(|token| format!("Nostr {token}")),
+        }
+        .expect("signed");
         headers.push(("Authorization".to_owned(), auth));
         for (name, value) in request.headers() {
             headers.push((name.to_owned(), value.to_owned()));
@@ -298,7 +350,7 @@ fn fetch_of(signer: &PrfSigner, url: &StratumUrl, request: Option<&StratumReques
     }
     Fetch {
         method: request.map_or("GET", StratumRequest::method).to_owned(),
-        target: target_of(url).to_owned(),
+        target: target_of(url.as_str()).to_owned(),
         headers,
         body: request.and_then(StratumRequest::body).map(<[u8]>::to_vec),
     }
@@ -494,7 +546,9 @@ mod model {
             | "/api/v1/admission/operation"
             | "/api/v1/admission/confirm" => ("GET, HEAD, POST", CONTROLLER_FIELDS, STORAGE),
             "/api/v1/steward/invitations" => ("POST", CONTROLLER_FIELDS, STORAGE),
-            "/api/v1/sessions/attach" => ("POST", CONTROLLER_FIELDS, &[FORUM]),
+            "/api/v1/sessions/attach" | "/api/v1/sessions/voice" => {
+                ("POST", CONTROLLER_FIELDS, &[FORUM])
+            }
             pod if pod.starts_with("/pods/") => (
                 "GET, HEAD, PUT, DELETE",
                 "Accept, Authorization, Content-Type, If-Match, If-None-Match, Range",
@@ -564,6 +618,10 @@ mod model {
 
 // ------------------------------------------------------- the two tests
 
+/// The requests that `node.session_browser_origins` governs: an origin listed
+/// for storage alone is refused them.
+const ON_THE_SESSION_LIST: [&str; 3] = ["session attach", "voice speak", "voice transcribe"];
+
 /// Every request shape, with the key that signs it.
 fn corpus() -> Vec<(PrfSigner, Shape)> {
     let shapes = shapes().into_iter().map(|shape| (member(), shape));
@@ -605,6 +663,20 @@ fn every_request_passes_the_gates_published_cors_rules() {
                 .is_err(),
             "{name}: an unlisted origin reads nothing"
         );
+        if ON_THE_SESSION_LIST.contains(&name) {
+            assert!(
+                preflight(STORAGE_ONLY)
+                    .grants(STORAGE_ONLY, &fetch)
+                    .is_err(),
+                "{name}: an origin listed for storage alone is refused"
+            );
+            assert!(
+                model::actual(&fetch.target, STORAGE_ONLY)
+                    .cors_check(STORAGE_ONLY)
+                    .is_err(),
+                "{name}: an origin listed for storage alone reads nothing"
+            );
+        }
     }
 }
 
@@ -624,7 +696,7 @@ fn every_request_reaches_a_real_gate_from_another_origin() {
     let end = drive_join(|name, url, request| {
         sent += 1;
         stack
-            .browse(name, &joiner(), url, Some(request))
+            .browse(name, &joiner(), &Target::Client(url.clone()), Some(request))
             .as_the_page_reads_it()
     });
     assert_eq!(end, Next::Joined, "the join completes across origins");
@@ -641,7 +713,7 @@ fn every_request_reaches_a_real_gate_from_another_origin() {
     for (signer, shape) in corpus() {
         stack.assert_refused(STRANGER, &signer, &shape);
         refused += 1;
-        if shape.name == "session attach" {
+        if ON_THE_SESSION_LIST.contains(&shape.name) {
             stack.assert_refused(STORAGE_ONLY, &signer, &shape);
             refused += 1;
         }
@@ -651,7 +723,7 @@ fn every_request_reaches_a_real_gate_from_another_origin() {
     // pod takes is refused on an admission route.
     let redeem = AdmissionRoute::Redeem.url(&node());
     let asked = ["authorization".to_owned(), "if-match".to_owned()];
-    let answer = stack.preflight(target_of(&redeem), FORUM, "POST", &asked);
+    let answer = stack.preflight(target_of(redeem.as_str()), FORUM, "POST", &asked);
     assert_eq!(answer.status, 403, "{answer:?}");
     assert!(answer.cors_check(FORUM).is_err(), "{answer:?}");
 
@@ -694,7 +766,7 @@ fn check_outcome(name: &str, reply: &Reply) {
             check_issued(&reply.body, &node(), &did(&joiner())).expect("a usable invitation");
             201
         }
-        "admission operation" | "session attach" => 200,
+        "admission operation" | "session attach" | "voice speak" | "voice transcribe" => 200,
         other => panic!("{other} has no expected outcome"),
     };
     assert_eq!(
@@ -815,7 +887,7 @@ impl Stack {
     /// be able to read.
     fn wait_until_it_serves(&self) {
         let deadline = Instant::now() + Duration::from_secs(90);
-        let notice = AdmissionRoute::Notice.url(&node());
+        let notice = Target::Client(AdmissionRoute::Notice.url(&node()));
         while self
             .fetch(FORUM, &fetch_of(&member(), &notice, None))
             .status
@@ -827,7 +899,7 @@ impl Stack {
             );
             thread::sleep(Duration::from_millis(100));
         }
-        let url = pod_url(&member(), "started.txt");
+        let url = Target::Client(pod_url(&member(), "started.txt"));
         let request = StratumRequest::Put {
             body: b"x".to_vec(),
             content_type: "text/plain".to_owned(),
@@ -912,7 +984,7 @@ impl Stack {
         &self,
         name: &str,
         signer: &PrfSigner,
-        url: &StratumUrl,
+        url: &Target,
         request: Option<&StratumRequest>,
     ) -> Answer {
         let fetch = fetch_of(signer, url, request);
@@ -1108,6 +1180,16 @@ impl Control {
                     "expires_at": now() + 30,
                 });
                 json(200, ticket.to_string())
+            }
+            // Stands in for an answer only: no speech is made or checked.
+            "/api/v1/sessions/voice" => {
+                let asked: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("the voice body");
+                match asked["op"].as_str() {
+                    Some("speak") => json(200, r#"{"mimeType":"audio/wav","data":""}"#.to_owned()),
+                    Some("transcribe") => json(200, r#"{"text":"ready"}"#.to_owned()),
+                    _ => error(400, "bad_request"),
+                }
             }
             _ => error(404, "not_found"),
         }

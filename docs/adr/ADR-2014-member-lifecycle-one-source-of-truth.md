@@ -366,3 +366,21 @@ In source and tested; not deployed, and the fold has not been run. No header fie
   auth database. Steps: `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 - **Verification.** `verify_event_strict` refuses an event whose key or signature is not lower-case hex, so a relay login
   can no longer use a second spelling of a key.
+
+## Third status note, 2026-12-22: each row is judged when it is folded, and a fold can be undone
+
+In source and tested; not deployed, and the fold has not been run. No header field changes.
+
+- **A run that stopped does not finish a change that is no longer the reviewed one.** It compared the folded row alone, so
+  a member deleted between the stop and the next run became a member again. Each run now first compares the row, the
+  member's lower-case row and the effect with what was recorded, and every later step compares the rows again. Whatever
+  differs is left as it is and marked abandoned.
+- **One row per key and table in each run.** Two mutes, each reviewed as harmless alone, could make a permanent one
+  together. The next row of a key is judged against what the first one left, and needs a review that still fits.
+- **The record holds the lower-case row before and after,** which a merge used to lose, and `undo-mixed-case-pubkeys-*.sql`
+  takes back a recorded fold on request. It keeps what was changed since, and refuses what it cannot put back.
+- **Old messages under an upper-case author cannot be kept readable.** The clients refuse them since the change to
+  `verify_event_strict`, and serving them under the lower-case key fails the same check, because the author is part of the
+  signed id. The runbook says so and counts them before anything is deployed.
+- **An unfinished deletion stays on the admin page.** When the relay removed a member but the pod or the auth record could
+  not be cleared, the page reported success and the member left the list. It now says what is left and offers to try again.

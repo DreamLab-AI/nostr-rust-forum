@@ -1033,15 +1033,11 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     let may_approve = Memo::new(move |_| {
         !is_kanban_case(&asked) || matches!(cases.card(&asked), CaseCard::Shown(_))
     });
-    let on_approve = move |_| {
-        if may_approve.get_untracked() {
-            (publish.get_value())(DecisionOutcome::Approve)
-        }
-    };
     let on_reject = move |_| (publish.get_value())(DecisionOutcome::Reject);
     // ADR-2013: on an ontology case the signed decision names its subject in
     // its own bytes, so the applier never reads the IRI back off the request.
     let ontology = card.controls.ontology();
+    let approve = card.controls.approve();
     let reject_only = card.controls == DecisionControls::RejectOnly;
     let subject = ontology.as_ref().map(|(iri, _)| iri.clone());
     // Promote, or Demote on a demotion proposal: the one that applies it.
@@ -1142,11 +1138,15 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 .into_any()
                             } else {
                                 view! {
-                                    {(!reject_only).then(|| view! {
+                                    {approve.clone().map(|outcome| view! {
                                         <button
                                             class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
                                             disabled=move || blocked() || !may_approve.get()
-                                            on:click=on_approve
+                                            on:click=move |_| {
+                                                if may_approve.get_untracked() {
+                                                    (publish.get_value())(outcome.clone())
+                                                }
+                                            }
                                         >
                                             {move || if pending.get().as_deref() == Some("approve") { "…" } else { "Approve" }}
                                         </button>
@@ -1537,8 +1537,7 @@ mod tests {
         let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
         for lines in [
             r"!is_kanban_case(&asked) || matches!(cases.card(&asked), CaseCard::Shown(_))",
-            r"if may_approve.get_untracked() { (publish.get_value())(DecisionOutcome::Approve) }",
-            r"disabled=move || blocked() || !may_approve.get() on:click=on_approve",
+            r"disabled=move || blocked() || !may_approve.get() on:click=move |_| { if may_approve.get_untracked() { (publish.get_value())(outcome.clone()) } }",
             r".filter(|r| !is_kanban && !r.trim().is_empty())",
             r"if !is_kanban && governance_view::has_proposal(&item.fields)",
             r"tags: decision_tags.get_value(),",

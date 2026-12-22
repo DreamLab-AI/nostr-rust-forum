@@ -146,3 +146,8 @@ In source and tested; not deployed.
 - **The panel.** With a missing or unknown level the card offers **Reject** alone and says why. It offered **Promote**.
 - **Expiry.** Also refused: an expiry only inside `fields` with no `level` tag, one spelled `staleAfter`, a time with no
   UTC offset, and content that is not a JSON object. A request that declares no expiry still never expires.
+
+## Fourth status note, 2026-12-22: a running relay names its contract revision
+
+In source and tested; not deployed. The relay's NIP-11 document gives `contract_version` and `contract_revision` under
+`nostr_bbs.agent_control_surface`, so a producer can tell from outside whether the relay refuses an opposite verb.

@@ -167,7 +167,11 @@ one a century away is admitted too.
 
 `manifest.json` gives the contract's `revision`. The text before this amendment is revision 1.0, and that is what the
 kit implements up to and including 1.0.0-beta.25. The version stays 1: no event that applied a proposal under
-revision 1.0 is refused now, and no producer known to this repository sends the ones that are.
+revision 1.0's own consumer rule is refused now, and no producer known to this repository sends the ones that are. (A
+consumer that applied a `demote` without comparing the level went beyond that rule.)
+
+A running relay names the revision it implements in its NIP-11 document, as `nostr_bbs.agent_control_surface`
+`contract_version` and `contract_revision`. A relay without those fields says nothing about its revision.
 
 - **Changed:** a relay used to store a `promote` or `demote` whatever the proposal's level, and left it to the consumer to
   apply nothing. The case was then closed as `promoted` or `decided` though nothing changed, and the right decision was
