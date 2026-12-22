@@ -152,11 +152,15 @@ A relay reads an expiry only from the top-level `stale_after` of a 31402 with a 
 form as "never expires". It now refuses the request (`OK false`, not stored):
 
 - `invalid: proposal_expiry_unreadable`: the request has a `level` tag and its `stale_after` is neither a whole number of
-  unix seconds nor an RFC 3339 date and time with an offset (a fraction, a date alone, digits in a string, `null`), or is
-  given only inside `fields`.
-- `invalid: proposal_level_missing`: the content has a top-level `stale_after` and the request has no `level` tag.
+  unix seconds nor an RFC 3339 date and time with an offset (a fraction, a date alone, a time without an offset, digits in
+  a string, `null`), or the expiry is given only inside `fields` or only as `staleAfter`. Beside a readable top-level
+  `stale_after`, which the relay enforces, those two are not refused.
+- `invalid: proposal_content_unreadable`: the request has a `level` tag and its content is not a JSON object.
+- `invalid: proposal_level_missing`: the content gives an expiry in any of those places and the request has no `level` tag.
 
-A proposal with no `stale_after` is still admitted and never expires. This contract sets no upper bound on an expiry, so
+A NIP-40 `expiration` tag is no proposal expiry: it says how long relays keep the event.
+
+A proposal that declares no expiry is still admitted and never expires. This contract sets no upper bound on an expiry, so
 one a century away is admitted too.
 
 ## A panel's own action decides no case (added 2026-12-21)

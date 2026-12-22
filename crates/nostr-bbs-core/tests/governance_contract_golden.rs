@@ -1010,7 +1010,7 @@ fn first_order_vectors() -> Value {
 const EXPIRED_FILE: &str = "expired-proposal-vectors.json";
 
 /// The rule the expired-proposal vectors pin, repeated in the contract README.
-const EXPIRED_RULE: &str = "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule. The requests list pins which expiry a relay accepts on a new 31402: with a level tag, a stale_after that is not a whole number of unix seconds or an RFC 3339 date and time with an offset, or that appears only inside fields, is refused with proposal_expiry_unreadable; a stale_after without a level tag is refused with proposal_level_missing. A proposal without a stale_after is admitted and never expires, and this contract sets no upper bound on an expiry.";
+const EXPIRED_RULE: &str = "A 31402 with a level tag is a proposal, and the stale_after in its content (RFC 3339 or unix seconds) is when it expires. A governance event on its case is late when its own signed created_at is greater than that instant in unix seconds; one signed in the expiry second itself is in time. No tolerance is added for clock skew: the signer's clock decides. A relay refuses before storage, with \"blocked: proposal_expired\", a late first-order 31403 whatever its outcome, a late superseding 31403 whose outcome is not reject, and a late appeal, whether or not it has closed the case yet. A late supersession that rejects is admitted, so a decision can still be taken back. A repeat of an event the relay already projected is acknowledged, and a case with no stale_after never expires. The checks of the other vector files come first, so a decision on a case the relay has closed is still answered \"blocked: case_already_decided\". A consumer that applies decisions must make the same comparison itself: a relay may hold decisions it took before this rule. The requests list pins which expiry a relay accepts on a new 31402: with a level tag, a stale_after that is not a whole number of unix seconds or an RFC 3339 date and time with an offset, and an expiry given only inside fields or only as staleAfter, are refused with proposal_expiry_unreadable; content that is not a JSON object is refused with proposal_content_unreadable; an expiry in any of those places without a level tag is refused with proposal_level_missing. A proposal without an expiry is admitted and never expires, and this contract sets no upper bound on an expiry.";
 
 /// The expired-proposal vectors: events either side of the expiry, and the
 /// relay's answer under [`EXPIRED_RULE`].
@@ -1159,6 +1159,26 @@ fn expiry_request_vectors() -> Vec<Value> {
             json!({ "fields": { "stale_after": "2026-09-22T13:00:00Z" } }),
         ),
         (
+            "expiry-without-an-offset",
+            true,
+            json!({ "stale_after": "2026-09-22T13:00:00" }),
+        ),
+        (
+            "expiry-only-as-staleafter",
+            true,
+            json!({ "staleAfter": "2026-09-22T13:00:00Z" }),
+        ),
+        (
+            "expiry-inside-fields-without-a-level",
+            false,
+            json!({ "fields": { "stale_after": "2026-09-22T13:00:00Z" } }),
+        ),
+        (
+            "content-that-is-not-an-object",
+            true,
+            json!([{ "stale_after": "2026-09-22T13:00:00Z" }]),
+        ),
+        (
             "expiry-without-a-level",
             false,
             json!({ "stale_after": "2026-09-22T13:00:00Z" }),
@@ -1167,7 +1187,9 @@ fn expiry_request_vectors() -> Vec<Value> {
     let vectors: Vec<Value> = cases
         .into_iter()
         .map(|(name, level, mut content)| {
-            content["iri"] = json!(IRI);
+            if let Some(fields) = content.as_object_mut() {
+                fields.insert("iri".into(), json!(IRI));
+            }
             let mut tags = vec![
                 tag(&["d", &format!("vault-{}", "0f".repeat(32))]),
                 tag(&["context_url", IRI]),
@@ -1195,7 +1217,7 @@ fn expiry_request_vectors() -> Vec<Value> {
     let admitted: Vec<bool> = vectors.iter().map(|v| v["admitted"] == true).collect();
     assert_eq!(
         admitted,
-        [true, true, true, true, true, false, false, false, false, false, false]
+        [[true; 5].as_slice(), [false; 10].as_slice()].concat()
     );
     vectors
 }
