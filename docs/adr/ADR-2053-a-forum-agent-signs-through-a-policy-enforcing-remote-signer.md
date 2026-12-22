@@ -7,7 +7,7 @@ implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: "88d70406b552d4e109ba28d974e9545a90fbad2e"
+verified_commit: "1db479e388b4105101d1dfcf98c4e5b70951de9c"
 owner: jjohare
 review_trigger: a request to sign a kind the default policy leaves out; a request for encryption or decryption with an agent's key; approval switched to automatic on a live forum; a change to NIP-46 or NIP-49; a second agent on one signer
 repo: nostr-rust-forum
@@ -93,12 +93,14 @@ Extending `stratum-signer` would have broken its central rule, that no method si
 - A relay that accepts kind 24133 from unlisted keys must carry the requests. This kit's own relay does not.
 - Encrypted zones are out of scope: the signer signs what it is given, and does not hold zone keys. The relay refuses
   plaintext there.
-- New dependencies for native builds: `nostr-relay-pool`, `rpassword`, and in tests `nostr-connect` and
-  `nostr-relay-builder`.
+- New dependencies for native builds: `nostr-sdk` 0.45, `rpassword`, and in tests `nostr-connect`. The crate uses `nostr`
+  0.45 while the workspace stays on 0.44, because the 0.44 relay crates are unmaintained (RUSTSEC-2026-0243). Events
+  cross between the two as JSON. The second version goes when the workspace moves to 0.45.
 
 ## Verification
 
 At `verified_commit`: `cargo test -p nostr-bbs-agent-signer`. The tests cover the policy as a table; every refused
 method; the id, author, replay, rate, approval, revocation and log rules through encrypted messages; the published
 BIP-340, NIP-44 and NIP-49 vectors and the NIP-46 example flow; and, over in-process relays, the `rust-nostr` NIP-46
-client and a post published behind a relay sign-in. No real key, live relay or live forum was used.
+client, a post published behind a relay sign-in, and a relay that restarts. A `wss://` address is shown to open a TLS
+handshake; no TLS relay was used. No real key, live relay or live forum was used.
