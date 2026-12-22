@@ -7,13 +7,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-## [1.0.0-beta.26] — 2026-12-22
-
-`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed
-below; `-mesh` and `-rate-limit` are re-released without change, to keep one version across the four.
-
-None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
-
 - **A forum agent can post without its key being given to the agents that draft**, new crate
   `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
   (proposed). No worker, client or schema change.
@@ -26,6 +19,14 @@ None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the govern
   - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
   - Every request is logged, and a signature leaves only after its log line is on disk.
   - Operator steps are in `docs/runbooks/agent-signer.md`.
+
+## [1.0.0-beta.26] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed
+below; `-mesh` and `-rate-limit` are re-released without change, to keep one version across the four.
+
+None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
+
 - **A locked signing extension is asked once, not at every reconnect, and members-only pages fill once it is unlocked**,
   `nostr-bbs-client-core` (both clients). No relay or schema change.
   - Each new relay connection brings a new NIP-42 challenge, and each was put to the extension at once. A tab left open
