@@ -1096,7 +1096,7 @@ impl RelayConnection {
     }
 
     /// Publish a signed event to the relay. One that carries an attachment's
-    /// key in clear ([`shows_attachment_key`]) is dropped.
+    /// key in clear is dropped.
     pub fn publish(&self, event: &NostrEvent) {
         if shows_attachment_key(event) {
             web_sys::console::error_1(&KEY_IN_CLEAR.into());
