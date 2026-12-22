@@ -306,12 +306,18 @@ its epoch.
 
 **Finding the grant.** The relay keeps grants without a time limit, but a device skips the ones it has already handled. So
 where an unclaimed row covers a slot the account has no key for, every grant is looked at once more, and the device notes
-when that is complete (an empty answer is not noted, so an account without grants asks again at its next sign-in). A key held by the page does this unseen. A signing extension may ask about every message, twice each
-(the wrap and the seal inside it), and a grant looks like any private message until it is opened. NIP-07 has no call that
-opens several at once. There the page says that a key is missing and offers the check with the number of requests it may
-cost. It opens one message at a time and stops at the first one the extension does not open. The automatic re-check for a
-post at an epoch not held follows the same rule: with an extension it is offered, not run. The private-message list is separate: it
-still opens messages by itself, as before.
+when that is complete (an empty answer is not noted, so an account without grants asks again at its next sign-in). A key
+held by the page does this unseen. A signing extension may ask about every message, twice each (the wrap and the seal inside
+it), and a grant looks like any private message until it is opened. NIP-07 has no call that opens several at once. There the
+page says that a key is missing and offers the check with an estimate of the requests it may cost: two for each message. It
+can be too low, because an epoch ticket (ADR-2028) is opened twice and costs four, and too high, because it can include
+messages opened moments earlier. It opens one message at a time and stops at the first one the extension does not open. The
+automatic re-check for a post at an epoch not held follows the same rule: with an extension it is offered, not run. The
+private-message list is separate: it still opens messages by itself, as before.
+
+**When the granter is no longer an admin.** A grant looked at again is checked like a new one, so it is refused unless its
+sender is an admin now. A key stored without an owner whose granter has since lost that role therefore cannot be confirmed: it
+stays on the device, unused, and the posts it opened stay closed until a current admin sends the member the key again.
 
 **Grant ids.** Each stored key now records the id of the gift wrap that delivered it, so that one grant can be asked for later.
 

@@ -13,8 +13,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     key names that account as its granter (`zone_crypto::key_owner::{claimable, granted_by_owner}`). Before, the next
     account to sign in on a shared browser could read encrypted posts with it.
   - To find those grants, a device that still has such keys looks at every grant once more. With a signing extension this is
-    offered ("Check my keys"), with the number of requests it may cost, and stops at the first message the extension does
+    offered ("Check my keys"), with an estimate of the requests it may cost, and stops at the first message the extension does
     not open. Until then the posts stay closed (`zone_crypto::key_check`).
+  - A grant from someone who is no longer an admin is refused when it is looked at again. Such a key stays on the device, and
+    the posts it opened stay closed until a current admin sends the key again.
   - With an extension, a post whose key is missing no longer starts a run of decryption requests by itself; the same offer
     is shown instead.
   - Each stored key records the gift wrap that delivered it.
