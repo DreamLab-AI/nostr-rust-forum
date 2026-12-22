@@ -2520,7 +2520,7 @@ pub async fn prepare_outgoing(
     unsigned: nostr_bbs_core::UnsignedEvent,
 ) -> Result<nostr_bbs_core::UnsignedEvent, String> {
     let Some((zone_id, display, encrypted)) = channel_zone(channels, channel_id) else {
-        return Ok(unsigned);
+        return super::plain_outgoing(unsigned);
     };
     let latest = match keys {
         Some(s) => s.current_send_key(&zone_id).map_err(|e| e.to_string())?,
@@ -2528,7 +2528,7 @@ pub async fn prepare_outgoing(
     };
     let plan = super::write_plan(encrypted, &display, latest)?;
     if plan == super::WritePlan::Plain {
-        return Ok(unsigned);
+        return super::plain_outgoing(unsigned);
     }
     let signer = signer.ok_or("Sign in to post in an encrypted zone.")?;
     super::apply_write_plan(&plan, &*signer, unsigned).await

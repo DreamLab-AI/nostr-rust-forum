@@ -648,6 +648,7 @@ pub fn updated_accessible_name(n: usize) -> String {
 /// Uses the first non-empty line, trimmed and clipped to a sane length so the
 /// list stays scannable. Falls back to a placeholder for empty content.
 pub fn topic_title(content: &str) -> String {
+    let content = crate::utils::sealed_attachment::name_sealed_links(content);
     let first_line = content
         .lines()
         .map(str::trim)

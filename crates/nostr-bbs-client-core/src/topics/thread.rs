@@ -203,6 +203,7 @@ pub fn view_key(r: &ReplyView) -> u64 {
 
 /// First non-empty line of content, trimmed and length-clipped, for titles.
 pub fn first_line(content: &str) -> String {
+    let content = crate::utils::sealed_attachment::name_sealed_links(content);
     let line = content
         .lines()
         .map(str::trim)

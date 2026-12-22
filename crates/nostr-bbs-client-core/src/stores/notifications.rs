@@ -1583,7 +1583,10 @@ fn author_display(pubkey: &str) -> String {
 
 /// Trim a post body to a short single-line preview for the notification list.
 fn post_preview(content: &str) -> String {
-    let cleaned: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = crate::utils::sealed_attachment::name_sealed_links(content)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     const MAX: usize = 80;
     if cleaned.chars().count() > MAX {
         let truncated: String = cleaned.chars().take(MAX).collect();
@@ -2008,6 +2011,9 @@ mod tests {
 
     #[test]
     fn an_encrypted_post_body_never_carries_its_text() {
+        for link in crate::utils::sealed_attachment::test_links("a.epub") {
+            assert_eq!(post_body("bob", &link, "Lobby", false), "bob: [a.epub]");
+        }
         let body = post_body("alice", "the family secret", "Family", true);
         assert!(!body.contains("family secret"), "{body}");
         assert!(

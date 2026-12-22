@@ -69,6 +69,49 @@ None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the govern
   post. So every member row, ban and unban needs a recorded review of the row as it was read, a read-only plan prints them,
   and each change is logged. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 
+- **Attachments in end-to-end encrypted zones are encrypted**, `nostr-bbs-core`, `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`, `nostr-bbs-pod-worker` (ADR-2052, proposed). No schema change.
+  **Deploy in the order of
+  [the rollout runbook](docs/runbooks/encrypted-attachments-rollout.md)**: the index builder of this change, the
+  website without it, wait, this pod worker with `ENCRYPTION_ENABLED = "false"` on that worker only, this website, a short
+  wait, then `"true"`.
+  Going back to an earlier pod worker needs a step first: see the runbook.
+  - Pictures, videos and EPUB files attached there are encrypted on the author's device as standard age files, each
+    under its own key. The key travels in the link inside the encrypted message, so whoever can read the message can
+    open the file and the server cannot. The reader's client checks the digest, every age tag and the type before it
+    shows or saves anything.
+  - The pod worker stores an opaque `.age` object. It still decides membership, quota, size and the 14-day expiry; it
+    learns the uploader, zone, time, size and whether the file expires, not its name or type.
+    `ZONE_MEDIA_VIDEO_EPUB=off` stops all encrypted uploads, pictures included, and does not let unencrypted ones back in.
+  - Without the zone's key every attachment is refused, with the reason; nothing falls back to an unencrypted upload.
+    A message carrying an attachment's key cannot be sent to an unencrypted section.
+  - In a zone flagged `encrypted` the pod worker refuses every new file that does not have the form of an age file,
+    pictures included (415 `encryption_required`). It holds no key, so it cannot prove that one is encrypted. **In the
+    end give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on. Members on an older client
+    cannot attach pictures in those zones from then on until they reload.
+  - Outside the encrypted message a file's key is replaced by its name: search index, link cards, notifications, quotes,
+    titles, pins, drafts, exports and rendered text. No event that shows a key is sent to a relay. The
+    guard finds a key in any spelling the client can open.
+  - Files stored unencrypted in an encrypted zone before this stay, marked "Not end-to-end encrypted".
+  - The BBS client names an encrypted attachment and links to the forum to open it.
+  - Videos and EPUB files, refused in those zones until now, are taken there too. Removing an encrypted file is as
+    thorough as removing a stored video: nothing is left behind, and the refund is what its row records.
+  - **After deploying the pod worker**, upload a small EPUB on a zone board and check that it still downloads two hours
+    later. An EPUB is due for removal until the worker has confirmed it as stored; if that failed, the hourly sweep would
+    remove every new one.
+
+- **The pod worker's on/off variables are read strictly, by one parser**, `nostr-bbs-pod-worker`. On is `on`, `true` or
+  `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any other value logs
+  `unclear_setting` with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
+  - `ENCRYPTION_ENABLED`: `on` and `1` turned the rule **off**, as did any misspelling. They are on now, and an unclear
+    value counts as on.
+  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0`, `no`, `disabled` and empty left uploads on. They are off now, and an
+    unclear value counts as off.
+  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0`, `no` and `disabled` turned the rule on. They are off now; an unclear
+    value still counts as on.
+  - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
+  - No value set in the shipped `wrangler.toml` changes meaning.
+
 ## [1.0.0-beta.25] — 2026-12-22
 
 `nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. The library changes are additive;

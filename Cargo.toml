@@ -145,6 +145,7 @@ schemars = { version = "0.8", features = ["url"] }
 
 # URL parsing (authority-exact first-party checks — wasm-safe, pure Rust)
 url = "2"
+percent-encoding = "2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

@@ -6,7 +6,8 @@
 //! and compression, object naming and the NIP-98 `PUT` are client-core's, as in
 //! the forum client. The rules here are the forum's, with two differences: the
 //! BBS takes pictures only, and it takes nothing in an end-to-end encrypted
-//! zone, where the server could read the file although it cannot read the post.
+//! zone: it cannot encrypt a file as the forum does (ADR-2052), and one stored
+//! as it is could be read by the server although the post cannot.
 
 use nostr_bbs_client_core::stores::zones::Zone;
 use nostr_bbs_client_core::utils::attachment::{judge_file, Accepted, AttachmentRefusal, Place};
@@ -14,8 +15,8 @@ use nostr_bbs_client_core::utils::pod_client::UploadTarget;
 use nostr_bbs_client_core::utils::restricted_media::MediaTarget;
 
 /// Why nothing can be attached in an end-to-end encrypted zone.
-pub const SEALED_ZONE_REFUSAL: &str = "Pictures cannot be attached in this zone yet. Its messages \
-     are end-to-end encrypted, but a picture would be stored unencrypted on the server.";
+pub const SEALED_ZONE_REFUSAL: &str = "Pictures cannot be attached here. This zone is \
+     end-to-end encrypted, and the BBS cannot encrypt a picture yet. Use the forum to attach one.";
 
 /// Why nothing can be attached on a board whose section names no zone.
 pub const UNZONED_REFUSAL: &str =
@@ -41,10 +42,11 @@ pub fn plan_upload(
     zones: &[Zone],
     encryption_on: bool,
 ) -> Result<UploadTarget, String> {
+    // The BBS cannot encrypt a file, so it counts as holding no zone's key.
     // Anything but a plain zone is refused, so a kind of encrypted zone added
     // later cannot fall through to an unencrypted upload.
     if matches!(target, MediaTarget::Zone(_))
-        && Place::of(target, zones, encryption_on) != Place::Zone
+        && Place::of(target, zones, encryption_on, |_| false) != Place::Zone
     {
         return Err(SEALED_ZONE_REFUSAL.into());
     }
