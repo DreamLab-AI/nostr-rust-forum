@@ -233,7 +233,7 @@ pub fn key_state_memo(
 
 /// The detail line of a page that timed out. In a zone that withholds content
 /// from anonymous readers a sign-in that has not completed is the reason, and
-/// `sign_in` ([`crate::relay::sign_in::SignIn::notice`]) says so; anywhere
+/// `sign_in` ([`crate::relay::sign_in::SignIn::page_reason`]) says so; anywhere
 /// else, or when sign-in is not the trouble, `otherwise` stands.
 pub fn timeout_detail(
     zone_gated: bool,
@@ -364,6 +364,23 @@ where
     Signal::derive(move || expired_for.with(|e| e.as_ref() == Some(&target.get())))
 }
 
+/// [`deadline_for`] a page that waits for the relay sign-in when its zone is
+/// `gated`: its content is only asked for in earnest once the relay has
+/// accepted the sign-in, so the deadline starts again then. Without that, a
+/// sign-in completed after the deadline left the page blaming the connection
+/// while its content was on the way.
+pub fn deadline_after_sign_in<K>(
+    target: impl Fn() -> K + Send + Sync + 'static,
+    gated: impl Fn() -> bool + Send + Sync + 'static,
+    sign_in: RwSignal<crate::relay::sign_in::SignIn>,
+) -> Signal<bool>
+where
+    K: PartialEq + Clone + Send + Sync + 'static,
+{
+    let signed_in = Memo::new(move |_| sign_in.get().was_accepted());
+    deadline_for(move || (target(), gated() && signed_in.get()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::Lookup::*;
@@ -387,6 +404,33 @@ mod tests {
     #[test]
     fn absent_after_deadline_without_receipt_is_timed_out() {
         assert_eq!(Lookup::decide(false, false, true), TimedOut);
+    }
+
+    #[test]
+    fn a_sign_in_after_the_deadline_gives_the_page_its_time_again() {
+        use crate::relay::sign_in::SignIn;
+        use crate::utils::host::virtual_time as clock;
+        clock::install();
+        let owner = Owner::new();
+        let (state, gated, public) = owner.with(|| {
+            let state = RwSignal::new(SignIn::AwaitingSigner);
+            let gated = deadline_after_sign_in(|| "page", || true, state);
+            let public = deadline_after_sign_in(|| "page", || false, state);
+            (state, gated, public)
+        });
+        let limit = LOOKUP_DEADLINE_MS as u64;
+        clock::advance(limit);
+        assert!(gated.get_untracked() && public.get_untracked());
+        state.set(SignIn::Confirming);
+        clock::settle();
+        assert!(gated.get_untracked());
+        state.set(SignIn::Accepted);
+        assert!(!gated.get_untracked(), "at once, not a timer later");
+        assert!(public.get_untracked(), "never waited for the sign-in");
+        clock::advance(limit - 1);
+        assert!(!gated.get_untracked());
+        clock::advance(1);
+        assert!(gated.get_untracked(), "signed in and still nothing");
     }
 
     #[test]

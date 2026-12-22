@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
+use nostr_bbs_client_core::relay::sign_in::SignIn;
 use nostr_bbs_client_core::relay::RelayConnection;
 use nostr_bbs_client_core::stores::channels::OwnReply;
 use nostr_bbs_client_core::stores::channels::{
@@ -45,7 +46,7 @@ use nostr_bbs_client_core::topics::{
     FrozenBoard, ReplyView, TopicSummary, FIRST_PAINT_TIMEOUT_MS, FREEZE_CAP_MS,
 };
 use nostr_bbs_client_core::utils::lookup::{
-    deadline_for, key_state_memo, timeout_detail, zone_is_gated,
+    deadline_after_sign_in, deadline_for, key_state_memo, timeout_detail, zone_is_gated,
 };
 use nostr_bbs_client_core::utils::scroll_anchor;
 use nostr_bbs_client_core::utils::{format_relative_time, set_timeout_once, shorten_pubkey};
@@ -155,7 +156,14 @@ struct BoardWait {
 /// answer; a wait that outlasts the deadline says why and offers a retry.
 /// `sign_in` is the relay sign-in's own explanation, if it has one.
 fn board_card(wait: BoardWait, sign_in: Option<&'static str>) -> BoardCard {
-    if !wait.held && !wait.settled && wait.deadline_passed {
+    let out_of_time = !wait.held && !wait.settled && wait.deadline_passed;
+    if out_of_time && wait.gated && !wait.signed_in {
+        BoardCard {
+            title: "Members only",
+            body: "Sign in to read this board.",
+            retry: false,
+        }
+    } else if out_of_time {
         BoardCard {
             title: "Topics unavailable",
             body: timeout_detail(
@@ -184,6 +192,33 @@ fn board_card(wait: BoardWait, sign_in: Option<&'static str>) -> BoardCard {
             retry: false,
         }
     }
+}
+
+/// [`board_card`] as it changes. The wait has the lookup deadline
+/// (`LOOKUP_DEADLINE_MS`), afresh for each `attempt` and, in a `gated` zone,
+/// from when the relay accepts the sign-in.
+fn board_card_memo(
+    held: impl Fn() -> bool + Send + Sync + 'static,
+    settled: impl Fn() -> bool + Send + Sync + 'static,
+    session: impl Fn() -> (bool, bool) + Send + Sync + 'static,
+    gated: bool,
+    attempt: RwSignal<u32>,
+    sign_in: RwSignal<SignIn>,
+) -> Memo<BoardCard> {
+    let deadline = deadline_after_sign_in(move || attempt.get(), move || gated, sign_in);
+    Memo::new(move |_| {
+        let (signed_in, extension) = session();
+        board_card(
+            BoardWait {
+                held: held(),
+                settled: settled(),
+                deadline_passed: deadline.try_get().unwrap_or(false),
+                gated,
+                signed_in,
+            },
+            sign_in.get().page_reason(extension),
+        )
+    })
 }
 
 /// "N reply" / "N replies".
@@ -262,23 +297,19 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
     // Counts the visits' attempts: "Try again" starts the next one, with a
     // deadline of its own.
     let attempt = RwSignal::new(0u32);
-    let deadline_passed = deadline_for(move || attempt.get());
     let sign_in = relay.sign_in();
     let relay_retry = StoredValue::new(relay.clone());
     let try_again = move || {
         let id = cid.get_value();
         channels.rearm_topic_roots(&id);
         channels.rearm_section_stats(&id);
-        relay_retry.with_value(|r| {
-            if r.authenticated().get_untracked() {
-                // Signed in and still no answer: a new socket asks for
-                // everything again.
-                r.connect();
-            } else {
-                r.retry_sign_in();
-            }
-        });
+        relay_retry.with_value(RelayConnection::retry_page);
         attempt.update(|n| *n += 1);
+        // The button goes while the board loads again: keep the keyboard's
+        // place in the board.
+        if let Some(pane) = main_pane() {
+            let _ = pane.focus();
+        }
     };
 
     // The channel's history, then (once that answer counts) its first page
@@ -364,6 +395,15 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
         channels.history_receipt(&cid).settles(gated)
             && (channels.topic_roots_answered(&cid) || channels.topic_roots_failed(&cid))
     });
+    let is_authed = auth.is_authenticated();
+    let card = board_card_memo(
+        move || !topics.try_with(Vec::is_empty).unwrap_or(true),
+        move || settled.try_get().unwrap_or(false),
+        move || (is_authed.get(), auth.get().is_nip07),
+        gated,
+        attempt,
+        sign_in,
+    );
 
     // First paint: once topics are found the board waits (on its "Loading
     // topics" card) for its history window's settled answer, its root list
@@ -673,17 +713,9 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
                 if !order.try_with(Vec::is_empty).unwrap_or(false) {
                     return ().into_any();
                 }
-                let held = !topics.try_with(Vec::is_empty).unwrap_or(true);
-                let card = board_card(
-                    BoardWait {
-                        held,
-                        settled: settled.try_get().unwrap_or(false),
-                        deadline_passed: deadline_passed.try_get().unwrap_or(false),
-                        gated,
-                        signed_in: auth.is_authenticated().get(),
-                    },
-                    sign_in.get().notice(auth.get().is_nip07),
-                );
+                let Some(card) = card.try_get() else {
+                    return ().into_any();
+                };
                 view! {
                     <EmptyCard title=card.title body=card.body />
                     {card.retry.then(|| view! {
@@ -2542,7 +2574,65 @@ fn PostComposer(
 
 #[cfg(test)]
 mod tests {
-    use super::{board_card, BoardWait};
+    use super::{board_card, board_card_memo, BoardWait};
+    use leptos::prelude::*;
+    use nostr_bbs_client_core::relay::sign_in::SignIn;
+    use nostr_bbs_client_core::utils::host::virtual_time as clock;
+
+    /// A members-only board the relay never answers for, `session` being
+    /// (signed in, with an extension).
+    fn unanswered_board(
+        session: (bool, bool),
+    ) -> (
+        Owner,
+        Memo<super::BoardCard>,
+        RwSignal<u32>,
+        RwSignal<SignIn>,
+    ) {
+        clock::install();
+        let owner = Owner::new();
+        let (card, attempt, sign_in) = owner.with(|| {
+            let (attempt, sign_in) = (RwSignal::new(0), RwSignal::new(SignIn::AwaitingSigner));
+            let card = board_card_memo(|| false, || false, move || session, true, attempt, sign_in);
+            (card, attempt, sign_in)
+        });
+        clock::settle();
+        (owner, card, attempt, sign_in)
+    }
+
+    #[test]
+    fn an_unanswered_board_stops_loading_and_try_again_starts_over() {
+        let (_owner, card, attempt, _) = unanswered_board((true, true));
+        clock::advance(14_999);
+        assert_eq!(card.get_untracked().title, "Loading topics…");
+        clock::advance(1);
+        let late = card.get_untracked();
+        assert_eq!((late.title, late.retry), ("Topics unavailable", true));
+        assert!(late.body.contains("signing extension"), "{}", late.body);
+        attempt.set(1);
+        assert_eq!(card.get_untracked().title, "Loading topics…");
+        clock::advance(15_000);
+        assert!(card.get_untracked().retry);
+    }
+
+    #[test]
+    fn a_sign_in_just_before_the_limit_is_not_a_connection_fault() {
+        let (_owner, card, _, sign_in) = unanswered_board((true, true));
+        clock::advance(14_000);
+        sign_in.set(SignIn::Accepted);
+        clock::advance(14_000);
+        assert_eq!(card.get_untracked().title, "Loading topics…");
+        clock::advance(1_000);
+        assert!(card.get_untracked().body.contains("Check your connection"));
+    }
+
+    #[test]
+    fn a_visitor_is_told_to_sign_in_not_to_check_the_connection() {
+        let (_owner, card, _, sign_in) = unanswered_board((false, false));
+        sign_in.set(SignIn::NoSigner);
+        clock::advance(15_000);
+        assert_eq!(card.get_untracked().title, "Members only");
+    }
 
     #[test]
     fn a_board_the_relay_never_answers_for_stops_waiting_and_says_why() {

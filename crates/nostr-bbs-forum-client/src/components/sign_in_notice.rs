@@ -7,30 +7,39 @@
 
 use leptos::prelude::*;
 
-use crate::relay::sign_in_line::use_sign_in_line;
+use crate::relay::sign_in_line::{use_sign_in_line, Shown};
 
-/// The notice, in the page flow above the content. Nothing is rendered while
-/// sign-in is going well.
+/// The notice, in the page flow above the content. Its outer element is always
+/// there (a live region, and where keyboard focus goes when the button goes);
+/// it is empty while sign-in is going well.
 #[component]
 pub fn SignInNotice() -> impl IntoView {
     let sign_in = use_sign_in_line();
+    let can_ask = move || sign_in.shown.get().is_some_and(|s| s.can_ask);
 
     view! {
-        <div role="status" aria-live="polite">
-            {move || sign_in.line.get().map(|line| view! {
+        <div node_ref=sign_in.root tabindex="-1" class="outline-none" role="status" aria-live="polite">
+            <Show when=move || sign_in.shown.with(Option::is_some)>
                 <div class="max-w-5xl mx-auto mt-4 px-4">
                     <div class="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
-                        <p class="text-sm text-amber-200 flex-1 min-w-[16rem]">{line}</p>
+                        <p class="text-sm text-amber-200 flex-1 min-w-[16rem]">
+                            {move || sign_in.shown.get().map(|s| s.text)}
+                        </p>
+                        // `aria-disabled`, not `disabled`: a disabled button
+                        // would drop keyboard focus.
                         <button
                             type="button"
                             class="border border-gray-600 hover:border-gray-400 text-gray-200 hover:text-white text-sm px-3 py-1.5 rounded transition-colors"
+                            class:opacity-60=move || !can_ask()
+                            aria-disabled=move || (!can_ask()).then_some("true")
+                            on:focus=move |_| sign_in.focus_taken()
                             on:click=move |_| sign_in.ask_again()
                         >
-                            "Ask again"
+                            {move || sign_in.shown.get().map(Shown::button)}
                         </button>
                     </div>
                 </div>
-            })}
+            </Show>
         </div>
     }
 }

@@ -151,6 +151,18 @@ impl AuthStore {
         }
     }
 
+    /// A session with `nip07` or a held key, for tests of code that reads it.
+    #[cfg(test)]
+    pub(crate) fn signed_in_for_tests(nip07: bool) -> Self {
+        let store = Self::new();
+        store.state.update(|s| {
+            s.is_authenticated = true;
+            s.is_nip07 = nip07;
+            s.pubkey = Some("ab".repeat(32));
+        });
+        store
+    }
+
     /// Whether a sign-out is finishing: the account is already signed out
     /// (nothing of it is left in storage), and a last publish of its topic
     /// subscriptions may run for up to 3 s before the page navigates. Views

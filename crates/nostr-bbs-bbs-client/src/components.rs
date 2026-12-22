@@ -210,23 +210,31 @@ pub fn launch_sentry() {
 }
 
 /// Why members-only boards are not loading while the relay sign-in waits for
-/// a signing extension or has failed, with a way to ask again. Nothing is
-/// rendered while sign-in is going well.
+/// a signing extension or has failed, with a way to ask again. Its outer
+/// element is always there (a live region, and where keyboard focus goes when
+/// the button goes); it is empty while sign-in is going well.
 #[component]
 pub fn SignInNotice() -> impl IntoView {
-    let sign_in = nostr_bbs_client_core::relay::sign_in_line::use_sign_in_line();
+    use nostr_bbs_client_core::relay::sign_in_line::{use_sign_in_line, Shown};
+    let sign_in = use_sign_in_line();
+    let can_ask = move || sign_in.shown.get().is_some_and(|s| s.can_ask);
     view! {
-        <div role="status" aria-live="polite">
-            {move || sign_in.line.get().map(|line| view! {
+        <div node_ref=sign_in.root tabindex="-1" style="outline:none" role="status" aria-live="polite">
+            <Show when=move || sign_in.shown.with(Option::is_some)>
                 <div class="tui-card">
-                    <p class="tui-muted">{line}</p>
+                    <p class="tui-muted">{move || sign_in.shown.get().map(|s| s.text)}</p>
+                    // `aria-disabled`, not `disabled`: a disabled button would
+                    // drop keyboard focus.
                     <button
                         type="button"
                         class="bbs-btn bbs-btn-sm"
+                        style:opacity=move || if can_ask() { "1" } else { "0.6" }
+                        aria-disabled=move || (!can_ask()).then_some("true")
+                        on:focus=move |_| sign_in.focus_taken()
                         on:click=move |_| sign_in.ask_again()
-                    >"[ Ask again ]"</button>
+                    >"[ "{move || sign_in.shown.get().map(Shown::button)}" ]"</button>
                 </div>
-            })}
+            </Show>
         </div>
     }
 }

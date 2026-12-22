@@ -76,7 +76,8 @@ use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, Zone, ZoneVisibility};
 use crate::utils::format_relative_time;
 use crate::utils::lookup::{
-    deadline_for, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated, Lookup,
+    deadline_after_sign_in, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated,
+    Lookup,
 };
 use crate::utils::section_url::{canonical_topic_path, find_by_section_slug, section_path};
 use crate::utils::slug_hash::matches_topic_slug;
@@ -597,7 +598,12 @@ pub fn ThreadPage() -> impl IntoView {
     // from cache), before this channel's kind-42 history has even been
     // requested. Re-armed per topic: the route component is reused across
     // topics.
-    let deadline = deadline_for(move || (category_slug(), section_param(), topic_param()));
+    // In a members-only zone the deadline starts again once signed in.
+    let deadline = deadline_after_sign_in(
+        move || (category_slug(), section_param(), topic_param()),
+        move || zone_is_gated(&category_slug(), &load_zones()),
+        sign_in,
+    );
     // In an encrypted zone the root may be a sealed original still under its
     // envelope id until the member's keys arrive. No zone-key store means
     // nothing here can decrypt, so there is nothing to wait for.
@@ -1919,7 +1925,7 @@ pub fn ThreadPage() -> impl IntoView {
                         "Topic Unavailable",
                         timeout_detail(
                             zone_is_gated(&category_slug(), &load_zones()),
-                            sign_in.try_get()?.notice(auth.state().try_get()?.is_nip07),
+                            sign_in.try_get()?.page_reason(auth.state().try_get()?.is_nip07),
                             "This topic did not finish loading. Check your connection and try again.",
                         ),
                     ),

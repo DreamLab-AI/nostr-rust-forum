@@ -62,7 +62,8 @@ use crate::topics::{
 };
 use crate::utils::capitalize;
 use crate::utils::lookup::{
-    deadline_for, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated, Lookup,
+    deadline_after_sign_in, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated,
+    Lookup,
 };
 use crate::utils::section_url::{canonical_section_path, find_by_section_slug};
 use crate::utils::zone_theme::zone_accent_style_cfg;
@@ -462,7 +463,12 @@ pub fn SectionPage() -> impl IntoView {
     // from cache) and so let "Section Not Found" and "No topics yet" show
     // before a cold deep link had synced.
     // Re-armed per section: the route component is reused across sections.
-    let deadline = deadline_for(move || (category_slug(), section_slug()));
+    // In a members-only zone the deadline starts again once signed in.
+    let deadline = deadline_after_sign_in(
+        move || (category_slug(), section_slug()),
+        move || zone_is_gated(&category_slug(), &load_zones()),
+        expect_context::<RelayConnection>().sign_in(),
+    );
     let section_lookup = Memo::new(move |_| {
         let gated = zone_is_gated(&category_slug(), &load_zones());
         Lookup::decide(
@@ -583,7 +589,7 @@ pub fn SectionPage() -> impl IntoView {
                     heading,
                     detail: timeout_detail(
                         zone_is_gated(&category_slug(), &load_zones()),
-                        sign_in.get().notice(auth.get().is_nip07),
+                        sign_in.get().page_reason(auth.get().is_nip07),
                         detail,
                     ),
                 }

@@ -438,6 +438,20 @@ impl ZoneKeyStore {
         v
     }
 
+    /// An empty store.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new(crate::stores::channels::ChannelStore::for_tests())
+    }
+
+    /// Hold `key`, as a grant that has just been opened does.
+    #[cfg(test)]
+    pub(crate) fn hold_for_tests(&self, key: ZoneKey) {
+        self.keys.update(|m| {
+            m.insert(format!("{}:{}", key.zone, key.epoch), key);
+        });
+    }
+
     /// Highest-epoch key held for `zone`, tracked.
     pub fn latest_tracked(&self, zone: &str) -> Option<ZoneKey> {
         self.keys.with(|m| latest_in(m, zone))

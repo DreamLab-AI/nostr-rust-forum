@@ -191,17 +191,19 @@ pub fn App() -> impl IntoView {
                     let async_signer: nostr_bbs_client_core::relay::AuthSignAsyncCallback =
                         std::rc::Rc::new(move |event| {
                             let a = a2;
-                            Box::pin(async move { a.sign_event_async(event).await.ok() })
+                            Box::pin(async move { a.sign_event_async(event).await })
                         });
                     r.set_auth_signer_async(async_signer);
                 } else {
                     let a2 = auth;
                     let sync_signer =
                         std::rc::Rc::new(move |event: nostr_bbs_core::UnsignedEvent| {
-                            a2.sign_event(event).ok()
+                            a2.sign_event(event)
                         });
                     r.set_auth_signer(sync_signer);
                 }
+            } else {
+                r.clear_auth_signer();
             }
             r.connect();
         });

@@ -313,6 +313,22 @@ impl ChannelStore {
         store
     }
 
+    /// An empty store.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::with_state(
+            CachedData::default(),
+            deletion_sync::DeletionSyncState::default(),
+        )
+    }
+
+    /// The relay has answered the broad message subscription; `authed`, as a
+    /// signed-in session.
+    fn note_messages_answered(&self, authed: bool) {
+        self.msg_receipt.update(|r| r.record(authed));
+        self.msg_eose_received.set(true);
+    }
+
     /// A store over a channel cache and deletion state already loaded (from
     /// localStorage, or a test's), with no effect running yet.
     fn with_state(cached: CachedData, deletions: deletion_sync::DeletionSyncState) -> Self {
@@ -994,11 +1010,8 @@ impl ChannelStore {
         });
 
         let store_for_eose = store;
-        let msg_eose_sig = self.msg_eose_received;
-        let msg_receipt = self.msg_receipt;
         let on_msg_eose = Rc::new(move |authed: bool| {
-            msg_receipt.update(|r| r.record(authed));
-            msg_eose_sig.set(true);
+            store_for_eose.note_messages_answered(authed);
             store_for_eose.save_cache();
         });
 
@@ -2828,6 +2841,19 @@ mod channel_list_tests {
             list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             ["b"]
         );
+    }
+
+    #[test]
+    fn an_anonymous_answer_says_nothing_about_a_members_only_section() {
+        Owner::new().with(|| {
+            let store = ChannelStore::for_tests();
+            store.note_messages_answered(false);
+            let answered = store.msg_receipt.get_untracked();
+            assert!(answered.settles(false), "a public section is answered");
+            assert!(!answered.settles(true));
+            store.note_messages_answered(true);
+            assert!(store.msg_receipt.get_untracked().settles(true));
+        });
     }
 
     #[test]

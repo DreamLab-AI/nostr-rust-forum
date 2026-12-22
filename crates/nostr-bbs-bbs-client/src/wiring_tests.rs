@@ -1,0 +1,60 @@
+//! Checks on view wiring that no unit test can reach: the views cannot be
+//! rendered natively (no DOM), so these read the source, whitespace aside, and
+//! fail when a view stops using the tested rule behind it.
+
+/// `src` above its tests, comment lines dropped, whitespace collapsed.
+fn code(src: &str) -> String {
+    let end = src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len());
+    src[..end]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The part of `src` between the first `from` and the next `to`.
+fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+    let rest = src
+        .split_once(from)
+        .unwrap_or_else(|| panic!("no {from}"))
+        .1;
+    rest.split_once(to).unwrap_or_else(|| panic!("no {to}")).0
+}
+
+#[test]
+fn every_screen_has_the_sign_in_notice_above_its_content() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("<TuiShell> <SignInNotice /> {move || match screen.get()"));
+}
+
+#[test]
+fn the_notice_shows_its_line_and_its_button_asks_again() {
+    let view = code(include_str!("components.rs"));
+    let view = between(&view, "fn SignInNotice()", "</Show>");
+    assert!(view.contains("<div node_ref=sign_in.root tabindex=\"-1\""));
+    assert!(view.contains("<Show when=move || sign_in.shown.with(Option::is_some)>"));
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| sign_in.ask_again()"));
+    assert!(button.contains("on:focus=move |_| sign_in.focus_taken()"));
+    assert!(!button.contains(" disabled="), "it would drop the focus");
+}
+
+#[test]
+fn try_again_on_a_board_asks_the_relay_and_starts_the_wait_again() {
+    let board = code(include_str!("views/thread.rs"));
+    let retry = between(&board, "let try_again = move || {", "};");
+    assert!(retry.contains("relay_retry.with_value(RelayConnection::retry_page);"));
+    assert!(retry.contains("attempt.update(|n| *n += 1);"));
+    assert!(board.contains("on:click=move |_| try_again()"));
+    assert!(board.contains("let Some(card) = card.try_get() else"));
+}
+
+#[test]
+fn the_palette_asks_for_the_index_and_offers_to_try_again() {
+    let search = code(include_str!("views/search.rs"));
+    assert!(search.contains("if self.takes_up_loading() { self.load_index(); }"));
+    assert!(search.contains("let retry = move |_| { run.load_index();"));
+    assert!(search.contains("state.can_retry().then(|| view! { <button"));
+    assert!(search.contains("on:click=retry"));
+}

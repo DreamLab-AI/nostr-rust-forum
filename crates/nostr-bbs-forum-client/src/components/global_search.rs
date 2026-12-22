@@ -16,7 +16,7 @@
 
 use crate::components::copy_key::KeyGlyph;
 use crate::relay::{Filter, RelayConnection};
-use crate::utils::sealed_search::{preparing_notice, readiness, IndexState};
+use crate::utils::sealed_search::{preparing_notice, readiness, IndexState, Readiness};
 use gloo::events::EventListener;
 use gloo::storage::{LocalStorage, Storage};
 use leptos::prelude::*;
@@ -248,10 +248,31 @@ fn rerun_on_ready(prev: IndexState, next: IndexState, open: bool, query: &str, t
         && !query.trim().is_empty()
 }
 
-/// Whether to say "No results found": not while searching, and not while
-/// encrypted zones are still to come (the notice says so instead).
-fn shows_no_results(loading: bool, empty: bool, query: &str, sealed_pending: bool) -> bool {
-    !loading && empty && !query.trim().is_empty() && !sealed_pending
+/// Whether to say "No results found": not while searching, not while
+/// encrypted zones are still to come, and not when a search or an index
+/// failed (the notices say so instead).
+fn shows_no_results(
+    loading: bool,
+    empty: bool,
+    query: &str,
+    sealed_pending: bool,
+    failed: bool,
+) -> bool {
+    !loading && empty && !query.trim().is_empty() && !sealed_pending && !failed
+}
+
+/// The line that some or all encrypted zones could not be searched, once a
+/// message search has asked for them and the load has ended.
+fn failure_line(
+    sealed: IndexState,
+    searched: bool,
+    tab: &Tab,
+    readiness: &Readiness,
+    extension: bool,
+) -> Option<String> {
+    (sealed != IndexState::Loading && searched && searches_messages(tab))
+        .then(|| readiness.failure(extension))
+        .flatten()
 }
 
 /// At most this many rows per local source (sections, topics, members).
@@ -465,6 +486,8 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     let sealed_in_flight = StoredValue::new(false);
     // Whether messages were searched since the panel opened.
     let searched = RwSignal::new(false);
+    // Counts the times the member asked to load a failed index again.
+    let retries = RwSignal::new(0u32);
     let extension = Memo::new(move |_| auth.get().is_nip07);
     let navigate = StoredValue::new(use_navigate());
 
@@ -694,6 +717,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
     let wants_index =
         Memo::new(move |_| loads_index(is_open.get(), extension.get(), searched.get()));
     Effect::new(move |_| {
+        retries.track();
         if !wants_index.get() {
             return;
         }
@@ -704,7 +728,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         let zones = crate::utils::sealed_search::sealed_zones();
         let searchable = !zones.is_empty() && !crate::utils::sealed_search::publishers().is_empty();
         let keys_ready = store.ready_for(auth.pubkey().get().as_deref());
-        let holds_key = keys_ready && zones.iter().any(|z| !store.all_for_zone(z).is_empty());
+        let holds_key = keys_ready && zones.iter().any(|z| store.latest_tracked(z).is_some());
         let ready_now = crate::utils::sealed_search::ready();
         sealed.set(crate::utils::sealed_search::state_on_open(
             searchable, keys_ready, holds_key, ready_now,
@@ -714,13 +738,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
         }
         sealed_in_flight.set_value(true);
         wasm_bindgen_futures::spawn_local(async move {
-            for zone in zones {
-                if let Err(e) =
-                    crate::utils::sealed_search::ensure_zone(&zone, &store, &*signer).await
-                {
-                    web_sys::console::warn_1(&format!("[sealed-search] {zone}: {e}").into());
-                }
-            }
+            crate::utils::sealed_search::load_all(&store, &*signer).await;
             let _ = sealed_in_flight.try_set_value(false);
             let next = if crate::utils::sealed_search::ready() {
                 IndexState::Ready
@@ -743,6 +761,23 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
             }
         });
     });
+
+    let failure = Memo::new(move |_| {
+        failure_line(
+            sealed.get(),
+            searched.get(),
+            &tab.get(),
+            &readiness(),
+            extension.get(),
+        )
+    });
+    let retry_index = move |_| {
+        retries.update(|n| *n += 1);
+        // The button goes while the index loads: back to the search box.
+        if let Some(el) = input_ref.get_untracked() {
+            let _ = el.focus();
+        }
+    };
 
     // Results open in the app (router), as notification rows do, never by a
     // full document load; Enter takes the same path as a click.
@@ -839,14 +874,14 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                                 {move || preparing_notice(extension.get())}
                             </div>
                         </Show>
-                        {move || {
-                            (sealed.get() == IndexState::Idle && searched.get() && searches_messages(&tab.get()))
-                                .then(|| readiness().failure())
-                                .flatten()
-                                .map(|why| view! {
-                                    <div class="mx-1 mt-2 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-xs text-red-300" role="alert">{why}</div>
-                                })
-                        }}
+                        {move || failure.get().map(|why| view! {
+                            <div class="mx-1 mt-2 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-xs text-red-300" role="alert">
+                                {why}
+                                {readiness().can_retry().then(|| view! {
+                                    <button type="button" class="ml-2 underline hover:text-white" on:click=retry_index>"Try again"</button>
+                                })}
+                            </div>
+                        })}
                         <Show when=move || loading.get()>
                             <div class="flex items-center justify-center py-8"><div class="animate-spin w-6 h-6 border-2 border-amber-400 border-t-transparent rounded-full"></div></div>
                         </Show>
@@ -875,7 +910,7 @@ pub(crate) fn GlobalSearch() -> impl IntoView {
                                 </div> }
                             }).collect_view() }}</div>
                         </Show>
-                        <Show when=move || shows_no_results(loading.get(), results.get().is_empty(), &query.get(), sealed_notice(sealed.get(), &tab.get(), &query.get()))>
+                        <Show when=move || shows_no_results(loading.get(), results.get().is_empty(), &query.get(), sealed_notice(sealed.get(), &tab.get(), &query.get()), failure.with(Option::is_some) || search_error.with(Option::is_some))>
                             <p class="text-center text-gray-500 text-sm py-8">{move || format!("No results found for '{}'", query.get())}</p>
                         </Show>
                         <Show when=move || !loading.get() && query.get().trim().is_empty()>
@@ -1121,6 +1156,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_index_says_so_and_not_that_nothing_was_found() {
+        use crate::utils::sealed_search::Unavailable;
+        let failed = Readiness::Unavailable(Unavailable::Failed("HTTP 500".into()));
+        let part = Readiness::Partial("HTTP 500".into());
+        let (idle, ready, loading) = (IndexState::Idle, IndexState::Ready, IndexState::Loading);
+        let line = |sealed, searched, tab: &Tab, r| failure_line(sealed, searched, tab, r, true);
+        let all = line(idle, true, &Tab::All, &failed).unwrap();
+        assert!(all.starts_with("Encrypted zones could not"), "{all}");
+        let some = line(ready, true, &Tab::Messages, &part).unwrap();
+        assert!(some.starts_with("Some encrypted zones"), "{some}");
+        assert_eq!(line(loading, true, &Tab::All, &failed), None, "trying");
+        assert_eq!(line(idle, false, &Tab::All, &failed), None, "no search yet");
+        assert_eq!(line(idle, true, &Tab::Users, &failed), None);
+        assert_eq!(line(ready, true, &Tab::All, &Readiness::Ready), None);
+        assert!(!shows_no_results(false, true, "x", false, true));
+    }
+
+    #[test]
     fn the_query_reruns_once_the_index_becomes_ready() {
         let (l, r, i) = (IndexState::Loading, IndexState::Ready, IndexState::Idle);
         assert!(rerun_on_ready(l, r, true, "Glastonbury", &Tab::All));
@@ -1143,14 +1196,17 @@ mod tests {
 
     #[test]
     fn no_results_waits_for_encrypted_zones() {
-        assert!(shows_no_results(false, true, "x", false));
+        assert!(shows_no_results(false, true, "x", false, false));
         assert!(
-            !shows_no_results(false, true, "x", true),
+            !shows_no_results(false, true, "x", true, false),
             "notice says more"
         );
-        assert!(!shows_no_results(true, true, "x", false), "still searching");
-        assert!(!shows_no_results(false, false, "x", false));
-        assert!(!shows_no_results(false, true, " ", false));
+        assert!(
+            !shows_no_results(true, true, "x", false, false),
+            "still searching"
+        );
+        assert!(!shows_no_results(false, false, "x", false, false));
+        assert!(!shows_no_results(false, true, " ", false, false));
     }
 
     // Pure tests only: the overlay itself is Leptos/wasm, but the wire contract

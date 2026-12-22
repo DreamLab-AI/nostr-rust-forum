@@ -67,6 +67,8 @@ use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroize;
 
 use crate::relay::{Filter, RelayConnection};
+use crate::utils::host::within;
+use crate::utils::restricted_media::SealedFetchError;
 use crate::zone_crypto::store::ZoneKeyStore;
 use crate::zone_crypto::{parse_zk, read_outcome, ReadOutcome, ZoneKey};
 
@@ -74,7 +76,7 @@ pub mod cache;
 pub mod state;
 
 use state::{aggregate, ZoneLoad};
-pub use state::{preparing_notice, Readiness, Unavailable};
+pub use state::{preparing_notice, Failure, Readiness, Unavailable};
 
 /// IndexedDB database for sealed objects and the model (deleted by [`wipe`]).
 const DB_NAME: &str = "nostr-bbs-sealed-search";
@@ -227,6 +229,9 @@ const PARALLEL_SHARDS: usize = 2;
 const RECHECK_MS: f64 = 5.0 * 60.0 * 1000.0;
 /// [`autoload`] waits this long (ms) after sign-in, so the page paints first.
 const AUTOLOAD_DELAY_MS: i32 = 1_500;
+/// How long this browser's own parts (the worker, IndexedDB) may take to
+/// start before the load is reported as failed (ms).
+const START_LIMIT_MS: i32 = 20_000;
 /// localStorage: fingerprint of the scope the object cache belongs to.
 const SCOPE_KEY: &str = "nbss:scope";
 
@@ -527,7 +532,7 @@ async fn cached_object(
     o: &ObjectRef,
     signer: &dyn nostr_bbs_core::signer::Signer,
     gen: u64,
-) -> Result<web_sys::Blob, String> {
+) -> Result<web_sys::Blob, Failure> {
     let key = cache::object_key(o);
     if let Some(b) = idb_get(db, &key).await? {
         return Ok(b);
@@ -535,13 +540,13 @@ async fn cached_object(
     let t = now_ms();
     let blob = crate::utils::restricted_media::fetch_restricted_object(url, signer)
         .await
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| failure_of(e).unwrap_or_else(|| "a listed object is missing".into()))?;
     let ab: js_sys::ArrayBuffer = JsFuture::from(blob.array_buffer())
         .await
         .map_err(js_err)?
         .unchecked_into();
     if ab.byte_length() as u64 != o.size || sha256_hex(&ab).await? != o.sha256.to_lowercase() {
-        return Err(format!("object {} does not match the manifest", o.name));
+        return Err(format!("object {} does not match the manifest", o.name).into());
     }
     // Nothing is written for a session that ended meanwhile.
     alive(gen, None)?;
@@ -612,7 +617,13 @@ async fn service() -> Result<Rc<Service>, String> {
         });
         worker.set_onmessage(Some(once.unchecked_ref()));
     });
-    JsFuture::from(booted).await.map_err(js_err)?;
+    if within(START_LIMIT_MS, JsFuture::from(booted))
+        .await
+        .is_none()
+    {
+        worker.terminate();
+        return Err("the search worker did not start".into());
+    }
     // Another caller may have started one meanwhile: use the first.
     if let Some(s) = SVC.with(|s| s.borrow().clone()) {
         worker.terminate();
@@ -760,12 +771,12 @@ async fn first_loadable<T, F, Fut>(
     candidates: Vec<Manifest>,
     mut load: F,
     stop: impl Fn() -> bool,
-) -> Result<T, String>
+) -> Result<T, Failure>
 where
     F: FnMut(Manifest) -> Fut,
-    Fut: std::future::Future<Output = Result<T, String>>,
+    Fut: std::future::Future<Output = Result<T, Failure>>,
 {
-    let mut last = Err("no manifest to load".to_string());
+    let mut last = Err(Failure::from("no manifest to load"));
     for (i, m) in candidates.into_iter().enumerate() {
         if i > 0 && stop() {
             break;
@@ -804,22 +815,60 @@ fn drop_excluded(want: &mut HashMap<String, HitSource>, kept: &HashMap<String, C
     });
 }
 
+/// What a sealed object that could not be read means for its zone's load:
+/// `None` when the pod answered that there is no such object. A request the
+/// pod did not accept (401, say because it was approved too late) or refused
+/// (403) says nothing about whether the object exists, so it is a failure.
+fn failure_of(e: SealedFetchError) -> Option<Failure> {
+    match e {
+        SealedFetchError::Missing => None,
+        SealedFetchError::SignerSilent => Some(Failure::SignerSilent),
+        SealedFetchError::Unsigned(why) => Some(Failure::Unsigned(why)),
+        SealedFetchError::Expired => Some(Failure::Expired),
+        SealedFetchError::Refused => Some(Failure::Refused),
+        SealedFetchError::Failed(why) => Some(Failure::Other(why)),
+    }
+}
+
 /// A manifest event from one publisher: `Ok(None)` when it answered that it
-/// has none for this member (404, or refused), `Err` when it did not answer.
+/// has none, `Err` when it could not be asked or did not say.
 async fn fetch_manifest(
     url: &str,
     signer: &dyn nostr_bbs_core::signer::Signer,
-) -> Result<Option<NostrEvent>, String> {
-    use crate::utils::restricted_media::RestrictedFetchError;
+) -> Result<Option<NostrEvent>, Failure> {
     match crate::utils::restricted_media::fetch_restricted_object(url, signer).await {
         Ok(blob) => {
             let ab = JsFuture::from(blob.array_buffer()).await.map_err(js_err)?;
             Ok(serde_json::from_slice::<NostrEvent>(&Uint8Array::new(&ab).to_vec()).ok())
         }
-        Err(RestrictedFetchError::Locked) => Ok(None),
-        Err(RestrictedFetchError::Failed(m)) if m == "HTTP 404" => Ok(None),
-        Err(RestrictedFetchError::Failed(m)) => Err(m),
+        Err(e) => match failure_of(e) {
+            Some(why) => Err(why),
+            None => Ok(None),
+        },
     }
+}
+
+/// The publishers' answers `(publisher, answer)` parted into the manifests
+/// they sent and the failure to report if none of those loads.
+#[allow(clippy::type_complexity)]
+fn part_answers(
+    answers: Vec<(String, Result<Option<NostrEvent>, Failure>)>,
+) -> (Vec<(String, NostrEvent)>, Option<Failure>) {
+    let mut events = Vec::new();
+    let mut failure: Option<Failure> = None;
+    for (p, answer) in answers {
+        match answer {
+            Ok(Some(ev)) => events.push((p, ev)),
+            Ok(None) => {}
+            Err(e) => {
+                failure = Some(match failure {
+                    Some(f) => f.or_worse(e),
+                    None => e,
+                });
+            }
+        }
+    }
+    (events, failure)
 }
 
 /// Make `zone`'s newest verified index searchable in the worker. Returns the
@@ -851,7 +900,9 @@ pub async fn ensure_zone(
     let mut resolve: Option<js_sys::Function> = None;
     let p = Promise::new(&mut |res, _| resolve = Some(res));
     INFLIGHT.with(|m| m.borrow_mut().insert(zone.to_string(), (gen, p)));
-    let r = load_zone(zone, store, signer, gen).await;
+    let r = load_zone(zone, store, signer, gen)
+        .await
+        .map_err(|e| e.to_string());
     INFLIGHT.with(|m| {
         let mut m = m.borrow_mut();
         if m.get(zone).is_some_and(|(g, _)| *g == gen) {
@@ -873,7 +924,7 @@ async fn load_zone(
     store: &ZoneKeyStore,
     signer: &dyn nostr_bbs_core::signer::Signer,
     gen: u64,
-) -> Result<usize, String> {
+) -> Result<usize, Failure> {
     let t0 = now_ms();
     // No usable key for the zone: nothing to load, and nothing to report
     // (a search UI asks for every sealed zone).
@@ -885,6 +936,10 @@ async fn load_zone(
     let fresh = CHECKED.with(|c| c.borrow().get(zone).is_some_and(|t| t0 - t < RECHECK_MS));
     if fresh && prior == Some(ZoneLoad::NoIndex) {
         return Ok(0);
+    }
+    if fresh && prior == Some(ZoneLoad::Failed(Failure::Refused)) {
+        // The answer would be the same, at the price of more signatures.
+        return Err(Failure::Refused);
     }
     if fresh && was_ready {
         if let Some(svc) = SVC.with(|s| s.borrow().clone()) {
@@ -909,21 +964,11 @@ async fn load_zone(
     // Every publisher at once; the newest verified manifest wins.
     let answers = futures_util::future::join_all(pubs.iter().map(|p| async move {
         let url = format!("{pod}/pods/{p}/media/zones/{zone}/search/m.json");
-        (p, fetch_manifest(&url, signer).await)
+        (p.clone(), fetch_manifest(&url, signer).await)
     }))
     .await;
     alive(gen, None)?;
-    let mut unreachable: Option<String> = None;
-    let mut events: Vec<(String, NostrEvent)> = Vec::new();
-    for (p, answer) in answers {
-        match answer {
-            Ok(Some(ev)) => events.push((p.clone(), ev)),
-            Ok(None) => {}
-            Err(e) => {
-                unreachable.get_or_insert(format!("publisher {}: {e}", &p[..8.min(p.len())]));
-            }
-        }
-    }
+    let (events, failure) = part_answers(answers);
     let held_keys: Vec<ZoneKey> = store
         .all_for_zone(zone)
         .into_iter()
@@ -947,19 +992,21 @@ async fn load_zone(
                     .unwrap_or(0)
             }));
         }
-        return match unreachable {
+        if failure.as_ref().is_none_or(|f| !f.can_retry()) {
+            CHECKED.with(|c| c.borrow_mut().insert(zone.to_string(), now_ms()));
+        }
+        return match failure {
             Some(e) => {
                 set_zone(gen, zone, ZoneLoad::Failed(e.clone()));
                 Err(e)
             }
             None => {
-                CHECKED.with(|c| c.borrow_mut().insert(zone.to_string(), now_ms()));
                 set_zone(gen, zone, ZoneLoad::NoIndex);
                 Ok(0)
             }
         };
     }
-    first_loadable(
+    let r = first_loadable(
         candidates,
         |manifest| async move {
             let version = manifest.content.index_version;
@@ -973,7 +1020,12 @@ async fn load_zone(
         },
         || generation() != gen,
     )
-    .await
+    .await;
+    // However it failed, the zone must not be left reading as on its way.
+    if let (Err(e), false) = (&r, was_ready) {
+        set_zone(gen, zone, ZoneLoad::Failed(e.clone()));
+    }
+    r
 }
 
 /// Load one verified manifest's shards into the worker (see [`load_zone`]).
@@ -987,7 +1039,7 @@ async fn load_candidate(
     pod: &str,
     t0: f64,
     manifest: Manifest,
-) -> Result<usize, String> {
+) -> Result<usize, Failure> {
     let svc = service().await?;
     alive(gen, Some(&svc))?;
     let version = manifest.content.index_version;
@@ -1037,7 +1089,9 @@ async fn load_candidate(
         return Ok(0);
     }
 
-    let db = open_db().await?;
+    let db = within(START_LIMIT_MS, open_db())
+        .await
+        .ok_or("IndexedDB did not open")??;
     alive(gen, Some(&svc))?;
     let result = load_shards(
         &svc, &db, zone, &manifest, pod, &okms, signer, gen, was_ready,
@@ -1047,15 +1101,7 @@ async fn load_candidate(
     for (_, _, okm) in okms.iter_mut() {
         okm.zeroize();
     }
-    let rows = match result {
-        Ok(rows) => rows,
-        Err(e) => {
-            if !was_ready && generation() == gen {
-                set_zone(gen, zone, ZoneLoad::Failed(e.clone()));
-            }
-            return Err(e);
-        }
-    };
+    let rows = result?;
     alive(gen, Some(&svc))?;
     store_hw(zone, &manifest.high_water());
     svc.loaded.borrow_mut().insert(zone.to_string(), version);
@@ -1086,7 +1132,7 @@ async fn load_shards(
     signer: &dyn nostr_bbs_core::signer::Signer,
     gen: u64,
     was_ready: bool,
-) -> Result<usize, String> {
+) -> Result<usize, Failure> {
     let content = &manifest.content;
     ensure_scope(db, signer.public_key()).await?;
     let content_json = serde_json::to_string(content).map_err(|e| e.to_string())?;
@@ -1175,12 +1221,10 @@ async fn load_shards(
                 get(&r, "read_ms").as_f64().unwrap_or(0.0),
                 get(&r, "open_ms").as_f64().unwrap_or(0.0),
             ));
-            Ok::<(), String>(())
+            Ok::<(), Failure>(())
         }
     });
-    let shards = futures_util::stream::iter(units)
-        .buffer_unordered(PARALLEL_SHARDS)
-        .collect::<Vec<_>>();
+    let shards = first_failure(futures_util::stream::iter(units).buffer_unordered(PARALLEL_SHARDS));
     // Nothing answers before the model is in, so on a device without it the
     // model is fetched first, with the whole link to itself; the shards then
     // follow. With the model cached, both run at once.
@@ -1188,19 +1232,55 @@ async fn load_shards(
         || idb_get(db, &cache::static_key(&content.model_sha256))
             .await?
             .is_some();
-    let results = if model_cached {
-        let (model, results) =
+    let failed = if model_cached {
+        let (model, failed) =
             futures_util::future::join(ensure_model(svc, db, content, gen), shards).await;
         model?;
-        results
+        failed
     } else {
         ensure_model(svc, db, content, gen).await?;
         shards.await
     };
-    if let Some(e) = results.into_iter().find_map(Result::err) {
-        return Err(e);
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(rows.get()),
     }
-    Ok(rows.get())
+}
+
+/// Run `shards` to the end and return the first failure. The others still
+/// load, except once the signer has stopped answering: each would then wait
+/// out its own limit in turn.
+async fn first_failure(
+    shards: impl futures_util::Stream<Item = Result<(), Failure>>,
+) -> Option<Failure> {
+    let mut shards = std::pin::pin!(shards);
+    let mut first = None;
+    while let Some(shard) = shards.next().await {
+        if let Err(e) = shard {
+            let silent = e == Failure::SignerSilent;
+            first.get_or_insert(e);
+            if silent {
+                break;
+            }
+        }
+    }
+    first
+}
+
+/// Start `load` for every zone together and wait for them all: each may wait
+/// for the signer, and one after another those waits would add up.
+async fn all_at_once<'a, Fut: std::future::Future<Output = ()>>(
+    zones: &'a [String],
+    load: impl Fn(&'a str) -> Fut,
+) {
+    futures_util::future::join_all(zones.iter().map(|z| load(z))).await;
+}
+
+/// How many of `zones` a key is held for, tracked: a key that arrives later
+/// is noticed.
+fn zones_held(store: &ZoneKeyStore, zones: &[String]) -> usize {
+    let held = |z: &&String| store.latest_tracked(z).is_some();
+    zones.iter().filter(held).count()
 }
 
 /// Load every sealed zone this member holds a key for, then prune cached
@@ -1213,11 +1293,11 @@ pub async fn load_all(store: &ZoneKeyStore, signer: &dyn nostr_bbs_core::signer:
         .filter(|z| store.all_for_zone(z).iter().any(|k| !k.pending_delivery))
         .collect();
     debug(&format!("loading {} sealed zone(s)", zones.len()));
-    futures_util::future::join_all(zones.iter().map(|z| async move {
+    all_at_once(&zones, |z| async move {
         if let Err(e) = ensure_zone(z, store, signer).await {
             web_sys::console::warn_1(&format!("[sealed-search] {z}: {e}").into());
         }
-    }))
+    })
     .await;
     if generation() != gen {
         return;
@@ -1287,15 +1367,20 @@ pub fn autoload() {
         let configured = !zones.is_empty() && !publishers().is_empty();
         let keys_ready = store.ready_for(pubkey.as_deref());
         let held = if keys_ready {
-            zones
-                .iter()
-                .filter(|z| store.latest_tracked(z).is_some())
-                .count()
+            zones_held(&store, &zones)
         } else {
             0
         };
-        let signed_in = authed && pubkey.is_some();
-        if let Some(r) = state::before_load(configured, signed_in, keys_ready, held > 0) {
+        let step = state::load_step(state::AtSignIn {
+            configured,
+            signed_in: authed && pubkey.is_some(),
+            keys_ready,
+            holds_key: held > 0,
+            extension: auth.state.with_untracked(|s| s.is_nip07),
+            save_data: save_data(),
+            searched: ZONES.with(|m| !m.borrow().is_empty()),
+        });
+        if let state::LoadStep::CannotLoad(r) = step {
             if ZONES.with(|m| m.borrow().is_empty()) {
                 publish(r);
             }
@@ -1309,9 +1394,7 @@ pub fn autoload() {
             return;
         };
         AUTOLOADED.with(|a| *a.borrow_mut() = Some(sig));
-        let extension = auth.state.with_untracked(|s| s.is_nip07);
-        let searched = ZONES.with(|m| !m.borrow().is_empty());
-        if state::waits_for_first_search(extension, save_data(), searched) {
+        if step == state::LoadStep::WaitForSearch {
             debug("the index loads at the first search");
             publish(Readiness::Idle);
             return;
@@ -1872,7 +1955,7 @@ mod tests {
                 let v = m.content.index_version;
                 async move {
                     if v == 5 {
-                        Err("object does not match the manifest".to_string())
+                        Err(Failure::from("object does not match the manifest"))
                     } else {
                         Ok(v)
                     }
@@ -1885,10 +1968,117 @@ mod tests {
         // A session that ended stops trying.
         let got = poll_ready(first_loadable(
             vec![c(5), c(1)],
-            |_| async { Err::<u64, _>("failed".to_string()) },
+            |_| async { Err::<u64, _>(Failure::from("failed")) },
             || true,
         ));
         assert!(got.is_err());
+    }
+
+    #[test]
+    fn an_index_read_too_late_or_refused_is_a_failure_not_a_missing_index() {
+        use crate::utils::restricted_media::classify_sealed_status;
+        let answer = |status| match classify_sealed_status(status).map_err(failure_of) {
+            Err(Some(why)) => Err(why),
+            _ => Ok(None),
+        };
+        let judge = |a, b| part_answers(vec![("p1".into(), answer(a)), ("p2".into(), answer(b))]);
+        for (a, b, want) in [
+            (404, 404, None),
+            (401, 401, Some(Failure::Expired)),
+            (404, 401, Some(Failure::Expired)),
+            (403, 404, Some(Failure::Refused)),
+            (403, 401, Some(Failure::Expired)),
+        ] {
+            let (events, failure) = judge(a, b);
+            assert!(events.is_empty());
+            assert_eq!(failure, want, "{a} {b}");
+        }
+        // One publisher's index is enough, whatever became of the other.
+        let index = signed_manifest(ALICE, &manifest_content(1, 1, vec![]));
+        let (events, _) = part_answers(vec![
+            ("p1".into(), Err(Failure::Expired)),
+            ("p2".into(), Ok(Some(index))),
+        ]);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn every_zone_is_asked_for_before_any_has_answered() {
+        use crate::utils::host::{spawn_local, virtual_time as clock, within};
+        let zones: Vec<String> = ["z1", "z2", "z3", "z4"].map(String::from).into();
+        let log: Rc<RefCell<Vec<String>>> = Rc::default();
+        let l = log.clone();
+        spawn_local(async move {
+            all_at_once(&zones, |z| {
+                let l = l.clone();
+                async move {
+                    l.borrow_mut().push(format!("ask {z}"));
+                    let _ = within(6_000, std::future::pending::<()>()).await;
+                    l.borrow_mut().push(format!("end {z}"));
+                }
+            })
+            .await;
+            l.borrow_mut().push("settled".into());
+        });
+        clock::settle();
+        assert_eq!(*log.borrow(), ["ask z1", "ask z2", "ask z3", "ask z4"]);
+        clock::advance(6_000);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("settled"));
+    }
+
+    #[test]
+    fn a_signer_that_stops_answering_ends_the_load_and_other_faults_do_not() {
+        let run = |shards: Vec<Result<(), Failure>>| {
+            let started = Rc::new(Cell::new(0));
+            let s = started.clone();
+            let stream = futures_util::stream::iter(shards).map(move |r| {
+                s.set(s.get() + 1);
+                r
+            });
+            (poll_ready(first_failure(stream)), started.get())
+        };
+        let bad = || Err(Failure::from("HTTP 500"));
+        assert_eq!(run(vec![Ok(()), Ok(())]), (None, 2));
+        assert_eq!(
+            run(vec![bad(), Ok(()), Ok(())]),
+            (Some("HTTP 500".into()), 3)
+        );
+        let silent = Err(Failure::SignerSilent);
+        assert_eq!(
+            run(vec![Ok(()), silent, Ok(()), Ok(())]),
+            (Some(Failure::SignerSilent), 2)
+        );
+    }
+
+    /// [`autoload`] reads the browser's storage and starts a worker, so this
+    /// reads its source: it does what [`state::load_step`] says.
+    #[test]
+    fn the_sign_in_loader_follows_the_step() {
+        let src = include_str!("sealed_search.rs");
+        let body = src.split("pub fn autoload() {").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        let words: Vec<&str> = body.split_whitespace().collect();
+        let body = words.join(" ");
+        assert!(body.contains("zones_held(&store, &zones)"));
+        let waits = body
+            .find("if step == state::LoadStep::WaitForSearch {")
+            .unwrap();
+        let loads = body.find("load_all(&store").unwrap();
+        assert!(waits < loads);
+        assert!(body[waits..loads].contains("publish(Readiness::Idle); return; }"));
+    }
+
+    #[test]
+    fn a_zone_key_that_arrives_later_is_noticed() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let store = ZoneKeyStore::for_tests();
+            let zones = vec!["zone1".to_string(), "zone2".to_string()];
+            let held = Memo::new(move |_| zones_held(&store, &zones));
+            assert_eq!(held.get_untracked(), 0);
+            store.hold_for_tests(zone_key());
+            assert_eq!(held.get_untracked(), 1);
+        });
     }
 
     #[test]

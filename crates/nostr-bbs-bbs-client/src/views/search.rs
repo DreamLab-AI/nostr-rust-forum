@@ -68,6 +68,14 @@ pub fn SearchOverlay() -> impl IntoView {
         busy: StoredValue::new(false),
         again: StoredValue::new(false),
         asked: StoredValue::new(false),
+        failed: RwSignal::new(false),
+    };
+    let retry = move |_| {
+        run.load_index();
+        // The button goes while the index loads: back to the search box.
+        if let Some(el) = input_ref.get_untracked() {
+            let _ = el.focus();
+        }
     };
     Effect::new(move |_| {
         let open = palette.open.get();
@@ -209,16 +217,28 @@ pub fn SearchOverlay() -> impl IntoView {
                             let mut hits = local_hits.get();
                             hits.extend(sealed_hits.get());
                             let state = readiness.get();
+                            let line = state_line(&state, run.failed.get(), extension.get());
+                            let again = state.can_retry().then(|| view! {
+                                <button
+                                    type="button"
+                                    class="bbs-btn bbs-btn-sm"
+                                    on:click=retry
+                                >"[ Try again ]"</button>
+                            });
                             if hits.is_empty() {
-                                let label = empty_label(&state, searching_sealed.get(), extension.get());
+                                let label = empty_label(line, searching_sealed.get());
                                 return view! {
-                                    <p class="tui-muted" style="padding:1rem;text-align:center" role="status">{label}</p>
+                                    <div style="padding:1rem;text-align:center">
+                                        <p class="tui-muted" role="status">{label}</p>
+                                        {again}
+                                    </div>
                                 }.into_any();
                             }
                             view! {
-                                {state.notice_for(extension.get()).or_else(|| state.failure().map(str::to_string)).map(|n| view! {
+                                {line.map(|n| view! {
                                     <p class="tui-muted" style="padding:0.25rem 0.5rem;font-size:0.8rem" role="status">{n}</p>
                                 })}
+                                {again}
                                 <div class="tui-stack">
                                     {hits.into_iter().map(|h| {
                                         let r = h.route.clone();
@@ -274,9 +294,31 @@ struct SealedRun {
     again: StoredValue<bool>,
     /// This opening of the palette has asked for the index.
     asked: StoredValue<bool>,
+    /// The latest search of the loaded indexes failed.
+    failed: RwSignal<bool>,
 }
 
 impl SealedRun {
+    /// Whether this search must start the index load itself: see
+    /// [`asks_for_index`]. Says so once.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn takes_up_loading(self) -> bool {
+        let asks = asks_for_index(&self.readiness.get_untracked(), self.asked.get_value());
+        if asks {
+            self.asked.set_value(true);
+        }
+        asks
+    }
+
+    /// Load the indexes that are not loaded yet.
+    fn load_index(self) {
+        let store = nostr_bbs_client_core::zone_crypto::store::try_use_zone_key_store();
+        let signer = nostr_bbs_client_core::auth::use_auth().get_signer();
+        if let (Some(store), Some(signer)) = (store, signer) {
+            sealed_search::start(store, signer);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn start(self, _q: String) {}
 
@@ -292,11 +334,8 @@ impl SealedRun {
             return;
         };
         // The first search starts a load that did not start at sign-in.
-        if asks_for_index(&self.readiness.get_untracked(), self.asked.get_value()) {
-            self.asked.set_value(true);
-            if let Some(signer) = nostr_bbs_client_core::auth::use_auth().get_signer() {
-                sealed_search::start(zk, signer);
-            }
+        if self.takes_up_loading() {
+            self.load_index();
         }
         self.busy.set_value(true);
         self.searching.set(true);
@@ -304,11 +343,17 @@ impl SealedRun {
             let mut q = q;
             loop {
                 let generation = self.generation.get_value();
-                let found = match sealed_search::search(&relay, &zk, &q, 12).await {
+                let found = sealed_search::search(&relay, &zk, &q, 12).await;
+                let failed = found.is_err();
+                let found = match found {
                     Ok(hits) => sealed_rows(hits, &szones),
-                    Err(_) => Vec::new(),
+                    Err(e) => {
+                        web_sys::console::warn_1(&format!("[sealed-search] {e}").into());
+                        Vec::new()
+                    }
                 };
                 if self.generation.try_get_value() == Some(generation) {
+                    self.failed.set(failed);
                     self.hits.set(found);
                 }
                 if self.again.try_get_value() == Some(true) {
@@ -331,17 +376,26 @@ impl SealedRun {
 /// load failed and this opening of the palette has not asked again.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn asks_for_index(state: &sealed_search::Readiness, asked: bool) -> bool {
-    *state == sealed_search::Readiness::Idle || (state.failure().is_some() && !asked)
+    *state == sealed_search::Readiness::Idle || (state.can_retry() && !asked)
 }
 
-/// What the palette says when nothing matched: never "no matching" while the
-/// encrypted index is still loading, since its matches may not be in yet.
-fn empty_label(state: &sealed_search::Readiness, searching: bool, extension: bool) -> String {
-    if let Some(n) = state
+/// Why results may be missing, if they may: indexes on their way or failed
+/// (`state`), or a `failed` search of those loaded.
+fn state_line(state: &sealed_search::Readiness, failed: bool, extension: bool) -> Option<String> {
+    let search = || {
+        failed.then(|| "Encrypted zones could not be searched, so results may be missing.".into())
+    };
+    state
         .notice_for(extension)
-        .or_else(|| state.failure().map(str::to_string))
-    {
-        n
+        .or_else(|| state.failure(extension))
+        .or_else(search)
+}
+
+/// What the palette says when nothing matched: never "no matching" while
+/// `line` says that matches may be missing.
+fn empty_label(line: Option<String>, searching: bool) -> String {
+    if let Some(line) = line {
+        line
     } else if searching {
         "Searching sealed zones…".into()
     } else {
@@ -388,12 +442,16 @@ mod tests {
         assert!(asks_for_index(&failed, false));
         assert!(!asks_for_index(&failed, true), "not on every keystroke");
         assert!(!asks_for_index(&Readiness::Ready, false));
-        assert!(empty_label(&failed, false, true).contains("could not be searched"));
+        assert!(
+            empty_label(state_line(&failed, false, true), false).contains("could not be searched")
+        );
         let preparing = Readiness::Loading {
             loaded: 0,
             total: 0,
         };
-        assert!(empty_label(&preparing, true, true).starts_with("Preparing search"));
+        assert!(
+            empty_label(state_line(&preparing, false, true), true).starts_with("Preparing search")
+        );
     }
 
     #[test]
@@ -402,15 +460,18 @@ mod tests {
             loaded: 3,
             total: 8,
         };
-        assert!(empty_label(&loading, false, false).contains("3 of 8"));
-        assert!(empty_label(&loading, true, false).contains("still loading"));
+        assert!(empty_label(state_line(&loading, false, false), false).contains("3 of 8"));
+        assert!(empty_label(state_line(&loading, false, false), true).contains("still loading"));
         let waiting_for_keys = Readiness::Loading {
             loaded: 0,
             total: 0,
         };
-        assert!(empty_label(&waiting_for_keys, false, false).contains("still loading"));
+        assert!(
+            empty_label(state_line(&waiting_for_keys, false, false), false)
+                .contains("still loading")
+        );
         assert_eq!(
-            empty_label(&Readiness::Ready, true, false),
+            empty_label(state_line(&Readiness::Ready, false, false), true),
             "Searching sealed zones…"
         );
         for settled in [
@@ -419,9 +480,46 @@ mod tests {
             Readiness::Unavailable(Unavailable::NoKeys),
         ] {
             assert_eq!(
-                empty_label(&settled, false, false),
+                empty_label(state_line(&settled, false, false), false),
                 "No matching boards, members, or posts."
             );
         }
+    }
+
+    #[test]
+    fn a_failed_search_is_never_no_matching() {
+        for (state, failed) in [
+            (Readiness::Ready, true),
+            (Readiness::Partial("HTTP 500".into()), false),
+        ] {
+            let label = empty_label(state_line(&state, failed, true), false);
+            assert!(label.contains("could not be searched"), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_failed_index_is_taken_up_once_until_the_palette_is_reopened() {
+        Owner::new().with(|| {
+            let state = RwSignal::new(Readiness::Idle);
+            let run = SealedRun {
+                open: RwSignal::new(true),
+                query: RwSignal::new(String::new()),
+                readiness: Memo::new(move |_| state.get()),
+                hits: RwSignal::new(Vec::new()),
+                searching: RwSignal::new(false),
+                generation: StoredValue::new(0),
+                busy: StoredValue::new(false),
+                again: StoredValue::new(false),
+                asked: StoredValue::new(false),
+                failed: RwSignal::new(false),
+            };
+            assert!(run.takes_up_loading(), "the first search");
+            state.set(Readiness::Unavailable(Unavailable::Failed(
+                "refused".into(),
+            )));
+            assert!(!run.takes_up_loading(), "not on every keystroke");
+            run.asked.set_value(false);
+            assert!(run.takes_up_loading(), "reopened");
+        });
     }
 }
