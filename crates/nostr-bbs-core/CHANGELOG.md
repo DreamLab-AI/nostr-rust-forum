@@ -6,7 +6,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
-- The stated minimum Rust version is 1.89, was 1.85: `sha2` needs 1.88, and `solid-pod-rs` (feature `did`) 1.89.
+- The stated minimum Rust version is 1.89, was 1.85, and an older `cargo` refuses the crate. The features `did` and
+  `rate-limit` need 1.89, through `solid-pod-rs`; without them 1.87 is enough for the code, but a crate states one number.
 - New `KanbanBoard::holds` and `fold_board_cards`: a board's cards, from the versions in its own zone. Use them instead of
   filtering by board before `fold_cards`, which is unchanged.
 - **Behaviour change: `check_approved_entry` refuses a move whose title or description is not what the request asked

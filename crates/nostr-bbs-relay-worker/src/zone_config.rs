@@ -328,6 +328,14 @@ impl ZoneConfig {
             let Ok(zone) = serde_json::from_value::<Zone>(v.clone()) else {
                 return Self::default();
             };
+            // An empty id names no zone, and would match an empty zone tag. The
+            // zone is left out; channels it pins fail closed.
+            if zone.id.trim().is_empty() {
+                out.pin_errors
+                    .push("a zone has an empty id; it is left out".to_string());
+                out.quarantine("(empty id)", &v);
+                continue;
+            }
             if let Some(bad) = bad_channels {
                 out.pin_errors.push(format!(
                     "zone {} has `channels` of the wrong type ({bad}); it must be an array of 64-hex ids",
@@ -624,6 +632,22 @@ mod tests {
         assert!(zc.is_encrypted("zone3"));
         assert!(!zc.is_encrypted("zone2"));
         assert!(!zc.is_encrypted("nope"));
+    }
+
+    #[test]
+    fn a_zone_with_an_empty_id_is_left_out() {
+        let pin = "ab".repeat(32);
+        for id in ["", " "] {
+            let zc = ZoneConfig::from_json(&format!(
+                r#"[{{"id":"{id}","required_cohorts":[],"visibility":"public","channels":["{pin}"]}},
+                    {{"id":"zone1","required_cohorts":[],"visibility":"public"}}]"#
+            ));
+            assert_eq!(zc.zone_ids().collect::<Vec<_>>(), ["zone1"]);
+            assert!(!zc.is_public_read(id));
+            assert!(!zc.cohorts_can_write(id, &["members".to_string()]));
+            assert!(zc.pin_blocks_binding(&pin), "its pins fail closed");
+            assert_eq!(zc.pin_errors().len(), 1, "{:?}", zc.pin_errors());
+        }
     }
 
     #[test]

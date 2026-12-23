@@ -29,6 +29,8 @@ pub const REQUESTER_TEXT_LABEL: &str = "Written by the requester, not checked";
 /// What an approver is shown of a kanban request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownMove {
+    /// The board's title.
+    pub board: String,
     /// The card's title, from the board.
     pub title: String,
     /// The card's description, from the board.
@@ -51,6 +53,7 @@ pub fn shown_move(
         format!("{} ({})", column.name, column.id)
     };
     Ok(ShownMove {
+        board: board.title.clone(),
         title: card.title,
         description: card.description,
         target,
@@ -165,7 +168,6 @@ struct Loader {
     queue: Vec<CaseKey>,
     batches: Vec<Batch>,
     changes: Option<String>,
-    changes_refused: bool,
 }
 
 /// The boards and cards that listed requests name.
@@ -178,6 +180,9 @@ pub struct KanbanCases {
     versions: RwSignal<Vec<KanbanCard>>,
     loads: RwSignal<HashMap<CaseKey, Load>>,
     loader: StoredValue<Loader>,
+    /// The relay refused, or closed, the subscription for changes: what is shown
+    /// is no longer kept up to date, until it is asked for again.
+    changes_refused: RwSignal<bool>,
     /// The page's relay, for a button that asks again.
     relay: Option<StoredValue<RelayConnection, LocalStorage>>,
 }
@@ -196,12 +201,14 @@ impl KanbanCases {
             versions: RwSignal::new(Vec::new()),
             loads: RwSignal::new(HashMap::new()),
             loader: StoredValue::new(Loader::default()),
+            changes_refused: RwSignal::new(false),
             relay: None,
         }
     }
 
-    /// A store for the current page: it asks again for what failed once the
-    /// reader is signed in, and closes what it opened when the page goes.
+    /// A store for the current page: each time the reader is signed in, on a new
+    /// connection too, it asks for every card again, and it closes what it opened
+    /// when the page goes.
     pub fn for_page(relay: &RelayConnection) -> Self {
         let relay = StoredValue::new_local(relay.clone());
         let store = Self {
@@ -213,7 +220,7 @@ impl KanbanCases {
                 .try_with_value(|r| r.authenticated())
                 .is_some_and(|s| s.get());
             if signed_in && was == Some(false) {
-                store.try_again();
+                let _ = relay.try_with_value(|r| store.load_again(r, true));
             }
             signed_in
         });
@@ -261,9 +268,6 @@ impl KanbanCases {
         }
         let closed = self.loader.try_update_value(|l| {
             l.queue.retain(|k| keys.contains(k));
-            if !new.is_empty() {
-                l.changes_refused = false;
-            }
             l.queue.extend(new);
             let mut closed: Vec<String> = Vec::new();
             l.batches.retain(|b| {
@@ -281,25 +285,47 @@ impl KanbanCases {
         for sub in closed.unwrap_or_default() {
             relay.unsubscribe(&sub);
         }
+        if keys.is_empty() {
+            self.set_changes_refused(false);
+        }
         self.ask(relay);
     }
 
-    /// Ask again for every board and card that could not be loaded.
+    /// Whether the cards shown have stopped being updated (reactive).
+    pub fn updates_stopped(&self) -> bool {
+        self.changes_refused.get()
+    }
+
+    fn set_changes_refused(&self, refused: bool) {
+        if self.changes_refused.try_get_untracked() == Some(!refused) {
+            self.changes_refused.set(refused);
+        }
+    }
+
+    /// Ask again for every board and card that could not be loaded. If changes
+    /// had stopped, ask for every other one again too: it may have changed since.
     pub fn retry(&self, relay: &RelayConnection) {
+        let stopped = self.changes_refused.try_get_untracked() == Some(true);
+        self.load_again(relay, stopped);
+    }
+
+    /// Ask again for what could not be loaded, and with `all` for the rest too:
+    /// after a break, the relay sends only the newest of the changes missed.
+    fn load_again(&self, relay: &RelayConnection, all: bool) {
         let failed = self.loads.try_update(|held| {
             let mut failed: Vec<CaseKey> = Vec::new();
             for (key, load) in held.iter_mut() {
-                if matches!(load, Load::Failed | Load::InPart) {
+                if matches!(load, Load::Failed | Load::InPart) || (all && *load == Load::Answered) {
                     *load = Load::Waiting;
                     failed.push(key.clone());
                 }
             }
             failed
         });
-        let _ = self.loader.try_update_value(|l| {
-            l.changes_refused = false;
-            l.queue.extend(failed.unwrap_or_default());
-        });
+        let _ = self
+            .loader
+            .try_update_value(|l| l.queue.extend(failed.unwrap_or_default()));
+        self.set_changes_refused(false);
         self.ask(relay);
     }
 
@@ -326,8 +352,9 @@ impl KanbanCases {
     /// missed between it and a batch, then batches from the queue.
     fn ask(&self, relay: &RelayConnection) {
         let wanted = self.loads.try_with_untracked(|l| !l.is_empty()) == Some(true);
-        let open = |l: &Loader| l.changes.is_none() && !l.changes_refused;
-        if wanted && self.loader.try_with_value(open) == Some(true) {
+        let refused = self.changes_refused.try_get_untracked() != Some(false);
+        let none_open = self.loader.try_with_value(|l| l.changes.is_none());
+        if wanted && !refused && none_open == Some(true) {
             let sub = self.ask_for_changes(relay);
             let _ = self.loader.try_update_value(|l| l.changes = Some(sub));
         }
@@ -356,10 +383,8 @@ impl KanbanCases {
             Rc::new(move |event| store.take(&event)),
             Rc::new(|_| {}),
             Rc::new(move |_| {
-                let sub = store.loader.try_update_value(|l| {
-                    l.changes_refused = true;
-                    l.changes.take()
-                });
+                store.set_changes_refused(true);
+                let sub = store.loader.try_update_value(|l| l.changes.take());
                 if let Some(sub) = sub.flatten() {
                     answered_by.unsubscribe(&sub);
                 }
@@ -565,6 +590,7 @@ mod tests {
     fn board() -> KanbanBoard {
         let tags: &[&[&str]] = &[
             &["d", "board1"],
+            &["title", "Family board"],
             &["col", "todo", "To do", "0"],
             &["col", "done", "Done", "1"],
             &["zone", "family"],
@@ -623,6 +649,7 @@ mod tests {
         assert_eq!(
             shown(&asking_for("Real", "text", "done")),
             CaseCard::Shown(ShownMove {
+                board: "Family board".into(),
                 title: "Real".into(),
                 description: "text".into(),
                 target: "Done (done)".into(),
@@ -751,6 +778,7 @@ mod tests {
         let mut other = entry(&[]);
         other.d_tag = "vc-elev-x".into();
         let shown = CaseCard::Shown(ShownMove {
+            board: "B".into(),
             title: "T".into(),
             description: String::new(),
             target: "done".into(),
@@ -777,6 +805,16 @@ mod tests {
         let mut other = entry(&[&["title", "Panel"]]);
         other.d_tag = "vc-elev-x".into();
         assert!(!is_kanban_case(&other));
+        // Any `k` of a card makes it one, not only the first.
+        other.tags.push(vec!["k".into(), "1".into()]);
+        assert!(!is_kanban_case(&other));
+        other.tags.push(vec!["k".into(), "30302".into()]);
+        assert!(is_kanban_case(&other));
+        assert!(!may_sign(
+            &other,
+            &CaseCard::Loading,
+            &DecisionOutcome::Approve
+        ));
     }
 
     #[test]
@@ -815,6 +853,7 @@ mod tests {
         assert_eq!(asked[1].kinds, Some(vec![KIND_KANBAN_CARD]));
         let cards = vec!["card1".to_string(), "card2".to_string()];
         assert_eq!(asked[1].d_tags, Some(cards));
+        assert_eq!(asked[1].limit, Some(1000));
         let long = "x".repeat(MAX_REQUEST_TEXT_CHARS + 1);
         for (board, card) in [("x", "card1"), (BOARD, long.as_str())] {
             assert!(case_key(&entry(&[&["board", board], &["card_d", card]])).is_none());
@@ -980,6 +1019,66 @@ mod tests {
         }
     }
 
+    /// The subscription for changes.
+    fn changes(relay: &RelayConnection) -> Vec<String> {
+        let batches = batches(relay);
+        relay
+            .test_subscriptions()
+            .into_iter()
+            .map(|(sub, _)| sub)
+            .filter(|sub| !batches.iter().any(|(b, _)| b == sub))
+            .collect()
+    }
+
+    /// Without its subscription for changes the page says so, and asking again
+    /// opens it and loads every card anew: any may have changed meanwhile.
+    #[test]
+    fn a_refused_subscription_for_changes_is_said_and_can_be_asked_again() {
+        page(|relay, cases| {
+            let answer = |id: &str, at: u64, title: &str| {
+                let (sub, cards) = batches(relay).pop().unwrap();
+                relay.test_deliver(&sub, board_event());
+                for d in cards {
+                    relay.test_deliver(&sub, card_event(&d, &format!("{id}{d}"), at, title));
+                }
+                relay.test_receipt(&sub, true);
+            };
+            let asked = many(2);
+            cases.want(relay, &asked[..1]);
+            answer("a", 1, "Real");
+            assert!(!cases.updates_stopped());
+            refuse(relay, &changes(relay)[0]);
+            assert!(cases.updates_stopped());
+            assert!(matches!(cases.card(&asked[0]), CaseCard::Shown(_)));
+
+            // A new request is loaded; it does not hide that changes stopped.
+            cases.want(relay, &asked);
+            answer("b", 1, "Real");
+            assert!(matches!(cases.card(&asked[1]), CaseCard::Shown(_)));
+            assert!(changes(relay).is_empty());
+            assert!(cases.updates_stopped());
+
+            cases.retry(relay);
+            assert!(!cases.updates_stopped());
+            assert_eq!(changes(relay).len(), 1);
+            assert_eq!(cases.card(&asked[0]), CaseCard::Loading);
+            answer("c", 2, "Changed");
+            let differs = CaseCard::Refused(CardCheckRefusal::TextDiffers.message());
+            for e in &asked {
+                assert_eq!(cases.card(e), differs);
+            }
+            // While changes arrive, asking again does not load the rest anew.
+            cases.retry(relay);
+            assert!(batches(relay).is_empty());
+
+            // With nothing listed there is nothing to say.
+            refuse(relay, &changes(relay)[0]);
+            assert!(cases.updates_stopped());
+            cases.want(relay, &[]);
+            assert!(!cases.updates_stopped());
+        });
+    }
+
     /// Before the reader is signed in the relay leaves out what they may not
     /// see: that is no answer that a card is missing.
     #[test]
@@ -1017,6 +1116,25 @@ mod tests {
             relay.authenticated().set(true);
             settle();
             assert_eq!(batches(&relay).len(), 1);
+
+            // A break in the connection: everything is asked for once more when
+            // the reader is signed in again, and the changes go on.
+            relay.test_receipt(&batches(&relay)[0].0, true);
+            assert!(batches(&relay).is_empty());
+            let before = changes(&relay);
+            relay.test_socket_closed();
+            relay.authenticated().set(false);
+            settle();
+            relay.test_clear_sent();
+            relay.test_socket_opened();
+            let sent = relay.test_sent().concat();
+            assert!(sent.contains(&before[0]), "asked for again: {sent}");
+            assert!(batches(&relay).is_empty());
+            relay.authenticated().set(true);
+            settle();
+            assert_eq!(batches(&relay).len(), 1);
+            assert_eq!(changes(&relay), before);
+            assert!(!cases.updates_stopped());
         });
         owner.cleanup();
         assert!(relay.test_subscriptions().is_empty());

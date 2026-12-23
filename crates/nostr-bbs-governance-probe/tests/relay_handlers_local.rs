@@ -10,7 +10,11 @@
 mod net;
 
 use net::{now_secs, Http, Identity, Ok_, RelaySession};
-use nostr_bbs_core::{NostrEvent, UnsignedEvent};
+use nostr_bbs_core::signer::{PrfSigner, Signer};
+use nostr_bbs_core::{
+    create_card_approval_request_signer, create_card_result_approval_request_signer, KanbanCard,
+    NostrEvent, PinnedRef, RunRef, UnsignedEvent,
+};
 use serde_json::{json, Value};
 
 const URL_VAR: &str = "RELAY_HANDLERS_LOCAL";
@@ -71,24 +75,34 @@ fn print_the_keys() {
 #[test]
 #[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
 fn the_handlers_ask_the_rules() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let member = Identity::from_env("RELAY_MEMBER_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    let reader = Identity::from_env("RELAY_READER_SK").unwrap();
+    on_one_thread(async {
+        let base = url.replacen("ws://", "http://", 1);
+        document(&base).await;
+        events(&url, &admin, &member).await;
+        cards(&url, [&admin, &member, &writer, &reader]).await;
+        requests(&url, &admin, &writer, true).await;
+        empty_zones(&url, &admin, &member).await;
+        removals(&url, &base, &admin, &member).await;
+        routes(&base, &admin, &member).await;
+    });
+}
+
+fn local_relay() -> String {
     let url = std::env::var(URL_VAR).expect(URL_VAR);
     let local = ["ws://127.0.0.1:", "ws://localhost:"];
     assert!(
         local.iter().any(|l| url.starts_with(l)),
         "only a relay on this machine"
     );
-    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
-    let member = Identity::from_env("RELAY_MEMBER_SK").unwrap();
-    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
-    let reader = Identity::from_env("RELAY_READER_SK").unwrap();
-    let run = async {
-        let base = url.replacen("ws://", "http://", 1);
-        document(&base).await;
-        events(&url, &admin, &member).await;
-        cards(&url, [&admin, &member, &writer, &reader]).await;
-        removals(&url, &base, &admin, &member).await;
-        routes(&base, &admin, &member).await;
-    };
+    url
+}
+
+fn on_one_thread(run: impl std::future::Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -219,12 +233,15 @@ async fn cards(url: &str, [admin, member, writer, reader]: [&Identity; 4]) {
 
     // Intents and requests carry the board's zone, and are read by it.
     let about = |id: &Identity, kind: u64, d: &str, p: &str, zone: Option<&str>| {
+        let card = format!("30302:{}:card1", writer.pubkey());
         let t: &[&[&str]] = &[
             &["d", d],
             &["k", "30302"],
+            &["a", &card],
             &["board", &coord],
             &["card_d", "card1"],
             &["target_col", "todo"],
+            &["card_text", "digest"],
             &["p", p],
         ];
         zoned(id, kind, now, t, zone)
@@ -301,6 +318,157 @@ async fn cards(url: &str, [admin, member, writer, reader]: [&Identity; 4]) {
         let ask = json!({ "ids": [decision.id] });
         let read = session.query(ask).await.unwrap().len();
         assert_eq!(read, usize::from(who == "reader"), "{who}");
+    }
+}
+
+/// The key a script passed in `var`, as the clients' builders sign with it.
+fn signer(var: &str) -> PrfSigner {
+    let bytes = hex::decode(std::env::var(var).unwrap().trim()).unwrap();
+    let secret = nostr_bbs_core::SecretKey::from_bytes(bytes.try_into().unwrap()).unwrap();
+    let public = secret.public_key();
+    PrfSigner::new(nostr_bbs_core::Keypair { secret, public })
+}
+
+/// A kanban approval request is stored in the form the shared builder gives it,
+/// with or without a zone and an agent's result. In one no approver could sign
+/// for it is refused, whoever sends it, while the approval gate is `enforce`, and
+/// not refused for that while it is `warn`.
+async fn requests(url: &str, admin: &Identity, writer: &Identity, enforce: bool) {
+    let now = now_secs();
+    let mut a = RelaySession::connect(url, admin).await.unwrap();
+    let mut w = RelaySession::connect(url, writer).await.unwrap();
+    let by_writer = signer("RELAY_WRITER_SK");
+    assert_eq!(by_writer.public_key(), writer.pubkey());
+    let mut good = None;
+    for zone in [None, Some("plain")] {
+        let d = format!("requests-{now}-{}", zone.unwrap_or("none"));
+        let coord = format!("30301:{}:{d}", writer.pubkey());
+        let t: &[&[&str]] = &[&["d", &d], &["title", "B"], &["col", "done", "Done", "0"]];
+        let board = zoned(writer, 30301, now, t, zone);
+        accepted(&w.publish(&board, writer).await.unwrap());
+        let t: &[&[&str]] = &[&["d", &d], &["a", &coord], &["title", "T"], &["s", "done"]];
+        let stored = zoned(writer, 30302, now, t, zone);
+        accepted(&w.publish(&stored, writer).await.unwrap());
+
+        let card = KanbanCard::from_event(&stored).unwrap();
+        assert_eq!(card.zone.as_deref(), zone);
+        let request = create_card_approval_request_signer(&by_writer, &card, "done", "")
+            .await
+            .unwrap();
+        accepted(&w.publish(&request, writer).await.unwrap());
+
+        // An agent's result, as an agent's own builder makes it.
+        let result = format!("https://example.org/result.md#sha256={}", "ab".repeat(32));
+        let with_result = create_card_result_approval_request_signer(
+            &by_writer,
+            &stored,
+            "done",
+            &PinnedRef::parse(&result).unwrap(),
+            &RunRef::parse("https://example.org/runs/1").unwrap(),
+            "a note",
+        )
+        .await
+        .unwrap();
+        accepted(&w.publish(&with_result, writer).await.unwrap());
+        good = Some(with_result);
+    }
+
+    let good = good.unwrap();
+    type Change = Box<dyn Fn(&mut Vec<Vec<String>>)>;
+    let set = |name: &'static str, value: &str| -> Change {
+        let value = value.to_string();
+        Box::new(move |tags| tags.iter_mut().find(|t| t[0] == name).unwrap()[1] = value.clone())
+    };
+    let add = |tag: &[&str]| -> Change {
+        let tag: Vec<String> = tag.iter().map(|p| p.to_string()).collect();
+        Box::new(move |tags| tags.push(tag.clone()))
+    };
+    let first = |tag: &[&str]| -> Change {
+        let tag: Vec<String> = tag.iter().map(|p| p.to_string()).collect();
+        Box::new(move |tags| tags.insert(0, tag.clone()))
+    };
+    let drop =
+        |name: &'static str| -> Change { Box::new(move |tags| tags.retain(|t| t[0] != name)) };
+    let cases: Vec<(&str, Change)> = vec![
+        ("kanban_request_unclear_tag", add(&["target_col", "done"])),
+        ("kanban_request_unclear_tag", first(&["k", "1"])),
+        ("kanban_request_unclear_tag", set("target_col", "")),
+        ("kanban_request_unclear_tag", set("zone", "")),
+        ("kanban_request_missing_tag", drop("target_col")),
+        ("kanban_request_missing_tag", drop("card_text")),
+        ("kanban_request_other_case", set("a", "elsewhere")),
+        ("kanban_request_other_case", add(&["panel", "p"])),
+        ("kanban_request_bad_board", set("board", "elsewhere")),
+    ];
+    for (n, (why, change)) in cases.into_iter().enumerate() {
+        for (session, who) in [(&mut w, writer), (&mut a, admin)] {
+            let mut tags = good.tags.clone();
+            tags[0][1] = format!("kanban-approval:form-{now}-{n}-{}", who.pubkey());
+            change(&mut tags);
+            let request = who
+                .sign(UnsignedEvent {
+                    pubkey: who.pubkey().to_string(),
+                    created_at: now,
+                    kind: 31402,
+                    tags,
+                    content: good.content.clone(),
+                })
+                .unwrap();
+            let answer = session.publish(&request, who).await.unwrap();
+            if enforce {
+                refused(&answer, why);
+            } else if why == "kanban_request_missing_tag" {
+                accepted(&answer);
+            } else {
+                // The rule on a board's zone may still refuse it.
+                assert!(!answer.message.contains("kanban_request_"), "{answer:?}");
+            }
+            let ask = json!({ "ids": [request.id] });
+            let stored = session.query(ask).await.unwrap().len();
+            assert_eq!(stored, usize::from(answer.accepted), "{why}");
+        }
+    }
+}
+
+/// Against a worker whose approval gate is `warn`: a request without the card's
+/// text, as clients from before that tag send it, is stored, and no other form is
+/// refused by the same rule. The script reads the log afterwards.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_request_no_approver_could_sign_for_is_stored_while_the_gate_warns() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    on_one_thread(requests(&url, &admin, &writer, false));
+}
+
+/// A board or card whose zone tag names no zone is not stored, whoever signs.
+async fn empty_zones(url: &str, admin: &Identity, member: &Identity) {
+    let now = now_secs();
+    for who in [admin, member] {
+        let mut session = RelaySession::connect(url, who).await.unwrap();
+        for (n, zone) in [&["zone", ""][..], &["zone"][..]].into_iter().enumerate() {
+            let d = format!("no-zone-{now}-{n}");
+            let coord = format!("30301:{}:{d}", who.pubkey());
+            let board: &[&[&str]] = &[
+                &["d", &d],
+                &["title", "B"],
+                &["col", "todo", "To do", "0"],
+                zone,
+            ];
+            let card: &[&[&str]] = &[
+                &["d", &d],
+                &["a", &coord],
+                &["title", "T"],
+                &["s", "todo"],
+                zone,
+            ];
+            for (kind, tags) in [(30301, board), (30302, card)] {
+                let event = signed(who, kind, now, tags, "");
+                let answer = session.publish(&event, who).await.unwrap();
+                refused(&answer, "kanban_zone_empty");
+            }
+        }
     }
 }
 

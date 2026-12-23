@@ -49,6 +49,10 @@ fn shows_attachment_key(event: &NostrEvent) -> bool {
 /// Default relay URL when VITE_RELAY_URL is not set.
 const DEFAULT_RELAY_URL: &str = "wss://relay.example.com";
 
+/// How long [`RelayConnection::publish_and_wait`] waits for an answer, in
+/// milliseconds.
+const WRITE_ANSWER_MS: i32 = 20_000;
+
 /// Maximum reconnect delay in milliseconds.
 const MAX_RECONNECT_DELAY_MS: u32 = 30_000;
 
@@ -1239,6 +1243,24 @@ impl RelayConnection {
         });
         self.send_or_defer_write(&frame);
         Ok(())
+    }
+
+    /// Publish a signed event and wait for the relay's answer.
+    ///
+    /// # Errors
+    ///
+    /// The relay's reason, or that it gave no answer in time; the event may then
+    /// be stored or not.
+    pub async fn publish_and_wait(&self, event: &NostrEvent) -> Result<(), String> {
+        let slot: Rc<OneShot<(bool, String)>> = OneShot::new();
+        let answer = slot.clone();
+        self.publish_with_ack(event, Some(Rc::new(move |ok, why| answer.fill((ok, why)))))?;
+        match host::within(WRITE_ANSWER_MS, slot.wait()).await {
+            Some((true, _)) => Ok(()),
+            Some((false, why)) if why.trim().is_empty() => Err("refused by the relay".into()),
+            Some((false, why)) => Err(why),
+            None => Err("no answer from the relay".into()),
+        }
     }
 
     /// Frames this connection has accepted but not yet put on the wire: the
