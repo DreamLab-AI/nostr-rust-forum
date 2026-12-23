@@ -2971,6 +2971,9 @@ pub(crate) const TARGET_BY_ID_SQL: &str =
 /// an old topic). INGEST stays strict: `sealed_write_rejection` still admits
 /// envelopes from current admins alone, and moderator deletion of envelopes
 /// still requires a current admin author.
+///
+/// `+z.name` keeps the `zk` check on the envelope's own tags
+/// (`idx_event_tags_event`); a bare `z.name` lets SQLite walk every `zk` tag.
 pub(crate) const SEALED_TARGET_SQL: &str =
     "SELECT s.id AS id, s.pubkey AS pubkey, s.created_at AS created_at, \
      s.kind AS kind, s.tags AS tags, s.content AS content, s.sig AS sig \
@@ -2982,7 +2985,7 @@ pub(crate) const SEALED_TARGET_SQL: &str =
                      AND json_type(st.value, '$[2]') = 'text' \
                      AND json_extract(st.value, '$[2]') <> '' \
                      AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*') \
-       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND z.name = 'zk') \
+       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND +z.name = 'zk') \
        AND (s.pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1) \
             OR s.pubkey IN (SELECT a.old_pubkey FROM pubkey_aliases a \
                             WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \

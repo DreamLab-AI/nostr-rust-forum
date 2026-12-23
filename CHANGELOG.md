@@ -7,6 +7,12 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The encrypted-post lookups and the admin message count use the intended indexes**, `nostr-bbs-relay-worker`. Results
+  are unchanged. No schema change.
+  - Finding the stored post behind an original id, for a reaction, a reply or a moderator's deletion, now checks that
+    post's own tags; it could walk every encrypted post's. The count opens only the posts that expire.
+  - A test names the index each statement must use, with and without planner statistics, and compares the answers with
+    the earlier wording's over generated databases.
 - **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
   `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
