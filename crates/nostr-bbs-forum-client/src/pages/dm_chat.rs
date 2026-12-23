@@ -200,6 +200,7 @@ pub fn DmChatPage() -> impl IntoView {
     };
 
     let is_loading = dm_store.is_loading();
+    let held = crate::dm::opening::use_held_count();
     let my_pubkey = auth.pubkey();
 
     // Short display name for recipient (resolved from NameCache)
@@ -303,6 +304,9 @@ pub fn DmChatPage() -> impl IntoView {
                 })
             }}
 
+            // Messages an extension has to open first
+            <crate::components::open_messages::OpenMessages />
+
             // Messages area
             <div
                 class="flex-1 overflow-y-auto p-4 bg-gray-900"
@@ -324,7 +328,7 @@ pub fn DmChatPage() -> impl IntoView {
                                         <div class="animate-gentle-float mb-4">
                                             {chat_bubble_icon_large()}
                                         </div>
-                                        <p class="text-center text-gray-400">"No messages yet. Send the first one!"</p>
+                                        <p class="text-center text-gray-400">{move || if held.get() > 0 { "Nothing opened yet." } else { "No messages yet. Send the first one!" }}</p>
                                         <p class="text-xs text-green-400/40 mt-2 flex items-center gap-1">
                                             {lock_icon_tiny()}
                                             "Messages are encrypted ("

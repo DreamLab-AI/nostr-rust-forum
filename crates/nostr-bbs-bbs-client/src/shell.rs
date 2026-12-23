@@ -8,7 +8,7 @@
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
-use nostr_bbs_client_core::dm::use_dm_store;
+use nostr_bbs_client_core::dm::{opening::use_held_count, use_dm_store};
 use nostr_bbs_client_core::name_cache::use_display_name_tracked;
 use nostr_bbs_client_core::relay::{ConnectionState, RelayConnection};
 use nostr_bbs_client_core::stores::channels::use_channel_store;
@@ -270,7 +270,9 @@ fn Sidebar() -> impl IntoView {
         router.go(r);
     };
 
-    let dm_unread = dm.total_unread();
+    let (unread, held) = (dm.total_unread(), use_held_count());
+    // With an extension, messages count before they are opened.
+    let dm_unread = Memo::new(move |_| unread.get() + held.get());
 
     let pending_gov = Memo::new(move |_| {
         let st = panels.state.get();
@@ -750,7 +752,9 @@ fn MobileBottomNav() -> impl IntoView {
     let dm = use_dm_store();
     let panels = use_panel_registry();
 
-    let dm_unread = dm.total_unread();
+    let (unread, held) = (dm.total_unread(), use_held_count());
+    // With an extension, messages count before they are opened.
+    let dm_unread = Memo::new(move |_| unread.get() + held.get());
     let gov_pending = Memo::new(move |_| {
         let st = panels.state.get();
         st.actions
