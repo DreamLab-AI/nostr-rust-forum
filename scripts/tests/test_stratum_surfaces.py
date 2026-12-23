@@ -71,7 +71,9 @@ class StratumSurfaces(unittest.TestCase):
             with self.subTest(call=call):
                 self.assertEqual(ui.count(call), 1)
         # Disconnect, close, error and a sent line.
-        self.assertEqual(ui.count("cmd_input.set(String::new());"), 4)
+        # The fifth is a window key (T0 to T5), once it has been sent.
+        self.assertEqual(ui.count("cmd_input.set(String::new());"), 5)
+        self.assertIn("if send_pty_bytes(&[0x02, b'0' + win]) {", ui)
         self.assertNotIn("cmd_input.set(event_target_value", ui)
 
 
