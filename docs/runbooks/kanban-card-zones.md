@@ -21,8 +21,7 @@ match it.
    name in `p` or one that may read the board's zone.
 2. Deploy the relay and the auth worker, then both clients, close together.
 3. Cancel pending `kanban-move-` requests, and any that do not name the card's text (`card_text`), and ask again.
-4. Leave `KANBAN_APPROVAL_GATE` at `warn`. Set `enforce` only after both clients are deployed and pending requests have
-   been made again (ruling of 22 December 2026; the ADR text follows in the agent-columns change).
+4. Leave `KANBAN_APPROVAL_GATE` at `warn`. Set `enforce` only as Decision 5 of ADR-2035 allows.
 5. Optional: count the requests, decisions and intents by board zone ("What refers to a card"). The count is a lower
    bound.
 
