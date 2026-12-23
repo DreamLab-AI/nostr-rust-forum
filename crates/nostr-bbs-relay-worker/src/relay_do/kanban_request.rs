@@ -339,6 +339,34 @@ mod tests {
         }
     }
 
+    /// Whoever wrote the card, another may ask to move it: an agent always does.
+    #[test]
+    fn anyone_may_ask_to_move_anothers_card() {
+        for e in [request(None), result_request(Some("family"))] {
+            let mut e = e;
+            for key in ["dd", "ee"] {
+                e.pubkey = key.repeat(32);
+                assert!(!e.tags.iter().any(|t| t[1].contains(&e.pubkey)));
+                assert_eq!(on_write(&e, GateMode::Enforce), Ok(None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_e_tag_is_unclear() {
+        let mut e = request(None);
+        e.tags.push(tag(&["e", "x"]));
+        assert_eq!(on_write(&e, GateMode::Enforce), Ok(None));
+        e.tags.push(tag(&["e", "y"]));
+        assert_eq!(on_write(&e, GateMode::Enforce), Err(UNCLEAR_TAG_REFUSAL));
+    }
+
+    #[test]
+    fn a_boards_key_is_in_lower_case() {
+        let e = with("board", &format!("30301:{}:b1", "AA".repeat(32)));
+        assert_eq!(on_write(&e, GateMode::Enforce), Err(BAD_BOARD_REFUSAL));
+    }
+
     /// The relay judges the events the core calls kanban requests, and no others.
     #[test]
     fn the_relay_judges_what_core_calls_a_kanban_request() {

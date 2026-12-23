@@ -87,6 +87,7 @@ fn the_handlers_ask_the_rules() {
         cards(&url, [&admin, &member, &writer, &reader]).await;
         requests(&url, &admin, &writer, true).await;
         empty_zones(&url, &admin, &member).await;
+        stored_empty_zones(&url, &admin, &member).await;
         removals(&url, &base, &admin, &member).await;
         routes(&base, &admin, &member).await;
     });
@@ -356,6 +357,21 @@ async fn requests(url: &str, admin: &Identity, writer: &Identity, enforce: bool)
             .await
             .unwrap();
         accepted(&w.publish(&request, writer).await.unwrap());
+        // A client that had no answer sends it again as a newer version.
+        let again = UnsignedEvent {
+            pubkey: request.pubkey.clone(),
+            created_at: request.created_at + 1,
+            kind: request.kind,
+            tags: request.tags.clone(),
+            content: request.content.clone(),
+        };
+        let again = writer.sign(again).unwrap();
+        accepted(&w.publish(&again, writer).await.unwrap());
+        let case = nostr_bbs_core::governance::extract_d_tag(&request.tags).unwrap();
+        let ask = json!({ "kinds": [31402], "#d": [case] });
+        let held = w.query(ask).await.unwrap();
+        assert_eq!(held.len(), 1, "one request: {held:?}");
+        assert_eq!(held[0].id, again.id);
 
         // An agent's result, as an agent's own builder makes it.
         let result = format!("https://example.org/result.md#sha256={}", "ab".repeat(32));
@@ -374,6 +390,7 @@ async fn requests(url: &str, admin: &Identity, writer: &Identity, enforce: bool)
     }
 
     let good = good.unwrap();
+    let no_d = format!("30301:{}:", writer.pubkey());
     type Change = Box<dyn Fn(&mut Vec<Vec<String>>)>;
     let set = |name: &'static str, value: &str| -> Change {
         let value = value.to_string();
@@ -399,6 +416,9 @@ async fn requests(url: &str, admin: &Identity, writer: &Identity, enforce: bool)
         ("kanban_request_other_case", set("a", "elsewhere")),
         ("kanban_request_other_case", add(&["panel", "p"])),
         ("kanban_request_bad_board", set("board", "elsewhere")),
+        ("kanban_request_bad_board", set("board", "30301::")),
+        ("kanban_request_bad_board", set("board", "30301::x")),
+        ("kanban_request_bad_board", set("board", &no_d)),
     ];
     for (n, (why, change)) in cases.into_iter().enumerate() {
         for (session, who) in [(&mut w, writer), (&mut a, admin)] {
@@ -443,6 +463,71 @@ fn a_request_no_approver_could_sign_for_is_stored_while_the_gate_warns() {
 }
 
 /// A board or card whose zone tag names no zone is not stored, whoever signs.
+/// Boards stored before the rule on empty zones, which the script puts straight
+/// into the database: how each is settled, as the runbook says.
+async fn stored_empty_zones(url: &str, admin: &Identity, member: &Identity) {
+    let now = now_secs();
+    let mut a = RelaySession::connect(url, admin).await.unwrap();
+    let mut m = RelaySession::connect(url, member).await.unwrap();
+    let board = |who: &Identity, d: &str, at: u64| {
+        let t: &[&[&str]] = &[&["d", d], &["title", "B"], &["col", "todo", "To do", "0"]];
+        zoned(who, 30301, at, t, Some("other"))
+    };
+    let card = |who: &Identity, owner: &Identity, d: &str, at: u64| {
+        let coord = format!("30301:{}:{d}", owner.pubkey());
+        let t: &[&[&str]] = &[&["d", d], &["a", &coord], &["title", "T"], &["s", "todo"]];
+        zoned(who, 30302, at, t, Some("other"))
+    };
+    async fn id_of(s: &mut RelaySession, owner: &Identity, d: &str) -> Option<String> {
+        let ask = json!({ "kinds": [30301], "authors": [owner.pubkey()], "#d": [d] });
+        let mut found = s.query(ask).await.unwrap();
+        assert!(found.len() < 2, "{found:?}");
+        found.pop().map(|e| e.id)
+    }
+
+    // Until its board is settled, a card on it is refused, to an admin too.
+    for (owner, d) in [
+        (admin, "old-admin"),
+        (member, "old-own"),
+        (member, "old-gone"),
+    ] {
+        assert!(id_of(&mut a, owner, d).await.is_some(), "{d}");
+        let answer = a.publish(&card(admin, owner, d, now), admin).await.unwrap();
+        refused(&answer, "kanban_card_zone_mismatch");
+    }
+
+    // An admin's own: published again.
+    let new = board(admin, "old-admin", now);
+    accepted(&a.publish(&new, admin).await.unwrap());
+    assert_eq!(id_of(&mut a, admin, "old-admin").await, Some(new.id));
+
+    // A member's own: deleted by id, then published again.
+    let new = board(member, "old-own", now);
+    refused(
+        &m.publish(&new, member).await.unwrap(),
+        "kanban_board_zone_fixed",
+    );
+    let old = id_of(&mut m, member, "old-own").await.unwrap();
+    let gone = signed(member, 5, now, &[&["e", &old]], "");
+    accepted(&m.publish(&gone, member).await.unwrap());
+    accepted(&m.publish(&new, member).await.unwrap());
+
+    // A member's, by an admin.
+    let old = id_of(&mut a, member, "old-gone").await.unwrap();
+    let gone = signed(admin, 5, now, &[&["e", &old]], "");
+    accepted(&a.publish(&gone, admin).await.unwrap());
+    assert_eq!(id_of(&mut a, member, "old-gone").await, None);
+
+    // And the cards of the settled boards can be written.
+    for (owner, d) in [(admin, "old-admin"), (member, "old-own")] {
+        let answer = m
+            .publish(&card(member, owner, d, now), member)
+            .await
+            .unwrap();
+        accepted(&answer);
+    }
+}
+
 async fn empty_zones(url: &str, admin: &Identity, member: &Identity) {
     let now = now_secs();
     for who in [admin, member] {
