@@ -992,6 +992,40 @@ fn a_request_already_signed_is_not_offered_for_approval() {
     assert_eq!(screen.next(&[MORE, PROMPT]), None, "{}", screen.shown);
     assert!(screen.shown.contains("already signed"), "{}", screen.shown);
     assert!(screen.shown.contains(&signed), "{}", screen.shown);
+    let approve = screen.shown.replace("\r\n", " ");
+    let mut screen = Terminal::sized(&list, 76, 24);
+    screen.until("1 waiting.");
+    // The signer posts nothing. The owner has to know who does, and to look.
+    for shown in [&approve, &screen.shown] {
+        assert!(!shown.contains("signer sends"), "{shown}");
+        for said in ["the client", "posts", "heck the forum"] {
+            assert!(shown.contains(said), "{said:?} not in {shown}");
+        }
+    }
+}
+
+/// The same text, signed for an earlier request, says nothing about this one.
+#[test]
+fn an_older_event_with_the_same_text_leaves_a_request_as_it_is() {
+    let limits = "[limits]\nduplicate_window_secs = 1";
+    let mut desk = Desk::with("", limits, Grant::default());
+    let id = desk.queue(&reply("ZZZ", now_secs()));
+    let first = common::approve(&desk.rig, &id, now_secs());
+    assert_eq!(desk.signed(), 1);
+    std::thread::sleep(Duration::from_millis(2_100));
+    let id = desk.queue(&reply("ZZZ", now_secs()));
+    let stored = std::fs::read_dir(desk.rig.state().join("signed"));
+    assert_eq!(stored.expect("directory").count(), 1, "still there");
+    let mut screen = Terminal::sized(&["pending", "--state", desk.state()], 76, 24);
+    screen.until("1 waiting.");
+    assert!(!screen.shown.contains("lready signed"), "{}", screen.shown);
+    assert!(!screen.shown.contains(&first), "{}", screen.shown);
+    let mut screen = desk.approve(&id, 80, 24);
+    assert!(read_to_the_question(&mut screen, false), "{}", screen.shown);
+    screen.type_line("no");
+    screen.wait();
+    let (done, printed) = common::command(&desk.rig, "deny", &[&id]);
+    assert!(done && !printed.contains("withdrawn"), "{printed}");
 }
 
 /// Records the order of the calls that make a file appear and last.

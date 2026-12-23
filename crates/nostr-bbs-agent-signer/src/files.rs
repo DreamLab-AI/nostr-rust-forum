@@ -347,7 +347,15 @@ pub(crate) fn sync_parent(path: &Path) -> Result<(), Error> {
 
 /// An exclusive lock, held until dropped.
 #[derive(Debug)]
-pub struct Lock(#[allow(dead_code)] File);
+pub struct Lock(File);
+
+/// Closing the file is not enough: the lock stays while any copy of it is open,
+/// and a child process has one until it runs its program.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
 
 impl Lock {
     fn open(path: &Path) -> Result<File, Error> {
@@ -391,6 +399,18 @@ impl Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child process has a copy of every open file until it runs its program.
+    #[test]
+    fn a_dropped_lock_is_free_though_a_copy_of_the_file_is_open() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("lock");
+        let lock = Lock::wait(&path).expect("lock");
+        let _copy = lock.0.try_clone().expect("copy");
+        assert!(Lock::attempt(&path).expect("open").is_none(), "held");
+        drop(lock);
+        assert!(Lock::attempt(&path).expect("open").is_some(), "free");
+    }
 
     // One process cannot make files as two users, so the rules are tables.
     #[test]

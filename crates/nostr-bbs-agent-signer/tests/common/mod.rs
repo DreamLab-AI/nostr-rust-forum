@@ -202,7 +202,24 @@ pub fn approve(rig: &Rig, id: &str, now: u64) -> String {
 
 /// Turn a waiting request down as the owner's command does.
 pub fn deny(rig: &Rig, id: &str) {
-    approvals::deny(rig.state(), id).expect("deny");
+    let items = approvals::list(rig.state()).expect("list");
+    let item = items.iter().find(|w| w.id == id).expect("waiting");
+    approvals::deny(rig.state(), id, item.queued_at).expect("deny");
+}
+
+/// Run a command of the owner's on this rig's state and give its exit and all it
+/// printed.
+pub fn command(rig: &Rig, name: &str, more: &[&str]) -> (bool, String) {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"))
+        .args([name, "--state"])
+        .arg(rig.state())
+        .args(more)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run");
+    let printed = [run.stdout, run.stderr].concat();
+    let printed = String::from_utf8(printed).expect("text");
+    (run.status.success(), printed)
 }
 
 /// Build a C library in `dir` that a test loads into the program with

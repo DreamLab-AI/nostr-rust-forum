@@ -193,6 +193,7 @@ impl Engine {
             }
         })?;
         approvals::prune(state_dir, policy.limits.duplicate_window_secs, now);
+        approvals::check_signed(state_dir, keys.agent_pubkey())?;
         let mut audit = AuditLog::open(state_dir)?;
         audit.append(&Entry::new(now, Verdict::Started))?;
         // An approval is for the signer the owner saw running, not a later one.
@@ -201,7 +202,9 @@ impl Engine {
         for item in approvals::list(state_dir)? {
             let withdrawn = approvals::withdraw(state_dir, &item.id)?;
             let digest = approvals::draft_digest(&item.draft)?;
-            if approvals::find_signed(state_dir, &digest, window, now)?.is_some() {
+            if approvals::find_signed(state_dir, keys.agent_pubkey(), &digest, window, now)?
+                .is_some()
+            {
                 unfinished.insert(item.id);
             } else if withdrawn {
                 let why = "given while the signer was stopped";
@@ -316,8 +319,19 @@ impl Engine {
         waiting
             .into_iter()
             .filter_map(|item| {
+                let _lock = approvals::lock_answers(&self.state_dir)
+                    .map_err(|e| show::note(&format!("waiting requests: {e}")))
+                    .ok()?;
                 let response = self.settle(&item, now)?;
-                approvals::remove(&self.state_dir, &item.id);
+                let cleared = approvals::clear(&self.state_dir, &item.id);
+                if let Err(e) = cleared {
+                    show::note(&format!("a waiting request was not cleared: {e}"));
+                    // While it waits its owner may withdraw the event, so that
+                    // must not leave.
+                    if response.result.is_some() {
+                        return None;
+                    }
+                }
                 self.sealed(&response, &item.client, now)
             })
             .collect()
@@ -549,14 +563,20 @@ impl Engine {
         }
 
         let digest = approvals::draft_digest(&draft).map_err(internal)?;
-        if let Some(response) = self.already_signed(&digest, client, &request.id, entry, now)? {
+        let _lock = approvals::lock_answers(&self.state_dir).map_err(internal)?;
+        // Before the stored event is looked for: the owner's word goes first.
+        self.check_denied(&digest, now)?;
+        let signed = self.already_signed(&digest, client, &request.id, entry, now)?;
+        let waiting = approvals::list(&self.state_dir).map_err(internal)?;
+        if let Some(response) = signed {
+            for item in &waiting {
+                if approvals::draft_digest(&item.draft).map_err(internal)? == digest {
+                    approvals::clear(&self.state_dir, &item.id).map_err(internal)?;
+                    entry.verdict = Verdict::Recovered;
+                }
+            }
             return Ok(Outcome::Reply(response));
         }
-        let window = self.policy.limits.duplicate_window_secs;
-        if approvals::was_denied(&self.state_dir, &digest, window, now).map_err(internal)? {
-            return Err(denied());
-        }
-        let waiting = approvals::list(&self.state_dir).map_err(internal)?;
         for mut item in waiting.iter().cloned() {
             if approvals::draft_digest(&item.draft).map_err(internal)? != digest {
                 if item.client == client.pubkey && item.request_id == request.id {
@@ -608,13 +628,16 @@ impl Engine {
     fn settle(&mut self, item: &Waiting, now: u64) -> Option<Response> {
         let mut entry = waiting_entry(item, Verdict::Refused, now);
         let refusal = match approvals::answer(&self.state_dir, &item.id) {
-            Some(Answer::Denied) => {
+            Some(Answer::Denied(withdrawn)) => {
                 // Remembered first: if that fails the request stays, denied.
                 if let Err(e) = approvals::keep_denied(&self.state_dir, item, now) {
                     show::note(&format!("the denial was not kept: {e}"));
                     return None;
                 }
                 entry.verdict = Verdict::Denied;
+                if let Some(id) = withdrawn {
+                    entry.reason = Some(format!("event {id}, signed before, was withdrawn"));
+                }
                 denied()
             }
             Some(Answer::Approved(_)) if !self.is_as_queued(item) => {
@@ -645,11 +668,12 @@ impl Engine {
             Some(Answer::Unusable) => {
                 return self.lapse(item, "the approve command did not write it", now)
             }
-            // What the owner approved was signed. That event is sent, so there
-            // is nothing to approve again, and no second post.
+            // What the owner approved was signed. The client gets that event, so
+            // there is nothing to approve again, and no second post.
             None if self.unfinished.contains(&item.id) => {
                 match self.send_signed(item, &mut entry, now) {
                     Ok(Some(response)) => {
+                        entry.verdict = Verdict::Recovered;
                         self.audit.append(&entry).ok()?;
                         return Some(response);
                     }
@@ -663,7 +687,10 @@ impl Engine {
             }
             None => return None,
         };
-        entry.reason = Some(refusal.to_string());
+        entry.reason = Some(match entry.reason.take() {
+            Some(more) => format!("{refusal}; {more}"),
+            None => refusal.to_string(),
+        });
         self.audit.append(&entry).ok()?;
         Some(Response::error(&item.request_id, refusal.to_string()))
     }
@@ -723,6 +750,7 @@ impl Engine {
     ) -> Result<Option<Response>, Refusal> {
         let client = self.client_of(item, entry, now)?;
         let digest = approvals::draft_digest(&item.draft).map_err(internal)?;
+        self.check_denied(&digest, now)?;
         self.already_signed(&digest, &client, &item.request_id, entry, now)
     }
 
@@ -739,6 +767,7 @@ impl Engine {
         let mut draft = item.draft.clone();
         draft.created_at = approval.created_at;
         let digest = approvals::draft_digest(&draft).map_err(internal)?;
+        self.check_denied(&digest, now)?;
         if let Some(r) = self.already_signed(&digest, &client, &item.request_id, entry, now)? {
             return Ok(r);
         }
@@ -746,6 +775,14 @@ impl Engine {
         self.check_rate(now)?;
         entry.approved_as = Some(item.id.clone());
         self.sign_now(&draft, &client, &item.request_id, entry, now)
+    }
+
+    fn check_denied(&self, digest: &str, now: u64) -> Result<(), Refusal> {
+        let window = self.policy.limits.duplicate_window_secs;
+        if approvals::was_denied(&self.state_dir, digest, window, now).map_err(internal)? {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     fn already_signed(
@@ -757,8 +794,14 @@ impl Engine {
         now: u64,
     ) -> Result<Option<Response>, Refusal> {
         let window = self.policy.limits.duplicate_window_secs;
-        let Some(signed) =
-            approvals::find_signed(&self.state_dir, digest, window, now).map_err(internal)?
+        let Some(signed) = approvals::find_signed(
+            &self.state_dir,
+            self.keys.agent_pubkey(),
+            digest,
+            window,
+            now,
+        )
+        .map_err(internal)?
         else {
             return Ok(None);
         };
@@ -822,6 +865,7 @@ impl Engine {
         approvals::prune(&self.state_dir, window, now);
         let signed = Signed {
             client: client.pubkey.clone(),
+            request: entry.approved_as.clone(),
             signed_at: now,
             event,
         };

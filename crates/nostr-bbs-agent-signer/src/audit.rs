@@ -63,6 +63,9 @@ pub enum Verdict {
     Signed,
     /// The same signed event was returned again; nothing new was signed.
     Repeated,
+    /// An event signed by an earlier run, which was killed before it answered,
+    /// was given to its client; nothing new was signed.
+    Recovered,
     /// The request was refused.
     Refused,
     /// The owner turned the request down.

@@ -227,7 +227,12 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Approve(args) => approve(&args),
         Command::Deny(args) => {
             let item = find_waiting(&args.state.state, &args.id)?;
-            approvals::deny(&args.state.state, &item.id)?;
+            let withdrawn = approvals::deny(&args.state.state, &item.id, now_secs())?;
+            if let Some(id) = withdrawn {
+                show::say(&format!(
+                    "Signed but not yet delivered: event {id} is now withdrawn."
+                ));
+            }
             show::say(&format!("Turned down {}.", item.id));
             Ok(())
         }
@@ -711,8 +716,9 @@ fn pending(state: &Path) -> Result<(), Error> {
     for item in &items {
         rows.extend(request_rows(state, item)?);
         if let Some(id) = approvals::signed_for(state, item)? {
+            rows.push("  Already signed, and not yet given to the client, which posts it.".into());
             rows.push(
-                "  Already signed. The signer sends this event; nothing is left to approve.".into(),
+                "  The client gets it when both run. Then check the forum. Or deny it.".into(),
             );
             rows.push(format!("  event id {}", show::escape(&id)));
         } else {
@@ -739,7 +745,15 @@ fn find_waiting(state: &Path, prefix: &str) -> Result<Waiting, Error> {
         .filter(|w| w.id.starts_with(prefix));
     match (found.next(), found.next()) {
         (Some(item), None) => Ok(item),
-        (None, _) => Err(Error::Invalid(format!("nothing is waiting under {prefix}"))),
+        (None, _) => Err(Error::Invalid(
+            match approvals::handed_over(state, prefix)? {
+                Some(id) => format!(
+                    "already signed, as event {id}, and given to the client, which may have posted \
+                     it. Check the forum. If it is there, a delete request is the only way back"
+                ),
+                None => format!("nothing is waiting under {prefix}"),
+            },
+        )),
         _ => Err(Error::Invalid("more than one request matches".into())),
     }
 }
@@ -760,8 +774,9 @@ fn approve(args: &Decide) -> Result<(), Error> {
     }
     if let Some(id) = approvals::signed_for(state, &item)? {
         return Err(Error::Invalid(format!(
-            "already signed, as event {id}; the running signer sends that one, so nothing is left \
-             to approve"
+            "already signed, as event {id}, so nothing is left to approve. The signer gives it to \
+             the client, and only the client posts it: if the client is gone, nothing reaches the \
+             forum until it asks again. Check the forum. To withdraw the event, deny this request"
         )));
     }
     let refused = || {

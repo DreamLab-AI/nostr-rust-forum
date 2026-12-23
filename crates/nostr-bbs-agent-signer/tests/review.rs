@@ -13,6 +13,7 @@ use nostr_bbs_agent_signer::audit::{self, Verdict};
 use nostr_bbs_agent_signer::clients::{self, NewClient};
 use nostr_bbs_agent_signer::keys::TransportKey;
 use nostr_bbs_agent_signer::policy::{Draft, Grant};
+use nostr_bbs_agent_signer::server::now_secs;
 use nostr_bbs_agent_signer::{files, keys, protocol};
 
 const NOW: u64 = 1_800_000_000;
@@ -919,7 +920,7 @@ fn an_event_signed_before_a_kill_is_sent_and_not_offered_again() {
         let second = common::signed(Some(peer.read(&sent[0], NOW + 61)));
         assert_eq!((&second.id, &second.sig), (&first.id, &first.sig));
         assert!(waiting(&rig).is_empty(), "nothing is left to approve");
-        assert_eq!(last_verdict(&rig), Verdict::Repeated);
+        assert_eq!(last_verdict(&rig), Verdict::Recovered);
         let (log, _) = audit::read(rig.state()).expect("log");
         let signed = log.iter().filter(|e| e.verdict == Verdict::Signed);
         assert_eq!(signed.count(), 1);
@@ -964,4 +965,152 @@ fn an_event_that_cannot_be_kept_is_not_released() {
         "not_kept"
     );
     assert_eq!(last_verdict(&rig), Verdict::Refused, "one line says signed");
+}
+
+/// A request whose event was signed and stored, as a kill leaves it, all in
+/// real time for the owner's commands. Gives the stored event's file too.
+fn signed_and_waiting(rig: &Rig) -> (common::Peer, Draft, String, std::path::PathBuf) {
+    let now = now_secs();
+    let mut engine = rig.start(now);
+    let peer = rig.client("drafts", Grant::default(), None, now);
+    peer.connect(&mut engine, now);
+    let draft = reply("x", now);
+    assert!(peer.sign(&mut engine, "1", &draft, now).is_none());
+    let id = waiting(rig)[0].clone();
+    let file = rig.state().join(format!("pending/{id}.json"));
+    let request = std::fs::read_to_string(&file).expect("read");
+    approve(rig, &id, now);
+    assert_eq!(engine.poll(now).len(), 1);
+    files::create_private(&file, &request).expect("write");
+    let stored = std::fs::read_dir(rig.state().join("signed")).expect("directory");
+    let stored = stored.map(|e| e.expect("entry").path()).next();
+    (peer, draft, id, stored.expect("an event"))
+}
+
+/// The same while the signer runs again, and if the owner's command was killed
+/// half way.
+#[test]
+fn a_denial_wins_over_a_stored_event_whatever_the_order() {
+    let rig = Rig::new("", "");
+    let (peer, draft, id, stored) = signed_and_waiting(&rig);
+    let event = std::fs::read_to_string(&stored).expect("read");
+    let mut engine = rig.start(now_secs());
+    let (done, printed) = common::command(&rig, "deny", &[&id]);
+    assert!(done && printed.contains("now withdrawn"), "{printed}");
+    assert!(!stored.exists());
+    let ask = |engine: &mut nostr_bbs_agent_signer::engine::Engine, id: &str| {
+        refused(peer.sign(engine, id, &draft, now_secs()))
+    };
+    assert_eq!(ask(&mut engine, "2"), "denied", "before the signer looked");
+    assert_eq!(engine.poll(now_secs()).len(), 1);
+    let (log, _) = audit::read(rig.state()).expect("log");
+    let last = log.last().expect("an entry");
+    assert_eq!(last.verdict, Verdict::Denied);
+    let reason = last.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("withdrawn"), "{reason}");
+    assert_eq!(ask(&mut engine, "3"), "denied");
+    drop(engine);
+    // The denial was written and the stored event is still there.
+    files::create_private(&stored, &event).expect("write");
+    let mut engine = rig.start(now_secs());
+    assert_eq!(
+        ask(&mut engine, "4"),
+        "denied",
+        "the denial is looked for first"
+    );
+    assert!(engine.poll(now_secs()).is_empty());
+}
+
+/// Between the start and the first look at waiting requests a client can ask
+/// again and get the event. From then on it may be posted.
+#[test]
+fn a_request_answered_with_its_stored_event_no_longer_waits() {
+    let rig = Rig::new("", "");
+    let (peer, draft, id, _) = signed_and_waiting(&rig);
+    let mut engine = rig.start(now_secs());
+    let event = signed(peer.sign(&mut engine, "2", &draft, now_secs()));
+    assert!(waiting(&rig).is_empty(), "the client has it");
+    assert_eq!(last_verdict(&rig), Verdict::Recovered);
+    let (done, printed) = common::command(&rig, "deny", &[&id]);
+    assert!(!done && printed.contains(&event.id), "{printed}");
+    assert!(engine.poll(now_secs()).is_empty());
+    let again = signed(peer.sign(&mut engine, "3", &draft, now_secs()));
+    assert_eq!(again.id, event.id);
+    assert_eq!(last_verdict(&rig), Verdict::Repeated);
+}
+
+/// If the request cannot be cleared, the event does not leave: `deny` goes by
+/// what still waits.
+#[test]
+fn an_event_does_not_leave_while_its_request_cannot_be_cleared() {
+    let rig = Rig::new("", "");
+    let (peer, draft, _, _) = signed_and_waiting(&rig);
+    let mut engine = rig.start(now_secs());
+    let pending = rig.state().join("pending");
+    chmod(&pending, 0o500);
+    let sent = engine.poll(now_secs());
+    let asked = peer.sign(&mut engine, "2", &draft, now_secs());
+    chmod(&pending, 0o700);
+    assert!(sent.is_empty());
+    assert_eq!(refused(asked), "internal");
+    assert_eq!(engine.poll(now_secs()).len(), 1, "it leaves when it can");
+}
+
+/// The stored event is given to clients, so it has to be one this signer made
+/// for this draft.
+#[test]
+fn a_stored_event_that_was_altered_is_not_trusted() {
+    let rig = Rig::new("", "");
+    let (peer, draft, _, stored) = signed_and_waiting(&rig);
+    let good = std::fs::read_to_string(&stored).expect("read");
+    let mut kept: serde_json::Value = serde_json::from_str(&good).expect("json");
+    let mut altered = Vec::new();
+    for (field, value) in [
+        ("content", serde_json::json!("y")),
+        ("id", serde_json::json!("00".repeat(32))),
+        ("sig", serde_json::json!("00".repeat(64))),
+    ] {
+        let mut one = kept.clone();
+        one["event"][field] = value;
+        altered.push(one);
+    }
+    // A whole event, but another key's.
+    let sign = |keys: &nostr::Keys, content: &str| {
+        let event = nostr::EventBuilder::text_note(content).sign_with_keys(keys);
+        serde_json::to_value(event.expect("sign")).expect("json")
+    };
+    kept["event"] = sign(&nostr::Keys::generate(), "x");
+    altered.push(kept);
+    let mut engine = rig.start(now_secs());
+    // And the agent's own, for another post.
+    let other = reply("other", now_secs());
+    let sent = engine.poll(now_secs());
+    assert_eq!(signed(Some(peer.read(&sent[0], now_secs()))).content, "x");
+    assert!(peer.sign(&mut engine, "o", &other, now_secs()).is_none());
+    approve(&rig, &waiting(&rig)[0], now_secs());
+    assert_eq!(engine.poll(now_secs()).len(), 1);
+    let files = std::fs::read_dir(rig.state().join("signed")).expect("directory");
+    let mut files_there = files.map(|e| e.expect("entry").path());
+    let second = files_there.find(|p| *p != stored).expect("a second");
+    let second = std::fs::read_to_string(second).expect("read");
+    altered.push(serde_json::from_str(&second).expect("json"));
+    let name = stored.file_name().and_then(|n| n.to_str()).expect("name");
+    for text in altered.iter().map(ToString::to_string) {
+        files::replace_private(&stored, &text).expect("write");
+        let answer = peer.sign(&mut engine, &text[text.len() - 90..], &draft, now_secs());
+        assert_eq!(refused(answer), "internal", "{text}");
+    }
+    drop(engine);
+    for text in altered.iter().map(ToString::to_string) {
+        files::replace_private(&stored, &text).expect("write");
+        let keys = keys::AgentKeys::open(rig.state(), common::PASSPHRASE).expect("unlock");
+        let policy = rig.policy.clone();
+        let start = nostr_bbs_agent_signer::engine::Engine::start;
+        let why = start(rig.state(), policy, keys, now_secs()).expect_err("refused");
+        assert!(why.to_string().contains(name), "{why}");
+    }
+    files::replace_private(&stored, &good).expect("write");
+    let mut engine = rig.start(now_secs());
+    let answer = signed(peer.sign(&mut engine, "last", &draft, now_secs()));
+    assert_eq!(answer.content, "x");
 }
