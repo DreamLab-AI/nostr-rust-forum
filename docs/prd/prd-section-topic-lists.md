@@ -51,6 +51,6 @@ active in the newest-100-message window were in true order.
 
 The operator applies migration 0017 (`CREATE INDEX IF NOT EXISTS idx_events_topic_root_channel …`, ADR-2038 §7) to the relay
 database; until then the relay uses a bounded walk. On a deployment with the relay and both clients at this change: the relay's NIP-11 advertises `nostr_bbs.section_stats`; a
-member opening the 168-topic section sees every row in true order at first paint, with no reorder after; first paint at or
-under the previous 3.4–4.5 s; a non-member gets no figures; signed out, nothing for a gated section; D1 rows read per section
+member opening a section with many topics sees every row in true order at first paint, with no reorder after; first paint no
+slower than before (record the figures privately); a non-member gets no figures; signed out, nothing for a gated section; D1 rows read per section
 open within the ADR-2038 estimate.

@@ -34,10 +34,10 @@ Verified 2026-10-20 (UTC). `C` = `--config crates/nostr-bbs-relay-worker/wrangle
 | D1 `nostr-bbs-auth` | WebAuthn credentials, challenges, members, invitations, username reservations, agent_jobs, broker and ledger tables (25 tables) | `wrangler d1 export nostr-bbs-auth --remote $C --output auth.sql` | as above | export verified 2026-10-20; **import not rehearsed** |
 | D1 Time Travel (both) | point-in-time history (retention depends on the Cloudflare plan; confirm it, not verified here) | `wrangler d1 time-travel info <db> $C` | `wrangler d1 time-travel restore <db> --bookmark=<id> $C` (destructive, in place) | `info` verified; `restore` **deliberately not run** |
 | Durable Object (relay) | session state only, rebuilt on reconnect | none needed | none needed | by design |
-| KV `POD_META` `8ec8759a…` | pod metadata, 125 keys | `wrangler kv bulk get <keys.json> --namespace-id <id> --remote` (open beta) | `wrangler kv bulk put` | key count verified; bulk get not run |
-| KV `SEARCH_CONFIG` `440b1f07…` | search config, 1 key | as above | as above | key count verified |
+| KV `POD_META` `8ec8759a…` | pod metadata | `wrangler kv bulk get <keys.json> --namespace-id <id> --remote` (open beta) | `wrangler kv bulk put` | key count verified; bulk get not run |
+| KV `SEARCH_CONFIG` `440b1f07…` | search config | as above | as above | key count verified |
 | R2 `dreamlab-pods` (config: `nostr-bbs-pods`) | pod files | none in wrangler (see §7) | `wrangler r2 object put` per object | `r2 bucket info` verified |
-| R2 `dreamlab-vectors` (config: `nostr-bbs-vectors`) | search vectors, 1 object, 18.8 kB | none in wrangler | rebuildable by the search worker | `r2 bucket info` verified |
+| R2 `dreamlab-vectors` (config: `nostr-bbs-vectors`) | search vectors | none in wrangler | rebuildable by the search worker | `r2 bucket info` verified |
 
 Record each table's row count privately at every export: the comparison after a
 restore (§3) needs them.
@@ -103,8 +103,8 @@ Counted 2026-10-20 with `wrangler kv key list --namespace-id <id> --remote`.
 
 | Namespace | Id | Keys | Nature |
 |---|---|---|---|
-| POD_META | `8ec8759ab40d4709a831bf6b0e5241eb` | 125 | durable, back up |
-| SEARCH_CONFIG | `440b1f07ff224fb8ad644e094c6766c0` | 1 | durable, back up |
+| POD_META | `8ec8759ab40d4709a831bf6b0e5241eb` | present (record the count privately) | durable, back up |
+| SEARCH_CONFIG | `440b1f07ff224fb8ad644e094c6766c0` | present | durable, back up |
 | auth-worker-admin-kv | `761619675e114d53ab92d3895cd8c274` | 0 | empty |
 | dreamlab-admin-kv | `b294deb03d3a49df9ccb9bee41bcb5ef` | 0 | empty |
 | pod-worker-admin-kv | `9e414a16557a4c4b82a1c5dbffbd26b2` | 0 | empty |

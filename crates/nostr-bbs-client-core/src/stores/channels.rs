@@ -2909,8 +2909,8 @@ pub const HISTORY_WINDOW: usize = 3_000;
 
 /// Default window of a single thread's reply list (`topic:<root>` lists).
 /// A reply card renders ~45 DOM nodes (about twice a topic row) and its
-/// controls, so a thread holds fewer rows: at 3,000 a 50k-reply thread
-/// peaked at 179 MB of the 256 MiB wasm heap.
+/// controls, so a thread holds fewer rows: at the channel's window a long
+/// thread takes most of the wasm heap.
 pub const THREAD_WINDOW: usize = 1_200;
 
 /// The smallest window accepted: ten pages, so the older and newer loaders
