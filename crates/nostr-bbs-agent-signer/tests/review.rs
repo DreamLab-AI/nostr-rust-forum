@@ -1201,19 +1201,17 @@ int unlink(const char *path) {
 }
 "#;
 
-/// Run `deny` and kill it at `point`, before it has answered.
+/// Run `deny` and kill it at `point`, before it has answered. `library` is
+/// [`KILLED_WHILE_DENYING`], built.
 #[cfg(target_os = "linux")]
-fn deny_killed(rig: &Rig, id: &str, point: &str) {
+fn deny_killed(rig: &Rig, id: &str, point: &str, library: &Path) {
     use std::os::unix::process::ExitStatusExt;
     let run = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"))
         .args(["deny", "--state"])
         .arg(rig.state())
         .arg(id)
         .stdin(std::process::Stdio::null())
-        .env(
-            "LD_PRELOAD",
-            common::preloaded(rig.state(), "denying", KILLED_WHILE_DENYING),
-        )
+        .env("LD_PRELOAD", library)
         .env("KILLED_WHEN", point)
         .output()
         .expect("run");
@@ -1241,7 +1239,8 @@ fn a_stored_event_does_not_leave_once_its_denial_is_recorded() {
     let rig = Rig::new("", "");
     let (peer, draft, id, stored) = signed_and_waiting(&rig);
     let mut engine = rig.start(now_secs());
-    deny_killed(&rig, &id, "recorded");
+    let library = common::preloaded(rig.state(), "denying", KILLED_WHILE_DENYING);
+    deny_killed(&rig, &id, "recorded", &library);
     assert!(stored.exists());
     let answers = engine.poll(now_secs());
     let answer = peer.read(&answers[0], now_secs());
@@ -1261,7 +1260,8 @@ fn an_approval_is_not_signed_once_a_denial_is_recorded() {
     peer.connect(&mut engine, now);
     assert!(peer.sign(&mut engine, "1", &reply("x", now), now).is_none());
     let id = waiting(&rig).remove(0);
-    deny_killed(&rig, &id, "recorded");
+    let library = common::preloaded(rig.state(), "denying", KILLED_WHILE_DENYING);
+    deny_killed(&rig, &id, "recorded", &library);
     approve(&rig, &id, now_secs());
     let answers = engine.poll(now_secs());
     let answer = peer.read(&answers[0], now_secs());
@@ -1276,6 +1276,8 @@ fn an_approval_is_not_signed_once_a_denial_is_recorded() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_killed_denial_is_finished_and_logged() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let library = common::preloaded(dir.path(), "denying", KILLED_WHILE_DENYING);
     for point in ["recorded", "destroyed"] {
         for finished_by in ["a new start", "the running signer", "the owner"] {
             let what = format!("killed when {point}, finished by {finished_by}");
@@ -1285,7 +1287,7 @@ fn a_killed_denial_is_finished_and_logged() {
             let event: serde_json::Value = serde_json::from_str(&event).expect("json");
             let event = event["event"]["id"].as_str().expect("an id");
             let running = (finished_by == "the running signer").then(|| rig.start(now_secs()));
-            deny_killed(&rig, &id, point);
+            deny_killed(&rig, &id, point, &library);
             assert_eq!(stored.exists(), point == "recorded", "{what}");
             if finished_by == "the owner" {
                 let withdrawn = approvals::deny(rig.state(), &id, now_secs());

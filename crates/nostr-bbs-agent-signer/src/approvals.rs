@@ -523,23 +523,24 @@ fn misfit(text: &str) -> String {
     let Ok(whole) = serde_json::from_str::<Value>(text) else {
         return "not a stored event: it is not JSON".into();
     };
-    let is_tags = |v: &Value| {
+    type Fits = fn(&Value) -> bool;
+    let is_tags: Fits = |v| {
         let is_tag = |t: &Value| t.as_array().is_some_and(|t| t.iter().all(Value::is_string));
         v.as_array().is_some_and(|tags| tags.iter().all(is_tag))
     };
-    let is_optional_text = |v: &Value| v.is_null() || v.is_string();
-    let fields: [(&str, &str, &dyn Fn(&Value) -> bool); 11] = [
-        ("client", "text", &Value::is_string),
-        ("request", "text", &is_optional_text),
-        ("signed_at", "a whole number", &Value::is_u64),
-        ("event", "an object", &Value::is_object),
-        ("event.id", "text", &Value::is_string),
-        ("event.pubkey", "text", &Value::is_string),
-        ("event.created_at", "a whole number", &Value::is_u64),
-        ("event.kind", "a whole number", &Value::is_u64),
-        ("event.tags", "lists of text", &is_tags),
-        ("event.content", "text", &Value::is_string),
-        ("event.sig", "text", &Value::is_string),
+    let is_optional_text: Fits = |v| v.is_null() || v.is_string();
+    let fields: [(&str, &str, Fits); 11] = [
+        ("client", "text", Value::is_string),
+        ("request", "text", is_optional_text),
+        ("signed_at", "a whole number", Value::is_u64),
+        ("event", "an object", Value::is_object),
+        ("event.id", "text", Value::is_string),
+        ("event.pubkey", "text", Value::is_string),
+        ("event.created_at", "a whole number", Value::is_u64),
+        ("event.kind", "a whole number", Value::is_u64),
+        ("event.tags", "lists of text", is_tags),
+        ("event.content", "text", Value::is_string),
+        ("event.sig", "text", Value::is_string),
     ];
     for (name, wanted, fits) in fields {
         let found = whole.pointer(&format!("/{}", name.replace('.', "/")));
