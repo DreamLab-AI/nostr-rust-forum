@@ -485,7 +485,9 @@ async fn asked_again(url: &str, [admin, writer, reader]: [&Identity; 3], enforce
         &["title", "B"],
         &["col", "todo", "To do", "0"],
         &["col", "done", "Done", "1"],
+        &["col", "shipped", "Shipped", "2"],
         &["approval_col", "done"],
+        &["approval_col", "shipped"],
     ];
     let board = zoned(writer, 30301, start, cols, Some("plain"));
     accepted(&w.publish(&board, writer).await.unwrap());
@@ -645,6 +647,64 @@ async fn asked_again(url: &str, [admin, writer, reader]: [&Identity; 3], enforce
     );
     let moved = card("two", 23, "done", "text", None);
     accepted(&w.publish(&moved, writer).await.unwrap());
+
+    // Under the `d` of an undecided request its author can also send one for
+    // another text or column. An approval of the first is then worth nothing, and
+    // one of the second does not cover what the first asked for.
+    for (n, text, column, why) in [
+        (0, "other text", "done", "kanban_approval_text_changed"),
+        (1, "text", "shipped", "kanban_approval_column_mismatch"),
+    ] {
+        let name = format!("swapped-{n}");
+        let stored = card(&name, 0, "todo", "text", None);
+        accepted(&w.publish(&stored, writer).await.unwrap());
+        let shown = KanbanCard::from_event(&stored).unwrap();
+        let by_writer = signer("RELAY_WRITER_SK");
+        let request = create_card_approval_request_signer(&by_writer, &shown, "done", "")
+            .await
+            .unwrap();
+        let first = version(&request, writer, start + 10);
+        accepted(&w.publish(&first, writer).await.unwrap());
+        let changed = KanbanCard::from_event(&card(&name, 0, "todo", text, None)).unwrap();
+        let mut other = create_card_approval_request_signer(&by_writer, &changed, column, "")
+            .await
+            .unwrap();
+        let d = |e: &NostrEvent| e.tags.iter().position(|t| t[0] == "d").unwrap();
+        let at = d(&other);
+        other.tags[at] = first.tags[d(&first)].clone();
+        let second = version(&other, writer, start + 11);
+        accepted(&w.publish(&second, writer).await.unwrap());
+        let now_held = a.query(held(&first)).await.unwrap();
+        assert_eq!(now_held.len(), 1, "{now_held:?}");
+        assert_eq!(now_held[0].id, second.id);
+
+        let stale = approve(&by_admin, &first).await;
+        let answer = a.publish(&stale, admin).await.unwrap();
+        refused(&answer, "decision_request_not_case_request");
+        assert!(a
+            .query(json!({ "ids": [stale.id] }))
+            .await
+            .unwrap()
+            .is_empty());
+        accepted(
+            &a.publish(&approve(&by_admin, &second).await, admin)
+                .await
+                .unwrap(),
+        );
+        if !enforce {
+            continue; // The first of these moves would be stored.
+        }
+        let moves = [
+            (20, &first, "kanban_approval_request_missing"),
+            (22, &second, why),
+        ];
+        for (at, request, why) in moves {
+            let waiting = card(&name, at, "todo", "text", Some(&request.id));
+            accepted(&w.publish(&waiting, writer).await.unwrap());
+            let moved = card(&name, at + 1, "done", "text", None);
+            refused(&w.publish(&moved, writer).await.unwrap(), why);
+        }
+    }
 }
 
 /// Boards stored before the rule on empty zones, which the script puts straight

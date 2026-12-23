@@ -53,7 +53,10 @@ fn changed_since(then: &KanbanCard, now: &KanbanCard, target: &str) -> Option<&'
         return Some("it is in that column already");
     }
     if now.pending_move != then.pending_move {
-        return Some("another move of it was asked for or settled meanwhile");
+        return Some(match &now.pending_move {
+            Some((to, _)) if to == target => "it waits for another request for the same move",
+            _ => "another move of it was asked for or settled meanwhile",
+        });
     }
     None
 }
@@ -61,8 +64,15 @@ fn changed_since(then: &KanbanCard, now: &KanbanCard, target: &str) -> Option<&'
 /// Ask for `card` to be moved to `target`, then mark it as waiting.
 ///
 /// The mark goes on the card as `newest` gives it once the request is stored, so
-/// an edit made meanwhile stays. Asking again for the same move of the same text
-/// replaces the request, until the card is marked or the relay refuses it.
+/// an edit made meanwhile stays.
+///
+/// Asking again for the same move of the same text replaces a request only while
+/// no card can name it, that is until the relay has stored it and a card is about
+/// to be signed. From then on asking again makes a request of its own: the relay
+/// drops a request that is replaced, and a card that named it would wait for one
+/// that is not there. The relay may have stored a card whose answer was lost, was
+/// late or was a refusal, so no answer makes the request replaceable again. The
+/// cost is a spare open request, which moves nothing.
 ///
 /// # Errors
 ///
@@ -97,8 +107,9 @@ pub async fn ask_to_move(
     let unmarked =
         |why: &str| format!("The move was asked for, but the card does not show it: {why}");
     let now = newest().ok_or_else(|| unmarked("the card is not on this board now"))?;
+    // Before the card is signed: see above.
+    settled(&key);
     if let Some(why) = changed_since(card, &now, target) {
-        settled(&key);
         return Err(unmarked(why));
     }
     let waiting = create_card_signer(signer, &waiting_card(&now, target, request.id))
@@ -112,9 +123,7 @@ pub async fn ask_to_move(
             NotConfirmed::NoAnswer => "The move was asked for. The relay has not answered yet \
                                        whether the card shows it: check the board."
                 .into(),
-        })?;
-    settled(&key);
-    Ok(())
+        })
 }
 
 #[cfg(test)]
@@ -122,8 +131,8 @@ mod tests {
     use super::*;
     use crate::utils::host::{self, virtual_time};
     use leptos::prelude::Owner;
-    use nostr_bbs_core::signer::PrfSigner;
-    use nostr_bbs_core::NostrEvent;
+    use nostr_bbs_core::signer::{PrfSigner, SignerError};
+    use nostr_bbs_core::{NostrEvent, UnsignedEvent};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -163,7 +172,7 @@ mod tests {
     /// A member at a board: what they ask for, and what the board has by then.
     struct Member {
         relay: RelayConnection,
-        signer: Rc<PrfSigner>,
+        signer: Rc<dyn Signer>,
         newest: Rc<RefCell<Option<KanbanCard>>>,
     }
 
@@ -270,8 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn asking_again_replaces_the_request_until_the_card_is_marked() {
-        let d = |e: &NostrEvent| e.tags.iter().find(|t| t[0] == "d").unwrap()[1].clone();
+    fn asking_again_replaces_the_request_until_a_card_may_name_it() {
         with_member(|m| {
             m.ask(card(), "done");
             let first = m.sent_one();
@@ -309,22 +317,171 @@ mod tests {
             answer(&m.relay, &first, true, "");
             assert!(sent(&m.relay).is_empty(), "no card waits yet");
             answer(&m.relay, &again, true, "");
-            // Stored, but the card is not marked: still the same request.
-            answer(&m.relay, &m.sent_one(), false, "error: x");
-            virtual_time::settle();
-            let outcome = m.ask(card(), "done");
-            let last = m.sent_one();
-            assert_eq!(d(&last), d(&first));
-            answer(&m.relay, &last, true, "");
             let marked = m.sent_one();
             let waits_for = KanbanCard::from_event(&marked).unwrap().pending_move;
-            assert_eq!(waits_for, Some(("done".into(), last.id)));
-            answer(&m.relay, &marked, true, "");
+            assert_eq!(waits_for, Some(("done".into(), again.id)));
+        });
+    }
+
+    fn d(e: &NostrEvent) -> String {
+        e.tags.iter().find(|t| t[0] == "d").unwrap()[1].clone()
+    }
+
+    /// The request the card in `event` waits for.
+    fn waits_for(event: &NostrEvent) -> String {
+        let card = KanbanCard::from_event(event).unwrap();
+        card.pending_move.unwrap().1
+    }
+
+    /// Whether a relay that stored `requests` in turn still has the one `card`
+    /// waits for: it keeps the newest of each `d`.
+    fn is_held(requests: &[&NostrEvent], card: &NostrEvent) -> bool {
+        let named = waits_for(card);
+        let at = requests.iter().position(|r| r.id == named);
+        at.is_some_and(|at| requests[at + 1..].iter().all(|r| d(r) != d(requests[at])))
+    }
+
+    /// The card may be stored, and name the request, whatever was heard of it.
+    #[test]
+    fn a_request_a_card_may_name_is_never_replaced() {
+        for heard in [
+            None,
+            Some((false, "rate-limited: slow down")),
+            Some((false, "blocked: x")),
+            Some((true, "")),
+        ] {
+            with_member(|m| {
+                m.ask(card(), "done");
+                let first = m.sent_one();
+                answer(&m.relay, &first, true, "");
+                let marked = m.sent_one();
+                // The buttons are off, but another page of this app may ask.
+                m.ask(card(), "done");
+                let meanwhile = m.sent_one();
+                assert_ne!(d(&meanwhile), d(&first), "before the answer");
+                answer(&m.relay, &meanwhile, false, "blocked: x");
+                match heard {
+                    Some((ok, why)) => answer(&m.relay, &marked, ok, why),
+                    None => virtual_time::advance(60_000),
+                }
+                virtual_time::settle();
+                m.ask(card(), "done");
+                let second = m.sent_one();
+                assert_ne!(d(&second), d(&first), "{heard:?}");
+                assert!(is_held(&[&first, &meanwhile, &second], &marked));
+            });
+        }
+    }
+
+    /// The answer to the card was lost. The stored card, which names the first
+    /// request, is received while the second waits for its answer.
+    #[test]
+    fn a_marked_card_that_arrives_while_asking_again_keeps_its_request() {
+        with_member(|m| {
+            let outcome = m.ask(card(), "done");
+            let first = m.sent_one();
+            answer(&m.relay, &first, true, "");
+            let marked = m.sent_one();
+            virtual_time::advance(60_000);
+            let said = outcome.borrow().clone().unwrap().unwrap_err();
+            assert!(said.contains("has not answered yet"), "{said}");
+
+            let outcome = m.ask(card(), "done");
+            let second = m.sent_one();
+            *m.newest.borrow_mut() = KanbanCard::from_event(&marked);
+            answer(&m.relay, &second, true, "");
+            assert!(sent(&m.relay).is_empty(), "the card waits already");
+            let said = outcome.borrow().clone().unwrap().unwrap_err();
+            assert!(said.contains("another request for the same move"), "{said}");
+            assert!(is_held(&[&first, &second], &marked));
+        });
+    }
+
+    /// The same, but the stored card is received first, and marking it anew is
+    /// refused: it still names the first request.
+    #[test]
+    fn a_card_that_cannot_be_marked_anew_keeps_its_request() {
+        with_member(|m| {
+            m.ask(card(), "done");
+            let first = m.sent_one();
+            answer(&m.relay, &first, true, "");
+            let marked = m.sent_one();
+            virtual_time::advance(60_000);
+
+            let shown = KanbanCard::from_event(&marked).unwrap();
+            *m.newest.borrow_mut() = Some(shown.clone());
+            m.ask(shown.clone(), "done");
+            let second = m.sent_one();
+            answer(&m.relay, &second, true, "");
+            let again = m.sent_one();
+            answer(&m.relay, &again, false, "rate-limited: slow down");
+            virtual_time::settle();
+            assert!(is_held(&[&first, &second], &marked), "the card as stored");
+            assert!(is_held(&[&first, &second], &again), "or if it was stored");
+
+            let outcome = m.ask(shown, "done");
+            let third = m.sent_one();
+            answer(&m.relay, &third, true, "");
+            let last = m.sent_one();
+            answer(&m.relay, &last, true, "");
             virtual_time::settle();
             assert_eq!(*outcome.borrow(), Some(Ok(())));
-            // Asked for once more later: a new one.
-            m.ask(card(), "done");
-            assert_ne!(d(&m.sent_one()), d(&first));
+            let requests = [&first, &second, &third];
+            for stored in [&marked, &again, &last] {
+                assert!(is_held(&requests, stored));
+            }
+        });
+    }
+
+    /// Signs requests, but no card.
+    struct NoCards(PrfSigner);
+
+    #[async_trait::async_trait(?Send)]
+    impl Signer for NoCards {
+        fn public_key(&self) -> &str {
+            self.0.public_key()
+        }
+        async fn sign_event(&self, event: UnsignedEvent) -> Result<NostrEvent, SignerError> {
+            if event.kind == 30302 {
+                return Err(SignerError::SigningFailed("not now".into()));
+            }
+            self.0.sign_event(event).await
+        }
+        async fn nip44_encrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!()
+        }
+        async fn nip44_decrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!()
+        }
+        async fn nip04_encrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!()
+        }
+        async fn nip04_decrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+            unreachable!()
+        }
+    }
+
+    /// An extension may take its time over the card, and sign it after the member
+    /// has asked again: the request is let go before the card is signed.
+    #[test]
+    fn a_request_is_not_replaced_once_a_card_for_it_is_to_be_signed() {
+        with_member(|m| {
+            let signer = PrfSigner::new(nostr_bbs_core::generate_keypair().unwrap());
+            let member = Member {
+                relay: m.relay.clone(),
+                signer: Rc::new(NoCards(signer)),
+                newest: m.newest.clone(),
+            };
+            let ask = || {
+                let outcome = member.ask(card(), "done");
+                let request = member.sent_one();
+                answer(&member.relay, &request, true, "");
+                assert!(sent(&member.relay).is_empty(), "no card is signed");
+                let said = outcome.borrow().clone().unwrap().unwrap_err();
+                assert!(said.contains("not now"), "{said}");
+                request
+            };
+            assert_ne!(d(&ask()), d(&ask()));
         });
     }
 
@@ -374,11 +531,14 @@ mod tests {
     #[test]
     fn a_card_that_no_longer_fits_the_request_is_left_alone() {
         type Change = fn(&mut KanbanCard);
-        let changes: [(&str, Change); 4] = [
+        let changes: [(&str, Change); 5] = [
             ("text", |c| c.title = "T2".into()),
             ("text", |c| c.description = "other".into()),
             ("already", |c| c.column = "done".into()),
             ("another move", |c| {
+                c.pending_move = Some(("other".into(), "r".into()))
+            }),
+            ("another request for the same move", |c| {
                 c.pending_move = Some(("done".into(), "r".into()))
             }),
         ];

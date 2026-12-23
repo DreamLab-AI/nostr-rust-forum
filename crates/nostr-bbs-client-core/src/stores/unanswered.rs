@@ -54,7 +54,9 @@ async fn newer_version(signer: &dyn Signer, event: &NostrEvent) -> Result<NostrE
 /// attempt. `signer` signs both.
 ///
 /// The event stays kept, also once it is stored, until [`settled`] is called or
-/// the relay refuses it for good.
+/// the relay refuses it for good. The kept event holds the `d`: `build` may choose
+/// it at random. Call [`settled`] before anything that names the event by its id
+/// is sent, since the relay drops a version that is replaced.
 ///
 /// # Errors
 ///
