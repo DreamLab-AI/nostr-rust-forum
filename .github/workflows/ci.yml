@@ -35,6 +35,7 @@ on:
       - 'deny.toml'
       - 'rust-toolchain.toml'
       - 'forum.toml'
+      - 'contracts/kanban/**'
       - 'scripts/validate-forum-config.sh'
       - 'scripts/anti-drift-lint.sh'
       - 'scripts/tests/test_stratum_surfaces.py'
@@ -61,6 +62,7 @@ on:
       - 'deny.toml'
       - 'rust-toolchain.toml'
       - 'forum.toml'
+      - 'contracts/kanban/**'
       - 'scripts/validate-forum-config.sh'
       - 'scripts/anti-drift-lint.sh'
       - 'scripts/tests/test_stratum_surfaces.py'
@@ -217,6 +219,31 @@ jobs:
 
       - name: Pod worker serde_json key order (legacy bytes must not move)
         run: scripts/check-worker-serde-order.sh
+
+  # ---------------------------------------------------------------------------
+  # Minimum Rust — the versions the crates state (`rust-version`) build the
+  # locked tree. `+<version>` because rust-toolchain.toml selects stable.
+  # ---------------------------------------------------------------------------
+  minimum-rust:
+    name: minimum Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install the stated versions
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --target wasm32-unknown-unknown
+          rustup toolchain install 1.85.0 --profile minimal
+          sudo apt-get update && sudo apt-get install -y libc6-dev-i386
+
+      - name: Rust 1.89, the workspace
+        run: cargo +1.89.0 check --workspace --all-features --locked
+
+      - name: Rust 1.89, WebAssembly targets
+        run: cargo +1.89.0 check --workspace --exclude nostr-bbs-preview-fetcher --target wasm32-unknown-unknown --locked
+
+      - name: Rust 1.85, the crates that state it
+        run: cargo +1.85.0 check -p nostr-bbs-ascii -p nostr-bbs-poker -p nostr-bbs-emoji-gen --all-features --locked
 
   # ---------------------------------------------------------------------------
   # Browser storage tests — stored zone keys against a real IndexedDB
@@ -425,6 +452,7 @@ jobs:
       - test
       - test-security
       - wasm
+      - minimum-rust
       - doc
       - coverage
       - deny
@@ -437,6 +465,7 @@ jobs:
           echo "test:          ${{ needs.test.result }}"
           echo "test-security: ${{ needs.test-security.result }}"
           echo "wasm:          ${{ needs.wasm.result }}"
+          echo "minimum-rust:  ${{ needs.minimum-rust.result }}"
           echo "doc:           ${{ needs.doc.result }}"
           echo "coverage:      ${{ needs.coverage.result }}"
           echo "deny:          ${{ needs.deny.result }}"
@@ -448,6 +477,7 @@ jobs:
             "${{ needs.clippy.result }}" \
             "${{ needs.test.result }}" \
             "${{ needs.wasm.result }}" \
+            "${{ needs.minimum-rust.result }}" \
             "${{ needs.test-security.result }}" \
             "${{ needs.doc.result }}" \
             "${{ needs.coverage.result }}" \

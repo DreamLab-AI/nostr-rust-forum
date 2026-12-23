@@ -6,7 +6,7 @@ description = "Isolated link-preview fetcher: answers NIP-59 gift-wrapped previe
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
-rust-version = "1.85"
+rust-version = "1.89"
 # A deployment daemon for one host role, not a reusable library.
 publish = false
 

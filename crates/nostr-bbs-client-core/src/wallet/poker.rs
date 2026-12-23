@@ -77,7 +77,7 @@ pub struct Stakes {
 /// `None` when the big blind is zero or odd (the small blind must be a whole
 /// unit), when the buy-in is zero big blinds, or when the buy-in overflows.
 pub fn stakes_of(bb: u64, buyin_bb: u64) -> Option<Stakes> {
-    if bb == 0 || bb % 2 != 0 || buyin_bb == 0 {
+    if bb == 0 || !bb.is_multiple_of(2) || buyin_bb == 0 {
         return None;
     }
     let sb = bb / 2;
@@ -392,7 +392,11 @@ fn es_digits(f: f64) -> Result<(String, i32), PokerError> {
     let round_trips = |d: &str| {
         d.len() == k && format!("{}.{}e{exp}", &d[..1], &d[1..]).parse::<f64>().ok() == Some(f)
     };
-    let even = |d: &str| d.bytes().last().is_some_and(|b| (b - b'0') % 2 == 0);
+    let even = |d: &str| {
+        d.bytes()
+            .last()
+            .is_some_and(|b| (b - b'0').is_multiple_of(2))
+    };
     let chosen = [low, high]
         .into_iter()
         .filter(|d| round_trips(d))

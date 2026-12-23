@@ -17,6 +17,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     message by itself.
   - A message that could not be opened is set aside for the key sync too. Before, the sync asked about each one on every load.
   - Grants of keys removed at sign-out are fetched by id at the next sign-in, and stay noted until each is dealt with.
+- **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
+  - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
+  - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its
+    page exchange plain JavaScript objects, and the worker does not depend on `gloo`.
+  - Only the parts in use are built (`events`, `net`, `storage`, `timers`, `utils`), so `gloo-worker` and its `postcard`
+    leave the lock file too.
+- **The stated minimum Rust version is 1.89**, was 1.85. Locked dependencies already declare up to 1.89. It stays 1.85
+  for `nostr-bbs-ascii`, `nostr-bbs-poker` and `nostr-bbs-emoji-gen`, whose own dependencies declare no more than that.
+  A new CI job checks the locked tree with both; everything else in CI uses the current stable Rust.
+  With 1.89 stated, clippy asks for a few newer standard methods; the code uses them, with no change in behaviour.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox
@@ -101,6 +111,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+### Added
+
+- **Kanban contract amendment 1.2 (`contracts/kanban/v1/`, proposed, ADR-2035)**, `nostr-bbs-core`: agent columns
+  (`agent_col`), pinned references, agent intents with a prompt (carrying instructions, not the card's text), and approval requests that carry an agent's result,
+  matched to a card by its `card_text` and listed with a standing that takes the decision into account. No relay or client writes them yet.
+
+### Changed
+
+- `create_agent_intent_signer` gives each intent its own `d`, the card version and a seven-day `expiration`, so each
+  dispatch is kept under its own address. `KanbanError` gains `NotALiveCard`, `EncryptedCard`,
+  `IntentReadableBeyondCard` and `ResultReferenceTooLong`.
+- `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
+- A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
+  (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
+- An agent column is refused when the agent's key is a forum admin's or the caller cannot tell
+  (`agent_col_agent_is_admin`).
 
 ## [1.0.0-beta.26] — 2026-12-22
 
