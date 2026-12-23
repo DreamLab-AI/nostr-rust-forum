@@ -6,6 +6,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- **New `check_request_form`**, `nostr-bbs-core`: whether a kanban approval request has the form an approver could sign
+  for, judged from its tags alone. `card_to_approve` asks it first and accepts the same requests as before. A `board` that
+  is no board's coordinate now reads `CardCheckRefusal::BadBoard`, where it read `NotForThisBoard`, and a request without
+  `card_text` reads `TextNotNamed` before anything is said of its case, board or card.
 - The stated minimum Rust version is 1.89, was 1.85, and an older `cargo` refuses the crate. The features `did` and
   `rate-limit` need 1.89, through `solid-pod-rs`; without them 1.87 is enough for the code, but a crate states one number.
 - New `KanbanBoard::holds` and `fold_board_cards`: a board's cards, from the versions in its own zone. Use them instead of

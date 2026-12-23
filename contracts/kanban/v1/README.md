@@ -226,6 +226,22 @@ The check is pure:
     card_to_approve(board, versions, request)
         -> Result<MoveToApprove { card, column }, CardCheckRefusal>
 
+It first asks `check_request_form(request)`, which judges the tags alone,
+whatever the board and the card show. The first of these that holds is the
+answer:
+
+1. not a kanban approval request: `NotForThisBoard`;
+2. `d`, `e`, `k`, `a`, `board`, `card_d`, `target_col`, `card_text` or `zone`
+   twice or without a value: `UnclearTag`;
+3. `d`, `a`, `board`, `card_d` or `target_col` absent: `MissingTag`; then
+   `card_text` absent: `TextNotNamed`;
+4. another case or panel: a `d` outside the kanban namespace, an `a` other than
+   `30302:<64 lower-case hex>:<card_d>`, a `panel` tag, or an `e` marked
+   `appeal` or `supersedes`: `OtherCase`;
+5. `board` other than `30301:<64 lower-case hex>:<d>`: `BadBoard`.
+
+Then it judges the board and zone (`NotForThisBoard`), the card
+(`CardNotShown`), its text (`TextDiffers`) and the column (`ColumnNotShown`).
 It folds the stored versions with `fold_board_cards`, and recomputes
 `card_text_digest` from the card's title and description. It refuses a request
 that is not about one card move on this board, that says one of the tags it
