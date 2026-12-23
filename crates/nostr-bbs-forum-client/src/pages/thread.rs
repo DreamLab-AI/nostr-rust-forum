@@ -1370,6 +1370,14 @@ pub fn ThreadPage() -> impl IntoView {
 
             let relay = relay.clone();
             let reply_root = root.id.to_ascii_lowercase();
+            // An unsent reply goes back into the box, unless the page has gone
+            // or shows another topic by then.
+            let written_for = reply_root.clone();
+            let put_back = move |text: String| {
+                if opened_root.try_get_untracked().flatten() == Some(written_for) {
+                    let _ = restore_failed.try_set(Some(text));
+                }
+            };
             spawn_local(async move {
                 // Encrypted zone (ADR-2016): encrypt to the zone key, or refuse
                 // without one and hand the draft back.
@@ -1377,39 +1385,21 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(u) => u,
                     Err(e) => {
                         toasts.show(e, ToastVariant::Error);
-                        let _ = restore_failed.try_set(Some(original.clone()));
+                        put_back(original);
                         return;
                     }
                 };
                 match auth.sign_event_async(unsigned).await {
-                    Ok(signed) => {
-                        let original_for_ack = original.clone();
-                        let accepted_event = signed.clone();
-                        let reply_root = reply_root.clone();
-                        let on_ok = Rc::new(move |accepted: bool, message: String| {
-                            if accepted {
-                                on_own_reply(accepted_event.clone(), reply_root.clone());
-                                return;
-                            }
-                            let reason =
-                                if let Some(why) = zone_writer.refused(&accepted_event, &message) {
-                                    why
-                                } else if message.trim().is_empty() {
-                                    "Reply rejected by relay".to_string()
-                                } else {
-                                    format!("Reply rejected: {message}")
-                                };
-                            toasts.show(reason, ToastVariant::Error);
-                            let _ = restore_failed.try_set(Some(original_for_ack.clone()));
-                        });
-                        if let Err(e) = relay.publish_with_ack(&signed, Some(on_ok)) {
-                            toasts.show(format!("Send failed: {e}"), ToastVariant::Error);
-                            let _ = restore_failed.try_set(Some(original.clone()));
+                    Ok(signed) => match zone_writer.publish(&relay, &signed).await {
+                        Ok(()) => on_own_reply(signed, reply_root),
+                        Err(why) => {
+                            toasts.show(why, ToastVariant::Error);
+                            put_back(original);
                         }
-                    }
+                    },
                     Err(e) => {
                         toasts.show(format!("Failed to sign reply: {e}"), ToastVariant::Error);
-                        let _ = restore_failed.try_set(Some(original.clone()));
+                        put_back(original);
                     }
                 }
             });
@@ -1492,7 +1482,17 @@ pub fn ThreadPage() -> impl IntoView {
                     tags.push(vec!["p".to_string(), hex]);
                 }
             }
-            let (edited, typed) = (target_id.clone(), new_content.clone());
+            let typed = new_content.clone();
+            // An edit that was not published goes back into the box, unless
+            // the member has closed it or opened another post since.
+            let still_open =
+                move || editing_id.try_get_untracked().flatten() == Some(target_id.clone());
+            let open = still_open.clone();
+            let put_back = move |text: String| {
+                if open() {
+                    let _ = edit_restore.try_set(Some(text));
+                }
+            };
             let unsigned = nostr_bbs_core::UnsignedEvent {
                 pubkey,
                 created_at: now,
@@ -1511,7 +1511,7 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(u) => u,
                     Err(e) => {
                         toasts.show(e, ToastVariant::Error);
-                        let _ = edit_restore.try_set(Some(typed));
+                        put_back(typed);
                         return;
                     }
                 };
@@ -1521,19 +1521,19 @@ pub fn ThreadPage() -> impl IntoView {
                             Ok(()) => {
                                 toasts.show("Post edited".to_string(), ToastVariant::Success);
                                 // The member may have opened another one since.
-                                if editing_id.try_get_untracked().flatten() == Some(edited) {
+                                if still_open() {
                                     let _ = editing_id.try_set(None);
                                 }
                             }
                             Err(why) => {
                                 toasts.show(why, ToastVariant::Error);
-                                let _ = edit_restore.try_set(Some(typed));
+                                put_back(typed);
                             }
                         }
                     }
                     Err(e) => {
                         toasts.show(format!("Failed to sign edit: {e}"), ToastVariant::Error);
-                        let _ = edit_restore.try_set(Some(typed));
+                        put_back(typed);
                     }
                 }
             });

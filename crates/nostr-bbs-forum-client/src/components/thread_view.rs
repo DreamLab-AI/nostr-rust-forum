@@ -78,7 +78,7 @@ pub fn ThreadView(
     // Submit a kind-1111 reply
     let on_send_reply = move |_: leptos::ev::MouseEvent| {
         let content = reply_text.get_untracked();
-        if content.trim().is_empty() {
+        if content.trim().is_empty() || sending.get_untracked() {
             return;
         }
 

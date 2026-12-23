@@ -45,6 +45,9 @@ pub fn CreateEventModal(
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if submitting.get_untracked() {
+            return;
+        }
         error_msg.set(None);
 
         let t = title.get_untracked();
@@ -155,8 +158,12 @@ pub fn CreateEventModal(
                     match relay.publish_and_wait(&event).await {
                         Ok(()) => {
                             toasts_spawn.show("Event created", ToastVariant::Success);
-                            on_created.run(event_id);
-                            on_close.run(());
+                            // The page may have gone since, and its callbacks
+                            // with it: running one would panic.
+                            if !submitting.is_disposed() {
+                                on_created.run(event_id);
+                                on_close.run(());
+                            }
                         }
                         Err(why) => {
                             let msg = if why.contains("whitelist") {
@@ -174,11 +181,11 @@ pub fn CreateEventModal(
                 }
                 Err(e) => {
                     let msg = format!("Failed to create event: {e}");
-                    error_msg.set(Some(msg.clone()));
+                    let _ = error_msg.try_set(Some(msg.clone()));
                     toasts_spawn.show(msg, ToastVariant::Error);
                 }
             }
-            submitting.set(false);
+            let _ = submitting.try_set(false);
         });
     };
 

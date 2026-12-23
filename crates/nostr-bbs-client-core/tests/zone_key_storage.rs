@@ -249,6 +249,27 @@ async fn a_grant_the_relay_never_sends_is_not_looked_for_for_ever() {
     assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
 }
 
+/// Earlier versions noted the wrap ids alone.
+#[wasm_bindgen_test]
+async fn a_note_without_times_is_read_and_dated() {
+    let a = owner('a');
+    let db = device(&[]).await;
+    let note = key_owner::look_again_id(&a);
+    let marked = r#"["g1","mail"]"#;
+    db.put_zone_kv("processed_wraps:r", marked).await.unwrap();
+    db.put_zone_kv(&note, r#"["g1"]"#).await.unwrap();
+    assert_eq!(db.look_again_at_removed(&a).await.unwrap(), ["g1"]);
+    let mail = Some(vec!["mail".to_string()]);
+    assert_eq!(list(&db, "processed_wraps:r").await, mail);
+    let left = db.get_zone_kv(&note).await.unwrap().unwrap();
+    let left: Vec<LookAgain> = serde_json::from_str(&left).unwrap();
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    assert!(left.len() == 1 && left[0].id == "g1");
+    assert!(now - left[0].at < 60, "it can grow old from now on");
+    db.looked_at_again(&a, "g1").await.unwrap();
+    assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
+}
+
 #[wasm_bindgen_test]
 async fn a_removal_given_up_half_way_removes_nothing() {
     let a = owner('a');

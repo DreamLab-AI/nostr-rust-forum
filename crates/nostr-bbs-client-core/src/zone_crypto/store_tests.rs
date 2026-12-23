@@ -127,6 +127,28 @@ fn what_an_extension_opened_is_saved_at_once() {
 }
 
 #[test]
+fn a_post_refused_for_a_newer_key_asks_the_relay_for_the_grants_again() {
+    page(|| {
+        let s = sync(true, &[]);
+        let writer = ZoneWriter {
+            keys: Some(s.store),
+            channels: None,
+        };
+        let post = wrap(&s.me);
+        let before = s.relay.test_subscriptions().len();
+        assert_eq!(writer.refused(&post, "rate limited"), None);
+        assert_eq!(s.relay.test_subscriptions().len(), before);
+        let refusal = "blocked: zone key epoch superseded";
+        assert!(writer.refused(&post, refusal).is_some());
+        let subs = s.relay.test_subscriptions();
+        assert_eq!(subs.len(), before + 1);
+        assert!(serde_json::to_string(&subs[before].1)
+            .unwrap()
+            .contains(&s.me));
+    });
+}
+
+#[test]
 fn a_noted_grant_is_asked_for_by_id_until_it_is_dealt_with() {
     page(|| {
         let s = sync(false, &["noted"]);

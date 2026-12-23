@@ -1059,14 +1059,22 @@ pub fn SectionPage() -> impl IntoView {
                             let relay = composer_relay.get_value();
                             let body_for_restore = body.clone();
                             spawn_local(async move {
-                                match publish_topic_root(&auth, zone_writer, &relay, &cid, &body, mentions).await {
+                                let sent = publish_topic_root(&auth, zone_writer, &relay, &cid, &body, mentions).await;
+                                // The page may have gone, or show another section by now.
+                                let here = resolved_channel.try_get_untracked().flatten().is_some_and(|c| c.id == cid);
+                                match sent {
                                     Ok(()) => {
-                                        show_new_topic.set(false);
+                                        if here {
+                                            let _ = show_new_topic.try_set(false);
+                                        }
                                         toasts.show("Topic created".to_string(), ToastVariant::Success);
                                     }
                                     Err(e) => {
-                                        create_error.set(Some(e));
-                                        topic_restore.set(Some(body_for_restore));
+                                        toasts.show(format!("Topic not created: {e}"), ToastVariant::Error);
+                                        if here {
+                                            let _ = create_error.try_set(Some(e));
+                                            let _ = topic_restore.try_set(Some(body_for_restore));
+                                        }
                                     }
                                 }
                             });

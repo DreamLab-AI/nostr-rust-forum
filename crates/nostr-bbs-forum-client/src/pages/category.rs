@@ -448,6 +448,9 @@ pub fn CategoryPage() -> impl IntoView {
                                             type="button"
                                             disabled=move || creating.get() || topic_name.get().trim().len() < 3
                                             on:click=move |_| {
+                                                if creating.get_untracked() {
+                                                    return;
+                                                }
                                                 let title = topic_name.get_untracked();
                                                 let section_cid = selected_section.get_untracked();
                                                 if section_cid.is_empty() {
@@ -473,16 +476,22 @@ pub fn CategoryPage() -> impl IntoView {
                                                         &title,
                                                     ).await {
                                                         Ok(()) => {
-                                                            topic_name.set(String::new());
-                                                            show_new_topic.set(false);
+                                                            let _ = topic_name.try_set(String::new());
+                                                            let _ = show_new_topic.try_set(false);
                                                             toasts.show(
                                                                 "Topic created".to_string(),
                                                                 ToastVariant::Success,
                                                             );
                                                         }
-                                                        Err(e) => create_error.set(Some(e)),
+                                                        Err(e) => {
+                                                            toasts.show(
+                                                                format!("Topic not created: {e}"),
+                                                                ToastVariant::Error,
+                                                            );
+                                                            let _ = create_error.try_set(Some(e));
+                                                        }
                                                     }
-                                                    creating.set(false);
+                                                    let _ = creating.try_set(false);
                                                 });
                                             }
                                             class="za-solid disabled:bg-gray-600 disabled:cursor-not-allowed text-gray-900 font-semibold px-4 py-2 rounded-lg transition-colors text-sm"

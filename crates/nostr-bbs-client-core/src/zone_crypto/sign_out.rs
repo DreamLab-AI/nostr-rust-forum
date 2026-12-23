@@ -19,10 +19,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
 
+use crate::utils::host::spawn_local;
 use leptos::prelude::*;
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::NostrEvent;
-use wasm_bindgen_futures::spawn_local;
 
 use super::grant_backlog::{Attempt, SignerKind, WrapOutcome};
 use super::inbox_key::{self, Opener};
@@ -287,6 +287,10 @@ mod stayed_note {
     const ID: &str = "nostr_bbs_keys_stayed";
 
     fn storage() -> Option<web_sys::Storage> {
+        // Native builds (the unit tests) have no window to ask.
+        if cfg!(not(target_arch = "wasm32")) {
+            return None;
+        }
         web_sys::window()?.session_storage().ok()?
     }
     pub fn leave() {
@@ -723,6 +727,27 @@ async fn confirm<A>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_to_sign_out_holds_every_message_until_the_member_stays() {
+        use crate::utils::host::virtual_time as clock;
+        leptos::prelude::Owner::new().with(|| {
+            let out = SignOut {
+                auth: AuthStore::for_tests(),
+                store: None,
+                dialog: Memo::new(|_| None),
+            };
+            assert!(!has_begun());
+            let left = Rc::new(Cell::new(false));
+            let told = left.clone();
+            out.request("/".into(), move |_| told.set(true));
+            assert!(has_begun(), "from the press on");
+            out.choose(Choice::Stay);
+            assert!(!has_begun());
+            clock::settle();
+            assert!(!left.get() && !has_begun());
+        });
+    }
 
     #[test]
     fn signing_out_does_not_ask_about_a_message_set_aside() {

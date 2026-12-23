@@ -775,8 +775,7 @@ pub(crate) fn set_aside_for_tests(account: &str, id: &str) {
 
 /// Start a run the member did not press the button for.
 pub(crate) fn run_soon() {
-    #[cfg(target_arch = "wasm32")]
-    wasm_bindgen_futures::spawn_local(open_held(Run::Auto));
+    crate::utils::host::spawn_local(open_held(Run::Auto));
 }
 
 /// `wrap_id` is our own copy of a message sent from this page.
@@ -1024,6 +1023,7 @@ pub fn use_held_count() -> Memo<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::host::virtual_time as clock;
     use futures::executor::block_on;
     use nostr_bbs_core::gift_wrap::gift_wrap_with_signer;
 
@@ -1940,9 +1940,48 @@ mod tests {
         *me.during.borrow_mut() = Some(Box::new(|| sign_out::set_begun(true)));
         block_on(open_held(Run::Auto));
         assert_eq!(me.asked.get(), 2, "a run that was going ends");
+        // Opening starts again by itself.
         sign_out::set_begun(false);
-        block_on(open_held(Run::Auto));
+        clock::settle();
         assert_eq!((me.asked.get(), me.status().0), (6, 0));
+    }
+
+    #[test]
+    fn nothing_is_opened_in_a_page_that_signed_out() {
+        let me = extension();
+        me.choose(true);
+        let _ = me.open(&me.mail("late"));
+        sign_out::set_begun(false);
+        crate::auth::set_signed_out_here_for_tests(true);
+        for run in [Run::Auto, Run::Mail, Run::Keys] {
+            block_on(open_held(run));
+        }
+        crate::auth::set_signed_out_here_for_tests(false);
+        assert_eq!(me.asked.get(), 0);
+    }
+
+    #[test]
+    fn another_tabs_change_of_the_switch_ends_a_run_that_was_going() {
+        let me = extension();
+        me.choose(true);
+        let _ = me.open(&me.mail("a"));
+        let _ = me.open(&me.mail("b"));
+        let account = me.signer.public_key().to_string();
+        *me.during.borrow_mut() = Some(Box::new(move || choice::save(&account, false)));
+        block_on(open_held(Run::Auto));
+        assert_eq!((me.asked.get(), me.status().0), (2, 1));
+    }
+
+    #[test]
+    fn why_the_switch_was_turned_off_is_not_told_to_another_account() {
+        let (a, b) = (extension(), extension());
+        a.choose(true);
+        a.refuse_from.set(0);
+        let _ = a.open(&a.mail("x"));
+        block_on(open_held(Run::Auto));
+        assert_eq!(a.auto(), (false, Some(Why::Refused), false));
+        let _ = b.open(&b.mail("y"));
+        assert_eq!(b.auto(), (false, None, false));
     }
 
     #[test]

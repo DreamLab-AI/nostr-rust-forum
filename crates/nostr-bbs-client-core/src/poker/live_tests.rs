@@ -176,15 +176,21 @@ fn an_older_offer_never_replaces_a_newer_one() {
 }
 
 #[test]
-fn offers_of_the_same_second_are_told_apart_by_id() {
+fn of_offers_sent_in_one_second_the_last_to_come_counts() {
+    for order in ["ab", "ba"] {
+        Owner::new().with(|| {
+            let t = table(false);
+            for commit in order.split("").filter(|c| !c.is_empty()) {
+                t.offer(commit, 10);
+            }
+            t.open_them();
+            assert_eq!(t.commit().as_deref(), Some(&order[1..]));
+        });
+    }
+    // However they are opened.
     let mut newest = HashMap::new();
-    let mut take = |at: u64, id: &str| is_newest(&mut newest, "offer".into(), &(at, id.into()));
-    assert!(take(5, "b"));
-    assert!(!take(5, "a"));
-    assert!(take(5, "c"));
-    assert!(!take(4, "z"));
-    // Without ids the last one read counts.
-    assert!(take(7, "") && take(7, "") && !take(6, ""));
+    let mut take = |at, before| is_newest(&mut newest, "offer".into(), (at, before));
+    assert!(take(5, 2) && !take(5, 1) && take(5, 3) && !take(4, 9));
 }
 
 #[test]
@@ -233,6 +239,36 @@ fn a_challenge_settled_later_does_not_come_back_when_its_older_messages_are_read
         t.house_says(waiting("y"), 8);
         let shown = t.store.waiting.get_untracked().map(|w| w.commit);
         assert_eq!(shown.as_deref(), Some("z"));
+    });
+}
+
+#[test]
+fn a_group_whose_hand_is_over_does_not_come_back_when_its_older_messages_are_read() {
+    Owner::new().with(|| {
+        let t = table(true);
+        let over = serde_json::json!({
+            "t": "done", "commit": "g", "seat": 0, "opponent": "ab".repeat(32), "house": true,
+            "view": {
+                "seat": 0, "street": "river", "board": [], "phase": "done", "toAct": -1,
+                "currentBet": 0, "button": 0, "sb": 1, "bb": 2, "pot": 0, "seats": [],
+            },
+            "log": [], "secret": "", "nonces": [], "seed": "",
+            "record": {
+                "type": "Hand", "v": 0, "variant": "holdem-limit",
+                "seed": "", "sb": 1, "bb": 2, "ante": 0, "button": 0, "seats": [], "board": [],
+                "actions": [], "result": {"showdown": false, "pot": 0, "winners": []},
+            },
+            "root": "r", "buyin": 100, "settlement": null,
+        });
+        t.house_says(over, 10);
+        assert!(t.store.finished.get_untracked().is_some(), "read");
+        let group = serde_json::json!({"t": "group", "table": {
+            "commit": "g", "bb": 2, "sb": 1, "buyin": 100,
+            "players": [t.store.me(), "ab".repeat(32)], "max": 6,
+            "expires": LiveStore::now() + 100,
+        }});
+        t.house_says(group, 20);
+        assert!(t.store.group.get_untracked().is_none());
     });
 }
 

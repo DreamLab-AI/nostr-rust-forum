@@ -94,6 +94,9 @@ pub fn ScheduleGameModal(
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if submitting.get_untracked() {
+            return;
+        }
         error_msg.set(None);
         let t = title.get_untracked().trim().to_string();
         if t.is_empty() {
@@ -167,8 +170,8 @@ pub fn ScheduleGameModal(
                 {
                     Ok(e) => e,
                     Err(e) => {
-                        error_msg.set(Some(format!("Could not create the event: {e}")));
-                        submitting.set(false);
+                        let _ = error_msg.try_set(Some(format!("Could not create the event: {e}")));
+                        let _ = submitting.try_set(false);
                         return;
                     }
                 };
@@ -179,8 +182,8 @@ pub fn ScheduleGameModal(
                 } else {
                     format!("Event not published: {why}")
                 };
-                error_msg.set(Some(msg));
-                submitting.set(false);
+                let _ = error_msg.try_set(Some(msg));
+                let _ = submitting.try_set(false);
                 return;
             }
             toasts.show("Game scheduled", ToastVariant::Success);
@@ -203,8 +206,12 @@ pub fn ScheduleGameModal(
                     ToastVariant::Success,
                 );
             }
-            submitting.set(false);
-            on_close.run(());
+            // The page may have gone since, and its callbacks with it: running
+            // one would panic.
+            if !submitting.is_disposed() {
+                submitting.set(false);
+                on_close.run(());
+            }
         });
     };
 

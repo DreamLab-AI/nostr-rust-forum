@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use nostr_bbs_core::event::compute_event_id;
 use nostr_bbs_core::gift_wrap::{gift_wrap_with_signer_kind, unwrap_gift_with_signer_kind};
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::NostrEvent;
@@ -85,17 +84,21 @@ impl AwaitedOffer {
     }
 }
 
-/// When the house sent a message, and the message's id. Messages are read in
-/// no useful order; this tells which is newer. Without an id, of two sent in
-/// one second the last read counts.
-type Stamp = (u64, String);
+/// When the house sent a message, in seconds, and how many messages had come
+/// before it. Messages are opened in no useful order; this tells which is
+/// newer. Of two sent in one second the later to come counts: while the table
+/// is open the relay passes them on as the house sent them. Stored ones it
+/// lists by a time that says nothing, so there the older of two offers of one
+/// second can win; the house then answers a deal with a new offer, and the
+/// member deals again.
+type Stamp = (u64, u64);
 
 /// Whether nothing newer than `stamp` has been read about `about`; if so it
 /// is noted in `newest`.
-fn is_newest(newest: &mut HashMap<String, Stamp>, about: String, stamp: &Stamp) -> bool {
-    let newer = newest.get(&about).is_none_or(|last| stamp >= last);
+fn is_newest(newest: &mut HashMap<String, Stamp>, about: String, stamp: Stamp) -> bool {
+    let newer = newest.get(&about).is_none_or(|last| stamp >= *last);
     if newer {
-        newest.insert(about, stamp.clone());
+        newest.insert(about, stamp);
     }
     newer
 }
@@ -318,6 +321,8 @@ pub struct LiveStore {
     caught_up: StoredValue<bool>,
     /// The newest message of each kind the house sent, by what it is about.
     newest: StoredValue<HashMap<String, Stamp>>,
+    /// How many messages have come.
+    arrived: StoredValue<u64>,
     /// Hands finished this session.
     pub history: RwSignal<Vec<HistoryRow>>,
     /// Net over the session.
@@ -642,6 +647,7 @@ impl LiveStore {
             unopened: RwSignal::new(HashSet::new()),
             caught_up: StoredValue::new(false),
             newest: StoredValue::new(HashMap::new()),
+            arrived: StoredValue::new(0),
             history: RwSignal::new(Vec::new()),
             session_net: RwSignal::new(0),
             hands_played: RwSignal::new(0),
@@ -731,8 +737,15 @@ impl LiveStore {
         }
         let store = *self;
         let on_event: EventCallback = Rc::new(move |event: NostrEvent| {
+            let before = store.arrived.try_update_value(|n| {
+                *n += 1;
+                *n - 1
+            });
+            let Some(before) = before else {
+                return;
+            };
             host::spawn_local(async move {
-                store.process(event).await;
+                store.process(event, before).await;
             });
         });
         let on_stored = Rc::new(move |signed_in: bool| {
@@ -1576,7 +1589,8 @@ impl LiveStore {
         });
     }
 
-    async fn process(&self, event: NostrEvent) {
+    /// Read `event`, which came after `before` others.
+    async fn process(&self, event: NostrEvent, before: u64) {
         // an event already in flight when the table closed finds the store
         // gone, before or after the unwrap: drop it
         let Some(signer) = self.signer.try_get_value() else {
@@ -1586,7 +1600,7 @@ impl LiveStore {
         let (store, again) = (*self, event.clone());
         let retry = move || {
             let event = again.clone();
-            host::spawn_local(async move { store.process(event).await });
+            host::spawn_local(async move { store.process(event, before).await });
         };
         let Some(signer) = crate::dm::opening::open_for_reader(&event, &signer, retry) else {
             if self.caught_up.try_get_value() == Some(true) {
@@ -1623,25 +1637,18 @@ impl LiveStore {
                 return;
             }
         };
-        self.on_message(
-            msg,
-            (
-                unwrapped.rumor.created_at,
-                hex::encode(compute_event_id(&unwrapped.rumor)),
-            ),
-        );
+        self.on_message(msg, (unwrapped.rumor.created_at, before));
     }
 
     /// Whether a message sent at `stamp` is the newest about `about`.
-    fn newest(&self, about: String, stamp: &Stamp) -> bool {
+    fn newest(&self, about: String, stamp: Stamp) -> bool {
         self.newest
             .try_update_value(|n| is_newest(n, about, stamp))
             .unwrap_or(false)
     }
 
-    fn on_message(&self, msg: ToHero, sent: Stamp) {
-        let at = sent.0;
-        let stamp: Stamp = (at, String::new());
+    fn on_message(&self, msg: ToHero, stamp: Stamp) {
+        let at = stamp.0;
         match msg {
             ToHero::Offer {
                 v,
@@ -1666,7 +1673,7 @@ impl LiveStore {
                     return;
                 }
                 // the house keeps only its last commitment
-                if !self.newest("offer".into(), &sent) {
+                if !self.newest("offer".into(), stamp) {
                     return;
                 }
                 if self.stake_bb.get_untracked() == 0 {
@@ -1700,7 +1707,7 @@ impl LiveStore {
                 self.busy.set(false);
             }
             ToHero::Group { table } => {
-                if !self.newest(table.commit.clone(), &stamp) {
+                if !self.newest(table.commit.clone(), stamp) {
                     return;
                 }
                 let me = self.me.try_get_value().unwrap_or_default();
@@ -1721,7 +1728,7 @@ impl LiveStore {
                 buyin,
                 expires,
             } => {
-                if !self.newest(commit.clone(), &stamp) {
+                if !self.newest(commit.clone(), stamp) {
                     return;
                 }
                 self.challenges.update(|c| {
@@ -1752,7 +1759,7 @@ impl LiveStore {
                     }
                 });
                 self.remember_choices();
-                if !self.newest(commit.clone(), &stamp) || !self.newest("waiting".into(), &stamp) {
+                if !self.newest(commit.clone(), stamp) || !self.newest("waiting".into(), stamp) {
                     return;
                 }
                 self.waiting.set(Some(Waiting {
@@ -1762,7 +1769,7 @@ impl LiveStore {
                 }));
             }
             ToHero::Declined { commit, by } => {
-                if !self.newest(commit.clone(), &stamp) {
+                if !self.newest(commit.clone(), stamp) {
                     return;
                 }
                 let citizen = self.citizen();
@@ -1803,7 +1810,7 @@ impl LiveStore {
                 log,
                 players,
             } => {
-                self.newest(commit.clone(), &stamp);
+                self.newest(commit.clone(), stamp);
                 let current = self.done.with_value(|d| {
                     self.shown
                         .with_value(|s| state_is_current(d, s.as_ref(), &commit, at, log.len()))
@@ -1827,7 +1834,7 @@ impl LiveStore {
                         m.insert(commit.clone(), Vec::new());
                     }
                 });
-                self.newest("waiting".into(), &stamp);
+                self.newest("waiting".into(), stamp);
                 self.waiting.set(None);
                 if self
                     .group
@@ -1867,7 +1874,7 @@ impl LiveStore {
                 transfers,
                 proofs,
             } => {
-                self.newest(commit.clone(), &stamp);
+                self.newest(commit.clone(), stamp);
                 if !self
                     .done
                     .try_update_value(|d| d.insert(commit.clone()))
@@ -1903,7 +1910,7 @@ impl LiveStore {
                 });
             }
             ToHero::Voided { commit, why, .. } => {
-                self.newest(commit.clone(), &stamp);
+                self.newest(commit.clone(), stamp);
                 // no funds move for a voided hand; the deal it reveals is
                 // not needed to know that, so the table just clears it
                 self.done.update_value(|d| {

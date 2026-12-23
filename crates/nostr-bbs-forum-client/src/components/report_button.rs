@@ -64,7 +64,7 @@ pub fn ReportButton(
 
     let on_submit = move |_: leptos::ev::MouseEvent| {
         let reason = selected_reason.get_untracked();
-        if reason.is_empty() {
+        if reason.is_empty() || submitting.get_untracked() {
             return;
         }
 

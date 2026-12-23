@@ -174,6 +174,27 @@ impl LookAgain {
     }
 }
 
+/// One entry of the list as it may be stored: earlier versions wrote the wrap
+/// id alone.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum StoredLookAgain {
+    /// With the time.
+    Dated(LookAgain),
+    /// The wrap id alone.
+    Undated(String),
+}
+
+impl StoredLookAgain {
+    /// The entry. One without a time counts from `now`, when it is first read.
+    pub fn dated(self, now: u64) -> LookAgain {
+        match self {
+            Self::Dated(noted) => noted,
+            Self::Undated(id) => LookAgain { id, at: now },
+        }
+    }
+}
+
 /// Prefix of [`look_again_id`].
 pub const KV_LOOK_AGAIN: &str = "look_again:v1:";
 

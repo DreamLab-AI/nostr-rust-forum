@@ -21,7 +21,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::zone_crypto::key_owner::{self, LookAgain, MintDecision, Owner, PutDecision};
+use crate::zone_crypto::key_owner::{
+    self, LookAgain, MintDecision, Owner, PutDecision, StoredLookAgain,
+};
 use crate::zone_crypto::log_out::{self, Plan};
 use crate::zone_crypto::unbound_tickets::{self, HeldTicket};
 use wasm_bindgen::prelude::*;
@@ -306,6 +308,16 @@ async fn list_in<T: serde::de::DeserializeOwned>(
     id: &str,
 ) -> Result<Vec<T>, JsValue> {
     Ok(read_list_in(kv, id).await?.unwrap_or_default())
+}
+
+/// The grants noted in record `id` ([`key_owner::look_again_id`]).
+async fn noted_in(
+    kv: &web_sys::IdbObjectStore,
+    id: &str,
+    now: u64,
+) -> Result<Vec<LookAgain>, JsValue> {
+    let list: Vec<StoredLookAgain> = list_in(kv, id).await?;
+    Ok(list.into_iter().map(|n| n.dated(now)).collect())
 }
 
 /// The list in record `id`, empty without one, or `None` if it is unreadable.
@@ -685,8 +697,8 @@ impl ForumDb {
             }
             if !plan.unmark.is_empty() {
                 let id = key_owner::look_again_id(owner);
-                let mut list: Vec<LookAgain> = list_in(&kv, &id).await?;
                 let at = (js_sys::Date::now() / 1000.0) as u64;
+                let mut list = noted_in(&kv, &id, at).await?;
                 list.extend(
                     plan.unmark
                         .iter()
@@ -718,17 +730,15 @@ impl ForumDb {
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
         let kv = tx.object_store(STORE_ZONE_KV)?;
-        let mut noted: Vec<LookAgain> = list_in(&kv, &again).await?;
-        let all = noted.len();
         let now = (js_sys::Date::now() / 1000.0) as u64;
+        let mut noted = noted_in(&kv, &again, now).await?;
         noted.retain(|n| n.is_due(now));
         if noted.is_empty() {
             idb_request_result(&kv.delete(&JsValue::from_str(&again))?).await?;
             return Ok(Vec::new());
         }
-        if noted.len() < all {
-            put_list_in(&kv, &again, &noted).await?;
-        }
+        // Always written back: an entry without a time has one from now on.
+        put_list_in(&kv, &again, &noted).await?;
         let grants: Vec<String> = noted.into_iter().map(|n| n.id).collect();
         let ids = idb_request_result(&kv.get_all_keys()?).await?;
         let ids: js_sys::Array = ids.dyn_into().unwrap_or_else(|_| js_sys::Array::new());
@@ -751,7 +761,8 @@ impl ForumDb {
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
         let kv = tx.object_store(STORE_ZONE_KV)?;
-        let mut list: Vec<LookAgain> = list_in(&kv, &note).await?;
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        let mut list = noted_in(&kv, &note, now).await?;
         list.retain(|n| n.id != id);
         if list.is_empty() {
             idb_request_result(&kv.delete(&JsValue::from_str(&note))?).await?;

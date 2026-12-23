@@ -172,12 +172,42 @@ fn a_refused_post_edit_or_event_keeps_its_text() {
     let events = code(include_str!("views/events.rs"));
     let event = between(&events, "let create_event = {", "view! {");
     let (before, after) = event
-        .split_once("if let Err(why) = relay.publish_and_wait(&signed).await {")
+        .split_once("match relay.publish_and_wait(&signed).await { Ok(()) => {")
         .expect("waits for the relay");
-    assert!(!before.contains("new_title.set("));
-    assert!(after
-        .split_once("return; }")
-        .unwrap()
-        .1
-        .contains("new_title.set("));
+    assert!(!before.contains("new_title.set(") && !before.contains("new_title.try_set("));
+    let yes = after.split_once("Err(why) =>").unwrap().0;
+    assert!(yes.contains("new_title.try_set(String::new())"));
+}
+
+/// The relay may answer when the page has gone: running one of its callbacks
+/// then panics. And a second press must not send the same thing twice.
+#[test]
+fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
+    let thread = code(include_str!("views/thread.rs"));
+    let events = code(include_str!("views/events.rs"));
+    let edit = between(&thread, "let save_edit = {", "let delete_post = {");
+    let post = between(&thread, "let submit = {", "let on_pick_file = {");
+    let event = between(&events, "let create_event = {", "view! {");
+    for (form, busy) in [
+        (&edit, "saving"),
+        (&post, "sending"),
+        (&event, "publishing"),
+    ] {
+        let refused = format!("|| {busy}.get_untracked() {{ return; }}");
+        assert!(form.contains(&refused), "{busy}");
+        assert_eq!(form.matches(&format!("{busy}.set(true);")).count(), 1);
+        let after = form
+            .split_once("wasm_bindgen_futures::spawn_local(")
+            .unwrap()
+            .1;
+        assert!(after.contains(&format!("let _ = {busy}.try_set(false); }});")));
+        assert!(!after.contains(".set("), "a signal of the page: {busy}");
+    }
+    assert!(post.contains(
+        "if !sending.is_disposed() { on_sent.run(()); } \
+         else if load_draft(Some(&me), &cid).trim() == sent { save_draft(Some(&me), &cid, \"\"); }"
+    ));
+    assert_eq!(post.matches(".run(").count(), 1);
+    assert!(events.contains("prop:disabled=move || publishing.try_get().unwrap_or(false)"));
+    assert!(thread.contains("prop:disabled=move || saving.try_get().unwrap_or(false)"));
 }
