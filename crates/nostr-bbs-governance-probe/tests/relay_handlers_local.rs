@@ -12,8 +12,9 @@ mod net;
 use net::{now_secs, Http, Identity, Ok_, RelaySession};
 use nostr_bbs_core::signer::{PrfSigner, Signer};
 use nostr_bbs_core::{
-    create_card_approval_request_signer, create_card_result_approval_request_signer, KanbanCard,
-    NostrEvent, PinnedRef, RunRef, UnsignedEvent,
+    create_card_approval_request_signer, create_card_approval_response_with_reasoning_signer,
+    create_card_result_approval_request_signer, KanbanCard, NostrEvent, PinnedRef, RunRef,
+    UnsignedEvent,
 };
 use serde_json::{json, Value};
 
@@ -86,6 +87,7 @@ fn the_handlers_ask_the_rules() {
         events(&url, &admin, &member).await;
         cards(&url, [&admin, &member, &writer, &reader]).await;
         requests(&url, &admin, &writer, true).await;
+        asked_again(&url, [&admin, &writer, &reader], true).await;
         empty_zones(&url, &admin, &member).await;
         stored_empty_zones(&url, &admin, &member).await;
         removals(&url, &base, &admin, &member).await;
@@ -459,10 +461,190 @@ fn a_request_no_approver_could_sign_for_is_stored_while_the_gate_warns() {
     let url = local_relay();
     let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
     let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
-    on_one_thread(requests(&url, &admin, &writer, false));
+    let reader = Identity::from_env("RELAY_READER_SK").unwrap();
+    on_one_thread(async {
+        requests(&url, &admin, &writer, false).await;
+        asked_again(&url, [&admin, &writer, &reader], false).await;
+    });
 }
 
-/// A board or card whose zone tag names no zone is not stored, whoever signs.
+/// A client that had no answer sends its request again as a newer version under
+/// the same `d`: which of the two the case holds, what a decision on the other
+/// is worth, and who may do it. `signed_at` counts from a time in the past, so
+/// that no two versions share a second.
+async fn asked_again(url: &str, [admin, writer, reader]: [&Identity; 3], enforce: bool) {
+    let start = now_secs() - 1000;
+    let mut a = RelaySession::connect(url, admin).await.unwrap();
+    let mut w = RelaySession::connect(url, writer).await.unwrap();
+    let mut r = RelaySession::connect(url, reader).await.unwrap();
+    let by_admin = signer("RELAY_ADMIN_SK");
+    let board_d = format!("again-{}-{enforce}", now_secs());
+    let coord = format!("30301:{}:{board_d}", writer.pubkey());
+    let cols: &[&[&str]] = &[
+        &["d", &board_d],
+        &["title", "B"],
+        &["col", "todo", "To do", "0"],
+        &["col", "done", "Done", "1"],
+        &["approval_col", "done"],
+    ];
+    let board = zoned(writer, 30301, start, cols, Some("plain"));
+    accepted(&w.publish(&board, writer).await.unwrap());
+    // Version `at` of a card, in `col`, waiting for `request` if it names one.
+    let card = |d: &str, at: u64, col: &str, text: &str, request: Option<&str>| {
+        let mut t = vec![
+            vec!["d", d],
+            vec!["a", &coord],
+            vec!["title", "T"],
+            vec!["s", col],
+            vec!["zone", "plain"],
+        ];
+        t.extend(request.map(|id| vec!["pending_move", "done", id]));
+        let t: Vec<&[&str]> = t.iter().map(Vec::as_slice).collect();
+        signed(writer, 30302, start + at, &t, text)
+    };
+    // The same request, by `who`, as signed at `at`.
+    let version = |of: &NostrEvent, who: &Identity, at: u64| {
+        who.sign(UnsignedEvent {
+            pubkey: who.pubkey().to_string(),
+            created_at: at,
+            kind: of.kind,
+            tags: of.tags.clone(),
+            content: of.content.clone(),
+        })
+        .unwrap()
+    };
+    async fn approve(by: &PrfSigner, request: &NostrEvent) -> NostrEvent {
+        let why = Some("read the card and agree with the move");
+        create_card_approval_response_with_reasoning_signer(by, request, true, why)
+            .await
+            .unwrap()
+    }
+    let held = |request: &NostrEvent| {
+        let d = nostr_bbs_core::governance::extract_d_tag(&request.tags).unwrap();
+        json!({ "kinds": [31402], "#d": [d] })
+    };
+    // What the gate says of a move it would not let pass: `warn` only logs it.
+    let gated = |answer: &Ok_, why: &str| {
+        if enforce {
+            refused(answer, why);
+        } else {
+            accepted(answer);
+        }
+    };
+
+    // The first version was stored, though its sender never heard so.
+    let stored = card("one", 0, "todo", "text", None);
+    accepted(&w.publish(&stored, writer).await.unwrap());
+    let shown = KanbanCard::from_event(&stored).unwrap();
+    let request =
+        create_card_approval_request_signer(&signer("RELAY_WRITER_SK"), &shown, "done", "")
+            .await
+            .unwrap();
+    let first = version(&request, writer, start + 10);
+    accepted(&w.publish(&first, writer).await.unwrap());
+
+    // Nobody else can replace it, nor can a version of the same second or older.
+    let theirs = version(&request, reader, start + 11);
+    let answer = r.publish(&theirs, reader).await.unwrap();
+    refused(&answer, "case_held_by_another_request");
+    let mut same_second = first.clone();
+    same_second.content = r#"{"fields":{},"reasoning":"other"}"#.into();
+    for at in [10, 9] {
+        let other = version(&same_second, writer, start + at);
+        let answer = w.publish(&other, writer).await.unwrap();
+        refused(&answer, "case_held_by_another_request");
+    }
+    let now_held = a.query(held(&first)).await.unwrap();
+    assert_eq!(now_held.len(), 1, "{now_held:?}");
+    assert_eq!(now_held[0].id, first.id);
+
+    // Sent again, it takes the place of the first, also when that comes late.
+    let second = version(&request, writer, start + 11);
+    accepted(&w.publish(&second, writer).await.unwrap());
+    let answer = w.publish(&first, writer).await.unwrap();
+    refused(&answer, "case_held_by_another_request");
+    let now_held = a.query(held(&first)).await.unwrap();
+    assert_eq!(now_held.len(), 1, "{now_held:?}");
+    assert_eq!(now_held[0].id, second.id);
+
+    // An approval signed for the first is refused and not stored, and a card
+    // that names the first goes nowhere.
+    let stale = approve(&by_admin, &first).await;
+    let answer = a.publish(&stale, admin).await.unwrap();
+    refused(&answer, "decision_request_not_case_request");
+    let ask = json!({ "ids": [stale.id] });
+    assert!(a.query(ask).await.unwrap().is_empty());
+    if enforce {
+        let names_first = card("one", 20, "todo", "text", Some(&first.id));
+        accepted(&w.publish(&names_first, writer).await.unwrap());
+        let moved = card("one", 21, "done", "text", None);
+        let answer = w.publish(&moved, writer).await.unwrap();
+        refused(&answer, "kanban_approval_request_missing");
+    }
+
+    // The one that is held can be approved, for its text, once.
+    let names_second = card("one", 22, "todo", "text", Some(&second.id));
+    accepted(&w.publish(&names_second, writer).await.unwrap());
+    let good = approve(&by_admin, &second).await;
+    accepted(&a.publish(&good, admin).await.unwrap());
+    if enforce {
+        let moved = card("one", 23, "done", "other text", None);
+        let answer = w.publish(&moved, writer).await.unwrap();
+        refused(&answer, "kanban_approval_text_changed");
+    }
+    let moved = card("one", 24, "done", "text", None);
+    accepted(&w.publish(&moved, writer).await.unwrap());
+
+    // Approved before it was sent again: the second is refused, and the approval
+    // is for a card that names the first, and for no other card.
+    let stored = card("two", 0, "todo", "text", None);
+    accepted(&w.publish(&stored, writer).await.unwrap());
+    let shown = KanbanCard::from_event(&stored).unwrap();
+    let request =
+        create_card_approval_request_signer(&signer("RELAY_WRITER_SK"), &shown, "done", "")
+            .await
+            .unwrap();
+    let first = version(&request, writer, start + 10);
+    accepted(&w.publish(&first, writer).await.unwrap());
+    accepted(
+        &a.publish(&approve(&by_admin, &first).await, admin)
+            .await
+            .unwrap(),
+    );
+    let second = version(&request, writer, start + 11);
+    let answer = w.publish(&second, writer).await.unwrap();
+    refused(&answer, "case_held_by_another_request");
+    accepted(
+        &w.publish(&card("three", 0, "todo", "text", Some(&first.id)), writer)
+            .await
+            .unwrap(),
+    );
+    let answer = w
+        .publish(&card("three", 1, "done", "text", None), writer)
+        .await
+        .unwrap();
+    gated(&answer, "kanban_approval_card_mismatch");
+    accepted(
+        &w.publish(&card("two", 20, "todo", "text", Some(&second.id)), writer)
+            .await
+            .unwrap(),
+    );
+    if enforce {
+        let answer = w
+            .publish(&card("two", 21, "done", "text", None), writer)
+            .await
+            .unwrap();
+        refused(&answer, "kanban_approval_request_missing");
+    }
+    accepted(
+        &w.publish(&card("two", 22, "todo", "text", Some(&first.id)), writer)
+            .await
+            .unwrap(),
+    );
+    let moved = card("two", 23, "done", "text", None);
+    accepted(&w.publish(&moved, writer).await.unwrap());
+}
+
 /// Boards stored before the rule on empty zones, which the script puts straight
 /// into the database: how each is settled, as the runbook says.
 async fn stored_empty_zones(url: &str, admin: &Identity, member: &Identity) {
@@ -483,6 +665,14 @@ async fn stored_empty_zones(url: &str, admin: &Identity, member: &Identity) {
         let mut found = s.query(ask).await.unwrap();
         assert!(found.len() < 2, "{found:?}");
         found.pop().map(|e| e.id)
+    }
+    // The relay removes the row just after its `OK` to the deletion.
+    async fn gone_soon(s: &mut RelaySession, owner: &Identity, d: &str) {
+        let start = std::time::Instant::now();
+        while id_of(s, owner, d).await.is_some() {
+            assert!(start.elapsed().as_secs() < 20, "{d} is still there");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 
     // Until its board is settled, a card on it is refused, to an admin too.
@@ -510,13 +700,14 @@ async fn stored_empty_zones(url: &str, admin: &Identity, member: &Identity) {
     let old = id_of(&mut m, member, "old-own").await.unwrap();
     let gone = signed(member, 5, now, &[&["e", &old]], "");
     accepted(&m.publish(&gone, member).await.unwrap());
+    gone_soon(&mut m, member, "old-own").await;
     accepted(&m.publish(&new, member).await.unwrap());
 
     // A member's, by an admin.
     let old = id_of(&mut a, member, "old-gone").await.unwrap();
     let gone = signed(admin, 5, now, &[&["e", &old]], "");
     accepted(&a.publish(&gone, admin).await.unwrap());
-    assert_eq!(id_of(&mut a, member, "old-gone").await, None);
+    gone_soon(&mut a, member, "old-gone").await;
 
     // And the cards of the settled boards can be written.
     for (owner, d) in [(admin, "old-admin"), (member, "old-own")] {
@@ -528,6 +719,7 @@ async fn stored_empty_zones(url: &str, admin: &Identity, member: &Identity) {
     }
 }
 
+/// A board or card whose zone tag names no zone is not stored, whoever signs.
 async fn empty_zones(url: &str, admin: &Identity, member: &Identity) {
     let now = now_secs();
     for who in [admin, member] {
