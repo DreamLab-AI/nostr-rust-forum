@@ -118,3 +118,16 @@ fn an_extension_is_not_asked_at_start_for_messages_already_announced() {
     assert!(key.contains("dm.subscribe_incoming(&r, signer, &me);"));
     assert!(between(extension, "", "}").contains("start_incoming_watcher(&r, signer, &me);"));
 }
+
+#[test]
+fn signing_out_settles_the_stored_keys_first() {
+    assert!(code(include_str!("app.rs")).contains("<SignOutDialog />"));
+    let page = code(include_str!("views/system.rs"));
+    assert!(page.contains("sign_out.request("));
+    assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    let view = code(include_str!("components.rs"));
+    let dialog = view.split_once("fn SignOutDialog()").unwrap().1;
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+    assert!(dialog.contains("sign_out.choose(Choice::Stay)"));
+    assert!(dialog.contains("show_what_stayed();"));
+}

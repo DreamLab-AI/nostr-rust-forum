@@ -307,3 +307,57 @@ pub fn OpenMessages() -> impl IntoView {
         </Show>
     }
 }
+
+/// The dialog signing out may need: what stays on this device, and what
+/// checking would ask of a signing extension. Mounted once.
+#[component]
+pub fn SignOutDialog() -> impl IntoView {
+    use nostr_bbs_client_core::zone_crypto::sign_out::{show_what_stayed, use_sign_out, Choice};
+    let sign_out = use_sign_out();
+    show_what_stayed();
+    // Focus goes in with each step, so that Escape and Tab work and the
+    // page's own shortcuts do not act behind the dialog.
+    let frame = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        if sign_out.dialog.with(Option::is_some) {
+            if let Some(el) = frame.get() {
+                let _ = el.focus();
+            }
+        }
+    });
+    view! {
+        <Show when=move || sign_out.dialog.with(Option::is_some)>
+            <div
+                node_ref=frame
+                tabindex="-1"
+                class="bbs-overlay"
+                role="dialog"
+                aria-modal="true"
+                aria-label=move || sign_out.dialog.get().map(|d| d.title)
+                data-testid="sign-out-dialog"
+                on:keydown=move |ev| {
+                    ev.stop_propagation();
+                    if ev.key() == "Escape" {
+                        sign_out.choose(Choice::Stay);
+                    }
+                }
+            >
+                <div class="bbs-modal">
+                    <div class="bbs-modal-body tui-stack" style="padding:1rem" aria-live="polite">
+                        {move || sign_out.dialog.get().map(|d| view! {
+                            <strong>{d.title}</strong>
+                            {d.text.into_iter().map(|t| view! { <p class="tui-muted">{t}</p> }).collect_view()}
+                            {d.buttons.into_iter().map(|(choice, label)| view! {
+                                <button
+                                    type="button"
+                                    class="bbs-btn bbs-btn-sm"
+                                    on:click=move |_| sign_out.choose(choice)
+                                >"[ "{label}" ]"</button>
+                            }).collect_view()}
+                        })}
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}
