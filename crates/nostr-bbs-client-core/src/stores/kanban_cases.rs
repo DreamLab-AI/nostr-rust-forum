@@ -206,8 +206,8 @@ impl KanbanCases {
         }
     }
 
-    /// A store for the current page: it asks again for what failed once the
-    /// reader is signed in, and closes what it opened when the page goes.
+    /// A store for the current page: each time the reader is signed in, on a new
+    /// connection too, it asks for every card again, and it closes what it opened when the page goes.
     pub fn for_page(relay: &RelayConnection) -> Self {
         let relay = StoredValue::new_local(relay.clone());
         let store = Self {
@@ -219,7 +219,7 @@ impl KanbanCases {
                 .try_with_value(|r| r.authenticated())
                 .is_some_and(|s| s.get());
             if signed_in && was == Some(false) {
-                store.try_again();
+                let _ = relay.try_with_value(|r| store.load_again(r, true));
             }
             signed_in
         });
@@ -305,12 +305,16 @@ impl KanbanCases {
     /// had stopped, ask for every other one again too: it may have changed since.
     pub fn retry(&self, relay: &RelayConnection) {
         let stopped = self.changes_refused.try_get_untracked() == Some(true);
+        self.load_again(relay, stopped);
+    }
+
+    /// Ask again for what could not be loaded, and with `all` for the rest too:
+    /// after a break, the relay sends only the newest of the changes missed.
+    fn load_again(&self, relay: &RelayConnection, all: bool) {
         let failed = self.loads.try_update(|held| {
             let mut failed: Vec<CaseKey> = Vec::new();
             for (key, load) in held.iter_mut() {
-                if matches!(load, Load::Failed | Load::InPart)
-                    || (stopped && *load == Load::Answered)
-                {
+                if matches!(load, Load::Failed | Load::InPart) || (all && *load == Load::Answered) {
                     *load = Load::Waiting;
                     failed.push(key.clone());
                 }
@@ -1111,6 +1115,25 @@ mod tests {
             relay.authenticated().set(true);
             settle();
             assert_eq!(batches(&relay).len(), 1);
+
+            // A break in the connection: everything is asked for once more when
+            // the reader is signed in again, and the changes go on.
+            relay.test_receipt(&batches(&relay)[0].0, true);
+            assert!(batches(&relay).is_empty());
+            let before = changes(&relay);
+            relay.test_socket_closed();
+            relay.authenticated().set(false);
+            settle();
+            relay.test_clear_sent();
+            relay.test_socket_opened();
+            let sent = relay.test_sent().concat();
+            assert!(sent.contains(&before[0]), "asked for again: {sent}");
+            assert!(batches(&relay).is_empty());
+            relay.authenticated().set(true);
+            settle();
+            assert_eq!(batches(&relay).len(), 1);
+            assert_eq!(changes(&relay), before);
+            assert!(!cases.updates_stopped());
         });
         owner.cleanup();
         assert!(relay.test_subscriptions().is_empty());
