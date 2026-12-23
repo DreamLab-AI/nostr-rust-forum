@@ -47,6 +47,17 @@ run_test() {
   cargo test --manifest-path "$root/Cargo.toml" -p nostr-bbs-governance-probe \
     --test relay_handlers_local "$1" -- --ignored --nocapture
 }
+# Each different line, from its first word on, of a move the gate would refuse.
+would_refuse() {
+  sed -n 's/\x1b\[[0-9;]*m//g; s/^.*\(kanban approval gate (warn): .*\)$/\1/p' "$state/wrangler.log" | LC_ALL=C sort -u
+}
+# No line of the kanban gate holds an event id or a key.
+gate_log_names_nothing() {
+  if grep -E 'kanban (approval|deletion) gate' "$state/wrangler.log" | grep -Eq '[0-9a-f]{64}'; then
+    log "a line of the kanban gate names an event or a key"
+    exit 1
+  fi
+}
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   log "building the relay worker"
@@ -102,6 +113,9 @@ d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) 
 
 log "running the test"
 run_test the_handlers_ask_the_rules
+run_test a_move_without_an_approval_is_refused_while_the_gate_enforces
+if [ -n "$(would_refuse)" ]; then log "an enforcing gate logs what it would refuse"; exit 1; fi
+gate_log_names_nothing
 
 kill "$wrangler_pid"
 wait "$wrangler_pid" 2>/dev/null || true
@@ -112,4 +126,9 @@ for why in unclear_tag missing_tag other_case bad_board; do
   case "$warned" in *"would refuse: kanban_request_$why"*) ;; *) log "not logged: $why"; exit 1 ;; esac
 done
 if printf '%s\n' "$warned" | grep -Eq '[0-9a-f]{64}'; then log "a warning names an event or a key"; exit 1; fi
+run_test a_move_without_an_approval_is_stored_while_the_gate_warns
+expected='kanban approval gate (warn): would refuse: kanban_approval_deletion_entry
+kanban approval gate (warn): would refuse: kanban_approval_missing'
+[ "$(would_refuse)" = "$expected" ] || { log "the gate logged: $(would_refuse)"; exit 1; }
+gate_log_names_nothing
 log "passed against $url"

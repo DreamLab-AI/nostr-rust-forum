@@ -160,6 +160,23 @@ pub(crate) fn should_release_claim(stored_after: Option<bool>) -> bool {
     stored_after == Some(false)
 }
 
+/// Logged in either mode when a deletion's targets could not be read. Like every
+/// line of the gate it says what happened, and not to which event, author, board
+/// or card: an operator finds those in the database
+/// (`docs/runbooks/kanban-card-zones.md`).
+const DELETION_READ_FAILED_LINE: &str = "kanban deletion gate: target read failed";
+
+/// Logged in either mode when a card's board could not be read.
+const BOARD_READ_FAILED_LINE: &str = "kanban approval gate: board read failed";
+
+/// The line `warn` logs for what `enforce` would refuse: the reason alone.
+pub(crate) fn would_refuse_line(reason: ApprovalRefusal) -> String {
+    format!(
+        "kanban approval gate (warn): would refuse: {}",
+        reason.token()
+    )
+}
+
 /// Rollout mode of the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GateMode {
@@ -372,7 +389,7 @@ impl NostrRelayDO {
             {
                 Ok(rows) => targets.extend(rows),
                 Err(()) => {
-                    console_warn!("kanban deletion gate: target read failed for {}", event.id);
+                    console_warn!("{DELETION_READ_FAILED_LINE}");
                     return None;
                 }
             }
@@ -405,7 +422,7 @@ impl NostrRelayDO {
             {
                 Ok(rows) => targets.extend(rows),
                 Err(()) => {
-                    console_warn!("kanban deletion gate: target read failed for {}", event.id);
+                    console_warn!("{DELETION_READ_FAILED_LINE}");
                     return None;
                 }
             }
@@ -488,7 +505,7 @@ impl NostrRelayDO {
         let board = match self.kanban_board(board_pk, board_d).await {
             Ok(b) => b,
             Err(()) => {
-                console_warn!("kanban approval gate: board read failed for {}", event.id);
+                console_warn!("{BOARD_READ_FAILED_LINE}");
                 // A card with a column may be entering a gated one: refuse
                 // rather than let a transient error open the gate.
                 return if incoming.column.is_empty() {
@@ -1564,5 +1581,60 @@ mod tests {
         )
         .expect("a kanban approval projects onto its case");
         assert_eq!(projection.outcome, "approve");
+    }
+
+    // -- Log lines ---------------------------------------------------------------
+
+    /// Every `console_` statement of `src`, on one line each.
+    fn log_statements(src: &str) -> Vec<String> {
+        src.split("console_")
+            .skip(1)
+            .map(|rest| rest.split(");").next().unwrap())
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    #[test]
+    fn a_log_line_gives_the_reason_alone() {
+        assert_eq!(
+            would_refuse_line(ApprovalRefusal::Missing),
+            "kanban approval gate (warn): would refuse: kanban_approval_missing"
+        );
+        assert_eq!(
+            would_refuse_line(ApprovalRefusal::DeletionEntry),
+            "kanban approval gate (warn): would refuse: kanban_approval_deletion_entry"
+        );
+        assert_eq!(
+            DELETION_READ_FAILED_LINE,
+            "kanban deletion gate: target read failed"
+        );
+        assert_eq!(
+            BOARD_READ_FAILED_LINE,
+            "kanban approval gate: board read failed"
+        );
+    }
+
+    /// All the gate logs, in either mode. No statement is given the event, so a
+    /// new one that names it, its author, board or card has to change this list.
+    #[test]
+    fn the_gate_logs_these_lines_and_no_others() {
+        let own = include_str!("kanban_gate.rs");
+        let own = own.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            log_statements(own),
+            [
+                r#"log!("kanban approval gate: mode {}", mode.as_str()"#,
+                r#"warn!("{KANBAN_APPROVAL_GATE_VAR}={raw:?} unrecognised; using warn""#,
+                r#"warn!("{DELETION_READ_FAILED_LINE}""#,
+                r#"warn!("{DELETION_READ_FAILED_LINE}""#,
+                r#"warn!("{BOARD_READ_FAILED_LINE}""#,
+            ]
+        );
+        let handler: Vec<String> = log_statements(include_str!("nip_handlers.rs"))
+            .into_iter()
+            .filter(|s| s.contains("kanban"))
+            .collect();
+        let refusal = r#"warn!("{}", kanban_gate::would_refuse_line(reason)"#;
+        assert_eq!(handler, [refusal; 3]);
     }
 }
