@@ -387,7 +387,7 @@ pub fn decode_row(b: &[u8]) -> Option<Row> {
     let len = usize::from(b[0]).min(MAX_ID_LEN);
     let id = std::str::from_utf8(&b[1..=len]).ok()?.to_string();
     let mut vec = [0f32; DIM];
-    for (i, c) in b[ID_SLOT..ROW_BYTES].chunks_exact(4).enumerate() {
+    for (i, c) in b[ID_SLOT..ROW_BYTES].as_chunks::<4>().0.iter().enumerate() {
         vec[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
     }
     Some(Row {

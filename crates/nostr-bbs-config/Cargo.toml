@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-config"
 keywords = ["nostr", "bbs", "config", "decentralized", "toml"]
 categories = ["config", "data-structures"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 serde = { workspace = true }

@@ -10,7 +10,7 @@ homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
 documentation = "https://docs.rs/nostr-bbs-auth-worker"
 keywords = ["nostr", "bbs", "cloudflare-workers", "webauthn", "authentication"]
 categories = ["web-programming", "authentication"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [lib]
 crate-type = ["cdylib"]

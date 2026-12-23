@@ -10,7 +10,7 @@ homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
 documentation = "https://docs.rs/nostr-bbs-forum-client"
 keywords = ["nostr", "bbs", "leptos", "wasm", "forum"]
 categories = ["web-programming", "wasm"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [[bin]]
 name = "nostr-bbs-forum-client"

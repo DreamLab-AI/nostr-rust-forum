@@ -58,7 +58,7 @@ fn clip(packets: &[Vec<u8>]) -> Option<Vec<u8>> {
 }
 
 fn wav(bytes: &[u8]) -> bool {
-    if !(46..=384044).contains(&bytes.len()) || bytes.len() % 2 != 0 {
+    if !(46..=384044).contains(&bytes.len()) || !bytes.len().is_multiple_of(2) {
         return false;
     }
     let n = bytes.len() as u32;

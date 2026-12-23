@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-setup-skill"
 keywords = ["nostr", "bbs", "deployment", "cli", "onboarding"]
 categories = ["command-line-utilities", "development-tools"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [features]
 default = []

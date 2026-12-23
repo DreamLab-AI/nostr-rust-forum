@@ -41,7 +41,7 @@ pub fn rgba_to_luma(rgba: &[u8], w: usize, h: usize) -> Option<Zeroizing<Vec<u8>
         return None;
     }
     let mut out = Zeroizing::new(Vec::with_capacity(w * h));
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let (r, g, b) = (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]));
         // Transparent pixels (an alpha-only PNG) read as white paper.
         let y = if px[3] == 0 {
