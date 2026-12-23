@@ -7,6 +7,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Kanban approval requests are checked for their form when they are written**, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`, both clients. No schema change.
+  - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
+    twice, blank or missing, a claim to another case or panel, or a board that is none. The builders' requests, and an
+    agent's with its result, are stored as before. Whether the card exists and what it says is still the approver's check.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox

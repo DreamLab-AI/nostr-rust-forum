@@ -13,6 +13,10 @@ match it.
 | `blocked: kanban_card_zone_mismatch` | the card version's zone is not its stored board's |
 | `blocked: kanban_board_zone_fixed` | the board version's zone is not the stored one's (an admin's own boards are exempt) |
 | `blocked: kanban_reference_zone_mismatch` | an intent, approval request or calendar event about a board does not carry that board's zone |
+| `blocked: kanban_request_unclear_tag` | an approval request says something twice, or leaves it blank |
+| `blocked: kanban_request_missing_tag` | an approval request lacks a tag every card move has |
+| `blocked: kanban_request_other_case` | an approval request also claims to be about something other than a card move |
+| `blocked: kanban_request_bad_board` | an approval request names something that is not a board |
 | `error: could not look up the board; retry` | storage failed; nothing was stored |
 
 ## Deployment
@@ -92,6 +96,18 @@ A request made before it named the text, or before the shared builder, is listed
 reject it and ask again. A request is not made for a card whose title or id, or a column whose id, is over 200
 characters, shows nothing, or holds a control, separator, text-direction or invisible character. The message gives that
 character's code point: change the title. The flags of England, Scotland and Wales are built from such characters.
+
+The relay refuses to store a kanban request in a form that no approver could sign for, by the approver's own rule
+(`card_to_approve`). When several reasons hold, the answer is the first of these, whatever the order of the tags:
+
+1. `kanban_request_unclear_tag`
+2. `kanban_request_missing_tag`
+3. `kanban_request_other_case`
+4. `kanban_request_bad_board`
+
+The check that a kanban request's `d` starts with `kanban-approval:` comes before all four, and so answers for a missing
+`d`. The board's zone is looked at after them. The relay does not judge whether the board, card or column exists, or the card's text: those can change
+after the request is made, and the approver is shown them.
 
 ## Deleting
 

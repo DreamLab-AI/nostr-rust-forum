@@ -1461,6 +1461,12 @@ impl NostrRelayDO {
             Self::send_ok(ws, &event.id, false, reason);
             return;
         }
+        // A kanban request no approver could sign for is not stored either
+        // (`kanban_request.rs`).
+        if let Some(reason) = super::kanban_request::request_form_refusal(&event) {
+            Self::send_ok(ws, &event.id, false, reason);
+            return;
+        }
         if governance::is_governance_kind(event.kind)
             && event.kind != governance::KIND_ACTION_RESPONSE
             && !nostr_bbs_core::is_kanban_approval_request(&event)
