@@ -238,7 +238,8 @@ answer:
 4. another case or panel: a `d` outside the kanban namespace, an `a` other than
    `30302:<64 lower-case hex>:<card_d>`, a `panel` tag, or an `e` marked
    `appeal` or `supersedes`: `OtherCase`;
-5. `board` other than `30301:<64 lower-case hex>:<d>`: `BadBoard`.
+5. `board` other than `30301:<64 lower-case hex>:<d>`, with a `d` that is not
+   empty: `BadBoard` (vectors under `request_forms`).
 
 Then it judges the board and zone (`NotForThisBoard`), the card
 (`CardNotShown`), its text (`TextDiffers`) and the column (`ColumnNotShown`).

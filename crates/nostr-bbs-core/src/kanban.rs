@@ -4321,6 +4321,8 @@ mod tests {
                 "30301:aa:board1".into(),
                 CardCheckRefusal::BadBoard,
             ),
+            ("board", "30301::".into(), CardCheckRefusal::BadBoard),
+            ("board", "30301::x".into(), CardCheckRefusal::BadBoard),
         ] {
             let mut request = well_formed();
             for t in request.tags.iter_mut().filter(|t| t[0] == name) {

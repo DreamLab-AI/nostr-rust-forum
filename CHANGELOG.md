@@ -10,7 +10,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **New `check_request_form`**, `nostr-bbs-core`: whether a kanban approval request has the form an approver could sign
   for, judged from its tags alone. `card_to_approve` asks it first and accepts the same requests as before. A `board` that
   is no board's coordinate now reads `CardCheckRefusal::BadBoard`, where it read `NotForThisBoard`, and a request without
-  `card_text` reads `TextNotNamed` before anything is said of its case, board or card.
+  `card_text` reads `TextNotNamed` before anything is said of its case, board or card. A `KanbanBoard` built by hand
+  with a key that is not 64 lower-case hex digits is now `BadBoard` too.
+  The relay asks `check_request_form`; a `board` that is not `30301:<64 lower-case hex>:<d>` is refused as
+  `kanban_request_bad_board`.
 - **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
   `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said

@@ -22611,5 +22611,223 @@
         "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
       ]
     }
+  ],
+  "request_forms": [
+    {
+      "name": "board-of-a-board",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": null
+    },
+    {
+      "name": "board-with-no-key-and-no-d",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301::"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": "BadBoard"
+    },
+    {
+      "name": "board-with-no-d",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": "BadBoard"
+    },
+    {
+      "name": "board-with-no-key",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301::x"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": "BadBoard"
+    }
   ]
 }
