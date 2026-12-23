@@ -1592,7 +1592,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <span class="text-sm">{crate::utils::relay_url::brand_label()}</span>
                         </div>
                         <div class="flex items-center gap-3 text-xs text-gray-600">
-                            <span>"End-to-end encrypted"</span>
+                            <span>"Private message text is end-to-end encrypted"</span>
                             <span class="text-gray-700">"|"</span>
                             <span>"Built with Rust + WASM"</span>
                             <span class="text-gray-700">"|"</span>

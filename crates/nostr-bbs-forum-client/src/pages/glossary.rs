@@ -73,23 +73,24 @@ pub fn GlossaryPage() -> impl IntoView {
                          might be watching it — only ever sees gibberish."
                     </p>
                     <p class="text-gray-400">
-                        "Your private messages on this forum are end-to-end encrypted, so no one \
-                         in the middle can read them."
+                        "The text of your private messages on this forum is end-to-end encrypted, so \
+                         no one in the middle can read it. Pictures you add to a private message are not \
+                         encrypted."
                     </p>
                 </Entry>
 
                 <Entry id="nip44" title="\"NIP-44 Encrypted\"">
                     <p>
                         "\"NIP-44\" is simply the name of the modern encryption recipe this forum \
-                         uses to scramble private messages. \"NIP\" stands for "
+                         uses to scramble the text of private messages. \"NIP\" stands for "
                         <em>"Nostr Implementation Possibility"</em>
                         " — a numbered standard that apps agree to follow so they all encrypt \
                          and decrypt the same way."
                     </p>
                     <p class="text-gray-400">
-                        "In short: \"NIP-44 encrypted\" means your message is locked with a \
+                        "In short: \"NIP-44 encrypted\" means the text of your message is locked with a \
                          strong, well-reviewed method that only you and the recipient can open. \
-                         See "
+                         Pictures are not encrypted. See "
                         <a href="#encryption" class="text-amber-400 hover:text-amber-300 underline">
                             "end-to-end encryption"
                         </a>
@@ -135,7 +136,8 @@ pub fn GlossaryPage() -> impl IntoView {
                          — it also "
                         <em>"gift wraps"</em>
                         " the whole message so that even the fact that you two are talking, and \
-                         when, is hidden from onlookers. Only the recipient can unwrap it."
+                         when, is hidden from onlookers. Only the recipient can unwrap it. \
+                         Pictures are not encrypted."
                     </p>
                     <p class="text-gray-400">
                         "A "
