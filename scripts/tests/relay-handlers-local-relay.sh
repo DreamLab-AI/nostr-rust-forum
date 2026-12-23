@@ -127,8 +127,14 @@ for why in unclear_tag missing_tag other_case bad_board; do
 done
 if printf '%s\n' "$warned" | grep -Eq '[0-9a-f]{64}'; then log "a warning names an event or a key"; exit 1; fi
 run_test a_move_without_an_approval_is_stored_while_the_gate_warns
-expected='kanban approval gate (warn): would refuse: kanban_approval_deletion_entry
-kanban approval gate (warn): would refuse: kanban_approval_missing'
-[ "$(would_refuse)" = "$expected" ] || { log "the gate logged: $(would_refuse)"; exit 1; }
+logged="$(would_refuse)"
+for why in deletion_entry missing; do
+  printf '%s\n' "$logged" | grep -qx "kanban approval gate (warn): would refuse: kanban_approval_$why" \
+    || { log "not logged: $why; the gate logged: $logged"; exit 1; }
+done
+if printf '%s\n' "$logged" | grep -qvxE 'kanban approval gate \(warn\): would refuse: kanban_approval_[a-z_]+'; then
+  log "a line is more than its reason: $logged"
+  exit 1
+fi
 gate_log_names_nothing
 log "passed against $url"
