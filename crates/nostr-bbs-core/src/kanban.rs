@@ -5431,7 +5431,7 @@ mod tests {
             };
             let read = |ds: &[Vec<String>]| parse_agent_intent(&with(ds)).map(|i| i.d_tag);
             assert_eq!(read(&[]), Ok(None));
-            assert_eq!(read(&[d.clone()]), Ok(Some(d[1].clone())));
+            assert_eq!(read(std::slice::from_ref(&d)), Ok(Some(d[1].clone())));
             let longer = tag(&["d", &d[1], "more"]);
             for ds in [
                 vec![tag(&["d"])],
