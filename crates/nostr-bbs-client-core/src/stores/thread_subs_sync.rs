@@ -53,6 +53,9 @@
 //!   subscribing and unsubscribing schedule one; read markers ride along with
 //!   the next such publish, or go alone at most once per
 //!   [`EXTENSION_MARKER_INTERVAL_MS`].
+//! - For an extension nothing here starts by itself unless the member lets new
+//!   messages open automatically: the copy is then read and written at the end
+//!   of a run they start (`dm::opening::offer_copy`).
 //! - The last relay copy seen (id, `created_at` and digests) is kept with the
 //!   local copy, so an unchanged relay copy is never decrypted again, and
 //!   other tabs see that nothing is pending. One tab publishes at a time: a
@@ -181,6 +184,9 @@ pub(crate) enum Trigger {
     PageHide,
     /// The member is signing out: last chance, bounded by the caller.
     SignOut,
+    /// Part of a run the member started (`dm::opening`): now, whatever the
+    /// intervals say.
+    Pressed,
 }
 
 /// Inputs of [`plan`].
@@ -394,11 +400,11 @@ pub(crate) async fn fetch_latest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stores::app_data::{latest_for, nip44_padded_len, nip44_payload_len};
+    use crate::stores::app_data::{nip44_padded_len, nip44_payload_len};
     use crate::stores::thread_subs::{Entry, MAX_ACTIVE_SUBSCRIPTIONS};
     use nostr_bbs_core::keys::generate_keypair;
     use nostr_bbs_core::signer::PrfSigner;
-    use nostr_bbs_core::{verify_event_strict, UnsignedEvent};
+    use nostr_bbs_core::verify_event_strict;
 
     /// A clock past every marker the tests use, so clamping changes nothing.
     const LATER: u64 = u64::MAX;
@@ -568,33 +574,6 @@ mod tests {
         let back = decode(&encode_bounded(&subs).unwrap(), LATER).unwrap();
         assert!(!back.read.contains_key(&id(9)));
         assert!(back.read.contains_key(&id(1)));
-    }
-
-    #[test]
-    fn pick_latest_takes_only_valid_copies_of_the_owner() {
-        let me = signer();
-        let other = signer();
-        let mut subs = Subs::default();
-        subs.subscribe(&id(1), &id(2), "", 1, 1_000).unwrap();
-        let old = block_on(seal(&me, &subs, 100)).unwrap();
-        let new = block_on(seal(&me, &subs, 200)).unwrap();
-        let theirs = block_on(seal(&other, &subs, 300)).unwrap();
-        let mut forged = new.clone();
-        forged.created_at = 400;
-        let wrong_d = block_on(me.sign_event(UnsignedEvent {
-            pubkey: me.public_key().to_string(),
-            created_at: 500,
-            kind: KIND_APP_DATA,
-            tags: vec![vec!["d".into(), "nostr-bbs/zone-inbox/v1".into()]],
-            content: old.content.clone(),
-        }))
-        .unwrap();
-        let all = vec![old.clone(), new.clone(), theirs, forged, wrong_d];
-        assert_eq!(
-            latest_for(&all, me.public_key(), THREAD_SUBS_D_TAG).map(|e| &e.id),
-            Some(&new.id)
-        );
-        assert!(latest_for(&[], me.public_key(), THREAD_SUBS_D_TAG).is_none());
     }
 
     #[test]

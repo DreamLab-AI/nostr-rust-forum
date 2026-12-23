@@ -24,7 +24,7 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::sign_in::SignIn;
-use nostr_bbs_client_core::relay::RelayConnection;
+use nostr_bbs_client_core::relay::{not_done, unless_kept, RelayConnection};
 use nostr_bbs_client_core::stores::channels::OwnReply;
 use nostr_bbs_client_core::stores::channels::{
     roots_key, topic_key, use_channel_store, ChannelStore,
@@ -83,9 +83,18 @@ fn draft_text(text: &str) -> String {
     name_sealed_links(text)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+thread_local! {
+    /// The draft key and text of the last post the relay has accepted.
+    static ACCEPTED: ArcRwSignal<Option<(String, String)>> = ArcRwSignal::new(None);
+}
+
 fn draft_key(pubkey: &str, scope: &str) -> String {
     format!("draft:v2:{pubkey}:{scope}")
+}
+
+/// Tell the boxes open on this draft that `sent` has been published.
+fn note_accepted(pubkey: &str, scope: &str, sent: String) {
+    ACCEPTED.with(|a| a.set(Some((draft_key(pubkey, scope), sent))));
 }
 
 fn load_draft(pubkey: Option<&str>, scope: &str) -> String {
@@ -1988,7 +1997,10 @@ fn PostCard(
                                 let _ = editing.try_set(false);
                                 toasts.show("Edit published", ToastVariant::Success);
                             }
-                            Err(why) => toasts.show(why, ToastVariant::Error),
+                            Err(why) => {
+                                let gone = editing.is_disposed();
+                                toasts.show(unless_kept(why, gone), ToastVariant::Error)
+                            }
                         }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
@@ -1998,10 +2010,14 @@ fn PostCard(
         }
     };
 
+    let deleting = RwSignal::new(false);
     let delete_post = {
         let ev_id = ev_id.clone();
         let relay = relay.clone();
         move |_| {
+            if deleting.get_untracked() {
+                return;
+            }
             let Some(signer) = auth.get_signer() else {
                 return;
             };
@@ -2017,14 +2033,18 @@ fn PostCard(
                 ],
                 content: "deleted by author".into(),
             };
+            deleting.set(true);
             wasm_bindgen_futures::spawn_local(async move {
                 match signer.sign_event(unsigned).await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show("Deletion published (NIP-09)", ToastVariant::Success);
-                    }
+                    Ok(signed) => match relay.publish_and_wait(&signed).await {
+                        Ok(()) => toasts.show("Deletion published (NIP-09)", ToastVariant::Success),
+                        Err(why) => {
+                            toasts.show(not_done("Delete failed", &why), ToastVariant::Error)
+                        }
+                    },
                     Err(e) => toasts.show(format!("Delete failed: {e}"), ToastVariant::Error),
                 }
+                let _ = deleting.try_set(false);
             });
         }
     };
@@ -2231,6 +2251,7 @@ fn PostCard(
                     <button
                         type="button"
                         class="bbs-btn bbs-btn-ghost bbs-btn-sm"
+                        prop:disabled=move || deleting.try_get().unwrap_or(false)
                         on:click=delete_post.clone()
                     >"Delete"</button>
                 })}
@@ -2351,6 +2372,22 @@ fn PostComposer(
         save_draft(pk.as_deref(), &cid_draft, &val);
     });
 
+    // A post sent from this board before the member left and came back.
+    let cid_accepted = channel_id.clone();
+    let accepted_before = ACCEPTED.with(Clone::clone);
+    Effect::new(move |seen: Option<()>| {
+        let now = accepted_before.get();
+        let (Some(()), Some((key, sent))) = (seen, now) else {
+            return; // the first run sees what came before this box
+        };
+        let me = auth.pubkey().get_untracked().unwrap_or_default();
+        if key == draft_key(&me, &cid_accepted)
+            && text.try_with_untracked(|t| t.trim() == sent) == Some(true)
+        {
+            let _ = text.try_set(String::new());
+        }
+    });
+
     let submit = {
         let cid = channel_id.clone();
         let relay = relay.clone();
@@ -2460,6 +2497,9 @@ fn PostComposer(
                                 } else if load_draft(Some(&me), &cid).trim() == sent {
                                     save_draft(Some(&me), &cid, "");
                                 }
+                                // The member may be back, with the text in a
+                                // new box: it must not go out twice.
+                                note_accepted(&me, &cid, sent);
                             }
                             Err(why) => toasts.show(why, ToastVariant::Error),
                         }

@@ -17,7 +17,7 @@ use crate::auth::use_auth;
 use crate::components::agent_badge::AgentBadge;
 use crate::components::copy_key::{CopyKey, KeyName};
 use crate::relay::RelayConnection;
-use crate::stores::case_projection::use_case_projection_store;
+use crate::stores::case_projection::{use_case_projection_store, CASES_NOT_READ};
 use crate::stores::kanban_cases::{
     decision_tags, is_kanban_case, may_sign, KanbanCases, KANBAN_CASE_TITLE,
 };
@@ -112,6 +112,9 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
             cases.load(signer);
         }
     });
+
+    let receipts = use_receipt_store();
+    let not_read = move || cases.state.read().failed || receipts.state.read().failed;
 
     // Panel-level `acknowledge-alerts` counts only from an admin signer. The
     // viewer's own flag cannot answer for someone else, so ask the relay about
@@ -305,6 +308,21 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
                 </div>
             </div>
 
+            <Show when=not_read>
+                <div role="status" class="flex flex-wrap items-center gap-3 mb-6 p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-sm text-amber-200">
+                    <span>{CASES_NOT_READ}</span>
+                    <button
+                        type="button"
+                        class="underline hover:text-white"
+                        on:click=move |_| {
+                            cases.retry();
+                            receipts.retry();
+                        }
+                    >
+                        "Try again"
+                    </button>
+                </div>
+            </Show>
             {updates_notice(kanban)}
 
             <Show

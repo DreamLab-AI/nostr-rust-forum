@@ -2445,7 +2445,15 @@ impl ThreadSubsStore {
             .with_value(|d| d.auth.state().with_untracked(|s| s.is_nip07))
     }
 
+    /// Whether the copy may be read or written without a press.
     fn relay_ready(&self) -> bool {
+        self.connected()
+            && self
+                .me()
+                .is_some_and(|me| crate::dm::opening::may_ask_unpressed(&me, self.is_extension()))
+    }
+
+    fn connected(&self) -> bool {
         self.deps
             .with_value(|d| d.relay.authenticated().get_untracked())
             && self.owner_ready()
@@ -2555,47 +2563,106 @@ impl ThreadSubsStore {
     }
 
     fn spawn_sync(&self, trigger: Trigger) {
-        let store = *self;
-        let gen = self.generation();
         self.sync.update_value(|c| c.busy = true);
-        self.sync_status.set(SyncStatus::Syncing);
+        let (store, gen) = (*self, self.generation());
         leptos::task::spawn_local(async move {
-            let outcome = store.sync_once(gen, trigger).await;
-            if store.generation() != gen {
-                return;
-            }
-            store.sync.update_value(|c| c.busy = false);
-            match outcome {
-                Ok(()) => {
-                    store.sync.update_value(|c| {
-                        c.failures = 0;
-                        c.not_before_ms = 0;
-                    });
-                    store.schedule_sync();
-                }
-                Err(reason) => {
-                    let now = now_ms();
-                    store.sync.update_value(|c| {
-                        if reason.ends_session() {
-                            c.disabled = Some(reason);
-                        } else {
-                            // Rate-limited on the attempt, not the last
-                            // success: back off before trying again.
-                            c.failures += 1;
-                            c.not_before_ms = now + sync::failure_backoff_ms(c.failures);
-                        }
-                    });
-                    store.sync_status.set(SyncStatus::LocalOnly(reason));
-                    // Retried with backoff: one timer (deduplicated by
-                    // `arm_timer`, dropped on an account switch by the
-                    // generation check), not on every change.
-                    let ctl = store.sync.get_value();
-                    if ctl.disabled.is_none() {
-                        store.arm_timer(ctl.not_before_ms);
-                    }
-                }
-            }
+            store.run_sync(gen, trigger).await;
         });
+    }
+
+    /// One sync and its bookkeeping, for a caller that set `busy`. Returns
+    /// whether it went through.
+    async fn run_sync(self, gen: u64, trigger: Trigger) -> bool {
+        let store = self;
+        self.sync_status.set(SyncStatus::Syncing);
+        let outcome = store.sync_once(gen, trigger).await;
+        if store.generation() != gen {
+            return true;
+        }
+        store.sync.update_value(|c| c.busy = false);
+        let ok = outcome.is_ok();
+        match outcome {
+            Ok(()) => {
+                store.sync.update_value(|c| {
+                    c.failures = 0;
+                    c.not_before_ms = 0;
+                });
+                store.schedule_sync();
+            }
+            Err(reason) => {
+                let now = now_ms();
+                store.sync.update_value(|c| {
+                    if reason.ends_session() {
+                        c.disabled = Some(reason);
+                    } else {
+                        // Rate-limited on the attempt, not the last
+                        // success: back off before trying again.
+                        c.failures += 1;
+                        c.not_before_ms = now + sync::failure_backoff_ms(c.failures);
+                    }
+                });
+                store.sync_status.set(SyncStatus::LocalOnly(reason));
+                // Retried with backoff: one timer (deduplicated by
+                // `arm_timer`, dropped on an account switch by the
+                // generation check), not on every change.
+                let ctl = store.sync.get_value();
+                if ctl.disabled.is_none() {
+                    store.arm_timer(ctl.not_before_ms);
+                }
+            }
+        }
+        store.offer_copy();
+        ok
+    }
+
+    /// Offer the copy to the runs the member starts, with an extension that
+    /// does not sync it by itself.
+    fn offer_copy(&self) {
+        let Some(me) = self.me().filter(|_| self.is_extension()) else {
+            return;
+        };
+        let store = *self;
+        crate::dm::opening::offer_extra(
+            crate::dm::opening::Extra::FollowedTopics,
+            &me,
+            self.copy_cost(&me),
+            Rc::new(move || Box::pin(store.sync_pressed())),
+        );
+    }
+
+    /// The most requests a sync takes now: one to read the relay's copy, two
+    /// to write this device's.
+    fn copy_cost(&self, me: &str) -> usize {
+        if crate::dm::opening::may_ask_unpressed(me, true) || !crate::auth::nip07::nip07_has_nip44()
+        {
+            return 0;
+        }
+        let read = usize::from(!self.sync.get_value().fetched);
+        let (mut subs, remote) = self
+            .owned
+            .with_untracked(|o| (o.subs.clone(), o.remote.clone()));
+        subs.prune(now_ms());
+        let write = match (sync::digests(&subs), remote) {
+            (Err(_), _) => false,
+            (Ok(_), None) => !subs.entries.is_empty(),
+            (Ok(d), Some(r)) => r.digest != d.full,
+        };
+        read + if write { 2 } else { 0 }
+    }
+
+    /// The end of a run the member started. An earlier refusal is forgotten:
+    /// they asked again.
+    async fn sync_pressed(self) -> bool {
+        if self.sync.get_value().busy || !self.connected() {
+            return true;
+        }
+        self.sync.update_value(|c| {
+            c.busy = true;
+            c.disabled = None;
+            c.fetched = false;
+        });
+        let gen = self.generation();
+        self.run_sync(gen, Trigger::Pressed).await
     }
 
     /// The signer for the relay copy, when it can encrypt to itself.
@@ -2967,12 +3034,19 @@ impl ThreadSubsStore {
         // Relay copy: first merge once AUTH settles for the account; retried
         // after a reconnect if it failed.
         let owner_memo = Memo::new(move |_| owned.with(|o| o.owner.clone()));
+        let auto = crate::dm::opening::use_auto();
         Effect::new(move |_| {
             let is_authed = authed.get();
             let _ = owner_memo.get();
+            let _ = auto.get();
             if is_authed {
                 store.schedule_sync();
             }
+        });
+        Effect::new(move |_| {
+            owned.track();
+            let _ = auto.get();
+            store.offer_copy();
         });
 
         // Sealed posts that open when a zone key arrives.

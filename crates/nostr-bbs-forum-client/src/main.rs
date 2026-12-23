@@ -10,7 +10,7 @@ mod pages;
 mod workspace_panel;
 
 pub(crate) use nostr_bbs_client_core::{
-    auth, dm, poker, relay, stores, stratum, topics, utils, wallet, zone_crypto,
+    auth, dm, poker, relay, replaceable, stores, stratum, topics, utils, wallet, zone_crypto,
 };
 
 use app::App;

@@ -429,9 +429,11 @@ pub fn SettingsPage() -> impl IntoView {
                     if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&event.content) {
                         // Keep the whole object so a save preserves fields
                         // Settings does not manage (see `merge_profile_fields`).
-                        if obj.is_object() {
-                            base_sig.set(ProfileHydration::Loaded(obj.clone()));
-                        }
+                        base_sig.set(if obj.is_object() {
+                            ProfileHydration::Loaded(obj.clone())
+                        } else {
+                            ProfileHydration::Unreadable
+                        });
                         // The nickname is the DISPLAY name — prefer
                         // `display_name`, falling back to `name` for events
                         // published before the username/nickname split.
@@ -466,10 +468,12 @@ pub fn SettingsPage() -> impl IntoView {
                                 }
                             }
                         }
+                    } else {
+                        base_sig.set(ProfileHydration::Unreadable);
                     }
                 });
 
-            let sub_id = relay.subscribe(
+            let sub_id = relay.subscribe_with_receipt(
                 vec![Filter {
                     kinds: Some(vec![0]),
                     authors: Some(vec![pk]),
@@ -478,13 +482,14 @@ pub fn SettingsPage() -> impl IntoView {
                 }],
                 on_event,
                 // EOSE with no kind-0 means the member has none yet.
-                Some(Rc::new(move || {
-                    if generation_current(my_gen, gen_sig.try_get_untracked())
+                Rc::new(move |signed_in| {
+                    if signed_in
+                        && generation_current(my_gen, gen_sig.try_get_untracked())
                         && base_sig.try_get_untracked() == Some(ProfileHydration::Pending)
                     {
                         base_sig.set(ProfileHydration::NotFound);
                     }
-                })),
+                }),
             );
 
             // Closes the subscription when this effect re-runs (reconnect, account
@@ -1019,7 +1024,11 @@ pub fn SettingsPage() -> impl IntoView {
                             .show_load_notice(profile_load_slow.get())
                             .then(|| view! {
                                 <p class="text-xs text-amber-400">
-                                    "Profile not loaded yet. Check your connection."
+                                    {if profile_base.get() == ProfileHydration::Unreadable {
+                                        "Your current profile on the relay cannot be read, so saving is off: it would replace it."
+                                    } else {
+                                        "Profile not loaded yet. Check your connection."
+                                    }}
                                 </p>
                             })
                     }}
@@ -1852,14 +1861,20 @@ enum ProfileHydration {
     /// The existing kind-0 object.
     Loaded(serde_json::Value),
     /// The relay signalled end-of-stored-events without a kind-0. A timeout
-    /// never produces this: silence is not proof of absence.
+    /// never produces this: silence is not proof of absence. Neither does an
+    /// answer from before the relay signed the member in.
     NotFound,
+    /// There is one, but it is not a JSON object: a save would replace it.
+    Unreadable,
 }
 
 impl ProfileHydration {
     /// Whether a save may proceed now.
     fn may_save(&self) -> bool {
-        !matches!(self, ProfileHydration::Pending)
+        matches!(
+            self,
+            ProfileHydration::Loaded(_) | ProfileHydration::NotFound
+        )
     }
 
     /// Whether to show "Profile not loaded yet": still waiting after the wait
@@ -2505,6 +2520,7 @@ mod tests {
     fn saving_waits_for_the_kind0_reply() {
         assert!(!ProfileHydration::Pending.may_save());
         assert!(ProfileHydration::NotFound.may_save());
+        assert!(!ProfileHydration::Unreadable.may_save());
         // a timeout leaves the state Pending: still no save, and the notice shows
         assert!(!ProfileHydration::Pending.may_save());
         assert!(ProfileHydration::Pending.show_load_notice(true));

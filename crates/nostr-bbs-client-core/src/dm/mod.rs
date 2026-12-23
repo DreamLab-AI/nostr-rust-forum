@@ -19,6 +19,8 @@ use crate::poker::coach::is_coach_content;
 use crate::relay::{
     EoseCallback, EventCallback, Filter, OneShot, PublishCallback, RelayConnection,
 };
+use crate::replaceable::{created_after, read_current};
+use crate::utils::host;
 
 pub mod consent;
 pub mod delivery;
@@ -310,7 +312,8 @@ impl DMStore {
         // Timeout guard so the UI never gets stuck (auto-drops closure)
         crate::utils::set_timeout_once(
             move || {
-                if state.get_untracked().is_loading {
+                // The page may have gone by now: `try_`.
+                if state.try_with_untracked(|s| s.is_loading) == Some(true) {
                     state.update(|s| s.is_loading = false);
                 }
             },
@@ -608,8 +611,14 @@ impl DMStore {
         let my_pk = my_pubkey.to_string();
         let state = self.state;
         wasm_bindgen_futures::spawn_local(async move {
-            // Publish kind-10050 (preferred DM relay) once per pubkey per session.
-            ensure_dm_relay_published(&relay, signer.as_ref(), &my_pk).await;
+            // Its own task: a send does not wait for the relay to be asked
+            // what the current list is.
+            {
+                let (relay, signer) = (relay.clone(), signer.clone());
+                wasm_bindgen_futures::spawn_local(async move {
+                    ensure_dm_relay_published(&relay, signer.as_ref()).await;
+                });
+            }
 
             // The public-inbox top-up (indexer sockets, up to 8 s each) runs as
             // its own task: a send never waits on it. A no-op with the flag or
@@ -1051,7 +1060,7 @@ fn subscribe_dm_with_auth_retry(
                 return;
             }
             // The page that owned this subscription was cleaned up.
-            if store.sub_epoch.get_untracked() != epoch {
+            if store.sub_epoch.try_get_untracked() != Some(epoch) {
                 return;
             }
             store.sub_ids.update(|ids| ids.retain(|id| id != &sub_id));
@@ -1076,14 +1085,11 @@ fn subscribe_dm_with_auth_retry(
                 return;
             }
 
-            web_sys::console::warn_1(
-                &format!(
-                    "[DM] {label}: no EOSE within {DM_SUB_CONFIRM_MS}ms (likely raced NIP-42 \
-                     AUTH) — re-subscribing (attempt {})",
-                    attempt + 2
-                )
-                .into(),
-            );
+            host::warn(&format!(
+                "[DM] {label}: no EOSE within {DM_SUB_CONFIRM_MS}ms (likely raced NIP-42 \
+                 AUTH) — re-subscribing (attempt {})",
+                attempt + 2
+            ));
             subscribe_dm_with_auth_retry(
                 store,
                 relay,
@@ -1409,7 +1415,10 @@ async fn process_gift_wrap_event(
     if extras_enabled() {
         // Index even a wrap already seen (our own echo), so a reaction to a
         // message we sent can find it; skip a message its sender has deleted.
-        let skip = state.with_untracked(|s| is_tombstoned(s, &rumor_id, &msg.sender_pubkey));
+        let gone = |s: &_| is_tombstoned(s, &rumor_id, &msg.sender_pubkey);
+        let Some(skip) = state.try_with_untracked(gone) else {
+            return; // the page has gone
+        };
         state.update(|s| index_rumor(s, &rumor_id, &msg.id));
         if skip {
             state.update(|s| {
@@ -1517,7 +1526,7 @@ fn insert_dm_message(
         );
     });
     if marks_changed {
-        state.with_untracked(|s| save_read_marks(&s.marks_owner, &s.read_marks));
+        state.try_with_untracked(|s| save_read_marks(&s.marks_owner, &s.read_marks));
     }
 }
 
@@ -2074,63 +2083,65 @@ fn truncate_message(content: &str, max_chars: usize) -> String {
 /// localStorage key tracking whether kind-10050 has been published for a pubkey.
 const KIND_10050_KEY_PREFIX: &str = "nostr_bbs_dm_relay_published_";
 
-/// Publish kind-10050 (preferred DM relay) once per pubkey.
-///
-/// Uses localStorage to avoid publishing on every DM send. The event is signed
-/// through the [`Signer`] (so local-key and NIP-07 sessions both work) and
-/// published fire-and-forget — failures are logged but don't block the DM send.
-async fn ensure_dm_relay_published(relay: &RelayConnection, signer: &dyn Signer, my_pubkey: &str) {
-    let storage_key = format!(
-        "{}{}",
-        KIND_10050_KEY_PREFIX,
-        &my_pubkey[..8.min(my_pubkey.len())]
-    );
+/// The DM relay list (kind 10050) that names `relay_url` beside the relays the
+/// member's current one names, signed; `None` when it is named already. An
+/// error when the current list could not be read: nothing is signed then.
+async fn dm_relay_list(
+    relay: &RelayConnection,
+    signer: &dyn Signer,
+    relay_url: &str,
+) -> Result<Option<NostrEvent>, String> {
+    let me = signer.public_key().to_string();
+    let current = read_current(relay, &me, routing::KIND_DM_RELAYS, None).await;
+    let current = current.map_err(|e| e.to_string())?;
+    let bare = |url: &str| url.trim_end_matches('/').to_string();
+    let mut tags = current.as_ref().map_or(vec![], |e| e.tags.clone());
+    if tags
+        .iter()
+        .any(|t| t.len() >= 2 && t[0] == "relay" && bare(&t[1]) == bare(relay_url))
+    {
+        return Ok(None);
+    }
+    tags.extend(dm_relay_tags(relay_url));
+    let unsigned = nostr_bbs_core::UnsignedEvent {
+        pubkey: me,
+        created_at: created_after(current.as_ref()),
+        kind: routing::KIND_DM_RELAYS,
+        tags,
+        content: current.map_or(String::new(), |e| e.content),
+    };
+    let signed = signer.sign_event(unsigned).await;
+    signed.map(Some).map_err(|e| e.to_string())
+}
 
-    // Check localStorage flag first to avoid re-publishing
-    let already_published = web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-        .and_then(|s| s.get_item(&storage_key).ok())
-        .flatten()
-        .map(|v| v == "1")
-        .unwrap_or(false);
-
-    if already_published {
+/// Name our relay in the member's DM relay list when they send a message, so
+/// that others know where to answer. Once per account and browser: a note in
+/// localStorage says it is done. A failure is logged and tried again with the
+/// first message after a reload.
+async fn ensure_dm_relay_published(relay: &RelayConnection, signer: &dyn Signer) {
+    thread_local! {
+        static TRIED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::default();
+    }
+    let me = signer.public_key();
+    let storage_key = format!("{KIND_10050_KEY_PREFIX}{}", &me[..8.min(me.len())]);
+    let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
+    let done =
+        |s: &web_sys::Storage| s.get_item(&storage_key).ok().flatten().as_deref() == Some("1");
+    if storage.as_ref().is_some_and(done) || !TRIED.with(|t| t.borrow_mut().insert(me.into())) {
         return;
     }
-
-    let relay_url = crate::utils::relay_url::relay_url();
-    let now = (js_sys::Date::now() / 1000.0) as u64;
-
-    let unsigned = nostr_bbs_core::UnsignedEvent {
-        pubkey: my_pubkey.to_string(),
-        created_at: now,
-        kind: 10050,
-        tags: dm_relay_tags(&relay_url),
-        content: String::new(),
+    let published = match dm_relay_list(relay, signer, &crate::utils::relay_url::relay_url()).await
+    {
+        Ok(Some(list)) => relay.publish_and_wait(&list).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
     };
-
-    match signer.sign_event(unsigned).await {
-        Ok(signed) => {
-            relay.publish(&signed);
-            // Mark as published in localStorage
-            if let Some(storage) = web_sys::window()
-                .and_then(|w| w.local_storage().ok())
-                .flatten()
-            {
-                let _ = storage.set_item(&storage_key, "1");
-            }
-            web_sys::console::log_1(
-                &format!(
-                    "[DM] Published kind-10050 DM relay for: {}",
-                    &my_pubkey[..8.min(my_pubkey.len())]
-                )
-                .into(),
-            );
+    match (published, storage) {
+        (Ok(()), Some(storage)) => {
+            let _ = storage.set_item(&storage_key, "1");
         }
-        Err(e) => {
-            web_sys::console::warn_1(&format!("[DM] Failed to publish kind-10050: {e}").into());
-        }
+        (Ok(()), None) => {}
+        (Err(e), _) => host::warn(&format!("[DM] DM relay list not published: {e}")),
     }
 }
 
@@ -2392,6 +2403,101 @@ mod tests {
             dm_relay_tags("wss://relay.example"),
             vec![vec!["relay".to_string(), "wss://relay.example".to_string()]]
         );
+    }
+
+    #[test]
+    fn the_message_page_can_be_left_while_it_loads() {
+        use crate::utils::host::virtual_time as clock;
+        clock::install();
+        let relay = RelayConnection::for_tests();
+        let signer = crate::zone_crypto::inbox_key::inbox_signer(&"07".repeat(32)).unwrap();
+        let me = signer.public_key().to_string();
+        let signer: Rc<dyn Signer> = Rc::new(signer);
+        // Left, or still there: then the wait ends.
+        for left in [true, false] {
+            let page = leptos::prelude::Owner::new();
+            let store = page.with(DMStore::new);
+            // Read marks known already: none are looked for in the browser.
+            store.state.update(|s| s.marks_owner.clone_from(&me));
+            store.fetch_conversations(&relay, signer.clone(), &me);
+            assert!(store.state.with_untracked(|s| s.is_loading));
+            if left {
+                page.cleanup();
+            }
+            clock::advance(8_000);
+            let loading = store.state.try_with_untracked(|s| s.is_loading);
+            assert_eq!(loading, (!left).then_some(false));
+        }
+    }
+
+    /// `dm_relay_list` for a member whose relay answers `held` (`None`: it
+    /// never answers), and how often the signer was asked to sign.
+    fn relay_list(held: Option<&[&str]>) -> (Result<Option<NostrEvent>, String>, usize) {
+        use crate::counting_signer::Counting;
+        use crate::utils::host::virtual_time as clock;
+        use crate::zone_crypto::inbox_key::inbox_signer;
+        let me = Counting {
+            key: inbox_signer(&"07".repeat(32)).unwrap(),
+            held: false,
+            asked: Rc::default(),
+        };
+        let current = held.filter(|h| !h.is_empty()).map(|urls| {
+            let tags = urls.iter().flat_map(|u| dm_relay_tags(u)).collect();
+            futures::executor::block_on(me.key.sign_event(nostr_bbs_core::UnsignedEvent {
+                pubkey: me.public_key().into(),
+                created_at: 5,
+                kind: routing::KIND_DM_RELAYS,
+                tags,
+                content: String::new(),
+            }))
+            .unwrap()
+        });
+        let relay = RelayConnection::for_tests();
+        let (conn, asked) = (relay.clone(), me.asked.clone());
+        let out = Rc::new(std::cell::RefCell::new(None));
+        let done = out.clone();
+        host::spawn_local(async move {
+            let list = dm_relay_list(&conn, &me, "wss://relay.example").await;
+            *done.borrow_mut() = Some(list);
+        });
+        clock::settle();
+        let id = relay.test_subscriptions()[0].0.clone();
+        if let Some(event) = current {
+            relay.test_deliver(&id, event);
+        }
+        if held.is_some() {
+            relay.test_receipt(&id, true);
+        }
+        clock::advance(crate::replaceable::READ_WAIT_MS as u64);
+        let list = out.borrow_mut().take().expect("an outcome");
+        (list, asked.get()[2])
+    }
+
+    #[test]
+    fn a_dm_relay_list_keeps_the_relays_it_names() {
+        let named = |held: &[&str]| {
+            let (list, signed) = relay_list(Some(held));
+            let tags = list.unwrap().map(|e| e.tags).unwrap_or_default();
+            let urls: Vec<String> = tags.into_iter().map(|mut t| t.remove(1)).collect();
+            (urls.join(" "), signed)
+        };
+        assert_eq!(named(&[]), ("wss://relay.example".into(), 1));
+        assert_eq!(
+            named(&["wss://other.example"]),
+            ("wss://other.example wss://relay.example".into(), 1)
+        );
+        assert_eq!(
+            named(&["wss://other.example", "wss://relay.example/"]),
+            (String::new(), 0),
+            "already named: nothing to publish"
+        );
+    }
+
+    #[test]
+    fn a_dm_relay_list_that_could_not_be_read_is_not_replaced() {
+        let (list, signed) = relay_list(None);
+        assert!(list.is_err());
+        assert_eq!(signed, 0);
     }
 
     #[test]

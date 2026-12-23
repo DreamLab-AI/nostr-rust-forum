@@ -127,7 +127,10 @@ pub fn ThreadView(
                         let _ = show_composer_sig.try_set(false);
                         toasts.show("Reply sent", ToastVariant::Success);
                     }
-                    Err(why) => toasts.show(format!("Reply not sent: {why}"), ToastVariant::Error),
+                    Err(why) => toasts.show(
+                        crate::relay::not_done("Reply not sent", &why),
+                        ToastVariant::Error,
+                    ),
                 },
                 Err(e) => {
                     web_sys::console::error_1(&format!("[ThreadView] Sign failed: {}", e).into());

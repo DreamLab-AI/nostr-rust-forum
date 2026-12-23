@@ -36,7 +36,7 @@ use crate::components::empty_state::EmptyState;
 use crate::components::section_card::SectionCard;
 use crate::components::toast::{use_toasts, ToastVariant};
 use crate::components::zone_hero::ZoneHero;
-use crate::relay::{ConnectionState, RelayConnection};
+use crate::relay::{not_done, unless_kept, ConnectionState, RelayConnection};
 use crate::stores::channels::{use_channel_store, ChannelMeta};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, section_to_zone, Zone, ZoneVisibility};
@@ -485,7 +485,10 @@ pub fn CategoryPage() -> impl IntoView {
                                                         }
                                                         Err(e) => {
                                                             toasts.show(
-                                                                format!("Topic not created: {e}"),
+                                                                unless_kept(
+                                                                    not_done("Topic not created", &e),
+                                                                    creating.is_disposed(),
+                                                                ),
                                                                 ToastVariant::Error,
                                                             );
                                                             let _ = create_error.try_set(Some(e));

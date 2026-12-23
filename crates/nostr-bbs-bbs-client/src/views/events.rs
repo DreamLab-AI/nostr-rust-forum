@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
-use nostr_bbs_client_core::relay::{Filter, RelayConnection};
+use nostr_bbs_client_core::relay::{not_done, unless_kept, Filter, RelayConnection};
 use nostr_bbs_client_core::stores::zone_access::use_zone_access;
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_core::calendar::{KIND_CALENDAR_EVENT, KIND_CALENDAR_RSVP};
@@ -227,7 +227,11 @@ pub fn EventsView() -> impl IntoView {
                             toasts.show("Event published", ToastVariant::Success);
                         }
                         Err(why) => {
-                            toasts.show(format!("Event not published: {why}"), ToastVariant::Error);
+                            let said = not_done("Event not published", &why);
+                            toasts.show(
+                                unless_kept(said, publishing.is_disposed()),
+                                ToastVariant::Error,
+                            );
                         }
                     },
                     Err(e) => toasts.show(format!("Publish failed: {e}"), ToastVariant::Error),

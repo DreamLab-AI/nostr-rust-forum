@@ -12,6 +12,7 @@ use crate::app::safe_return_to;
 use crate::auth::use_auth;
 use crate::components::copy_key::CopyKey;
 use crate::relay::RelayConnection;
+use crate::replaceable::{created_after, read_current};
 
 // -- Validation ---------------------------------------------------------------
 
@@ -30,6 +31,25 @@ fn validate_nickname(name: &str) -> Result<String, String> {
         return Err("Nickname must not have leading or trailing whitespace".into());
     }
     Ok(trimmed)
+}
+
+/// The profile to publish for `name` and `about` (left as it is when empty):
+/// `current` with those changed. `None` when `current` is not a JSON object,
+/// so there is nothing to start from.
+fn named_profile(current: Option<&str>, name: &str, about: &str) -> Option<String> {
+    let mut profile: serde_json::Map<String, serde_json::Value> = match current {
+        Some(held) => serde_json::from_str(held).ok()?,
+        None => serde_json::Map::new(),
+    };
+    profile.insert("display_name".into(), name.into());
+    // Beside a NIP-05 name this field is the username, not the display name.
+    if !profile.contains_key("nip05") {
+        profile.insert("name".into(), name.into());
+    }
+    if !about.is_empty() {
+        profile.insert("about".into(), about.into());
+    }
+    Some(serde_json::Value::Object(profile).to_string())
 }
 
 // -- Component ----------------------------------------------------------------
@@ -107,27 +127,35 @@ pub fn SetupPage() -> impl IntoView {
         is_submitting.set(true);
         error.set(None);
 
-        // Build kind 0 metadata event
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("name".into(), serde_json::Value::String(trimmed.clone()));
-        if !bio.is_empty() {
-            metadata.insert("about".into(), serde_json::Value::String(bio));
-        }
-
-        let content =
-            serde_json::to_string(&serde_json::Value::Object(metadata)).unwrap_or_default();
-
-        let unsigned = UnsignedEvent {
-            pubkey: pubkey_hex,
-            created_at: (js_sys::Date::now() / 1000.0) as u64,
-            kind: 0,
-            tags: vec![],
-            content,
-        };
-
         let trimmed_for_ack = trimmed.clone();
         let relay = relay.clone();
         wasm_bindgen_futures::spawn_local(async move {
+            let current = match read_current(&relay, &pubkey_hex, 0, None).await {
+                Ok(current) => current,
+                Err(e) => {
+                    let _ = is_submitting.try_set(false);
+                    let _ = error.try_set(Some(format!(
+                        "Not saved: your current profile could not be read ({e}). Please try again."
+                    )));
+                    return;
+                }
+            };
+            let held = current.as_ref().map(|e| e.content.as_str());
+            let Some(content) = named_profile(held, &trimmed, &bio) else {
+                let _ = is_submitting.try_set(false);
+                let _ = error.try_set(Some(
+                    "Not saved: your current profile on the relay cannot be read, and saving would replace it."
+                        .into(),
+                ));
+                return;
+            };
+            let unsigned = UnsignedEvent {
+                pubkey: pubkey_hex,
+                created_at: created_after(current.as_ref()),
+                kind: 0,
+                tags: current.map(|e| e.tags).unwrap_or_default(),
+                content,
+            };
             match auth.sign_event_async(unsigned).await {
                 Ok(signed) => {
                     relay.publish(&signed);
@@ -287,5 +315,38 @@ fn shield_icon_svg() -> impl IntoView {
         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/>
         </svg>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::named_profile;
+    use serde_json::{from_str, json, Value};
+
+    #[test]
+    fn a_name_is_set_over_the_profile_that_is_there() {
+        let is = |held: Option<&str>, about: &str| -> Option<Value> {
+            named_profile(held, "Mem", about).map(|p| from_str(&p).unwrap())
+        };
+        assert_eq!(
+            is(None, ""),
+            Some(json!({"name": "Mem", "display_name": "Mem"}))
+        );
+        assert_eq!(
+            is(
+                Some(r#"{"name":"old","about":"me","picture":"p","lud16":"a@b"}"#),
+                ""
+            ),
+            Some(
+                json!({"name": "Mem", "display_name": "Mem", "about": "me", "picture": "p", "lud16": "a@b"})
+            )
+        );
+        assert_eq!(
+            is(Some(r#"{"name":"mem","nip05":"mem@host"}"#), "new"),
+            Some(
+                json!({"name": "mem", "nip05": "mem@host", "display_name": "Mem", "about": "new"})
+            )
+        );
+        assert_eq!(is(Some("not json"), ""), None);
     }
 }

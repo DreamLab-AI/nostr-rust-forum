@@ -77,6 +77,44 @@ pub fn save_draft(owner: &Owner, channel_id: &str, content: &str) {
     }
 }
 
+thread_local! {
+    /// The key and text of the last post handed back by [`return_unsent`].
+    static RETURNED: ArcRwSignal<Option<(String, String)>> = ArcRwSignal::new(None);
+}
+
+/// Put `unsent`, which could not be sent and whose page has gone, into
+/// `owner`'s draft for `scope`, above anything written there since. A composer
+/// open on that draft shows it at once ([`follow_returned`]).
+pub fn return_unsent(owner: &Owner, scope: &str, unsent: String) {
+    let now = load_draft(owner, scope).unwrap_or_default();
+    save_draft(owner, scope, &with_unsent(&now, "", unsent.clone()));
+    RETURNED.with(|r| r.set(Some((draft_key(owner, scope), unsent))));
+}
+
+/// Run `show` with each text handed back to `owner`'s draft for `scope` from
+/// now on, for the current component.
+pub fn follow_returned(owner: &Owner, scope: &str, show: impl Fn(String) + 'static) {
+    let key = draft_key(owner, scope);
+    let returned = RETURNED.with(Clone::clone);
+    Effect::new(move |seen: Option<()>| {
+        let now = returned.get();
+        if let (Some(()), Some((_, unsent))) = (seen, now.filter(|(k, _)| *k == key)) {
+            show(unsent);
+        }
+    });
+}
+
+/// A composer's text once `unsent`, which could not be sent, is back in it.
+/// `now` is what it holds, and `untouched` what it opened with: anything
+/// written since stays, below.
+pub fn with_unsent(now: &str, untouched: &str, unsent: String) -> String {
+    if now.trim().is_empty() || now == untouched || now.trim() == unsent.trim() {
+        unsent
+    } else {
+        format!("{unsent}\n\n{now}")
+    }
+}
+
 /// The text of a draft as it is stored.
 fn draft_text(content: &str) -> String {
     crate::utils::sealed_attachment::name_sealed_links(content)
@@ -105,6 +143,18 @@ pub fn drop_legacy_drafts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsent_text_comes_back_without_costing_what_was_written_since() {
+        let back = |now: &str, untouched: &str| with_unsent(now, untouched, "no".into());
+        assert_eq!(back("", ""), "no");
+        assert_eq!(back(" \n", ""), "no");
+        assert_eq!(back("the post", "the post"), "no", "an edit opened again");
+        assert_eq!(back("more", ""), "no\n\nmore");
+        assert_eq!(back("no ", ""), "no", "it is there already");
+        assert_eq!(back("I know the answer", ""), "no\n\nI know the answer");
+        assert_eq!(back("no, but", ""), "no\n\nno, but");
+    }
 
     #[test]
     fn a_stored_draft_holds_no_attachment_key() {

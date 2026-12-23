@@ -2710,6 +2710,11 @@ pub async fn prepare_outgoing(
     super::apply_write_plan(&plan, &*signer, unsigned).await
 }
 
+/// Said when the relay does not know the author yet. It admits a member once it
+/// has seen a profile of theirs.
+pub const INACTIVE: &str =
+    "Your account isn't active yet. Save your profile once, then try again. If you have just joined, refreshing the page may be enough.";
+
 /// The two stores a kind-42 publish path needs, captured together while the
 /// caller is still inside a reactive owner (component setup). `Copy`, so it
 /// moves freely into the spawned publish task.
@@ -2754,10 +2759,8 @@ impl ZoneWriter {
         };
         Err(match self.refused(post, &why) {
             Some(words) => words,
-            None if why.contains("whitelist") => {
-                "Your account isn't active yet. Try refreshing the page.".to_string()
-            }
-            None if why.trim().is_empty() => "The relay refused it.".to_string(),
+            None if why.contains("whitelist") => INACTIVE.to_string(),
+            None if why == crate::relay::REFUSED => "The relay refused it.".to_string(),
             None if why == crate::relay::NO_ANSWER => why,
             None => format!("The relay refused it: {why}"),
         })
@@ -2870,10 +2873,26 @@ mod refused_tests {
             send("c");
             answer("c", true, "");
             assert_eq!(heard.borrow_mut().remove(0), Ok(()));
+            send("e");
+            answer("e", false, " ");
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert_eq!(words, "The relay refused it.");
             send("d");
             clock::advance(crate::relay::ANSWER_WAIT_MS as u64);
             let words = heard.borrow_mut().remove(0).unwrap_err();
             assert_eq!(words, crate::relay::NO_ANSWER);
+        });
+    }
+
+    #[test]
+    fn another_account_misses_no_key_because_of_the_last_one_s_refusal() {
+        leptos::prelude::Owner::new().with(|| {
+            let store = ZoneKeyStore::for_tests();
+            store.switch_owner(Owner::parse(&"aa".repeat(32)));
+            store.note_outdated("z".into(), 2);
+            assert!(store.misses_a_key());
+            store.switch_owner(Owner::parse(&"bb".repeat(32)));
+            assert!(!store.misses_a_key());
         });
     }
 

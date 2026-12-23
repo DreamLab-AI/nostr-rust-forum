@@ -1293,7 +1293,7 @@ impl RelayConnection {
             Some(Rc::new(move |accepted, why| {
                 answer.fill(match accepted {
                     true => Ok(()),
-                    false if why.trim().is_empty() => Err("refused by the relay".into()),
+                    false if why.trim().is_empty() => Err(REFUSED.into()),
                     false => Err(why),
                 })
             })),
@@ -1446,6 +1446,25 @@ pub const ANSWER_WAIT_MS: i32 = 20_000;
 /// Said when the relay did not answer a publish in that time.
 pub const NO_ANSWER: &str =
     "There was no answer from the relay. Check whether this went through before you send it again.";
+
+/// The reason given for a refusal that came without one.
+pub const REFUSED: &str = "refused by the relay";
+
+/// What to tell the member after [`RelayConnection::publish_and_wait`] gave
+/// `why`: `what`, such as "Event not published", and the reason, or only that
+/// there was no answer ([`NotConfirmed::message`]).
+pub fn not_done(what: &str, why: &str) -> String {
+    NotConfirmed::from(why.to_string()).message(what)
+}
+
+/// `said`, and that the text is lost when the form it was in has `gone`.
+pub fn unless_kept(said: String, gone: bool) -> String {
+    if gone {
+        format!("{said} You had left its form, so what you wrote could not be kept.")
+    } else {
+        said
+    }
+}
 
 /// Publish one event to a relay that is not ours and report what it said.
 ///
@@ -2495,6 +2514,16 @@ fn get_relay_url() -> String {
 #[cfg(test)]
 mod pacing_tests {
     use super::{drain_time_ms, send_mark};
+
+    #[test]
+    fn silence_is_not_told_as_a_refusal() {
+        use super::{not_done, NO_ANSWER};
+        assert_eq!(not_done("Event not published", NO_ANSWER), NO_ANSWER);
+        assert_eq!(
+            not_done("Event not published", "blocked: no"),
+            "Event not published: blocked: no"
+        );
+    }
 
     #[test]
     fn the_send_mark_covers_held_frames_but_not_later_ones() {

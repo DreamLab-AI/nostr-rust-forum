@@ -205,9 +205,50 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
     }
     assert!(post.contains(
         "if !sending.is_disposed() { on_sent.run(()); } \
-         else if load_draft(Some(&me), &cid).trim() == sent { save_draft(Some(&me), &cid, \"\"); }"
+         else if load_draft(Some(&me), &cid).trim() == sent { save_draft(Some(&me), &cid, \"\"); } \
+         note_accepted(&me, &cid, sent);"
+    ));
+    // A box opened meanwhile with the same text is emptied, and only that one.
+    let composer = between(&thread, "fn PostComposer(", "let submit = {");
+    assert!(composer.contains(
+        "if key == draft_key(&me, &cid_accepted) \
+         && text.try_with_untracked(|t| t.trim() == sent) == Some(true) { \
+         let _ = text.try_set(String::new()); }"
     ));
     assert_eq!(post.matches(".run(").count(), 1);
     assert!(events.contains("prop:disabled=move || publishing.try_get().unwrap_or(false)"));
     assert!(thread.contains("prop:disabled=move || saving.try_get().unwrap_or(false)"));
+}
+
+/// What a form says after waiting goes through `not_done`, which claims nothing
+/// when the relay was silent.
+#[test]
+fn no_form_calls_silence_a_refusal() {
+    let events = include_str!("views/events.rs");
+    assert!(events.contains("not_done(\"Event not published\", &"));
+}
+
+/// A deletion is said to be published once the relay has taken it.
+#[test]
+fn a_deletion_waits_for_the_relay() {
+    let thread = code(include_str!("views/thread.rs"));
+    let delete = between(&thread, "let delete_post = {", "let report_post = {");
+    let (before, after) = delete
+        .split_once("match relay.publish_and_wait(&signed).await { Ok(()) =>")
+        .expect("waits for the relay");
+    assert!(before.contains("if deleting.get_untracked() { return; }"));
+    assert!(before.contains("deleting.set(true);") && !before.contains("toasts"));
+    let (yes, no) = after.split_once("Err(why) =>").unwrap();
+    assert!(yes.contains("\"Deletion published (NIP-09)\""));
+    assert!(no.contains("not_done(\"Delete failed\", &why)"));
+    assert!(no.contains("let _ = deleting.try_set(false);"));
+}
+
+/// A failed read is repeated by the member's press only.
+#[test]
+fn governance_reads_that_failed_have_a_button() {
+    let page = code(include_str!("views/governance.rs"));
+    let notice = between(&page, "{CASES_NOT_READ}", "</Show>");
+    assert!(notice.contains(".retry(); receipts.retry();"));
+    assert_eq!(page.matches(".retry()").count(), 2);
 }

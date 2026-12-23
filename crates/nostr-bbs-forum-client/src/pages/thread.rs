@@ -52,6 +52,7 @@ use crate::components::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use crate::components::canonical_address::keep_address_canonical;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::copy_key::KeyName;
+use crate::components::draft_indicator::return_unsent;
 use crate::components::link_preview::LinkPreview;
 use crate::components::media_embed::{is_embed_url, MediaEmbed};
 use crate::components::mention_text::{normalise_mention_pubkey, MentionText};
@@ -66,7 +67,7 @@ use crate::components::swipe_actions::{
 use crate::components::tip_button::TipControl;
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::components::user_display::use_display_name_memo;
-use crate::relay::RelayConnection;
+use crate::relay::{unless_kept, RelayConnection};
 use crate::stores::channels::{
     roots_key, topic_key, use_channel_store, ChannelMeta, FallbackReason, OwnReply,
 };
@@ -83,6 +84,7 @@ use crate::utils::section_url::{canonical_topic_path, find_by_section_slug, sect
 use crate::utils::slug_hash::matches_topic_slug;
 use crate::utils::swipe::RowSwipeState;
 use crate::utils::zone_theme::zone_accent_style_cfg;
+use crate::zone_crypto::key_owner::Owner;
 
 use crate::topics::pages::post_anchor_id;
 use crate::topics::{
@@ -1370,13 +1372,24 @@ pub fn ThreadPage() -> impl IntoView {
 
             let relay = relay.clone();
             let reply_root = root.id.to_ascii_lowercase();
-            // An unsent reply goes back into the box, unless the page has gone
-            // or shows another topic by then.
+            // An unsent reply goes back into the box. If the page has gone or
+            // shows another topic by then, it goes into that topic's draft.
             let written_for = reply_root.clone();
-            let put_back = move |text: String| {
-                if opened_root.try_get_untracked().flatten() == Some(written_for) {
+            let writer = Owner::parse(&unsigned.pubkey);
+            let put_back = move |why: String, text: String| {
+                if opened_root.try_get_untracked().flatten().as_ref() == Some(&written_for) {
                     let _ = restore_failed.try_set(Some(text));
+                    toasts.show(why, ToastVariant::Error);
+                    return;
                 }
+                let said = match writer {
+                    Some(writer) => {
+                        return_unsent(&writer, &written_for, text);
+                        format!("{why} {KEPT_AS_DRAFT}")
+                    }
+                    None => why,
+                };
+                toasts.show(said, ToastVariant::Error);
             };
             spawn_local(async move {
                 // Encrypted zone (ADR-2016): encrypt to the zone key, or refuse
@@ -1384,28 +1397,26 @@ pub fn ThreadPage() -> impl IntoView {
                 let unsigned = match zone_writer.prepare(&cid, auth.get_signer(), unsigned).await {
                     Ok(u) => u,
                     Err(e) => {
-                        toasts.show(e, ToastVariant::Error);
-                        put_back(original);
+                        put_back(e, original);
                         return;
                     }
                 };
                 match auth.sign_event_async(unsigned).await {
                     Ok(signed) => match zone_writer.publish(&relay, &signed).await {
                         Ok(()) => on_own_reply(signed, reply_root),
-                        Err(why) => {
-                            toasts.show(why, ToastVariant::Error);
-                            put_back(original);
-                        }
+                        Err(why) => put_back(why, original),
                     },
                     Err(e) => {
-                        toasts.show(format!("Failed to sign reply: {e}"), ToastVariant::Error);
-                        put_back(original);
+                        put_back(format!("Failed to sign reply: {e}."), original);
                     }
                 }
             });
         }
     };
     let send_callback = Callback::new(do_send_reply);
+    // The composer's draft is the topic's, so another topic has another one.
+    let reply_draft =
+        Memo::new(move |_| topic_root.with(|r| r.as_ref().map(|r| r.id.to_ascii_lowercase())));
     let noop_send = Callback::new(|_: String| {});
 
     // What the post cards' swipe (and their Link button, and the heading's
@@ -1526,7 +1537,7 @@ pub fn ThreadPage() -> impl IntoView {
                                 }
                             }
                             Err(why) => {
-                                toasts.show(why, ToastVariant::Error);
+                                toasts.show(unless_kept(why, !still_open()), ToastVariant::Error);
                                 put_back(typed);
                             }
                         }
@@ -2030,7 +2041,8 @@ pub fn ThreadPage() -> impl IntoView {
                             >"\u{2715}"</button>
                         </div>
                     })}
-                    <MessageInput
+                    {move || reply_draft.try_get().flatten().map(|draft| view! { <MessageInput
+                        channel_id=draft
                         on_send=noop_send
                         on_send_with_mentions=send_callback
                         enable_image_upload=true
@@ -2039,13 +2051,16 @@ pub fn ThreadPage() -> impl IntoView {
                             format!("{}/{}/{}", category_slug(), section_param(), topic_param())
                         })
                         restore_failed=restore_failed
-                    />
+                    /> })}
                 </div>
             </Show>
         </div>
         </Show>
     }
 }
+
+/// Added to the reason when a reply came back after its page had gone.
+const KEPT_AS_DRAFT: &str = "Your reply is kept as a draft: it is in the reply box of that topic.";
 
 /// Extract bare http(s) URLs from post text (mirrors message_bubble.rs).
 fn extract_urls(text: &str) -> Vec<String> {
