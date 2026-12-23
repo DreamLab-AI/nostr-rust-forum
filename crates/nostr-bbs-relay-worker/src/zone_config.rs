@@ -207,13 +207,15 @@ impl ZoneConfig {
     /// absent or malformed value yields an empty config (deny-by-default for
     /// non-admins). This is the single source of zone truth in the worker.
     pub fn load(env: &Env) -> Self {
-        let enabled = env
-            .var("ENCRYPTION_ENABLED")
-            .map(|v| encryption_flag(&v.to_string()))
-            .unwrap_or(false);
-        let raw = match env.var("ZONE_CONFIG") {
-            Ok(v) => v.to_string(),
-            Err(_) => return Self::default(),
+        Self::from_vars(&|name| nostr_bbs_core::switches::worker_var(env.as_ref(), name))
+    }
+
+    /// [`Self::load`] over the worker's variables by name, so it runs without
+    /// an `Env`.
+    pub(crate) fn from_vars(vars: &dyn Fn(&str) -> Option<String>) -> Self {
+        let enabled = nostr_bbs_core::switches::ENCRYPTION_ENABLED.is_on(vars);
+        let Some(raw) = vars("ZONE_CONFIG") else {
+            return Self::default();
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -517,12 +519,6 @@ impl ZoneConfig {
     }
 }
 
-/// Parse the `ENCRYPTION_ENABLED` var: only the exact string `"true"`
-/// (surrounding whitespace ignored) turns the gate on.
-pub fn encryption_flag(raw: &str) -> bool {
-    raw.trim() == "true"
-}
-
 /// Whether a kind-42 bound for an encrypted `zone` carries a zone-key
 /// ciphertext: a `["zk", <zone>, <epoch ≥ 1>, <64-hex zone pubkey>]` tag and
 /// content shaped like a NIP-44 v2 payload (base64 of version byte `0x02`,
@@ -693,12 +689,38 @@ mod tests {
         assert!(is_zone_ciphertext("zone3", &tags, &ct));
     }
 
+    /// With the gate off an encrypted zone takes readable posts, which cannot
+    /// be taken back, so only a clear "off" turns it off.
     #[test]
-    fn encryption_flag_accepts_only_exact_true() {
-        assert!(encryption_flag("true"));
-        assert!(encryption_flag(" true\n"));
-        for off in ["", "false", "TRUE", "1", "yes", "on"] {
-            assert!(!encryption_flag(off), "{off:?}");
+    fn an_encrypted_zone_stays_encrypted_unless_the_gate_is_clearly_off() {
+        let encrypted = |gate: Option<&str>| {
+            let cfg = ZoneConfig::from_vars(&|name| match name {
+                "ENCRYPTION_ENABLED" => gate.map(str::to_string),
+                "ZONE_CONFIG" => Some(
+                    r#"[{"id":"sealed","required_cohorts":["a"],"encrypted":true},
+                        {"id":"plain","required_cohorts":["a"]}]"#
+                        .to_string(),
+                ),
+                _ => None,
+            });
+            assert!(!cfg.is_encrypted("plain"), "{gate:?}");
+            cfg.is_encrypted("sealed")
+        };
+        for on in [
+            None,
+            Some("true"),
+            Some("1"),
+            Some("Yes"),
+            Some(" on "),
+            Some("enabled"),
+        ] {
+            assert!(encrypted(on), "{on:?}");
+        }
+        for unclear in ["", " ", "truee", "\"true\"", "2", "of"] {
+            assert!(encrypted(Some(unclear)), "{unclear:?}");
+        }
+        for off in ["off", "FALSE", "0", "no", " disabled "] {
+            assert!(!encrypted(Some(off)), "{off:?}");
         }
     }
 

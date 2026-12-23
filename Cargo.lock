@@ -3435,6 +3435,7 @@ version = "1.0.0-beta.16"
 dependencies = [
  "async-trait",
  "futures-util",
+ "nostr-bbs-core",
  "serde",
  "serde_json",
  "worker",

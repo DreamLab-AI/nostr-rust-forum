@@ -1,6 +1,7 @@
-//! Worker feature-gate parsing — the single source of truth for how a
-//! Cloudflare Worker `[vars]` string is turned into a boolean feature switch
-//! (ADR-2004).
+//! The device-key gate — the single source of truth for how the
+//! `DEVICE_KEYS_ENABLED` Worker var is turned into a boolean (ADR-2004). The
+//! other on/off variables are read by [`crate::switches`], which applies this
+//! rule to the device-key gate.
 //!
 //! ## Why this lives here
 //!

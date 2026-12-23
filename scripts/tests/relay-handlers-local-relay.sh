@@ -23,6 +23,7 @@ start_wait="${START_WAIT_SECS:-600}"
 url="ws://127.0.0.1:$port"
 state="$(mktemp -d)"
 wrangler_pid=""
+config=""
 
 cleanup() {
   local status=$?
@@ -34,7 +35,7 @@ cleanup() {
     kill "$wrangler_pid" 2>/dev/null || true
     wait "$wrangler_pid" 2>/dev/null || true
   fi
-  rm -rf "$state"
+  rm -rf "$state" ${config:+"$config"}
 }
 trap cleanup EXIT
 
@@ -86,12 +87,18 @@ d1 nostr-bbs-relay "CREATE TABLE IF NOT EXISTS event_tags (event_id TEXT NOT NUL
   CREATE INDEX IF NOT EXISTS idx_event_tags_event ON event_tags(event_id);"
 d1 nostr-bbs-auth "CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
 zones='[{"id":"sealed","required_cohorts":["a"],"visibility":"hidden","encrypted":true},{"id":"plain","required_cohorts":["a"],"visibility":"hidden"},{"id":"other","required_cohorts":["b"],"visibility":"hidden"}]'
+# Three switches written without quotes, which `--var` cannot say: it always
+# sends text. The test needs rotation to be on, and push makes its own tables.
+config="$worker/wrangler.unquoted.toml"
+sed -E -e '/^(ZONE_ROTATION|PUSH)_ENABLED *=/d' \
+  -e 's/^\[vars\].*/&\nZONE_ROTATION_ENABLED = true\nENCRYPTION_ENABLED = true\nPUSH_ENABLED = true/' wrangler.toml >"$config"
+grep -qx 'ZONE_ROTATION_ENABLED = true' "$config" || { log "no [vars] in wrangler.toml"; exit 1; }
 # start_worker <approval gate mode>
 start_worker() {
   log "starting wrangler dev --local on $url, approval gate $1"
   wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
     --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
-    --var "ZONE_CONFIG:$zones" --var "ENCRYPTION_ENABLED:true" --var "ZONE_ROTATION_ENABLED:true" \
+    --var "ZONE_CONFIG:$zones" --config "$config" \
     --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" \
     >"$state/wrangler.log" 2>&1 &
   wrangler_pid=$!
@@ -121,6 +128,8 @@ d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, cont
 
 log "running the test"
 run_test the_handlers_ask_the_rules
+# PUSH_ENABLED was read, and read as on: the worker made the table.
+d1 nostr-bbs-relay "SELECT COUNT(*) FROM push_subscriptions;"
 run_test a_move_without_an_approval_is_refused_while_the_gate_enforces
 if [ -n "$(would_refuse)" ]; then log "an enforcing gate logs what it would refuse"; exit 1; fi
 gate_log_names_nothing

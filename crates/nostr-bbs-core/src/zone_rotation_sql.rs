@@ -8,22 +8,15 @@
 //! has the configuration, turns the queue into debt.
 //!
 //! The whole feature is behind the `ZONE_ROTATION_ENABLED` worker var, read
-//! with [`zone_rotation_enabled_var`]: exactly `"true"` enables, anything else
-//! (absent, empty, `"TRUE"`, `"1"`) is off.
-//!
-//! ```
-//! use nostr_bbs_core::zone_rotation_sql::zone_rotation_enabled_var;
-//!
-//! assert!(zone_rotation_enabled_var(Some("true")));
-//! assert!(!zone_rotation_enabled_var(Some("TRUE")));
-//! assert!(!zone_rotation_enabled_var(None));
-//! ```
+//! through [`crate::switches::ZONE_ROTATION_ENABLED`].
 
 /// Name of the worker var that switches the feature on.
 pub const ZONE_ROTATION_ENABLED_VAR: &str = "ZONE_ROTATION_ENABLED";
 
-/// Whether the feature is on. Exact match on `"true"`, like
-/// `ZONE_GROUPS_ENABLED`.
+/// Whether a raw `ZONE_ROTATION_ENABLED` value is exactly `"true"`.
+#[deprecated(
+    note = "use `switches::ZONE_ROTATION_ENABLED`, which also takes the other on-spellings"
+)]
 pub fn zone_rotation_enabled_var(raw: Option<&str>) -> bool {
     raw == Some("true")
 }
@@ -47,16 +40,10 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn flag_parser_accepts_only_the_exact_string() {
+    #[allow(deprecated)]
+    fn the_deprecated_reader_keeps_its_exact_meaning() {
         assert!(zone_rotation_enabled_var(Some("true")));
-        for off in [
-            None,
-            Some(""),
-            Some("false"),
-            Some("TRUE"),
-            Some("1"),
-            Some(" true"),
-        ] {
+        for off in [None, Some(""), Some("TRUE"), Some("1"), Some("true ")] {
             assert!(!zone_rotation_enabled_var(off), "{off:?}");
         }
     }

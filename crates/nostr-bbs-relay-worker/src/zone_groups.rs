@@ -13,9 +13,6 @@ use worker::D1Database;
 
 use crate::zone_config::ZoneConfig;
 
-/// Name of the worker var that switches the feature on.
-pub(crate) const ZONE_GROUPS_ENABLED_VAR: &str = "ZONE_GROUPS_ENABLED";
-
 /// Refusal for a `zk` hint that names a group other than the zone's bound one.
 pub(crate) const REASON_GROUP_MISMATCH: &str = "blocked: zone group mismatch";
 /// Refusal for a second, different key claiming a stored (zone, epoch).
@@ -118,11 +115,6 @@ pub(crate) async fn lookup_registry_view(
         registered: row.pubkey.map(|k| k.to_ascii_lowercase()),
         current: row.current as u32,
     })
-}
-
-/// Whether the feature is on. Exact match on `"true"`.
-pub(crate) fn zone_groups_enabled_var(raw: Option<&str>) -> bool {
-    raw == Some("true")
 }
 
 /// One `zk` claim on an event, for the zone the event is bound to.
@@ -295,21 +287,6 @@ mod tests {
             .query_row(SELECT_EPOCH_KEY_SQL, params![zone, epoch], |r| r.get(0))
             .unwrap();
         epoch_verdict(Some(&stored), pk)
-    }
-
-    #[test]
-    fn flag_is_exact_true_only() {
-        assert!(zone_groups_enabled_var(Some("true")));
-        for v in [
-            None,
-            Some(""),
-            Some("false"),
-            Some("TRUE"),
-            Some(" true"),
-            Some("1"),
-        ] {
-            assert!(!zone_groups_enabled_var(v), "{v:?}");
-        }
     }
 
     #[test]

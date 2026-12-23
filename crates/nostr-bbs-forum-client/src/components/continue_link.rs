@@ -12,6 +12,7 @@ use crate::auth::use_auth;
 use crate::stores::channels::{roots_key, use_channel_store, ChannelStore};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param, ZoneVisibility};
+use crate::topics::thread::first_line;
 use crate::utils::back_nav::ForumRoute;
 use crate::utils::resume::{self, ResumePoint};
 use crate::utils::slug_hash::{matches_section_slug, matches_topic_slug};
@@ -35,17 +36,17 @@ fn topic_title_in_memory(store: ChannelStore, point: &ResumePoint) -> Option<Str
             .find(|e| e.kind == 42 && matches_topic_slug(&e.id, topic))
     };
     let root = find(&roots_key(&cid)).or_else(|| find(&cid))?;
-    if root.content == crate::zone_crypto::PLACEHOLDER_MISSING_KEY
-        || root.content == crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE
+    title_of(&root.content)
+}
+
+/// The title a topic's root gives it, or `None` if it is locked or blank.
+fn title_of(content: &str) -> Option<String> {
+    if content == crate::zone_crypto::PLACEHOLDER_MISSING_KEY
+        || content == crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE
     {
         return None;
     }
-    let line = root
-        .content
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
-    Some(resume::clip_label(line))
+    (!content.trim().is_empty()).then(|| first_line(content))
 }
 
 /// One unobtrusive link to the member's last zone, section or topic.
@@ -96,5 +97,31 @@ pub fn ContinueLink() -> impl IntoView {
                 </div>
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_of;
+
+    #[test]
+    fn the_title_never_shows_an_attachments_key() {
+        for link in crate::utils::sealed_attachment::test_links("a.epub") {
+            let title = title_of(&format!("\n  {link}\nmore"));
+            assert_eq!(title.as_deref(), Some("[a.epub]"));
+        }
+    }
+
+    #[test]
+    fn a_locked_or_blank_topic_has_no_title() {
+        for none in [
+            "",
+            " \n ",
+            crate::zone_crypto::PLACEHOLDER_MISSING_KEY,
+            crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE,
+        ] {
+            assert_eq!(title_of(none), None, "{none:?}");
+        }
+        assert_eq!(title_of("\n Hello \nmore").as_deref(), Some("Hello"));
     }
 }

@@ -25,9 +25,9 @@ use super::nip42::{self, AuthMode, AuthVerdict};
 use super::nip_handlers::gift_wrap_recipient;
 use super::storage::WHITELIST_LOOKUP_SQL;
 use crate::recipient_keys::{
-    admit_recipient, recipient_keys_enabled_var, GateFlags, KeyRow, RecipientIo, EPOCH_ZONE_SQL,
-    LOOKUP_OWNER_SQL, REASON_INELIGIBLE, REASON_NOT_REGISTERED, REASON_NOT_WHITELISTED,
-    RECIPIENT_KEYS_ADD_PROOF_SQL, RECIPIENT_KEYS_CREATE_SQL,
+    admit_recipient, GateFlags, KeyRow, RecipientIo, EPOCH_ZONE_SQL, LOOKUP_OWNER_SQL,
+    REASON_INELIGIBLE, REASON_NOT_REGISTERED, REASON_NOT_WHITELISTED, RECIPIENT_KEYS_ADD_PROOF_SQL,
+    RECIPIENT_KEYS_CREATE_SQL,
 };
 
 const NOW: u64 = 1_700_000_000;
@@ -409,6 +409,9 @@ fn every_worker_template_ships_the_flag_off() {
             .map(|v| v.trim().trim_matches('"'))
             .collect();
         assert_eq!(values, ["false"], "{name}");
-        assert!(!recipient_keys_enabled_var(Some(values[0])));
+        assert_eq!(
+            nostr_bbs_core::switches::RECIPIENT_KEYS_ENABLED.parse(Some(values[0])),
+            Ok(false)
+        );
     }
 }

@@ -8,6 +8,9 @@ Videos, EPUB books and pictures on zone boards, and their encryption in end-to-e
 A page that is already open keeps running the old client until it is loaded again, and nothing forces that. Each wait
 below is for those pages.
 
+A video in a zone is removed 14 days after it was uploaded. An EPUB and a picture stay until somebody deletes them, and
+count towards the author's storage until then. Encrypting a file does not change this.
+
 ## Settings on the pod worker
 
 | Variable | During the rollout | At the end |
@@ -16,9 +19,10 @@ below is for those pages.
 | `MEDIA_PUBLIC_REQUIRE_FOR` | unset (off): a public upload that does not say what it is for is stored and counted | `"on"` |
 | `ZONE_MEDIA_VIDEO_EPUB` | `"on"` | `"on"` |
 
-On is `on`, `true` or `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. Any other value logs
-`unclear_setting` and is taken as the safer reading: `ENCRYPTION_ENABLED` and `MEDIA_PUBLIC_REQUIRE_FOR` on, `ZONE_MEDIA_VIDEO_EPUB` off. The relay worker takes
-only exactly `"true"` for its `ENCRYPTION_ENABLED`, so write `"true"` in both.
+On is `true`, `1`, `yes`, `on` or `enabled`; off is `false`, `0`, `no`, `off`, `disabled` or empty (an empty
+`ENCRYPTION_ENABLED` is unclear, not off). Write values in quotes; `true`, `false` and numbers read the same without them. Any other value logs
+`unclear_setting` and is taken as the safer reading: `ENCRYPTION_ENABLED` and `MEDIA_PUBLIC_REQUIRE_FOR` on, `ZONE_MEDIA_VIDEO_EPUB` off. The relay worker reads
+its `ENCRYPTION_ENABLED` the same way; the clients take only exactly `"true"`, so write `"true"` everywhere.
 
 An unset `ENCRYPTION_ENABLED` counts as on. A deployment without encrypted zones needs only step 1 and the last setting.
 
@@ -34,6 +38,21 @@ An unset `ENCRYPTION_ENABLED` counts as on. A deployment without encrypted zones
    for open pages to be reloaded, but no longer than needed: see below.
 4. **`ENCRYPTION_ENABLED = "true"` on the pod worker.** It now refuses every unencrypted file in an encrypted zone. A page
    that is still old can no longer attach pictures there until it is reloaded.
+
+### When the website and the workers share one pin
+
+If one kit version pins both, and merging a change of it publishes the pages, steps 2 and 3 are one merge. No separate pin
+is needed, because the worker can be live well before the pages.
+
+1. Before the merge: the new index builder is in use (step 1), and the change of the pin also sets
+   `ENCRYPTION_ENABLED = "false"` for the pod worker. **Not earlier:** `"false"` admits unencrypted files
+   to encrypted zones, so set it only together with this release. **Not later:** without it the new worker
+   starts at step 4 and pages that are still open can no longer attach pictures there.
+2. Merge, and dispatch the pod worker's deployment at once.
+3. Check that it finished without an error before the pages are published. If it failed or is late, cancel the pages'
+   run. New pages against the old worker get 415 for every attachment in an encrypted zone until the new worker is live;
+   nothing is stored unencrypted, and the draft and the file stay in the composer.
+4. Within days, set `"true"` and deploy the pod worker again (step 4).
 
 **Keep the time between steps 2 and 4 short: days, not weeks.** In it the worker does not refuse unencrypted files in
 encrypted zones, videos and EPUB files included. Only the clients do, so a fault in a client would not be caught.

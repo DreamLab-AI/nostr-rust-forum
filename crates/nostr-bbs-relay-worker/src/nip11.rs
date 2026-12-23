@@ -351,12 +351,7 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
 
     // ADR-2028 decision 4: serve the zone-to-group binding. Only with the flag
     // on, so the document is byte-identical to before when it is off.
-    if crate::zone_groups::zone_groups_enabled_var(
-        env.var(crate::zone_groups::ZONE_GROUPS_ENABLED_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    ) {
+    if crate::switch_on(env, &nostr_bbs_core::switches::ZONE_GROUPS_ENABLED) {
         info["nostr_bbs"]["zone_groups"] =
             crate::zone_config::ZoneConfig::load(env).zone_groups_block();
     }

@@ -371,14 +371,9 @@ pub async fn handle_delete_member(
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Whether `ZONE_ROTATION_ENABLED` is exactly `"true"` (ADR-2040).
+/// Whether `ZONE_ROTATION_ENABLED` is on (ADR-2040).
 fn zone_rotation_enabled(env: &Env) -> bool {
-    nostr_bbs_core::zone_rotation_sql::zone_rotation_enabled_var(
-        env.var(nostr_bbs_core::zone_rotation_sql::ZONE_ROTATION_ENABLED_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    )
+    crate::switch_on(env, &nostr_bbs_core::switches::ZONE_ROTATION_ENABLED)
 }
 
 /// Append one row to the relay's demotion queue, creating the table first.

@@ -258,11 +258,19 @@ pub fn attachment_object_name(filename: &str, stamp: &str, kind: AttachmentKind)
 /// server's clock, and a retry after an abort must not reuse a name the
 /// aborted request may already have created.
 pub fn upload_stamp() -> String {
-    format!(
-        "{}-{:04x}",
-        js_sys::Date::now() as u64,
-        (js_sys::Math::random() * 65536.0) as u32
-    )
+    let (ms, nonce) = (js_sys::Date::now() as u64, random_nonce());
+    format!("{ms}-{nonce:04x}")
+}
+
+/// The random part of an object name, from the platform's secure source. It
+/// keeps names apart and is no secret: the pod checks who reads a zone file.
+/// If the source fails it is 0; two files are then told apart by their time.
+fn random_nonce() -> u16 {
+    let mut bytes = [0; 2];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return 0;
+    }
+    u16::from_be_bytes(bytes)
 }
 
 /// The PUT URL for a video or EPUB `file_name` in the pod `container`
@@ -685,8 +693,7 @@ pub fn upload_sealed_xhr(
             ms: js_sys::Date::now() as u64,
             retention: Retention::of(kind),
         };
-        let nonce = (js_sys::Math::random() * 65536.0) as u16;
-        let url = format!("{folder}/{}", object.with_nonce(nonce));
+        let url = format!("{folder}/{}", object.with_nonce(random_nonce()));
         let link = sealed.link(&url, &file_name, POD_API).ok_or_else(|| {
             UploadError::Failed("Encrypted attachments can only be sent in a zone.".into())
         })?;
@@ -812,12 +819,7 @@ pub async fn upload_image_with_thumbnail_signer(
     })?;
     // Millisecond stamp plus a nonce: a multi-file pick or a double paste can
     // land in the same millisecond.
-    let stamp = format!(
-        "{}-{:04x}",
-        js_sys::Date::now() as u64,
-        (js_sys::Math::random() * 65536.0) as u32
-    );
-    let name = pod_object_name(filename, &stamp);
+    let name = pod_object_name(filename, &upload_stamp());
     let thumb_name = thumb_filename(&name);
     let image_url =
         upload_to_target_signer(image_blob, &name, pubkey, signer, None, &target).await?;
@@ -931,7 +933,13 @@ pub fn thumb_filename(filename: &str) -> String {
 
 #[cfg(test)]
 mod object_name_tests {
-    use super::{pod_object_name, thumb_filename};
+    use super::{pod_object_name, random_nonce, thumb_filename};
+
+    #[test]
+    fn the_random_part_of_a_name_is_random() {
+        let drawn: std::collections::HashSet<u16> = (0..16).map(|_| random_nonce()).collect();
+        assert!(drawn.len() > 8, "{drawn:?}");
+    }
 
     #[test]
     fn a_public_upload_says_what_it_is_for_in_the_signed_url() {

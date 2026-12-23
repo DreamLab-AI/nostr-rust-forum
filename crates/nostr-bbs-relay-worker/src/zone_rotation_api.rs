@@ -759,10 +759,7 @@ async fn handle_pending(req: &Request, env: &Env) -> Result<Response> {
 
     // A device key reads as its owner, exactly when the relay does.
     let mut pubkey = token.pubkey;
-    let devices_on = env
-        .var("DEVICE_KEYS_ENABLED")
-        .ok()
-        .is_some_and(|v| v.to_string() == "true");
+    let devices_on = crate::switch_on(env, &nostr_bbs_core::switches::DEVICE_KEYS_ENABLED);
     if devices_on {
         if let Ok(stmt) = db
             .prepare("SELECT owner_pubkey FROM device_keys WHERE device_pubkey = ?1 AND revoked = 0 LIMIT 1")

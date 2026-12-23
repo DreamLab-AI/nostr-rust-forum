@@ -39,7 +39,7 @@
 //!   admin-only, exactly as the relay's `cohorts_can_read`.
 //! - Unknown zone, or `ZONE_CONFIG` missing or malformed: owner and admins only.
 
-use crate::settings::Setting;
+use nostr_bbs_core::switches;
 use serde::Deserialize;
 
 /// Path prefix of the zone media containers inside a pod.
@@ -330,8 +330,8 @@ impl ZonePolicy {
     pub fn from_vars(vars: Vars<'_>) -> Self {
         Self {
             zones: parse_zone_config(vars("ZONE_CONFIG").as_deref()),
-            gate: Setting::Encryption.is_on(vars),
-            video_epub: Setting::VideoEpub.is_on(vars),
+            gate: switches::ENCRYPTION_ENABLED.is_on(vars),
+            video_epub: switches::ZONE_MEDIA_VIDEO_EPUB.is_on(vars),
         }
     }
 
@@ -388,7 +388,7 @@ pub fn clear_write(
     if !writes || public_write_allowed(resource_path, zones.as_deref(), purpose.as_deref()) {
         return Ok((WriteCleared(()), Purpose::Fine));
     }
-    let required = Setting::PublicPurpose.is_on(vars);
+    let required = switches::MEDIA_PUBLIC_REQUIRE_FOR.is_on(vars);
     if purpose.is_none() && !required {
         return Ok((WriteCleared(()), Purpose::Unstated));
     }
@@ -820,7 +820,7 @@ mod tests {
             );
         }
         // The last is not a value of a switch: the safer reading.
-        for on in ["on", "true", "1", "perhaps"].map(Some) {
+        for on in ["on", "true", "1", "yes", "enabled", "perhaps"].map(Some) {
             assert_eq!(clear(Method::Put, "", on), Err(PurposeRequired), "{on:?}");
         }
         for switch in [None, Some("on")] {

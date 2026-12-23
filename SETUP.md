@@ -172,10 +172,19 @@ falls back to an empty HMAC key, so a requesting agent can predict which
 requests are sampled; the relay logs a warning on every projection. Set it
 before relying on any calibration or probe-catch figure.
 
-The pod worker's other on/off variables take `on`, `true` or `1`, and `off`,
-`false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any
-other value logs `unclear_setting` and takes the safer reading; its
-`wrangler.toml` says which.
+**On/off variables** of the auth, pod, relay and search workers take `true`, `1`,
+`yes`, `on` or `enabled`, and `false`, `0`, `no`, `off`, `disabled` or empty, in
+any case. A Worker cannot refuse to start, so any other value logs
+`unclear_setting` with the variable's name and takes the reading that stores,
+publishes or admits less (`nostr_bbs_core::switches` lists them). Write the value
+in quotes. Without them, `true`, `false` and a number read the same, and anything
+else that is set but is not text logs `unclear_setting`. Prefer
+`"true"` and `"false"`: the clients' `window.__ENV__` takes only exactly
+`"true"` for the switches it shares with the workers.
+
+**`ENCRYPTION_ENABLED`** is on in the relay and pod workers unless it is clearly
+off: unset and empty count as on, and empty logs `unclear_setting`. The clients treat unset as off. If any zone is flagged
+`encrypted`, set it in all of them, or nobody can post in that zone.
 
 **`DEVICE_KEYS_ENABLED` (ADR-099)** defaults to `false`. Only the exact string
 `"true"` enables revocable device keys, and it must be set in all three places

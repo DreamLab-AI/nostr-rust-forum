@@ -34,7 +34,6 @@ mod provision;
 mod quota;
 mod remote_storage;
 mod serving;
-mod settings;
 mod sql;
 mod ticket;
 mod webid;
@@ -322,7 +321,7 @@ fn method_str(m: &Method) -> &'static str {
 
 /// The worker's variables by name, for the code that must run without an `Env`.
 fn worker_vars(env: &Env) -> impl Fn(&str) -> Option<String> + '_ {
-    |name| env.var(name).ok().map(|v| v.to_string())
+    |name| nostr_bbs_core::switches::worker_var(env.as_ref(), name)
 }
 
 /// Build CORS headers from the `EXPECTED_ORIGIN` env var.
@@ -3306,7 +3305,7 @@ fn extract_webid_tag_from_header(auth_header: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn load_pay_config(env: &Env) -> payments::PayConfig {
-    let enabled = settings::Setting::Pay.is_on(&worker_vars(env));
+    let enabled = nostr_bbs_core::switches::PAY_ENABLED.is_on(&worker_vars(env));
     let cost_sats = env
         .var("PAY_COST_SATS")
         .ok()

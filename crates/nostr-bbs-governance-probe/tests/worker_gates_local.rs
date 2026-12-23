@@ -86,6 +86,61 @@ fn a_pod_is_torn_down_by_its_owner_or_an_admin() {
     });
 }
 
+/// The script sets `MEDIA_PUBLIC_REQUIRE_FOR = true`, without quotes: a public
+/// file that does not say what it is for is refused.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn the_pod_reads_a_switch_without_quotes() {
+    let base = local("GATES_POD");
+    let owner = Identity::from_env("GATES_OWNER_SK").unwrap();
+    let secret = hex::decode(std::env::var("GATES_OWNER_SK").unwrap()).unwrap();
+    let secret: [u8; 32] = secret.try_into().unwrap();
+    on_one_thread(async {
+        let pod = format!("{base}/pods/{}", owner.pubkey());
+        let http = Http::new().unwrap();
+        let url = format!("{pod}/.provision");
+        let made = http.post_signed(&owner, &url, &json!({})).await.unwrap();
+        assert_eq!(made.status, 201, "{}", made.body);
+        for (query, status) in [("", 400), ("?for=profile", 201)] {
+            let url = format!("{pod}/media/public/a.jpg{query}");
+            let body = [0xff, 0xd8, 0xff, 0xe0, 0, 16];
+            let auth =
+                nostr_bbs_core::nip98::sign_request_header(&secret, &url, "PUT", Some(&body));
+            let put = reqwest::Client::new().put(&url).body(body.to_vec());
+            let put = put.header("Authorization", auth.unwrap());
+            let answer = put
+                .header("Content-Type", "image/jpeg")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), status, "{}", answer.text().await.unwrap());
+        }
+    });
+}
+
+/// The script sets `SEARCH_DEBUG_OPS = true`, without quotes: answers carry the
+/// number of storage reads.
+#[test]
+#[ignore = "needs a local search worker: scripts/tests/worker-gates-local.sh"]
+fn the_search_worker_reads_a_switch_without_quotes() {
+    let url = format!("{}/health", local("GATES_SEARCH"));
+    on_one_thread(async {
+        let answer = reqwest::get(url).await.unwrap();
+        assert!(answer.headers().contains_key("x-search-r2-ops"));
+    });
+}
+
+/// The script sets `RECIPIENT_KEYS_ENABLED = true`, without quotes: the route
+/// exists, and asks who is calling.
+#[test]
+#[ignore = "needs a local auth worker: scripts/tests/worker-gates-local.sh"]
+fn the_auth_worker_reads_a_switch_without_quotes() {
+    let url = format!("{}/api/recipient-keys/lookup", local("GATES_AUTH"));
+    on_one_thread(async {
+        assert_eq!(reqwest::get(url).await.unwrap().status(), 401);
+    });
+}
+
 /// A folder is listed for its owner and for a key its rules name, and a file in
 /// it opens for whoever the rules let read. The script made five folders in the
 /// admin's pod, each with the file `kept-name.txt`: `public/` and
@@ -354,6 +409,82 @@ fn key(var: &str) -> [u8; 32] {
     bytes.try_into().unwrap()
 }
 
+/// The addresses that [`every_answer_of_the_pod_worker_blocks_scripts`] walks,
+/// for the pods of `me` and `other`.
+fn routes(me: &str, other: &str) -> Vec<String> {
+    let (pod, other) = (format!("/pods/{me}"), format!("/pods/{other}"));
+    let zone = format!("{pod}/media/zones/none/1700000000000-abcd-a.png");
+    vec![
+        "/".into(),
+        "/health".into(),
+        "/nothing".into(),
+        "/.well-known/solid".into(),
+        "/.well-known/webfinger".into(),
+        "/.well-known/webledgers/webledgers.json".into(),
+        "/.well-known/nostr.json".into(),
+        "/.well-known/nostr.json?name=x".into(),
+        "/.well-known/did/nostr/x.json".into(),
+        format!("/.well-known/did/nostr/{me}.json"),
+        format!("/.well-known/webfinger?resource=acct:{me}@example.com"),
+        "/.quota".into(),
+        "/.pods".into(),
+        "/pay/.info".into(),
+        "/pay/nothing".into(),
+        "/pods/short/x".into(),
+        pod.clone(),
+        format!("{pod}/"),
+        format!("{pod}/public/"),
+        format!("{pod}/public/text"),
+        format!("{pod}/public/broken"),
+        format!("{pod}/public/nothing"),
+        format!("{pod}/public/.acl"),
+        format!("{pod}/public/%2e%2e/x"),
+        format!("{pod}/profile/card"),
+        format!("{pod}/profile/card.jsonld"),
+        format!("{pod}/private/x"),
+        format!("{pod}/.git/HEAD"),
+        format!("{pod}/info/refs?service=git-upload-pack"),
+        format!("{other}/.provision"),
+        format!("{other}/.deprovision"),
+        zone.clone(),
+        format!("{zone}?ticket"),
+        format!("{zone}?exp=1&sig=2"),
+    ]
+}
+
+/// Every address the worker's router names is walked: a route added to `lib.rs`
+/// fails here until it is in [`routes`]. A name that ends in `/` starts a group,
+/// and one address of the group is enough.
+#[test]
+fn the_walk_visits_every_route_the_pod_worker_names() {
+    let source = include_str!("../../nostr-bbs-pod-worker/src/lib.rs");
+    let source = source.split_once("#[cfg(test)]\nmod tests").unwrap().0;
+    let named: std::collections::BTreeSet<&str> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.split('"').skip(1).step_by(2))
+        .filter(|text| text.starts_with('/') && !text.contains('{'))
+        .collect();
+    assert!(named.len() >= 14, "{named:?}");
+
+    let walked = routes("me", "other");
+    let walked: Vec<&str> = walked
+        .iter()
+        .map(|path| path.split('?').next().unwrap())
+        .flat_map(|path| {
+            let in_pod = ["/pods/me", "/pods/other"].map(|pod| path.strip_prefix(pod));
+            [Some(path), in_pod[0], in_pod[1]]
+        })
+        .flatten()
+        .collect();
+    for name in named {
+        let visited = walked
+            .iter()
+            .any(|path| *path == name || name.ends_with('/') && path.starts_with(name));
+        assert!(visited, "the router names {name}, which no walk visits");
+    }
+}
+
 /// Every answer carries the script block and forbids guessing the type: each
 /// route and method, asked well and badly, by nobody, a stranger and the owner.
 #[test]
@@ -365,7 +496,6 @@ fn every_answer_of_the_pod_worker_blocks_scripts() {
     let me = me.pubkey();
     let pod = format!("/pods/{me}");
     let other = Identity::from_env("GATES_STRANGER_SK").unwrap();
-    let other = format!("/pods/{}", other.pubkey());
     on_one_thread(async {
         let client = reqwest::Client::new();
         let sent = std::cell::Cell::new(0);
@@ -418,44 +548,8 @@ fn every_answer_of_the_pod_worker_blocks_scripts() {
 
         // Every route by every method and every asker, with a body that is good
         // for some of them and one that is good for none.
-        let zone = format!("{pod}/media/zones/none/1700000000000-abcd-a.png");
-        let routes = [
-            "/",
-            "/health",
-            "/nothing",
-            "/.well-known/solid",
-            "/.well-known/webfinger",
-            "/.well-known/webledgers/webledgers.json",
-            "/.well-known/nostr.json",
-            "/.well-known/nostr.json?name=x",
-            "/.well-known/did/nostr/x.json",
-            &format!("/.well-known/did/nostr/{me}.json"),
-            &format!("/.well-known/webfinger?resource=acct:{me}@example.com"),
-            "/.quota",
-            "/.pods",
-            "/pay/.info",
-            "/pay/nothing",
-            "/pods/short/x",
-            &pod,
-            &format!("{pod}/"),
-            &format!("{pod}/public/"),
-            &format!("{pod}/public/text"),
-            &format!("{pod}/public/broken"),
-            &format!("{pod}/public/nothing"),
-            &format!("{pod}/public/.acl"),
-            &format!("{pod}/public/%2e%2e/x"),
-            &format!("{pod}/profile/card"),
-            &format!("{pod}/profile/card.jsonld"),
-            &format!("{pod}/private/x"),
-            &format!("{pod}/.git/HEAD"),
-            &format!("{pod}/info/refs?service=git-upload-pack"),
-            &format!("{other}/.provision"),
-            &format!("{other}/.deprovision"),
-            &zone,
-            &format!("{zone}?ticket"),
-            &format!("{zone}?exp=1&sig=2"),
-        ];
-        for path in routes {
+        let routes = routes(me, other.pubkey());
+        for path in &routes {
             for method in [
                 "GET", "HEAD", "OPTIONS", "PROPFIND", "PUT", "POST", "PATCH", "DELETE",
             ] {

@@ -129,6 +129,7 @@ pub mod test_exports {
     pub use crate::trust::{compute_trust_level, TrustLevel, TrustThresholds};
 }
 
+use nostr_bbs_core::switches;
 use nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL;
 use worker::*;
 
@@ -437,20 +438,19 @@ pub(crate) struct SchemaFlags {
 }
 
 impl SchemaFlags {
-    /// The flags as this deployment has them. Each is on only for the exact
-    /// string `"true"`, as everywhere else they are read.
+    /// The flags as this deployment has them, read as everywhere else.
     fn from_env(env: &Env) -> Self {
-        let var = |name: &str| env.var(name).ok().map(|v| v.to_string());
         Self {
             push: push::enabled(env),
-            recipient_keys: recipient_keys::recipient_keys_enabled_var(
-                var(recipient_keys::RECIPIENT_KEYS_ENABLED_VAR).as_deref(),
-            ),
-            zone_groups: zone_groups::zone_groups_enabled_var(
-                var(zone_groups::ZONE_GROUPS_ENABLED_VAR).as_deref(),
-            ),
+            recipient_keys: switch_on(env, &switches::RECIPIENT_KEYS_ENABLED),
+            zone_groups: switch_on(env, &switches::ZONE_GROUPS_ENABLED),
         }
     }
+}
+
+/// Whether an on/off variable of this deployment is on.
+pub(crate) fn switch_on(env: &Env, switch: &switches::Switch) -> bool {
+    switch.is_on(&|name| switches::worker_var(env.as_ref(), name))
 }
 
 /// What the gate stores and compares: the build fingerprint plus the

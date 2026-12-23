@@ -26,6 +26,7 @@ base="http://127.0.0.1:$port"
 state="$(mktemp -d)"
 store="$state"
 wrangler_pid=""
+config=""
 
 stop() {
   if [ -n "$wrangler_pid" ]; then
@@ -41,7 +42,7 @@ cleanup() {
     tail -40 "$state/wrangler.log" >&2
   fi
   stop
-  rm -rf "$state"
+  rm -rf "$state" ${config:+"$config"}
 }
 trap cleanup EXIT
 
@@ -53,6 +54,16 @@ wrangle() {
 run_test() {
   cargo test --manifest-path "$root/Cargo.toml" -p nostr-bbs-governance-probe \
     --test worker_gates_local "$1" -- --ignored --nocapture
+}
+# unquoted NAME=value...: this worker's configuration in $config, with these
+# written without quotes. `--var` cannot say that: it always sends text.
+unquoted() {
+  config="$PWD/wrangler.unquoted.toml"
+  cp wrangler.toml "$config"
+  for setting in "$@"; do
+    sed -i -e "/^${setting%%=*} *=/d" -e "s/^\\[vars\\].*/&\\n${setting%%=*} = ${setting#*=}/" "$config"
+    grep -qx "${setting%%=*} = ${setting#*=}" "$config" || { log "no [vars] in $config"; exit 1; }
+  done
 }
 # start <path that answers when the worker is up> [wrangler arguments]
 start() {
@@ -169,10 +180,11 @@ elif [ "${CI:-}" = "true" ]; then
   log "PLAYWRIGHT is not set, and CI must open the files in a browser"
   exit 1
 fi
+zones='ZONE_CONFIG:[{"id":"films","required_cohorts":["a"],"visibility":"hidden"}]'
 # The forum's address, for a page that loads the files as the clients do.
 export FORUM_ORIGIN="http://127.0.0.1:$((port + 1))"
 start /health --var "EXPECTED_ORIGIN:$FORUM_ORIGIN" --var "MEDIA_TICKET_KEY:$(openssl rand -hex 32)" \
-  --var 'ZONE_CONFIG:[{"id":"films","required_cohorts":["a"],"visibility":"hidden"}]'
+  --var "$zones"
 log "running the pod tests"
 run_test a_pod_is_torn_down_by_its_owner_or_an_admin
 run_test a_folder_is_listed_for_its_owner_and_whom_it_names
@@ -191,13 +203,22 @@ else
   log "SKIPPED opening files in a browser: PLAYWRIGHT is not set"
 fi
 stop
+# The switch counts only where there are zones.
+unquoted MEDIA_PUBLIC_REQUIRE_FOR=true
+start /health --config "$config" --var "$zones"
+run_test the_pod_reads_a_switch_without_quotes
+stop
+rm "$config"
 
 cd "$search"
 wrangle d1 execute nostr-bbs-auth --command "$replay"
-start /health --var "ADMIN_PUBKEYS:$admin_pk"
+unquoted SEARCH_DEBUG_OPS=true
+start /health --config "$config" --var "ADMIN_PUBKEYS:$admin_pk"
 log "running the search test"
 run_test every_search_route_but_the_status_asks_for_an_admin
+run_test the_search_worker_reads_a_switch_without_quotes
 stop
+rm "$config"
 
 # Three kanban cases, one of each form, and one other, all asked for by the owner.
 cd "$auth"
@@ -222,7 +243,9 @@ INSERT INTO broker_decisions (decision_id, case_id, outcome, broker_pubkey, reas
   ('d3', 'panel-1', 'approve', '$admin_pk', 'open', 3, '{"tags":[["k","31400"]]}');
 SQL
 wrangle d1 execute nostr-bbs-relay --file "$state/cases.sql"
-start /health --var "JEV_RATIONALE_CHECK:1" --var "JEV_RATIONALE_CHECK_LOCAL_ONLY:1"
+unquoted JEV_RATIONALE_CHECK=1 JEV_RATIONALE_CHECK_LOCAL_ONLY=1 RECIPIENT_KEYS_ENABLED=true
+start /health --config "$config"
 log "running the auth test"
 run_test a_kanban_case_is_served_to_admins_and_whoever_asked
+run_test the_auth_worker_reads_a_switch_without_quotes
 log "passed"

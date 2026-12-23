@@ -4,8 +4,8 @@
 // script runs what they cannot: the request handler, and its calls to D1 and
 // R2, as workerd implements them. Everything is local and in memory.
 //
-// Not wired into CI (needs Node, miniflare 4, @noble/curves and wasm-bindgen of
-// the version in Cargo.lock). Run locally:
+// CI runs it as its own job. It needs Node, miniflare 4, @noble/curves and
+// wasm-bindgen of the version in Cargo.lock. Run locally:
 //   cargo build -p nostr-bbs-pod-worker --release --target wasm32-unknown-unknown
 //   wasm-bindgen --target web --out-dir OUT --out-name index <the .wasm>
 //   MODULES=/path/to/node_modules OUT=OUT \
@@ -168,6 +168,33 @@ const checks = {
     return w;
   },
 };
+
+Object.assign(checks, {
+  async "an unknown zone, a file that is too large and a full pod"() {
+    const w = await start({ ADMIN_PUBKEYS: owner, POD_QUOTA_MB: "1" });
+    same(await w.send("PUT", at("nowhere", "book.epub"), EPUB, book), [400, undefined]);
+    const large = Buffer.concat([book, Buffer.alloc(20 * 1024 * 1024)]);
+    same(await w.send("PUT", at("plain", "large.epub"), EPUB, large), [413, "too_large"]);
+    const half = Buffer.concat([book, Buffer.alloc(600 * 1024)]);
+    same(await w.send("PUT", at("plain", "one.epub"), EPUB, half), [201, undefined]);
+    const before = await w.state();
+    same(await w.send("PUT", at("plain", "two.epub"), EPUB, half), [413, undefined]);
+    same(await w.state(), before);
+    return w;
+  },
+  async "a value without quotes means what it says, and a list is unclear"() {
+    const w = await provisioned({ ENCRYPTION_ENABLED: false, MEDIA_PUBLIC_REQUIRE_FOR: ["off"] });
+    same(await w.send("PUT", at("sealed", "book.epub"), EPUB, book), [201, undefined]);
+    const open = `/pods/${owner}/media/public/a.jpg`;
+    same(await w.send("PUT", open, "image/jpeg", Buffer.from([0xff, 0xd8, 0xff])), [400, "public_purpose_required"]);
+    return w;
+  },
+  async "an empty gate leaves encryption on"() {
+    const w = await start({ ENCRYPTION_ENABLED: "" });
+    same(await w.send("PUT", at("sealed", "book.epub"), EPUB, book), [415, "encryption_required"]);
+    return w;
+  },
+});
 
 for (const [name, check] of Object.entries(checks)) {
   try {
