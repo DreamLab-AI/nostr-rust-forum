@@ -53,7 +53,9 @@ The file names members' keys and private zones: delete it afterwards.
 An agent intent (38000), a kanban approval request (31402) or decision (31403), and any other event that names a board or
 card is read by the zone of that board: by those who may read it, the event's author and admins. The agent an intent names
 in `p` reads that intent and nothing else by it. To let an agent read the board and its cards, add its key to the
-allow-list with a cohort that may read the zone.
+allow-list with a cohort that may read the zone. A "Send to agent" intent carries the card's title and description, so an
+agent without that cohort can work from it, but cannot see later versions. An agent-column intent carries only
+instructions, so its agent needs the cohort.
 
 A decision that names no board, as the governance pages sign one, is read as the request it answers is; if that request is
 not found, by its author and admins.

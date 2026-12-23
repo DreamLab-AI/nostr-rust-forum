@@ -145,7 +145,9 @@ The text above is unchanged and no header field changes. Not deployed.
   sign an approval only if the request names that text (`card_to_approve`); a rejection needs no check.
 - **What refers to a card.** Intents, kanban approval requests and decisions are read by the zone of the board they name,
   and must carry it. The agent in an intent's `p` may read that intent; it reads the board and its cards only with a cohort
-  that may read the zone, so an agent without one works from the intent's text alone and cannot see later versions.
+  that may read the zone. A "Send to agent" intent carries the card's title and description, so an agent with no access to
+  the zone can work from it, but cannot see later versions. An agent-column intent carries only instructions, so its agent
+  needs a cohort that may read the zone.
 
 Operator steps: `docs/runbooks/kanban-card-zones.md`.
 
