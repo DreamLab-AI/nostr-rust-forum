@@ -1940,7 +1940,8 @@ mod tests {
         *me.during.borrow_mut() = Some(Box::new(|| sign_out::set_begun(true)));
         block_on(open_held(Run::Auto));
         assert_eq!(me.asked.get(), 2, "a run that was going ends");
-        // Opening starts again by itself.
+        clock::settle();
+        assert_eq!(me.asked.get(), 2, "nothing is left to start by itself");
         sign_out::set_begun(false);
         clock::settle();
         assert_eq!((me.asked.get(), me.status().0), (6, 0));

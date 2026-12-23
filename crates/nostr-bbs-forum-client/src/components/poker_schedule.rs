@@ -182,6 +182,8 @@ pub fn ScheduleGameModal(
                 } else {
                     format!("Event not published: {why}")
                 };
+                // Said where the member is by then.
+                toasts.show(msg.clone(), ToastVariant::Error);
                 let _ = error_msg.try_set(Some(msg));
                 let _ = submitting.try_set(false);
                 return;

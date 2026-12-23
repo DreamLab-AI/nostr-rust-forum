@@ -305,6 +305,7 @@ fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
         assert!(!unguarded.contains(".run(") && guarded.contains("on_close.run(())"));
         assert!(!unguarded.contains(".set("), "a signal of the page");
     }
+    assert!(game.contains("toasts.show(msg.clone(), ToastVariant::Error);"));
     assert!(comment.contains("if content.trim().is_empty() || sending.get_untracked()"));
     assert!(report.contains("if reason.is_empty() || submitting.get_untracked()"));
     assert!(category.contains("if creating.get_untracked() { return; }"));
