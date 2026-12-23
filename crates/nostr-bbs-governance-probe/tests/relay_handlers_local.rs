@@ -490,9 +490,11 @@ async fn asked_again(url: &str, [admin, writer, reader]: [&Identity; 3], enforce
     let board = zoned(writer, 30301, start, cols, Some("plain"));
     accepted(&w.publish(&board, writer).await.unwrap());
     // Version `at` of a card, in `col`, waiting for `request` if it names one.
+    // Both gate modes run against one database, so each has cards of its own.
     let card = |d: &str, at: u64, col: &str, text: &str, request: Option<&str>| {
+        let d = format!("{board_d}-{d}");
         let mut t = vec![
-            vec!["d", d],
+            vec!["d", d.as_str()],
             vec!["a", &coord],
             vec!["title", "T"],
             vec!["s", col],
