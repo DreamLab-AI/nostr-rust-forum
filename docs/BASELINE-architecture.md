@@ -3,7 +3,7 @@ title: Architecture Baseline — nostr-rust-forum
 doc_id: NRF-BASELINE
 version: 0.3.4
 status: draft-for-ratification
-verified_commit: 3d6d557 (ADR-2036 shared nostr-bbs-client-core and retro BBS TUI redesign); fd31193 (kit-version, solid-pod-rs and relay-admission paragraphs, and the invariant 6 note); 4a73a7a (ADR-2034 section, re-read 2026-11-23 for the zone-key wait); 3c48e26 (ADR-2033 section, invariants 7 and 8, and the deletion citations in the encrypted-zones section; ADR-2030 to ADR-2032 sections keep 0065dd9; older sections keep their earlier stamp); f732599 (ADR-2039 section and the TOPIC-PAGE clause of invariant 9, re-read against the merged code on 2026-11-29)
+verified_commit: 3d6d557 (ADR-2036 shared nostr-bbs-client-core and retro BBS TUI redesign); fd31193 (kit-version, solid-pod-rs and relay-admission paragraphs, and the invariant 6 note); 4a73a7a (ADR-2034 section, re-read 2026-11-23 for the zone-key wait); 3c48e26 (ADR-2033 section, invariants 7 and 8, and the deletion citations in the encrypted-zones section; ADR-2030 to ADR-2032 sections keep 0065dd9; older sections keep their earlier stamp); 426bae5 (ADR-2039 section and the TOPIC-PAGE clause of invariant 9, re-read on 2026-12-23)
 sources:
   - Cargo.toml
   - crates/nostr-bbs-upstream-canary/src/lib.rs
@@ -40,7 +40,7 @@ delivery and trust levels live in the sibling doc `IDENTITY-keys-and-trust.md`.
 
 ### Workspace topology
 
-A Cargo workspace (`resolver = "2"`, `edition = "2021"`, `rust-version = "1.85"`,
+A Cargo workspace (`resolver = "2"`, `edition = "2021"`, `rust-version = "1.89"`,
 `Cargo.toml`) of 20 member crates (counted at `0065dd9`; the layer list below
 names the original four layers and is not exhaustive: poker, sidestr-admin,
 zone-migrate, jev and governance-probe have since joined) (`Cargo.toml`
@@ -85,16 +85,14 @@ canary is built, but the absorption itself is unfinished. Legacy upstream ADR-07
 (status *Proposed*) understates this: the dependency and canary are live work; the
 deletion is not done.
 
-### Two-tier native pod mesh
+### Pod storage
 
 > Mesh note: kind 30033 has one constant, `KIND_MESH_SERVICES` (`crates/nostr-bbs-mesh/src/envelope.rs:74`), used for two meanings: the service list (`envelope.rs`) and the mesh anchor broadcast (`transport.rs:278`, `broadcast_kind30033`). Names are unchanged; separate them only by decision.
 
-Pods are served by two tiers (legacy ADR-093, which superseded ADR-089):
-
-- **CF-Workers tier** (`nostr-bbs-pod-worker`) — pods as R2 prefixes; no
-  filesystem, no `tokio::process`, no git. Non-git by design.
-- **agentbox native tier** — the git-capable pod, resolving the git-pods gap that
-  ADR-089 had deferred.
+The kit serves pods from one tier, `nostr-bbs-pod-worker`: R2 bucket `nostr-bbs-pods` (`PODS`), KV `POD_META`, and D1
+`REPLAY_DB` and `RELAY_DB` (`crates/nostr-bbs-pod-worker/wrangler.toml`). It has no filesystem and no git. The self-hosted
+native tier of legacy ADR-093 was removed by ADR-2045: a member's private storage is a Stratum node that the browser
+reaches directly, when `[stratum]` is configured.
 
 ACL is Web Access Control absorbed over `solid_pod_rs::wac`
 (`crates/nostr-bbs-pod-worker/src/acl.rs:1`). The escalation guard
@@ -126,18 +124,61 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current in-tree version is **`1.0.0-beta.20`** (`crates/nostr-bbs-core/Cargo.toml:3`;
-workspace path deps are pinned to `1.0.0-beta.20` in `Cargo.toml:193-196`, re-derived 2026-11-23 after the comment above them grew).
-`solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.24` with `default-features =
-false` and `features = ["core"]` (`Cargo.toml:188`); `Cargo.lock` still fixes what a
+current version, in the tree and on crates.io, is **`1.0.0-beta.26`** (2026-12-22)
+(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.26` in
+`Cargo.toml:220-223`). The release before it was `1.0.0-beta.25` (2026-12-22).
+`solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.27` with `default-features =
+false` and `features = ["core"]` (`Cargo.toml:211`; `Cargo.lock` resolves `0.5.0-alpha.27`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
 
 > Note 2026-11-22: this paragraph previously said `solid-pod-rs` was an exact pin at
 > `=0.5.0-alpha.7`. The manifest moved to a caret range under estate register ER-35, an
-> owner decision of 2026-10-18 recorded in the comment at `Cargo.toml:184-187`, so that each
-> `solid-pod-rs` security release no longer forces a `nostr-bbs-core` republish. No ledger
-> record in `docs/adr/` carries that decision; ADR-2007 still records the exact pin. See the
-> note under invariant 6.
+> owner decision of 2026-10-18 recorded in the comment at `Cargo.toml:207-210`, so that each
+> `solid-pod-rs` security release no longer forces a `nostr-bbs-core` republish. See the
+> note under invariant 6. Note 2026-12-21: ADR-2007 now records the change.
+
+#### Exit criterion for 1.0 (owner decision, 2026-12-20)
+
+The published crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) leave the
+`1.0.0-beta` series for `1.0.0` only when all four of these hold at the commit to be released:
+
+1. **Governance contract v1 is frozen** (`contracts/governance/v1/`): no edit to `v1/` after the
+   freeze (a breaking change goes to a new `v2/`, as the contract's README already requires), and
+   each known consumer of the contract builds against it: Rust consumers through `nostr-bbs-core`,
+   any other through a verbatim copy of `v1/`. The consumers are those named in the contract's
+   README under "Who consumes it".
+2. **The sealed-original envelope is out of the public API.** Met from `1.0.0-beta.24`: it lives in
+   the private crate `nostr-bbs-sealed-original` (`publish = false`) and no published crate exports
+   it.
+3. **CI is green on `main`** (the `CI required` aggregate of `.github/workflows/ci.yml`, and the ADR
+   workflow) for the commit to be released.
+4. **No decision record older than 60 days is still `proposed`**: every record in `docs/adr/` whose
+   `date` is more than 60 days before the release has been accepted, rejected, superseded or
+   withdrawn under the status contract.
+
+Until then every release stays a `1.0.0-beta.N`.
+
+#### Release checklist: one version, one source (added 2026-12-21)
+
+A published crate's version names exactly the files crates.io holds for it. Two revisions of
+`nostr-bbs-config` carried `1.0.0-beta.23`: the published crate, packaged from `8cd57019`, and the
+source from `5dcdc6fd` on, which added `Stratum::session_targets` (`src/stratum.rs`, `src/schema.rs`,
+`src/client_env.rs`, `README.md` differ) without a version bump. A deployment that builds clients from
+the kit source and links the library from crates.io, as the DreamLab website does, then runs two
+different `nostr-bbs-config`s under one number. So, for every change to a published crate
+(`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`):
+
+1. If the crate's last version is already on crates.io, bump it in the same pull request as the change
+   (the next `1.0.0-beta.N`, moving the workspace path pins in `Cargo.toml` with it), even when the
+   release itself will come later.
+2. Before publishing, compare each crate's `cargo package --list` with what changed since its last
+   tag, so a new file is not left out of the package.
+3. After publishing, consumers that pin a kit commit move to a commit whose crate sources equal the
+   published crates. The website checks this itself: `scripts/check-kit-crate-parity.mjs`, run by its
+   `kit-pin-guard.yml` (website commit `d87e789b`), compares the published `.crate`
+   files with the kit source at its `KIT_REF` by file hash and fails on any difference (it reports crates.io being unreachable as skipped, not as a
+   pass). It is red for `nostr-bbs-config` at `1.0.0-beta.23` and turns green when the website's
+   pins move to the newest release and its `KIT_REF` to that release's commit.
 
 ### Client surfaces
 
@@ -156,7 +197,7 @@ build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
   `sidestr:dreamlab`.
 - **Retro BBS client** (`nostr-bbs-bbs-client`, served at `/community/bbs/`) —
   re-imagined under [ADR-2036](adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md)
-  (superseding ADR-2008) as a modern responsive desktop + mobile TUI over the
+  (superseding [ADR-2008](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md), archived) as a modern responsive desktop + mobile TUI over the
   shared `nostr-bbs-client-core` headless engine (`crates/nostr-bbs-bbs-client/src/app.rs`,
   `src/router.rs`, `src/shell.rs`, `assets/bbs.css`). Uses hash routing (`#/...`)
   while preserving the zone-bound one-shot PWA install (`?pwa=1`, `src/pwa.rs`,
@@ -164,6 +205,11 @@ build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
   achieves member feature parity with `nostr-bbs-forum-client` across encrypted
   zones, governance, DMs, Kanban, Calendar, Colloquy Knowledge, Door Games
   (UA 571-C Sentry + Hold'em Poker), Sidestr wallets, and Solid pods.
+  Under [ADR-2046](adr/ADR-2046-share-the-terminal-look-and-browser-auth-with-stratum.md),
+  the retro BBS alone mounts the delegated Stratum workspace at `#/stratum`.
+  Terminal, voice and telemetry inherit the BBS palette. The main web client
+  retains private storage, invitations and administration. Its separate
+  [workspace design](stratum-web-design.md) remains under review.
 
 ### Relay admission
 
@@ -189,17 +235,18 @@ bounds them (`nip_handlers.rs:71-77`).
   authority for on-`wasm32` Schnorr.
 - **Kit version drift.** The published-version narrative in legacy ADR-103 and the
   `Cargo.toml` comment ("published to crates.io as 1.0.0-beta.3") is stale — the
-  workspace is on `1.0.0-beta.19` (`crates/nostr-bbs-core/Cargo.toml:3`). Reconcile
+  workspace was on `1.0.0-beta.19` when this was written; it is now `1.0.0-beta.23` (`crates/nostr-bbs-core/Cargo.toml:3`). Reconcile
   the published/registry version before the next release.
   > Note 2026-11-23: the `Cargo.toml` comment no longer names 1.0.0-beta.3; it says core, config, mesh and
   > rate-limit are published together at 1.0.0-beta.20, which crates.io serves as their newest version.
+  > Note 2026-12-20: the comment (`Cargo.toml:214`) now says beta.23, matching the in-tree version.
 - **ADR-109 index/file disagreement.** `docs/adr/README.md:50` lists ADR-109 as
   "implementation pending" while the ADR file header states it shipped in
   `1.0.0-beta.5` (`docs/archive/adr/ADR-109-zone-bound-bbs-pwa-install.md:3`). The file is
   correct; the index is stale.
 - **BBS write-path key custody (resolved via ADR-2036).** Legacy ADR-105 §2.3
   decided the BBS client would delegate signing to a forum `sign()` seam; the
-  earlier M2 code diverged into a separate `BbsSigner` (ADR-2008). Under
+  earlier M2 code diverged into a separate `BbsSigner` ([ADR-2008](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md), archived). Under
   [ADR-2036](adr/ADR-2036-shared-client-core-and-retro-tui-redesign.md),
   `BbsSigner` is deleted and both clients share `nostr_bbs_client_core::auth::AuthStore`
   (`crates/nostr-bbs-client-core/src/auth/mod.rs`).
@@ -243,6 +290,10 @@ bounds them (`nip_handlers.rs:71-77`).
    > caret requirement at `0.5.0-alpha.24`, changed under ER-35 (owner decision 2026-10-18,
    > `Cargo.toml:184-187`); `Cargo.lock` fixes the resolved version. The invariant and ADR-2007
    > need a ledger record of that decision before the text is changed.
+   > Note 2026-12-20: still not holding. `Cargo.toml:211` now declares a caret requirement at
+   > `0.5.0-alpha.27` (comment `Cargo.toml:207-210`), and `Cargo.lock` resolves `0.5.0-alpha.27`.
+   > Note 2026-12-21: **do not restore the exact pin.** ADR-2007 now says the owner replaced it with a caret range.
+   > The rule in force is the caret range with a committed `Cargo.lock`, moved only by a reviewed `cargo update`.
 7. **A member's kind-5 is accepted only when the relay can vouch for every `e` target**
    (`member_deletion_gate`); a target with no stored row never counts as the signer's own, and a
    sealed original is never a member's to delete (ADR-2033). Every client folds every `e` tag of a
@@ -273,7 +324,7 @@ See the [forum review](../../VisionFlow/docs/estate-review/forum-decisions.md) f
 
 ## Proposed durable governance receipts — ADR-2010
 
-[ADR-2010](adr/ADR-2010-durable-governance-outcome-receipts.md) proposes distinct signed, relay-accepted, projection-committed, consumer-received and applied/rejected states. Current relay OK establishes acceptance only. The complete receipt contract remains proposed; its relay half is deployed and was observed live on a signed journey on 2026-10-02 (a refused projection recorded as `projection-failed`), so its activation is `staged`. Adoption requires agreement with the authority consumer and mutation owner, plus failure/restart evidence; acceptance waits on the owner's first high-tier 31403 reaching `projection-committed` (procedure in ADR-2010). Historical ADR-106 supplies rationale, not proof of this contract.
+[ADR-2010](adr/ADR-2010-durable-governance-outcome-receipts.md) proposes distinct signed, relay-accepted, projection-committed, consumer-received and applied/rejected states. For a 31403, `OK true` means the decision is stored and projected and `OK false` that it is not stored; it says nothing about whether the decision was applied. The complete receipt contract remains proposed; its relay half is deployed and was observed live on a signed journey on 2026-10-02 (a refused projection recorded as `projection-failed`), so its activation is `staged`. Adoption requires agreement with the authority consumer and mutation owner, plus failure/restart evidence; acceptance waits on the owner's first high-tier 31403 reaching `projection-committed` (procedure in ADR-2010). Historical ADR-106 supplies rationale, not proof of this contract.
 
 ## Operator task properties set the escalation boundary — ADR-2011
 
@@ -291,6 +342,8 @@ Implementation is **partial and live**: probe blindness holds in the tag index a
 
 **Two pinned chains — [ADR-2021](adr/ADR-2021-two-pinned-sidestr-chains-dreamlab-and-dreamlab-txbt4.md).** The lock holds two sealed documents (`wallet/chain.rs` `PINS`): `sidestr:dreamlab` beside `tbtc4` (DREAM) and `sidestr:dreamlab-txbt4` beside `txbt4` (genesis `1009aa29…d108`, prefix `drt`; BLAKES7, whose id is named at runtime). The replay follows the parent's header family (`Stock`, or sidestr-header's `Blake2bV2` for Knots v2 headers). `window.__ENV__.SIDESTR_CHAINS` (`[{id, mirror?, asset_id?, ticker?, label?, citizen_pubkey?, relays?}]`) chooses and orders the chains; an unpinned id is ignored with a warning. There is one `WalletStore` per chain (pending lists under `sidestr.pending.<chain>.<owner>`), a chain switcher on `/wallet` remembered in preferences, and one poker asset table per chain with an asset and a house seat (`[poker] citizens`, projected as `POKER_CONFIG.citizens`). One `nostr-bbs-poker-citizen` runs per chain (`--chain-id`, `--asset-id`, `--ticker`). Tips may be paid in any chain's asset (`components/tip_button.rs`: a token picker defaulting to the wallet's chain, totals per asset), and the tip control sits at the far right of a post's reply row, not in `ReactionBar`. Absent `SIDESTR_CHAINS`, the client is exactly ADR-2015's.
 
+**Group no-limit, opted in per deployment ([ADR-2041](adr/ADR-2041-group-no-limit-tables-opted-into-per-deployment.md)).** `[poker.group]` (`practice`, `max_seats` 3 to 9; off by default and then absent from `POKER_CONFIG`) adds "No-limit, N seats" to the practice tab: the member and a house bot in every other seat (`client-core/poker` `group_bots`, `next_button`, `position_of`, `raise_presets`), drawn in 3D round the rail at three to six seats ([ADR-2043](adr/ADR-2043-the-3d-table-seats-a-group-of-three-to-six.md); seven to nine stay flat) and uncoached. `tests/multiway.rs` holds the Rust engine to the JavaScript on 120 recorded 3 to 9 seat hands. Group money tables ([ADR-2042](adr/ADR-2042-group-money-tables-settle-one-transfer-per-debt.md)): with `[poker.group] money = true` and a house seat started with `--group-max-seats N`, the chain tables offer no-limit tables of 3 to N members that the house deals with no seat (`nostr-bbs-poker` `group`: seats in pubkey order, the button from the seed, the loser-to-winner transfer set, `bind_group`). Each debt is paid by its own transfer carrying `hand:<root>` and `from:<payer>`; the house's ledger clears a group debt only from its own tagged payment (`ledger::PaidTo`, `chain::tally_hand_payment`).
+
 
 ## Pod-worker `/pay/` credits only on chain evidence — ADR-2012 D6
 
@@ -302,7 +355,7 @@ The pay routes are live (`PAY_ENABLED = "true"` in production). `crates/nostr-bb
 
 ## Encrypted zones and sealed-original history — ADR-2016, ADR-2017
 
-[ADR-2016](adr/ADR-2016-end-to-end-encrypted-zones.md) encrypts new kind-42 posts in a zone with `encrypted = true` behind the exact-`"true"` `ENCRYPTION_ENABLED` gate: NIP-44 v2 to a per-epoch zone key, a `["zk", zone, epoch, pk]` tag, keys granted by NIP-59 gift wrap (rumor kind 21453) from an admin, and a relay write gate that refuses plaintext into such a channel (`relay_do/nip_handlers.rs:1485-1497`, checked at `3c48e26`). [ADR-2017](adr/ADR-2017-sealed-original-history-migration.md) migrates the plaintext history that predates the gate: each original is re-published by an admin as a kind-42 envelope carrying a `["sealed", inner_id, "1"]` tag whose ciphertext is the full original signed event (`nostr_bbs_core::sealed`), keeping its id, author and `created_at`; readers substitute the verified inner event. The relay exempts sealed kind-42 from the seven-day drift check (`MAX_TIMESTAMP_DRIFT`, `nip_handlers.rs:44`) and accepts them only from admins into encrypted zones. The plaintext is then removed through the silent `POST /api/admin/events/delete`, never kind-5, because the forum client tombstones kind-5 targets (`tombstones::fold_deletion`, `stores/tombstones.rs:164`) and those are the ids the envelopes restore; the purge records a relay-side tombstone that is never served to clients, and who may delete a migrated post is decided in the next section. `nostr-bbs-zone-migrate` drives the run; the operator procedure is [`security/encrypted-zone-history-migration.md`](security/encrypted-zone-history-migration.md).
+[ADR-2016](adr/ADR-2016-end-to-end-encrypted-zones.md) encrypts new kind-42 posts in a zone with `encrypted = true` behind the exact-`"true"` `ENCRYPTION_ENABLED` gate: NIP-44 v2 to a per-epoch zone key, a `["zk", zone, epoch, pk]` tag, keys granted by NIP-59 gift wrap (rumor kind 21453) from an admin, and a relay write gate that refuses plaintext into such a channel (`relay_do/nip_handlers.rs:1485-1497`, checked at `3c48e26`). [ADR-2017](adr/ADR-2017-sealed-original-history-migration.md) migrates the plaintext history that predates the gate: each original is re-published by an admin as a kind-42 envelope carrying a `["sealed", inner_id, "1"]` tag whose ciphertext is the full original signed event (`nostr_bbs_sealed_original`, a private workspace crate with `publish = false` since 2026-12-20; it was `nostr_bbs_core::sealed` before), keeping its id, author and `created_at`; readers substitute the verified inner event. The relay exempts sealed kind-42 from the seven-day drift check (`MAX_TIMESTAMP_DRIFT`, `nip_handlers.rs:44`) and accepts them only from admins into encrypted zones. The plaintext is then removed through the silent `POST /api/admin/events/delete`, never kind-5, because the forum client tombstones kind-5 targets (`tombstones::fold_deletion`, `stores/tombstones.rs:164`) and those are the ids the envelopes restore; the purge records a relay-side tombstone that is never served to clients, and who may delete a migrated post is decided in the next section. `nostr-bbs-zone-migrate` drives the run; the operator procedure is [`security/encrypted-zone-history-migration.md`](security/encrypted-zone-history-migration.md).
 
 ## Deletion: tombstones, the member gate, deleter-scoped client sync — ADR-2033
 
@@ -345,7 +398,7 @@ zone…", and once it stalls (20 s without progress, 120 s cap, `zone_crypto/gra
 > (off while `GRANT_SWEEP_ENABLED` is on). A wrap left to retry (unanswered admin check,
 > refused NIP-07 decrypt) now holds the backlog open, the 120 s cap runs from the last scope's delivery
 > (`grant_backlog.rs:49`), and wraps are unwrapped newest-queued first, four at a time (`zone_crypto/wrap_queue.rs`).
-> Open limits: KF-31 (the relay answers a failed query as empty) and KF-32 (the page bound).
+> Open limit: KF-32 (the page bound). KF-31 (the relay answering a failed query as empty) is fixed: a failed read now sends no EOSE (`relay_do/nip_handlers.rs:2398-2404`).
 
 > Note 2026-11-23: this paragraph used to end "Open gap: the decision does not wait for zone keys, so an encrypted zone can still
 > show 'Topic Not Found' briefly (KF-23)". Kit PR #98 (`fd31193`) closed that gap; KF-23 is closed with the operator's live check
@@ -516,4 +569,22 @@ adopted (ADR-2030).
 
 ## Thread pages — ADR-2039
 
-[ADR-2039](adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md) replaces a thread's cursor-paged list and its landing and re-pin code with numbered pages of 25 posts, and is on main at `f732599`, with the client-core retirement at `47dd6b2` (implementation partial: `THREAD_WINDOW` is not yet removed; not deployed; not yet observed in a browser). It adds one relay frame, `["TOPIC-PAGE", <id>, {"channel": <id>, "root": <id>, <one of page, at, focus, after>}]` (`relay_do/topic_page.rs:102`), answered once with the page's post ids in order (`[id, created_at, original, quote]` rows), the topic's `total` and `pages`, the edits the page needs, and where a focus or unread selector landed. It holds no subscription and is advertised in NIP-11 as `nostr_bbs.topic_page {verb, version: 1, per_page: 25, walk_cap: 30000, memo_secs: 30}` (`nip11.rs:285`, `relay_do/mod.rs:92-100`). The tag rules and single flight moved out of `section_stats.rs` into `post_rules.rs` and `single_flight.rs`, shared by both verbs. The counting rule is the SECTION-STATS reply rule with the topic root as post #1: kind-42 events filed in the topic's channel whose first `reply`-marked `e` tag names a root key, no edits, no expired events, ordered by `(created_at, id)`, applied in Rust to rows the walk returns; a deletion removes the row and moves later posts up by one. Admission is `channel_read_decision_for(42, …)` on the zone `cached_channel_zone` resolves, and a refused reader, a missing channel and a root outside the requested channel get one `CLOSED` text per reader (invariant 9). The walk reads `event_tags` through `idx_event_tags_time` per root key (at most three keys), kind 42 rows naming the channel only, with no migration and no new index; it is bounded by 30,000 rows of the channel, 120,000 index rows visited, 12 MiB of tags in total and 16 KiB per row (`topic_page.rs:114-136`, the per-row figure being `nip11::MAX_TAGS_SIZE` enforced at ingest since #147), and a topic past any bound is refused `too-large`. The ordered index of a topic is memoised in the Durable Object for 30 s and updated or dropped on each write before the writer's `OK`, and a kind-5 drops it before its `OK` and again after its deletes; a replayed event does not touch it (`Stored::New`, `relay_do/storage.rs:132`). Local D1 `rows_read` is 3,339 for a 500-post topic and 33,489 for 5,000 (miniflare; production not measured). Both clients send the verb only when NIP-11 advertises it, fetch the page with one REQ, paint once when its events, edits, reactions and decryption have settled, and keep a per-topic read mark on the device (`nostrbbs:topic_read:v1:<pubkey>`, `stores/topic_read.rs:41`); a topic never read opens on its last page. Against a relay without the verb, on `too-large`, on the unknown-verb `NOTICE` or after 8 s, the client shows the newest 25 posts as a single page. Known limit: a whitelisted writer can make one topic `too-large` with enough large referencing posts; a chunked walk would remove that and is not built. The forum's pictures and failed link previews sit in fixed boxes (300 px and 112 px), measured only in a static harness (#144). No new Nostr event kinds are introduced. Requirements and test pointers: [`prd/prd-thread-pages.md`](prd/prd-thread-pages.md); evidence: [`gap-close-evidence/adr-2039/README.md`](gap-close-evidence/adr-2039/README.md).
+[ADR-2039](adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md) replaces a thread's cursor-paged list and its landing and re-pin code with numbered pages of 25 posts, released from kit 1.0.0-beta.21 (implementation partial: `THREAD_WINDOW` is not yet removed; no live verification is recorded; re-read at `426bae5` on 2026-12-23). It adds one relay frame, `["TOPIC-PAGE", <id>, {"channel": <id>, "root": <id>, <one of page, at, focus, after>}]` (`relay_do/topic_page.rs:102`), answered once with the page's post ids in order (`[id, created_at, original, quote]` rows), the topic's `total` and `pages`, the edits the page needs, and where a focus or unread selector landed. It holds no subscription and is advertised in NIP-11 as `nostr_bbs.topic_page {verb, version: 1, per_page: 25, walk_cap: 30000, memo_secs: 30}` (`nip11.rs:323`, `relay_do/mod.rs:147-155`). The tag rules and single flight moved out of `section_stats.rs` into `post_rules.rs` and `single_flight.rs`, shared by both verbs. For a topic that is not merged, the counting rule is the SECTION-STATS reply rule with the topic root as post #1: kind-42 events filed in the topic's channel whose first `reply`-marked `e` tag names a root key, no edits, no expired events, ordered by `(created_at, id)`, applied in Rust to rows the walk returns; a deletion removes the row and moves later posts up by one. Admission is `channel_read_decision_for(42, …)` on the zone `cached_channel_zone` resolves, and a refused reader, a missing channel and a root outside the requested channel get one `CLOSED` text per reader (invariant 9). The walk reads `event_tags` through `idx_event_tags_time` per root key (at most three keys), kind 42 rows naming the channel only, with no migration and no new index; it is bounded by 30,000 rows of the channel, 120,000 index rows visited, 12 MiB of tags in total and 16 KiB per row (`topic_page.rs:114-136`, the per-row figure being `nip11::MAX_TAGS_SIZE` enforced at ingest since #147), and a topic past any bound is refused `too-large`. The ordered index of a topic is memoised in the Durable Object for 30 s and updated or dropped on each write before the writer's `OK`, and a kind-5 drops it before its `OK` and again after its deletes; a replayed event does not touch it (`Stored::New`, `relay_do/storage.rs:168`). Local D1 `rows_read` is 3,339 for a 500-post topic and 33,489 for 5,000 (miniflare; production not measured). Both clients send the verb only when NIP-11 advertises it, fetch the page with one REQ, paint once when its events, edits, reactions and decryption have settled, and keep a per-topic read mark on the device (`nostrbbs:topic_read:v1:<pubkey>`, `stores/topic_read.rs:56`), synchronised between a member's sessions; a topic never read opens on its last page. Merged topics are paged together in date order (`groups`, `chronological`). Against a relay without the verb, on `too-large`, on the unknown-verb `NOTICE` or after 8 s, the client shows the newest 25 posts as a single page. A chunked walk, for topics past those bounds, is not built. The forum's pictures and failed link previews sit in fixed boxes (300 px and 112 px), measured only in a static harness (#144). No new Nostr event kinds are introduced. Requirements and test pointers: [`prd/prd-thread-pages.md`](prd/prd-thread-pages.md); evidence: [`gap-close-evidence/adr-2039/README.md`](gap-close-evidence/adr-2039/README.md).
+
+## Zone key rotation on removal — ADR-2040 (implemented, switched off)
+
+[ADR-2040](adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md) makes a removal from an encrypted zone owe a key rotation. It is dormant unless `ZONE_ROTATION_ENABLED` is exactly `"true"` on the relay worker, the auth worker and in the clients' `window.__ENV__`; absent means off everywhere, the removal handlers run the statements they ran before, the event gates return before any D1 read, the cron pass does nothing, the routes answer 404 and the clients send no request.
+
+- **State** (`relay-worker/migrations/0018_zone_rotation.sql`, also created by `ensure_schema` whatever the flag says): `zone_rotation_debt` (per-zone sequence and `owed_since`), the admin-only removed-pubkey list, the epoch registry, the single live claim per zone, the per-zone config fingerprint, and `zone_rotation_demotions`, a queue the auth worker appends to (DDL in `nostr-bbs-core/src/zone_rotation_sql.rs`).
+- **Debt writers** (`relay-worker/src/zone_rotation.rs`): row delete (`user_admin.rs`), cohort revoke, admin flag cleared and reset (`whitelist.rs`), the auth worker's demotion through the queue (`auth-worker/src/admins.rs`), and a cron fingerprint pass over `required_cohorts` and `agent_keys`. Each write runs after the removal as its own batch; a failure is logged and never fails or undoes the removal. One read rule, `ZoneConfig::can_read`, serves both the read gate and the debt writer.
+- **Routes** (`relay-worker/src/zone_rotation_api.rs`, NIP-98 admin): `GET /api/admin/zone-rotation`, `POST …/claim`, `…/heartbeat`, `…/complete`, `…/dismiss`; and `GET /api/zone-rotation/pending` for any member, which returns only the ids of zones the caller can read. The relay assigns the epoch number at claim and never reissues one; a claim is live while its heartbeat is under 90 s old.
+- **Event gates** (`relay_do/nip_handlers.rs`, `rotation_gate`): in a `rotate_on_removal = "freeze"` zone, writes are refused once the grace period (`rotate_freeze_grace_secs`, default 86400) has passed with a debt open; ten minutes after a registered epoch completes, a `zk` naming an earlier epoch is refused. Both read a per-zone 60 s memo in the Durable Object, never D1 per event (ADR-2018), and both admit the write when the memo cannot be loaded.
+- **Clients** (`client-core/src/zone_crypto/rotation.rs`, `rotation_run.rs`; admin card in `forum-client/src/admin/zone_encryption.rs`): rotation claims an epoch with a floor of what `plan_mint` would mint, persists the key, grants admins then members, heartbeats, completes. Removed pubkeys are subtracted from every grant path for the zone through `gate_split`. An admin with a local signer discharges a debt at sign-in and after their own removal; a NIP-07 admin is shown it. Members see one line, "Key rotation pending for this zone".
+
+Not exercised against a live D1 or in a browser as of this change. Enabling order: relay and auth workers first, then the client flag.
+
+## Emoji picker and the on-demand catalogue — ADR-2044
+
+The composer and the reaction bar share one picker (`forum-client/src/components/emoji_picker.rs`). Tiers: the caller's compiled-in quick set (`client-core/src/emoji/mod.rs` `COMPOSER_QUICK`, `REACTION_QUICK`), recently used (`client-core/src/stores/recent_emoji.rs`, localStorage `nostrbbs:recent-emojis`, most recent first, 24 kept, plus the skin-tone choice under `nostrbbs:emoji-skin-tone`), the member's custom emoji (`stores/custom_emoji.rs`, unchanged), and "More": the full Unicode catalogue by category, one category mounted at a time, and a search box over the whole catalogue. A pick goes to the caller: the composer's `insert_emoji`, the reaction bar's `toggle_reaction` (so a pick publishes the same NIP-25 kind-7 as a pill click).
+
+The catalogue is **not compiled into the WASM**. It is a static asset, `forum-client/assets/emoji/emoji-15.0.json` (copied to `<public-url>/emoji/` by `index.html`), fetched with `base_href(CATALOGUE_PATH)` on the first "More" or search keystroke and kept for the session in one shared signal (`client-core/src/emoji/loader.rs`); a failure leaves the first three tiers working and offers a retry that revalidates. It is generated from emojibase-data 18.0.0 (MIT; CLDR names and keywords under the Unicode licence) by `crates/nostr-bbs-emoji-gen` via `scripts/gen-emoji-catalogue.sh`, capped at Emoji 15.0; source, integrity and licences are in `assets/emoji/NOTICE.md`. The BBS client's reaction strip is its own retro text UI and does not use the picker.

@@ -112,7 +112,7 @@ pub enum KeyPersistence {
     /// copy of a *different* key is removed, since session restore would
     /// otherwise install it under this session's pubkey; a stored copy of the
     /// same key (the member's own earlier choice) is kept. The BBS uses this
-    /// unless the member ticked "Stay signed in" (ADR-2008).
+    /// unless the member ticked "Stay signed in" (ADR-2036).
     MemoryOnly,
 }
 
@@ -137,9 +137,18 @@ pub struct AuthStore {
     /// Set from sign-out until its navigation, while a last subscriptions
     /// publish may still be running; see [`Self::signing_out`].
     signing_out: RwSignal<bool>,
+    /// Why the restore at page load signed this window out; see
+    /// [`Self::signed_out_notice`].
+    signed_out_why: RwSignal<Option<&'static str>>,
 }
 
 impl AuthStore {
+    /// Nobody signed in, without a page.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new()
+    }
+
     fn new() -> Self {
         Self {
             state: RwSignal::new(AuthState::default()),
@@ -148,7 +157,20 @@ impl AuthStore {
             pod_url: RwSignal::new(None),
             web_id: RwSignal::new(None),
             signing_out: RwSignal::new(false),
+            signed_out_why: RwSignal::new(None),
         }
+    }
+
+    /// A session with `nip07` or a held key, for tests of code that reads it.
+    #[cfg(test)]
+    pub(crate) fn signed_in_for_tests(nip07: bool) -> Self {
+        let store = Self::new();
+        store.state.update(|s| {
+            s.is_authenticated = true;
+            s.is_nip07 = nip07;
+            s.pubkey = Some("ab".repeat(32));
+        });
+        store
     }
 
     /// Whether a sign-out is finishing: the account is already signed out
@@ -157,6 +179,14 @@ impl AuthStore {
     /// can show "Signing out…" while this is true.
     pub fn signing_out(&self) -> ReadSignal<bool> {
         self.signing_out.read_only()
+    }
+
+    /// Why this window opened signed out although a sign-in was saved, and
+    /// what to do: the saved key was another account's. `None` once somebody
+    /// is signed in. Both clients show it on every page.
+    pub fn signed_out_notice(&self) -> Signal<Option<&'static str>> {
+        let (why, state) = (self.signed_out_why, self.state);
+        Signal::derive(move || why.get().filter(|_| !state.with(|s| s.is_authenticated)))
     }
 
     // -- Getters --------------------------------------------------------------
@@ -789,8 +819,10 @@ impl AuthStore {
     /// - **Local key / passkey**: Uses the in-memory privkey (sync, wrapped in async).
     /// - **NIP-07**: Delegates to `window.nostr.signEvent()` (truly async).
     pub async fn sign_event_async(&self, event: UnsignedEvent) -> Result<NostrEvent, String> {
-        if self.state.get_untracked().is_nip07 {
-            nip07::nip07_sign_event(&event).await
+        let state = self.state.get_untracked();
+        if state.is_nip07 {
+            let session = state.pubkey.unwrap_or_default();
+            nip07::nip07_sign_event(&event, &session).await
         } else {
             self.sign_event(event)
         }
@@ -833,7 +865,15 @@ impl AuthStore {
         );
         // Captured before anything is cleared: the signer, the list and the
         // last relay copy seen, held only by the job.
-        let job = crate::stores::thread_subs::sign_out_flush();
+        let mut job = crate::stores::thread_subs::sign_out_flush();
+        if let Some(flush) = crate::stores::read_state::sign_out_flush() {
+            job = Some(match job {
+                Some(subs) => Box::pin(async move {
+                    futures_util::future::join(subs, flush).await;
+                }),
+                None => flush,
+            });
+        }
         // Terminal for this document, on every path and before any await: a
         // cancelled load (Esc, Stop) leaves a page that refuses sign-in.
         SIGNED_OUT.with(|f| f.set(true));
@@ -910,7 +950,7 @@ impl AuthStore {
         // The installed-app boot trigger goes now (the async unbake below
         // deletes it too, then the key): a tab closed before that finishes
         // must not boot into this account.
-        LocalStorage::delete(nostr_bbs_core::BOOTPROFILE_KEY);
+        LocalStorage::delete(crate::boot_profile::BOOTPROFILE_KEY);
         // Signing out also forgets the installed-app bake: otherwise the next
         // `?pwa=1` launch would silently adopt this account again (a shared
         // phone would open someone else's account).
@@ -1196,6 +1236,12 @@ thread_local! {
 /// Whether this document has signed an account out (see [`SIGNED_OUT`]).
 pub(crate) fn signed_out_here() -> bool {
     SIGNED_OUT.with(std::cell::Cell::get)
+}
+
+/// Set what [`signed_out_here`] says; a sign-out itself needs a browser.
+#[cfg(test)]
+pub(crate) fn set_signed_out_here_for_tests(on: bool) {
+    SIGNED_OUT.with(|f| f.set(on));
 }
 
 /// After a back/forward-cache restore: whether the page must reload because

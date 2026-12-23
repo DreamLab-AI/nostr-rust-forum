@@ -35,8 +35,10 @@ pub struct SavedHand {
     /// The hand's commitment, its key.
     pub commit: String,
     /// The players' pubkeys in seat order; seat 1 is the house's for a
-    /// house hand.
-    pub seats: [String; 2],
+    /// house hand. Two seats heads-up, three or more for a group hand
+    /// (forum ADR-2041); a file written before group tables, with two,
+    /// reads the same.
+    pub seats: Vec<String>,
     /// Whether the house holds seat 1.
     pub house: bool,
     /// The revealed-at-the-end secret the deck was committed to.
@@ -49,6 +51,10 @@ pub struct SavedHand {
     pub buyin: u64,
     /// The hand as it stands.
     pub hand: Hand,
+    /// For a group hand, every seat's signed join proof in seat order
+    /// (forum ADR-2042); empty heads-up, and absent from older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proofs: Vec<nostr_bbs_poker::group::SignedJoin>,
 }
 
 /// The house's saved state.

@@ -58,6 +58,7 @@ pub const KIND_POSSESSION: u64 = 27238;
 /// Seconds a registration proof stays valid.
 pub const PROOF_TTL_SECS: u64 = 300;
 
+#[cfg(target_arch = "wasm32")]
 fn env_flag(key: &str) -> bool {
     let raw = web_sys::window()
         .and_then(|w| js_sys::Reflect::get(&w, &"__ENV__".into()).ok())
@@ -65,6 +66,12 @@ fn env_flag(key: &str) -> bool {
         .and_then(|env| js_sys::Reflect::get(&env, &key.into()).ok())
         .and_then(|v| v.as_string());
     super::gate_value_enabled(raw.as_deref())
+}
+
+/// Native builds (the unit tests) have no `window`: every switch is off.
+#[cfg(not(target_arch = "wasm32"))]
+fn env_flag(_key: &str) -> bool {
+    false
 }
 
 /// Whether inbox keys are switched on. Absent means off.
@@ -75,6 +82,16 @@ pub fn recipient_keys_enabled() -> bool {
 /// Whether the old-grant sweep is switched on. Absent means off.
 pub fn grant_sweep_enabled() -> bool {
     env_flag(GRANT_SWEEP_ENV)
+}
+
+/// `window.__ENV__` key of the rotation-registry switch (ADR-2040).
+pub const ZONE_ROTATION_ENV: &str = "ZONE_ROTATION_ENABLED";
+
+/// Whether this client may ask the relay about the rotation registry
+/// (ADR-2040). Absent means off: no probe is sent, so a deployment that has
+/// not turned the feature on sees no extra request and no extra signer prompt.
+pub fn zone_rotation_enabled() -> bool {
+    env_flag(ZONE_ROTATION_ENV)
 }
 
 /// The decrypted backup payload.
@@ -166,10 +183,7 @@ pub trait InboxPort {
 }
 
 fn d_tag(ev: &NostrEvent) -> Option<&str> {
-    ev.tags
-        .iter()
-        .find(|t| t.len() >= 2 && t[0] == "d")
-        .map(|t| t[1].as_str())
+    nostr_bbs_core::governance::extract_d_tag(&ev.tags)
 }
 
 /// The newest valid backup among `events`: kind 30078, authored by `owner`,

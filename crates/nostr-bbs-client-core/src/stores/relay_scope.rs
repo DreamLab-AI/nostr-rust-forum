@@ -233,7 +233,9 @@ mod tests {
             "processed_wraps".to_string(),
             format!("processed_wraps:{}", scope_of("wss://x", None)),
             format!("inbox_granted:{o}"),
+            format!("unbound_tickets:v1:{o}"),
             format!("grant_cleanup_finished:v1:{o}"),
+            format!("ownerless_checked:v1:{o}"),
             ledger_id("zone2", 1),
             ledger_id_v1("zone2", 1),
         ] {

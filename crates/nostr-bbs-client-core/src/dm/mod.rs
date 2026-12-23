@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use nostr_bbs_core::gift_wrap::{unwrap_gift_with_signer, KIND_ENCRYPTED_DM, KIND_GIFT_WRAP};
+use nostr_bbs_core::gift_wrap::{KIND_ENCRYPTED_DM, KIND_GIFT_WRAP};
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::{
     gift_wrap_pair_with_signer, gift_wrap_rumor_pair_with_signer, gift_wrap_with_signer, NostrEvent,
@@ -22,6 +22,7 @@ use crate::relay::{
 
 pub mod consent;
 pub mod delivery;
+pub mod opening;
 pub mod requests;
 pub mod routing;
 pub mod rumors;
@@ -665,6 +666,7 @@ impl DMStore {
                     // that would otherwise render a second bubble. The
                     // recipient copy is never delivered to us at all.
                     let rumor_id = rumor.as_ref().map(rumor_id_of);
+                    opening::note_sent(&my_pk, &to_self.id);
                     state.update(|s| {
                         if s.seen_ids.remove(&local_id) {
                             s.seen_ids.insert(to_self.id.clone());
@@ -1134,30 +1136,56 @@ pub fn start_incoming_watcher(
         let signer = signer.clone();
         let me = my_pk.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            watch_one(&event, signer.as_ref(), &me).await;
+            watch_one(event, signer, me).await;
         });
     });
     relay.subscribe(filters, on_event, None)
 }
 
 /// Open one wrap and notify if it is a fresh DM from someone else.
-async fn watch_one(event: &NostrEvent, signer: &dyn Signer, me: &str) {
+///
+/// With an extension the wrap is only held (see [`opening`]); the member hears
+/// of it once they have opened it.
+async fn watch_one(event: NostrEvent, signer: Rc<dyn Signer>, me: String) {
+    let (event, me) = (&event, me.as_str());
     let Some(store) = crate::stores::notifications::global_notification_store() else {
         return;
     };
     // Already announced (or settled as backlog) on an earlier load: skip the
     // decryption entirely.
-    if store.dm_settled(&event.id) {
+    if store.dm_settled(&event.id) || opening::sent_here(&event.id) {
         return;
     }
     // Zone-key grants and poker traffic ride the same transport and fail here;
     // that is expected, not an error.
-    let Ok(unwrapped) = unwrap_gift_with_signer(event, signer).await else {
-        return;
+    let again = {
+        let (event, signer, me) = (event.clone(), signer.clone(), me.to_string());
+        move || {
+            wasm_bindgen_futures::spawn_local(watch_again(
+                event.clone(),
+                signer.clone(),
+                me.clone(),
+            ));
+        }
+    };
+    // Zone-key grants and poker traffic ride the same transport and fail here;
+    // that is expected, not an error. With an extension each look has a price,
+    // so what is no chat is remembered and not looked at again.
+    let extension = signer.raw_key_bytes().is_none();
+    let unwrapped = match opening::open(event, "", &signer, again).await {
+        Ok(opening::Opened::Gift(u)) => u,
+        Err(opening::NotOpened::Failed(_)) if extension => {
+            store.settle_wrap(&event.id);
+            return;
+        }
+        _ => return,
     };
     // Reactions, deletions and file messages now unwrap too (ADR-2027); this
     // inbox renders chat only until it grows UI for them.
     if unwrapped.rumor_kind() != Some(nostr_bbs_core::gift_wrap::RumorKind::Chat) {
+        if extension {
+            store.settle_wrap(&event.id);
+        }
         return;
     }
     let is_sent = unwrapped.sender_pubkey == me;
@@ -1178,6 +1206,16 @@ async fn watch_one(event: &NostrEvent, signer: &dyn Signer, me: &str) {
     );
 }
 
+/// [`watch_one`] once more, for a wrap the member has opened. Boxed, since the
+/// two call each other.
+fn watch_again(
+    event: NostrEvent,
+    signer: Rc<dyn Signer>,
+    me: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(watch_one(event, signer, me))
+}
+
 // -- Event processing ---------------------------------------------------------
 
 /// Spawn an async decrypt of a single inbound DM event.
@@ -1193,7 +1231,7 @@ fn spawn_process_dm_event(
     state: RwSignal<DMStateInner>,
 ) {
     wasm_bindgen_futures::spawn_local(async move {
-        process_dm_event(&event, signer.as_ref(), &my_pubkey, state).await;
+        process_dm_event(&event, &signer, &my_pubkey, state).await;
     });
 }
 
@@ -1201,18 +1239,40 @@ fn spawn_process_dm_event(
 /// kind 4 (legacy). Deduplicates and updates reactive state. Decryption runs
 /// through the async [`Signer`] trait, so the in-memory (or extension-held)
 /// signing key has authority for both backends.
+///
+/// With an extension the event is held until the member asks for it (see
+/// [`opening`]), then processed again with the result at hand.
 async fn process_dm_event(
     event: &NostrEvent,
-    signer: &dyn Signer,
+    signer: &Rc<dyn Signer>,
     my_pubkey: &str,
     state: RwSignal<DMStateInner>,
 ) {
+    // The page this was for may be gone by the time the member opens it.
+    let Some(seen) = state.try_with_untracked(|s| s.seen_ids.contains(&event.id)) else {
+        return;
+    };
+    // Our own echo, or a second subscription: nothing to ask an extension for.
+    if seen && signer.raw_key_bytes().is_none() {
+        return;
+    }
     if event.kind == KIND_GIFT_WRAP {
         process_gift_wrap_event(event, signer, my_pubkey, state).await;
     } else if event.kind == KIND_ENCRYPTED_DM {
         process_kind4_event(event, signer, my_pubkey, state).await;
     }
     // Ignore other kinds silently
+}
+
+/// What to run once a held `event` has been opened.
+fn retry(
+    event: &NostrEvent,
+    signer: &Rc<dyn Signer>,
+    my_pubkey: &str,
+    state: RwSignal<DMStateInner>,
+) -> impl Fn() + 'static {
+    let (event, signer, me) = (event.clone(), signer.clone(), my_pubkey.to_string());
+    move || spawn_process_dm_event(event.clone(), signer.clone(), me.clone(), state)
 }
 
 /// Unwrap a NIP-59 Gift Wrap (kind 1059) event and insert into state.
@@ -1222,11 +1282,17 @@ async fn process_dm_event(
 /// returning the sender's real pubkey, the plaintext rumor, and the seal.
 async fn process_gift_wrap_event(
     event: &NostrEvent,
-    signer: &dyn Signer,
+    signer: &Rc<dyn Signer>,
     my_pubkey: &str,
     state: RwSignal<DMStateInner>,
 ) {
-    let unwrapped = match unwrap_gift_with_signer(event, signer).await {
+    let opened = opening::open(event, "", signer, retry(event, signer, my_pubkey, state)).await;
+    let opened = match opened {
+        Ok(opening::Opened::Gift(u)) => Ok(u),
+        Ok(opening::Opened::Legacy(_)) | Err(opening::NotOpened::Held) => return,
+        Err(opening::NotOpened::Failed(e)) => Err(e),
+    };
+    let unwrapped = match opened.as_ref().map_err(|e| e.as_ref()) {
         Ok(u) => u,
         // A zone-key grant (ADR-2016) rides the same gift-wrap transport but
         // is not a DM: core refuses its rumor kind, and the zone-key store
@@ -1234,8 +1300,8 @@ async fn process_gift_wrap_event(
         // The poker table's messages (ADR-2020) ride the same transport too;
         // the table's own subscription reads them.
         Err(nostr_bbs_core::gift_wrap::SignerGiftWrapError::InvalidKind { actual, .. })
-            if actual == crate::zone_crypto::KIND_ZONE_KEY_GRANT
-                || actual == nostr_bbs_poker::protocol::RUMOR_KIND =>
+            if *actual == crate::zone_crypto::KIND_ZONE_KEY_GRANT
+                || *actual == nostr_bbs_poker::protocol::RUMOR_KIND =>
         {
             return;
         }
@@ -1250,7 +1316,7 @@ async fn process_gift_wrap_event(
             // .nip44`) cannot decrypt gift wraps at all — every unwrap fails the
             // same way and the list would otherwise stay silently empty. Surface
             // a clear, actionable message instead of leaving the user guessing.
-            if signer_lacks_nip44(&e) {
+            if signer_lacks_nip44(e) {
                 state.update(|s| {
                     if s.error.is_none() {
                         s.error = Some(
@@ -1373,10 +1439,11 @@ async fn process_gift_wrap_event(
 /// of "DM history isn't viewable".
 async fn process_kind4_event(
     event: &NostrEvent,
-    signer: &dyn Signer,
+    signer: &Rc<dyn Signer>,
     my_pubkey: &str,
     state: RwSignal<DMStateInner>,
 ) {
+    let again = retry(event, signer, my_pubkey, state);
     let my_pubkey = my_pubkey.to_ascii_lowercase();
     let sender_pubkey = event.pubkey.to_ascii_lowercase();
     let is_sent = sender_pubkey == my_pubkey;
@@ -1397,9 +1464,10 @@ async fn process_kind4_event(
 
     // NIP-44 conversation key is symmetric: decrypt with our key against the
     // counterparty pubkey, via the signer.
-    let plaintext = match signer.nip04_decrypt(&counterparty_pk, &event.content).await {
-        Ok(pt) => pt,
-        Err(e) => {
+    let plaintext = match opening::open(event, &counterparty_pk, signer, again).await {
+        Ok(opening::Opened::Legacy(pt)) => pt.to_string(),
+        Ok(opening::Opened::Gift(_)) | Err(opening::NotOpened::Held) => return,
+        Err(opening::NotOpened::Failed(e)) => {
             web_sys::console::warn_1(
                 &format!("[DM] Decrypt failed for {}: {}", event.id, e).into(),
             );
@@ -1926,8 +1994,9 @@ async fn publish_extended(
         outstanding: std::cell::Cell::new(rest.len()),
         done: OneShot::new(),
     });
-    for (_, target) in rest {
-        let (relay, ev, tally) = (relay.clone(), to_recipient.clone(), tally.clone());
+    for (copy, target) in rest {
+        let ev = delivery::wrap_for(*copy, to_recipient, to_self).clone();
+        let (relay, tally) = (relay.clone(), tally.clone());
         match target {
             delivery::Target::Ours => wasm_bindgen_futures::spawn_local(async move {
                 let attempt = publish_ours(&relay, &ev).await;
@@ -1990,6 +2059,7 @@ fn now_secs() -> u64 {
 }
 
 fn truncate_message(content: &str, max_chars: usize) -> String {
+    let content = nostr_bbs_core::attachment::name_sealed_links(content);
     let t = content.trim();
     if t.chars().count() <= max_chars {
         t.to_string()
@@ -2082,13 +2152,14 @@ pub fn use_dm_store() -> DMStore {
 /// messages are fixed strings about layers, and only the signer backend
 /// reports the extension's capabilities.
 fn signer_lacks_nip44(e: &nostr_bbs_core::gift_wrap::SignerGiftWrapError) -> bool {
-    match e {
-        nostr_bbs_core::gift_wrap::SignerGiftWrapError::Signer(se) => {
-            let msg = se.to_string();
-            msg.contains("nip44 not supported") || msg.contains("window.nostr.nip44")
-        }
-        _ => false,
-    }
+    matches!(e, nostr_bbs_core::gift_wrap::SignerGiftWrapError::Signer(se) if lacks_nip44(se))
+}
+
+/// Whether the extension offers no NIP-44: our own finding, compared whole
+/// (see [`NO_NIP44`](crate::auth::nip07::NO_NIP44)).
+fn lacks_nip44(e: &nostr_bbs_core::signer::SignerError) -> bool {
+    use nostr_bbs_core::signer::SignerError as E;
+    matches!(e, E::EncryptionFailed(m) | E::DecryptionFailed(m) if m == crate::auth::nip07::NO_NIP44)
 }
 
 /// What to tell the user (and the console) when a DM could not be wrapped.

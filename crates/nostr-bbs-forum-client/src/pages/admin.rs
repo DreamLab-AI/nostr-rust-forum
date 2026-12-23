@@ -22,13 +22,14 @@ use crate::admin::settings::SettingsTab;
 use crate::admin::user_table::{AdminToggleCb, DeleteCb};
 use crate::admin::user_table::{UpdateCohortsCb, UserTable};
 use crate::admin::zone_encryption::ZoneEncryptionTab;
-use crate::admin::{provide_admin, use_admin, AdminTab, MembersView};
+use crate::admin::{provide_admin, use_admin, AdminTab, MemberLoad, MembersView, Unfinished};
 use crate::auth::use_auth;
 use crate::components::admin_checklist::AdminChecklist;
-use crate::components::copy_key::KeyedTextView;
+use crate::components::copy_key::{CopyKey, KeyedTextView};
 use crate::components::toast::{use_toasts, ToastVariant};
 use crate::relay::{ConnectionState, RelayConnection};
 use crate::stores::zone_access::use_zone_access;
+use crate::utils::Abbrev;
 
 /// Admin panel page component. Checks auth + admin status before rendering.
 #[component]
@@ -108,6 +109,18 @@ pub fn AdminPage() -> impl IntoView {
     }
 }
 
+fn refresh_members(admin: crate::admin::AdminStore, auth: crate::auth::AuthStore) {
+    if let Some(signer) = auth.get_signer() {
+        spawn_local(async move {
+            let _ = admin.fetch_whitelist_signer(&*signer).await;
+        });
+    } else {
+        admin.state.member_load.set(MemberLoad::Failed(
+            "Please sign in again to load members.".into(),
+        ));
+    }
+}
+
 /// Inner admin panel rendered only for authenticated admins.
 #[component]
 fn AdminPanelInner() -> impl IntoView {
@@ -126,30 +139,16 @@ fn AdminPanelInner() -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let conn_state = relay.connection_state();
 
-    // Fetch initial data when relay is connected
-    let admin_for_init = admin.clone();
-    let auth_for_init = auth;
+    // Channel statistics require the socket. Membership uses signed HTTP and
+    // must work even when the socket never connects or repeatedly reconnects.
+    let stats = admin.clone();
     Effect::new(move |_| {
-        let state = conn_state.get();
-        if state != ConnectionState::Connected {
-            return;
-        }
-
-        admin_for_init.fetch_stats();
-
-        if let Some(signer) = auth_for_init.get_signer() {
-            let admin_clone = admin_for_init.clone();
-            spawn_local(async move {
-                // Whitelist first, then registrations: the pending count is
-                // registrations − whitelist, so we want the whitelist loaded
-                // before recomputing. Both end with `recompute_pending`, so the
-                // Overview "Pending" stat is populated on first load (fixing the
-                // frozen-0 count) regardless of which finishes last.
-                let _ = admin_clone.fetch_whitelist_signer(&*signer).await;
-                let _ = admin_clone.fetch_registrations_signer(&*signer).await;
-            });
+        if conn_state.get() == ConnectionState::Connected {
+            stats.fetch_stats();
         }
     });
+
+    refresh_members(admin.clone(), auth);
 
     // Refresh registrations whenever the admin returns to a tab that surfaces
     // the pending count (Overview stat, Pending list). Keeps the count and the
@@ -157,8 +156,13 @@ fn AdminPanelInner() -> impl IntoView {
     let admin_for_focus = admin.clone();
     let auth_for_focus = auth;
     let active_tab_for_focus = admin.state.active_tab;
+    let mut last_tab = active_tab_for_focus.get_untracked();
     Effect::new(move |_| {
         let tab = active_tab_for_focus.get();
+        if tab == last_tab {
+            return;
+        }
+        last_tab = tab;
         if matches!(tab, AdminTab::Overview | AdminTab::Members) {
             if let Some(signer) = auth_for_focus.get_signer() {
                 let admin_clone = admin_for_focus.clone();
@@ -299,12 +303,7 @@ fn AdminPanelInner() -> impl IntoView {
                     AdminTab::Channels => view! { <ChannelsTab /> }.into_any(),
                     AdminTab::Agents => view! { <AgentsRoster /> }.into_any(),
                     AdminTab::Calendar => view! { <AdminCalendar /> }.into_any(),
-                    AdminTab::Configuration => view! {
-                        <SettingsTab />
-                        <div class="mt-8 border-t border-gray-700 pt-6">
-                            <NativePodsTab />
-                        </div>
-                    }.into_any(),
+                    AdminTab::Configuration => view! { <SettingsTab /> }.into_any(),
                     AdminTab::Reports => view! { <ReportsTab /> }.into_any(),
                     AdminTab::AuditLog => view! { <AuditLogTab /> }.into_any(),
                     AdminTab::Encryption => view! { <ZoneEncryptionTab /> }.into_any(),
@@ -335,7 +334,7 @@ fn initial_tab_from_query() -> Option<AdminTab> {
             "channels" => Some(AdminTab::Channels),
             "agents" => Some(AdminTab::Agents),
             "calendar" => Some(AdminTab::Calendar),
-            "configuration" | "settings" | "pods" | "nativepods" => Some(AdminTab::Configuration),
+            "configuration" | "settings" | "pods" => Some(AdminTab::Configuration),
             "reports" => Some(AdminTab::Reports),
             "audit" | "auditlog" => Some(AdminTab::AuditLog),
             "encryption" | "keys" => Some(AdminTab::Encryption),
@@ -384,7 +383,7 @@ fn MembersTabButton(
     let count = move || pending.get().pending_approvals;
 
     view! {
-        <button on:click=move |_| active.set(tab) class=class>
+        <button on:click=move |_| { crate::admin::select(active, tab); } class=class>
             "Members"
             <Show when=move || { count() > 0 }>
                 <span class="bg-red-500/20 text-red-400 text-xs font-bold px-1.5 py-0.5 rounded-full border border-red-500/30 leading-none">
@@ -412,16 +411,16 @@ fn MembersTab() -> impl IntoView {
     view! {
         <div class="space-y-4">
             <div class="flex gap-2 flex-wrap">
-                <button on:click=move |_| sub_view.set(MembersView::Active) class=move || sub_btn_class(MembersView::Active)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Active); } class=move || sub_btn_class(MembersView::Active)>
                     "Active Users"
                 </button>
-                <button on:click=move |_| sub_view.set(MembersView::Pending) class=move || sub_btn_class(MembersView::Pending)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Pending); } class=move || sub_btn_class(MembersView::Pending)>
                     "Pending"
                 </button>
-                <button on:click=move |_| sub_view.set(MembersView::Invites) class=move || sub_btn_class(MembersView::Invites)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Invites); } class=move || sub_btn_class(MembersView::Invites)>
                     "Invites"
                 </button>
-                <button on:click=move |_| sub_view.set(MembersView::Access) class=move || sub_btn_class(MembersView::Access)>
+                <button on:click=move |_| { crate::admin::select(sub_view, MembersView::Access); } class=move || sub_btn_class(MembersView::Access)>
                     "Section Access"
                 </button>
             </div>
@@ -728,6 +727,13 @@ fn UsersTab() -> impl IntoView {
                     .update_cohorts_signer(&pubkey, &add, &remove, &*signer)
                     .await
                     .is_ok();
+                // A cohort removed may owe a zone key rotation (ADR-2040).
+                // No request unless the relay's registry is known to be on.
+                if ok && !remove.is_empty() {
+                    if let Some(g) = auto_grant.clone() {
+                        g.after_removal();
+                    }
+                }
                 // A cohort added may open an encrypted zone: approve and send
                 // the keys of the zones those cohorts open, and only those.
                 if ok && !add.is_empty() {
@@ -740,38 +746,63 @@ fn UsersTab() -> impl IntoView {
     };
 
     let admin_for_admin_toggle = admin.clone();
+    let auto_grant_for_toggle = crate::zone_crypto::auto_grant::AutoGrant::capture();
     let on_toggle_admin = move |pubkey: String, new_admin_status: bool| {
         if let Some(signer) = auth.get_signer() {
             let admin_clone = admin_for_admin_toggle.clone();
+            let auto_grant = auto_grant_for_toggle.clone();
             spawn_local(async move {
-                let _ = admin_clone
+                let ok = admin_clone
                     .set_admin_signer(&pubkey, new_admin_status, &*signer)
-                    .await;
+                    .await
+                    .is_ok();
+                // A demoted admin may owe a rotation in zones they read only
+                // as an admin (ADR-2040).
+                if ok && !new_admin_status {
+                    if let Some(g) = auto_grant {
+                        g.after_removal();
+                    }
+                }
             });
         }
     };
 
     let admin_for_delete = admin.clone();
+    let auto_grant_for_delete = crate::zone_crypto::auto_grant::AutoGrant::capture();
     let on_delete_user = move |pubkey: String, also_delete_events: bool| {
         if let Some(signer) = auth.get_signer() {
             let admin_clone = admin_for_delete.clone();
+            let auto_grant = auto_grant_for_delete.clone();
             spawn_local(async move {
-                let _ = admin_clone
+                let ok = admin_clone
                     .delete_user_signer(&pubkey, also_delete_events, &*signer)
-                    .await;
+                    .await
+                    .is_ok();
+                // A removed member owes a zone key rotation (ADR-2040).
+                if ok {
+                    if let Some(g) = auto_grant {
+                        g.after_removal();
+                    }
+                }
             });
         }
     };
 
-    let admin_for_refresh = admin.clone();
-    let on_refresh = move |_| {
+    let unfinished = admin.state.unfinished_deletions;
+    let admin_for_finish = StoredValue::new(admin.clone());
+    let on_finish_deletion = move |entry: Unfinished| {
         if let Some(signer) = auth.get_signer() {
-            let admin_clone = admin_for_refresh.clone();
+            let admin = admin_for_finish.get_value();
             spawn_local(async move {
-                let _ = admin_clone.fetch_whitelist_signer(&*signer).await;
+                admin.finish_deletion_signer(&entry, &*signer).await;
             });
         }
     };
+
+    let member_load = admin.state.member_load;
+    let admin_for_refresh = admin.clone();
+    let on_refresh = move |_| refresh_members(admin_for_refresh.clone(), auth);
+    let refreshing = Signal::derive(move || member_load.get() == MemberLoad::Loading);
 
     let users_signal = Signal::derive(move || users.get());
 
@@ -857,21 +888,57 @@ fn UsersTab() -> impl IntoView {
                 </form>
             </div>
 
+            // Deletions whose pod or auth clean-up failed. The member is off
+            // the list below, so this is the only place to finish them.
+            {move || unfinished.get().into_iter().map(|entry| {
+                let retry = entry.clone();
+                view! {
+                    <div role="alert" class="bg-amber-500/10 border border-amber-500/40 rounded-lg p-4 text-sm text-amber-200 space-y-2">
+                        <p>
+                            <CopyKey full=entry.pubkey.clone() display=Abbrev::Long.apply(&entry.pubkey) />
+                            " is no longer a member, but the deletion is not finished. Still stored:"
+                        </p>
+                        <ul class="list-disc pl-5">
+                            {entry.left.into_iter().map(|(part, why)| view! {
+                                <li>{format!("{} ({why})", part.left())}</li>
+                            }).collect_view()}
+                        </ul>
+                        <button
+                            on:click=move |_| on_finish_deletion(retry.clone())
+                            disabled=move || is_loading.get()
+                            class="border border-amber-500/40 hover:border-amber-400 rounded px-3 py-1 transition-colors disabled:opacity-50"
+                        >
+                            "Try again"
+                        </button>
+                    </div>
+                }
+            }).collect_view()}
+
             // User table
             <div>
                 <div class="flex items-center justify-between mb-3">
                     <h3 class="text-lg font-semibold text-white">"Whitelisted Users"</h3>
-                    <button on:click=on_refresh disabled=move || is_loading.get()
+                    <button on:click=on_refresh disabled=move || refreshing.get()
                         class="text-sm text-amber-400 hover:text-amber-300 border border-amber-500/30 hover:border-amber-400 rounded px-3 py-1 transition-colors disabled:opacity-50">
-                        {move || if is_loading.get() { "Refreshing..." } else { "Refresh" }}
+                        {move || if refreshing.get() { "Refreshing..." } else { "Refresh" }}
                     </button>
                 </div>
+                {move || match member_load.get() {
+                    MemberLoad::Failed(message) => Some(view! {
+                        <p role="alert" class="text-amber-300 py-3">
+                            {message}
+                            {if users.with(Vec::is_empty) { " " } else { " Showing the last successful list. " }}
+                            "Select Refresh to try again."
+                        </p>
+                    }),
+                    _ => None,
+                }}
                 <Show
-                    when=move || !is_loading.get()
-                    fallback=|| view! {
-                        <div class="bg-gray-800 border border-gray-700 rounded-lg p-8 text-center animate-pulse">
-                            <p class="text-gray-500">"Loading whitelist..."</p>
-                        </div>
+                    when=move || member_load.get() == MemberLoad::Ready || !users.with(Vec::is_empty)
+                    fallback=move || view! {
+                        <Show when=move || refreshing.get()>
+                            <p role="status" class="text-gray-400 p-8 text-center">"Loading whitelist..."</p>
+                        </Show>
                     }
                 >
                     <UserTable
@@ -881,82 +948,9 @@ fn UsersTab() -> impl IntoView {
                         on_delete_user=DeleteCb::new(on_delete_user.clone())
                     />
                 </Show>
-            </div>
-        </div>
-    }
-}
-
-// -- Native Pods tab ----------------------------------------------------------
-
-#[component]
-fn NativePodsTab() -> impl IntoView {
-    let provision_pubkey = RwSignal::new(String::new());
-    let provision_status = RwSignal::new(Option::<String>::None);
-    let busy = RwSignal::new(false);
-    let auth = use_auth();
-
-    let on_provision = move |_| {
-        let pk = provision_pubkey.get_untracked();
-        if pk.len() != 64 {
-            provision_status.set(Some("Invalid pubkey (need 64 hex chars)".into()));
-            return;
-        }
-        if busy.get_untracked() {
-            return;
-        }
-        let Some(signer) = auth.get_signer() else {
-            provision_status.set(Some("No signer available — log in first".into()));
-            return;
-        };
-        busy.set(true);
-        provision_status.set(None);
-        let pk_owned = pk.clone();
-        spawn_local(async move {
-            let url = format!(
-                "{}/api/native-pod/provision",
-                crate::utils::relay_url::auth_api_base()
-            );
-            let body = serde_json::json!({ "pubkey": pk_owned }).to_string();
-            let result =
-                crate::auth::nip98::fetch_with_nip98_post_signer(&url, &body, &*signer).await;
-            match result {
-                Ok(_) => {
-                    provision_status.set(Some(format!("\u{2713} Pod provisioned for {pk_owned}")));
-                    provision_pubkey.set(String::new());
-                }
-                Err(e) => provision_status.set(Some(format!("Error: {e}"))),
-            }
-            busy.set(false);
-        });
-    };
-
-    view! {
-        <div class="space-y-6">
-            <div>
-                <h3 class="text-sm font-semibold text-gray-300 mb-3">"Provision Native Pod"</h3>
-                <p class="text-xs text-gray-500 mb-4">
-                    "Provisions a pod on the agentbox native server for a user pubkey. "
-                    "The user will see a second pod with full git support in their pod browser."
-                </p>
-                <div class="flex gap-2">
-                    <input
-                        type="text"
-                        placeholder="User pubkey (64 hex chars)"
-                        class="flex-1 bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm text-white font-mono placeholder-gray-600 focus:outline-none focus:border-green-500/50"
-                        on:input=move |ev| provision_pubkey.set(event_target_value(&ev))
-                        prop:value=provision_pubkey
-                    />
-                    <button
-                        on:click=on_provision
-                        disabled=move || busy.get() || provision_pubkey.get().len() != 64
-                        class="px-4 py-2 bg-green-600 hover:bg-green-500 disabled:opacity-40 text-white text-sm font-medium rounded transition-colors"
-                    >
-                        {move || if busy.get() { "Provisioning\u{2026}" } else { "Provision" }}
-                    </button>
-                </div>
-                {move || provision_status.get().map(|msg| view! {
-                    <p class="mt-2 text-xs text-gray-400">{msg}</p>
-                })}
+                // Stratum steward invitations (ADR-2045): renders nothing
+                // unless a node is configured and lists this key as a steward.
+                <crate::components::steward_invite::StewardInvitePanel />
             </div>
         </div>
     }

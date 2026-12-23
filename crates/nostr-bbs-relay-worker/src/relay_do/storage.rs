@@ -26,7 +26,7 @@ const MAX_QUERY_LIMIT: u32 = 1000;
 /// frame-wide budget a client could still force `MAX_FILTERS * MAX_QUERY_LIMIT`
 /// rows of D1 work per frame. This makes that worst case an explicit, enforced
 /// ceiling: once the budget is spent, remaining filters are clamped or skipped.
-const MAX_ROWS_PER_FRAME: u32 = super::MAX_FILTERS as u32 * MAX_QUERY_LIMIT;
+pub(crate) const MAX_ROWS_PER_FRAME: u32 = super::MAX_FILTERS as u32 * MAX_QUERY_LIMIT;
 
 // ---------------------------------------------------------------------------
 // Addressable (3xxxx) replacement
@@ -35,7 +35,7 @@ const MAX_ROWS_PER_FRAME: u32 = super::MAX_FILTERS as u32 * MAX_QUERY_LIMIT;
 /// Insert an addressable event unless a stored row for the same
 /// `(kind, pubkey, d_tag)` supersedes it (newer `created_at`, or equal
 /// `created_at` with a lower id). Binds `?1..?9` as the plain insert does.
-const ADDRESSABLE_INSERT_SQL: &str = "\
+pub(crate) const ADDRESSABLE_INSERT_SQL: &str = "\
 INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag, received_at) \
 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
 WHERE NOT EXISTS ( \
@@ -45,13 +45,69 @@ WHERE NOT EXISTS ( \
 ) \
 ON CONFLICT (id) DO NOTHING";
 
+/// [`ADDRESSABLE_INSERT_SQL`] for a kind-31403: also refused when the decision
+/// row it projected records a moderator's removal. The ingest and the envelope
+/// repair check that before they store, but a removal can commit in between;
+/// this check is in the write itself. Same binds.
+pub(crate) const DECISION_INSERT_SQL: &str = concat!(
+    "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag, received_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+     WHERE NOT EXISTS ( \
+         SELECT 1 FROM events \
+         WHERE pubkey = ?2 AND kind = ?4 AND d_tag = ?8 AND id <> ?1 \
+           AND (created_at > ?3 OR (created_at = ?3 AND id < ?1)) \
+     ) \
+     AND NOT EXISTS (SELECT 1 FROM broker_decisions rd WHERE ",
+    removal_recorded_row!(),
+    ") ON CONFLICT (id) DO NOTHING"
+);
+
+/// The insert an addressable event of `kind` runs.
+pub(crate) fn addressable_insert_sql(kind: u64) -> &'static str {
+    if kind == nostr_bbs_core::governance::KIND_ACTION_RESPONSE {
+        DECISION_INSERT_SQL
+    } else {
+        ADDRESSABLE_INSERT_SQL
+    }
+}
+
 /// Delete the rows for the same `(kind, pubkey, d_tag)` that the incoming
 /// event supersedes. Binds `?1` id, `?2` pubkey, `?3` created_at, `?4` kind,
-/// `?5` d_tag.
-const ADDRESSABLE_PRUNE_SQL: &str = "\
+/// `?5` d_tag. A kind-31402 uses [`REQUEST_PRUNE_SQL`] instead
+/// ([`addressable_prune_sql`]).
+pub(crate) const ADDRESSABLE_PRUNE_SQL: &str = "\
 DELETE FROM events \
 WHERE pubkey = ?2 AND kind = ?4 AND d_tag = ?5 AND id <> ?1 \
   AND (created_at < ?3 OR (created_at = ?3 AND id > ?1))";
+
+/// [`ADDRESSABLE_PRUNE_SQL`] for a kind-31402: never a 31402 that has taken
+/// effect (a request a case holds, an admitted appeal). Same binds.
+///
+/// A request re-post that passed the pre-check while its
+/// case was open could otherwise prune the request a decision had just come
+/// to cite, and an appeal whose `d` collided with an address could prune that
+/// address's held request. A re-post the case does take leaves the replaced
+/// request stored until the handler prunes again after the projection, when
+/// the case no longer holds it (`case_holding::prune_replaced_requests`). A
+/// 31403 is still replaced by its signer's newer 31403 on the case, by design:
+/// the decision row keeps the signed event, and the envelope repair never
+/// restores a replaced one.
+pub(crate) const REQUEST_PRUNE_SQL: &str = concat!(
+    "DELETE FROM events AS e \
+     WHERE e.pubkey = ?2 AND e.kind = ?4 AND e.d_tag = ?5 AND e.id <> ?1 \
+       AND (e.created_at < ?3 OR (e.created_at = ?3 AND e.id > ?1)) \
+       AND NOT ",
+    governance_projected!()
+);
+
+/// The prune an addressable event of `kind` runs after its insert.
+pub(crate) fn addressable_prune_sql(kind: u64) -> &'static str {
+    if kind == nostr_bbs_core::governance::KIND_ACTION_REQUEST {
+        REQUEST_PRUNE_SQL
+    } else {
+        ADDRESSABLE_PRUNE_SQL
+    }
+}
 
 /// Plain replaceable (kind 0, 3, 10000-19999) counterpart of
 /// [`ADDRESSABLE_INSERT_SQL`]: the key is `(kind, pubkey)` with no `d_tag`.
@@ -219,8 +275,8 @@ impl NostrRelayDO {
                 // then drop whatever the incoming event beats. The prune is
                 // harmless when the insert was refused: a row the incoming
                 // event beats is beaten by the row that refused it.
-                let insert_stmt = db.prepare(ADDRESSABLE_INSERT_SQL);
-                let prune_stmt = db.prepare(ADDRESSABLE_PRUNE_SQL);
+                let insert_stmt = db.prepare(addressable_insert_sql(event.kind));
+                let prune_stmt = db.prepare(addressable_prune_sql(event.kind));
                 let prune_binds = [
                     JsValue::from_str(&event.id),
                     JsValue::from_str(&event.pubkey),
@@ -469,7 +525,11 @@ impl NostrRelayDO {
                 let q = filter::build_channel_count(value, Some(from), until);
                 let newer = self.run_count_groups(&q.grouped).await.ok_or(FAILED)?;
                 let mut rows = base_rows;
-                rows.extend(self.count_exception_rows(&q).await.ok_or(FAILED)?);
+                rows.extend(
+                    self.count_exception_rows(&q, MAX_ROWS_PER_FRAME)
+                        .await
+                        .ok_or(FAILED)?,
+                );
                 (merge_groups(&snap.groups, &newer), rows)
             }
             CountPlan::Subtract { lo, hi } => {
@@ -604,7 +664,10 @@ impl NostrRelayDO {
                 next_window(part.lo, edge.map(|e| e.created_at as u64), part.hi);
             let q = filter::build_channel_count(value, Some(w_lo), Some(w_hi));
             let groups = self.run_count_groups(&q.grouped).await.ok_or(FAILED)?;
-            let rows = self.count_exception_rows(&q).await.ok_or(FAILED)?;
+            let rows = self
+                .count_exception_rows(&q, MAX_ROWS_PER_FRAME)
+                .await
+                .ok_or(FAILED)?;
             part.absorb(&groups, rows);
             windows += 1;
             let Some(n) = next else {
@@ -729,7 +792,7 @@ impl NostrRelayDO {
             let (w_lo, w_hi, next) = next_window(lo, edge.map(|e| e.created_at as u64), hi);
             let q = filter::build_channel_count(value, Some(w_lo), Some(w_hi));
             groups = merge_groups(&groups, &self.run_count_groups(&q.grouped).await?);
-            rows.extend(self.count_exception_rows(&q).await?);
+            rows.extend(self.count_exception_rows(&q, MAX_ROWS_PER_FRAME).await?);
             windows += 1;
             match next {
                 Some(n) => {
@@ -743,37 +806,40 @@ impl NostrRelayDO {
         Some((groups, rows, windows))
     }
 
-    /// Run a tag-scoped message count (`filter::build_channel_count`): the
-    /// per-channel groups `(own channel, n)`, and the exception rows (those
-    /// with an `expiration` tag) with NIP-40 expiry already applied as in
-    /// [`Self::query_events`]. Exception rows are capped at
-    /// `MAX_ROWS_PER_FRAME` (the same DoS bound as every read); they are
-    /// normally none. `None` when D1 is unavailable or a statement fails, so
-    /// the caller can fall back to the generic path.
-    pub(crate) async fn count_channel_messages(
+    /// Run an admin's count of a whole kind (`filter::build_admin_kind_count`):
+    /// the number of events that never expire, those that do but have not yet,
+    /// and whether the latter were cut at `MAX_ROWS_PER_FRAME` (the same DoS
+    /// bound as every read; normally there are none). `None` when D1 is
+    /// unavailable or a statement fails, so the caller can fall back to the
+    /// generic path.
+    pub(crate) async fn count_admin_kind(
         &self,
-        q: &filter::ChannelCountQueries,
-    ) -> Option<(Vec<(String, u64)>, Vec<NostrEvent>)> {
+        kind: u64,
+        since: Option<u64>,
+        until: Option<u64>,
+    ) -> Option<(u64, Vec<NostrEvent>, bool)> {
+        let q = filter::build_admin_kind_count(kind, since, until, auth::js_now_secs());
         let groups = self.run_count_groups(&q.grouped).await?;
-        let exceptions = self.count_channel_exceptions(q).await?;
-        Some((groups, exceptions))
+        let (rows, cut) = cut_rows(self.count_rows(&q.exceptions).await?);
+        Some((groups.iter().map(|(_, n)| *n).sum(), rows, cut))
     }
 
-    /// The exception rows of a message count (those with an `expiration`
-    /// tag), NIP-40 expiry applied, capped at `MAX_ROWS_PER_FRAME`.
-    async fn count_channel_exceptions(
-        &self,
-        q: &filter::ChannelCountQueries,
-    ) -> Option<Vec<NostrEvent>> {
-        let rows = self.count_exception_rows(q).await?;
-        Some(drop_expired(rows, auth::js_now_secs()))
-    }
-
-    /// The raw exception rows of a message count, expiry not yet applied.
+    /// The exception rows of a message count, at most `limit`, as the
+    /// statement returns them.
     async fn count_exception_rows(
         &self,
         q: &filter::ChannelCountQueries,
+        limit: u32,
     ) -> Option<Vec<NostrEvent>> {
+        self.count_rows(&filter::FilterQuery {
+            sql: format!("{} LIMIT {limit}", q.exceptions.sql),
+            params: q.exceptions.params.clone(),
+        })
+        .await
+    }
+
+    /// The events a message count's statement returns.
+    async fn count_rows(&self, q: &filter::FilterQuery) -> Option<Vec<NostrEvent>> {
         let db = self.env.d1("DB").ok()?;
         let bind = |p: &[filter::SqlParam]| -> Vec<JsValue> {
             p.iter()
@@ -783,10 +849,9 @@ impl NostrRelayDO {
                 })
                 .collect()
         };
-        let sql = format!("{} LIMIT {}", q.exceptions.sql, MAX_ROWS_PER_FRAME);
         let rows: Vec<EventRow> = db
-            .prepare(&sql)
-            .bind(&bind(&q.exceptions.params))
+            .prepare(&q.sql)
+            .bind(&bind(&q.params))
             .ok()?
             .all()
             .await
@@ -851,22 +916,61 @@ impl NostrRelayDO {
             let result = stmt.all().await.map_err(|e| e.to_string())?;
             let rows: Vec<EventRow> = result.results().map_err(|e| e.to_string())?;
 
-            for row in rows {
-                if let Some(event) = row.into_nostr_event() {
-                    // NIP-40: Skip expired events at application layer
-                    if let Some(exp) = filter::tag_value(&event, "expiration") {
-                        if let Ok(exp_ts) = exp.parse::<u64>() {
-                            if exp_ts < now {
-                                continue;
-                            }
-                        }
-                    }
+            let parsed: Vec<NostrEvent> = rows
+                .into_iter()
+                .filter_map(EventRow::into_nostr_event)
+                .collect();
+            // NIP-40: skip expired events at the application layer, except a
+            // governance event that has taken effect, looked up in
+            // one statement for the expired 31402/31403s of this page.
+            let to_check: Vec<&str> = parsed
+                .iter()
+                .filter(|e| expiry_needs_lookup(e, now))
+                .map(|e| e.id.as_str())
+                .collect();
+            let kept = if to_check.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                self.taken_effect_among(&db, &to_check).await
+            };
+            for event in parsed {
+                if !hidden_at_read(&event, now, kept.contains(event.id.as_str())) {
                     events.push(event);
                 }
             }
         }
 
         Ok(events)
+    }
+
+    /// The ids among `ids` that are governance events that have taken effect.
+    /// A lookup that fails keeps them all: evidence errs towards being served.
+    async fn taken_effect_among(
+        &self,
+        db: &D1Database,
+        ids: &[&str],
+    ) -> std::collections::HashSet<String> {
+        #[derive(Deserialize)]
+        struct Row {
+            id: String,
+        }
+        let all = || ids.iter().map(|s| s.to_string()).collect();
+        let Ok(json) = serde_json::to_string(ids) else {
+            return all();
+        };
+        let Ok(stmt) = db
+            .prepare(super::governance_deletion::TAKEN_EFFECT_AMONG_SQL)
+            .bind(&[JsValue::from_str(&json)])
+        else {
+            return all();
+        };
+        match stmt.all().await.and_then(|r| r.results::<Row>()) {
+            Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
+            Err(e) => {
+                console_error!("expiry exemption lookup failed, serving all: {e}");
+                all()
+            }
+        }
     }
 }
 
@@ -901,14 +1005,40 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Whether `event` carries a NIP-40 `expiration` (unix seconds) that has
+/// passed at `now`.
+pub(crate) fn nip40_expired(event: &NostrEvent, now: u64) -> bool {
+    filter::tag_value(event, "expiration")
+        .and_then(|exp| exp.parse::<u64>().ok())
+        .is_some_and(|exp_ts| exp_ts < now)
+}
+
+/// Whether the REQ path hides `event` at `now`: it has expired (NIP-40) and
+/// is not a governance event that has taken effect (`taken_effect`, read by
+/// [`super::governance_deletion::TAKEN_EFFECT_AMONG_SQL`]):
+/// such an event is evidence, served for as long as its effect stands.
+pub(crate) fn hidden_at_read(event: &NostrEvent, now: u64, taken_effect: bool) -> bool {
+    nip40_expired(event, now) && !taken_effect
+}
+
+/// Whether an expired `event` must be looked up before it is hidden: only a
+/// 31402 or 31403 can have taken effect.
+pub(crate) fn expiry_needs_lookup(event: &NostrEvent, now: u64) -> bool {
+    matches!(event.kind, 31402 | 31403) && nip40_expired(event, now)
+}
+
+/// The first `MAX_ROWS_PER_FRAME` of `rows`, and whether there were more.
+pub(crate) fn cut_rows<T>(mut rows: Vec<T>) -> (Vec<T>, bool) {
+    let cut = rows.len() > MAX_ROWS_PER_FRAME as usize;
+    rows.truncate(MAX_ROWS_PER_FRAME as usize);
+    (rows, cut)
+}
+
 /// `rows` without those whose NIP-40 `expiration` has passed at `now`.
+/// Used for kind-42 message counts only, which hold no governance event.
 fn drop_expired(rows: Vec<NostrEvent>, now: u64) -> Vec<NostrEvent> {
     rows.into_iter()
-        .filter(|event| {
-            !filter::tag_value(event, "expiration")
-                .and_then(|exp| exp.parse::<u64>().ok())
-                .is_some_and(|exp_ts| exp_ts < now)
-        })
+        .filter(|event| !nip40_expired(event, now))
         .collect()
 }
 
@@ -954,7 +1084,7 @@ impl NostrRelayDO {
         let db = self.env.d1("DB").map_err(|e| e.to_string())?;
         let now = auth::js_now_secs();
         let stmt = db
-            .prepare("SELECT 1 as found FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
+            .prepare(WHITELIST_LOOKUP_SQL)
             .bind(&[JsValue::from_str(pubkey), JsValue::from_f64(now as f64)])
             .map_err(|e| e.to_string())?;
         stmt.first::<serde_json::Value>(None)
@@ -963,6 +1093,11 @@ impl NostrRelayDO {
             .map_err(|e| e.to_string())
     }
 }
+
+/// Whether a pubkey is an unexpired member. Binds: `?1` pubkey (compared as
+/// written, so callers pass lower case), `?2` now.
+pub(crate) const WHITELIST_LOOKUP_SQL: &str = "SELECT 1 as found FROM whitelist \
+    WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)";
 
 /// Pauses before the second and third attempts of a whitelist lookup. Short
 /// enough that a member does not notice, long enough to outlast one slow query

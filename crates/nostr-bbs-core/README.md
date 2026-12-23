@@ -2,8 +2,12 @@
 
 Shared Nostr protocol primitives for the nostr-bbs forum and its consumers:
 NIP-01 events and signing, NIP-04/NIP-44 encryption, NIP-19 encodings, NIP-98
-HTTP auth, sealed originals, gift wrap, key derivation (including WebAuthn PRF),
-moderation and ontology-governance event builders, and the shared value types.
+HTTP auth, gift wrap, key derivation (including WebAuthn PRF), moderation and
+ontology-governance event builders, and the shared value types.
+
+The sealed-original envelope (ADR-2017) left this crate in `1.0.0-beta.24`: it
+is a project-specific construction, now in the workspace's private crate
+`nostr-bbs-sealed-original` (`publish = false`) and no longer public API here.
 
 ## Licence
 
@@ -21,8 +25,8 @@ With default features the crate pulls no copyleft dependency. **A build with
 acceptable (the forum's own workers do).
 
 ```toml
-nostr-bbs-core = "1.0.0-beta.18"                         # permissive
-nostr-bbs-core = { version = "1.0.0-beta.18", features = ["did"] }  # AGPL build
+nostr-bbs-core = "1.0.0-beta.26"                         # permissive
+nostr-bbs-core = { version = "1.0.0-beta.26", features = ["did"] }  # AGPL build
 ```
 
 ## Cryptography

@@ -47,13 +47,13 @@ the envelope on a device was not checked.
 
 | Route | Reply and audit fields |
 |---|---|
-| `POST /api/reports/resolve` with `resolution: "delete"` | Reply: `removed` (`{id, author, kind}` of the row actually deleted, or `null`), `tombstoned`, and `deleteError` only if the DELETE failed. The `admin_log` row has action `report_resolve`, `target_pubkey` = the stored author when a row was found (else the reporter's claim), and `new_value` JSON `{status, removed, tombstoned, reportedPubkey, deleteError?}`. |
+| `POST /api/reports/resolve` with `resolution: "delete"` | Reply: `removed` (`{id, author, kind}` of the row actually deleted, or `null`), `tombstoned`, and `deleteError` only if the DELETE failed. The `admin_log` row has action `report_resolve`, `target_pubkey` = the stored author when a row was found (else the reporter's claim), and `new_value` JSON `{status, removed, tombstoned, reportedPubkey, deleteError?}`. Since review 17 (2026-12-21): `governanceEvidence` names what governance evidence the target was; when it is a decision in force the body must carry `moderation_action` (the moderator's signed kind-30914 removal attestation) or the reply is `400` with `invalid: removal_attestation_*`; the redaction, tombstones and DELETE then run as one batch; if the target cannot be read, or the batch does not run, the reply is `503`, nothing is removed and the report stays pending. A target the relay holds no copy of answers `409` with `error: "nothing_removed"` when it is governance evidence (the report stays pending), and `200` with `removed: null` otherwise. A decision removed before answers `200` with `alreadyRemoved: true` and changes nothing; if a copy of it was stored again since, the copy is deleted and `removed` names it. A kanban approval from before kanban approvals joined their case needs the attestation too, and its DELETE and the `admin_log` row that keeps the attestation are one batch. A DELETE that fails answers `503` with `deleteError`. |
 | `POST /api/admin/user/delete` with `delete_events: true` | Reply and `admin_log` `new_value`: `tombstoned`. Without `delete_events` there is no `tombstoned` field: nothing was attempted. |
 | `POST /api/admin/events/delete` (ADR-2017 purge) | Unchanged reply `{deleted, notFound, skipped}` and one `events.delete` audit row; tombstones are recorded but not reported. |
 
 Reading them:
 
-- `removed: null` means no row was found, the read of the row failed, or the DELETE failed. If it failed, `deleteError` is set.
+- `removed: null` means no row was found, or the read of the row failed. A DELETE that failed is a `503` with `deleteError`, and the report stays pending.
   The relay never claims a removal the DELETE did not make.
 - `tombstoned: true` means every tombstone statement ran without error. It is also `true` when no row existed, in which case
   nothing was recorded, so read it with `removed`. `tombstoned: false` means a tombstone could not be written: the deletion

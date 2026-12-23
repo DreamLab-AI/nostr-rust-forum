@@ -26,12 +26,21 @@ pub fn CategoryCard(
     icon: &'static str,
     /// Total post count across all channels in this section.
     post_count: u32,
+    /// Whether the relay has answered for this section's posts, so that a
+    /// zero is a fact (see [`count_label`]).
+    posts_known: bool,
     /// Number of posts newer than the user's last-read position across the
     /// section's channels (issue #24). When > 0 a bright "N new" chip is shown
     /// alongside the muted total chip; when 0 the chip is omitted. Defaults to 0
     /// so callers that don't track read state keep their existing rendering.
     #[prop(default = 0)]
     unread_count: u32,
+    /// Number of topics in the section with activity the reader has not
+    /// seen, when the relay's section stats are known for every channel of
+    /// the section. `Some` replaces the post-count chip above with an
+    /// "N unread" chip (omitted at 0); `None` keeps the post count.
+    #[prop(default = None)]
+    unread_topics: Option<u32>,
     /// Resolved zone accent hex (`#rrggbb`), config-first (issue #43). Every
     /// tint on the card — gradient overlay, count badge, watermark and header
     /// icon — is derived from this one value via [`hex_rgba`], so the card
@@ -76,24 +85,14 @@ pub fn CategoryCard(
         hex_rgba(&accent_hex, 0.10).unwrap_or_default()
     );
 
-    let count_label = if post_count == 0 {
-        "No posts yet".to_string()
-    } else if post_count == 1 {
-        "1 post".to_string()
-    } else {
-        format!("{} posts", post_count)
-    };
+    let count_label = count_label(post_count, posts_known);
 
     // Bright "N new" chip (issue #24). Solid zone accent (issue #43) so unread
     // activity stands out against the muted total-count chip when scanning the
     // index; hidden when there is nothing new. `aria-label` is for screen readers.
-    let has_unread = unread_count > 0;
-    let unread_label = format!("{} new", unread_count);
-    let unread_aria = format!(
-        "{} unread post{}",
-        unread_count,
-        if unread_count == 1 { "" } else { "s" }
-    );
+    let chip = unread_chip(unread_count, unread_topics);
+    let has_unread = chip.is_some();
+    let (unread_label, unread_aria) = chip.unwrap_or_default();
 
     let name_display = name.clone();
     let desc_display = description.clone();
@@ -145,6 +144,7 @@ pub fn CategoryCard(
                         {has_unread.then(|| view! {
                             <span
                                 class="inline-flex items-center gap-1 text-xs font-semibold rounded-full px-2.5 py-0.5 za-solid text-gray-900 shadow-sm animate-pulse"
+                                title=unread_aria.clone()
                                 aria-label=unread_aria
                             >
                                 <span class="w-1.5 h-1.5 rounded-full bg-gray-900/70" aria-hidden="true"></span>
@@ -158,6 +158,17 @@ pub fn CategoryCard(
                 </div>
             </div>
         </A>
+    }
+}
+
+/// The card's post-count chip. "No posts yet" is only said once the relay has
+/// answered for the section; until then a zero only means nothing arrived.
+fn count_label(post_count: u32, posts_known: bool) -> String {
+    match post_count {
+        0 if !posts_known => "Posts not loaded yet".to_string(),
+        0 => "No posts yet".to_string(),
+        1 => "1 post".to_string(),
+        n => format!("{n} posts"),
     }
 }
 
@@ -280,5 +291,86 @@ fn WatermarkIcon(icon: &'static str) -> impl IntoView {
             </svg>
         }.into_any(),
         _ => view! { <span></span> }.into_any(),
+    }
+}
+
+/// The unread chip's label and its accessible description, or `None` when
+/// there is nothing unread. With unread topics in the section's stats
+/// (`unread_topics`) it counts them; otherwise it shows posts newer than
+/// the section's last visit, if any.
+fn unread_chip(unread_posts: u32, unread_topics: Option<u32>) -> Option<(String, String)> {
+    let plural = |n: u32| if n == 1 { "" } else { "s" };
+    match unread_topics {
+        Some(n) if n > 0 => Some((
+            format!("{n} unread"),
+            format!("{n} topic{} with unread posts", plural(n)),
+        )),
+        // No unread topic the relay lists, or no stats: posts since the
+        // last visit still show. The relay lists only posts carrying the
+        // topic marker, so a reply to an older, unmarked thread is seen
+        // here and nowhere else.
+        _ if unread_posts == 0 => None,
+        _ => Some((
+            format!("{unread_posts} since last visit"),
+            format!(
+                "{unread_posts} new post{} since your last section visit",
+                plural(unread_posts)
+            ),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod unread_chip_tests {
+    use super::unread_chip;
+
+    #[test]
+    fn known_topic_stats_replace_the_post_count() {
+        assert_eq!(unread_chip(0, Some(0)), None, "all topics read");
+        assert_eq!(
+            unread_chip(2, Some(0)),
+            Some((
+                "2 since last visit".into(),
+                "2 new posts since your last section visit".into()
+            )),
+            "posts in threads the relay does not list"
+        );
+        assert_eq!(
+            unread_chip(40, Some(3)).map(|c| c.0),
+            Some("3 unread".into())
+        );
+        assert_eq!(
+            unread_chip(0, Some(1)),
+            Some(("1 unread".into(), "1 topic with unread posts".into()))
+        );
+        assert_eq!(
+            unread_chip(0, Some(3)),
+            Some(("3 unread".into(), "3 topics with unread posts".into()))
+        );
+    }
+
+    #[test]
+    fn without_topic_stats_the_chip_counts_posts_since_the_last_visit() {
+        assert_eq!(unread_chip(0, None), None);
+        assert_eq!(
+            unread_chip(2, None),
+            Some((
+                "2 since last visit".into(),
+                "2 new posts since your last section visit".into()
+            ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unanswered_section_is_not_called_empty() {
+        assert_eq!(count_label(0, true), "No posts yet");
+        assert_eq!(count_label(0, false), "Posts not loaded yet");
+        assert_eq!(count_label(1, false), "1 post");
+        assert_eq!(count_label(35, true), "35 posts");
     }
 }

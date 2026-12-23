@@ -21,7 +21,7 @@ use crate::app::base_href;
 use crate::components::agent_badge::AgentBadge;
 use crate::components::avatar::{Avatar, AvatarSize};
 use crate::components::copy_key::KeyName;
-use crate::components::subscriptions_panel::{use_row_subscribe_swipe, SubscribeBell, SwipeStrip};
+use crate::components::subscriptions_panel::{use_row_subscribe_swipe, SwipeStrip};
 use crate::components::swipe_actions::{frame_style, moving};
 use crate::utils::format_relative_time;
 use crate::utils::section_url::topic_path;
@@ -154,9 +154,7 @@ const ROW_CLASS: &str =
     "relative block bg-gray-800/60 hover:bg-gray-800 border border-gray-700/60 \
      hover:border-amber-500/30 rounded-lg p-4 text-inherit transition-colors group";
 /// The row's three columns: avatar, title and byline, right-hand column.
-/// `pr-8` always reserves the subscribe bell's place (it is absolutely
-/// placed there), so the bell appearing never moves or resizes anything.
-const ROW_INNER_CLASS: &str = "flex items-start gap-3 pr-8";
+const ROW_INNER_CLASS: &str = "flex items-start gap-3";
 /// The avatar's slot (`AvatarSize::Md`, 36 px).
 const AVATAR_SLOT_CLASS: &str = "flex-shrink-0 mt-0.5";
 /// Title and byline.
@@ -183,8 +181,11 @@ const LAST_BY_PILL_CLASS: &str = "flex items-center gap-1 min-w-0 shrink-[100] o
 /// it always takes two lines' height (`text-base` is 1.5rem a line), so a
 /// long encrypted-zone placeholder that decrypts to a short title, or the
 /// reverse, does not change the row's height.
-const TITLE_CLASS: &str = "font-semibold text-white group-hover:text-amber-400 \
+const TITLE_CLASS: &str = "text-white group-hover:text-amber-400 \
      transition-colors line-clamp-2 min-h-[3rem] sm:line-clamp-1 sm:min-h-0";
+/// The unread dot before a title: amber, level with the first line's text.
+const UNREAD_DOT_CLASS: &str =
+    "inline-block w-2 h-2 mr-2 rounded-full bg-amber-400 align-middle flex-shrink-0";
 /// `• {time} ago` inside the byline, on a phone only (from `sm` the time is
 /// in the right-hand column).
 const BYLINE_ACTIVITY_CLASS: &str = "flex-shrink-0 whitespace-nowrap sm:hidden";
@@ -233,12 +234,8 @@ fn TopicRow(
     channel: String,
 ) -> impl IntoView {
     let anchor_id = id.clone();
-    // Subscribe controls: the bell (any pointer) and the row swipe (touch and
-    // pen; left subscribes, right copies the topic's link). Both act on the
-    // same store; neither follows the row's link.
     let frame = NodeRef::<leptos::html::Div>::new();
-    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel.clone(), href.clone());
-    let bell_root = id.clone();
+    let swipe = use_row_subscribe_swipe(frame, id.clone(), channel, href.clone());
     let strip_root = id.clone();
     // A topic briefly missing from the map (the row is about to go) keeps
     // showing what it showed. `try_with`: see `history_loader::read_cursor`.
@@ -256,6 +253,45 @@ fn TopicRow(
                 .unwrap_or_default()
         })
     };
+    // Unread: activity newer than the reader's mark for this topic (their
+    // own, or a followed topic's marker from another device) and than their
+    // floor. Shown as a dot before the title as well as its weight, so it
+    // does not rest on telling bold from regular.
+    let read = crate::stores::topic_read::use_topic_read();
+    let subs = crate::stores::thread_subs::try_use_thread_subs();
+    let board = use_context::<crate::components::topic_groups::Board>();
+    let unseen = Memo::new(move |_| {
+        topic.with(|t| {
+            t.as_ref().is_some_and(|t| {
+                if let Some(board) = board {
+                    if let Some(result) = board.groups.with(|s| {
+                        s.find(&t.id).map(|g| {
+                            board.raw.with(|raw| {
+                                g.roots.iter().any(|ids| {
+                                    ids.iter().find_map(|k| raw.get(k)).is_some_and(|row| {
+                                        crate::stores::topic_read::topic_unseen(
+                                            subs.as_ref(),
+                                            &read,
+                                            &row.id,
+                                            row.last_activity,
+                                        )
+                                    })
+                                })
+                            })
+                        })
+                    }) {
+                        return result;
+                    }
+                }
+                crate::stores::topic_read::topic_unseen(
+                    subs.as_ref(),
+                    &read,
+                    &t.id,
+                    t.last_activity,
+                )
+            })
+        })
+    });
     let title = field(|t| topic_title(&t.content));
     let last_pk = field(|t| t.last_pubkey.clone());
     let author_pk = field(|t| t.pubkey.clone());
@@ -290,15 +326,21 @@ fn TopicRow(
         <div node_ref=frame data-anchor-id=anchor_id class=FRAME_CLASS style=move || frame_style(moving(swipe))>
         <SwipeStrip state=swipe root=strip_root />
         <div class=ROW_CLASS style=card_style>
-            <SubscribeBell root=bell_root channel=channel />
             <div class=ROW_INNER_CLASS>
                 <div class=AVATAR_SLOT_CLASS>
                     {move || view! { <Avatar pubkey=last_pk.try_get().unwrap_or_default() size=AvatarSize::Md /> }}
                 </div>
                 <div class=LEFT_COLUMN_CLASS>
-                    <h3 class=TITLE_CLASS>
+                    <h3 class=TITLE_CLASS class:font-bold=move || unseen.get() class:font-normal=move || !unseen.get()>
                         <A href=href attr:class="no-underline text-inherit after:absolute after:inset-0 after:rounded-lg">
+                            <span
+                                class=UNREAD_DOT_CLASS
+                                class:hidden=move || !unseen.get()
+                                data-unread-dot=""
+                                aria-hidden="true"
+                            ></span>
                             {move || title.try_get().unwrap_or_default()}
+                            <span class="sr-only">{move || if unseen.get() { ", unseen posts" } else { "" }}</span>
                         </A>
                     </h3>
                     <div class=BYLINE_ROW_CLASS>
@@ -465,11 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_subscribe_bell_has_a_reserved_place() {
-        // Always reserved (real rows and skeletons share the class), so the
-        // bell appearing after sign-in never moves the row's contents, and
-        // the frame adds no height of its own.
-        assert!(classes(ROW_INNER_CLASS).contains(&"pr-8"));
+    fn swipe_frame_adds_no_padding_or_border() {
         let frame = classes(FRAME_CLASS);
         assert!(frame.contains(&"relative"));
         assert!(!frame

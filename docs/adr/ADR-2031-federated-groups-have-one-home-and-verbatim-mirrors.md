@@ -15,6 +15,11 @@ repo: nostr-rust-forum
 
 # ADR-2031 — Federated groups have one home relay, pinned by pubkey, and mirrors that replicate its signed state verbatim
 
+> **Note 2026-12-21.** Decision 11 follows the same activation order as ADR-2030, which starts with a record of the retired agent
+> runtime, and decision 6 gives it the node federation key. Both must be decided again before this record is accepted. One
+> sentence of the Context is out of date: the relay no longer keeps a late older addressable event beside the newer one
+> (`relay_do/storage.rs`, `ADDRESSABLE_INSERT_SQL`).
+
 ## Context
 
 Depends on ADR-2030. NIP-29 puts a group on one relay; the surveyed NIP-29 relay has no federation (a roadmap line only), so the design is ours.

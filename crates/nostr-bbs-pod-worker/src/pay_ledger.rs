@@ -70,12 +70,10 @@ pub const DDL_TXO_DEPOSITS: &str = "CREATE TABLE IF NOT EXISTS txo_deposits (\
      deposited_at INTEGER NOT NULL, \
      PRIMARY KEY (txid, vout))";
 
-/// Per-pubkey storage quota (see `quota.rs`).
-pub const DDL_QUOTA_USAGE: &str = "CREATE TABLE IF NOT EXISTS quota_usage (\
-     pubkey TEXT PRIMARY KEY, \
-     limit_bytes INTEGER NOT NULL DEFAULT 52428800, \
-     used_bytes INTEGER NOT NULL DEFAULT 0, \
-     updated_at INTEGER NOT NULL)";
+/// Per-pubkey storage quota (see `quota.rs`). Defined once in
+/// `nostr_bbs_core::pod_layout`, so the auth worker, which also reads this
+/// table, creates the identical table.
+pub const DDL_QUOTA_USAGE: &str = nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE;
 
 /// `quota_usage.limit_explicit`: 1 when an admin set this pod's limit
 /// (`/.quota`), 0 when the row just carries the default it was created with.
@@ -83,6 +81,15 @@ pub const DDL_QUOTA_USAGE: &str = "CREATE TABLE IF NOT EXISTS quota_usage (\
 /// default raises every non-overridden pod without touching rows.
 pub const DDL_QUOTA_USAGE_LIMIT_EXPLICIT: &str =
     "ALTER TABLE quota_usage ADD COLUMN limit_explicit INTEGER NOT NULL DEFAULT 0";
+
+/// `quota_usage.profile_layout`: the pod's recorded WebID layout. `NULL` (every
+/// row that exists today) is Legacy (`profile/card`); `'jsonld'` is
+/// `profile/card.jsonld`; any other value is an error. Written once, when a
+/// pod is provisioned, and never inferred from which files exist. Additive and
+/// nullable, so no row is touched. The `ALTER` fails harmlessly when the column
+/// exists, like the others.
+pub const DDL_QUOTA_USAGE_PROFILE_LAYOUT: &str =
+    nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE_PROFILE_LAYOUT;
 
 /// Agent jobs with the hold/settle lifecycle. `expires_at` is ISO 8601 text;
 /// `release_ref` names the `pay_credits` row that returns the hold.
@@ -139,6 +146,7 @@ pub const SCHEMA: &[&str] = &[
     DDL_TXO_DEPOSITS,
     DDL_QUOTA_USAGE,
     DDL_QUOTA_USAGE_LIMIT_EXPLICIT,
+    DDL_QUOTA_USAGE_PROFILE_LAYOUT,
     DDL_AGENT_JOBS,
     DDL_AGENT_JOBS_EXPIRES_AT,
     DDL_AGENT_JOBS_RELEASE_REF,

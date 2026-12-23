@@ -8,6 +8,7 @@
 //! | POST   | /api/governance/agents/register  | admin | Register an agent pubkey             |
 //! | POST   | /api/governance/agents/provision | admin | Whitelist + register in one op (ADR-097) |
 //! | POST   | /api/governance/agents/revoke    | admin | Deactivate an agent                  |
+//! | POST   | /api/governance/agents/case-prefix | admin | Assign an agent its case-id prefix (ADR-2024 option 2) |
 //! | GET    | /api/governance/cases           | any   | List broker cases (optional ?state=)  |
 //! | GET    | /api/governance/cases/:id       | any   | Get a single broker case             |
 //! | GET    | /api/governance/decisions       | any   | List broker decisions (?case_id=, paged) |
@@ -42,6 +43,11 @@ struct RegisterAgentBody {
     description: String,
     #[serde(default = "default_rate_limit")]
     rate_limit_per_min: u32,
+    /// ADR-2024: the `31400:<author>:<d>` address of the panel that governs
+    /// this agent's escalation boundary. Omitted leaves any existing binding
+    /// as it is.
+    #[serde(default)]
+    panel_address: Option<String>,
 }
 
 fn default_rate_limit() -> u32 {
@@ -110,6 +116,45 @@ fn canonical_agent_pubkey(pubkey: &str, name: &str) -> std::result::Result<Strin
     Ok(pubkey.to_ascii_lowercase())
 }
 
+/// Upsert of an agent's registry row, shared by register and provision.
+///
+/// An upsert rather than `INSERT OR REPLACE`: replacing the row would silently
+/// drop columns this statement does not name, such as the operator's ADR-2024
+/// panel binding. Names no column added after migration 0002, so it works on a
+/// database that has not yet gained `panel_address`.
+pub(crate) const REGISTER_AGENT_SQL: &str = "INSERT INTO agent_registry \
+     (pubkey, name, description, registered_by, registered_at, rate_limit_per_min, active) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) \
+     ON CONFLICT(pubkey) DO UPDATE SET \
+     name = excluded.name, description = excluded.description, \
+     registered_by = excluded.registered_by, registered_at = excluded.registered_at, \
+     rate_limit_per_min = excluded.rate_limit_per_min, active = 1";
+
+/// ADR-2024: record the operator's panel binding (relay migration 0019).
+pub(crate) const BIND_AGENT_PANEL_SQL: &str =
+    "UPDATE agent_registry SET panel_address = ?2 WHERE pubkey = ?1";
+
+/// Validate an optional ADR-2024 panel binding for `agent_pubkey` (already
+/// canonical) and return the canonical address to store.
+///
+/// Refused: anything that is not a `31400:<64-hex>:<d>` address, and a panel
+/// the agent authored itself (Decision 1: a panel is never authored by the
+/// agent it governs, so an agent cannot be its own escalation boundary).
+fn panel_binding_for(
+    agent_pubkey: &str,
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let address = nostr_bbs_core::governance::parse_panel_address(raw.trim())
+        .ok_or("invalid panel_address: must be 31400:<64 hex author>:<d>")?;
+    if !address.may_govern(agent_pubkey) {
+        return Err("panel_address refused: an agent cannot be bound to a panel it authored");
+    }
+    Ok(Some(address.to_address()))
+}
+
 /// Pure validation/normalisation for [`ProvisionAgentBody`].
 ///
 /// Rules:
@@ -138,6 +183,57 @@ struct RevokeAgentBody {
     pubkey: String,
 }
 
+/// Body of `POST /api/governance/agents/case-prefix`.
+#[derive(Deserialize)]
+struct AssignCasePrefixBody {
+    pubkey: String,
+    case_prefix: String,
+    /// Assign even though the prefix covers case ids another key created
+    /// Those cases keep their creator either way.
+    #[serde(default)]
+    acknowledge_existing_cases: bool,
+}
+
+/// ADR-2024 option 2: assign an agent its case-id prefix
+/// (`agent_registry.case_prefix`, relay migration `0020`).
+///
+/// One conditional statement, so the uniqueness rule holds against a
+/// concurrent assignment (D1 runs statements one at a time): the row changes
+/// only when no OTHER agent holds a prefix that overlaps this one (equal to it,
+/// a prefix of it, or prefixed by it). Re-assigning an agent's own prefix, or
+/// changing it, is allowed. Binds `?1` the agent's pubkey (lower-case hex),
+/// `?2` the prefix, already validated by
+/// [`nostr_bbs_core::governance::case_prefix_refusal`], `?3` `1` when the
+/// admin acknowledged existing cases, else `0`.
+///
+/// And, unless acknowledged, no existing case id inside the prefix was
+/// created by a different key: such a prefix would
+/// authorise this agent, under `enforce`, to open the other party's future
+/// ids. In the same statement, so a case opened meanwhile is seen.
+pub(crate) const ASSIGN_CASE_PREFIX_SQL: &str = "UPDATE agent_registry SET case_prefix = ?2 \
+     WHERE lower(pubkey) = ?1 \
+       AND NOT EXISTS (SELECT 1 FROM agent_registry o \
+         WHERE lower(o.pubkey) <> ?1 AND o.case_prefix IS NOT NULL AND o.case_prefix <> '' \
+           AND (substr(o.case_prefix, 1, length(?2)) = ?2 \
+                OR substr(?2, 1, length(o.case_prefix)) = o.case_prefix)) \
+       AND (?3 = 1 OR NOT EXISTS (SELECT 1 FROM broker_cases c \
+         WHERE substr(c.id, 1, length(?2)) = ?2 AND lower(c.created_by) <> ?1))";
+
+/// After an assignment that changed nothing and found no overlapping agent:
+/// how many existing cases inside the prefix another key created. Binds `?1`
+/// the agent's pubkey, `?2` the prefix.
+pub(crate) const CASE_PREFIX_FOREIGN_CASES_SQL: &str = "SELECT COUNT(*) AS n FROM broker_cases c \
+     WHERE substr(c.id, 1, length(?2)) = ?2 AND lower(c.created_by) <> ?1";
+
+/// After an assignment that changed nothing: the other agent whose prefix
+/// overlaps, if any. Same binds as [`ASSIGN_CASE_PREFIX_SQL`].
+pub(crate) const CASE_PREFIX_CONFLICT_SQL: &str =
+    "SELECT pubkey, case_prefix FROM agent_registry o \
+     WHERE lower(o.pubkey) <> ?1 AND o.case_prefix IS NOT NULL AND o.case_prefix <> '' \
+       AND (substr(o.case_prefix, 1, length(?2)) = ?2 \
+            OR substr(?2, 1, length(o.case_prefix)) = o.case_prefix) \
+     ORDER BY o.case_prefix LIMIT 1";
+
 #[derive(Deserialize)]
 struct GrantRoleBody {
     pubkey: String,
@@ -161,6 +257,10 @@ struct AgentRow {
     registered_at: f64,
     rate_limit_per_min: f64,
     active: f64,
+    /// ADR-2024 option 2: the agent's case-id prefix (`None`: unassigned, or
+    /// a database without migration 0020's column).
+    #[serde(default)]
+    case_prefix: Option<String>,
 }
 
 /// One `broker_cases` row as the REST surface sees it.
@@ -229,6 +329,40 @@ pub(crate) fn redact_probe<'a>(state: &str, probe_digest: Option<&'a str>) -> Op
     probe_digest.filter(|_| case_is_decided(state))
 }
 
+/// Whether a case is a kanban approval's: by its id, or (one made before the
+/// namespace) because its request's content names a card.
+fn is_kanban_case(id: &str, summary: &str) -> bool {
+    nostr_bbs_core::is_kanban_case_d(id)
+        || serde_json::from_str::<serde_json::Value>(summary)
+            .is_ok_and(|v| v["fields"]["card_d"].is_string() && v["fields"]["board"].is_string())
+}
+
+/// Whether `caller` is served a case. A kanban case quotes its card, whose zone
+/// this worker does not know, so only an admin and whoever asked are; the board
+/// itself reads the request from the relay, by zone.
+pub(crate) fn case_is_served(
+    id: &str,
+    summary: &str,
+    created_by: &str,
+    caller: &str,
+    is_admin: bool,
+) -> bool {
+    is_admin || created_by.eq_ignore_ascii_case(caller) || !is_kanban_case(id, summary)
+}
+
+/// Whether a decision is served: a kanban one repeats its request's board and
+/// card, and is for admins. One made before the namespace is known by the `k`
+/// of its signed event.
+fn decision_is_served(case_id: &str, signed_event: Option<&str>, is_admin: bool) -> bool {
+    let is_about_a_card = || {
+        signed_event
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|event| event["tags"].as_array().cloned())
+            .is_some_and(|tags| tags.contains(&json!(["k", "30302"])))
+    };
+    is_admin || !(nostr_bbs_core::is_kanban_case_d(case_id) || is_about_a_card())
+}
+
 /// The wire shape of a case, with the probe redacted where it must be.
 fn case_json(row: &CaseRow) -> serde_json::Value {
     json!({
@@ -264,27 +398,6 @@ struct RoleRow {
     role: String,
     granted_by: String,
     granted_at: f64,
-}
-
-/// One `broker_decisions` row (COM-17 / F5). Carries the full audit shape,
-/// including the non-binary `outcome_detail` (delegate target / pattern / scope
-/// / diff), the `prior_decision_id` provenance link written by the relay's
-/// orchestrator projection, and the F6 `superseded_by` marker (DDD §7a): the
-/// decision id that supersedes this row, or `None` when this is the current
-/// effective decision. Exposing it lets a decisions-API consumer render the
-/// supersession chain without a second query.
-#[derive(Deserialize, serde::Serialize)]
-struct DecisionRow {
-    decision_id: String,
-    case_id: String,
-    outcome: String,
-    outcome_detail: Option<String>,
-    broker_pubkey: String,
-    reasoning: String,
-    prior_decision_id: Option<String>,
-    #[serde(default)]
-    superseded_by: Option<String>,
-    decided_at: f64,
 }
 
 /// Normalised pagination + filter for the decisions read API (COM-17 / F5).
@@ -374,30 +487,46 @@ pub async fn handle_register_agent(
         Err(msg) => return error_json(env, msg, 400),
     };
 
+    let panel_address = match panel_binding_for(&pubkey, body.panel_address.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => return error_json(env, msg, 400),
+    };
+
     let db = relay_db(env)?;
     let now = now_secs();
 
-    db.prepare(
-        "INSERT OR REPLACE INTO agent_registry \
-         (pubkey, name, description, registered_by, registered_at, rate_limit_per_min, active) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-    )
-    .bind(&[
+    let register = db.prepare(REGISTER_AGENT_SQL).bind(&[
         JsValue::from_str(&pubkey),
         JsValue::from_str(&body.name),
         JsValue::from_str(&body.description),
         JsValue::from_str(&admin_pk),
         JsValue::from_f64(now as f64),
         JsValue::from_f64(body.rate_limit_per_min as f64),
-    ])?
-    .run()
-    .await?;
+    ])?;
+    match &panel_address {
+        // One batch, so a binding the database cannot store (migration 0019
+        // not yet applied) fails the whole registration rather than half of it.
+        Some(address) => {
+            let bind = db
+                .prepare(BIND_AGENT_PANEL_SQL)
+                .bind(&[JsValue::from_str(&pubkey), JsValue::from_str(address)])?;
+            db.batch(vec![register, bind]).await?;
+        }
+        None => {
+            register.run().await?;
+        }
+    }
 
     // Echo what was STORED, not what was sent: a caller that posted uppercase
     // hex needs to see the identity its agent will actually be known by.
     json_response(
         env,
-        &json!({ "ok": true, "pubkey": pubkey, "name": body.name }),
+        &json!({
+            "ok": true,
+            "pubkey": pubkey,
+            "name": body.name,
+            "panel_address": panel_address,
+        }),
         201,
     )
 }
@@ -414,8 +543,8 @@ pub async fn handle_register_agent(
 ///    removes a cohort). Binds the same statement as the relay worker's
 ///    `/api/whitelist/add` ([`WHITELIST_GRANT_COHORTS_SQL`]), so the two paths
 ///    converge on identical row shapes.
-/// 2. Registry upsert — `INSERT OR REPLACE` into `agent_registry`, reusing the
-///    exact column set written by [`handle_register_agent`].
+/// 2. Registry upsert — [`REGISTER_AGENT_SQL`] into `agent_registry`, the
+///    statement [`handle_register_agent`] uses (an existing panel binding is kept).
 ///
 /// Because both tables live in the same physical D1, the two writes are issued
 /// as a single `db.batch(...)` — D1 batches run in one implicit transaction, so
@@ -470,21 +599,15 @@ pub async fn handle_provision_agent(
         JsValue::from_str(&admin_pk),
     ])?;
 
-    // Registry write — identical column set to handle_register_agent.
-    let registry_stmt = db
-        .prepare(
-            "INSERT OR REPLACE INTO agent_registry \
-             (pubkey, name, description, registered_by, registered_at, rate_limit_per_min, active) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-        )
-        .bind(&[
-            JsValue::from_str(&p.pubkey),
-            JsValue::from_str(&p.name),
-            JsValue::from_str(&p.description),
-            JsValue::from_str(&admin_pk),
-            JsValue::from_f64(now as f64),
-            JsValue::from_f64(p.rate_limit_per_min as f64),
-        ])?;
+    // Registry write — the same upsert as handle_register_agent.
+    let registry_stmt = db.prepare(REGISTER_AGENT_SQL).bind(&[
+        JsValue::from_str(&p.pubkey),
+        JsValue::from_str(&p.name),
+        JsValue::from_str(&p.description),
+        JsValue::from_str(&admin_pk),
+        JsValue::from_f64(now as f64),
+        JsValue::from_f64(p.rate_limit_per_min as f64),
+    ])?;
 
     // Same physical D1 → atomic batch. All-or-nothing; no partial state.
     db.batch(vec![whitelist_stmt, registry_stmt]).await?;
@@ -551,6 +674,132 @@ pub async fn handle_revoke_agent(
     )
 }
 
+/// `POST /api/governance/agents/case-prefix` (NIP-98, admin only): assign a
+/// registered agent its case-id prefix (ADR-2024 option 2).
+///
+/// Body `{"pubkey": <64 hex>, "case_prefix": <prefix>}`. Answers `400` for a
+/// malformed pubkey or a prefix that is empty, longer than
+/// [`nostr_bbs_core::governance::CASE_PREFIX_MAX_LEN`], uses a character
+/// outside `a-z 0-9 - _ . :` or overlaps the kanban namespace; `409` (naming
+/// the other agent and its prefix) when another agent's prefix overlaps it;
+/// `409` with `foreign_cases` (a count) when existing case ids inside the
+/// prefix were created by a different key, unless the body carries
+/// `"acknowledge_existing_cases": true`; `404` when no
+/// agent has that pubkey; `200` with the stored prefix otherwise. The relay's
+/// kind-31402 namespace gate reads the column (`GOVERNANCE_CASE_NAMESPACE`).
+/// Existing cases are not touched, and keep their creator.
+pub async fn handle_assign_case_prefix(
+    body_bytes: &[u8],
+    auth_header: Option<&str>,
+    env: &Env,
+    origin: &str,
+) -> Result<Response> {
+    let url = canonical_url(origin, "/api/governance/agents/case-prefix");
+    if let Err((body, status)) =
+        require_admin(auth_header, &url, "POST", Some(body_bytes), env).await
+    {
+        return json_response(env, &body, status);
+    }
+    let body: AssignCasePrefixBody = match serde_json::from_slice(body_bytes) {
+        Ok(b) => b,
+        Err(e) => return error_json(env, &format!("bad body: {e}"), 400),
+    };
+    let (pubkey, prefix) = match case_prefix_assignment(&body.pubkey, &body.case_prefix) {
+        Ok(v) => v,
+        Err(msg) => return error_json(env, &msg, 400),
+    };
+
+    let db = relay_db(env)?;
+    let binds = [JsValue::from_str(&pubkey), JsValue::from_str(&prefix)];
+    let acknowledged = JsValue::from_f64(if body.acknowledge_existing_cases {
+        1.0
+    } else {
+        0.0
+    });
+    let result = db
+        .prepare(ASSIGN_CASE_PREFIX_SQL)
+        .bind(&[binds[0].clone(), binds[1].clone(), acknowledged])?
+        .run()
+        .await?;
+    let changed = result
+        .meta()
+        .ok()
+        .flatten()
+        .and_then(|m| m.changes)
+        .unwrap_or(0);
+    if changed == 0 {
+        #[derive(Deserialize)]
+        struct Conflict {
+            pubkey: String,
+            case_prefix: String,
+        }
+        if let Some(c) = db
+            .prepare(CASE_PREFIX_CONFLICT_SQL)
+            .bind(&binds)?
+            .first::<Conflict>(None)
+            .await?
+        {
+            return json_response(
+                env,
+                &json!({
+                    "error": format!(
+                        "case_prefix {prefix:?} overlaps the prefix {:?} of agent {}",
+                        c.case_prefix, c.pubkey
+                    ),
+                    "conflicting_pubkey": c.pubkey,
+                    "conflicting_prefix": c.case_prefix,
+                }),
+                409,
+            );
+        }
+        #[derive(Deserialize)]
+        struct Foreign {
+            n: f64,
+        }
+        let foreign = db
+            .prepare(CASE_PREFIX_FOREIGN_CASES_SQL)
+            .bind(&binds)?
+            .first::<Foreign>(None)
+            .await?
+            .map_or(0, |f| f.n as u64);
+        if foreign > 0 && !body.acknowledge_existing_cases {
+            return json_response(
+                env,
+                &json!({
+                    "error": format!(
+                        "case_prefix {prefix:?} covers {foreign} existing case(s) another key \
+                         created; send \"acknowledge_existing_cases\": true to assign it anyway \
+                         (those cases keep their creator)"
+                    ),
+                    "foreign_cases": foreign,
+                }),
+                409,
+            );
+        }
+        return error_json(env, "no such agent", 404);
+    }
+    json_response(
+        env,
+        &json!({ "ok": true, "pubkey": pubkey, "case_prefix": prefix }),
+        200,
+    )
+}
+
+/// Validate an assignment: the canonical (lower-case) pubkey, and the prefix
+/// by [`nostr_bbs_core::governance::case_prefix_refusal`] (its overlap with
+/// other agents is checked by the conditional update itself).
+fn case_prefix_assignment(
+    pubkey: &str,
+    prefix: &str,
+) -> std::result::Result<(String, String), String> {
+    if pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid pubkey: must be 64 hex chars".into());
+    }
+    nostr_bbs_core::governance::case_prefix_refusal(prefix, &[])
+        .map_err(|e| format!("invalid case_prefix: {e}"))?;
+    Ok((pubkey.to_ascii_lowercase(), prefix.to_string()))
+}
+
 pub async fn handle_list_cases(
     query: &[(String, String)],
     auth_header: Option<&str>,
@@ -558,9 +807,11 @@ pub async fn handle_list_cases(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/cases");
-    if let Err((body, status)) = require_authed(auth_header, &url, "GET", None, env).await {
-        return json_response(env, &body, status);
-    }
+    let caller = match require_authed(auth_header, &url, "GET", None, env).await {
+        Ok(caller) => caller,
+        Err((body, status)) => return json_response(env, &body, status),
+    };
+    let is_admin = crate::admin::is_admin(&caller, env).await;
 
     let db = relay_db(env)?;
     let state_filter = query
@@ -580,7 +831,11 @@ pub async fn handle_list_cases(
     };
 
     let rows = result.results::<CaseRow>()?;
-    let cases: Vec<serde_json::Value> = rows.iter().map(case_json).collect();
+    let cases: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| case_is_served(&row.id, &row.summary, &row.created_by, &caller, is_admin))
+        .map(case_json)
+        .collect();
     json_response(env, &json!({ "cases": cases }), 200)
 }
 
@@ -591,9 +846,11 @@ pub async fn handle_get_case(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, &format!("/api/governance/cases/{case_id}"));
-    if let Err((body, status)) = require_authed(auth_header, &url, "GET", None, env).await {
-        return json_response(env, &body, status);
-    }
+    let caller = match require_authed(auth_header, &url, "GET", None, env).await {
+        Ok(caller) => caller,
+        Err((body, status)) => return json_response(env, &body, status),
+    };
+    let is_admin = crate::admin::is_admin(&caller, env).await;
 
     let db = relay_db(env)?;
     let case = db
@@ -602,7 +859,9 @@ pub async fn handle_get_case(
         .first::<CaseRow>(None)
         .await?;
 
-    match case {
+    match case
+        .filter(|row| case_is_served(&row.id, &row.summary, &row.created_by, &caller, is_admin))
+    {
         Some(row) => json_response(env, &json!({ "case": case_json(&row) }), 200),
         None => error_json(env, "case not found", 404),
     }
@@ -615,7 +874,9 @@ pub async fn handle_get_case(
 /// `require_authed` gate, same `relay_db` binding, newest-first), adding
 /// pagination (`?limit=`, `?offset=`) and an optional `?case_id=` filter so an
 /// operator can page a case's decision history. Returns each row's `outcome`,
-/// `outcome_detail`, `reasoning` and `prior_decision_id`.
+/// `outcome_detail`, `reasoning`, `prior_decision_id`, `superseded_by` and,
+/// for decisions projected since relay migration `0021`, the full signed
+/// 31403 as `signed_event` (see [`crate::decision_records`]).
 pub async fn handle_list_decisions(
     query: &[(String, String)],
     auth_header: Option<&str>,
@@ -623,27 +884,26 @@ pub async fn handle_list_decisions(
     origin: &str,
 ) -> Result<Response> {
     let url = canonical_url(origin, "/api/governance/decisions");
-    if let Err((body, status)) = require_authed(auth_header, &url, "GET", None, env).await {
-        return json_response(env, &body, status);
-    }
+    let caller = match require_authed(auth_header, &url, "GET", None, env).await {
+        Ok(caller) => caller,
+        Err((body, status)) => return json_response(env, &body, status),
+    };
+    let is_admin = crate::admin::is_admin(&caller, env).await;
 
     let q = parse_decisions_query(query);
     let db = relay_db(env)?;
 
     let result = if let Some(case_id) = &q.case_id {
-        db.prepare(
-            "SELECT * FROM broker_decisions WHERE case_id = ?1 \
-             ORDER BY decided_at DESC LIMIT ?2 OFFSET ?3",
-        )
-        .bind(&[
-            JsValue::from_str(case_id),
-            JsValue::from_f64(q.limit as f64),
-            JsValue::from_f64(q.offset as f64),
-        ])?
-        .all()
-        .await?
+        db.prepare(crate::decision_records::DECISIONS_FOR_CASE_SQL)
+            .bind(&[
+                JsValue::from_str(case_id),
+                JsValue::from_f64(q.limit as f64),
+                JsValue::from_f64(q.offset as f64),
+            ])?
+            .all()
+            .await?
     } else {
-        db.prepare("SELECT * FROM broker_decisions ORDER BY decided_at DESC LIMIT ?1 OFFSET ?2")
+        db.prepare(crate::decision_records::DECISIONS_SQL)
             .bind(&[
                 JsValue::from_f64(q.limit as f64),
                 JsValue::from_f64(q.offset as f64),
@@ -652,10 +912,11 @@ pub async fn handle_list_decisions(
             .await?
     };
 
-    let rows = result.results::<DecisionRow>()?;
+    let mut rows = result.results::<crate::decision_records::DecisionRow>()?;
+    rows.retain(|row| decision_is_served(&row.case_id, row.signed_event.as_deref(), is_admin));
     json_response(
         env,
-        &json!({ "decisions": rows, "limit": q.limit, "offset": q.offset }),
+        &crate::decision_records::decisions_response(&rows, q.limit, q.offset),
         200,
     )
 }
@@ -799,6 +1060,74 @@ mod tests {
             good_pubkey(),
             cohorts
         )
+    }
+
+    #[test]
+    fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
+        let quotes = r#"{"fields":{"card_title":"T","card_d":"c","board":"30301:aa:b"}}"#;
+        for (id, summary) in [
+            ("kanban-approval:1", "{}"),
+            ("kanban-move-c-1", "{}"),
+            ("3f2a", quotes),
+        ] {
+            assert!(!case_is_served(id, summary, "aa", "bb", false), "{id}");
+            assert!(case_is_served(id, summary, "aa", "bb", true));
+            assert!(case_is_served(id, summary, "aa", "AA", false));
+        }
+        for other in ["{}", "text", r#"{"fields":{"board":"a board"}}"#] {
+            assert!(case_is_served("vc-elev-x", other, "aa", "bb", false));
+        }
+    }
+
+    /// The routes need the Workers runtime: hold that each asks.
+    #[test]
+    fn each_case_route_asks_who_is_served() {
+        let body = |src: &'static str, name: &str| {
+            let from = src.find(&format!("pub async fn {name}(")).unwrap();
+            let len = src[from..].find("\n}\n").unwrap();
+            &src[from..from + len]
+        };
+        // Word for word: whether the caller is an admin is asked of the caller, and
+        // that answer, never another, is what the rule is given.
+        let here = include_str!("governance_api.rs");
+        let check = include_str!("rationale_check.rs");
+        let case = ".filter(|row| case_is_served(&row.id, &row.summary, &row.created_by, &caller, is_admin))";
+        for (src, name, rule) in [
+            (here, "handle_list_cases", case),
+            (here, "handle_get_case", case),
+            (
+                here,
+                "handle_list_decisions",
+                "rows.retain(|row| decision_is_served(&row.case_id, row.signed_event.as_deref(), is_admin));",
+            ),
+            (
+                check,
+                "handle_check",
+                "if !crate::governance_api::case_is_served( case_id, &row.summary, \
+                 &row.created_by, &caller, is_admin, ) { \
+                 return error_json(env, \"case not found\", 404); }",
+            ),
+        ] {
+            let body = body(src, name).split_whitespace().collect::<Vec<_>>().join(" ");
+            let asks = "let is_admin = crate::admin::is_admin(&caller, env).await;";
+            assert!(body.contains(asks), "{name}");
+            assert!(body.contains(rule), "{name}");
+            assert_eq!(body.matches(" is_admin").count(), 2, "{name}");
+            assert!(body.contains("let caller = match require_authed("), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_kanban_decision_is_served_to_admins() {
+        let kanban = r#"{"tags":[["d","3f2a"],["k","30302"]]}"#;
+        let other = r#"{"tags":[["d","vc-elev-x"],["k","31400"]]}"#;
+        for (id, event) in [("kanban-approval:1", None), ("3f2a", Some(kanban))] {
+            assert!(!decision_is_served(id, event, false), "{id}");
+            assert!(decision_is_served(id, event, true));
+        }
+        for event in [None, Some(other), Some("not json")] {
+            assert!(decision_is_served("vc-elev-x", event, false));
+        }
     }
 
     #[test]
@@ -1915,5 +2244,317 @@ mod augmentation_api_tests {
         assert_eq!(median(&[]), 0);
         assert_eq!(percentile(&[7], 0.9), 7);
         assert_eq!(median(&[7]), 7);
+    }
+}
+
+#[cfg(test)]
+mod panel_binding_tests {
+    //! ADR-2024 Decision 1: the operator binds an agent's escalation panel at
+    //! registration, and never to a panel the agent authored.
+    use super::{panel_binding_for, BIND_AGENT_PANEL_SQL, REGISTER_AGENT_SQL};
+    use rusqlite::{params, Connection};
+
+    const AGENT: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const OPERATOR: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+
+    #[test]
+    fn self_authored_panel_binding_is_refused() {
+        let own = format!("31400:{AGENT}:mine");
+        assert!(panel_binding_for(AGENT, Some(&own)).is_err());
+        // Case does not disguise the author.
+        let shouted = format!("31400:{}:mine", AGENT.to_uppercase());
+        assert!(panel_binding_for(AGENT, Some(&shouted)).is_err());
+    }
+
+    #[test]
+    fn operator_panel_binding_is_accepted_and_canonicalised() {
+        let raw = format!("31400:{}:dream-machine", OPERATOR.to_uppercase());
+        assert_eq!(
+            panel_binding_for(AGENT, Some(&raw)).unwrap(),
+            Some(format!("31400:{OPERATOR}:dream-machine"))
+        );
+        assert_eq!(panel_binding_for(AGENT, None).unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_panel_binding_is_refused() {
+        for bad in [
+            format!("31402:{OPERATOR}:p"),
+            format!("31400:{OPERATOR}:"),
+            "31400:abc:p".to_string(),
+            String::new(),
+        ] {
+            assert!(panel_binding_for(AGENT, Some(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../nostr-bbs-relay-worker/migrations/0002_governance.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(include_str!(
+            "../../nostr-bbs-relay-worker/migrations/0019_agent_panel_binding.sql"
+        ))
+        .unwrap();
+        conn
+    }
+
+    fn register(conn: &Connection, name: &str, active_before: Option<i64>) {
+        if let Some(a) = active_before {
+            conn.execute(
+                "UPDATE agent_registry SET active = ?2 WHERE pubkey = ?1",
+                params![AGENT, a],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            REGISTER_AGENT_SQL,
+            params![AGENT, name, "d", OPERATOR, 10_i64, 60_i64],
+        )
+        .unwrap();
+    }
+
+    fn row(conn: &Connection) -> (String, i64, Option<String>) {
+        conn.query_row(
+            "SELECT name, active, panel_address FROM agent_registry WHERE pubkey = ?1",
+            [AGENT],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Re-registering or re-provisioning an agent must not silently drop the
+    /// operator's binding, which `INSERT OR REPLACE` would do.
+    #[test]
+    fn re_registration_keeps_the_binding_and_reactivates() {
+        let conn = db();
+        register(&conn, "first", None);
+        let address = format!("31400:{OPERATOR}:p");
+        conn.execute(BIND_AGENT_PANEL_SQL, params![AGENT, address])
+            .unwrap();
+        register(&conn, "renamed", Some(0));
+        assert_eq!(row(&conn), ("renamed".to_string(), 1, Some(address)));
+    }
+
+    /// Without migration 0019 a plain registration still works: the
+    /// statement does not name the new column.
+    #[test]
+    fn registration_without_the_binding_column_still_works() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../../nostr-bbs-relay-worker/migrations/0002_governance.sql"
+        ))
+        .unwrap();
+        conn.execute(
+            REGISTER_AGENT_SQL,
+            params![AGENT, "a", "d", OPERATOR, 10_i64, 60_i64],
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod case_prefix_tests {
+    //! ADR-2024 option 2: an admin assigns each registered agent a unique,
+    //! non-overlapping case-id prefix. The statements run against the relay's
+    //! own migrations (0002, 0019, 0020).
+    use super::{
+        case_prefix_assignment, ASSIGN_CASE_PREFIX_SQL, CASE_PREFIX_CONFLICT_SQL,
+        CASE_PREFIX_FOREIGN_CASES_SQL, REGISTER_AGENT_SQL,
+    };
+    use rusqlite::{params, Connection, OptionalExtension};
+
+    const VISIONCLAW: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const OTHER: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+    const ADMIN: &str = "cc00000000000000000000000000000000000000000000000000000000000003";
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        for file in [
+            include_str!("../../nostr-bbs-relay-worker/migrations/0002_governance.sql"),
+            include_str!("../../nostr-bbs-relay-worker/migrations/0019_agent_panel_binding.sql"),
+            include_str!("../../nostr-bbs-relay-worker/migrations/0020_agent_case_prefix.sql"),
+        ] {
+            conn.execute_batch(file).unwrap();
+        }
+        for pk in [VISIONCLAW, OTHER] {
+            conn.execute(
+                REGISTER_AGENT_SQL,
+                params![pk, pk, "d", ADMIN, 1_i64, 60_i64],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// The handler's statements: `Ok(())` is `200`, `Err(Some(prefix))` is
+    /// `409` naming the other prefix, `Err(None)` is `404`.
+    fn assign(conn: &Connection, pubkey: &str, prefix: &str) -> Result<(), Option<String>> {
+        assign_acknowledging(conn, pubkey, prefix, false)
+    }
+
+    /// As [`assign`], with the acknowledgement; a foreign-case refusal (also
+    /// `409`) is `Err(Some("<n> foreign"))`.
+    fn assign_acknowledging(
+        conn: &Connection,
+        pubkey: &str,
+        prefix: &str,
+        acknowledged: bool,
+    ) -> Result<(), Option<String>> {
+        let (pubkey, prefix) = case_prefix_assignment(pubkey, prefix).expect("valid input");
+        if conn
+            .execute(
+                ASSIGN_CASE_PREFIX_SQL,
+                params![pubkey, prefix, i64::from(acknowledged)],
+            )
+            .unwrap()
+            == 1
+        {
+            return Ok(());
+        }
+        let conflict = conn
+            .query_row(CASE_PREFIX_CONFLICT_SQL, params![pubkey, prefix], |r| {
+                r.get::<_, String>(1)
+            })
+            .optional()
+            .unwrap();
+        let foreign: i64 = conn
+            .query_row(
+                CASE_PREFIX_FOREIGN_CASES_SQL,
+                params![pubkey, prefix],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if conflict.is_none() && foreign > 0 && !acknowledged {
+            return Err(Some(format!("{foreign} foreign")));
+        }
+        Err(conflict)
+    }
+
+    fn prefix_of(conn: &Connection, pubkey: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT case_prefix FROM agent_registry WHERE pubkey = ?1",
+            [pubkey],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn visionclaws_prefix_is_assigned_and_can_be_reassigned_to_it() {
+        let conn = db();
+        assert_eq!(assign(&conn, VISIONCLAW, "vc-"), Ok(()));
+        assert_eq!(prefix_of(&conn, VISIONCLAW).as_deref(), Some("vc-"));
+        // Its own prefix does not conflict with itself; it may change it.
+        assert_eq!(assign(&conn, &VISIONCLAW.to_uppercase(), "vc-"), Ok(()));
+        assert_eq!(assign(&conn, VISIONCLAW, "vc-elev-"), Ok(()));
+        assert_eq!(prefix_of(&conn, VISIONCLAW).as_deref(), Some("vc-elev-"));
+    }
+
+    #[test]
+    fn overlapping_prefixes_are_refused_at_assignment() {
+        let conn = db();
+        assign(&conn, VISIONCLAW, "vc-").unwrap();
+        for overlapping in ["vc-", "vc", "v", "vc-elev-"] {
+            assert_eq!(
+                assign(&conn, OTHER, overlapping),
+                Err(Some("vc-".to_string())),
+                "{overlapping}"
+            );
+        }
+        assert_eq!(prefix_of(&conn, OTHER), None, "nothing was stored");
+        assert_eq!(assign(&conn, OTHER, "jj-"), Ok(()));
+    }
+
+    /// Two admins assigning overlapping prefixes to two agents at once: D1
+    /// runs one statement at a time, so the second sees the first.
+    #[test]
+    fn of_two_concurrent_overlapping_assignments_only_the_first_lands() {
+        let conn = db();
+        let a = conn
+            .execute(ASSIGN_CASE_PREFIX_SQL, params![VISIONCLAW, "vc-", 0])
+            .unwrap();
+        let b = conn
+            .execute(ASSIGN_CASE_PREFIX_SQL, params![OTHER, "vc-e", 0])
+            .unwrap();
+        assert_eq!((a, b), (1, 0));
+    }
+
+    #[test]
+    fn an_unknown_agent_is_not_found() {
+        let conn = db();
+        let unknown = "dd00000000000000000000000000000000000000000000000000000000000004";
+        assert_eq!(assign(&conn, unknown, "zz-"), Err(None));
+    }
+
+    #[test]
+    fn malformed_input_is_refused_before_the_database() {
+        for (pk, prefix) in [
+            ("abc", "vc-"),
+            (VISIONCLAW, ""),
+            (VISIONCLAW, "VC-"),
+            (VISIONCLAW, "vc -"),
+            (VISIONCLAW, "kanban-approval:"),
+            (VISIONCLAW, "kan"),
+        ] {
+            assert!(case_prefix_assignment(pk, prefix).is_err(), "{pk} {prefix}");
+        }
+        assert_eq!(
+            case_prefix_assignment(&VISIONCLAW.to_uppercase(), "vc-"),
+            Ok((VISIONCLAW.to_string(), "vc-".to_string()))
+        );
+    }
+
+    fn open_case(conn: &Connection, id: &str, created_by: &str) {
+        conn.execute(
+            "INSERT INTO broker_cases (id, category, subject_kind, subject_id, title, state, \
+             created_by, created_at, updated_at) \
+             VALUES (?1, 'manual_submission', 'opaque', 'x', 't', 'open', ?2, 1, 1)",
+            params![id, created_by],
+        )
+        .unwrap();
+    }
+
+    /// The route did not look at existing cases, so an admin could give
+    /// another agent `vc-` while VisionClaw held `vc-...` cases.
+    #[test]
+    fn a_prefix_covering_another_partys_cases_is_refused() {
+        let conn = db();
+        open_case(&conn, "vc-elev-one", VISIONCLAW);
+        open_case(&conn, "vc-elev-two", &VISIONCLAW.to_uppercase());
+        assert!(
+            assign(&conn, OTHER, "vc-").is_err(),
+            "assigned over VisionClaw's cases"
+        );
+        assert_eq!(
+            assign(&conn, OTHER, "vc-"),
+            Err(Some("2 foreign".to_string())),
+            "409 with the count"
+        );
+        assert_eq!(prefix_of(&conn, OTHER), None);
+        // Neighbours: the creator itself may take it; a prefix covering none
+        // of them is fine; an explicit acknowledgement assigns it.
+        assert_eq!(assign(&conn, VISIONCLAW, "vc-elev-"), Ok(()));
+        assert_eq!(assign(&conn, OTHER, "jj-"), Ok(()));
+        let conn = db();
+        open_case(&conn, "vc-elev-one", VISIONCLAW);
+        assert_eq!(assign_acknowledging(&conn, OTHER, "vc-", true), Ok(()));
+        assert_eq!(prefix_of(&conn, OTHER).as_deref(), Some("vc-"));
+    }
+
+    /// Re-registering an agent keeps its prefix (the register upsert names
+    /// no column added after migration 0002).
+    #[test]
+    fn re_registration_keeps_the_prefix() {
+        let conn = db();
+        assign(&conn, VISIONCLAW, "vc-").unwrap();
+        conn.execute(
+            REGISTER_AGENT_SQL,
+            params![VISIONCLAW, "renamed", "d", ADMIN, 2_i64, 60_i64],
+        )
+        .unwrap();
+        assert_eq!(prefix_of(&conn, VISIONCLAW).as_deref(), Some("vc-"));
     }
 }

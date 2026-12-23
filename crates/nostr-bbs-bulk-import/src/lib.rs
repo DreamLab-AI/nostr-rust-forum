@@ -108,6 +108,7 @@ pub mod media;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pipeline;
 pub mod plan;
+pub mod pod_layout_backfill;
 pub mod structure;
 pub mod target;
 pub mod titles;

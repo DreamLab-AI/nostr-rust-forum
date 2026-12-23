@@ -7,12 +7,13 @@ use nostr_bbs_core::d1_helpers::{js_f64, js_str};
 use nostr_bbs_core::whitelist_sql::{WHITELIST_GRANT_COHORTS_SQL, WHITELIST_REVOKE_COHORTS_SQL};
 use serde::Deserialize;
 use serde_json::json;
-use wasm_bindgen::JsValue;
+
 use worker::{Env, Request, Response, Result};
 
 use crate::audit;
 use crate::auth;
 use crate::cors::json_response;
+use crate::zone_rotation::{self as rotation, ReadScope};
 
 // ---------------------------------------------------------------------------
 // D1 row types
@@ -30,8 +31,17 @@ struct WhitelistRow {
     cohorts: String,
     added_at: f64,
     added_by: Option<String>,
-    profile_content: Option<String>,
+    display_name: Option<String>,
     is_admin: Option<i32>,
+    trust_level: Option<f64>,
+    suspended_until: Option<f64>,
+    silenced: Option<f64>,
+}
+
+/// A 64-character hex pubkey in lower case, as every whitelist writer stores
+/// it (ADR-2014 phase 1), or `None` for anything else.
+fn normalise_pubkey(pk: Option<&str>) -> Option<String> {
+    pk.and_then(nostr_bbs_core::nip98::normalise_pubkey)
 }
 
 #[derive(Deserialize)]
@@ -198,10 +208,31 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
     )
 }
 
+// The kind-0 ingest path maintains profiles by primary key. Looking up the
+// latest event separately for every member scans the kind/time index repeatedly.
+const COUNT_MEMBERS: &str = "SELECT COUNT(*) AS count FROM whitelist w
+    WHERE (w.expires_at IS NULL OR w.expires_at > ?1)
+    AND (?2 IS NULL OR w.cohorts LIKE ?2 ESCAPE '\\')";
+const LIST_MEMBERS: &str = "SELECT w.pubkey, w.cohorts, w.added_at, w.added_by, w.is_admin,
+    w.trust_level, w.suspended_until, w.silenced,
+    COALESCE(NULLIF(p.display_name, ''), p.name) AS display_name
+    FROM whitelist w LEFT JOIN profiles p ON p.pubkey = w.pubkey
+    WHERE (w.expires_at IS NULL OR w.expires_at > ?1)
+    AND (?2 IS NULL OR w.cohorts LIKE ?2 ESCAPE '\\')
+    ORDER BY w.added_at DESC, w.pubkey ASC LIMIT ?3 OFFSET ?4";
+
+fn cohort_pattern(cohort: &str) -> String {
+    let quoted = serde_json::Value::String(cohort.into()).to_string();
+    let escaped = quoted
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 /// `GET /api/whitelist/list?limit=&offset=&cohort=`
 ///
-/// Paginated whitelist with optional cohort filter. Joins with the events table
-/// to extract `display_name` from the most recent kind-0 profile event.
+/// Read the total and page from the same database snapshot.
 pub async fn handle_whitelist_list(req: &Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let request_url = url.to_string();
@@ -227,88 +258,55 @@ pub async fn handle_whitelist_list(req: &Request, env: &Env) -> Result<Response>
         .get("offset")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let cohort = params.get("cohort").cloned();
-
+    let cohort = params.get("cohort").map(|c| cohort_pattern(c));
     let db = env.d1("DB")?;
-    let now = auth::js_now_secs();
-
-    // Build count query
-    let (count_sql, list_sql, bind_values) = if let Some(ref cohort_val) = cohort {
-        // Escape LIKE wildcards and strip quotes to prevent pattern injection
-        let escaped = cohort_val
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-            .replace('"', "");
-        let like_pattern = format!("%\"{escaped}\"%");
-
-        let count =
-            "SELECT COUNT(*) as count FROM whitelist WHERE (expires_at IS NULL OR expires_at > ?1) AND cohorts LIKE ?2 ESCAPE '\\'".to_string();
-        let list =
-            "SELECT w.pubkey, w.cohorts, w.added_at, w.added_by, w.is_admin, \
-             (SELECT e.content FROM events e WHERE e.pubkey = w.pubkey AND e.kind = 0 ORDER BY e.created_at DESC LIMIT 1) as profile_content \
-             FROM whitelist w WHERE (w.expires_at IS NULL OR w.expires_at > ?1) AND w.cohorts LIKE ?2 ESCAPE '\\' \
-             ORDER BY w.added_at DESC LIMIT ?3 OFFSET ?4".to_string();
-        (
-            count,
-            list,
-            vec![
-                js_f64(now as f64),
-                js_str(&like_pattern),
-                js_f64(limit as f64),
-                js_f64(offset as f64),
-            ],
-        )
-    } else {
-        let count =
-            "SELECT COUNT(*) as count FROM whitelist WHERE (expires_at IS NULL OR expires_at > ?1)"
-                .to_string();
-        let list = "SELECT w.pubkey, w.cohorts, w.added_at, w.added_by, w.is_admin, \
-             (SELECT e.content FROM events e WHERE e.pubkey = w.pubkey AND e.kind = 0 ORDER BY e.created_at DESC LIMIT 1) as profile_content \
-             FROM whitelist w WHERE (w.expires_at IS NULL OR w.expires_at > ?1) \
-             ORDER BY w.added_at DESC LIMIT ?2 OFFSET ?3".to_string();
-        (
-            count,
-            list,
-            vec![
-                js_f64(now as f64),
-                js_f64(limit as f64),
-                js_f64(offset as f64),
-            ],
-        )
+    let args = [
+        js_f64(auth::js_now_secs() as f64),
+        cohort
+            .as_deref()
+            .map(js_str)
+            .unwrap_or(wasm_bindgen::JsValue::NULL),
+        js_f64(limit as f64),
+        js_f64(offset as f64),
+    ];
+    let read = || async {
+        db.batch(vec![
+            db.prepare(COUNT_MEMBERS).bind(&args[..2])?,
+            db.prepare(LIST_MEMBERS).bind(&args)?,
+        ])
+        .await
     };
-
-    // Execute count query
-    let count_binds: Vec<JsValue> = if cohort.is_some() {
-        bind_values[..2].to_vec()
-    } else {
-        bind_values[..1].to_vec()
+    // Retry only the read, after verifying the one-use signature.
+    let mut result = read().await;
+    if result.is_err() {
+        worker::Delay::from(std::time::Duration::from_millis(150)).await;
+        result = read().await;
+    }
+    let batch = match result {
+        Ok(batch) => batch,
+        Err(e) => {
+            worker::console_error!("whitelist list failed after retry (offset {offset}): {e}");
+            return json_response(
+                env,
+                &json!({"error":"Whitelist temporarily unavailable"}),
+                503,
+            );
+        }
     };
-    let count_result = db
-        .prepare(&count_sql)
-        .bind(&count_binds)?
-        .first::<CountRow>(None)
-        .await?;
-    let total = count_result.map(|r| r.count as u64).unwrap_or(0);
-
-    // Execute list query
-    let list_result = db.prepare(&list_sql).bind(&bind_values)?.all().await?;
-
-    let rows: Vec<WhitelistRow> = list_result.results()?;
+    let [count, page] = batch.as_slice() else {
+        return Err(worker::Error::RustError(
+            "Incomplete whitelist batch".into(),
+        ));
+    };
+    let total = count
+        .results::<CountRow>()?
+        .first()
+        .ok_or_else(|| worker::Error::RustError("Missing whitelist count".into()))?
+        .count as u64;
+    let rows = page.results::<WhitelistRow>()?;
     let users: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|row| {
-            let display_name = row.profile_content.as_ref().and_then(|content| {
-                serde_json::from_str::<serde_json::Value>(content)
-                    .ok()
-                    .and_then(|profile| {
-                        profile
-                            .get("display_name")
-                            .or_else(|| profile.get("name"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                    })
-            });
-
             let cohorts: Vec<String> = serde_json::from_str(&row.cohorts).unwrap_or_default();
 
             json!({
@@ -316,8 +314,11 @@ pub async fn handle_whitelist_list(req: &Request, env: &Env) -> Result<Response>
                 "cohorts": cohorts,
                 "addedAt": row.added_at as u64,
                 "addedBy": row.added_by,
-                "displayName": display_name,
+                "displayName": row.display_name,
                 "isAdmin": row.is_admin.unwrap_or(0) == 1,
+                "trustLevel": row.trust_level.unwrap_or(0.0) as u8,
+                "suspendedUntil": row.suspended_until.map(|t| t as u64),
+                "silenced": row.silenced.unwrap_or(0.0) != 0.0,
             })
         })
         .collect();
@@ -359,9 +360,9 @@ pub async fn handle_whitelist_add(mut req: Request, env: &Env) -> Result<Respons
     let body: WhitelistAddBody =
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
-    let pubkey = match body.pubkey {
-        Some(ref pk) if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) => pk.clone(),
-        _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
+    let pubkey = match normalise_pubkey(body.pubkey.as_deref()) {
+        Some(pk) => pk,
+        None => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
 
     let cohorts = body.cohorts.unwrap_or_else(|| vec!["home".to_string()]);
@@ -392,6 +393,16 @@ pub async fn handle_whitelist_add(mut req: Request, env: &Env) -> Result<Respons
         None,
     )
     .await;
+
+    // ADR-2040: a re-granted pubkey leaves the removed list of the zones this
+    // grant reaches. After the grant, as its own write; flag-gated.
+    if rotation::enabled(env) {
+        let granted = ReadScope {
+            cohorts: cohorts.clone(),
+            is_admin: false,
+        };
+        rotation::forget_removed(env, &pubkey, &granted).await;
+    }
 
     json_response(env, &json!({ "success": true }), 200)
 }
@@ -424,9 +435,9 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
     let body: SetAdminBody =
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
-    let target_pubkey = match body.pubkey {
-        Some(ref pk) if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) => pk.clone(),
-        _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
+    let target_pubkey = match normalise_pubkey(body.pubkey.as_deref()) {
+        Some(pk) => pk,
+        None => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
 
     let new_admin_status = body.is_admin.unwrap_or(false);
@@ -445,6 +456,21 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
             }
         }
     }
+
+    // ADR-2040: what the target could read before the flag changes. Read only
+    // with the feature on; a failed read skips the debt write, never the change.
+    let rotation_on = rotation::enabled(env);
+    let rotation_before = if rotation_on {
+        match rotation::read_scope(&db, &target_pubkey).await {
+            Ok(scope) => scope,
+            Err(e) => {
+                worker::console_warn!("zone rotation: reading {target_pubkey} failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let admin_val = if new_admin_status { 1i32 } else { 0i32 };
     db.prepare("UPDATE whitelist SET is_admin = ?1 WHERE pubkey = ?2")
@@ -469,6 +495,30 @@ pub async fn handle_set_admin(mut req: Request, env: &Env) -> Result<Response> {
         None,
     )
     .await;
+
+    if rotation_on {
+        if new_admin_status {
+            // Promoted: they read every encrypted zone again.
+            let granted = ReadScope {
+                cohorts: Vec::new(),
+                is_admin: true,
+            };
+            rotation::forget_removed(env, &target_pubkey, &granted).await;
+        } else if let Some(before) = rotation_before.filter(|b| b.is_admin) {
+            let after = ReadScope {
+                cohorts: before.cohorts.clone(),
+                is_admin: false,
+            };
+            rotation::record_departure(
+                env,
+                &target_pubkey,
+                &before,
+                &after,
+                rotation::REASON_ADMIN_REVOKED,
+            )
+            .await;
+        }
+    }
 
     json_response(env, &json!({ "success": true }), 200)
 }
@@ -518,15 +568,49 @@ pub async fn handle_reset_db(mut req: Request, env: &Env) -> Result<Response> {
     };
 
     let db = env.d1("DB")?;
+    // A reset is a deliberate operator act and is not blocked,
+    // but it says what it removes of the governance evidence. The governance
+    // tables are not reset: decision rows keep their signed events, and the
+    // envelope repair restores those envelopes on the next cron ticks.
+    #[derive(serde::Deserialize)]
+    struct N {
+        n: f64,
+    }
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.prepare(sql)
+                .first::<N>(None)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.n as u64)
+        }
+    };
+    let governance_envelopes_removed = count(crate::governance_evidence::COUNT_EVIDENCE_SQL).await;
+    let decision_envelopes_restorable =
+        count(crate::governance_evidence::COUNT_RESTORABLE_DECISIONS_SQL).await;
     let _ = db.prepare("DELETE FROM events").run().await;
     let _ = db.prepare("DELETE FROM whitelist").run().await;
     // A reset is a clean slate: earlier NIP-09 tombstones go with the events.
     let _ = db.prepare("DELETE FROM deleted_events").run().await;
     let _ = db.prepare("DELETE FROM deleted_addresses").run().await;
 
+    // ADR-2040: every encrypted zone owes a rotation, and claims are cleared.
+    if rotation::enabled(env) {
+        rotation::owe_all_encrypted(env).await;
+    }
+
     json_response(
         env,
-        &json!({ "success": true, "message": "Database reset. First user to register will become admin." }),
+        &json!({
+            "success": true,
+            "message": "Database reset. First user to register will become admin. \
+                        Governance cases and decisions are kept; decision envelopes are \
+                        restored from their rows by the envelope repair.",
+            "governance_envelopes_removed": governance_envelopes_removed,
+            "decision_envelopes_restorable": decision_envelopes_restorable,
+        }),
         200,
     )
 }
@@ -566,9 +650,9 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
     let body: WhitelistUpdateCohortsBody =
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
-    let pubkey = match &body.pubkey {
-        Some(pk) if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) => pk.clone(),
-        _ => {
+    let pubkey = match normalise_pubkey(body.pubkey.as_deref()) {
+        Some(pk) => pk,
+        None => {
             return json_response(
                 env,
                 &json!({ "error": "Missing or invalid pubkey (64 hex chars required)" }),
@@ -603,6 +687,20 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
                 .bind(&[js_str(&pubkey), js_str(&remove_json)])?,
         );
     }
+    // ADR-2040: the member's scope before the revoke, read only when the
+    // feature is on.
+    let rotation_on = rotation::enabled(env);
+    let rotation_before = if rotation_on && !change.remove.is_empty() {
+        match rotation::read_scope(&db, &pubkey).await {
+            Ok(scope) => scope,
+            Err(e) => {
+                worker::console_warn!("zone rotation: reading {pubkey} failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     db.batch(stmts).await?;
 
     // Audit trail: the delta, which is what the admin asked for.
@@ -619,12 +717,81 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
     )
     .await;
 
+    if rotation_on {
+        if let Some(before) = rotation_before {
+            let mut cohorts: Vec<String> = before
+                .cohorts
+                .iter()
+                .filter(|c| !change.remove.contains(c))
+                .cloned()
+                .collect();
+            for c in &change.add {
+                if !cohorts.contains(c) {
+                    cohorts.push(c.clone());
+                }
+            }
+            let after = ReadScope {
+                cohorts,
+                is_admin: before.is_admin,
+            };
+            rotation::record_departure(
+                env,
+                &pubkey,
+                &before,
+                &after,
+                rotation::REASON_COHORT_REVOKED,
+            )
+            .await;
+        }
+        if !change.add.is_empty() {
+            let granted = ReadScope {
+                cohorts: change.add.clone(),
+                is_admin: false,
+            };
+            rotation::forget_removed(env, &pubkey, &granted).await;
+        }
+    }
+
     json_response(env, &json!({ "success": true }), 200)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_filters_expires_and_pages_tied_members_without_requiring_profiles() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE whitelist(pubkey TEXT PRIMARY KEY, cohorts TEXT,
+            added_at INTEGER, added_by TEXT, is_admin INTEGER, expires_at INTEGER,
+            trust_level INTEGER NOT NULL DEFAULT 0, suspended_until INTEGER,
+            silenced INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE profiles(pubkey TEXT PRIMARY KEY, display_name TEXT, name TEXT);
+            INSERT INTO whitelist(pubkey, cohorts, added_at, added_by, is_admin, expires_at) VALUES
+              ('b','["ab"]',5,NULL,0,NULL), ('a','["a_%"]',5,NULL,0,11),
+              ('c','["a_%"]',7,NULL,1,10);
+            INSERT INTO profiles VALUES ('a','','Ada');"#,
+        )
+        .unwrap();
+        let count = |filter: Option<String>| {
+            db.query_row(COUNT_MEMBERS, (10, filter), |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count(None), 2);
+        assert_eq!(count(Some(cohort_pattern("a_%"))), 1);
+        let page = |offset| {
+            db.query_row(LIST_MEMBERS, (10, None::<String>, 1, offset), |r| {
+                Ok((
+                    r.get::<_, String>("pubkey")?,
+                    r.get::<_, Option<String>>("display_name")?,
+                ))
+            })
+            .unwrap()
+        };
+        assert_eq!(page(0), ("a".into(), Some("Ada".into())));
+        assert_eq!(page(1), ("b".into(), None));
+    }
 
     fn v(items: &[&str]) -> Option<Vec<String>> {
         Some(items.iter().map(|s| s.to_string()).collect())
@@ -667,5 +834,54 @@ mod tests {
         let c = cohort_change(None, v(&["zone3", "zone3"]), None).unwrap();
         assert!(c.add.is_empty());
         assert_eq!(c.remove, ["zone3"]);
+    }
+
+    /// ADR-2014 phase 1: the admin list returns each member's trust level,
+    /// suspension and silence, read from the columns `0008_whitelist.sql`
+    /// already creates, so the member table no longer shows a fixed `TL0`.
+    #[test]
+    fn list_members_returns_trust_suspension_and_silence() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrations/0001_profiles.sql"))
+            .unwrap();
+        db.execute_batch(nostr_bbs_core::whitelist_sql::WHITELIST_CREATE_SQL)
+            .unwrap();
+        db.execute(
+            "INSERT INTO whitelist (pubkey, cohorts, added_at, trust_level, suspended_until, silenced) \
+             VALUES ('aa', '[\"members\"]', 10, 2, 5000, 1)",
+            [],
+        )
+        .unwrap();
+        let mut stmt = db.prepare(LIST_MEMBERS).unwrap();
+        let names: Vec<String> = stmt.column_names().map(String::from).collect();
+        for col in ["trust_level", "suspended_until", "silenced"] {
+            assert!(
+                names.iter().any(|n| n == col),
+                "{col} not selected: {names:?}"
+            );
+        }
+        let row: (i64, Option<i64>, i64) = stmt
+            .query_row(rusqlite::params![0, Option::<String>::None, 20, 0], |r| {
+                Ok((
+                    r.get("trust_level")?,
+                    r.get("suspended_until")?,
+                    r.get("silenced")?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(row, (2, Some(5000), 1));
+    }
+
+    #[test]
+    fn whitelist_writers_store_lower_case_pubkeys() {
+        let mixed = "AbCd".repeat(16);
+        assert_eq!(normalise_pubkey(Some(&mixed)), Some("abcd".repeat(16)));
+        assert_eq!(
+            normalise_pubkey(Some(&"ab".repeat(32))),
+            Some("ab".repeat(32))
+        );
+        assert_eq!(normalise_pubkey(Some("xyz")), None);
+        assert_eq!(normalise_pubkey(Some(&"g".repeat(64))), None);
+        assert_eq!(normalise_pubkey(None), None);
     }
 }

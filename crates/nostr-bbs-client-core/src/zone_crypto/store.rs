@@ -17,13 +17,12 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Poll;
 
 use leptos::prelude::*;
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::NostrEvent;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::{spawn_local, JsFuture};
+use wasm_bindgen_futures::JsFuture;
 
 use super::grant_backlog::{
     unwrap_failure_outcome, Attempt, GrantBacklog, KeyPhase, SignerKind, WrapOutcome,
@@ -32,16 +31,18 @@ use super::grant_ledger::{GrantKv, GrantLedger};
 use super::grant_paging::{parse_marker, warm_marker, GrantScope, Marker, PagerAction, ScopePager};
 use super::inbox_key::{
     deletion_for_wrap, ensure_inbox_key, grant_sweep_enabled, open_for_sync,
-    recipient_keys_enabled, signer_kind_for, subscription_targets, sweep_targets, LivePort, Opener,
-    SweepCandidate,
+    recipient_keys_enabled, subscription_targets, sweep_targets, LivePort, Opener, SweepCandidate,
 };
 use super::key_owner::{self, Lease, Owner, Session, Switch};
 use super::keyset::{self, SendKeyError};
 use super::read_cache::ReadCache;
-use super::wrap_queue::{Slot, Started, WrapQueue};
+use super::unbound_tickets::{self, HeldTicket};
+use super::wrap_queue::{Slot, WrapQueue};
 use super::{is_zone_message, read_outcome, resolve_event, validate_grant, ZoneKey};
+use crate::dm::opening;
 use crate::relay::{EventCallback, Filter, RelayConnection};
 use crate::stores::indexed_db::{ForumDb, MintPut, ZoneKeyPut};
+use crate::utils::host::{self, spawn_local};
 
 /// `zone_kv` id holding the ids of gift wraps already unwrapped here, for the
 /// current relay scope ([`crate::stores::relay_scope`]). Shared by every
@@ -55,7 +56,7 @@ use crate::stores::indexed_db::{ForumDb, MintPut, ZoneKeyPut};
 const OPEN_EVIDENCE_CAP: usize = 8;
 
 /// Wait before an automatic re-check, so the normal grant sync lands first.
-const RECHECK_DELAY_MS: u32 = 8_000;
+const RECHECK_DELAY_MS: i32 = 8_000;
 
 fn kv_processed() -> String {
     format!("processed_wraps:{}", crate::stores::relay_scope::current())
@@ -66,8 +67,7 @@ fn kv_processed() -> String {
 const PROCESSED_FLUSH_MS: i32 = 1_000;
 
 /// How long one wrap may hold an unwrap slot (see [`super::wrap_queue`])
-/// before the slot is given to the next wrap; not applied to a refusable
-/// signer's single slot before its first success (see `pump_wraps`). The wrap itself is not
+/// before the slot is given to the next wrap; the wrap itself is not
 /// abandoned: it is accounted for when it finishes, and holds the backlog
 /// open until then. One minute is three stall windows
 /// ([`super::grant_backlog::KEYS_STALL_MS`]), long enough for a person to
@@ -78,16 +78,16 @@ const UNWRAP_SLOT_TIMEOUT_MS: i32 = 60_000;
 /// How long the sealer's admin check may take before it counts as
 /// unanswered (a grant then ends in [`WrapOutcome::Retry`]). The fetch has no
 /// timeout of its own. Ten seconds is half the stall window.
-const ADMIN_CHECK_TIMEOUT_MS: i32 = 10_000;
+pub(super) const ADMIN_CHECK_TIMEOUT_MS: i32 = 10_000;
 
 /// One wrap waiting in [`ZoneKeyStore::wrap_queue`].
+#[derive(Clone)]
 struct WrapJob {
     lease: Lease,
     ev: NostrEvent,
+    /// Opens it without asking anyone: a key in the page, or what an
+    /// extension returned before (see [`crate::dm::opening`]).
     signer: Rc<dyn Signer>,
-    /// Whether that sign-in's identity signer can refuse, fixed when the
-    /// wrap was queued (not read from the queue, which a switch resets).
-    kind: SignerKind,
     relay: RelayConnection,
 }
 
@@ -110,8 +110,8 @@ struct ScopeCtx {
     pager: RefCell<ScopePager>,
 }
 
-fn now_secs() -> u64 {
-    (js_sys::Date::now() / 1000.0) as u64
+pub(super) fn now_secs() -> u64 {
+    (host::now_ms() / 1000.0) as u64
 }
 
 /// Zone keys and the per-message decryption state.
@@ -153,6 +153,12 @@ pub struct ZoneKeyStore {
     /// Wraps waiting to be processed, and the slots running them (see
     /// [`super::wrap_queue`]).
     wrap_queue: StoredValue<WrapQueue<WrapJob>, LocalStorage>,
+    /// Every stored grant is looked at once more this sign-in, processed or
+    /// not: a row without an owner may be this identity's
+    /// ([`key_owner::needs_check`]).
+    reconfirm: StoredValue<bool>,
+    /// The scopes that did so to the end.
+    reconfirmed: StoredValue<HashSet<GrantScope>>,
     /// Wrap ids handed to the wrap handler this sign-in. Paging re-delivers
     /// the inclusive `until` boundary row, and a reconnect replays the
     /// long-lived subscriptions; neither should process a wrap twice.
@@ -175,6 +181,8 @@ pub struct ZoneKeyStore {
     /// has started, so it can never apply outcomes computed with stale keys.
     redecrypt_gen: StoredValue<u64>,
     processed: StoredValue<HashSet<String>>,
+    /// Grants of keys the last sign-out removed, until each is dealt with.
+    noted: StoredValue<HashSet<String>>,
     /// Keys (by [`key_owner::inbox_granted_entry`], the full store id) that
     /// have been received through the signed-in identity's inbox key on this
     /// device. A copy addressed to the identity is only ever
@@ -228,6 +236,9 @@ pub struct ZoneKeyStore {
     /// across sign-ins: it records posts, not keys, and only ever raises the
     /// epoch a mint picks.
     pub epochs_seen: RwSignal<HashMap<(String, String), std::collections::BTreeMap<u32, String>>>,
+    /// By zone, the newest epoch the relay refused a post for because the
+    /// zone has a newer key.
+    outdated: RwSignal<HashMap<String, u32>>,
     /// Captured at construction: relay callbacks and spawned tasks run
     /// without a reactive owner, so `use_context` is not available there.
     channels: crate::stores::channels::ChannelStore,
@@ -247,12 +258,15 @@ impl ZoneKeyStore {
             scope_markers: StoredValue::new(HashMap::new()),
             processed_flush_pending: StoredValue::new(false),
             wrap_queue: StoredValue::new_local(WrapQueue::new()),
+            reconfirm: StoredValue::new(false),
+            reconfirmed: StoredValue::new(HashSet::new()),
             seen_wraps: StoredValue::new(HashSet::new()),
             device_epochs: RwSignal::new(HashMap::new()),
             session: StoredValue::new(Session::default()),
             cache: StoredValue::new(ReadCache::default()),
             redecrypt_gen: StoredValue::new(0),
             processed: StoredValue::new(HashSet::new()),
+            noted: StoredValue::new(HashSet::new()),
             inbox_granted: StoredValue::new(HashSet::new()),
             admin_cache: StoredValue::new(HashMap::new()),
             grants: StoredValue::new(Arc::new(GrantLedger::default())),
@@ -268,6 +282,7 @@ impl ZoneKeyStore {
             recheck_total: StoredValue::new(0),
             grant_signer: StoredValue::new_local(None),
             epochs_seen: RwSignal::new(HashMap::new()),
+            outdated: RwSignal::new(HashMap::new()),
         }
     }
 
@@ -318,7 +333,7 @@ impl ZoneKeyStore {
         if !self.is_current(lease) {
             return;
         }
-        let now = js_sys::Date::now();
+        let now = host::now_ms();
         let _ = self.grant_backlog.try_update(|b| match b {
             Some((owner, backlog)) if owner == lease.owner() => f(backlog, now),
             _ => {}
@@ -370,8 +385,11 @@ impl ZoneKeyStore {
         // and their slots belong to the old generation.
         self.wrap_queue.update_value(WrapQueue::reset);
         self.seen_wraps.set_value(HashSet::new());
+        self.reconfirm.set_value(false);
+        self.reconfirmed.set_value(HashSet::new());
         let _ = self.keys.try_set(HashMap::new());
         let _ = self.conflicts.try_set(Vec::new());
+        let _ = self.outdated.try_set(HashMap::new());
         self.opened.set_value(HashMap::new());
         self.inbox_granted.set_value(HashSet::new());
         self.inbox_sk.set_value(None);
@@ -410,6 +428,31 @@ impl ZoneKeyStore {
         }
     }
 
+    /// The relay and signer to confirm `owner`'s keys with at sign-out (see
+    /// [`super::sign_out`]), or `None` when no grant sync of theirs runs.
+    pub(super) fn sign_out_ground(
+        &self,
+        owner: &Owner,
+    ) -> Option<(RelayConnection, Rc<dyn Signer>)> {
+        self.current_lease().filter(|l| l.owner() == owner)?;
+        self.grant_relay
+            .get_value()
+            .zip(self.grant_signer.get_value())
+    }
+
+    /// End the grant sync before keys are removed, and drop `unmark` from the
+    /// wraps dealt with. Keys in memory stay until the page goes, so a
+    /// sign-out that fails after this leaves the posts readable.
+    pub(super) fn end_for_sign_out(&self, unmark: &[String]) {
+        self.stop_grant_sync();
+        self.wrap_queue.update_value(WrapQueue::reset);
+        self.processed.update_value(|s| {
+            for id in unmark {
+                s.remove(id);
+            }
+        });
+    }
+
     // -- Reads ------------------------------------------------------------
 
     /// Key for `(zone, epoch)`, untracked. Deterministic when an epoch is
@@ -438,6 +481,20 @@ impl ZoneKeyStore {
         v
     }
 
+    /// An empty store.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new(crate::stores::channels::ChannelStore::for_tests())
+    }
+
+    /// Hold `key`, as a grant that has just been opened does.
+    #[cfg(test)]
+    pub(crate) fn hold_for_tests(&self, key: ZoneKey) {
+        self.keys.update(|m| {
+            m.insert(format!("{}:{}", key.zone, key.epoch), key);
+        });
+    }
+
     /// Highest-epoch key held for `zone`, tracked.
     pub fn latest_tracked(&self, zone: &str) -> Option<ZoneKey> {
         self.keys.with(|m| latest_in(m, zone))
@@ -458,9 +515,8 @@ impl ZoneKeyStore {
         true
     }
 
-    /// Make memory hold what storage holds for `id` as the lease's identity
-    /// sees it (their row, else the legacy row; every write is guarded on that
-    /// view), dropping the in-memory entry only if storage has neither.
+    /// Make memory hold what storage holds for `id` as the lease's identity's
+    /// own row, dropping the in-memory entry only if there is none.
     async fn adopt_stored(&self, lease: &Lease, id: &str) {
         let Ok(db) = ForumDb::open().await else {
             return;
@@ -490,20 +546,18 @@ impl ZoneKeyStore {
 
     /// Note a refused key: logged, and listed for the Encryption card while
     /// its identity is signed in.
-    fn record_conflict(&self, lease: &Lease, key: &ZoneKey) {
-        web_sys::console::warn_1(
-            &format!(
+    fn record_conflict(&self, lease: &Lease, key: &ZoneKey, grant_id: &str) {
+        host::warn(&format!(
                 "[zone-key] refused a second key for {} epoch {} (from {}): this device already holds a different one",
                 key.zone, key.epoch, key.granted_by
-            )
-            .into(),
-        );
+            ));
         if !self.is_current(lease) {
             return;
         }
         let entry = key_owner::RefusedKey {
             key: key.clone(),
             displaced: false,
+            grant_id: Some(grant_id.to_string()),
         };
         let mut changed = false;
         self.conflicts
@@ -529,7 +583,7 @@ impl ZoneKeyStore {
                 let _ = self.conflicts.try_set(list);
             }
             Ok(_) => {}
-            Err(_) => web_sys::console::warn_1(&"[zone-key] refused key not saved".into()),
+            Err(_) => host::warn("[zone-key] refused key not saved"),
         }
     }
 
@@ -651,16 +705,11 @@ impl ZoneKeyStore {
             };
             let k = &entry.key;
             match result {
-                Ok(()) => web_sys::console::log_1(
-                    &format!(
+                Ok(()) => host::log(&format!(
                         "[zone-key] {} epoch {}: replaced a held key that opened no post with the key an admin granted, which opened {} or more",
                         k.zone, k.epoch, key_owner::MIN_SWAP_EVIDENCE
-                    )
-                    .into(),
-                ),
-                Err(e) => web_sys::console::warn_1(
-                    &format!("[zone-key] {} epoch {}: not replaced: {e}", k.zone, k.epoch).into(),
-                ),
+                    )),
+                Err(e) => host::warn(&format!("[zone-key] {} epoch {}: not replaced: {e}", k.zone, k.epoch)),
             }
         });
     }
@@ -787,12 +836,10 @@ impl ZoneKeyStore {
                 if let Some(mut key) = found {
                     key.pending_delivery = false;
                     if !matches!(
-                        db.put_zone_key_unless_conflicting(&owner, &key).await,
-                        Ok(ZoneKeyPut::Stored)
+                        db.put_zone_key_unless_conflicting(&owner, &key, None).await,
+                        Ok(ZoneKeyPut::Stored(_))
                     ) {
-                        web_sys::console::warn_1(
-                            &"[zone-key] could not mark a key delivered in storage".into(),
-                        );
+                        host::warn("[zone-key] could not mark a key delivered in storage");
                     }
                 }
             });
@@ -811,12 +858,10 @@ impl ZoneKeyStore {
         });
         spawn_local(async move {
             if let Ok(db) = ForumDb::open().await {
-                match db.put_zone_key_unless_conflicting(lease.owner(), &key).await {
-                    Ok(ZoneKeyPut::Stored) => {}
-                    Ok(ZoneKeyPut::Conflict(_)) => web_sys::console::warn_1(
-                        &"[zone-key] not marked delivered in storage: it holds a different key for this epoch".into(),
-                    ),
-                    Err(_) => web_sys::console::warn_1(&"[zone-key] persist failed (IndexedDB write)".into()),
+                match db.put_zone_key_unless_conflicting(lease.owner(), &key, None).await {
+                    Ok(ZoneKeyPut::Stored(_)) => {}
+                    Ok(ZoneKeyPut::Conflict(_)) => host::warn("[zone-key] not marked delivered in storage: it holds a different key for this epoch"),
+                    Err(_) => host::warn("[zone-key] persist failed (IndexedDB write)"),
                 }
             }
         });
@@ -891,8 +936,7 @@ impl ZoneKeyStore {
     /// the grants if any post names an epoch not held and a re-check is due.
     fn schedule_recheck(&self) {
         let store = *self;
-        gloo::timers::callback::Timeout::new(RECHECK_DELAY_MS, move || store.recheck_unheld())
-            .forget();
+        crate::utils::set_timeout_once(move || store.recheck_unheld(), RECHECK_DELAY_MS);
     }
 
     fn recheck_unheld(&self) {
@@ -904,7 +948,7 @@ impl ZoneKeyStore {
                 held,
             )
         });
-        let now = js_sys::Date::now();
+        let now = host::now_ms();
         let due = self.rechecks.with_value(|r| {
             slots
                 .iter()
@@ -933,6 +977,8 @@ impl ZoneKeyStore {
     /// different relay), or while an older client could not adopt it. Admin
     /// answers cached as "not an admin" are dropped first. A key found is
     /// adopted through the normal path, which re-decrypts what is on screen.
+    /// With an extension the wraps are collected and offered instead (see
+    /// [`super::key_check`]): this runs without the member asking for it.
     /// Returns false when no grant sync is running (nothing was asked).
     pub fn recheck_grants(&self) -> bool {
         let (Some(relay), Some(signer), Some(lease)) = (
@@ -1166,9 +1212,36 @@ impl ZoneKeyStore {
         };
         // Moves rows left under an id from before the last flag change.
         if db.migrate_zone_keys().await.is_err() {
-            web_sys::console::warn_1(&"[zone-key] store migration failed".into());
+            host::warn("[zone-key] store migration failed");
         }
-        let rows = db.zone_key_rows().await;
+        let owner = lease.owner();
+        let groups = super::tickets::zone_groups_enabled();
+        let mut rows = db.zone_key_rows().await;
+        let named = rows
+            .as_ref()
+            .map(|r| key_owner::granted_by_owner(r, owner, groups))
+            .unwrap_or_default();
+        if !named.is_empty() {
+            for key in &named {
+                if db
+                    .put_zone_key_unless_conflicting(owner, key, None)
+                    .await
+                    .is_err()
+                {
+                    host::warn("[zone-key] persist failed (IndexedDB write)");
+                }
+            }
+            rows = db.zone_key_rows().await;
+        }
+        let noted = db.look_again_at_removed(owner).await.unwrap_or_default();
+        let reconfirm = rows
+            .as_ref()
+            .is_ok_and(|r| key_owner::needs_check(r, owner, groups))
+            && !matches!(
+                db.get_zone_kv(&key_owner::ownerless_checked_id(owner))
+                    .await,
+                Ok(Some(_))
+            );
         let processed = db.get_zone_kv(&kv_processed()).await;
         let inbox = db
             .get_zone_kv(&key_owner::inbox_granted_id(lease.owner()))
@@ -1185,6 +1258,8 @@ impl ZoneKeyStore {
         if !self.is_current(lease) {
             return;
         }
+        self.noted.set_value(noted.into_iter().collect());
+        self.reconfirm.set_value(reconfirm);
         self.backfill_done.set_value(markers);
         if let Ok(rows) = rows {
             let floor = key_owner::device_epochs(&rows);
@@ -1238,16 +1313,9 @@ impl ZoneKeyStore {
     /// unwrapped at most once per device (ids remembered in IndexedDB), so
     /// ordinary DMs are not re-decrypted on every visit. Runs once per
     /// sign-in; `me` must be the identity the store has switched to.
-    /// `signer_can_refuse` marks a signer whose decrypt can fail without the
-    /// wrap being unreadable (a NIP-07 extension); see
-    /// [`unwrap_failure_outcome`].
-    pub fn start_grant_sync(
-        &self,
-        relay: &RelayConnection,
-        signer: Rc<dyn Signer>,
-        me: String,
-        signer_can_refuse: bool,
-    ) {
+    /// With an extension the wraps wait for the member (see
+    /// [`crate::dm::opening`]).
+    pub fn start_grant_sync(&self, relay: &RelayConnection, signer: Rc<dyn Signer>, me: String) {
         let Some(lease) = self.current_lease() else {
             return;
         };
@@ -1262,16 +1330,9 @@ impl ZoneKeyStore {
         // Posts already on screen may name an epoch this device lacks, and the
         // normal sync above may have refused or skipped its wraps.
         self.schedule_recheck();
-        self.wrap_queue.update_value(|q| {
-            q.set_signer(if signer_can_refuse {
-                SignerKind::CanRefuse
-            } else {
-                SignerKind::Local
-            })
-        });
         let _ = self.grant_backlog.try_set(Some((
             lease.owner().clone(),
-            GrantBacklog::new(recipient_keys_enabled(), js_sys::Date::now()),
+            GrantBacklog::new(recipient_keys_enabled(), host::now_ms()),
         )));
         let me = lease.owner().as_str().to_string();
         let store = *self;
@@ -1282,7 +1343,18 @@ impl ZoneKeyStore {
             subscription_targets(&me, None),
             self.wrap_handler(relay, signer.clone(), lease.clone(), false, false),
         );
+        self.fetch_noted(
+            relay,
+            subscription_targets(&me, None),
+            self.wrap_handler(relay, signer.clone(), lease.clone(), false, false),
+        );
+        let replay = {
+            let handler = self.wrap_handler(relay, signer.clone(), lease.clone(), false, false);
+            let lease = lease.clone();
+            async move { store.replay_unbound(&lease, handler).await }
+        };
         if !recipient_keys_enabled() {
+            spawn_local(replay);
             return;
         }
         // Inbox key: create, restore or confirm it, then listen on it too.
@@ -1318,15 +1390,31 @@ impl ZoneKeyStore {
                     if !store.is_current(&lease) {
                         return;
                     }
+                    store.fetch_noted(&relay, vec![key.pubkey.clone()], handler.clone());
                     store.run_scope(&relay, &lease, GrantScope::Inbox, vec![key.pubkey], handler);
                 }
                 Ok(_) => {}
                 Err(e) => {
                     store.note_backlog(&lease, GrantBacklog::inbox_failed);
-                    web_sys::console::warn_1(&format!("[zone-key] inbox key: {e}").into());
+                    host::warn(&format!("[zone-key] inbox key: {e}"));
                 }
             }
+            replay.await;
         });
+    }
+
+    /// Ask for the grants of keys the last sign-out removed by id: it found
+    /// them that way, and they may lie deeper than the paging goes.
+    fn fetch_noted(&self, relay: &RelayConnection, targets: Vec<String>, handler: EventCallback) {
+        let ids: Vec<String> = self.noted.with_value(|s| s.iter().cloned().collect());
+        for ids in ids.chunks(super::sign_out::IDS_PER_REQUEST) {
+            let filter = Filter {
+                ids: Some(ids.to_vec()),
+                ..wrap_filter(targets.clone(), None)
+            };
+            let sub = relay.subscribe(vec![filter], handler.clone(), None);
+            self.grant_subs.update_value(|v| v.push(sub));
+        }
     }
 
     /// Fetch every stored wrap for one grant scope, paging past the relay's
@@ -1372,7 +1460,9 @@ impl ZoneKeyStore {
         let on_event = {
             let ctx = ctx.clone();
             Rc::new(move |ev: NostrEvent| {
-                let processed = store.processed.with_value(|s| s.contains(&ev.id));
+                // While the grants are looked at once more, none is done.
+                let processed = !store.reconfirm.get_value()
+                    && store.processed.with_value(|s| s.contains(&ev.id));
                 ctx.pager
                     .borrow_mut()
                     .observe(page, &ev.id, ev.created_at, processed);
@@ -1402,7 +1492,7 @@ impl ZoneKeyStore {
         let stored = self
             .backfill_done
             .with_value(|m| m.get(&ctx.marker).copied());
-        let warm = warm_marker(stored, grant_sweep_enabled());
+        let warm = warm_marker(stored, grant_sweep_enabled() || self.reconfirm.get_value());
         // `None`: a replayed or stale EOSE, not the current page's first.
         let Some(end) = ctx.pager.borrow_mut().eose(page, warm) else {
             return;
@@ -1443,13 +1533,10 @@ impl ZoneKeyStore {
                 self.try_write_markers(lease);
             }
             PagerAction::GiveUp => {
-                web_sys::console::warn_1(
-                    &format!(
-                        "[zone-key] {:?} grant paging stopped at page {page}",
-                        ctx.scope
-                    )
-                    .into(),
-                );
+                host::warn(&format!(
+                    "[zone-key] {:?} grant paging stopped at page {page}",
+                    ctx.scope
+                ));
                 self.note_backlog(lease, GrantBacklog::paging_gave_up);
             }
         }
@@ -1465,17 +1552,25 @@ impl ZoneKeyStore {
             return;
         }
         // Untracked: taking the due set changes nothing a page renders.
-        let (due, floor) = self
+        let (due, floor, unread) = self
             .grant_backlog
             .try_update_untracked(|b| match b {
-                Some((owner, backlog)) if owner == lease.owner() => {
-                    (backlog.take_due_markers(), backlog.marker_floor())
-                }
-                _ => (Vec::new(), None),
+                Some((owner, backlog)) if owner == lease.owner() => (
+                    backlog.take_due_markers(),
+                    backlog.marker_floor(),
+                    backlog.left_unread(),
+                ),
+                _ => (Vec::new(), None, false),
             })
             .unwrap_or_default();
         if due.is_empty() {
             return;
+        }
+        // Not a full look when the signer left a wrap unread. Wraps still held
+        // are asked about in `note_reconfirmed`.
+        if !unread {
+            self.reconfirmed
+                .update_value(|s| s.extend(due.iter().copied()));
         }
         let marker = Marker {
             done_at: now_secs(),
@@ -1502,6 +1597,68 @@ impl ZoneKeyStore {
                 }
             }
         });
+        self.note_reconfirmed(lease);
+    }
+
+    /// Record that every grant the relay holds for this identity was compared
+    /// with the rows without an owner, so the next sign-in need not: every
+    /// scope walked to its end, and no wrap still waiting to be opened.
+    fn note_reconfirmed(&self, lease: &Lease) {
+        let walked = self.reconfirmed.with_value(|s| {
+            s.contains(&GrantScope::Identity)
+                && (!recipient_keys_enabled() || s.contains(&GrantScope::Inbox))
+        });
+        let busy = self
+            .grant_backlog
+            .with_untracked(|b| b.as_ref().is_none_or(|(_, b)| !b.marker_writable()));
+        let waiting = busy || opening::keys_wait();
+        if !self.reconfirm.get_value() || !walked || waiting || !self.is_current(lease) {
+            return;
+        }
+        self.reconfirm.set_value(false);
+        let id = key_owner::ownerless_checked_id(lease.owner());
+        spawn_local(async move {
+            if let Ok(db) = ForumDb::open().await {
+                let _ = db.put_zone_kv(&id, &now_secs().to_string()).await;
+            }
+        });
+    }
+
+    // -- Key check --------------------------------------------------------
+
+    /// Whether some post seen names a key this identity does not hold, or the
+    /// relay refused a post for want of a zone's newer key. Reactive.
+    pub fn misses_a_key(&self) -> bool {
+        self.keys.with(|held| {
+            let behind = self.outdated.with(|m| {
+                m.iter()
+                    .any(|(z, e)| !held.values().any(|k| k.zone == *z && k.epoch > *e))
+            });
+            behind
+                || self.epochs_seen.with(|m| {
+                    !keyset::unheld_slots(
+                        m.iter()
+                            .flat_map(|((z, _), eps)| eps.keys().map(move |e| (z.as_str(), *e))),
+                        |z, e| held.values().any(|k| k.zone == z && k.epoch == e),
+                    )
+                    .is_empty()
+                })
+        })
+    }
+
+    /// The relay takes no more posts at `epoch` of `zone`: there is a newer key.
+    fn note_outdated(&self, zone: String, epoch: u32) {
+        let _ = self.outdated.try_update(|m| {
+            let e = m.entry(zone).or_insert(epoch);
+            *e = (*e).max(epoch);
+        });
+    }
+
+    /// Whether grants are opened by a signing extension.
+    fn signer_asks(&self) -> bool {
+        self.grant_signer
+            .try_with_value(|s| s.as_ref().is_some_and(|s| s.raw_key_bytes().is_none()))
+            .unwrap_or(false)
     }
 
     /// The callback for one grant subscription. `inbox` marks the inbox-key
@@ -1519,10 +1676,29 @@ impl ZoneKeyStore {
     ) -> EventCallback {
         let store = *self;
         let relay = relay.clone();
-        // Set by `start_grant_sync` before any handler is made.
-        let kind = self.wrap_queue.with_value(WrapQueue::signer);
         Rc::new(move |ev: NostrEvent| {
             if ev.kind != nostr_bbs_core::gift_wrap::KIND_GIFT_WRAP || !store.is_current(&lease) {
+                return;
+            }
+            let done = store.processed.with_value(|s| s.contains(&ev.id));
+            // Dealt with in an earlier sign-in, and looked at once more now.
+            let old = done && !store.seen_wraps.with_value(|s| s.contains(&ev.id));
+            let again = force || (old && store.reconfirm.get_value());
+            if !inbox && store.member_opens(&ev, &signer) {
+                let sweep =
+                    grant_sweep_enabled() && p_tags(&ev).any(|p| p == lease.owner().as_str());
+                // Our own copy of a message sent here holds no key.
+                if (!done || again || sweep) && !opening::sent_here(&ev.id) {
+                    store.take_opened(
+                        WrapJob {
+                            lease: lease.clone(),
+                            ev,
+                            signer: signer.clone(),
+                            relay: relay.clone(),
+                        },
+                        done,
+                    );
+                }
                 return;
             }
             // Once per sign-in, whichever subscription or page delivered it
@@ -1540,8 +1716,8 @@ impl ZoneKeyStore {
             // when addressed to the identity (an old grant is deleted once its
             // key is safe here) or to its inbox key (see above).
             let revisit =
-                force || (grant_sweep_enabled() && (inbox || p_tags(&ev).any(|p| p == me)));
-            if !revisit && store.processed.with_value(|s| s.contains(&ev.id)) {
+                again || (grant_sweep_enabled() && (inbox || p_tags(&ev).any(|p| p == me)));
+            if !revisit && done {
                 return;
             }
             super::public_inbox::sweep_wrap_started();
@@ -1552,10 +1728,54 @@ impl ZoneKeyStore {
                 lease: lease.clone(),
                 ev,
                 signer: signer.clone(),
-                kind,
                 relay: relay.clone(),
             });
         })
+    }
+
+    /// Whether opening `ev` is up to the member: it is addressed to an account
+    /// whose signer is an extension, not to its inbox key.
+    fn member_opens(&self, ev: &NostrEvent, signer: &Rc<dyn Signer>) -> bool {
+        if signer.raw_key_bytes().is_some() {
+            return false;
+        }
+        let inbox = self
+            .inbox_sk
+            .get_value()
+            .and_then(|sk| super::inbox_key::inbox_signer(&sk).ok());
+        let inbox = inbox.as_ref().map(|s| s.public_key());
+        super::inbox_key::opener_for(ev, inbox, signer.public_key()) != Some(Opener::Inbox)
+    }
+
+    /// Process a wrap an extension has to open, once it has: now, if it was
+    /// opened on this page before, or when the member has it opened. `done`
+    /// marks one dealt with before.
+    fn take_opened(&self, job: WrapJob, done: bool) {
+        if !self.is_current(&job.lease) {
+            return;
+        }
+        let (store, later) = (*self, job.clone());
+        let retry = move || store.take_opened(later.clone(), done);
+        let id = job.ev.id.clone();
+        let Some(signer) = opening::open_for_keys(&job.ev, &job.signer, done, retry) else {
+            if !done {
+                self.note_backlog(&job.lease, |b, _| b.wrap_held(&id, job.ev.created_at));
+            }
+            return;
+        };
+        let first = self
+            .seen_wraps
+            .try_update_value(|s| s.insert(id.clone()))
+            .unwrap_or(false);
+        if !first && !done {
+            return; // being processed already
+        }
+        super::public_inbox::sweep_wrap_started();
+        self.note_backlog(&job.lease, |b, _| {
+            b.wrap_opened(&id);
+            b.wrap_started();
+        });
+        self.enqueue_wrap(WrapJob { signer, ..job });
     }
 
     /// Queue a wrap for processing and start as many as the queue allows.
@@ -1601,21 +1821,13 @@ impl ZoneKeyStore {
             };
             let slot = Rc::new(Cell::new(Some(started.slot)));
             let store = *self;
-            // Not while a refusable signer has yet to succeed: its one slot is
-            // then waiting on a permission prompt (the admin check has its own
-            // bound), and releasing it would raise another prompt every minute
-            // for a person who has walked away.
-            let refusable_unproven =
-                started.successes_at_start == 0 && started.job.kind == SignerKind::CanRefuse;
-            if !refusable_unproven {
-                let slot = slot.clone();
-                crate::utils::set_timeout_once(
-                    move || store.release_slot(&slot),
-                    UNWRAP_SLOT_TIMEOUT_MS,
-                );
-            }
+            let timed = slot.clone();
+            crate::utils::set_timeout_once(
+                move || store.release_slot(&timed),
+                UNWRAP_SLOT_TIMEOUT_MS,
+            );
             spawn_local(async move {
-                store.run_wrap(started).await;
+                store.run_wrap(started.job).await;
                 store.release_slot(&slot);
             });
         }
@@ -1629,57 +1841,17 @@ impl ZoneKeyStore {
         }
     }
 
-    /// The refusable signer decrypted a wrap in the job holding `slot`: queue
-    /// the wraps it refused earlier once more (see [`super::wrap_queue`]).
-    /// Nothing for a sign-in that has since switched.
-    fn note_signer_success(&self, lease: &Lease, slot: Slot) {
-        if !self.is_current(lease) {
-            return;
-        }
-        let requeued = self
-            .wrap_queue
-            .try_update_value(|q| q.signer_succeeded(slot))
-            .unwrap_or(0);
-        for _ in 0..requeued {
-            self.note_backlog(lease, |b, _| b.wrap_started());
-        }
-        if requeued > 0 {
-            self.pump_wraps();
-        }
-    }
-
     /// Process one queued wrap and account for it.
-    async fn run_wrap(&self, started: Started<WrapJob>) {
-        let Started {
-            job,
-            slot,
-            attempt,
-            successes_at_start,
-        } = started;
+    async fn run_wrap(&self, job: WrapJob) {
         if !self.is_current(&job.lease) {
             return; // its sign-in is over; the backlog was reset
         }
-        let outcome = self.process_wrap(&job, attempt, slot).await;
+        let outcome = self.process_wrap(&job).await;
         let lease = job.lease.clone();
         let id = job.ev.id.clone();
         let created_at = job.ev.created_at;
         self.note_backlog(&lease, |b, now| b.wrap_done(now, &id, created_at, outcome));
         match outcome {
-            WrapOutcome::Refused => {
-                // Held for the signer's next success. Still seen, so a replay
-                // does not queue it twice; still counted by the sweep.
-                if self.is_current(&lease) {
-                    let requeued = self
-                        .wrap_queue
-                        .try_update_value(|q| q.park(job, successes_at_start))
-                        .unwrap_or(false);
-                    if requeued {
-                        self.note_backlog(&lease, |b, _| b.wrap_started());
-                        self.pump_wraps();
-                    }
-                }
-                return;
-            }
             WrapOutcome::Retry => {
                 // Left unmarked to be retried: let a reconnect's replay of the
                 // same wrap in this session try again.
@@ -1690,15 +1862,16 @@ impl ZoneKeyStore {
             WrapOutcome::Settled => {
                 // Settled wraps are in the processed set, which turns a
                 // re-delivery away, so `seen_wraps` need not keep them
-                // (with the sweep on, processed wraps are revisited, so it
-                // does).
-                if !grant_sweep_enabled() {
+                // (with the sweep on, or while grants are looked at once more,
+                // processed wraps are revisited, so it does).
+                if !grant_sweep_enabled() && !self.reconfirm.get_value() {
                     self.seen_wraps.update_value(|s| {
                         s.remove(&id);
                     });
                 }
             }
-            WrapOutcome::Unreadable | WrapOutcome::UnreadableBySigner => {}
+            // The last two are an asking signer's, which no job here has.
+            WrapOutcome::Unreadable | WrapOutcome::Refused | WrapOutcome::UnreadableBySigner => {}
         }
         // A switch reset the tracker: an earlier identity's wrap no longer
         // counts towards the new one's cleanup.
@@ -1706,9 +1879,11 @@ impl ZoneKeyStore {
             super::public_inbox::sweep_wrap_done(lease.owner().as_str());
         }
         self.try_write_markers(&lease);
+        self.note_reconfirmed(&lease);
     }
 
-    async fn process_wrap(&self, job: &WrapJob, attempt: Attempt, slot: Slot) -> WrapOutcome {
+    /// Open one wrap and act on what it holds.
+    async fn process_wrap(&self, job: &WrapJob) -> WrapOutcome {
         let (lease, wrap, signer, relay) = (&job.lease, &job.ev, &*job.signer, &job.relay);
         let me = lease.owner().as_str();
         let inbox = self
@@ -1717,19 +1892,16 @@ impl ZoneKeyStore {
             .filter(|_| self.is_current(lease))
             .and_then(|sk| super::inbox_key::inbox_signer(&sk).ok());
         let inbox_ref = inbox.as_ref().map(|s| s as &dyn Signer);
-        let identity_kind = job.kind;
+        // It asks no one, so a failure is final.
+        let (kind, attempt) = (SignerKind::Local, Attempt::First);
         let (sealer, rumor, opener) =
-            match open_for_sync(wrap, inbox_ref, signer, identity_kind, attempt).await {
+            match open_for_sync(wrap, inbox_ref, signer, kind, attempt).await {
                 Ok(v) => v,
                 // Left unmarked so a later session with a capable signer
                 // retries; the outcome says whether it holds this one.
                 Err(outcome) => return outcome,
             };
-        if opener == Opener::Identity && identity_kind == SignerKind::CanRefuse {
-            self.note_signer_success(lease, slot);
-        }
         let via_inbox = opener == Opener::Inbox;
-        let kind = signer_kind_for(wrap, inbox_ref, signer, identity_kind);
         match super::tickets::route(rumor.kind, super::tickets::zone_groups_enabled()) {
             super::tickets::Route::Grant => {}
             super::tickets::Route::Ignore => {
@@ -1753,7 +1925,7 @@ impl ZoneKeyStore {
                 Ok(key) => {
                     let id =
                         key_owner::inbox_granted_entry(&key, super::tickets::zone_groups_enabled());
-                    let outcome = self.insert_persisted(lease, key).await;
+                    let outcome = self.insert_persisted(lease, key, &wrap.id).await;
                     // A refused grant is settled, but the inbox copy did not
                     // replace anything: never let the sweep treat it as such.
                     if via_inbox && outcome == Persisted::Stored {
@@ -1767,7 +1939,7 @@ impl ZoneKeyStore {
                     )
                 }
                 Err(e) => {
-                    web_sys::console::warn_1(&format!("[zone-key] grant refused: {e}").into());
+                    host::warn(&format!("[zone-key] grant refused: {e}"));
                     (false, false, false, None)
                 }
             },
@@ -1838,37 +2010,85 @@ impl ZoneKeyStore {
             ensure_bindings_loaded, loaded_bindings, ticket_verdict, TicketVerdict,
         };
         if let Err(e) = ensure_bindings_loaded().await {
-            web_sys::console::warn_1(&format!("[zone-key] bindings: {e}").into());
+            host::warn(&format!("[zone-key] bindings: {e}"));
         }
         let opened = super::tickets::open_ticket(wrap, inbox, identity).await;
         let me = lease.owner().as_str();
         match ticket_verdict(opened, me, loaded_bindings().as_ref(), now_secs()) {
             TicketVerdict::Retry => WrapOutcome::Retry,
-            // Left unmarked for a later session's bindings; holds nothing now.
-            TicketVerdict::Unbound => WrapOutcome::Unreadable,
+            // Kept for a later session's bindings; holds nothing now.
+            TicketVerdict::Unbound { group, epoch } => {
+                let held = HeldTicket {
+                    group,
+                    epoch,
+                    wrap: wrap.clone(),
+                };
+                self.update_unbound(lease, |list| unbound_tickets::hold(list, held))
+                    .await;
+                WrapOutcome::Unreadable
+            }
             // The outer unwrap opened, but the ticket's own decrypt did not: a
             // NIP-07 refusal is held and retried, never a final refusal.
             TicketVerdict::SignerFailed(e) => unwrap_failure_outcome(&e, failure.0, failure.1),
             TicketVerdict::Refuse(why) => {
-                web_sys::console::warn_1(&format!("[zone-key] ticket refused: {why}").into());
+                host::warn(&format!("[zone-key] ticket refused: {why}"));
                 self.mark_processed(&wrap.id).await;
+                self.update_unbound(lease, |list| unbound_tickets::release(list, &wrap.id))
+                    .await;
                 WrapOutcome::Settled
             }
             TicketVerdict::Accept(key) => {
                 let key = *key;
                 let id =
                     key_owner::inbox_granted_entry(&key, super::tickets::zone_groups_enabled());
-                let outcome = self.insert_persisted(lease, key).await;
+                let outcome = self.insert_persisted(lease, key, &wrap.id).await;
                 if via_inbox && outcome == Persisted::Stored {
                     self.mark_inbox_granted(lease, &id).await;
                 }
                 if outcome.settled() {
                     self.mark_processed(&wrap.id).await;
+                    self.update_unbound(lease, |list| unbound_tickets::release(list, &wrap.id))
+                        .await;
                     WrapOutcome::Settled
                 } else {
                     WrapOutcome::Retry
                 }
             }
+        }
+    }
+
+    /// Change the lease's identity's held tickets. Best effort: when the
+    /// device cannot store one, the ticket is where it was before, on the
+    /// relay and unread.
+    async fn update_unbound(
+        &self,
+        lease: &Lease,
+        change: impl FnOnce(&mut Vec<HeldTicket>) -> bool,
+    ) {
+        let saved = match ForumDb::open().await {
+            Ok(db) => db
+                .update_unbound_tickets(lease.owner(), change)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !saved {
+            host::warn("[zone-key] held tickets not saved");
+        }
+    }
+
+    /// Hand the tickets kept from earlier sessions to `handler`, as if the
+    /// relay had just delivered them: this session's bindings may name their
+    /// signer. A warm sync does not page back that far on its own. Called once
+    /// per sign-in, after every key a wrap can be addressed to is known, and
+    /// never with `ZONE_GROUPS_ENABLED` off.
+    async fn replay_unbound(&self, lease: &Lease, handler: EventCallback) {
+        let stored = async {
+            let db = ForumDb::open().await.ok()?;
+            db.unbound_tickets(lease.owner()).await.ok()
+        };
+        for ticket in unbound_tickets::to_replay(stored).await {
+            handler(ticket.wrap);
         }
     }
 
@@ -1878,27 +2098,28 @@ impl ZoneKeyStore {
     /// reach IndexedDB. Memory, the conflict list and the screen change only
     /// while that identity is still signed in; a grant that finishes after a
     /// sign-out is still stored, under its own identity, for its next sign-in.
-    async fn insert_persisted(&self, lease: &Lease, key: ZoneKey) -> Persisted {
+    /// `grant_id` is the wrap it came in.
+    async fn insert_persisted(&self, lease: &Lease, key: ZoneKey, grant_id: &str) -> Persisted {
         let key = self.keep_pending(lease, key).await;
         let id = key.store_id();
         if self.is_current(lease) {
             if let Some(held) = self.keys.with_untracked(|m| m.get(&id).cloned()) {
                 if super::conflicts(&held, &key) {
-                    self.record_conflict(lease, &key);
+                    self.record_conflict(lease, &key, grant_id);
                     return Persisted::Refused;
                 }
             }
         }
-        let outcome = match ForumDb::open().await {
+        let key = match ForumDb::open().await {
             Ok(db) => match db
-                .put_zone_key_unless_conflicting(lease.owner(), &key)
+                .put_zone_key_unless_conflicting(lease.owner(), &key, Some(grant_id))
                 .await
             {
-                Ok(ZoneKeyPut::Stored) => Persisted::Stored,
+                Ok(ZoneKeyPut::Stored(key)) => key,
                 Ok(ZoneKeyPut::Conflict(held)) => {
                     // Final: the held key stands and this grant is settled (the
                     // wrap is marked processed), so it is not retried forever.
-                    self.record_conflict(lease, &key);
+                    self.record_conflict(lease, &key, grant_id);
                     if self.is_current(lease)
                         && self.keys.with_untracked(|m| m.get(&id) != Some(&held))
                     {
@@ -1907,7 +2128,7 @@ impl ZoneKeyStore {
                     return Persisted::Refused;
                 }
                 Err(_) => {
-                    web_sys::console::warn_1(&"[zone-key] persist failed (IndexedDB write)".into());
+                    host::warn("[zone-key] persist failed (IndexedDB write)");
                     return Persisted::Failed;
                 }
             },
@@ -1925,7 +2146,7 @@ impl ZoneKeyStore {
         // (the grant stays unsettled and is retried), so memory only diverges
         // from storage briefly, and storage is the side to believe.
         if !self.is_current(lease) {
-            return outcome;
+            return Persisted::Stored;
         }
         // Re-read after the awaits: an ack may have marked the key delivered
         // meanwhile, and an echo must neither undo that nor re-pend it; and a
@@ -1935,16 +2156,18 @@ impl ZoneKeyStore {
         let held_now = self.keys.with_untracked(|m| m.get(&id).cloned());
         if let Some(held) = &held_now {
             if super::conflicts(held, &key) {
-                self.record_conflict(lease, &key);
+                self.record_conflict(lease, &key, grant_id);
                 // Storage accepted this key, yet memory holds another (another
                 // tab's write): make memory match storage, never the reverse.
                 self.adopt_stored(lease, &id).await;
                 return Persisted::Refused;
             }
         }
-        key.pending_delivery = held_now
-            .as_ref()
-            .is_some_and(|k| k.pending_delivery && k.secret == key.secret);
+        // With nothing held, the key took over a row without an owner, or is
+        // new: storage has said which.
+        if let Some(held) = &held_now {
+            key.pending_delivery = held.pending_delivery && held.secret == key.secret;
+        }
         if wrote_pending && !key.pending_delivery {
             // Delivered during the awaits: the write above stored pending and
             // may have landed after mark_delivered's. Store the settled state.
@@ -1953,13 +2176,11 @@ impl ZoneKeyStore {
             spawn_local(async move {
                 if let Ok(db) = ForumDb::open().await {
                     if db
-                        .put_zone_key_unless_conflicting(&owner, &settled)
+                        .put_zone_key_unless_conflicting(&owner, &settled, None)
                         .await
                         .is_err()
                     {
-                        web_sys::console::warn_1(
-                            &"[zone-key] persist failed (IndexedDB write)".into(),
-                        );
+                        host::warn("[zone-key] persist failed (IndexedDB write)");
                     }
                 }
             });
@@ -1967,7 +2188,7 @@ impl ZoneKeyStore {
         if held_now.as_ref() != Some(&key) {
             self.remember(lease, id, key);
         }
-        outcome
+        Persisted::Stored
     }
 
     /// Save a key this device just created as the signed-in identity's row,
@@ -2034,7 +2255,8 @@ impl ZoneKeyStore {
     }
 
     /// Mark a wrap processed. Memory changes at once; the IndexedDB copy is
-    /// written at most once a second ([`PROCESSED_FLUSH_MS`]) and when a
+    /// written at most once a second ([`PROCESSED_FLUSH_MS`]; at once for an
+    /// extension, whose wraps come one at a time) and when a
     /// scope's backfill completes. Writing the whole set per wrap made a
     /// paged backfill quadratic (thousands of wraps, each rewriting every id
     /// before it), inside the time the page waits for keys. A flush lost to a
@@ -2044,6 +2266,16 @@ impl ZoneKeyStore {
         self.processed.update_value(|s| {
             s.insert(wrap_id.to_string());
         });
+        if self.noted.try_update_value(|s| s.remove(wrap_id)) == Some(true) {
+            if let (Some(lease), Ok(db)) = (self.current_lease(), ForumDb::open().await) {
+                let _ = db.looked_at_again(lease.owner(), wrap_id).await;
+            }
+        }
+        // An extension was asked for this one: a reload must not ask again.
+        if self.signer_asks() {
+            self.flush_processed().await;
+            return;
+        }
         if self.processed_flush_pending.try_get_value().unwrap_or(true) {
             return;
         }
@@ -2237,7 +2469,7 @@ async fn yield_to_event_loop() {
 /// [`RELAY_FILTER_LIMIT`](crate::stores::channels::RELAY_FILTER_LIMIT) rows
 /// (an explicit limit: the relay's default is 500), at or before `until`
 /// when paging.
-fn wrap_filter(p: Vec<String>, until: Option<u64>) -> Filter {
+pub(super) fn wrap_filter(p: Vec<String>, until: Option<u64>) -> Filter {
     Filter {
         kinds: Some(vec![nostr_bbs_core::gift_wrap::KIND_GIFT_WRAP]),
         p_tags: Some(p),
@@ -2262,7 +2494,7 @@ fn latest_in(m: &HashMap<String, ZoneKey>, zone: &str) -> Option<ZoneKey> {
 }
 
 /// Resolve after `ms` milliseconds.
-async fn sleep_ms(ms: i32) {
+pub(super) async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(win) = web_sys::window() {
             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
@@ -2273,22 +2505,11 @@ async fn sleep_ms(ms: i32) {
 
 /// `fut`'s output, or `None` if `ms` milliseconds pass first. The future is
 /// dropped on timeout; a fetch it started runs on and is ignored.
-async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
-    let mut fut = std::pin::pin!(fut);
-    let mut timer = std::pin::pin!(sleep_ms(ms));
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Some(v));
-        }
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
-    })
-    .await
+pub(crate) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
+    host::within(ms, fut).await
 }
 
-async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
+pub(super) async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
     let url = format!(
         "{}/api/check-whitelist?pubkey={}",
         crate::utils::relay_url::relay_api_base(),
@@ -2304,8 +2525,34 @@ async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
         return None;
     }
     let text = JsFuture::from(resp.text().ok()?).await.ok()?.as_string()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("isAdmin").and_then(|b| b.as_bool())
+    admin_answer(&text)
+}
+
+/// What the relay's answer says, or `None` if it says nothing usable.
+fn admin_answer(text: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v.get("isAdmin")?.as_bool()
+}
+
+#[cfg(test)]
+mod admin_answer_tests {
+    use super::admin_answer;
+
+    #[test]
+    fn only_a_plain_yes_or_no_is_an_answer() {
+        assert_eq!(admin_answer(r#"{"isAdmin":true}"#), Some(true));
+        assert_eq!(admin_answer(r#"{"isAdmin":false}"#), Some(false));
+        for bad in [
+            "",
+            "<html>",
+            "true",
+            "{}",
+            r#"{"isAdmin":"yes"}"#,
+            r#"{"isAdmin":1}"#,
+        ] {
+            assert_eq!(admin_answer(bad), None, "{bad}");
+        }
+    }
 }
 
 // -- Context -----------------------------------------------------------------
@@ -2449,7 +2696,7 @@ pub async fn prepare_outgoing(
     unsigned: nostr_bbs_core::UnsignedEvent,
 ) -> Result<nostr_bbs_core::UnsignedEvent, String> {
     let Some((zone_id, display, encrypted)) = channel_zone(channels, channel_id) else {
-        return Ok(unsigned);
+        return super::plain_outgoing(unsigned);
     };
     let latest = match keys {
         Some(s) => s.current_send_key(&zone_id).map_err(|e| e.to_string())?,
@@ -2457,7 +2704,7 @@ pub async fn prepare_outgoing(
     };
     let plan = super::write_plan(encrypted, &display, latest)?;
     if plan == super::WritePlan::Plain {
-        return Ok(unsigned);
+        return super::plain_outgoing(unsigned);
     }
     let signer = signer.ok_or("Sign in to post in an encrypted zone.")?;
     super::apply_write_plan(&plan, &*signer, unsigned).await
@@ -2481,6 +2728,41 @@ impl ZoneWriter {
         }
     }
 
+    /// After the relay refused `post` (`message` is its reason): what to tell
+    /// the member, or `None` when the refusal is not about the zone's key.
+    /// When the zone has a newer key (ADR-2040), the member's grants are asked
+    /// for again; with a signing extension the member is offered the check
+    /// that opens them (see [`super::key_check`]).
+    pub fn refused(&self, post: &NostrEvent, message: &str) -> Option<String> {
+        let asks = self.keys.is_some_and(|k| k.signer_asks());
+        if super::rotation::is_superseded_refusal(message) {
+            if let Some(keys) = self.keys {
+                if let Some((zone, epoch)) = super::zk_zone_epoch(&post.tags) {
+                    keys.note_outdated(zone, epoch);
+                }
+                let _ = keys.recheck_grants();
+            }
+        }
+        super::explain_relay_rejection(message, asks)
+    }
+
+    /// Publish `post` and wait until the relay has taken it. The error is what
+    /// to tell the member: [`refused`](Self::refused), or the relay's reason.
+    pub async fn publish(&self, relay: &RelayConnection, post: &NostrEvent) -> Result<(), String> {
+        let Err(why) = relay.publish_and_wait(post).await else {
+            return Ok(());
+        };
+        Err(match self.refused(post, &why) {
+            Some(words) => words,
+            None if why.contains("whitelist") => {
+                "Your account isn't active yet. Try refreshing the page.".to_string()
+            }
+            None if why.trim().is_empty() => "The relay refused it.".to_string(),
+            None if why == crate::relay::NO_ANSWER => why,
+            None => format!("The relay refused it: {why}"),
+        })
+    }
+
     /// [`prepare_outgoing`] for `channel_id`. Without a channel store the
     /// event passes through; the relay still refuses plaintext in an
     /// encrypted zone.
@@ -2496,6 +2778,128 @@ impl ZoneWriter {
             }
             None => Ok(unsigned),
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod sync_tests;
+
+#[cfg(test)]
+mod refused_tests {
+    use super::*;
+
+    const SUPERSEDED: &str = "blocked: zone key epoch superseded";
+
+    fn post(zone: &str, epoch: u32) -> NostrEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": "", "pubkey": "", "created_at": 1, "kind": 42, "content": "", "sig": "",
+            "tags": [["zk", zone, epoch.to_string()]],
+        }))
+        .unwrap()
+    }
+
+    fn key(zone: &str, epoch: u32) -> ZoneKey {
+        ZoneKey {
+            zone: zone.into(),
+            epoch,
+            secret: String::new(),
+            pubkey: String::new(),
+            granted_by: String::new(),
+            received_at: 1,
+            group: None,
+            pending_delivery: false,
+        }
+    }
+
+    #[test]
+    fn a_post_refused_for_a_newer_key_says_the_member_misses_it_until_it_is_held() {
+        leptos::prelude::Owner::new().with(|| {
+            let store = ZoneKeyStore::for_tests();
+            let writer = ZoneWriter {
+                keys: Some(store),
+                channels: None,
+            };
+            let misses = || untrack(|| store.misses_a_key());
+            store.hold_for_tests(key("z", 2));
+            assert_eq!(writer.refused(&post("z", 2), "rate limited"), None);
+            assert!(!misses());
+            assert!(writer.refused(&post("z", 2), SUPERSEDED).is_some());
+            assert!(misses());
+            // A late answer about an older key changes nothing.
+            writer.refused(&post("z", 1), SUPERSEDED);
+            store.hold_for_tests(key("y", 3));
+            assert!(misses(), "another zone's key");
+            store.hold_for_tests(key("z", 3));
+            assert!(!misses());
+        });
+    }
+
+    #[test]
+    fn a_form_hears_what_the_relay_said_before_it_clears() {
+        use crate::utils::host::virtual_time as clock;
+        leptos::prelude::Owner::new().with(|| {
+            let writer = ZoneWriter {
+                keys: Some(ZoneKeyStore::for_tests()),
+                channels: None,
+            };
+            let relay = RelayConnection::for_tests();
+            let heard: Rc<RefCell<Vec<Result<(), String>>>> = Rc::default();
+            let send = |id: &str| {
+                let (relay, heard, mut post) = (relay.clone(), heard.clone(), post("z", 2));
+                post.id = id.to_string();
+                spawn_local(async move {
+                    let said = writer.publish(&relay, &post).await;
+                    heard.borrow_mut().push(said);
+                });
+                clock::settle();
+            };
+            let answer = |id: &str, ok: bool, why: &str| {
+                relay.test_feed(&serde_json::json!(["OK", id, ok, why]));
+                clock::settle();
+            };
+            send("a");
+            assert!(heard.borrow().is_empty(), "nothing said before the answer");
+            answer("a", false, SUPERSEDED);
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert!(words.starts_with("Your message was not sent"), "{words}");
+            send("b");
+            answer("b", false, "rate limited");
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert_eq!(words, "The relay refused it: rate limited");
+            send("c");
+            answer("c", true, "");
+            assert_eq!(heard.borrow_mut().remove(0), Ok(()));
+            send("d");
+            clock::advance(crate::relay::ANSWER_WAIT_MS as u64);
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert_eq!(words, crate::relay::NO_ANSWER);
+        });
+    }
+
+    #[test]
+    fn the_words_fit_how_the_new_key_is_opened() {
+        use crate::counting_signer::Counting;
+        use nostr_bbs_core::{keys::generate_keypair, signer::PrfSigner};
+        leptos::prelude::Owner::new().with(|| {
+            let store = ZoneKeyStore::for_tests();
+            let writer = ZoneWriter {
+                keys: Some(store),
+                channels: None,
+            };
+            let signer = |held| {
+                store.grant_signer.set_value(Some(Rc::new(Counting {
+                    key: PrfSigner::new(generate_keypair().unwrap()),
+                    held,
+                    asked: Rc::default(),
+                })));
+            };
+            let words = || writer.refused(&post("z", 2), SUPERSEDED).unwrap();
+            signer(true);
+            assert!(words().contains("this page is now looking for"));
+            signer(false);
+            assert!(words().contains("Check my keys"));
+        });
     }
 }
 

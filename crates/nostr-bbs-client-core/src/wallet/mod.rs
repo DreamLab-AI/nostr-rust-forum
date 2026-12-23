@@ -162,6 +162,50 @@ impl Spender {
 /// taken to have been dropped, and its coins are released.
 const PENDING_TTL: u64 = 30 * 60;
 
+/// What became of one pending transaction, read against a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It may still land.
+    Waiting,
+    /// The chain shows it.
+    Mined,
+    /// A coin it spends was created in the snapshot and is spent there by
+    /// another transaction: a conflict, as when the same key spends from a
+    /// second wallet before this browser's mirror shows it. The producer
+    /// refuses it and never mines it, and a relay's `OK` does not say so.
+    /// Certain, unlike [`Fate::Expired`].
+    Refused,
+    /// Its coins are all still unspent after [`PENDING_TTL`]: taken to be
+    /// dropped, though a lagging mirror may yet show it mined.
+    Expired,
+}
+
+/// Read pending transaction `p` against `snap` at `now`. A coin the
+/// snapshot does not know yet (an older mirror) proves nothing.
+fn fate(p: &Pending, snap: &chain::Snapshot, now: u64) -> Fate {
+    if snap.contains(&p.txid) {
+        return Fate::Mined;
+    }
+    let coins: Vec<OutPoint> = p
+        .spent
+        .iter()
+        .filter_map(|s| s.parse::<OutPoint>().ok())
+        .collect();
+    if coins
+        .iter()
+        .any(|op| snap.contains(&op.txid.to_string()) && !snap.unspent(op))
+    {
+        return Fate::Refused;
+    }
+    if coins.iter().all(|op| snap.unspent(op)) && now.saturating_sub(p.at) > PENDING_TTL {
+        return Fate::Expired;
+    }
+    Fate::Waiting
+}
+
+/// How many refused transfers a wallet remembers for this page's life.
+const REFUSED_KEPT: usize = 32;
+
 /// One chain's wallet: its reactive state, created once per offered chain
 /// at the app root.
 #[derive(Clone, Copy)]
@@ -182,6 +226,8 @@ pub struct WalletStore {
     session_key: StoredValue<Option<SendWrapper<zeroize::Zeroizing<[u8; 32]>>>>,
     pending_owner: StoredValue<String>,
     refresh_armed: StoredValue<bool>,
+    /// Transfers the wallet dropped as [`Fate::Refused`], newest last.
+    refused: StoredValue<Vec<String>>,
 }
 
 /// Every chain's wallet, and which one the member is looking at.
@@ -328,6 +374,7 @@ impl WalletStore {
             session_key: StoredValue::new(None),
             pending_owner: StoredValue::new(String::new()),
             refresh_armed: StoredValue::new(false),
+            refused: StoredValue::new(Vec::new()),
         }
     }
 
@@ -433,19 +480,24 @@ impl WalletStore {
             return;
         };
         let now = now_secs();
+        let mut refused = Vec::new();
         self.pending.update(|list| {
-            list.retain(|p| {
-                if snap.contains(&p.txid) {
-                    return false;
+            list.retain(|p| match fate(p, &snap, now) {
+                Fate::Waiting => true,
+                Fate::Refused => {
+                    refused.push(p.txid.clone());
+                    false
                 }
-                let still_unspent = p
-                    .spent
-                    .iter()
-                    .filter_map(|s| s.parse::<OutPoint>().ok())
-                    .all(|op| snap.unspent(&op));
-                !(still_unspent && now.saturating_sub(p.at) > PENDING_TTL)
-            });
+                Fate::Mined | Fate::Expired => false,
+            })
         });
+        if !refused.is_empty() {
+            self.refused.update_value(|r| {
+                r.extend(refused);
+                let over = r.len().saturating_sub(REFUSED_KEPT);
+                r.drain(..over);
+            });
+        }
         self.save_pending();
     }
 
@@ -515,6 +567,14 @@ impl WalletStore {
         Some((free, incoming_units(all, free, sent)))
     }
 
+    /// Whether `txid` is a transfer of ours the chain refused: one of its
+    /// coins was spent by another transaction, so it can never land and
+    /// paid nothing. A transfer merely dropped after thirty minutes is not
+    /// one, since a lagging mirror may yet show it mined.
+    pub fn was_refused(&self, txid: &str) -> bool {
+        self.refused.with_value(|r| r.iter().any(|t| t == txid))
+    }
+
     /// The transfer that already pays hand `root` from `script`: one waiting
     /// in this browser's pending list, or one the chain shows.
     pub fn paid_hand(&self, script: &bitcoin::Script, root: &str) -> Option<String> {
@@ -532,6 +592,62 @@ impl WalletStore {
             .iter()
             .find(|t| t.hand_root.as_deref() == Some(root) && t.ins.iter().any(|l| l.script == me))
             .map(|t| t.txid.clone())
+    }
+
+    /// What this member has already sent group hand `root` to `to_script`:
+    /// the units, counting this browser's pending transfers and the chain's
+    /// transfers from `script` tagged `from:<me>` (the tag the house's ledger
+    /// clears a group debt by, forum ADR-2042), and the latest such
+    /// transfer's id. A short payment counts for what it carried, so only the
+    /// rest is sent again.
+    pub fn hand_paid_to(
+        &self,
+        script: &bitcoin::Script,
+        me: &str,
+        root: &str,
+        to_script: &str,
+    ) -> (u64, Option<String>) {
+        let pending = self.pending.get_untracked();
+        let mine_pending: Vec<&Pending> = pending
+            .iter()
+            .filter(|p| {
+                p.hand_root.as_deref() == Some(root) && p.to.eq_ignore_ascii_case(to_script)
+            })
+            .collect();
+        let my_script = script.to_hex_string();
+        let snap = self.snapshot_untracked();
+        let on_chain: Vec<(String, u64)> = snap
+            .iter()
+            .flat_map(|s| s.txs.iter())
+            .filter(|t| {
+                t.broken.is_none()
+                    && t.hand_root.as_deref() == Some(root)
+                    && t.hand_from.as_deref() == Some(me)
+                    && t.ins.iter().any(|l| l.script == my_script)
+            })
+            .map(|t| {
+                let n = t
+                    .outs
+                    .iter()
+                    .filter(|l| l.script.eq_ignore_ascii_case(to_script))
+                    .map(|l| l.asset)
+                    .sum();
+                (t.txid.clone(), n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        // a pending transfer the chain now shows is counted once
+        let total = on_chain.iter().map(|(_, n)| n).sum::<u64>()
+            + mine_pending
+                .iter()
+                .filter(|p| !on_chain.iter().any(|(t, _)| *t == p.txid))
+                .map(|p| p.asset)
+                .sum::<u64>();
+        let last = mine_pending
+            .last()
+            .map(|p| p.txid.clone())
+            .or_else(|| on_chain.last().map(|(t, _)| t.clone()));
+        (total, last)
     }
 
     /// The asset tipped on a post on this chain, the mirror's count plus this
@@ -718,6 +834,33 @@ impl WalletStore {
         root: &str,
     ) -> Result<String, String> {
         let memos = vec![nostr_bbs_poker::rules::hand_memo(root)];
+        self.send_asset_with(
+            auth,
+            to,
+            amount,
+            memos,
+            PendingKind::Hand,
+            None,
+            Some(root.to_string()),
+        )
+        .await
+    }
+
+    /// Pay one transfer a group hand owes (forum ADR-2041): the asset to
+    /// one winner with `hand:<root>` and `from:<payer>` beside the tally, so
+    /// the chain says which hand it paid and whose debt it clears.
+    pub async fn send_asset_for_group_hand(
+        &self,
+        auth: &AuthStore,
+        to: ScriptBuf,
+        amount: u64,
+        root: &str,
+        payer: &str,
+    ) -> Result<String, String> {
+        let memos = vec![
+            nostr_bbs_poker::rules::hand_memo(root),
+            nostr_bbs_poker::group::from_memo(payer),
+        ];
         self.send_asset_with(
             auth,
             to,
@@ -955,6 +1098,52 @@ mod tests {
         );
         assert_eq!(legacy_pending_key(chain::TXBT4_CHAIN_ID, &me), None);
         assert_ne!(legacy_pending_key(chain::CHAIN_ID, &me), Some(a));
+    }
+
+    /// A transfer whose coin another mined transaction spent can never
+    /// land and stops counting as paid; an unknown coin and a fresh one keep
+    /// it pending, and the chain showing it ends it.
+    #[test]
+    fn a_pending_transfer_whose_coin_was_spent_elsewhere_is_dropped() {
+        let snap = chain::replay(
+            &chain::DREAMLAB,
+            None,
+            include_bytes!("testdata/blocks.dat"),
+            None,
+        )
+        .unwrap();
+        // a coin the chain created and has since spent
+        let spent = snap
+            .txs
+            .iter()
+            .flat_map(|t| {
+                (0..t.outs.len() as u32).map(move |v| OutPoint::new(t.txid.parse().unwrap(), v))
+            })
+            .find(|op| !snap.unspent(op))
+            .expect("the test chain spends some coin");
+        let unspent = *snap.state.utxo().keys().next().unwrap();
+        let unknown = OutPoint::new("11".repeat(32).parse::<Txid>().unwrap(), 0);
+        let now = 1_000_000;
+        let p = |coin: OutPoint, txid: &str, at: u64| Pending {
+            txid: txid.into(),
+            kind: PendingKind::Asset,
+            to: "5120".into(),
+            asset: 2,
+            sats: 0,
+            fee: 507,
+            spent: vec![coin.to_string()],
+            tip_event: None,
+            hand_root: Some("ab".repeat(32)),
+            at,
+        };
+        let mine = "22".repeat(32);
+        assert_eq!(fate(&p(spent, &mine, now), &snap, now), Fate::Refused);
+        assert_eq!(fate(&p(unspent, &mine, now), &snap, now), Fate::Waiting);
+        assert_eq!(fate(&p(unknown, &mine, now), &snap, now), Fate::Waiting);
+        let old = now - PENDING_TTL - 1;
+        assert_eq!(fate(&p(unspent, &mine, old), &snap, now), Fate::Expired);
+        let shown = snap.txs.last().unwrap().txid.clone();
+        assert_eq!(fate(&p(unspent, &shown, now), &snap, now), Fate::Mined);
     }
 
     /// A pending list saved before ADR-2021 still reads.

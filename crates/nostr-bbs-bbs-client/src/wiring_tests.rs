@@ -1,0 +1,213 @@
+//! Checks on view wiring that no unit test can reach: the views cannot be
+//! rendered natively (no DOM), so these read the source, whitespace aside, and
+//! fail when a view stops using the tested rule behind it.
+
+/// `src` above its tests, comment lines dropped, whitespace collapsed.
+fn code(src: &str) -> String {
+    let end = src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len());
+    src[..end]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The part of `src` between the first `from` and the next `to`.
+fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+    let rest = src
+        .split_once(from)
+        .unwrap_or_else(|| panic!("no {from}"))
+        .1;
+    rest.split_once(to).unwrap_or_else(|| panic!("no {to}")).0
+}
+
+#[test]
+fn every_screen_has_the_sign_in_notice_above_its_content() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("<TuiShell> <SignInNotice /> {move || match screen.get()"));
+}
+
+#[test]
+fn a_member_signed_out_at_load_is_told_why_and_where_to_sign_in() {
+    let view = code(include_str!("components.rs"));
+    let view = view.split_once("fn SignInNotice()").unwrap().1;
+    let view = between(
+        view,
+        "<Show when=move || signed_out.with(Option::is_some)>",
+        "</Show>",
+    );
+    assert!(view.contains("{move || signed_out.get()}"));
+    assert!(view.contains("href=\"#/settings\""));
+}
+
+#[test]
+fn the_notice_shows_its_line_and_its_button_asks_again() {
+    let view = code(include_str!("components.rs"));
+    let view = between(&view, "fn SignInNotice()", "</Show>");
+    assert!(view.contains("<div node_ref=sign_in.root tabindex=\"-1\""));
+    assert!(view.contains("<Show when=move || sign_in.shown.with(Option::is_some)>"));
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| sign_in.ask_again()"));
+    assert!(button.contains("on:focus=move |_| sign_in.focus_taken()"));
+    assert!(!button.contains(" disabled="), "it would drop the focus");
+}
+
+#[test]
+fn try_again_on_a_board_asks_the_relay_and_starts_the_wait_again() {
+    let board = code(include_str!("views/thread.rs"));
+    let retry = between(&board, "let try_again = move || {", "};");
+    assert!(retry.contains("relay_retry.with_value(RelayConnection::retry_page);"));
+    assert!(retry.contains("attempt.update(|n| *n += 1);"));
+    assert!(board.contains("on:click=move |_| try_again()"));
+    assert!(board.contains("let Some(card) = card.try_get() else"));
+}
+
+#[test]
+fn the_palette_asks_for_the_index_and_offers_to_try_again() {
+    let search = code(include_str!("views/search.rs"));
+    assert!(search.contains("if self.takes_up_loading() { load_index("));
+    // A click handler has no owner: what it needs is looked up beforehand.
+    let retry = between(&search, "let retry = move |_| {", "};");
+    assert!(retry.contains("load_index(zone_store, auth);"));
+    let load = between(&search, "fn load_index(", "impl SealedRun");
+    assert!(!load.contains("use_auth") && !load.contains("use_zone_key_store"));
+    assert!(search.contains("state.can_retry().then(|| view! { <button"));
+    assert!(search.contains("on:click=retry"));
+}
+
+#[test]
+fn the_key_check_is_offered_with_a_button_that_starts_it() {
+    let view = code(include_str!("components.rs"));
+    let view = view.split_once("fn SignInNotice()").unwrap().1;
+    let view = between(
+        view,
+        "<Show when=move || keys.shown.with(Option::is_some)>",
+        "</Show>",
+    );
+    assert!(view.contains("{move || keys.shown.get().map(|s| s.text)}"));
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| keys.check()"));
+    assert!(button.contains("keys.shown.get().map(|s| s.button)"));
+    assert!(!button.contains(" disabled="), "it would drop the focus");
+}
+
+#[test]
+fn signing_out_settles_the_stored_keys_first() {
+    assert!(code(include_str!("app.rs")).contains("<SignOutDialog />"));
+    let page = code(include_str!("views/system.rs"));
+    assert!(page.contains("sign_out.request("));
+    assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    let view = code(include_str!("components.rs"));
+    let dialog = view.split_once("fn SignOutDialog()").unwrap().1;
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+    assert!(dialog.contains("sign_out.choose(Choice::Stay)"));
+    assert!(dialog.contains("show_what_stayed();"));
+}
+
+#[test]
+fn held_messages_are_offered_with_a_button_and_a_switch() {
+    let view = code(include_str!("components.rs"));
+    let view = view.split_once("fn OpenMessages(").unwrap().1;
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| mail.open()"));
+    assert!(button.contains("button.get().map(|b| b.label)"));
+    let switch = between(view, "<label", "</label>");
+    assert!(switch.contains("prop:checked=move || mail.shown.get().is_some_and(|s| s.auto)"));
+    assert!(switch.contains("on:change=move |ev| mail.set_auto(event_target_checked(&ev))"));
+    assert!(switch.contains("AUTO_LABEL"));
+    let pages = code(include_str!("views/dm.rs"));
+    assert_eq!(pages.matches("<OpenMessages />").count(), 2);
+}
+
+#[test]
+fn an_extension_is_not_asked_at_start_for_messages_already_announced() {
+    let app = code(include_str!("app.rs"));
+    let start = app
+        .split_once("if signer.raw_key_bytes().is_some() {")
+        .unwrap()
+        .1;
+    let (key, extension) = start.split_once("} else {").unwrap();
+    assert!(key.contains("dm.subscribe_incoming(&r, signer, &me);"));
+    assert!(between(extension, "", "}").contains("start_incoming_watcher(&r, signer, &me);"));
+}
+
+#[test]
+fn a_closed_post_offers_the_way_to_its_key_in_place() {
+    let thread = code(include_str!("views/thread.rs"));
+    let locked = between(&thread, "PageCard::Locked { id }) =>", ".into_any()");
+    assert!(locked.contains("<KeyOffer />"));
+    assert!(thread.contains("{closed.then(|| view! { <KeyOffer /> })}"));
+    let view = code(include_str!("components.rs"));
+    let offer = view.split_once("fn KeyOffer()").unwrap().1;
+    assert!(offer.contains("on:click=move |_| keys.check()"));
+}
+
+#[test]
+fn a_live_table_shows_the_button_its_messages_wait_for() {
+    let table = code(include_str!("views/games.rs"));
+    assert!(table.contains("OpenMessages note="));
+}
+
+/// What was typed goes only once the relay has taken it: every line that
+/// clears a form comes after the relay's yes.
+#[test]
+fn a_refused_post_edit_or_event_keeps_its_text() {
+    let thread = code(include_str!("views/thread.rs"));
+    let edit = between(&thread, "let save_edit = {", "let delete_post = {");
+    let (before, after) = edit
+        .split_once("match writer.publish(&relay, &signed).await { Ok(()) => {")
+        .expect("waits for the relay");
+    assert!(!before.contains("editing") && !before.contains("published"));
+    let yes = after.split_once("Err(why) =>").unwrap().0;
+    assert!(yes.contains("editing.try_set(false)") && yes.contains("\"Edit published\""));
+    let post = between(&thread, "let submit = {", "let on_pick_file = {");
+    let (before, after) = post
+        .split_once("match writer.publish(&relay, &signed).await { Ok(()) => {")
+        .expect("waits for the relay");
+    assert!(!before.contains("text.set(") && !before.contains("text.try_set("));
+    let (yes, no) = after.split_once("Err(why) =>").unwrap();
+    assert!(yes.contains("text.try_set(String::new())"));
+    assert!(!no.contains("text.") && no.contains("toasts.show(why, ToastVariant::Error)"));
+    let events = code(include_str!("views/events.rs"));
+    let event = between(&events, "let create_event = {", "view! {");
+    let (before, after) = event
+        .split_once("match relay.publish_and_wait(&signed).await { Ok(()) => {")
+        .expect("waits for the relay");
+    assert!(!before.contains("new_title.set(") && !before.contains("new_title.try_set("));
+    let yes = after.split_once("Err(why) =>").unwrap().0;
+    assert!(yes.contains("new_title.try_set(String::new())"));
+}
+
+/// The relay may answer when the page has gone: running one of its callbacks
+/// then panics. And a second press must not send the same thing twice.
+#[test]
+fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
+    let thread = code(include_str!("views/thread.rs"));
+    let events = code(include_str!("views/events.rs"));
+    let edit = between(&thread, "let save_edit = {", "let delete_post = {");
+    let post = between(&thread, "let submit = {", "let on_pick_file = {");
+    let event = between(&events, "let create_event = {", "view! {");
+    for (form, busy) in [
+        (&edit, "saving"),
+        (&post, "sending"),
+        (&event, "publishing"),
+    ] {
+        let refused = format!("|| {busy}.get_untracked() {{ return; }}");
+        assert!(form.contains(&refused), "{busy}");
+        assert_eq!(form.matches(&format!("{busy}.set(true);")).count(), 1);
+        let after = form
+            .split_once("wasm_bindgen_futures::spawn_local(")
+            .unwrap()
+            .1;
+        assert!(after.contains(&format!("let _ = {busy}.try_set(false); }});")));
+        assert!(!after.contains(".set("), "a signal of the page: {busy}");
+    }
+    assert!(post.contains(
+        "if !sending.is_disposed() { on_sent.run(()); } \
+         else if load_draft(Some(&me), &cid).trim() == sent { save_draft(Some(&me), &cid, \"\"); }"
+    ));
+    assert_eq!(post.matches(".run(").count(), 1);
+    assert!(events.contains("prop:disabled=move || publishing.try_get().unwrap_or(false)"));
+    assert!(thread.contains("prop:disabled=move || saving.try_get().unwrap_or(false)"));
+}

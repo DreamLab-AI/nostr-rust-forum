@@ -26,7 +26,9 @@ pub(crate) const REASON_INELIGIBLE: &str = "blocked: gift-wrap recipient key not
 /// Refusal when the feature is off: the historical string, unchanged.
 pub(crate) const REASON_NOT_WHITELISTED: &str = "blocked: gift-wrap recipient not whitelisted";
 
-/// The `recipient_keys` table. Held identical to
+/// The `recipient_keys` table as migration 0012 creates it, without `proof`, which
+/// [`RECIPIENT_KEYS_ADD_PROOF_SQL`] (migration 0013) adds; `ensure_schema` runs both, in
+/// that order, as the two files run. Held identical to
 /// `migrations/0012_recipient_keys.sql` by a test.
 pub(crate) const RECIPIENT_KEYS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS recipient_keys (\
     key          TEXT PRIMARY KEY, \
@@ -34,8 +36,7 @@ pub(crate) const RECIPIENT_KEYS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS r
     zone         TEXT, \
     role         TEXT NOT NULL CHECK(role IN ('inbox','epoch')), \
     created_at   INTEGER NOT NULL, \
-    revoked      INTEGER NOT NULL DEFAULT 0,\
-    proof        TEXT\
+    revoked      INTEGER NOT NULL DEFAULT 0\
 )";
 
 /// Owner lookup index, created alongside the table.
@@ -112,6 +113,70 @@ pub(crate) fn verdict(route: &Route, member: bool) -> Result<(), &'static str> {
         Route::RecipientMustBeMember if member => Ok(()),
         Route::RecipientMustBeMember => Err(REASON_NOT_REGISTERED),
     }
+}
+
+/// The switches the recipient gate reads, resolved once per event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GateFlags {
+    /// `RECIPIENT_KEYS_ENABLED` (ADR-2027).
+    pub recipient_keys: bool,
+    /// `ZONE_GROUPS_ENABLED` (ADR-2028).
+    pub zone_groups: bool,
+}
+
+/// The lookups [`admit_recipient`] may make. `NostrRelayDO` answers them from
+/// D1 through its memos; the adoption tests answer them from SQLite with the
+/// same statements.
+#[async_trait::async_trait(?Send)]
+pub(crate) trait RecipientIo {
+    /// Whether `key` is an unrevoked epoch key of some zone.
+    async fn is_epoch_key(&self, key: &str) -> bool;
+    /// The inbox registration of `key`, a revoked one included.
+    async fn registration(&self, key: &str) -> Option<KeyRow>;
+    /// Whether `pubkey` is on the whitelist.
+    async fn is_member(&self, pubkey: &str) -> bool;
+}
+
+/// The gift-wrap recipient gate, for the wrap's first `p` value (`None` when it
+/// has none).
+///
+/// With both flags off this is the original rule and makes only the original
+/// lookup: a declared ingress recipient, else a whitelisted one, else the
+/// historical refusal. The flag-gated tables are never read.
+pub(crate) async fn admit_recipient<I: RecipientIo + ?Sized>(
+    io: &I,
+    flags: GateFlags,
+    recipient: Option<&str>,
+    is_ingress: bool,
+) -> Result<(), &'static str> {
+    let Some(pk) = recipient else {
+        return Err(REASON_NOT_WHITELISTED);
+    };
+    // ADR-2028 decision 8: a registered, unrevoked epoch key is a zone's
+    // recipient. There is no owner to check, so no whitelist read; ingress
+    // and the inbox route behave as before for every other key.
+    if !is_ingress && flags.zone_groups && io.is_epoch_key(pk).await {
+        return Ok(());
+    }
+    if !flags.recipient_keys {
+        return if is_ingress || io.is_member(pk).await {
+            Ok(())
+        } else {
+            Err(REASON_NOT_WHITELISTED)
+        };
+    }
+    let row = if is_ingress {
+        None
+    } else {
+        io.registration(pk).await
+    };
+    let route = route(is_ingress, row.as_ref());
+    let member = match &route {
+        Route::OwnerMustBeMember(owner) => io.is_member(owner).await,
+        Route::RecipientMustBeMember => io.is_member(pk).await,
+        _ => false,
+    };
+    verdict(&route, member)
 }
 
 /// Set A: the authed pubkey plus its registered inbox keys, lowercase, unique.

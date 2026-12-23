@@ -11,8 +11,9 @@
 //! Quota state is persisted in the `quota_usage` table (created by
 //! `payments::ensure_payment_schema`).
 
-use nostr_bbs_core::d1_helpers::{js_i64, js_str};
 use worker::*;
+
+use crate::sql::{secs, Sql, Statement};
 
 /// Built-in per-pod quota when `POD_QUOTA_MB` is unset or invalid: 50 MiB.
 const DEFAULT_QUOTA: u64 = 50 * 1024 * 1024;
@@ -100,51 +101,50 @@ impl Default for QuotaInfo {
 // D1 atomic quota operations
 // ---------------------------------------------------------------------------
 
+/// Run a statement, naming it in the error.
+async fn run(db: &impl Sql, what: &str, statement: Statement) -> Result<crate::sql::Changed> {
+    db.run(statement)
+        .await
+        .map_err(|e| Error::RustError(format!("d1 run {what}: {e:?}")))
+}
+
 /// Atomically update quota usage in D1.
 ///
 /// Uses a single UPDATE with arithmetic in SQL, or INSERT for new rows.
 /// Positive delta = write (add bytes), negative delta = delete (subtract bytes).
 /// Usage is clamped to zero on negative overflow.
-pub async fn update_usage_d1(
-    db: &D1Database,
-    pubkey: &str,
-    delta: i64,
-    default: u64,
-) -> Result<()> {
-    let now = (js_sys::Date::now() / 1000.0) as i64;
+pub async fn update_usage_d1(db: &impl Sql, pubkey: &str, delta: i64, default: u64) -> Result<()> {
+    let now = secs(db.now_ms()) as i64;
 
     if delta >= 0 {
         // Upsert: create row with usage = delta, or add delta to existing
-        db.prepare(
-            "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at) \
+        run(
+            db,
+            "usage+",
+            (
+                "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at) \
              VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(pubkey) DO UPDATE SET \
                used_bytes = used_bytes + ?3, \
                updated_at = ?4",
+                vec![pubkey.into(), default.into(), delta.into(), now.into()],
+            ),
         )
-        .bind(&[
-            js_str(pubkey),
-            js_i64(default as i64),
-            js_i64(delta),
-            js_i64(now),
-        ])
-        .map_err(|e| Error::RustError(format!("d1 bind usage+: {e:?}")))?
-        .run()
-        .await
-        .map_err(|e| Error::RustError(format!("d1 run usage+: {e:?}")))?;
+        .await?;
     } else {
         // Subtract: clamp to zero using MAX(0, used_bytes + delta)
         let abs_delta = delta.unsigned_abs() as i64;
-        db.prepare(
-            "UPDATE quota_usage \
+        run(
+            db,
+            "usage-",
+            (
+                "UPDATE quota_usage \
              SET used_bytes = MAX(0, used_bytes - ?2), updated_at = ?3 \
              WHERE pubkey = ?1",
+                vec![pubkey.into(), abs_delta.into(), now.into()],
+            ),
         )
-        .bind(&[js_str(pubkey), js_i64(abs_delta), js_i64(now)])
-        .map_err(|e| Error::RustError(format!("d1 bind usage-: {e:?}")))?
-        .run()
-        .await
-        .map_err(|e| Error::RustError(format!("d1 run usage-: {e:?}")))?;
+        .await?;
     }
     Ok(())
 }
@@ -158,7 +158,7 @@ pub async fn update_usage_d1(
 /// The WHERE clause `(used_bytes + ?2) <= limit_bytes` makes this atomic —
 /// concurrent writers cannot all pass the check before any records usage.
 pub async fn check_and_reserve_d1(
-    db: &D1Database,
+    db: &impl Sql,
     pubkey: &str,
     bytes: u64,
     default: u64,
@@ -168,46 +168,39 @@ pub async fn check_and_reserve_d1(
 
 /// Atomically reserve bytes against an explicitly bounded quota account.
 pub async fn check_and_reserve_with_limit_d1(
-    db: &D1Database,
+    db: &impl Sql,
     pubkey: &str,
     bytes: u64,
     limit: u64,
 ) -> Result<()> {
-    let now = (js_sys::Date::now() / 1000.0) as i64;
+    let now = secs(db.now_ms()) as i64;
 
     // First ensure the row exists (idempotent upsert with zero delta)
-    db.prepare(
-        "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at) \
+    run(
+        db,
+        "quota init",
+        (
+            "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at) \
          VALUES (?1, ?2, 0, ?3) \
          ON CONFLICT(pubkey) DO NOTHING",
+            vec![pubkey.into(), limit.into(), now.into()],
+        ),
     )
-    .bind(&[js_str(pubkey), js_i64(limit as i64), js_i64(now)])
-    .map_err(|e| Error::RustError(format!("d1 bind quota init: {e:?}")))?
-    .run()
-    .await
-    .map_err(|e| Error::RustError(format!("d1 run quota init: {e:?}")))?;
+    .await?;
 
     // Atomic check-and-reserve: only updates if the new total fits the
     // effective limit (an admin-set limit, else max(stored, current default)).
-    let result = db
-        .prepare(RESERVE_SQL)
-        .bind(&[
-            js_str(pubkey),
-            js_i64(bytes as i64),
-            js_i64(now),
-            js_i64(limit as i64),
-        ])
-        .map_err(|e| Error::RustError(format!("d1 bind reserve: {e:?}")))?
-        .run()
-        .await
-        .map_err(|e| Error::RustError(format!("d1 run reserve: {e:?}")))?;
+    let result = run(
+        db,
+        "reserve",
+        (
+            RESERVE_SQL,
+            vec![pubkey.into(), bytes.into(), now.into(), limit.into()],
+        ),
+    )
+    .await?;
 
-    let rows_written = result
-        .meta()
-        .ok()
-        .flatten()
-        .and_then(|m| m.rows_written)
-        .unwrap_or(0);
+    let rows_written = result.rows_written.unwrap_or(0);
 
     if rows_written == 0 {
         // Read actual values for the error message
@@ -223,21 +216,20 @@ pub async fn check_and_reserve_with_limit_d1(
 /// Read quota info from D1.
 /// Read quota info from D1, reporting the EFFECTIVE limit (see
 /// [`effective_limit`]) given the account's current `default`.
-pub async fn get_quota_d1(db: &D1Database, pubkey: &str, default: u64) -> QuotaInfo {
+pub async fn get_quota_d1(db: &impl Sql, pubkey: &str, default: u64) -> QuotaInfo {
     let fallback = QuotaInfo {
         limit: default,
         used: 0,
     };
-    let stmt = match db
-        .prepare(
-            "SELECT limit_bytes, used_bytes, limit_explicit FROM quota_usage WHERE pubkey = ?1",
-        )
-        .bind(&[js_str(pubkey)])
+    let read: Statement = (
+        "SELECT limit_bytes, used_bytes, limit_explicit FROM quota_usage WHERE pubkey = ?1",
+        vec![pubkey.into()],
+    );
+    match db
+        .rows::<serde_json::Value>(read)
+        .await
+        .map(|r| r.into_iter().next())
     {
-        Ok(s) => s,
-        Err(_) => return fallback,
-    };
-    match stmt.first::<serde_json::Value>(None).await {
         Ok(Some(row)) => {
             let stored = row
                 .get("limit_bytes")
@@ -287,31 +279,24 @@ pub fn classify_reserve_error(message: &str) -> ReserveFailure {
 /// for one pod's owner account (`POST /.quota`, admin NIP-98). An explicit
 /// limit may be below the default (to restrict a pod) or above it.
 pub async fn set_quota_d1(
-    db: &D1Database,
+    db: &impl Sql,
     pubkey: &str,
     limit: Option<u64>,
     default: u64,
 ) -> Result<QuotaInfo> {
-    let now = (js_sys::Date::now() / 1000.0) as i64;
+    let now = secs(db.now_ms()) as i64;
     let (bytes, explicit) = match limit {
-        Some(b) => (b, 1),
+        Some(b) => (b, 1_i64),
         None => (default, 0),
     };
-    db.prepare(
-        "INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at, limit_explicit) \
+    run(db, "set_quota", ("INSERT INTO quota_usage (pubkey, limit_bytes, used_bytes, updated_at, limit_explicit) \
          VALUES (?1, ?2, 0, ?3, ?4) \
-         ON CONFLICT(pubkey) DO UPDATE SET limit_bytes = ?2, updated_at = ?3, limit_explicit = ?4",
-    )
-    .bind(&[
-        js_str(pubkey),
-        js_i64(bytes as i64),
-        js_i64(now),
-        js_i64(explicit),
-    ])
-    .map_err(|e| Error::RustError(format!("d1 bind set_quota: {e:?}")))?
-    .run()
-    .await
-    .map_err(|e| Error::RustError(format!("d1 run set_quota: {e:?}")))?;
+         ON CONFLICT(pubkey) DO UPDATE SET limit_bytes = ?2, updated_at = ?3, limit_explicit = ?4", vec![
+        pubkey.into(),
+        bytes.into(),
+        now.into(),
+        explicit.into(),
+    ])).await?;
 
     Ok(get_quota_d1(db, pubkey, default).await)
 }

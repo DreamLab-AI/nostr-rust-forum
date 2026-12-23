@@ -22,7 +22,9 @@
 //! Rollout: `KANBAN_APPROVAL_GATE` is `warn` (the default, also for an unset or
 //! unrecognised value) or `enforce`. In `warn` the gate evaluates and logs what
 //! it would refuse, stores the event as before, and still writes the claim row
-//! for admitted entries so the switch to `enforce` starts consistent.
+//! for admitted entries so the switch to `enforce` starts consistent. The same
+//! switch decides whether an approval request in a form no approver could sign
+//! for is refused or only logged (`kanban_request.rs`).
 
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::{
@@ -66,9 +68,9 @@ pub(crate) const SELECT_BOARD_SQL: &str =
     AND pubkey = ?1 AND d_tag = ?2 ORDER BY created_at DESC LIMIT 1";
 
 /// Stored versions of one card across authors, latest first, ties to the
-/// lowest id, newest 20 (the true latest is always inside the limit, since
-/// the order is the fold order). `?3` excludes the incoming event. Re-checked in Rust against the
-/// card's board, because `d_tag` alone is not unique across boards.
+/// lowest id, newest 20. `?3` excludes the incoming event. Re-checked in Rust
+/// against the card's board and zone, so the latest version is missed only when
+/// 20 later ones, each by another key, lie outside the board's zone.
 pub(crate) const SELECT_PRIOR_CARD_SQL: &str = "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig FROM events e \
     WHERE e.kind = 30302 AND e.d_tag = ?2 AND e.id <> ?3 \
     AND EXISTS (SELECT 1 FROM event_tags t WHERE t.event_id = e.id AND t.name = 'a' AND t.value = ?1) \
@@ -115,7 +117,8 @@ pub(crate) const SELECT_CONSUMPTION_SQL: &str =
 
 /// Give a claim back when the card event could not be stored.
 pub(crate) const DELETE_CLAIM_SQL: &str =
-    "DELETE FROM kanban_move_approvals WHERE request_event_id = ?1 AND card_event_id = ?2";
+    "DELETE FROM kanban_move_approvals WHERE request_event_id = ?1 AND card_event_id = ?2 \
+     AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?2)";
 
 /// Judge a claim from the row [`SELECT_CONSUMPTION_SQL`] returns after the
 /// insert: the same card event is a repeat (fine), another is a lost race, and
@@ -155,6 +158,23 @@ pub(crate) fn kanban_approval_ttl_var(raw: Option<&str>) -> u64 {
 /// claim costs a new request, a wrongly released one re-arms the approval.
 pub(crate) fn should_release_claim(stored_after: Option<bool>) -> bool {
     stored_after == Some(false)
+}
+
+/// Logged in either mode when a deletion's targets could not be read. Like every
+/// line of the gate it says what happened, and not to which event, author, board
+/// or card: an operator finds those in the database
+/// (`docs/runbooks/kanban-card-zones.md`).
+const DELETION_READ_FAILED_LINE: &str = "kanban deletion gate: target read failed";
+
+/// Logged in either mode when a card's board could not be read.
+const BOARD_READ_FAILED_LINE: &str = "kanban approval gate: board read failed";
+
+/// The line `warn` logs for what `enforce` would refuse: the reason alone.
+pub(crate) fn would_refuse_line(reason: ApprovalRefusal) -> String {
+    format!(
+        "kanban approval gate (warn): would refuse: {}",
+        reason.token()
+    )
 }
 
 /// Rollout mode of the gate.
@@ -256,12 +276,15 @@ pub(crate) fn latest_eligible_decision<'a>(
         })
 }
 
-/// The first row that is a card version of `board_coord`, given rows in
-/// latest-first order.
-pub(crate) fn first_card_of_board(rows: Vec<NostrEvent>, board_coord: &str) -> Option<KanbanCard> {
+/// The first row that is a card version `board` holds (named and in its zone),
+/// given rows in latest-first order: the version clients show.
+pub(crate) fn first_card_of_board(
+    rows: Vec<NostrEvent>,
+    board: &KanbanBoard,
+) -> Option<KanbanCard> {
     rows.iter()
         .filter_map(KanbanCard::from_event)
-        .find(|c| c.board == board_coord)
+        .find(|c| board.holds(c))
 }
 
 impl NostrRelayDO {
@@ -302,13 +325,49 @@ impl NostrRelayDO {
         pubkey: &str,
         d: &str,
     ) -> std::result::Result<Option<KanbanBoard>, ()> {
+        let event = self.kanban_board_event(pubkey, d).await?;
+        Ok(event.as_ref().and_then(KanbanBoard::from_event))
+    }
+
+    /// The latest board event at `(pubkey, d)`, whether or not it parses.
+    pub(super) async fn kanban_board_event(
+        &self,
+        pubkey: &str,
+        d: &str,
+    ) -> std::result::Result<Option<NostrEvent>, ()> {
         let rows = self
             .kanban_query_events(
                 SELECT_BOARD_SQL,
                 &[JsValue::from_str(pubkey), JsValue::from_str(d)],
             )
             .await?;
-        Ok(rows.first().and_then(KanbanBoard::from_event))
+        Ok(rows.into_iter().next())
+    }
+
+    /// The stored kanban approval request `id`.
+    pub(super) async fn kanban_request_event(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<NostrEvent>, ()> {
+        let rows = self
+            .kanban_query_events(SELECT_REQUEST_SQL, &[JsValue::from_str(id)])
+            .await?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// The card version `pubkey` holds at `d`.
+    pub(super) async fn kanban_card_event(
+        &self,
+        pubkey: &str,
+        d: &str,
+    ) -> std::result::Result<Option<NostrEvent>, ()> {
+        let rows = self
+            .kanban_query_events(
+                SELECT_CARD_BY_ADDRESS_SQL,
+                &[JsValue::from_str(pubkey), JsValue::from_str(d)],
+            )
+            .await?;
+        Ok(rows.into_iter().next())
     }
 
     /// A non-admin kind-5 that would delete a card version and so expose an
@@ -330,7 +389,7 @@ impl NostrRelayDO {
             {
                 Ok(rows) => targets.extend(rows),
                 Err(()) => {
-                    console_warn!("kanban deletion gate: target read failed for {}", event.id);
+                    console_warn!("{DELETION_READ_FAILED_LINE}");
                     return None;
                 }
             }
@@ -341,10 +400,17 @@ impl NostrRelayDO {
             .filter(|t| t.len() >= 2 && t[0] == "a")
             .take(DELETION_TARGET_LIMIT)
         {
-            let Some((kind, pk, d)) = super::filter::split_a_ref(&t[1]) else {
+            // The one coordinate parser; the kind-5 was already
+            // refused whole if any `a` value is not canonical.
+            let Ok(nostr_bbs_core::coordinate::Coordinate {
+                kind,
+                pubkey: pk,
+                d,
+            }) = nostr_bbs_core::coordinate::parse_coordinate(&t[1])
+            else {
                 continue;
             };
-            if kind != KIND_KANBAN_CARD as f64 || pk != event.pubkey {
+            if kind != KIND_KANBAN_CARD || pk != event.pubkey {
                 continue;
             }
             match self
@@ -356,7 +422,7 @@ impl NostrRelayDO {
             {
                 Ok(rows) => targets.extend(rows),
                 Err(()) => {
-                    console_warn!("kanban deletion gate: target read failed for {}", event.id);
+                    console_warn!("{DELETION_READ_FAILED_LINE}");
                     return None;
                 }
             }
@@ -371,7 +437,8 @@ impl NostrRelayDO {
             let Ok(Some(board)) = self.kanban_board(board_pk, board_d).await else {
                 continue;
             };
-            if board.approval_columns.is_empty() {
+            // A version the board does not hold is not one clients show.
+            if board.approval_columns.is_empty() || !board.holds(&deleted) {
                 continue;
             }
             let prior_rows = match self
@@ -388,7 +455,7 @@ impl NostrRelayDO {
                 Ok(rows) => rows,
                 Err(()) => return Some(ApprovalRefusal::Unverifiable),
             };
-            if let Some(remaining) = first_card_of_board(prior_rows, &deleted.board) {
+            if let Some(remaining) = first_card_of_board(prior_rows, &board) {
                 if deletion_reveals_approval_entry(&board, &deleted, &remaining) {
                     return Some(ApprovalRefusal::DeletionEntry);
                 }
@@ -438,7 +505,7 @@ impl NostrRelayDO {
         let board = match self.kanban_board(board_pk, board_d).await {
             Ok(b) => b,
             Err(()) => {
-                console_warn!("kanban approval gate: board read failed for {}", event.id);
+                console_warn!("{BOARD_READ_FAILED_LINE}");
                 // A card with a column may be entering a gated one: refuse
                 // rather than let a transient error open the gate.
                 return if incoming.column.is_empty() {
@@ -470,7 +537,7 @@ impl NostrRelayDO {
             Ok(rows) => rows,
             Err(()) => return KanbanGate::Refused(ApprovalRefusal::Unverifiable),
         };
-        let prior = first_card_of_board(prior_rows, &incoming.board);
+        let prior = first_card_of_board(prior_rows, &board);
         let now = auth::js_now_secs();
         if !entry_requires_approval_at(Some(&board), prior.as_ref(), &incoming, now) {
             return KanbanGate::NotGated;
@@ -680,8 +747,11 @@ mod tests {
 
     // -- Fixtures ----------------------------------------------------------------
 
-    const BOARD_PK: &str = "aa";
-    const BOARD_COORD: &str = "30301:aa:board1";
+    // Coordinates are read by the one canonical parser: a 64-hex
+    // lower-case pubkey.
+    const BOARD_PK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BOARD_COORD: &str =
+        "30301:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:board1";
 
     fn norm(sql: &str) -> String {
         let stripped: String = sql
@@ -848,7 +918,13 @@ mod tests {
         insert(&conn, &card_event("c-real", "cc", 5, BOARD_COORD, "todo"));
         insert(
             &conn,
-            &card_event("c-fake", "cc", 6, "30301:ff:board1", "todo"),
+            &card_event(
+                "c-fake",
+                "cc",
+                6,
+                "30301:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:board1",
+                "todo",
+            ),
         );
         let prior = rows(
             &conn,
@@ -882,8 +958,36 @@ mod tests {
             .iter()
             .map(|id| card_event(id, "x", 1, BOARD_COORD, "todo"))
             .collect();
-        let first = first_card_of_board(events, BOARD_COORD).unwrap();
+        let board = KanbanBoard::from_event(&board_event("b", BOARD_PK, "board1", &[])).unwrap();
+        let first = first_card_of_board(events, &board).unwrap();
         assert_eq!(first.id, "a-tie");
+    }
+
+    #[test]
+    fn a_version_outside_the_boards_zone_is_no_prior_version() {
+        let mut board = board_event("b", BOARD_PK, "board1", &["done"]);
+        board.tags.push(tag(&["zone", "family"]));
+        let board = KanbanBoard::from_event(&board).unwrap();
+        let version = |id: &str, zone: Option<&str>| {
+            let mut e = card_event(id, "cc", 5, BOARD_COORD, "done");
+            e.tags.extend(zone.map(|z| tag(&["zone", z])));
+            e
+        };
+        let stray = [version("untagged", None), version("other", Some("public"))];
+        assert_eq!(first_card_of_board(stray.to_vec(), &board), None);
+        let mut rows = stray.to_vec();
+        rows.push(version("held", Some("family")));
+        assert_eq!(first_card_of_board(rows, &board).unwrap().id, "held");
+        // The deletion gate passes over a deleted version the board does not
+        // hold, and both gates look for the version the board holds.
+        let source = include_str!("kanban_gate.rs");
+        let code = source.split("mod tests {").next().unwrap();
+        assert!(code.contains("|| !board.holds(&deleted)"));
+        assert_eq!(
+            code.matches("first_card_of_board(prior_rows, &board)")
+                .count(),
+            2
+        );
     }
 
     // -- 18: claim idempotency ----------------------------------------------------
@@ -1178,6 +1282,13 @@ mod tests {
         let stored_after = Some(!rows(&conn, SELECT_EVENT_KNOWN_SQL, &[&"F"]).is_empty());
         assert!(!should_release_claim(stored_after));
         assert_eq!(consumed(&conn, "r1").as_deref(), Some("F"));
+        // And the release statement itself refuses while F is stored (the
+        // read-back can fail; the guard is in the same statement).
+        assert_eq!(
+            conn.execute(DELETE_CLAIM_SQL, params!["r1", "F"]).unwrap(),
+            0
+        );
+        assert_eq!(consumed(&conn, "r1").as_deref(), Some("F"));
 
         // A save that really failed (event absent) does release.
         assert_eq!(claim(&conn, "r2", "G", "enforce"), 1);
@@ -1254,7 +1365,7 @@ mod tests {
             .iter()
             .map(|id| card_event(id, "ca", 5, BOARD_COORD, "done"))
             .collect();
-        let remaining = first_card_of_board(events, BOARD_COORD).unwrap();
+        let remaining = first_card_of_board(events, &board).unwrap();
         assert!(deletion_reveals_approval_entry(
             &board, &deleted, &remaining
         ));
@@ -1338,21 +1449,13 @@ mod tests {
         nostr_bbs_core::PrfSigner::new(nostr_bbs_core::keys::Keypair { secret, public })
     }
 
-    /// KNOWN BUG (KF-37, docs/security/known-findings.md). This test documents
-    /// today's behaviour and is written to FAIL when someone fixes it.
-    ///
-    /// `create_card_approval_response_signer` gives the 31403 a fresh random `d`,
-    /// `receipts::correlate` uses that `d` as the case id, and the kanban 31402
-    /// projects a case keyed by its OWN `d`. So the decision cites the right
-    /// request but joins no case: every kanban case stays `open`, no decision
-    /// reaches `broker_decisions`, and the receipt stops at `projection-failed`
-    /// ("request case has not projected; retry after request").
-    ///
-    /// The fix is a wire change (the 31403 must carry the request's `d`) and
-    /// needs its own ADR. When it lands, delete this test and replace it with
-    /// one asserting the join.
+    /// KF-37 (fixed): a kanban 31403 carries its request's `d`, as the
+    /// governance contract's 31403 does, so `receipts::correlate` names the
+    /// case the kanban 31402 projected and the decision projects onto it.
+    /// Before the fix the decision had a random `d`, joined no case, and the
+    /// receipt stopped at `projection-failed`.
     #[test]
-    fn known_bug_kf37_kanban_decision_never_joins_the_request_case() {
+    fn kf37_kanban_decision_joins_the_request_case() {
         use super::super::nip_handlers::{plan_action_response, CASE_UPSERT_SQL};
         use super::super::receipts::test_support::governance_db;
 
@@ -1397,7 +1500,6 @@ mod tests {
             "ALTER TABLE broker_cases ADD COLUMN calibration_sample INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE broker_cases ADD COLUMN probe_digest TEXT",
             "ALTER TABLE broker_cases ADD COLUMN max_pending_hours INTEGER",
-            "ALTER TABLE broker_cases ADD COLUMN stale_after INTEGER",
         ] {
             conn.execute(alter, []).unwrap();
         }
@@ -1435,7 +1537,7 @@ mod tests {
         );
         assert_eq!(open_cases, vec![request_d.clone()], "the 31402 projects");
 
-        // The client-shaped 31403 cites the request but carries a random `d`.
+        // The client-shaped 31403 cites the request and carries its `d`.
         let response = block_on(nostr_bbs_core::create_card_approval_response_signer(
             &admin, &request, true,
         ))
@@ -1446,37 +1548,180 @@ mod tests {
             Some(request.id.as_str()),
             "the decision names the right request"
         );
-        // BUG: the case id is the 31403's own random `d`, not the request's.
-        assert_ne!(
-            corr.case_id, request_d,
-            "KF-37: decision does not join its case"
-        );
+        assert_eq!(corr.case_id, request_d, "the decision joins its case");
         let joined = rows(
             &conn,
-            "SELECT id FROM broker_cases WHERE id = ?1",
+            "SELECT nostr_event_id FROM broker_cases WHERE id = ?1",
             &[&corr.case_id],
         );
-        assert!(joined.is_empty(), "KF-37: no case row for the decision");
+        assert_eq!(
+            joined,
+            vec![request.id.clone()],
+            "the case row is the request's"
+        );
 
-        // So the projection plans against no case and refuses.
-        let err = plan_action_response(
+        // So the projection plans against that case and decides it.
+        let case_row = super::super::nip_handlers::BrokerCaseRow {
+            category: "manual_submission".into(),
+            state: "open".into(),
+            effective_tier: Some("medium".into()),
+            nostr_event_id: Some(request.id.clone()),
+            created_by: request.pubkey.clone(),
+            from_share_state: None,
+            to_share_state: None,
+        };
+        let projection = plan_action_response(
             &corr.case_id,
-            None,
+            Some(&case_row),
             &response.id,
             &response.content,
             &response.pubkey,
             None,
             response.created_at,
         )
-        .unwrap_err();
-        assert!(
-            format!("{err:?}").contains("request case has not projected"),
-            "KF-37: {err:?}"
-        );
-        // And the request's case is still open, with no decision recorded.
+        .expect("a kanban approval projects onto its case");
+        assert_eq!(projection.outcome, "approve");
+    }
+
+    // -- Log lines ---------------------------------------------------------------
+
+    /// Every `console_` statement of `src`, on one line each.
+    fn log_statements(src: &str) -> Vec<String> {
+        src.split("console_")
+            .skip(1)
+            .map(|rest| rest.split(");").next().unwrap())
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    #[test]
+    fn a_log_line_gives_the_reason_alone() {
         assert_eq!(
-            rows(&conn, "SELECT decision_id FROM broker_decisions", &[]),
-            Vec::<String>::new()
+            would_refuse_line(ApprovalRefusal::Missing),
+            "kanban approval gate (warn): would refuse: kanban_approval_missing"
+        );
+        assert_eq!(
+            would_refuse_line(ApprovalRefusal::DeletionEntry),
+            "kanban approval gate (warn): would refuse: kanban_approval_deletion_entry"
+        );
+        assert_eq!(
+            DELETION_READ_FAILED_LINE,
+            "kanban deletion gate: target read failed"
+        );
+        assert_eq!(
+            BOARD_READ_FAILED_LINE,
+            "kanban approval gate: board read failed"
+        );
+    }
+
+    /// All the gate logs, in either mode. No statement is given the event, so a
+    /// new one that names it, its author, board or card has to change this list.
+    #[test]
+    fn the_gate_logs_these_lines_and_no_others() {
+        let own = include_str!("kanban_gate.rs");
+        let own = own.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            log_statements(own),
+            [
+                r#"log!("kanban approval gate: mode {}", mode.as_str()"#,
+                r#"warn!("{KANBAN_APPROVAL_GATE_VAR}={raw:?} unrecognised; using warn""#,
+                r#"warn!("{DELETION_READ_FAILED_LINE}""#,
+                r#"warn!("{DELETION_READ_FAILED_LINE}""#,
+                r#"warn!("{BOARD_READ_FAILED_LINE}""#,
+            ]
+        );
+        let handler: Vec<String> = log_statements(include_str!("nip_handlers.rs"))
+            .into_iter()
+            .filter(|s| s.contains("kanban"))
+            .collect();
+        let refusal = r#"warn!("{}", kanban_gate::would_refuse_line(reason)"#;
+        assert_eq!(handler, [refusal; 3]);
+    }
+
+    // -- The operator's queries --------------------------------------------------
+
+    fn ids(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut query = conn.prepare(sql).unwrap();
+        let found = query.query_map([], |r| r.get("id")).unwrap();
+        found.map(Result::unwrap).collect()
+    }
+
+    /// Finds the requests `kanban_request_missing_tag` is logged for when the
+    /// card's text is missing, blank or said twice; unanswered ones first.
+    #[test]
+    fn the_operators_query_finds_requests_without_the_cards_text() {
+        const QUERY: &str =
+            include_str!("../../../../scripts/sql/kanban-requests-without-card-text.sql");
+        let conn = db();
+        let request = |id: &str, k: &str, texts: &[&[&str]]| {
+            let mut tags = vec![tag(&["d", id]), tag(&["k", k])];
+            tags.extend(texts.iter().map(|t| tag(t)));
+            insert(&conn, &ev(id, "asker", 10, 31402, tags));
+        };
+        request("answered", "30302", &[]);
+        request("blank", "30302", &[&["card_text", " "]]);
+        request("good", "30302", &[&["card_text", "abc"]]);
+        request("none", "30302", &[]);
+        request("other", "1", &[]);
+        request(
+            "twice",
+            "30302",
+            &[&["card_text", "a"], &["card_text", "a"]],
+        );
+        request("valueless", "30302", &[&["card_text"]]);
+        let decision = vec![tag(&["d", "x"]), tag(&["e", "answered"])];
+        insert(&conn, &ev("decision", "admin", 11, 31403, decision));
+        assert_eq!(
+            ids(&conn, QUERY),
+            ["blank", "none", "twice", "valueless", "answered"]
+        );
+    }
+
+    /// Finds the cards the gate logged in `warn` and that still stand.
+    #[test]
+    fn the_operators_query_finds_moves_without_an_approval() {
+        const QUERY: &str =
+            include_str!("../../../../scripts/sql/kanban-moves-without-approval.sql");
+        let conn = db();
+        conn.execute_batch(include_str!("../../migrations/0008_whitelist.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO whitelist (pubkey, added_at, is_admin) VALUES ('admin', 0, 1), \
+             ('member', 0, 0)",
+            [],
+        )
+        .unwrap();
+        let board = vec![
+            tag(&["d", "board1"]),
+            tag(&["col", "todo", "To do"]),
+            tag(&["col", "done", "Done"]),
+            tag(&["approval_col", "done"]),
+        ];
+        insert(&conn, &ev("board", BOARD_PK, 1, 30301, board));
+        let card = |id: &str, author: &str, d: &str, column: &str| {
+            let tags = vec![
+                tag(&["d", d]),
+                tag(&["a", BOARD_COORD]),
+                tag(&["s", column]),
+            ];
+            insert(&conn, &ev(id, author, 10, 30302, tags));
+        };
+        card("unapproved", "member", "c1", "done");
+        card("by-admin", "admin", "c2", "done");
+        card("not-gated", "member", "c3", "todo");
+        card("approved-then-edited", "member", "c4", "done");
+        card("approved-elsewhere", "member", "c5", "done");
+        card("not-listed", "stranger", "c6", "done");
+        for (request, d, column) in [("r4", "c4", "done"), ("r5", "c5", "todo")] {
+            conn.execute(
+                INSERT_CLAIM_SQL,
+                params![request, BOARD_COORD, d, column, "dec", "earlier", "warn", 5],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            ids(&conn, QUERY),
+            ["unapproved", "approved-elsewhere", "not-listed"]
         );
     }
 }

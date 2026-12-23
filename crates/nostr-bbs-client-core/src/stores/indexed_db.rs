@@ -21,12 +21,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::zone_crypto::key_owner::{self, MintDecision, Owner, PutDecision};
+use crate::zone_crypto::key_owner::{
+    self, LookAgain, MintDecision, Owner, PutDecision, StoredLookAgain,
+};
+use crate::zone_crypto::log_out::{self, Plan};
+use crate::zone_crypto::unbound_tickets::{self, HeldTicket};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
     IdbDatabase, IdbKeyRange, IdbObjectStoreParameters, IdbOpenDbRequest, IdbRequest,
-    IdbTransactionMode,
+    IdbTransaction, IdbTransactionMode,
 };
 
 const DB_NAME: &str = "members-forum";
@@ -92,9 +96,15 @@ pub struct StoredZoneKey {
     #[serde(default)]
     pub pending_delivery: bool,
     /// Pubkey (hex) of the identity this row belongs to, or `None` for a row
-    /// written before rows had owners (visible to every signed-in identity).
+    /// written before rows had owners (shown to no one until claimed; see
+    /// [`key_owner::claimable`]).
     #[serde(default)]
     pub owner: Option<String>,
+    /// Id of the gift wrap that delivered the key to `owner`, so the relay can
+    /// be asked for that one grant. `None` for a key made on this device, and
+    /// for rows written before this was recorded.
+    #[serde(default)]
+    pub grant_id: Option<String>,
 }
 
 impl StoredZoneKey {
@@ -113,6 +123,7 @@ impl StoredZoneKey {
             group: key.group.clone(),
             pending_delivery: key.pending_delivery,
             owner: Some(owner.as_str().to_string()),
+            grant_id: None,
         }
     }
 
@@ -125,9 +136,10 @@ impl StoredZoneKey {
 /// Outcome of [`ForumDb::put_zone_key_unless_conflicting`].
 #[derive(Debug)]
 pub enum ZoneKeyPut {
-    /// Written (new, or the same secret again).
-    Stored,
-    /// Refused: this device holds a different secret for the same id.
+    /// Written (new, or the same secret again), as given here: still
+    /// undelivered if the row it took over was ([`key_owner::claimed`]).
+    Stored(crate::zone_crypto::ZoneKey),
+    /// Refused: this identity holds a different secret for the same id.
     Conflict(crate::zone_crypto::ZoneKey),
 }
 
@@ -176,6 +188,24 @@ struct CachedDeletion {
 // ---------------------------------------------------------------------------
 
 /// Convert an `IdbRequest` into a `Future` that resolves when `onsuccess` fires.
+/// Aborts its transaction unless [`finished`](Self::finished): an error, or a
+/// caller that stopped waiting, must not leave half of it done.
+struct AbortOnDrop(Option<IdbTransaction>);
+
+impl AbortOnDrop {
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.abort();
+        }
+    }
+}
+
 async fn idb_request_result(request: &IdbRequest) -> Result<JsValue, JsValue> {
     let promise = js_sys::Promise::new(&mut |resolve, reject| {
         let req_ref = request.clone();
@@ -271,27 +301,42 @@ async fn row_in(
     Ok(Some(from_js::<StoredZoneKey>(v)?))
 }
 
-/// The key `owner` sees for `store_id`, within the caller's transaction:
-/// [`key_owner::slot_view`] over their row and the legacy row. A row at the
-/// legacy id that carries an owner is not a legacy row and is ignored.
-/// The refused list stored under `id` in `kv` (empty when absent or
-/// unreadable as the current format).
-async fn refused_in(
+/// The JSON list stored under `id` in `kv` (empty when absent or unreadable as
+/// the current format).
+async fn list_in<T: serde::de::DeserializeOwned>(
     kv: &web_sys::IdbObjectStore,
     id: &str,
-) -> Result<Vec<key_owner::RefusedKey>, JsValue> {
-    let result = idb_request_result(&kv.get(&JsValue::from_str(id))?).await?;
-    if result.is_undefined() || result.is_null() {
-        return Ok(Vec::new());
-    }
-    let rec: ZoneKvRecord = from_js(result)?;
-    Ok(serde_json::from_str(&rec.value).unwrap_or_default())
+) -> Result<Vec<T>, JsValue> {
+    Ok(read_list_in(kv, id).await?.unwrap_or_default())
 }
 
-async fn put_refused_in(
+/// The grants noted in record `id` ([`key_owner::look_again_id`]).
+async fn noted_in(
     kv: &web_sys::IdbObjectStore,
     id: &str,
-    list: &[key_owner::RefusedKey],
+    now: u64,
+) -> Result<Vec<LookAgain>, JsValue> {
+    let list: Vec<StoredLookAgain> = list_in(kv, id).await?;
+    Ok(list.into_iter().map(|n| n.dated(now)).collect())
+}
+
+/// The list in record `id`, empty without one, or `None` if it is unreadable.
+async fn read_list_in<T: serde::de::DeserializeOwned>(
+    kv: &web_sys::IdbObjectStore,
+    id: &str,
+) -> Result<Option<Vec<T>>, JsValue> {
+    let result = idb_request_result(&kv.get(&JsValue::from_str(id))?).await?;
+    if result.is_undefined() || result.is_null() {
+        return Ok(Some(Vec::new()));
+    }
+    let rec: ZoneKvRecord = from_js(result)?;
+    Ok(serde_json::from_str(&rec.value).ok())
+}
+
+async fn put_list_in<T: Serialize>(
+    kv: &web_sys::IdbObjectStore,
+    id: &str,
+    list: &[T],
 ) -> Result<(), JsValue> {
     let rec = ZoneKvRecord {
         id: id.to_string(),
@@ -301,20 +346,15 @@ async fn put_refused_in(
     Ok(())
 }
 
-async fn slot_view_in(
+/// `owner`'s row for `store_id`, within the caller's transaction.
+async fn own_row_in(
     store: &web_sys::IdbObjectStore,
     owner: &Owner,
     store_id: &str,
-) -> Result<Option<crate::zone_crypto::ZoneKey>, JsValue> {
-    let owned = row_in(store, &key_owner::owned_row_id(owner, store_id))
+) -> Result<Option<StoredZoneKey>, JsValue> {
+    Ok(row_in(store, &key_owner::owned_row_id(owner, store_id))
         .await?
-        .filter(|r| r.owner.as_deref() == Some(owner.as_str()))
-        .map(|r| r.to_zone_key());
-    let legacy = row_in(store, store_id)
-        .await?
-        .filter(|r| r.owner.is_none())
-        .map(|r| r.to_zone_key());
-    Ok(key_owner::slot_view(owned, legacy))
+        .filter(|r| r.owner.as_deref() == Some(owner.as_str())))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +370,11 @@ pub struct ForumDb {
 impl ForumDb {
     /// Open (or create) the `members-forum` IndexedDB database.
     pub async fn open() -> Result<Self, JsValue> {
+        // Native builds (the unit tests) have no database, and no strings to
+        // make a `JsValue` of.
+        if cfg!(not(target_arch = "wasm32")) {
+            return Err(JsValue::NULL);
+        }
         let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
         let idb_factory = window
             .indexed_db()?
@@ -458,31 +503,50 @@ impl ForumDb {
     // and the write, the write fails and the error reaches the caller, which
     // leaves the key to be retried: nothing is overwritten.
 
-    /// Store `key` as `owner`'s row unless the slot, as `owner` sees it (their
-    /// row, else the legacy row), holds a different key. An epoch's key never
-    /// changes: a second, different key for a held `(zone, epoch)` is a
-    /// conflicting mint (an admin rotating from a device that lacked the
-    /// newest epoch), and replacing the held one would make every post under
-    /// it unreadable here. Returns the held key on conflict.
+    /// Store `key` as `owner`'s row unless their row for the slot holds a
+    /// different key. An epoch's key never changes: a second, different key
+    /// for a held `(zone, epoch)` is a conflicting mint (an admin rotating
+    /// from a device that lacked the newest epoch), and replacing the held one
+    /// would make every post under it unreadable here. Returns the held key on
+    /// conflict.
     ///
-    /// Another identity's rows are never read or written: they live under
-    /// other ids.
+    /// `grant_id` is the gift wrap the key came in, if it came in one; `None`
+    /// keeps the id recorded before.
+    ///
+    /// A row without an owner that holds the same key becomes this one, in the
+    /// same transaction ([`key_owner::claimable`]). Another identity's rows
+    /// are never read or written: they live under other ids.
     pub async fn put_zone_key_unless_conflicting(
         &self,
         owner: &Owner,
         key: &crate::zone_crypto::ZoneKey,
+        grant_id: Option<&str>,
     ) -> Result<ZoneKeyPut, JsValue> {
         let tx = self
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KEYS, IdbTransactionMode::Readwrite)?;
         let store = tx.object_store(STORE_ZONE_KEYS)?;
-        let view = slot_view_in(&store, owner, &key.store_id()).await?;
-        if let PutDecision::Conflict(held) = key_owner::put_decision(view.as_ref(), key) {
+        let store_id = key.store_id();
+        let own = own_row_in(&store, owner, &store_id).await?;
+        let ownerless = row_in(&store, &store_id)
+            .await?
+            .filter(|r| key_owner::claimable(r, key));
+        let held = own.as_ref().map(StoredZoneKey::to_zone_key);
+        if let PutDecision::Conflict(held) = key_owner::put_decision(held.as_ref(), key) {
             return Ok(ZoneKeyPut::Conflict(held));
         }
-        let rec = StoredZoneKey::owned(owner, key);
+        let key = key_owner::claimed(key.clone(), held.as_ref(), ownerless.as_ref());
+        let rec = StoredZoneKey {
+            grant_id: grant_id
+                .map(str::to_string)
+                .or_else(|| own.and_then(|r| r.grant_id)),
+            ..StoredZoneKey::owned(owner, &key)
+        };
         idb_request_result(&store.put(&to_js(&rec)?)?).await?;
-        Ok(ZoneKeyPut::Stored)
+        if ownerless.is_some() {
+            idb_request_result(&store.delete(&JsValue::from_str(&store_id))?).await?;
+        }
+        Ok(ZoneKeyPut::Stored(key))
     }
 
     /// Replace the key `owner` sees for `new`'s slot with `new`, but only
@@ -492,8 +556,7 @@ impl ForumDb {
     /// over `zone_keys` and `zone_kv`: the displaced key (possibly its only
     /// copy) is never lost between the two. Returns the stored refused list
     /// after the swap, or `None` when the slot changed meanwhile (nothing
-    /// written). The owner's own row is written, which `visible_keys`
-    /// prefers over a legacy row.
+    /// written).
     pub async fn swap_zone_key(
         &self,
         owner: &Owner,
@@ -512,15 +575,24 @@ impl ForumDb {
             .transaction_with_str_sequence_and_mode(&names, IdbTransactionMode::Readwrite)?;
         let keys = tx.object_store(STORE_ZONE_KEYS)?;
         let kv = tx.object_store(STORE_ZONE_KV)?;
-        let view = slot_view_in(&keys, owner, &new.store_id()).await?;
-        if !key_owner::swap_allowed(view.as_ref(), expected) {
+        let own = own_row_in(&keys, owner, &new.store_id()).await?;
+        let held = own.as_ref().map(StoredZoneKey::to_zone_key);
+        if !key_owner::swap_allowed(held.as_ref(), expected) {
             return Ok(None);
         }
         let kv_id = key_owner::refused_keys_id(owner);
-        let list = key_owner::after_swap(refused_in(&kv, &kv_id).await?, new, expected);
-        let rec = StoredZoneKey::owned(owner, new);
+        let list: Vec<key_owner::RefusedKey> = list_in(&kv, &kv_id).await?;
+        let rec = StoredZoneKey {
+            grant_id: list
+                .iter()
+                .find(|r| r.key.secret == new.secret && r.key.pubkey == new.pubkey)
+                .and_then(|r| r.grant_id.clone()),
+            ..StoredZoneKey::owned(owner, new)
+        };
+        let displaced_grant = own.and_then(|r| r.grant_id);
+        let list = key_owner::after_swap(list, new, expected, displaced_grant);
         idb_request_result(&keys.put(&to_js(&rec)?)?).await?;
-        put_refused_in(&kv, &kv_id, &list).await?;
+        put_list_in(&kv, &kv_id, &list).await?;
         Ok(Some(list))
     }
 
@@ -537,9 +609,9 @@ impl ForumDb {
             .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
         let kv = tx.object_store(STORE_ZONE_KV)?;
         let kv_id = key_owner::refused_keys_id(owner);
-        let mut list = refused_in(&kv, &kv_id).await?;
+        let mut list = list_in(&kv, &kv_id).await?;
         if key_owner::note_refused(&mut list, entry) {
-            put_refused_in(&kv, &kv_id, &list).await?;
+            put_list_in(&kv, &kv_id, &list).await?;
         }
         Ok(list)
     }
@@ -549,9 +621,185 @@ impl ForumDb {
         let tx = self
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readonly)?;
-        refused_in(
+        list_in(
             &tx.object_store(STORE_ZONE_KV)?,
             &key_owner::refused_keys_id(owner),
+        )
+        .await
+    }
+
+    /// `owner`'s stored refused list, or an error when a record is there and
+    /// cannot be read: it may hold the only copy of a key, so it must not pass
+    /// for an empty one.
+    pub async fn refused_keys_strict(
+        &self,
+        owner: &Owner,
+    ) -> Result<Vec<key_owner::RefusedKey>, JsValue> {
+        match self.get_zone_kv(&key_owner::refused_keys_id(owner)).await? {
+            None => Ok(Vec::new()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|_| JsValue::from_str("refused keys unreadable")),
+        }
+    }
+
+    /// Remove what `plan` says from the device, for `owner` signing out, in
+    /// one transaction: all of it or nothing.
+    ///
+    /// Each key is compared with storage again, so one that changed since it
+    /// was confirmed stays. The paging marks go with any key, and the grants
+    /// come off the list of wraps dealt with, so that the next sign-in finds
+    /// them again.
+    pub async fn remove_confirmed_keys(&self, owner: &Owner, plan: &Plan) -> Result<(), JsValue> {
+        let names = js_sys::Array::of2(
+            &JsValue::from_str(STORE_ZONE_KEYS),
+            &JsValue::from_str(STORE_ZONE_KV),
+        );
+        let tx = self
+            .db
+            .transaction_with_str_sequence_and_mode(&names, IdbTransactionMode::Readwrite)?;
+        // Given up half-way, a transaction would keep what it did so far.
+        let undo = AbortOnDrop(Some(tx.clone()));
+        let done = async {
+            let keys = tx.object_store(STORE_ZONE_KEYS)?;
+            let kv = tx.object_store(STORE_ZONE_KV)?;
+            for row in &plan.rows {
+                if row_in(&keys, &row.id)
+                    .await?
+                    .as_ref()
+                    .is_some_and(|now| log_out::same_key(now, row))
+                {
+                    idb_request_result(&keys.delete(&JsValue::from_str(&row.id))?).await?;
+                }
+            }
+            if !plan.refused.is_empty() {
+                let id = key_owner::refused_keys_id(owner);
+                let list = read_list_in::<key_owner::RefusedKey>(&kv, &id).await?;
+                let mut list = list.ok_or_else(|| JsValue::from_str("refused keys unreadable"))?;
+                for gone in &plan.refused {
+                    key_owner::drop_refused(&mut list, &gone.key);
+                }
+                if list.is_empty() {
+                    idb_request_result(&kv.delete(&JsValue::from_str(&id))?).await?;
+                } else {
+                    put_list_in(&kv, &id, &list).await?;
+                }
+            }
+            let ids = idb_request_result(&kv.get_all_keys()?).await?;
+            let ids: js_sys::Array = ids.dyn_into().unwrap_or_else(|_| js_sys::Array::new());
+            for id in ids.iter().filter_map(|k| k.as_string()) {
+                if log_out::goes_with_keys(&id, owner, plan) {
+                    idb_request_result(&kv.delete(&JsValue::from_str(&id))?).await?;
+                } else if id.starts_with("processed_wraps") && !plan.unmark.is_empty() {
+                    let mut list: Vec<String> = list_in(&kv, &id).await?;
+                    list.retain(|w| !plan.unmark.contains(w));
+                    put_list_in(&kv, &id, &list).await?;
+                }
+            }
+            if !plan.unmark.is_empty() {
+                let id = key_owner::look_again_id(owner);
+                let at = (js_sys::Date::now() / 1000.0) as u64;
+                let mut list = noted_in(&kv, &id, at).await?;
+                list.extend(
+                    plan.unmark
+                        .iter()
+                        .map(|id| LookAgain { id: id.clone(), at }),
+                );
+                put_list_in(&kv, &id, &list).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if done.is_ok() {
+            undo.finished();
+        }
+        done
+    }
+
+    /// At `owner`'s sign-in, before the wraps dealt with are read: take the
+    /// grants of keys their last sign-out removed off that list again, with
+    /// the notes that would hide them ([`key_owner::look_again_id`]). Returns
+    /// the grants. They stay noted until each is dealt with
+    /// ([`looked_at_again`](Self::looked_at_again)), because an extension may
+    /// not open them in this session, or too old ([`LookAgain::is_due`]).
+    pub async fn look_again_at_removed(&self, owner: &Owner) -> Result<Vec<String>, JsValue> {
+        let again = key_owner::look_again_id(owner);
+        if self.get_zone_kv(&again).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
+        let kv = tx.object_store(STORE_ZONE_KV)?;
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        let mut noted = noted_in(&kv, &again, now).await?;
+        noted.retain(|n| n.is_due(now));
+        if noted.is_empty() {
+            idb_request_result(&kv.delete(&JsValue::from_str(&again))?).await?;
+            return Ok(Vec::new());
+        }
+        // Always written back: an entry without a time has one from now on.
+        put_list_in(&kv, &again, &noted).await?;
+        let grants: Vec<String> = noted.into_iter().map(|n| n.id).collect();
+        let ids = idb_request_result(&kv.get_all_keys()?).await?;
+        let ids: js_sys::Array = ids.dyn_into().unwrap_or_else(|_| js_sys::Array::new());
+        for id in ids.iter().filter_map(|k| k.as_string()) {
+            if log_out::hides_grants(&id, owner) {
+                idb_request_result(&kv.delete(&JsValue::from_str(&id))?).await?;
+            } else if id.starts_with("processed_wraps") {
+                let mut list: Vec<String> = list_in(&kv, &id).await?;
+                list.retain(|w| !grants.contains(w));
+                put_list_in(&kv, &id, &list).await?;
+            }
+        }
+        Ok(grants)
+    }
+
+    /// Take the grant `id` off the note [`Self::look_again_at_removed`] reads.
+    pub async fn looked_at_again(&self, owner: &Owner, id: &str) -> Result<(), JsValue> {
+        let note = key_owner::look_again_id(owner);
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
+        let kv = tx.object_store(STORE_ZONE_KV)?;
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        let mut list = noted_in(&kv, &note, now).await?;
+        list.retain(|n| n.id != id);
+        if list.is_empty() {
+            idb_request_result(&kv.delete(&JsValue::from_str(&note))?).await?;
+        } else {
+            put_list_in(&kv, &note, &list).await?;
+        }
+        Ok(())
+    }
+
+    /// Change `owner`'s held tickets ([`unbound_tickets`]) with `change`, which
+    /// says whether it changed anything: read, change and write in one
+    /// transaction, as [`add_refused_key`](Self::add_refused_key) does.
+    pub async fn update_unbound_tickets(
+        &self,
+        owner: &Owner,
+        change: impl FnOnce(&mut Vec<HeldTicket>) -> bool,
+    ) -> Result<(), JsValue> {
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
+        let kv = tx.object_store(STORE_ZONE_KV)?;
+        let kv_id = unbound_tickets::held_tickets_id(owner);
+        let mut list = list_in(&kv, &kv_id).await?;
+        if change(&mut list) {
+            put_list_in(&kv, &kv_id, &list).await?;
+        }
+        Ok(())
+    }
+
+    /// `owner`'s held tickets.
+    pub async fn unbound_tickets(&self, owner: &Owner) -> Result<Vec<HeldTicket>, JsValue> {
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readonly)?;
+        list_in(
+            &tx.object_store(STORE_ZONE_KV)?,
+            &unbound_tickets::held_tickets_id(owner),
         )
         .await
     }
@@ -582,7 +830,7 @@ impl ForumDb {
         Ok(MintPut::Stored)
     }
 
-    /// The key `owner` sees for `store_id`: their row, else the legacy row.
+    /// The key `owner` holds for `store_id`.
     pub async fn get_zone_key(
         &self,
         owner: &Owner,
@@ -592,7 +840,9 @@ impl ForumDb {
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KEYS, IdbTransactionMode::Readonly)?;
         let store = tx.object_store(STORE_ZONE_KEYS)?;
-        slot_view_in(&store, owner, store_id).await
+        Ok(own_row_in(&store, owner, store_id)
+            .await?
+            .map(|r| r.to_zone_key()))
     }
 
     /// Every zone-key row on this device, of every owner. Callers narrow it
@@ -947,16 +1197,21 @@ impl ForumDb {
 }
 
 /// Whether `zone_kv` entry `id` records relay state, cleared when the relay
-/// changes: wraps unwrapped there, keys received through the inbox there,
+/// changes: wraps unwrapped there, tickets held for that relay's zone bindings
+/// (still encrypted), keys received through the inbox there,
 /// grants sent there (`grants_sent:…`; re-sending one repeats the same key),
-/// and the old-grant cleanup flag. Never anything holding a secret (the
+/// the old-grant cleanup flag, and the note that its grants were compared with
+/// the rows without an owner. Never anything holding a secret (the
 /// inbox key, refused and displaced keys), member choices (DM consents, the
 /// public-inbox choice), or the approved-targets sets: emptying those would
 /// re-open the first-grant confirmation gate to the new relay's whole roster.
 pub fn relay_scoped_kv(id: &str) -> bool {
     id.starts_with("processed_wraps")
+        || id.starts_with(unbound_tickets::KV_UNBOUND_TICKETS)
         || id.starts_with("inbox_granted:")
         || id.starts_with("grant_cleanup_finished:")
+        || id.starts_with(key_owner::KV_OWNERLESS_CHECKED)
+        || id.starts_with(key_owner::KV_LOOK_AGAIN)
         || id.starts_with(&format!(
             "{}:",
             crate::zone_crypto::grant_ledger::KV_GRANTS_SENT
@@ -1163,5 +1418,34 @@ mod tests {
             Some(row.id.clone()),
             "a flag-off legacy row is already where it belongs: never moved"
         );
+    }
+
+    /// Storing a key deletes the row without an owner it takes over. That row
+    /// may hold another account's DIFFERENT key, its only copy, so the delete
+    /// must see only a row [`key_owner::claimable`] has accepted (same secret,
+    /// tested there). This reads the text, as an alarm in every host test run;
+    /// `tests/zone_key_storage.rs` runs the transaction in a browser.
+    #[test]
+    fn storing_a_key_deletes_no_ownerless_row_that_holds_another_key() {
+        let src: String = include_str!("indexed_db.rs")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .collect();
+        let body = src
+            .split_once("pub async fn put_zone_key_unless_conflicting(")
+            .and_then(|(_, rest)| rest.split_once("pub async fn "))
+            .expect("the function")
+            .0;
+        let taken = "let ownerless = row_in(&store, &store_id).await?\
+                     .filter(|r| key_owner::claimable(r, key));";
+        assert_eq!(body.matches(taken).count(), 1, "only a row with this key");
+        assert_eq!(body.matches("let ownerless").count(), 1, "never rebound");
+        assert_eq!(body.matches(".delete(").count(), 1);
+        let guarded = "if ownerless.is_some() {idb_request_result(&store.delete(";
+        assert!(body.contains(guarded), "no such row, no delete");
+        // A conflict with the account's own key returns before the delete.
+        let conflict = body.find("return Ok(ZoneKeyPut::Conflict(held));");
+        assert!(conflict.expect("the guard") < body.find(guarded).unwrap());
     }
 }

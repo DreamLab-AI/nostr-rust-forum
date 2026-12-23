@@ -30,8 +30,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use nostr_bbs_core::keys::SecretKey;
-use nostr_bbs_core::sealed::{channel_of, open_sealed_with_conversation_key, OriginalSealer};
 use nostr_bbs_core::{verify_event, NostrEvent};
+use nostr_bbs_sealed_original::{channel_of, open_sealed_with_conversation_key, OriginalSealer};
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -236,7 +236,7 @@ pub fn topics_of(events: &HashMap<String, Vec<NostrEvent>>) -> HashSet<String> {
     events
         .values()
         .flatten()
-        .filter_map(|e| nostr_bbs_core::sealed::reply_root_of(e).map(str::to_string))
+        .filter_map(|e| nostr_bbs_sealed_original::reply_root_of(e).map(str::to_string))
         .collect()
 }
 
@@ -249,7 +249,7 @@ pub fn topic_refusal(
     channel: &str,
     topic_channels: &HashMap<String, String>,
 ) -> Option<String> {
-    let topic = nostr_bbs_core::sealed::reply_root_of(original)?;
+    let topic = nostr_bbs_sealed_original::reply_root_of(original)?;
     if topic.len() != 64
         || !topic
             .bytes()
@@ -1178,7 +1178,7 @@ pub struct Reseal {
 /// original replies to a topic but the envelope carries no outer `reply`
 /// tag, or its original is a topic root and the envelope carries no marker.
 pub fn is_legacy_envelope(outer: &NostrEvent, original: &NostrEvent) -> bool {
-    use nostr_bbs_core::sealed::{is_topic_root, reply_root_of, TOPIC_MARKER};
+    use nostr_bbs_sealed_original::{is_topic_root, reply_root_of, TOPIC_MARKER};
     let has_marker = outer
         .tags
         .iter()
@@ -1201,7 +1201,7 @@ pub fn read_migrator_envelopes(
     for c in channels {
         for ev in read_channel_events(db, &c.id)? {
             if ev.pubkey.eq_ignore_ascii_case(migrator_pk)
-                && nostr_bbs_core::sealed::has_sealed_tag(&ev.tags)
+                && nostr_bbs_sealed_original::has_sealed_tag(&ev.tags)
             {
                 out.push((c.id.clone(), ev));
             }
@@ -1313,8 +1313,8 @@ pub fn reseal_legacy(
                 &expected,
             )
             .map_err(|r| (original.id.clone(), r))?;
-            if nostr_bbs_core::sealed::reply_root_of(&original).is_some()
-                && nostr_bbs_core::sealed::reply_root_of(&envelope).is_none()
+            if nostr_bbs_sealed_original::reply_root_of(&original).is_some()
+                && nostr_bbs_sealed_original::reply_root_of(&envelope).is_none()
             {
                 return Err((
                     original.id.clone(),

@@ -4,8 +4,8 @@
 //! policies per <https://github.com/nostr-protocol/nips/blob/master/11.md>.
 
 use nostr_bbs_core::governance::{
-    RiskTier, KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE, KIND_PANEL_DEFINITION, KIND_PANEL_RETIRED,
-    KIND_PANEL_STATE, KIND_PANEL_UPDATE,
+    RiskTier, CONTRACT_REVISION, CONTRACT_VERSION, KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE,
+    KIND_PANEL_DEFINITION, KIND_PANEL_RETIRED, KIND_PANEL_STATE, KIND_PANEL_UPDATE,
 };
 use serde_json::json;
 use worker::Env;
@@ -63,6 +63,53 @@ pub(crate) fn escalation_defaults_block(default_tier: &str, posture: &str) -> se
                  autonomously). When REC-6 promotes this to a governance event \
                  kind it is gated identically to kinds 31400-31405 via the \
                  agent_registry.",
+    })
+}
+
+/// ADR-2024's rollout mode as the relay runs it (`GOVERNANCE_PANEL_BINDING`,
+/// parsed by the same [`crate::relay_do::panel_binding_mode_var`]), with the
+/// tiers at which a human decision must carry a rationale (FR2.2,
+/// `governance::check_rationale`). Clients read it to preview a case's tier
+/// with the rule the relay stores (`enforce` makes the advertised default a
+/// floor) and to ask for a rationale where the relay will require one.
+pub(crate) fn panel_binding_block(raw_mode: Option<&str>) -> serde_json::Value {
+    json!({
+        "mode": crate::relay_do::panel_binding_mode_var(raw_mode).as_str(),
+        "rationale_tiers": [RiskTier::High.as_str(), RiskTier::Critical.as_str()],
+    })
+}
+
+/// The governance protocol the relay speaks: its kinds, and who may publish them.
+pub(crate) fn agent_control_surface_block() -> serde_json::Value {
+    json!({
+        "enabled": true,
+        "registry_gated": true,
+        "contract_version": CONTRACT_VERSION,
+        "contract_revision": CONTRACT_REVISION,
+        "panel_definition_kind": KIND_PANEL_DEFINITION,
+        "panel_state_kind": KIND_PANEL_STATE,
+        "action_request_kind": KIND_ACTION_REQUEST,
+        "action_response_kind": KIND_ACTION_RESPONSE,
+        "panel_update_kind": KIND_PANEL_UPDATE,
+        "panel_retired_kind": KIND_PANEL_RETIRED,
+        "agent_auth": "nip98",
+        "agent_identity": "did:nostr",
+    })
+}
+
+/// The per-agent case-id namespace mode as the relay runs it
+/// (`GOVERNANCE_CASE_NAMESPACE`, parsed by the same
+/// [`crate::relay_do::case_namespace_mode_var`]), with the reasons a publisher
+/// is refused under `enforce`. An agent reads it to know whether a request
+/// outside its assigned prefix (or from an agent with none) will be refused or
+/// only logged.
+pub(crate) fn case_namespace_block(raw_mode: Option<&str>) -> serde_json::Value {
+    json!({
+        "mode": crate::relay_do::case_namespace_mode_var(raw_mode).as_str(),
+        "refusals": [
+            nostr_bbs_core::governance::CASE_ID_OUTSIDE_AGENT_NAMESPACE,
+            nostr_bbs_core::governance::AGENT_CASE_PREFIX_UNASSIGNED,
+        ],
     })
 }
 
@@ -216,7 +263,7 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
             "max_message_length": MAX_MESSAGE_LENGTH,
             "max_content_length": MAX_CONTENT_LENGTH,
             "max_event_tags": 2000,
-            "max_subscriptions": 20,
+            "max_subscriptions": nostr_bbs_core::event::MAX_SUBSCRIPTIONS_PER_CONNECTION,
             "max_filters": 10,
             "max_limit": 1000,
             "max_subid_length": 64,
@@ -262,22 +309,13 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
                 "protected_read_kinds": crate::relay_do::PROTECTED_READ_KINDS,
                 "rejection_message": write_rejection,
             },
-            "agent_control_surface": {
-                "enabled": true,
-                "registry_gated": true,
-                "panel_definition_kind": KIND_PANEL_DEFINITION,
-                "panel_state_kind": KIND_PANEL_STATE,
-                "action_request_kind": KIND_ACTION_REQUEST,
-                "action_response_kind": KIND_ACTION_RESPONSE,
-                "panel_update_kind": KIND_PANEL_UPDATE,
-                "panel_retired_kind": KIND_PANEL_RETIRED,
-                "agent_auth": "nip98",
-                "agent_identity": "did:nostr",
-            },
+            "agent_control_surface": agent_control_surface_block(),
             // ADR-2038: the `SECTION-STATS` request (one section's topics
             // with last activity and reply counts). Clients send it only to a
             // relay that advertises it here, so an old relay never sees an
             // unknown verb.
+            "topic_groups": {"verb":"TOPIC-GROUPS","version":1,"max_roots":8},
+            "section_visitors": {"verb":"SECTION-VISITORS","version":1,"window_secs":1800},
             "section_stats": crate::relay_do::section_stats_advert(),
             // ADR-2039: the `TOPIC-PAGE` request (one numbered page of one
             // topic's posts). Advertised for the same reason: clients send
@@ -289,6 +327,24 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
             "escalation_defaults": escalation_defaults_block(
                 &escalation_default_tier,
                 &escalation_posture,
+            ),
+            // ADR-2024: which tier rule the relay stores (`warn`: legacy;
+            // `enforce`: the advertised default is a floor). See
+            // `panel_binding_block`.
+            "panel_binding": panel_binding_block(
+                env.var(crate::relay_do::GOVERNANCE_PANEL_BINDING_VAR)
+                    .ok()
+                    .map(|v| v.to_string())
+                    .as_deref(),
+            ),
+            // ADR-2024 option 2: whether a 31402 outside its author's
+            // case-id prefix is refused (`enforce`) or only logged (`warn`).
+            // See `case_namespace_block`.
+            "case_namespace": case_namespace_block(
+                env.var(crate::relay_do::GOVERNANCE_CASE_NAMESPACE_VAR)
+                    .ok()
+                    .map(|v| v.to_string())
+                    .as_deref(),
             ),
         },
     });
@@ -323,8 +379,8 @@ pub(crate) const MAX_CONTENT_LENGTH: usize = 64 * 1024;
 
 /// Largest tag set the relay stores, in bytes, serialised as the `tags`
 /// column holds it. With [`MAX_CONTENT_LENGTH`] this bounds a stored row,
-/// which is what every later read pays for. The largest tag set on the live
-/// relay when this was set was 484 bytes.
+/// which is what every later read pays for. An ordinary event's tag set is far
+/// smaller.
 pub(crate) const MAX_TAGS_SIZE: usize = 16 * 1024;
 
 // The largest acceptable event fits in one frame, with room for its envelope.
@@ -339,6 +395,20 @@ mod tests {
     fn the_size_limits_are_the_enforced_ones() {
         assert_eq!(MAX_MESSAGE_LENGTH, 131_072);
         assert_eq!(MAX_CONTENT_LENGTH, 65_536);
+    }
+
+    /// A consumer can tell which refusals to expect from a running relay: the
+    /// revision is the one the contract's own manifest states.
+    #[test]
+    fn the_document_names_the_governance_contract_revision() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/governance/v1/manifest.json"
+        ))
+        .unwrap();
+        let block = agent_control_surface_block();
+        assert!(manifest["revision"].is_string());
+        assert_eq!(block["contract_revision"], manifest["revision"]);
+        assert_eq!(block["contract_version"], manifest["version"]);
     }
 
     #[test]
@@ -359,6 +429,43 @@ mod tests {
         assert_eq!(tiers.len(), 4);
         assert_eq!(tiers[0], "low");
         assert_eq!(tiers[3], "critical");
+    }
+
+    /// ADR-2024: clients preview a case's tier, and the kanban card decides
+    /// whether to ask for a rationale, from this block, so it must publish
+    /// the mode the relay actually runs, parsed by the same function.
+    #[test]
+    fn panel_binding_block_publishes_the_mode_the_relay_runs() {
+        assert_eq!(panel_binding_block(None)["mode"], "warn");
+        assert_eq!(panel_binding_block(Some(""))["mode"], "warn");
+        assert_eq!(panel_binding_block(Some("warn"))["mode"], "warn");
+        assert_eq!(panel_binding_block(Some(" Enforce "))["mode"], "enforce");
+        assert_eq!(panel_binding_block(Some("bogus"))["mode"], "warn");
+        // A client reads `mode` and the tiers a decision needs a rationale at.
+        let block = panel_binding_block(Some("enforce"));
+        assert_eq!(
+            block["rationale_tiers"],
+            serde_json::json!(["high", "critical"])
+        );
+    }
+
+    /// ADR-2024 option 2: an agent reads whether the relay refuses a request
+    /// outside its case-id prefix from this block, so it must publish the
+    /// mode the relay runs, parsed by the same function.
+    #[test]
+    fn case_namespace_block_publishes_the_mode_the_relay_runs() {
+        assert_eq!(case_namespace_block(None)["mode"], "warn");
+        assert_eq!(case_namespace_block(Some(""))["mode"], "warn");
+        assert_eq!(case_namespace_block(Some("warn"))["mode"], "warn");
+        assert_eq!(case_namespace_block(Some(" Enforce "))["mode"], "enforce");
+        assert_eq!(case_namespace_block(Some("bogus"))["mode"], "warn");
+        assert_eq!(
+            case_namespace_block(Some("enforce"))["refusals"],
+            serde_json::json!([
+                "blocked: case_id_outside_agent_namespace",
+                "blocked: agent_case_prefix_unassigned"
+            ])
+        );
     }
 
     #[test]

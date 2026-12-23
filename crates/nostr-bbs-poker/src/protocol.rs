@@ -29,6 +29,20 @@
 //! both nonces, and the hand runs as above with each member receiving their
 //! own seat's view. The loser pays the winner directly.
 //!
+//! A house that deals group tables (forum ADR-2041) says so in its offer
+//! (`group_max`, `groups`). A member opens a group table by sending
+//! [`Join`](ToCitizen::Join) with the commitment of their own offer, or joins
+//! one the offer lists with that table's commitment; each member of a
+//! forming table receives [`Group`](ToHero::Group) whenever it changes. The
+//! house deals once the table is full, or a short while after it reaches
+//! three, seating the members in pubkey order with the button drawn from the
+//! seed ([`crate::group`]). `State` and `Done` then name every player
+//! (`players`), and `Done` carries the transfers the hand owes
+//! (`transfers`). Each loser pays each winner it owes with its own transfer,
+//! memos `hand:<root>` and `from:<payer>`, and reports it with
+//! [`Paid`](ToCitizen::Paid) naming the payee (`to`). Every group field is
+//! additive and defaulted, so the protocol version is unchanged.
+//!
 //! Every message names the hand it belongs to by the citizen's shuffle
 //! commitment, which is unique per hand. A message the other side cannot act
 //! on is answered with [`Error`](ToHero::Error) or ignored. The protocol is
@@ -40,7 +54,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Action, LogEntry, SeatView};
+use crate::group::{SignedJoin, Transfer};
 use crate::rules::{HandRecord, Settlement};
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
 
 /// The kind of the rumor inside the gift wrap. Libre Poker's browsers use
 /// this ephemeral kind for table claims; it is not a DM (kind 14), so a DM
@@ -76,6 +95,30 @@ pub struct TableOffer {
     pub buyin: u64,
     /// The label the picker shows, `"<sb>/<bb>"`.
     pub label: String,
+}
+
+/// A group table taking members, as an offer lists it and as
+/// [`ToHero::Group`] reports it to its members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTable {
+    /// The table's commitment: names the hand it will deal.
+    pub commit: String,
+    /// Big blind, base units.
+    pub bb: u64,
+    /// Small blind.
+    pub sb: u64,
+    /// The buy-in every seat covers.
+    pub buyin: u64,
+    /// The members joined so far, in the order they joined (the hand seats
+    /// them in pubkey order).
+    pub players: Vec<String>,
+    /// The most seats the table holds; it deals at once when full.
+    pub max: u32,
+    /// When it deals if not full, unix seconds; `None` until three have joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deal_at: Option<u64>,
+    /// When it lapses if it never reaches three, unix seconds.
+    pub expires: u64,
 }
 
 /// A debt one side owes the other for a settled hand.
@@ -131,8 +174,31 @@ pub enum ToCitizen {
         root: String,
         /// The transfer's id.
         txid: String,
+        /// The payee, for a group hand, where one loser may owe several
+        /// winners; `None` for a heads-up hand.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
     },
-    /// Leave the table (an unfinished hand is folded).
+    /// Open or join a group table (when the offer has `group_max > 0`).
+    Join {
+        /// Protocol version.
+        v: u32,
+        /// The commitment of the member's own offer, to open a table, or of a
+        /// table the offer lists, to join it.
+        commit: String,
+        /// The big blind, one of the offer's (ignored when joining: the
+        /// table's own applies, and must match).
+        bb: u64,
+        /// The member's 32-byte nonce as 64 hex characters.
+        nonce: String,
+        /// The member's signed join proof for `commit` and `nonce`
+        /// ([`crate::group::SignedJoin`]); a house dealing group tables
+        /// refuses a join without a valid one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<SignedJoin>,
+    },
+    /// Leave the table (an unfinished hand is folded; a forming group table
+    /// is left).
     Leave {
         /// The hand, if one is in play.
         commit: Option<String>,
@@ -199,6 +265,19 @@ pub enum ToHero {
         /// Other members at the table now (said hello recently and are not
         /// in a hand), who may be challenged.
         present: Vec<String>,
+        /// The most seats a group table holds; `0` when this house deals no
+        /// group tables.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        group_max: u32,
+        /// Group tables taking members now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<GroupTable>,
+    },
+    /// The group table the recipient joined changed: someone joined or left,
+    /// or it reached three and the deal clock started.
+    Group {
+        /// The table.
+        table: GroupTable,
     },
     /// Someone challenged the recipient to a hand.
     Challenged {
@@ -244,6 +323,10 @@ pub enum ToHero {
         view: SeatView,
         /// The hand log so far.
         log: Vec<LogEntry>,
+        /// Every player in seat order, for a group hand (`opponent` is then
+        /// empty); empty for a heads-up hand.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        players: Vec<String>,
     },
     /// The hand is over.
     Done {
@@ -272,8 +355,21 @@ pub enum ToHero {
         /// The buy-in the hand was played for.
         buyin: u64,
         /// What the hand owes from the recipient's side: `Hero` is the
-        /// recipient, `Citizen` the opponent; `None` for a split pot.
+        /// recipient, `Citizen` the opponent; `None` for a split pot. For a
+        /// group hand, the recipient's net: `Hero` pays that much in all,
+        /// `Citizen` means the others pay the recipient.
         settlement: Option<Settlement>,
+        /// Every player in seat order, for a group hand; empty heads-up.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        players: Vec<String>,
+        /// Every transfer a group hand owes, by seat
+        /// ([`crate::group::transfers`]); empty heads-up.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        transfers: Vec<Transfer>,
+        /// Every seat's signed join proof, in seat order, for a group hand;
+        /// empty heads-up.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proofs: Vec<SignedJoin>,
     },
     /// The hand was voided and no funds move for it: the house could not
     /// carry it on (it restarted and the saved hand did not prove itself,
@@ -358,5 +454,67 @@ mod tests {
         assert_eq!(e.to_json(), r#"{"t":"error","commit":null,"message":"no"}"#);
         assert_eq!(ToHero::parse(&e.to_json()).unwrap(), e);
         assert!(ToHero::parse(r#"{"t":"nope"}"#).is_err());
+    }
+
+    #[test]
+    fn group_fields_are_additive() {
+        // a heads-up offer and paid, as a protocol-1 peer without group
+        // tables writes them, still parse, and serialise without the new keys
+        let old_offer = r#"{"t":"offer","v":1,"citizen":"c","script":"s","name":"n","profile":"tag","assets":["dream"],"tables":[],"commit":"x","owed":[],"owing":[],"daily_cap_left":5,"present":[]}"#;
+        let m = ToHero::parse(old_offer).unwrap();
+        assert!(matches!(&m, ToHero::Offer { group_max: 0, groups, .. } if groups.is_empty()));
+        assert_eq!(
+            m.to_json(),
+            old_offer,
+            "a house without groups writes what it always did"
+        );
+        let old_paid = r#"{"t":"paid","root":"r","txid":"t"}"#;
+        let p = ToCitizen::parse(old_paid).unwrap();
+        assert_eq!(
+            p,
+            ToCitizen::Paid {
+                root: "r".into(),
+                txid: "t".into(),
+                to: None
+            }
+        );
+        assert_eq!(p.to_json(), old_paid);
+
+        // the group variants round trip
+        let j = ToCitizen::Join {
+            v: VERSION,
+            commit: "ab".repeat(32),
+            bb: 20,
+            nonce: "cd".repeat(32),
+            proof: None,
+        };
+        assert!(j.to_json().starts_with(r#"{"t":"join","v":1,"#));
+        assert_eq!(ToCitizen::parse(&j.to_json()).unwrap(), j);
+        let g = ToHero::Group {
+            table: GroupTable {
+                commit: "ab".repeat(32),
+                bb: 20,
+                sb: 10,
+                buyin: 2000,
+                players: vec!["a".repeat(64)],
+                max: 6,
+                deal_at: None,
+                expires: 99,
+            },
+        };
+        assert!(!g.to_json().contains("deal_at"));
+        assert_eq!(ToHero::parse(&g.to_json()).unwrap(), g);
+
+        // an old house reading a join refuses it as unreadable, so a client
+        // that offered group play to a house that does not deal it fails
+        // loudly rather than hanging (the client only offers it when the
+        // house's offer has group_max > 0)
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum OldToCitizen {
+            Hello { v: u32 },
+        }
+        assert!(serde_json::from_str::<OldToCitizen>(&j.to_json()).is_err());
     }
 }

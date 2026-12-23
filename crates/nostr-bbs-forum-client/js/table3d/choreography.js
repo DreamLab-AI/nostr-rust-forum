@@ -10,7 +10,7 @@
 // Cards are identified by place, not by face: `s0c1` is seat 0's second hole
 // card, `b3` the turn. Chip piles likewise: `stack0`, `bet1`, `pot`.
 
-import { CARD, LAYOUT, holeYaw, muckSpot, sideOf } from './layout.js';
+import { CARD, LAYOUT, MAX_SEATS, anchorsFor, holeYaw, muckSpot, spotsFor } from './layout.js';
 import { Easing } from './timeline.js';
 
 /** Beat timings in ms (full motion), and the reduced-motion ceiling. */
@@ -34,10 +34,15 @@ export const durations = Object.freeze({
   reduced: Object.freeze({ move: 120, max: 240 }),
 });
 
-/** Card ids in drawing order. */
-export const CARD_IDS = Object.freeze(['s0c0', 's0c1', 's1c0', 's1c1', 'b0', 'b1', 'b2', 'b3', 'b4']);
-/** Chip pile ids. */
-export const PILE_IDS = Object.freeze(['stack0', 'stack1', 'bet0', 'bet1', 'pot']);
+const SEATS = Array.from({ length: MAX_SEATS }, (_, i) => i);
+
+/** Card ids in drawing order: two per seat a table can have, then the board. */
+export const CARD_IDS = Object.freeze([
+  ...SEATS.flatMap((s) => [`s${s}c0`, `s${s}c1`]),
+  'b0', 'b1', 'b2', 'b3', 'b4',
+]);
+/** Chip pile ids: a stack and a bet line per seat, and the pot. */
+export const PILE_IDS = Object.freeze([...SEATS.map((s) => `stack${s}`), ...SEATS.map((s) => `bet${s}`), 'pot']);
 
 const HIDDEN = Object.freeze({ visible: false });
 
@@ -47,9 +52,10 @@ export function posesOf(model) {
   const lit = new Set(model.highlight || []);
   const anyLit = lit.size > 0;
   let mucked = 0;
-  for (let seat = 0; seat < 2; seat++) {
-    const s = model.seats[seat];
-    const side = sideOf(seat, model.hero);
+  const n = model.seats.length;
+  for (let seat = 0; seat < MAX_SEATS; seat++) {
+    const s = seat < n ? model.seats[seat] : null;
+    const side = s ? anchorsFor(seat, model.hero, n) : null;
     for (let i = 0; i < 2; i++) {
       const id = `s${seat}c${i}`;
       if (!s || !s.cards) {
@@ -58,11 +64,11 @@ export function posesOf(model) {
       }
       const card = s.cards[i] ?? null;
       if (s.mucked) {
-        const p = muckSpot(mucked++);
+        const p = muckSpot(mucked++, n);
         poses[id] = { visible: true, card, faceUp: false, x: p.x, y: p.y, z: p.z, yaw: p.yaw, glow: 0, dim: 0 };
         continue;
       }
-      const a = LAYOUT[side].hole[i];
+      const a = side.hole[i];
       poses[id] = {
         visible: true,
         card,
@@ -99,31 +105,32 @@ export function posesOf(model) {
   return poses;
 }
 
-/** The pose a card leaves the deck in. */
-export function deckPose(n = 0) {
+/** The pose the `n`th card leaves the deck in, at a table of `seats`. */
+export function deckPose(n = 0, seats = 2) {
+  const deck = spotsFor(seats).deck;
   return {
     visible: true,
     card: null,
     faceUp: false,
-    x: LAYOUT.deck.x,
+    x: deck.x,
     y: CARD.t * (8 + n * 0.5),
-    z: LAYOUT.deck.z,
+    z: deck.z,
     yaw: Math.PI / 2,
     glow: 0,
     dim: 0,
   };
 }
 
-/** Pile amounts the model shows. */
+/** Pile amounts the model shows: every pile id, empty past the last seat. */
 export function pileAmounts(model) {
   const s = model.seats;
-  return {
-    stack0: s[0] ? s[0].stack : 0,
-    stack1: s[1] ? s[1].stack : 0,
-    bet0: s[0] ? s[0].bet : 0,
-    bet1: s[1] ? s[1].bet : 0,
-    pot: model.pot,
-  };
+  const out = {};
+  for (const i of SEATS) {
+    out[`stack${i}`] = s[i] ? s[i].stack : 0;
+    out[`bet${i}`] = s[i] ? s[i].bet : 0;
+  }
+  out.pot = model.pot;
+  return out;
 }
 
 const card = (id, to, o = {}) => ({ kind: 'card', id, to, from: null, delay: 0, duration: 0, arc: false, lift: 0, ease: Easing.Cubic.InOut, ...o });
@@ -146,7 +153,7 @@ function collectMoves(before, after, where, delay) {
   let n = 0;
   for (const id of CARD_IDS) {
     if (pb[id].visible && !pa[id].visible) {
-      const target = where === 'deck' ? { ...deckPose(n), visible: false } : { ...pb[id], visible: false };
+      const target = where === 'deck' ? { ...deckPose(n, before.seats.length), visible: false } : { ...pb[id], visible: false };
       out.push(card(id, target, { delay: delay + n * 25, duration: durations.resetSweep, arc: true, lift: 0.03, from: 'current' }));
       n += 1;
     }
@@ -191,7 +198,7 @@ function fullPlan({ beat, before, after }) {
       if (!pa[id].visible) return;
       moves.push(
         card(id, pa[id], {
-          from: deckPose(k),
+          from: deckPose(k, after.seats.length),
           delay: k * durations.dealStagger,
           duration: durations.dealFlight,
           arc: true,
@@ -227,7 +234,7 @@ function fullPlan({ beat, before, after }) {
         const id = `b${i}`;
         moves.push(
           card(id, { ...pa[id], faceUp: false }, {
-            from: deckPose(k),
+            from: deckPose(k, after.seats.length),
             delay: at + k * durations.boardStagger,
             duration: durations.boardFlight,
             arc: true,

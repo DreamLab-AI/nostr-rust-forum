@@ -243,6 +243,7 @@ struct Row {
     subject_kind: String,
     subject_id: String,
     summary: String,
+    created_by: String,
     effective_tier: Option<String>,
     tp_verifiability: Option<String>,
     tp_reversibility: Option<String>,
@@ -265,18 +266,17 @@ pub async fn handle_check(
         origin,
         &format!("/api/governance/cases/{case_id}/rationale-check"),
     );
-    if let Err((body, status)) =
-        require_authed(auth_header, &url, "POST", Some(body_bytes), env).await
-    {
-        return json_response(env, &body, status);
-    }
+    let caller = match require_authed(auth_header, &url, "POST", Some(body_bytes), env).await {
+        Ok(caller) => caller,
+        Err((body, status)) => return json_response(env, &body, status),
+    };
     let Ok(body) = serde_json::from_slice::<Body>(body_bytes) else {
         return error_json(env, "invalid body", 400);
     };
     let db = crate::governance_api::relay_db(env)?;
     let row = db
         .prepare(
-            "SELECT title, subject_kind, subject_id, summary, effective_tier, \
+            "SELECT title, subject_kind, subject_id, summary, created_by, effective_tier, \
              tp_verifiability, tp_reversibility, tp_stakes \
              FROM broker_cases WHERE id = ?1",
         )
@@ -286,6 +286,17 @@ pub async fn handle_check(
     let Some(row) = row else {
         return error_json(env, "case not found", 404);
     };
+    // The advice is about the case's text, so it is for whoever may read that.
+    let is_admin = crate::admin::is_admin(&caller, env).await;
+    if !crate::governance_api::case_is_served(
+        case_id,
+        &row.summary,
+        &row.created_by,
+        &caller,
+        is_admin,
+    ) {
+        return error_json(env, "case not found", 404);
+    }
     let case = CaseView {
         title: row.title,
         subject_kind: row.subject_kind,

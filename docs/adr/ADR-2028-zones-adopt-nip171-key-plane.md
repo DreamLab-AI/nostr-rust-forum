@@ -21,12 +21,12 @@ repo: nostr-rust-forum
 two group designs in the nostr.chat cluster. Iris's double-ratchet groups use unsigned rumors over
 pairwise sessions and remove relay moderation and signed provenance; they do not fit a board.
 Anagram's NIP-171 epoch-ticketed groups are structurally our zones, with a standard ticket, a
-group identity per zone, and the per-group recovery master that ADR-2026 proposed and could not
+group identity per zone, and the per-group recovery master that [ADR-2026](../archive/adr/ADR-2026-zone-key-recovery-master.md) proposed and could not
 finish because concurrent rotations collided. NIP-171's random per-rotation revision resolves
 that, and our single relay can enforce one key per zone and epoch, which the draft cannot promise
 across relays.
 
-Production holds 502 zone-encrypted posts across 3 zones, 430 of them already sealed under
+Production holds [figure recorded privately] zone-encrypted posts across [figure recorded privately] zones, [figure recorded privately] of them already sealed under
 ADR-2017, and the epoch secrets live only in admin browsers. Posts encrypted from the start are
 signed over their ciphertext, so re-sealing them is impossible; the ADR-2017 migrator refuses an
 inner event that carries `zk`.
@@ -139,6 +139,22 @@ unaffected.
 
 ## Hard blocker before `ZONE_GROUPS_ENABLED` is turned on (recorded 2026-10-20)
 
+> Note 2026-12-21: this section is out of date; read it with this note. **The gate now consults the owner's registry.**
+> Commit `3537801d` made `zone_group_gate` read ADR-2040's `zone_epoch_registry` before `zone_epoch_keys`: a registered
+> epoch takes only its registered key, whatever a member wrote first, and an unregistered epoch above the zone's highest
+> registered one plus one is refused (`zone_groups.rs`, tests `an_unregistered_epoch_beyond_current_plus_one_is_refused`
+> and `a_squatted_epoch_cannot_block_rotation`). The permanent block described below can no longer happen.
+> **What still stands between this and turning the flag on:** (1) the epochs a zone already has must be recorded in the
+> registry first. Without that, every epoch above 1 of an existing zone is refused, and epoch 1 goes to whoever names a
+> key for it. The admin route is built and has not been run anywhere (see "Existing epochs and early tickets" at the
+> end); (2) the next epoch, highest plus one, is still first-writer until the owner's rotation registers it, after which
+> the owner's key wins; (3) the owner tooling of Phase 4 step 4 is still unbuilt. `ZONE_GROUPS_ENABLED` stays off.
+
+> Note 2026-11-30: the admin path that carries the epoch number now exists as ADR-2040's claim
+> endpoint (`POST /api/admin/zone-rotation/claim`, flagged off). It registers epochs in its own
+> table; `zone_group_gate` still reads `zone_epoch_keys` and is unchanged, so this blocker stays
+> open until that gate is pointed at the registry and existing epochs are back-registered.
+
 The relay's one-key-per-`(zone, epoch)` binding (decision 6) must be established only by the
 zone owner through an authenticated admin path that carries the epoch NUMBER, not by member
 `zk` traffic. As built in Phase 4 (flagged off), the binding is first-write-wins over any
@@ -161,3 +177,27 @@ then the flag stays off and the squat is unreachable (the gate only runs with th
 
 Interim defence-in-depth shipped flagged-off: a per-event cap on honoured `zk` tags, and an
 admin reset path for `zone_epoch_keys`.
+
+## Owner ruling (2026-12-20)
+
+Upgrade phases 0 to 4 (merged into `main` at `a80c572`; deployment steps in `docs/runbooks/deploy-phase-0-4.md`) stay switched off by decision of the owner on 2026-12-20. The flags that carry them remain off in every template: `RECIPIENT_KEYS_ENABLED` (Phase 2 inbox keys and the Phase 3 NIP-17 overlay, ADR-2027) and `ZONE_GROUPS_ENABLED` (the Phase 4 NIP-171 zone key plane, ADR-2028), both `"false"` in the relay worker's `wrangler.toml` and `RECIPIENT_KEYS_ENABLED` also in the auth worker's. Applying migrations `0012` to `0014` to the live databases, and any deployment that switches a phase on, are not decided and await the owner. This note changes no status field.
+
+## Existing epochs and early tickets (2026-12-21)
+
+Two prerequisites of `ZONE_GROUPS_ENABLED` are built. Both do nothing while the flags are off, neither has been run
+against a deployment, and no header field changes.
+
+- **Recording the epochs that already exist.** `POST /api/admin/zone-rotation/record` takes
+  `{"zone", "epochs": [{"epoch", "pubkey"}], "apply"}` from an admin and writes them to `zone_epoch_registry` with the
+  state `recorded`. Without `"apply": true` it answers what it would write. It never replaces a registered key, never
+  records an epoch above one the registry handed out, refuses a key registered elsewhere, and records a list whole or
+  not at all. It takes no key from `zone_epoch_keys`, which holds whatever a member named first. The state is a new
+  value in an existing column: there is no schema change, and the superseded-epoch gate, the claim flow and the listing
+  ignore it, so recording history refuses no post. The route exists only with `ZONE_ROTATION_ENABLED` on. Steps:
+  `docs/runbooks/deploy-phase-0-4.md`, "Recording the epochs that already exist".
+- **Tickets that arrive before their binding (KF-34).** The client keeps the wrap of a ticket whose signer no binding
+  names, still encrypted, and judges it again at the next sign-in with that session's bindings
+  (`crates/nostr-bbs-client-core/src/zone_crypto/unbound_tickets.rs`; the path `nostr-bbs-forum-client/src/zone_crypto`
+  in the notes above has moved there). At most 64 are kept per identity, 16 KiB each. When full, the signer with the
+  most entries loses its lowest epoch, so one forging key displaces only its own. A flood from many keys that arrives
+  before the genuine ticket can still keep it out, which leaves that ticket where every one was before.

@@ -1,0 +1,1633 @@
+{
+  "requests": {
+    "content": {
+      "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"kind\":\"amend\",\"level\":\"content\",\"page\":\"Golden Example\",\"stale_after\":\"2026-10-06T12:00:00Z\"}",
+      "created_at": 1790078400,
+      "id": "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1",
+      "kind": 31402,
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "sig": "df71985cc6b44dcb878ebd02b825146b9a9af51869a7afba1bc2c2715058f2b5112d8e151a2e83a4616d8a583bcc5cd4f4d1f2088a7887aed50257b91c0361f7",
+      "tags": [
+        [
+          "d",
+          "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+        ],
+        [
+          "context_url",
+          "urn:ngm:class:golden-example"
+        ],
+        [
+          "level",
+          "content"
+        ],
+        [
+          "panel",
+          "ontology-governance"
+        ]
+      ]
+    },
+    "demotion": {
+      "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"kind\":\"amend\",\"level\":\"demotion\",\"page\":\"Golden Example\",\"stale_after\":\"2026-10-06T12:00:00Z\"}",
+      "created_at": 1790078400,
+      "id": "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808",
+      "kind": 31402,
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "sig": "d64cc42569edca5761d7178d4ddebbaa6685a8e01763a6c60fe4c0f306648ccd76a8016563bb2bbf9036612e1b8a4d8cb82b1b8c9c13722e5df9436cd739a1a3",
+      "tags": [
+        [
+          "d",
+          "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+        ],
+        [
+          "context_url",
+          "urn:ngm:class:golden-example"
+        ],
+        [
+          "level",
+          "demotion"
+        ],
+        [
+          "panel",
+          "ontology-governance"
+        ]
+      ]
+    },
+    "no-level": {
+      "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"kind\":\"amend\",\"page\":\"Golden Example\"}",
+      "created_at": 1790078400,
+      "id": "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503",
+      "kind": 31402,
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "sig": "da51e9fd8f5def844dc1fd5d4d8763e49136677fc2f42ad9474f0a5b1190893fead3a96614ef37e349d4cbcdf5ad8818213366618f097bdb911499e2cf4cbee4",
+      "tags": [
+        [
+          "d",
+          "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+        ],
+        [
+          "context_url",
+          "urn:ngm:class:golden-example"
+        ],
+        [
+          "panel",
+          "ontology-governance"
+        ]
+      ]
+    },
+    "retirement": {
+      "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"kind\":\"amend\",\"level\":\"retirement\",\"page\":\"Golden Example\",\"stale_after\":\"2026-10-06T12:00:00Z\"}",
+      "created_at": 1790078400,
+      "id": "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9",
+      "kind": 31402,
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "sig": "f7518d964b038385ebb7b2c0f6d293077936fb20725941adb5ee660cd6ca8707abc5e5968861025e6c84b09939d1a09204f9cd4e631f16b8b080040d4e66723c",
+      "tags": [
+        [
+          "d",
+          "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+        ],
+        [
+          "context_url",
+          "urn:ngm:class:golden-example"
+        ],
+        [
+          "level",
+          "retirement"
+        ],
+        [
+          "panel",
+          "ontology-governance"
+        ]
+      ]
+    },
+    "schema": {
+      "content": "{\"iri\":\"urn:ngm:class:golden-example\",\"kind\":\"amend\",\"level\":\"schema\",\"page\":\"Golden Example\",\"stale_after\":\"2026-10-06T12:00:00Z\"}",
+      "created_at": 1790078400,
+      "id": "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a",
+      "kind": 31402,
+      "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+      "sig": "71c2f05556c477deb4fc8af1bcd41a788c1ed7b1e857aec3c39ccae3954519057bc11d554a75fb41663f5912340a94372471fc2173c4aa3166ce29ee67a90fc9",
+      "tags": [
+        [
+          "d",
+          "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+        ],
+        [
+          "context_url",
+          "urn:ngm:class:golden-example"
+        ],
+        [
+          "level",
+          "schema"
+        ],
+        [
+          "panel",
+          "ontology-governance"
+        ]
+      ]
+    }
+  },
+  "rule": "Which decision lets a consumer apply an ontology proposal, a 31402 on the ontology-governance panel whose level is content, schema or demotion. approve adopts what was proposed, whatever its level. promote adopts a content or schema proposal, never a demotion. demote adopts a demotion, never a content or schema proposal. promote and demote carry the proposal's iri in the signed content; with another iri they adopt nothing, with none they are no decision at all, and an iri on approve must also be the proposal's. reject, amend, delegate and precedent adopt nothing, and nothing adopts a proposal of any other level or with no level tag. This is the consumer's rule (adopts). A relay refuses before storage, with \"blocked: decision_level_mismatch\", a promote or demote, first-order or superseding, on a case whose request has a level tag that the verb does not adopt; it stores each other decision when the other vector files allow it (refusal is its answer to the decision on the open case, null when it stores it). A relay may hold decisions it took before that, so a consumer applies the rule itself.",
+  "vectors": [
+    {
+      "adopts": true,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "016bf7b044318f836170d309d71f10a37a0bf309739170d22d48766a44b5157f",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "28d2fd0d7d5b25e026a937e66d3ffd7c36ba114f711e4fa13f748525a5f9100d1f5eb3a6d65bb507a8825c90107e7d7046e756677cce4b56e928a4f14d26f831",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-approve",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": true,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "209c2d58a9487dd6b406c0b44734253c2de98b18bcb298df09fbe416d6a2e984",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e6e8b7b579a5faf2a38752855fb62249fc33122492667019acdbee64ed0d92b731bc4c0d22acf1b97c1feb0c188e13a4c2827117a1c05ec4530664de4d75de63",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-promote",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "71cbfa95f8313669ce4c9580127c9f30b750029bd3b5b7f79fbf495cc4bc729f",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "22ec3a621e6924717fd4f48e17749f9f9652d42dd69e07f66dc4197650e16111d492adf84683f49efc1fa32dba13117cee47a2ad414a966e3172338c09113d67",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-demote",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "356d4c89fb2a388f43edfbeabd9582115959b52e3bf29931554e8b116040bce5",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "0184b9bb0295065669b125a68fe0183c60cb150751be426dc7646c272feb99476fa20b568cc1fdd8784ab31b140ba2022a2d48fccb597a9d1ee2d9bb4c07b32e",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-reject",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"amend\",\"diff\":\"- a\\n+ b\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "f5363e0d7e9e9d42ba014fb1cd84f3bbb8cc6db290e9cf7bf49db39758921489",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "f5e34eb5314815d0b62886d9acfc6b187dd5c722e20b4cc522cef02963a1b6151c286530d5ba1a68496160d5f61ce35cec0c52d7789673adac2eca68d77fe33d",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-amend",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"delegate\",\"delegate_to\":\"3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "5bf5795f7420c842fda08c0befaf66d46111c4a8514599dc1da64d0cea8d3f4f",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "37be6346b4b68b4bca9c570630995ae18e1712924a42c0f87584de2169359c7b87780f36dd55f49e86ceb3bac5f83484a6b3ae4285bb28b1fd82dc35dee9ea15",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-delegate",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"precedent\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\",\"scope\":\"ontology\"}",
+        "created_at": 1790079000,
+        "id": "ab8af46ca55feeeb3d04870024e8d8f5e70f144991f2222af9e5933c1c59c548",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "33d95b1b68feb30d767dfd8d66598d9c97b2473e783d0c8931e54bd56185ab46f438f4f8a37a835ce4ee961a6a9a09548f1a70b3a8e2b95166ef665be3925997",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-precedent",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "5df23f693b06da77a50f73fdc5c0968182e8d322eb195cf87a5f7176a642019a",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "c6b574c8983b3b1efc61a923897a3c6cfb0fb2d297a29eaf0d5c623e134be9eca55baa36993487ae4d16c0324fc0844d39c11854c07c11dd97cc6fda5b9e885b",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-approve-of-another-subject",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "3b1ad9e0ac792bffc8485d0a96f257841b862b8e5e00b37b65f5a89aca549daa",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "a4bf4ce4c514ca4d78876d879f9b624142fa4a49bef39f8ba29aeb3f2ff27b4f3589416d3adef84ea65f3b2231a91960137f0d42aa6420acf5b63af8685104f6",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-promote-of-another-subject",
+      "refusal": null,
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "82a51f7337bb2ed710f642846b540959abb9080f374ddedc6174867573572d14",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "cf82bb1af0a7a3b21031ab9ed51b6dc62f156e00fcdce1211cfb491d87589b529d3e1edaadc351a7603b7f23ca9a489b8e2655a2243e269c546e05346c3185f5",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-demote-of-another-subject",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "9bd3ff74b6c2a5ac4bd0214a072d95252537d8fb2edbd8a484fe7307c9f3a5b1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "8a5af9538859f2364ecb8bc0065b2c09b1244bbbc2c1145d337545ad1ccd91e0d0b3a40fb71e95524f7112598f30c784d16eaa4040b7f9eafdb745d17f905d11",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-promote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "content"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "704b270f474df52f3ed96653d8237d430ea4ffed28f69b2d70ffda1da1c2feb5",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "f940155707054d1722929d7eac45543bc4341309fbe808ecdcf29fd7e0dc23e90e62a2347ee595b7fa05b0451d9fec5fa5ae88935f05efad36232812db9826cb",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "135c558bec6c228a785c53e63fa330c315ae94127c8b6237fdf1bde23b6fe6c1"
+          ]
+        ]
+      },
+      "level": "content",
+      "name": "content-demote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "content"
+    },
+    {
+      "adopts": true,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "066bb9f69601ba55c79ccc210ac7b7232339c0f8e0222ecf285cb29eb5ce8506",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "74cce6dee7ba2c41ffb9654795e63b72bc6b7e42e27ccc05e26c94e7b2ac965b8370d9a90588020e6563c2e03ccca2be5557ce1d31ad60767ac07c9ef81ed6db",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-approve",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": true,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "52bc712dcf8f7922ef09ffada79cd447d42f2dfa1247db78ff3f2ac496955347",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "0133a289876817692b9ba0c0568499a5c8a13fb9ea2aa94c094f700bb77ffd07bbb4ff09967015f6ff1cab2c72c7dcf5ba303fd87471938f468c6ca6fc917500",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-promote",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "5cbef7abf92b9ae2e44c9f9756a4debfc723b8632587c7310a3d6355b4482201",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "c8b8907ff3b62398d42591ac56fbc2fa03a51d408b474e00708ccd4c65f64453b388f1e2ddd7f32445ee6d9794488cd7b007dd939e0d2a295fe570a4bce70ef7",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-demote",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "864040f5f63ed7ab5a5ae7ba4f94b47b06a74f289a17208a5b736aa8356f83c3",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "b40d707d087536d769f1407a121e44b8aec92938b40dfb0867d9a9e2b4d6c9ab453761196f42ed2dec559fe3579c8bc64d037066b13d69955b6c1ae1096b0e06",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-reject",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"amend\",\"diff\":\"- a\\n+ b\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "2d5ba90cbf3ea79a333e420294fa0211d6b56bf862880ae103712bf9fc38288a",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "85795ca9fbc1e92722b473488f7730fd916a6e7b384f9d79cfe9ba6fff32ddcb166f3a102348145f1132e00d7eb8a0debe64965dfee037fe9553fa37d4263884",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-amend",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"delegate\",\"delegate_to\":\"3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "303473a49d7e480b0d634e7003b44509aa195919dda0ce2b04cd22f3bae72969",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "b802ddd748da9d88d0c51bffd41430c51451329cc2921117fe7f68e5d0e3f0449d6478a67eb92cc1261b7b6b0f2b1e5d07ebc5174ce9f7fb927c176f57c8078a",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-delegate",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"precedent\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\",\"scope\":\"ontology\"}",
+        "created_at": 1790079000,
+        "id": "4560fb86be79df7f0e16ff6f65e9339b327b8ef35e539e5d32786fb8f891f5ad",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "c40227790bc3799a59ef3744b44f6361379f5c1daf543ae7cbada6a0dad4d8c7ce65f9977462b7650c32b97506f115804a2fc7c1f5f7bf73ccad7c60aa3d3b20",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-precedent",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "a9a7d2dd09e0768a87c7458a902b8a1b3feb044198daf9a7480f7b1760c90cb1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "7ec303fd756724a44c6494d8582d2da525bcdb6a135923364c0a572e5011b53973f02624b86bdd4321a4c1a9a42e299a2f87031bf876a6efd25ff9dd6fee02d2",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-approve-of-another-subject",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "cfb2e6adf85e981ff3acee82f908ff54d4964a14b2deb5937a3f3a780ff0484e",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "1eec7ebb70019795e02ff948b085dde99a2748beb3bfb9c3785c3b436bd99695256e76582fd34d139071a260b543bdc893ac38faf5951880ff14a122731586a3",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-promote-of-another-subject",
+      "refusal": null,
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "65f422f45a0c51607a7fa66409aa4fabbff52049232b98dc6d02695a45d0a5ec",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "21036fe6b5f961afc97fdee6d3963b11841420f0191faf44c43d8905c620eb85f92d52813f2a70902d4ddc9b76a56d0e3bd132f9a1ae3b885906627a1444abcc",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-demote-of-another-subject",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "cccebd53f31365ddca8eb3ea435b1a806d7f0714653d12fda82fc53ec0b9b534",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "346d4377cd8c2d9d287045015cf2e1ca4e0a66a66425489b22e455ffbdff24c1036ef905518e60e270a981bdbbaa9ce0b34e8f23bb4791bbb4b9005251d52c3c",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-promote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "schema"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "0cab05fee88c64330c0e482708834dbf74563b9979f332a359a63b1b31a8c8bc",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "bb9208daf3c6dba38b9ddadfd55b6d5f4a1034dc571640bf9973491a56853e00408bf303c7f80d101e31ac5dc1d8891e3826ef0bc15f6604d637b01227d8d2a7",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "6920f7b19787bf52f6fca8518a73ad06752ec447135034fc000a9250b59a9a2a"
+          ]
+        ]
+      },
+      "level": "schema",
+      "name": "schema-demote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "schema"
+    },
+    {
+      "adopts": true,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "1dbed85367f842219e5f0e0538c06e59d9ce82bfbf463fd7ae5cd056828e4a5f",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "d8f0f689c251860c5fe2e73d4bda68100dafccab05fb1c6ab4272e0e2229d74113a305539b88607892e474cba69d9fc3f532e6ad2029ee25a7469710337dfde9",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-approve",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "c90b311bb54b8bb0094e07500e61d30bd993e514e76cb0bf8948847616fd6dba",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "3a46c1284cee604d342cca4199d45a4bcc9fcc28ac55c7fa3cc3d2b64b2b4811b9f307f4f8336ca34a332bc67ab7a7caf82f1a95b05d44bb19c76ae4d3e1e7e7",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-promote",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "demotion"
+    },
+    {
+      "adopts": true,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "78c832e317b08d327ffd83f968981f5b1ce5d0f1c7844f295d2c19196ad3911f",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "d6a03410bb97c48a6e36c2887d156dc649742bbcc7275f176fe3716c4808b4479bc02db1306856b01b003d6b6241c64c0a837d0c7616b2fd280d864665542e75",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-demote",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "7449060c9136f4c201fb22811d612ba5d57374366589fc1530d78ea5e7a56738",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e73a8ce45ed173b8cf9c95d25093ecc73dfe1e4a8fd6b76dbef16d0f1b610c5e525d78ecf36c0e1768d4568a46dc9264791d1c3eea8933eea5beca230f36eabe",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-reject",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"amend\",\"diff\":\"- a\\n+ b\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "36102ed369d75354d74ab0e0472754115df39359067a2af94f8e3d8aa7750b7a",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e20ef42a30ee1c2fe6c750cede6ea8ad1f49ff6107260ac50e84dcfefbb9ca008bdd6de48839e6c713a43e2799131c3b92ec0a1b2a33381d81adf8c528dca12d",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-amend",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"delegate\",\"delegate_to\":\"3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "fedb1b5b2cb0d5fe2d9645128182b9c38236f9d4636831b8a361f0408142b791",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "665b6d6fcb00cd5154858a230aeb04662f86650c436df764bbc98b92a89ca0a489eedc1610f40be42a1177f9d034d5382eb045fcbf9168bae512a3e457d9aed9",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-delegate",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"precedent\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\",\"scope\":\"ontology\"}",
+        "created_at": 1790079000,
+        "id": "86540f62a4b9cdc65672f82cd634cdb8df188d8d0b98740221db25ea471c327b",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "39b9208cbfd12102b632ec76f7a43973b7496c29d5a85493eb5070702a39c92aa9f7e67a47f77155cd7cfb9b9307cc9b6d7977567fd1865d836744dc2e47a957",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-precedent",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "650c427abdfa01679ee63ed35a67d9a7e20b257fde897e02dd1a732d3d70343c",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "068954607b46ed4b3926bcf2f6c2d1459458ac7e459b31480b3250f31b2410e6d15b2d7d35f852567719cb166eaefdfd33b0755618710a6f2a72ce5dfbff70cb",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-approve-of-another-subject",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "658f2f029eff82eec4928b7b507d6e994230192ebee5d2a46794ec0b8d046223",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "236703a470e835314d399166fc285408c58e8b2af7b60b501e8888fc5d310a9cec0ca520ca9842d34dc7aa1a0e2669daf7b1f1bd673d36e8c7e67b76f1b33b63",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-promote-of-another-subject",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "ea09ed1181b93c4f17448622603a1f0c98a7432d9582aaf7237f5231912d479d",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e86e2397a0a0ce72883435d1b02eb950f27f6f37371bde42105fc1c61304e846dbffb37130820f88955153e3fc0184b7e30bdbea7d004a02466fead7b3e720b5",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-demote-of-another-subject",
+      "refusal": null,
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "4858fd8bf81b2373fbabdddbfb93e580595898384f04292793a5097d99783ba3",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "8d562f1f9f980a91524dddb2b1e4af52797f5e83927ec009ec671b51240173531c45a3521a461d199339e6cce716fff9f334b7cc27bd94f77be3b1efc0a63c7c",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-promote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "1f7c3fef1edadb2ddccadc466f55e13f3256afa57c652e95db7f35f4c2427ee5",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "591591f65c9e11ef8d1f32d07d75714df905b52b258006b22dbf8748dd5c0aa6ac23821a9660401ff9e06d0db250c8f5050e1aa99c72163729bfe3ef4135e5ac",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "dd5f60692d6deba2a54dbf5d3bfaca54c599cf81792d18a4bf44ffa0374a7808"
+          ]
+        ]
+      },
+      "level": "demotion",
+      "name": "demotion-demote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "demotion"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "eec75b078bb1c51093c20b8ed544ebf2c839bd42907ecca5636198a82efb9eaf",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e23e917b175a3bb7872017c7a481bac60382ce8e7dd15b774d9c34e932cde588e26c1effb840a355c51ffb1b84a913cf57979b85a27649e9ba2badf60e36c8d0",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-approve",
+      "refusal": null,
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "03a212e4df0e6623fe022bc0a096592c77cedf2c27678acfe40a88773025eb62",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "aeae2c2e9eb19aba960e5db7c1507fef4761a0cec3fd74123e4ba87fa5b95d6e583741658145e3d31f9400809191d4eab11958a99f0c8bde3d25b10b57a3b559",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-promote",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "f1f6a81f900bd7e22af0eb90f51cc5af6792e2467e70b5834a4d9d828735181d",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "366aa969c91a729d220a95613d88c5fefde6ce44cdd2d105e8bf7954899eda7a68ada63db3a27f81f4303f239e0009ee3f02bcf88cec84ba6e908156e3503267",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-demote",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "7afd8f6328703788559bff389a33a32b00c720c01d4aced937e936ed837da92b",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "4d50963eb8db9b093f0e16546c7532952ba8c64a93d753e011802230deda316a40df2c8fea46a2d828886a567ec5ad83010a39f109204e75cb6e7017323becff",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-reject",
+      "refusal": null,
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"amend\",\"diff\":\"- a\\n+ b\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "c4112d7387fb22143c765e11e65bf429aeb66462da984bbcf61873ad91ff1e13",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "89d240a26f5d161c4ba1d24c7481676c5e7a0d0f6af28d0fe8e23212f23ab85fb515b5fcf4cdccc07992de4a90d6af26edef347555666a1c9421f4188b053db1",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-amend",
+      "refusal": null,
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"delegate\",\"delegate_to\":\"3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "d4c00916c543b76676a6c45b0da03aa162a62686e840236f4ddb6ad667e581c3",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "36982e7591905bdc446edf003c0ee5cd908bbe68b0ceefc4bc33b0b261d3d371d4b5acff8ca1da38b1373ab9a2422afe885de1010a85f2e997d4f9b44378fe3e",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-delegate",
+      "refusal": null,
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"precedent\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\",\"scope\":\"ontology\"}",
+        "created_at": 1790079000,
+        "id": "757729d279f8d7093f82ee94b86a89baf9efcdef14e0bc985a2dbdfda7d62fff",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "25ba97fed083fd0f755bb966521136a5123697167de359e9fd99cc24c8b02cde1b10a9e179753ef3fdba910c3e76cd33cecf1a5bb382bda0f3689a6bbd5e6c6a",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-precedent",
+      "refusal": null,
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "5d65af2f8b9ed6b4348573aa1c80dc6b319c323ea52da82ff23c3441764c6d62",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "3709c26d3b78a2e0c5797c024c4da154a6dcbd1e2daa42e7d0568aef444bb0bcecdb08dcd7e44825ddf200e506a93dd09d618884813b6c004ae4e40d76ff8b2f",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-approve-of-another-subject",
+      "refusal": null,
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "1663c4a402e2d1aa0d6403785f80dd751dfa3579a7c836e7a7c01407674db277",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "20971825ae9f8c73832c64f17f28a758276760e5787415232d429e39c45c27a0c24984fc3c945597db29c4d59d62bd776984a6e107c3165cfd9e2364d56cf53d",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-promote-of-another-subject",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "9179ecba13716de3ba69202bc889b71ad27b95366d3648d954b6e931fdd29b2e",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e33d85297dffcc15bf13505863728ed72376d3bb367c4e4b70352ffa445ccb648f6d9c014a0c252cc023d7a3004c2b7a2584683b6955ae88631cc766a4a7f47b",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-demote-of-another-subject",
+      "refusal": "blocked: decision_level_mismatch",
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "874afcb843242b4dad70c5bd1811179f87b955c238ee310dbafaa919c1497696",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "42e64d142b2ed94583a44610e2667501788eaf1f38fbab299c78b30eaefb7e1016c3ea99fb8180b6c50ad8676fb451b57179de7a30b4488de51ba9b7cde1b3d1",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-promote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "9128760e486b0c6bad9390ef98a7c6962eb15bd87f3915c291aa1c6878055ff2",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "47b71632a19b770f2e4315f3e91f9d7de2ea9245962b637ee304fb67e4da72af2ffa34c88a7b0f96c18c5483211f80affd35586460f728909627600690a05c45",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "e5fb72cc4dfef21ee1061090097e7e9b3d70044484f5bb866169f90d988067f9"
+          ]
+        ]
+      },
+      "level": "retirement",
+      "name": "retirement-demote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "retirement"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "3f5f2b20fa48cf2a5fb1133c8606780950cf49cb040834cf0042a4cac45feae1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "936ae47f4d9791101fae731c426a0fd91e8d775a4bb2cc0bef552c48fe4cf3d38868bb9f4d6b338c65e9214b122dc8ab627bcb2f24efb57e1a4a501b6314615e",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-approve",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "15bb2f2fbc02f67f58694f9c9e34d55caa239b4278ebe9f0f2838c0c2b0a847b",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "a6e96936f75b13e6219de3b8f51121ed7ce8cbe3403411b8a31ec65ddc2f6e9cd1b790c28dba2ffa270d2b64a91d86ee715a98f849ee71a5e0d52c5f95c14442",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-promote",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "76d3953c24b053f50225c9e420556d72fbeeacc3ddd2127d2027cdf6de21b1ab",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "77baf5c29545a708435a21eeedc8332765b52f4c2b114ee95926d79af42bd1a97802b99e2e61c3cc3cbc192c4c9552fb7a224a8d8062844e189704bae5d14f78",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-demote",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "0d3b0b2015e34746f9338d6a9493d54831dc90696e8dae4371c57e5f47a90233",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "28103159d82d5d8f1998bd439a83ebda8e97473d1e265803c19c37134347779fda34dd80ef0f8856f21bdf163ed4a96491323950b8657c4b203bcdf5a26e4341",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-reject",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"amend\",\"diff\":\"- a\\n+ b\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "829cbb9ed72d8d0950520a634f13f6e3cdd32d26441f3fbd5043929b62bf8e87",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "14613db0acdc709c2bdefa74a2958b0862f43de2a109117e1748f1bcccbe045d4dc2e73a06ea92c930fc9693b782ebf0236f30eaaaa014d14df4eb78d0b75d83",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-amend",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"delegate\",\"delegate_to\":\"3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "67e27703d17ead6c910363c130f76033fe5a44295c03593703d2b915d12dec75",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "c771ff625c01ca52ddde30b19171bb06b052f181cf438b11156164544a8e69fcbee4c82a1095c455b62bc333acf69a046954136a3c558a588e0e4db5183d8113",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-delegate",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"precedent\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\",\"scope\":\"ontology\"}",
+        "created_at": 1790079000,
+        "id": "1c6a76da5774788fc0c4f205c8d9524b7b4d14c7b48d0771f258bb57eb5e8965",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "e8ae0a2a5a2e3fc6777659f22e55f73118fe7dc852f008bba0637285bbe752ec9667201641a51355ee70a858a52d986064961a9d397a64343780bb2a69fb905a",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-precedent",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"approve\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "8ba33dbc3ea480cc684bcf73c4ffd5399a7525042df54d22a023e8a47db65073",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "932e804e313c5d1ecf63695fee45f415bae0c674d97d6af3fddb6304320ce9467f95f8bbe5292827ec6b96d61aeb39443624400b9abcac8003b46f966f2f803a",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-approve-of-another-subject",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "f269429b85dcfe74ba44136a4dd8052d094ccca49a78342ffbc534746a1d05a9",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "90da39690904882195d39417837c5db0f2b835df1fa91cfd4e88be140a0f333ba2185b6356fe37d15a6b6a7804c348d6cba699b0a7894e9ff97b13090f47901c",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-promote-of-another-subject",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"iri\":\"urn:ngm:class:another-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "3cdf8e0926250ca250c6dd26f6e41da6ae87de1b46426f87eec63ecd74294a9b",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "7094ecaf3b446d7274de95a126addec8b513b99633f6cc9222e431683a026ea35398690f8f47945a8aa0bfa783bb941f7b9b72ca5daf4b2d49a17f052a005949",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-demote-of-another-subject",
+      "refusal": null,
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"promote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "44dd6856206e66a7bd5a59cf12f29bb5f43ba5ca2bf527299041d07bd692efe0",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "c33b52a304d21999488779c03be8125b4a5d5f93b4df43a0db3717d9cbef62122fb70589d79cee7644741cc35ceb8f9eb07ba6d4fb099f211aff580ee427f81d",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-promote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "no-level"
+    },
+    {
+      "adopts": false,
+      "decision": {
+        "content": "{\"action\":\"demote\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790079000,
+        "id": "ae0f4c9ee2ba91071092f652946523ad2b84e32a3e45e65f3002bf4cb431fc94",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "0c8cea3fd43a0b4883783a3bbf7310a74a2ad7c469d2bd6931e798656e4b69fd43b0e46dae16a899c8b67e4f98bb064d6b4f1f50109a2337e3bce5c0c49c6061",
+        "tags": [
+          [
+            "d",
+            "vault-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+          ],
+          [
+            "e",
+            "5db2804446f6fa0813774f5e9f3b7c330b87c721186611a29c35dd9c6f335503"
+          ]
+        ]
+      },
+      "level": null,
+      "name": "no-level-demote-without-an-iri",
+      "refusal": "blocked: decision_outcome_malformed",
+      "request": "no-level"
+    }
+  ]
+}

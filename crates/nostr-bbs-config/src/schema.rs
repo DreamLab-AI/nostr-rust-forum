@@ -53,9 +53,9 @@ pub struct ForumConfig {
     /// NIP-05 resolution policy (JSS Phase 1; ADR-086).
     #[serde(default)]
     pub nip05: Nip05,
-    /// Native solid-pod-rs server (agentbox tier) configuration.
+    /// Optional Stratum node providing private member storage (ADR-2045).
     #[serde(default)]
-    pub native_pod: NativePod,
+    pub stratum: Option<Stratum>,
     /// Pod creation / provisioning policy (JSS Phase 1).
     #[serde(default)]
     pub provision: Provision,
@@ -139,9 +139,10 @@ impl Preview {
 ///
 /// Encryption is dormant unless the operator enables it: a zone is treated as
 /// encrypted only when `encryption.enabled && zone.encrypted`. Projected as the
-/// plain string env var `ENCRYPTION_ENABLED` (`"true"` / `"false"`) into both the
-/// relay worker's `[vars]` and the forum client's `window.__ENV__`; anything
-/// other than the exact string `"true"` means off. Turning the gate off stops
+/// plain string env var `ENCRYPTION_ENABLED` (`"true"` / `"false"`) into the relay
+/// and pod workers' `[vars]` and the forum client's `window.__ENV__`; anything
+/// other than the exact string `"true"` means off (the pod worker takes an unset
+/// variable as on, so it never stores a clear file by omission, ADR-2052). Turning the gate off stops
 /// new messages being encrypted but never makes history unreadable: clients
 /// still decrypt `zk`-tagged messages with any key they hold.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -357,6 +358,57 @@ pub struct Zone {
     /// source), so it reveals that the channel exists, though not its content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<String>,
+    /// What the relay does while a removal from this zone has not yet been
+    /// followed by a key rotation (ADR-2040 decision 10). `owed` (default):
+    /// posting continues and the debt is only recorded. `freeze`: once
+    /// [`rotate_freeze_grace_secs`](Self::rotate_freeze_grace_secs) have passed
+    /// the relay refuses kind-42 posts into the zone until the rotation is
+    /// completed. Only meaningful on an `encrypted` zone. Omitted from the
+    /// projection when `owed`, so an existing config projects byte-for-byte as
+    /// before.
+    #[serde(default, skip_serializing_if = "RotateOnRemoval::is_owed")]
+    pub rotate_on_removal: RotateOnRemoval,
+    /// Seconds a `freeze` zone keeps accepting posts after a removal before
+    /// the relay refuses them (default 86400, one day). Ignored for `owed`.
+    /// Omitted from the projection when equal to the default.
+    #[serde(
+        default = "default_rotate_freeze_grace_secs",
+        skip_serializing_if = "is_default_rotate_freeze_grace_secs"
+    )]
+    pub rotate_freeze_grace_secs: u64,
+}
+
+/// Default for [`Zone::rotate_freeze_grace_secs`]: one day.
+pub const DEFAULT_ROTATE_FREEZE_GRACE_SECS: u64 = 86_400;
+
+/// Longest accepted [`Zone::rotate_freeze_grace_secs`]: 90 days.
+pub const MAX_ROTATE_FREEZE_GRACE_SECS: u64 = 90 * 86_400;
+
+fn default_rotate_freeze_grace_secs() -> u64 {
+    DEFAULT_ROTATE_FREEZE_GRACE_SECS
+}
+
+fn is_default_rotate_freeze_grace_secs(v: &u64) -> bool {
+    *v == DEFAULT_ROTATE_FREEZE_GRACE_SECS
+}
+
+/// Per-zone policy while a removal's key rotation is outstanding (ADR-2040).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RotateOnRemoval {
+    /// Posting continues; the debt is recorded and surfaced (default).
+    #[default]
+    Owed,
+    /// After the grace period the relay refuses kind-42 posts into the zone
+    /// until the rotation completes.
+    Freeze,
+}
+
+impl RotateOnRemoval {
+    /// Whether this is the default policy (used to omit it from projections).
+    pub fn is_owed(&self) -> bool {
+        matches!(self, Self::Owed)
+    }
 }
 
 /// Per-zone search mode.
@@ -530,40 +582,146 @@ pub struct Nip05 {
     pub pod_base_url: Option<String>,
 }
 
-/// Native solid-pod-rs server (agentbox tier) configuration.
-/// When enabled, users in `allowlist_cohorts` get a second pod on the
-/// native server with full git support.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct NativePod {
-    /// Whether the native (server-Tokio) pod tier is enabled.
+/// `[stratum]` — an optional Stratum node providing private member storage
+/// (ADR-2045).
+///
+/// When set, signed-in members can see and join their private pod on this
+/// node. The forum holds no credential for the node: every request is signed
+/// in the member's browser. Presence means enabled; the node itself decides
+/// membership, so there is no cohort list.
+///
+/// Both fields are set or neither is: an empty `[stratum]` table is the same
+/// as no table. [`node`](Self::node) applies the rules on
+/// [`StratumNode`](crate::stratum::StratumNode). The `forum-env` command
+/// ([`crate::client_env`]) prints the result as `STRATUM_ORIGIN` and
+/// `STRATUM_NODE` for the deploy pipeline to inject into the forum client's
+/// `window.__ENV__`.
+///
+/// # Example
+///
+/// ```
+/// use nostr_bbs_config::schema::Stratum;
+///
+/// let hex = "ab".repeat(32);
+/// let section: Stratum = toml::from_str(&format!(
+///     "origin = \"https://stratum.example\"\nnode = \"did:nostr:{hex}\"\n"
+/// ))?;
+/// let node = section.node()?.ok_or("both fields are set")?;
+/// assert_eq!(node.env_vars()[0], ("STRATUM_ORIGIN", "https://stratum.example"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+/// One federated Stratum node offered in the cross-federation terminal, voice
+/// and graphical telemetry switcher (D28 / ADR-2046).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StratumMeshNode {
+    /// Human-readable label shown in the node picker and voice HUD.
+    pub alias: String,
+    /// Canonical `https://` origin of the node's gate.
+    pub origin: String,
+    /// The node's `did:nostr:<64 lowercase hex>` identity.
+    pub node: String,
+    /// Optional BBS phosphor palette (`amber`, `green`, `purple`, `sky`).
     #[serde(default)]
-    pub enabled: bool,
-    /// Public base URL of the native server (e.g. `https://pods-native.example.com`)
+    pub theme: Option<String>,
+    /// Optional default tmux session name (defaults to `"main"`).
     #[serde(default)]
-    pub base_url: String,
-    /// Cohorts eligible for a native pod.  Empty = all authenticated users.
-    #[serde(default)]
-    pub allowlist_cohorts: Vec<String>,
-    /// Whether git features are enabled on this native server.
-    #[serde(default = "bool_true")]
-    pub git_enabled: bool,
-    /// URL the CF auth-worker POSTs to in order to provision a pod on the native server.
-    /// Set to "{native_base_url}/_admin/provision/{pubkey}" pattern — auth-worker
-    /// fills in the pubkey. Leave blank if admin provisioning is not needed.
-    #[serde(default)]
-    pub admin_provision_url: String,
+    pub session: Option<String>,
 }
 
-impl Default for NativePod {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: String::new(),
-            allowlist_cohorts: vec![],
-            git_enabled: true,
-            admin_provision_url: String::new(),
+impl StratumMeshNode {
+    /// Checks the fields of a single session target.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first invalid field. Use [`Stratum::session_targets`] for list validation.
+    pub fn validate(&self) -> Result<(), crate::stratum::StratumError> {
+        use crate::stratum::{check_mesh_alias, check_mesh_session, check_mesh_theme, StratumNode};
+        check_mesh_alias(&self.alias)?;
+        StratumNode::new(&self.origin, &self.node)?;
+        if let Some(theme) = self.theme.as_deref() {
+            check_mesh_theme(theme)?;
         }
+        if let Some(session) = self.session.as_deref() {
+            check_mesh_session(session)?;
+        }
+        Ok(())
+    }
+}
+
+/// `[stratum]` — Stratum node and federated mesh workspace configuration
+/// (ADR-2045, ADR-2046, Stratum D28).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stratum {
+    /// Canonical origin of the node's gate, e.g. `https://stratum.example`:
+    /// `https`, no path and no trailing slash.
+    #[serde(default)]
+    pub origin: String,
+    /// The node's `did:nostr:<64 lowercase hex>` identity.
+    #[serde(default)]
+    pub node: String,
+    /// Explicit interactive targets. Storage alone never enables sessions.
+    #[serde(default)]
+    pub mesh_nodes: Vec<StratumMeshNode>,
+    /// 64-char lowercase hex pubkeys for which the cross-federation Stratum
+    /// interface is enabled by default.
+    #[serde(default)]
+    pub default_delegated_pubkeys: Vec<String>,
+}
+
+impl Stratum {
+    /// The validated node, or `None` when neither field is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StratumError`](crate::stratum::StratumError) when exactly
+    /// one field is set or a set field breaks its rules.
+    pub fn node(
+        &self,
+    ) -> Result<Option<crate::stratum::StratumNode>, crate::stratum::StratumError> {
+        crate::stratum::StratumNode::from_parts(Some(&self.origin), Some(&self.node))
+    }
+
+    /// Explicit session targets in declaration order, collapsing identical repeats.
+    ///
+    /// # Errors
+    ///
+    /// Reject the entire list on invalid entries or ambiguous selection. Storage
+    /// pins the identity at its origin but never adds a session target.
+    pub fn session_targets(&self) -> Result<Vec<&StratumMeshNode>, crate::stratum::StratumError> {
+        use crate::stratum::StratumError;
+        let storage = self.node()?;
+        let mut origins = BTreeMap::new();
+        let mut aliases = std::collections::BTreeSet::new();
+        let mut targets = Vec::new();
+        for entry in &self.mesh_nodes {
+            entry.validate()?;
+            if let Some(previous) = origins.insert(&entry.origin, entry) {
+                if previous == entry {
+                    continue;
+                }
+                return Err(StratumError::MeshConflict);
+            }
+            if !aliases.insert(entry.alias.trim().to_lowercase())
+                || storage
+                    .as_ref()
+                    .is_some_and(|node| node.origin() == entry.origin && node.node() != entry.node)
+            {
+                return Err(StratumError::MeshConflict);
+            }
+            targets.push(entry);
+        }
+        Ok(targets)
+    }
+
+    /// Validates `[stratum]`, including `mesh_nodes` and `default_delegated_pubkeys`.
+    pub fn validate(&self) -> Result<(), crate::stratum::StratumError> {
+        self.session_targets()?;
+        for pk in &self.default_delegated_pubkeys {
+            crate::stratum::check_delegated_pubkey(pk)?;
+        }
+        Ok(())
     }
 }
 
@@ -890,6 +1048,92 @@ pub struct Poker {
     /// practice table asks for advice by DM. `None` hides the coach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coach_pubkey: Option<String>,
+    /// `[poker.group]`: group no-limit tables, off unless the deployment opts
+    /// in (kit ADR-2041). Omitted, every table stays heads-up fixed-limit.
+    #[serde(default, skip_serializing_if = "PokerGroup::is_off")]
+    pub group: PokerGroup,
+}
+
+/// `[poker.group]`: group no-limit hold'em, opted into per deployment
+/// (kit ADR-2041).
+///
+/// `practice = true` adds a group no-limit table to the practice tab: the
+/// member and `max_seats - 1` house bots, for practice chips only.
+///
+/// `money = true` lets the chain tables offer group tables too: members of
+/// a house seat that deals them (`nostr-bbs-poker-citizen
+/// --group-max-seats N`, its offer saying `group_max > 0`) open and join
+/// no-limit tables of three or more, the house dealing with no seat of its
+/// own, each loser paying each winner it owes on the chain (ADR-2041). The
+/// forum shows them only where the house's offer says it deals them, so a
+/// house seat not yet updated leaves the money tables heads-up.
+///
+/// # Example
+///
+/// ```
+/// use nostr_bbs_config::schema::Poker;
+///
+/// let p: Poker = toml::from_str("[group]\npractice = true\nmax_seats = 9\n").unwrap();
+/// p.validate().unwrap();
+/// assert!(p.group.practice);
+/// let env: serde_json::Value = serde_json::from_str(&p.to_env_json()).unwrap();
+/// assert_eq!(env["group"]["practice"], true);
+/// assert_eq!(env["group"]["max_seats"], 9);
+///
+/// // off by default, and then not projected at all
+/// assert!(!Poker::default().group.practice);
+/// assert!(!Poker::default().to_env_json().contains("group"));
+/// // money is left out of the projection unless it is on
+/// assert!(!p.to_env_json().contains("money"));
+/// let m: Poker = toml::from_str("[group]\nmoney = true\n").unwrap();
+/// let env: serde_json::Value = serde_json::from_str(&m.to_env_json()).unwrap();
+/// assert_eq!(env["group"]["money"], true);
+/// assert_eq!(env["group"]["practice"], false);
+///
+/// let wide: Poker = toml::from_str("[group]\npractice = true\nmax_seats = 10\n").unwrap();
+/// assert!(wide.validate().is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PokerGroup {
+    /// Offer the group no-limit practice table. Defaults to `false`.
+    #[serde(default)]
+    pub practice: bool,
+    /// Offer group tables at the chain tables, where the house seat deals
+    /// them. Defaults to `false`; left out of the projection when off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub money: bool,
+    /// Seats at a group table, the member included: 3 to 9. Defaults to `6`.
+    #[serde(default = "default_poker_group_max_seats")]
+    pub max_seats: u32,
+}
+
+/// The fewest seats a group table deals to.
+pub const POKER_GROUP_MIN_SEATS: u32 = 3;
+/// The most seats a group table deals to: nine hands of two cards and a
+/// five-card board use 23 of the 52 cards.
+pub const POKER_GROUP_MAX_SEATS: u32 = 9;
+
+impl Default for PokerGroup {
+    fn default() -> Self {
+        Self {
+            practice: false,
+            money: false,
+            max_seats: default_poker_group_max_seats(),
+        }
+    }
+}
+
+impl PokerGroup {
+    /// Whether no group table is offered, so the projection leaves the key
+    /// out and a deployment that never opted in renders what it did before.
+    pub fn is_off(&self) -> bool {
+        !self.practice && !self.money
+    }
+}
+
+fn default_poker_group_max_seats() -> u32 {
+    6
 }
 
 impl Default for Poker {
@@ -902,6 +1146,7 @@ impl Default for Poker {
             citizen_pubkey: None,
             citizens: BTreeMap::new(),
             coach_pubkey: None,
+            group: PokerGroup::default(),
         }
     }
 }
@@ -918,6 +1163,8 @@ struct PokerEnv<'a> {
     citizens: BTreeMap<&'a str, &'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coach_pubkey: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<PokerGroup>,
 }
 
 fn is_lower_hex64(s: &str) -> bool {
@@ -963,9 +1210,10 @@ impl Poker {
     /// DREAM table. Every key is always present (`citizen_pubkey` is `null`
     /// and `citizens` is `{}` when unset), in declaration order, so the deploy
     /// pipeline's hand-synced mirror can be diffed against this output
-    /// byte-for-byte. The one exception is `coach_pubkey`, written last and
-    /// only when set, so a deployment without a coach projects exactly what
-    /// it did before the key existed.
+    /// byte-for-byte. The exceptions are `coach_pubkey` and then `group`
+    /// (`{"practice":true,"max_seats":N}`), written last and only when set,
+    /// so a deployment without a coach or group tables projects exactly what
+    /// it did before those keys existed.
     pub fn to_env_json(&self) -> String {
         let env = PokerEnv {
             stakes_bb: &self.stakes_bb,
@@ -975,6 +1223,7 @@ impl Poker {
             citizen_pubkey: self.citizen_for(LEGACY_CITIZEN_CHAIN),
             citizens: self.effective_citizens(),
             coach_pubkey: self.coach_pubkey.as_deref(),
+            group: (!self.group.is_off()).then_some(self.group),
         };
         // Plain strings, integers, an `Option<&str>` and a string-keyed map
         // cannot fail to serialise.
@@ -987,7 +1236,8 @@ impl Poker {
     /// every `citizens` key a `sidestr:<name>` chain id and every value a
     /// 64-character lowercase hex pubkey; and, when both the scalar and
     /// `citizens` name the [`LEGACY_CITIZEN_CHAIN`] house seat, the same key;
-    /// and, when present, a 64-character lowercase hex `coach_pubkey`.
+    /// when present, a 64-character lowercase hex `coach_pubkey`; and a
+    /// `group.max_seats` of 3 to 9.
     ///
     /// # Errors
     ///
@@ -1062,6 +1312,12 @@ impl Poker {
                 ));
             }
         }
+        let seats = self.group.max_seats;
+        if !(POKER_GROUP_MIN_SEATS..=POKER_GROUP_MAX_SEATS).contains(&seats) {
+            return Err(format!(
+                "poker.group.max_seats must be {POKER_GROUP_MIN_SEATS} to {POKER_GROUP_MAX_SEATS} (got {seats})"
+            ));
+        }
         Ok(())
     }
 }
@@ -1134,6 +1390,11 @@ mod poker_tests {
             citizen_pubkey: Some("0f".repeat(32)),
             citizens: BTreeMap::from([("sidestr:dreamlab-txbt4".into(), "1e".repeat(32))]),
             coach_pubkey: Some("2d".repeat(32)),
+            group: PokerGroup {
+                practice: true,
+                money: true,
+                max_seats: 7,
+            },
         };
         // the projection folds the scalar into the map; read back, it names
         // the same house seats
@@ -1141,6 +1402,7 @@ mod poker_tests {
         assert_eq!(back.effective_citizens(), p.effective_citizens());
         assert_eq!(back.citizen_pubkey, p.citizen_pubkey);
         assert_eq!(back.coach_pubkey, p.coach_pubkey);
+        assert_eq!(back.group, p.group);
         assert_eq!(
             (back.stakes_bb.clone(), back.buyin_bb),
             (p.stakes_bb.clone(), p.buyin_bb)

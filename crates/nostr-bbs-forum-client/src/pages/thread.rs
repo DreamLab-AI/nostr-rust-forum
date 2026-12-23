@@ -53,7 +53,7 @@ use crate::components::canonical_address::keep_address_canonical;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::copy_key::KeyName;
 use crate::components::link_preview::LinkPreview;
-use crate::components::media_embed::MediaEmbed;
+use crate::components::media_embed::{is_embed_url, MediaEmbed};
 use crate::components::mention_text::{normalise_mention_pubkey, MentionText};
 use crate::components::message_input::MessageInput;
 use crate::components::pager::{pager_visible, Pager};
@@ -70,14 +70,14 @@ use crate::relay::RelayConnection;
 use crate::stores::channels::{
     roots_key, topic_key, use_channel_store, ChannelMeta, FallbackReason, OwnReply,
 };
-use crate::stores::read_position::use_read_positions;
 use crate::stores::subs_panel::{toggle_label, SubscribeToggle};
 use crate::stores::topic_read::{read_mark_for, use_topic_read};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, Zone, ZoneVisibility};
 use crate::utils::format_relative_time;
 use crate::utils::lookup::{
-    deadline_for, key_state_memo, zone_is_encrypted, zone_is_gated, Lookup,
+    deadline_after_sign_in, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated,
+    Lookup,
 };
 use crate::utils::section_url::{canonical_topic_path, find_by_section_slug, section_path};
 use crate::utils::slug_hash::matches_topic_slug;
@@ -86,9 +86,9 @@ use crate::utils::zone_theme::zone_accent_style_cfg;
 
 use crate::topics::pages::post_anchor_id;
 use crate::topics::{
-    board_events, edit_tags, edit_target_of, find_held, find_topic_root, first_line,
-    latest_version, parent_of, scroll_target, topic_reply_tags, view_key, PageCard, PageSelector,
-    QuotedRef, ReplyView, TopicPage, TopicPageState,
+    board_events, caught_up_target, edit_tags, edit_target_of, find_held, find_topic_root,
+    first_line, latest_version, parent_of, scroll_target, topic_reply_tags, view_key, PageCard,
+    PageSelector, QuotedRef, ReplyView, TopicPage, TopicPageState,
 };
 
 use super::section::{category_display_name, resolve_channel};
@@ -394,9 +394,9 @@ fn resolve_section_channel(
 #[component]
 pub fn ThreadPage() -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
+    let sign_in = relay.sign_in();
     let auth = use_auth();
     let store = use_channel_store();
-    let read_store = use_read_positions();
     let topic_read = use_topic_read();
     let subs = crate::stores::thread_subs::try_use_thread_subs();
     let zone_access = use_zone_access();
@@ -449,6 +449,9 @@ pub fn ThreadPage() -> impl IntoView {
     // Whether the missing-root walk has restarted the channel's history
     // window from the newest page (see the walk below). Absence is only
     // concluded after the walk covered the newest messages too.
+    let groups = crate::components::topic_groups::Session::new(Memo::new(move |_| {
+        resolved_channel.get().map(|c| c.id)
+    }));
     let restarted = StoredValue::new(false);
 
     // Pod container for images attached in this thread: the channel's zone.
@@ -493,33 +496,6 @@ pub fn ThreadPage() -> impl IntoView {
         }
         events
     });
-
-    // Mark the channel read when a topic in it is opened (BBS reading flow).
-    //
-    // Deep-linking straight into a thread (without passing through the section
-    // topic list) must also clear the index "N new" chip, so this mirrors the
-    // section page: record the LATEST kind-42 message's id + created_at via
-    // ReadPositionStore::mark_read. The index Memo subscribes to
-    // `read_timestamps()` and re-runs to clear the chip on return.
-    //
-    // Gated on the latest message id so it only re-fires when a newer message
-    // actually arrives — never on every render.
-    {
-        let last_marked = RwSignal::new(String::new());
-        Effect::new(move |_| {
-            let cid = match resolved_channel.get() {
-                Some(ch) => ch.id,
-                None => return,
-            };
-            let latest = held_events.with(|events| crate::topics::latest_post(events));
-            if let Some((last_id, last_ts)) = latest {
-                if last_marked.get_untracked() != last_id {
-                    read_store.mark_read(&cid, &last_id, last_ts);
-                    last_marked.set(last_id);
-                }
-            }
-        });
-    }
 
     // The topic root event whose id maps to the :topic slug.
     // The root, once seen, is kept: the bounded channel window can evict it.
@@ -622,7 +598,12 @@ pub fn ThreadPage() -> impl IntoView {
     // from cache), before this channel's kind-42 history has even been
     // requested. Re-armed per topic: the route component is reused across
     // topics.
-    let deadline = deadline_for(move || (category_slug(), section_param(), topic_param()));
+    // In a members-only zone the deadline starts again once signed in.
+    let deadline = deadline_after_sign_in(
+        move || (category_slug(), section_param(), topic_param()),
+        move || zone_is_gated(&category_slug(), &load_zones()),
+        sign_in,
+    );
     // In an encrypted zone the root may be a sealed original still under its
     // envelope id until the member's keys arrive. No zone-key store means
     // nothing here can decrypt, so there is nothing to wait for.
@@ -667,6 +648,16 @@ pub fn ThreadPage() -> impl IntoView {
         })
     });
     let loading = Memo::new(move |_| lookup.get().is_loading());
+    crate::components::section_visitors::observe(
+        Memo::new(move |_| {
+            if has_zone_access.get() && lookup.get() == Lookup::Found {
+                resolved_channel.get().map(|c| c.id)
+            } else {
+                None
+            }
+        }),
+        false,
+    );
 
     // A missing root: a topic slug is a prefix of the root's id, which the
     // relay cannot match, but any loaded reply names the full root id in its
@@ -697,7 +688,7 @@ pub fn ThreadPage() -> impl IntoView {
             let slug = topic_param();
             let named = held_events.with(|events| {
                 events.iter().find_map(|e| {
-                    nostr_bbs_core::sealed::reply_root_of(e)
+                    nostr_bbs_sealed_original::reply_root_of(e)
                         .filter(|r| matches_topic_slug(r, &slug))
                         .map(str::to_lowercase)
                 })
@@ -748,9 +739,54 @@ pub fn ThreadPage() -> impl IntoView {
             ThreadAddress::parse(q.get("page").as_deref(), q.get("focus").as_deref(), &hash)
         })
     });
+    // Keep linked post focus across old URLs, including a sealed root's
+    // original ID. A failed lookup leaves the original topic accessible.
+    let redirect = Memo::new(move |_| {
+        let ch = resolved_channel.get()?;
+        let param = topic_param();
+        groups.snapshot.with(|s| {
+            if s.channel != ch.id {
+                return None;
+            }
+            let group = s.groups.iter().find(|g| {
+                g.roots[1..]
+                    .iter()
+                    .flatten()
+                    .any(|id| matches_topic_slug(id, &param))
+            })?;
+            let path = canonical_topic_path(
+                &ch,
+                &crate::utils::slug_hash::topic_slug(group.primary()),
+                Some(group.primary()),
+                &load_zones(),
+            )?;
+            let focus = address
+                .get()
+                .focus
+                .or_else(|| topic_root.get().map(|r| r.id));
+            Some(focus.map_or_else(|| path.clone(), |id| focus_href(&path, &id)))
+        })
+    });
+    Effect::new(move |_| {
+        if let Some(path) = redirect.get() {
+            navigate.with_value(|nav| {
+                nav(
+                    &path,
+                    NavigateOptions {
+                        replace: true,
+                        scroll: false,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+    });
     let retry = RwSignal::new(0u32);
     let is_authed = auth.is_authenticated();
     let open_key = Memo::new(move |_| {
+        if redirect.get().is_some() {
+            return None;
+        }
         if !has_zone_access.get() {
             return None;
         }
@@ -841,7 +877,25 @@ pub fn ThreadPage() -> impl IntoView {
                 store.close_topic_page(cur);
                 focus_retried.set_value(false);
             }
-            let mark = untrack(|| read_mark_for(subs.as_ref(), &topic_read, &key.root));
+            let mark = untrack(|| {
+                groups.snapshot.with(|state| {
+                    let mark_for = |id: &str| read_mark_for(subs.as_ref(), &topic_read, id);
+                    match state.find(&key.root) {
+                        Some(g) => g
+                            .roots
+                            .iter()
+                            .map(|keys| {
+                                keys.iter()
+                                    .filter_map(|k| mark_for(k))
+                                    .max()
+                                    .unwrap_or_default()
+                            })
+                            .min()
+                            .filter(|m| *m > 0),
+                        None => mark_for(&key.root),
+                    }
+                })
+            });
             let selector = key.address.selector(mark);
             note_open(selector.clone(), mark);
             last_opened.set_value(Some(key.clone()));
@@ -990,7 +1044,7 @@ pub fn ThreadPage() -> impl IntoView {
                         retried_child.set_value(Some(focus.to_string()));
                         navigate.with_value(|nav| {
                             nav(
-                                &base_href(&focus_href(&path, &parent)),
+                                &focus_href(&path, &parent),
                                 NavigateOptions {
                                     replace: true,
                                     scroll: false,
@@ -1023,7 +1077,7 @@ pub fn ThreadPage() -> impl IntoView {
         settled_for.set_value(Some(next));
         navigate.with_value(|nav| {
             nav(
-                &base_href(&format!("{path}{}", settled.query())),
+                &format!("{path}{}", settled.query()),
                 NavigateOptions {
                     replace: true,
                     scroll: false,
@@ -1034,7 +1088,8 @@ pub fn ThreadPage() -> impl IntoView {
     });
 
     // After paint, once per open: scroll to the linked post (outlined), else
-    // to the first unread post on the page, else stay at the top. The read
+    // to the first unread post on the page, else (everything read, last
+    // page) to the newest post, else stay at the top. The read
     // mark used is the one the page opened with, so marking the page read
     // below does not take the target away.
     Effect::new(move |_| {
@@ -1043,6 +1098,7 @@ pub fn ThreadPage() -> impl IntoView {
                 (
                     scroll_target(&s.page, &s.cards, open_mark.get_value()),
                     s.page.focus.is_some(),
+                    caught_up_target(&s.page, &s.cards, open_mark.get_value()),
                 )
             })
         }) else {
@@ -1060,8 +1116,11 @@ pub fn ThreadPage() -> impl IntoView {
         // the first open and live updates never move focus.
         let turned = page_turn.try_update_value(std::mem::take).unwrap_or(false);
         let ids: Vec<String> = match target {
-            (Some(id), _) => child.into_iter().chain([id]).collect(),
-            (None, _) => Vec::new(),
+            (Some(id), _, _) => child.into_iter().chain([id]).collect(),
+            // Everything read: land on the newest post, unless the reader
+            // turned to this page themselves (that opens at its heading).
+            (None, _, Some(last)) if !turned => vec![last],
+            (None, _, _) => Vec::new(),
         };
         let flash = target.1;
         request_animation_frame(move || {
@@ -1074,12 +1133,28 @@ pub fn ThreadPage() -> impl IntoView {
         });
     });
 
+    let reads = crate::stores::read_state::use_read_state();
+    Effect::new(move |_| {
+        shown.with(|page| {
+            if let Some(page) = page {
+                if page.page.merged.is_empty() {
+                    topic_root.with(|root| reads.record_page(root.as_ref(), &page.cards));
+                } else {
+                    reads.record_page(None, &page.cards);
+                }
+            }
+        });
+    });
+
     // Then mark what the reader has seen: up to the newest post on the page
     // shown, never further (a later page stays unread).
     Effect::new(move |_| {
         let Some((keys, upto)) = shown.with(|s| {
-            s.as_ref()
-                .and_then(|s| s.read_upto.map(|upto| (s.page.keys.clone(), upto)))
+            s.as_ref().and_then(|s| {
+                s.read_upto
+                    .filter(|_| s.page.merged.is_empty())
+                    .map(|upto| (s.page.keys.clone(), upto))
+            })
         }) else {
             return;
         };
@@ -1092,10 +1167,38 @@ pub fn ThreadPage() -> impl IntoView {
     if let Some(subs) = subs {
         subs.mark_read_while_viewing_ids(
             move || shown.with(|s| s.as_ref().map(|s| s.page.keys.clone()).unwrap_or_default()),
-            move || shown.with(|s| s.as_ref().and_then(|s| s.read_upto)),
+            move || {
+                shown.with(|s| {
+                    s.as_ref()
+                        .filter(|s| s.page.merged.is_empty())
+                        .and_then(|s| s.read_upto)
+                })
+            },
         );
     }
 
+    Effect::new(move |_| {
+        shown.with(|s| {
+            let Some(page) = s.as_ref().filter(|s| !s.page.merged.is_empty()) else {
+                return;
+            };
+            for (i, (ids, until)) in page.page.merged.iter().enumerate() {
+                let upto = if i == 0 && page.appended > 0 {
+                    page.read_upto
+                } else {
+                    *until
+                };
+                if let Some(t) = upto {
+                    for id in ids {
+                        topic_read.mark(id, t);
+                        if let Some(follows) = subs {
+                            follows.mark_group_page_read(id, t);
+                        }
+                    }
+                }
+            }
+        });
+    });
     // Section href (hashed) for breadcrumb back-link — REAL section name shown.
     let section_href = move || {
         match resolved_channel.get() {
@@ -1112,6 +1215,15 @@ pub fn ThreadPage() -> impl IntoView {
             .unwrap_or_else(|| "Section".to_string())
     };
     let topic_title = move || {
+        if let Some(name) = topic_root.with(|r| {
+            r.as_ref().and_then(|root| {
+                groups
+                    .snapshot
+                    .with(|s| s.find(&root.id).and_then(|g| groups.title(g)))
+            })
+        }) {
+            return name;
+        }
         root_view
             .get()
             .map(|r| first_line(&r.content))
@@ -1160,7 +1272,7 @@ pub fn ThreadPage() -> impl IntoView {
         }
         let mut ids = vec![signed.id.to_ascii_lowercase()];
         ids.extend(
-            nostr_bbs_core::sealed::parse_sealed(&signed.tags)
+            nostr_bbs_sealed_original::parse_sealed(&signed.tags)
                 .map(|s| s.inner_id.to_ascii_lowercase()),
         );
         match store.topic_own_reply(&root, signed) {
@@ -1184,7 +1296,7 @@ pub fn ThreadPage() -> impl IntoView {
                 let _ = last_opened.try_set_value(Some(OpenKey { address, ..key }));
                 navigate.try_with_value(|nav| {
                     nav(
-                        &base_href(&focus_href(&path, &own)),
+                        &focus_href(&path, &own),
                         NavigateOptions {
                             scroll: false,
                             ..Default::default()
@@ -1258,6 +1370,14 @@ pub fn ThreadPage() -> impl IntoView {
 
             let relay = relay.clone();
             let reply_root = root.id.to_ascii_lowercase();
+            // An unsent reply goes back into the box, unless the page has gone
+            // or shows another topic by then.
+            let written_for = reply_root.clone();
+            let put_back = move |text: String| {
+                if opened_root.try_get_untracked().flatten() == Some(written_for) {
+                    let _ = restore_failed.try_set(Some(text));
+                }
+            };
             spawn_local(async move {
                 // Encrypted zone (ADR-2016): encrypt to the zone key, or refuse
                 // without one and hand the draft back.
@@ -1265,40 +1385,21 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(u) => u,
                     Err(e) => {
                         toasts.show(e, ToastVariant::Error);
-                        let _ = restore_failed.try_set(Some(original.clone()));
+                        put_back(original);
                         return;
                     }
                 };
                 match auth.sign_event_async(unsigned).await {
-                    Ok(signed) => {
-                        let original_for_ack = original.clone();
-                        let accepted_event = signed.clone();
-                        let reply_root = reply_root.clone();
-                        let on_ok = Rc::new(move |accepted: bool, message: String| {
-                            if accepted {
-                                on_own_reply(accepted_event.clone(), reply_root.clone());
-                                return;
-                            }
-                            let reason = if let Some(why) =
-                                crate::zone_crypto::explain_relay_rejection(&message)
-                            {
-                                why
-                            } else if message.trim().is_empty() {
-                                "Reply rejected by relay".to_string()
-                            } else {
-                                format!("Reply rejected: {message}")
-                            };
-                            toasts.show(reason, ToastVariant::Error);
-                            let _ = restore_failed.try_set(Some(original_for_ack.clone()));
-                        });
-                        if let Err(e) = relay.publish_with_ack(&signed, Some(on_ok)) {
-                            toasts.show(format!("Send failed: {e}"), ToastVariant::Error);
-                            let _ = restore_failed.try_set(Some(original.clone()));
+                    Ok(signed) => match zone_writer.publish(&relay, &signed).await {
+                        Ok(()) => on_own_reply(signed, reply_root),
+                        Err(why) => {
+                            toasts.show(why, ToastVariant::Error);
+                            put_back(original);
                         }
-                    }
+                    },
                     Err(e) => {
                         toasts.show(format!("Failed to sign reply: {e}"), ToastVariant::Error);
-                        let _ = restore_failed.try_set(Some(original.clone()));
+                        put_back(original);
                     }
                 }
             });
@@ -1334,6 +1435,8 @@ pub fn ThreadPage() -> impl IntoView {
     // The id of the post currently being edited (original event id), or `None`.
     // Author-gated at the affordance level (only the post's author sees Edit).
     let editing_id = RwSignal::<Option<String>>::new(None);
+    // Back into the edit box when an edit was not published.
+    let edit_restore = RwSignal::<Option<String>>::new(None);
     let my_pubkey = Signal::derive(move || auth.pubkey().get().unwrap_or_default());
 
     // Publish an edit: a kind-42 replacing `target_id` with `new_content`. The
@@ -1379,6 +1482,17 @@ pub fn ThreadPage() -> impl IntoView {
                     tags.push(vec!["p".to_string(), hex]);
                 }
             }
+            let typed = new_content.clone();
+            // An edit that was not published goes back into the box, unless
+            // the member has closed it or opened another post since.
+            let still_open =
+                move || editing_id.try_get_untracked().flatten() == Some(target_id.clone());
+            let open = still_open.clone();
+            let put_back = move |text: String| {
+                if open() {
+                    let _ = edit_restore.try_set(Some(text));
+                }
+            };
             let unsigned = nostr_bbs_core::UnsignedEvent {
                 pubkey,
                 created_at: now,
@@ -1397,37 +1511,32 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(u) => u,
                     Err(e) => {
                         toasts.show(e, ToastVariant::Error);
+                        put_back(typed);
                         return;
                     }
                 };
                 match auth.sign_event_async(unsigned).await {
                     Ok(signed) => {
-                        let on_ok = Rc::new(move |accepted: bool, message: String| {
-                            if !accepted {
-                                let reason = if let Some(why) =
-                                    crate::zone_crypto::explain_relay_rejection(&message)
-                                {
-                                    why
-                                } else if message.trim().is_empty() {
-                                    "Edit rejected by relay".to_string()
-                                } else {
-                                    format!("Edit rejected: {message}")
-                                };
-                                toasts.show(reason, ToastVariant::Error);
-                            } else {
+                        match zone_writer.publish(&relay, &signed).await {
+                            Ok(()) => {
                                 toasts.show("Post edited".to_string(), ToastVariant::Success);
+                                // The member may have opened another one since.
+                                if still_open() {
+                                    let _ = editing_id.try_set(None);
+                                }
                             }
-                        });
-                        if let Err(e) = relay.publish_with_ack(&signed, Some(on_ok)) {
-                            toasts.show(format!("Edit failed: {e}"), ToastVariant::Error);
+                            Err(why) => {
+                                toasts.show(why, ToastVariant::Error);
+                                put_back(typed);
+                            }
                         }
                     }
                     Err(e) => {
                         toasts.show(format!("Failed to sign edit: {e}"), ToastVariant::Error);
+                        put_back(typed);
                     }
                 }
             });
-            editing_id.set(None);
         })
     };
 
@@ -1483,11 +1592,31 @@ pub fn ThreadPage() -> impl IntoView {
         })
     };
 
+    let render_root = move |root: ReplyView| {
+        view! {
+            <RootPost
+                post=root
+                media_target=thread_media_target
+                my_pubkey=my_pubkey
+                editing_id=editing_id
+                edit_restore=edit_restore
+                on_save_edit=publish_edit
+                on_reply=on_reply
+                can_reply=is_authed.into()
+                is_admin=is_admin
+                on_delete=publish_delete
+            />
+        }
+    };
+
     // One card of the page: a post (with the posts answering it), a deleted
     // post's fixed line, or an encrypted post's placeholder.
     let render_card = move |card: PageCard| {
         match card {
         PageCard::Post { reply, children } => {
+            if root_view.try_with(|r| r.as_ref().is_some_and(|r| r.id == reply.id)).unwrap_or(false) {
+                return render_root(reply).into_any();
+            }
             let children = (!children.is_empty()).then(|| {
                 view! {
                     <div class="ml-6 sm:ml-10 mt-2 space-y-2 border-l border-gray-700/60 pl-3">
@@ -1499,6 +1628,7 @@ pub fn ThreadPage() -> impl IntoView {
                                     media_target=thread_media_target
                                     my_pubkey=my_pubkey
                                     editing_id=editing_id
+                                    edit_restore=edit_restore
                                     on_save_edit=publish_edit
                                     on_reply=on_reply
                                     can_reply=is_authed.into()
@@ -1517,6 +1647,7 @@ pub fn ThreadPage() -> impl IntoView {
                         media_target=thread_media_target
                         my_pubkey=my_pubkey
                         editing_id=editing_id
+                        edit_restore=edit_restore
                         on_save_edit=publish_edit
                         on_reply=on_reply
                         can_reply=is_authed.into()
@@ -1544,9 +1675,10 @@ pub fn ThreadPage() -> impl IntoView {
             view! {
                 <div
                     id=post_anchor_id(&id)
-                    class="h-12 flex items-center px-4 rounded-lg border border-gray-700/50 bg-gray-800/30 text-sm text-gray-500 truncate scroll-mt-20"
+                    class="min-h-12 py-2 px-4 flex flex-col justify-center rounded-lg border border-gray-700/50 bg-gray-800/30 text-sm text-gray-500 scroll-mt-20"
                 >
-                    {note}
+                    <span class="truncate">{note}</span>
+                    {crate::components::key_offer::key_offer_for(note)}
                 </div>
             }
             .into_any()
@@ -1556,33 +1688,44 @@ pub fn ThreadPage() -> impl IntoView {
 
     // "N replies · page 4 of 13" above the posts.
     let count_text = move || {
-        shown.with(|s| match s {
-            None => String::new(),
-            Some(s) if s.fallback.is_some() => "Newest replies".to_string(),
-            Some(s) => {
-                let n = s.page.total.saturating_sub(1).saturating_add(s.appended);
-                let replies = match n {
-                    0 => "No replies yet".to_string(),
-                    1 => "1 reply".to_string(),
-                    n => format!("{n} replies"),
-                };
-                if s.page.pages > 1 {
-                    format!("{replies} \u{B7} page {} of {}", s.page.page, s.page.pages)
-                } else {
-                    replies
+        shown
+            .try_with(|s| match s {
+                None => String::new(),
+                Some(s) if s.fallback.is_some() => "Newest replies".to_string(),
+                Some(s) => {
+                    let n = s.page.total.saturating_sub(1).saturating_add(s.appended);
+                    let replies = match n {
+                        0 => "No replies yet".to_string(),
+                        1 => "1 reply".to_string(),
+                        n => format!("{n} replies"),
+                    };
+                    if s.page.pages > 1 {
+                        format!("{replies} \u{B7} page {} of {}", s.page.page, s.page.pages)
+                    } else {
+                        replies
+                    }
                 }
-            }
-        })
+            })
+            .unwrap_or_default()
     };
 
     // The painted page: count, pager, the root on page 1, the cards, the new
     // replies line (its space is always held, so it never pushes anything)
     // and the pager again.
+    //
+    // Every read in these closures is a `try_`: they sit several render
+    // levels below the page and read page-owned memos (`shown`, `position`,
+    // `root_view`) that the channel store drives. Leptos 0.7 can run them once
+    // more after the page's owner is disposed (see
+    // `history_loader::read_cursor`); a store write in that window (such as
+    // the reader's own reply being placed on the page) would make a plain
+    // `get` panic and take the whole client down.
     let ready_view = move || {
         let pager = move |label: &'static str, id: &'static str| {
             move || {
                 position
-                    .get()
+                    .try_get()
+                    .flatten()
                     .filter(|(_, pages, fallback)| pager_visible(*pages, fallback.is_some()))
                     .map(|(page, pages, _)| {
                         view! {
@@ -1607,28 +1750,17 @@ pub fn ThreadPage() -> impl IntoView {
                 {count_text}
             </h3>
             {move || {
-                position.get().and_then(|(_, _, fallback)| fallback).map(|reason| view! {
+                position.try_get().flatten().and_then(|(_, _, fallback)| fallback).map(|reason| view! {
                     <p class="mb-3 text-sm text-amber-300/90" role="note">{fallback_note(reason)}</p>
                 })
             }}
             {pager("Pages", "thread-pager-top")}
             {move || {
-                (position.get().map(|(page, _, _)| page) == Some(1))
-                    .then(|| root_view.get())
+                shown.try_with(|s| s.as_ref().is_some_and(|s| s.page.page == 1 && s.page.merged.is_empty()))
+                    .unwrap_or(false)
+                    .then(|| root_view.try_get().flatten())
                     .flatten()
-                    .map(|root| view! {
-                        <RootPost
-                            post=root
-                            media_target=thread_media_target
-                            my_pubkey=my_pubkey
-                            editing_id=editing_id
-                            on_save_edit=publish_edit
-                            on_reply=on_reply
-                            can_reply=is_authed.into()
-                            is_admin=is_admin
-                            on_delete=publish_delete
-                        />
-                    })
+                    .map(render_root)
             }}
             <div class="space-y-3 mt-4">
                 <For
@@ -1643,14 +1775,16 @@ pub fn ThreadPage() -> impl IntoView {
             </div>
             <div class="h-10 mt-3 flex items-center" aria-live="polite">
                 {move || {
-                    let (n, target) = shown.with(|s| {
-                        s.as_ref().filter(|s| s.new_elsewhere > 0).map(|s| {
-                            (
-                                s.new_elsewhere,
-                                new_replies_page(s.page.total, s.appended, s.new_elsewhere),
-                            )
+                    let (n, target) = shown
+                        .try_with(|s| {
+                            s.as_ref().filter(|s| s.new_elsewhere > 0).map(|s| {
+                                (
+                                    s.new_elsewhere,
+                                    new_replies_page(s.page.total, s.appended, s.new_elsewhere),
+                                )
+                            })
                         })
-                    })?;
+                        .flatten()?;
                     let text = if n == 1 {
                         "1 new reply \u{2014} go to the last page".to_string()
                     } else {
@@ -1661,7 +1795,7 @@ pub fn ThreadPage() -> impl IntoView {
                     // current page (that ignores the query).
                     Some(view! {
                         <a
-                            href=move || base_href(&page_href(&topic_path.get(), target))
+                            href=move || base_href(&page_href(&topic_path.try_get().unwrap_or_default(), target))
                             class="text-sm font-medium text-[color:var(--zone-accent)] underline hover:opacity-80"
                             on:click=move |_| page_turn.set_value(true)
                         >
@@ -1676,7 +1810,7 @@ pub fn ThreadPage() -> impl IntoView {
 
     view! {
         <Show
-            when=move || has_zone_access.get()
+            when=move || has_zone_access.try_get().unwrap_or(false)
             fallback=move || view! { <AccessDenied zone_id=category_slug() /> }
         >
         // Carry the zone accent through to this page (#29): `:category` IS the
@@ -1736,6 +1870,9 @@ pub fn ThreadPage() -> impl IntoView {
             // failed, the error card below speaks for the page and no heading
             // is drawn. Colour comes from the Tailwind text utilities so the
             // light palette in `stores/preferences.rs` applies.
+            <crate::components::zone_rotation_notice::ZoneRotationNotice zone_slug=Signal::derive(move || {
+                params.try_with(|p| p.get("category").unwrap_or_default()).unwrap_or_default()
+            }) />
             {move || {
                 // `try_get`/`try_with`: see the breadcrumb above.
                 let title = match lookup.try_get()? {
@@ -1785,7 +1922,11 @@ pub fn ThreadPage() -> impl IntoView {
                     ),
                     Lookup::TimedOut => (
                         "Topic Unavailable",
-                        "This topic did not finish loading. Check your connection and try again.",
+                        timeout_detail(
+                            zone_is_gated(&category_slug(), &load_zones()),
+                            sign_in.try_get()?.page_reason(auth.state().try_get()?.is_nip07),
+                            "This topic did not finish loading. Check your connection and try again.",
+                        ),
                     ),
                     Lookup::KeysTimedOut => (
                         "Topic Unavailable",
@@ -1877,7 +2018,7 @@ pub fn ThreadPage() -> impl IntoView {
                     && loading.try_get() == Some(false)
             }>
                 <div id="thread-reply-composer" class="mt-6 bg-gray-800 border border-gray-700 rounded-lg p-3">
-                    {move || reply_target.get().map(|t| view! {
+                    {move || reply_target.try_get().flatten().map(|t| view! {
                         <div class="flex items-center gap-2 mb-2 px-2 py-1.5 rounded bg-gray-900/60 border-l-2 border-[color:var(--zone-accent)] text-xs">
                             <span class="text-gray-400 shrink-0">"Replying to"</span>
                             <span class="text-[color:var(--zone-accent)] font-medium shrink-0">{t.author.clone()}</span>
@@ -1894,6 +2035,9 @@ pub fn ThreadPage() -> impl IntoView {
                         on_send_with_mentions=send_callback
                         enable_image_upload=true
                         media_target=thread_media_target
+                        destination=Signal::derive(move || {
+                            format!("{}/{}/{}", category_slug(), section_param(), topic_param())
+                        })
                         restore_failed=restore_failed
                     />
                 </div>
@@ -1918,22 +2062,6 @@ fn extract_urls(text: &str) -> Vec<String> {
     urls
 }
 
-/// Whether a URL is an inline-media resource (image, direct video, or YouTube).
-fn is_media_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    let path = lower.split('?').next().unwrap_or(&lower);
-    let media_exts = [
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".mp4", ".webm", ".ogg", ".ogv", ".mov",
-        ".m4v",
-    ];
-    for ext in &media_exts {
-        if path.ends_with(ext) {
-            return true;
-        }
-    }
-    lower.contains("youtube.com/watch") || lower.contains("youtu.be/")
-}
-
 /// Body of a post: mention-rendered text, inline media embeds for media URLs,
 /// and a link-preview card for the first non-media URL.
 #[component]
@@ -1950,27 +2078,34 @@ fn PostBody(
     tags: Option<Vec<Vec<String>>>,
 ) -> impl IntoView {
     let urls = extract_urls(&content);
-    let (media_urls, link_urls): (Vec<_>, Vec<_>) = urls.into_iter().partition(|u| is_media_url(u));
-    // No link preview for a zone-encrypted post (ADR-2016): fetching one would
-    // hand the URL to the preview worker, outside the zone. The `zk` tag
-    // survives decryption, so the post's own tags say whether it was sealed.
-    let zone_encrypted = tags.as_deref().is_some_and(crate::zone_crypto::has_zk_tag);
-    let first_link = if zone_encrypted {
-        None
-    } else {
-        link_urls.into_iter().next()
-    };
+    let (media_urls, link_urls): (Vec<_>, Vec<_>) = urls.into_iter().partition(|u| is_embed_url(u));
+    // A post in an encrypted zone gets a card only for a site on the preview
+    // allow-list (ADR-2016, 2026-11-30): fetching one hands the URL to the
+    // preview worker, outside the zone. Judged by the zone (the route's
+    // `:category`) as well as the post's own `zk` tag, so a plaintext post in
+    // an encrypted zone is gated too.
+    let in_encrypted_zone = leptos_router::hooks::use_params_map()
+        .with_untracked(|p| p.get("category"))
+        .map_or_else(
+            || crate::components::link_preview::category_in_encrypted_zone(""),
+            |c| crate::components::link_preview::category_in_encrypted_zone(&c),
+        );
+    let zone_encrypted =
+        in_encrypted_zone || tags.as_deref().is_some_and(crate::zone_crypto::has_zk_tag);
+    let first_link = crate::components::link_preview::card_link(link_urls, zone_encrypted);
     // Hide embedded media URLs from the visible text — the embed below (with its
     // own hover "open full" icon) is the representation.
     let text = crate::components::mention_text::strip_media_urls(&content, &media_urls);
+    let offer = crate::components::key_offer::key_offer_for(&content);
     let tags = tags.unwrap_or_default();
     view! {
         <>
             {(!text.is_empty()).then(|| view! { <MentionText content=text tags=tags /> })}
+            {offer}
             {media_urls
                 .into_iter()
                 .enumerate()
-                .map(|(position, u)| view! { <MediaEmbed url=u position=position /> })
+                .map(|(position, u)| view! { <MediaEmbed url=u position=position encrypted_zone=zone_encrypted /> })
                 .collect_view()}
             {first_link.map(|u| view! { <LinkPreview url=u /> })}
         </>
@@ -2000,10 +2135,11 @@ fn EditControls(
     editing_id: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let pid = post_id.clone();
-    let is_author = Signal::derive(move || is_own_post(&my_pubkey.get(), &post_pubkey));
+    let is_author =
+        Signal::derive(move || is_own_post(&my_pubkey.try_get().unwrap_or_default(), &post_pubkey));
     let pid_click = pid.clone();
     move || {
-        if !is_author.get() {
+        if !is_author.try_get().unwrap_or_default() {
             return None;
         }
         let pid = pid_click.clone();
@@ -2037,8 +2173,9 @@ fn DeleteControls(
     is_admin: Signal<bool>,
     on_delete: Callback<String>,
 ) -> impl IntoView {
-    let can_delete =
-        Signal::derive(move || is_admin.get() || is_own_post(&my_pubkey.get(), &post_pubkey));
+    let can_delete = Signal::derive(move || {
+        is_admin.get() || is_own_post(&my_pubkey.try_get().unwrap_or_default(), &post_pubkey)
+    });
     let show_confirm = RwSignal::new(false);
     let pid = StoredValue::new(post_id);
     let on_confirm = Callback::new(move |()| on_delete.run(pid.get_value()));
@@ -2057,7 +2194,7 @@ fn DeleteControls(
     };
 
     view! {
-        <Show when=move || can_delete.get()>
+        <Show when=move || can_delete.try_get().unwrap_or_default()>
             <button
                 class="ml-auto opacity-60 hover:opacity-100 text-xs text-gray-500 hover:text-red-400 transition-colors flex items-center gap-1"
                 title="Delete post"
@@ -2161,8 +2298,8 @@ fn PostLinkButton(post_id: String) -> impl IntoView {
 }
 
 /// The topic's subscribe button in the heading (what swiping left on a post
-/// does): a real `<button>` with `aria-pressed`, shown to signed-in members,
-/// as the topic list's bell is. Its slot is always laid out at the button's
+/// does): a real `<button>` with `aria-pressed`, shown to signed-in members.
+/// Its slot is always laid out at the button's
 /// size, so the button appearing later (sign-in settling) moves nothing.
 #[component]
 fn TopicSubscribeButton() -> impl IntoView {
@@ -2174,18 +2311,18 @@ fn TopicSubscribeButton() -> impl IntoView {
                 <button
                     type="button"
                     class=move || {
-                        if pressed.get() {
+                        if pressed.try_get().unwrap_or_default() {
                             "inline-flex items-center justify-center w-full h-8 px-3 rounded-md text-xs font-medium border border-amber-400/60 text-amber-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                         } else {
                             "inline-flex items-center justify-center w-full h-8 px-3 rounded-md text-xs font-medium border border-gray-600 text-gray-300 hover:text-amber-300 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                         }
                     }
-                    aria-pressed=move || if pressed.get() { "true" } else { "false" }
-                    aria-label=move || toggle_label(pressed.get())
-                    title=move || toggle_label(pressed.get())
+                    aria-pressed=move || if pressed.try_get().unwrap_or_default() { "true" } else { "false" }
+                    aria-label=move || toggle_label(pressed.try_get().unwrap_or_default())
+                    title=move || toggle_label(pressed.try_get().unwrap_or_default())
                     on:click=move |_| ctx.toggle_subscription()
                 >
-                    {move || if pressed.get() { "Subscribed" } else { "Subscribe" }}
+                    {move || if pressed.try_get().unwrap_or_default() { "Subscribed" } else { "Subscribe" }}
                 </button>
             </Show>
         }
@@ -2199,6 +2336,8 @@ fn RootPost(
     post: ReplyView,
     my_pubkey: Signal<String>,
     editing_id: RwSignal<Option<String>>,
+    /// An edit that was not published, for the box it came from.
+    edit_restore: RwSignal<Option<String>>,
     on_save_edit: Callback<(String, String)>,
     on_reply: Callback<ReplyTarget>,
     can_reply: Signal<bool>,
@@ -2292,7 +2431,7 @@ fn RootPost(
                         // The reply row: Reply, then tips at the far right
                         // (ADR-2021), away from the emoji reactions below.
                         <div class="ml-auto flex items-center gap-3">
-                            <Show when=move || can_reply.get()>
+                            <Show when=move || can_reply.try_get().unwrap_or(false)>
                                 <button
                                     class="text-xs text-gray-500 hover:text-[color:var(--zone-accent)] transition-colors"
                                     on:click=move |_: leptos::ev::MouseEvent| {
@@ -2307,7 +2446,7 @@ fn RootPost(
                         </div>
                     </div>
                     <Show
-                        when=move || is_editing.get()
+                        when=move || is_editing.try_get().unwrap_or_default()
                         fallback={
                             let content = content.clone();
                             let tags = tags.clone();
@@ -2327,6 +2466,7 @@ fn RootPost(
                                 enable_image_upload=true
                                 media_target=media_target
                                 on_cancel_edit=cancel_edit
+                                restore_failed=edit_restore
                             />
                         </div>
                     </Show>
@@ -2345,6 +2485,8 @@ fn ReplyCard(
     reply: ReplyView,
     my_pubkey: Signal<String>,
     editing_id: RwSignal<Option<String>>,
+    /// An edit that was not published, for the box it came from.
+    edit_restore: RwSignal<Option<String>>,
     on_save_edit: Callback<(String, String)>,
     on_reply: Callback<ReplyTarget>,
     can_reply: Signal<bool>,
@@ -2400,9 +2542,15 @@ fn ReplyCard(
     // that never fires `mouseenter`.
     let engaged = RwSignal::new(false);
     let own_pubkey = post_pubkey.clone();
-    let is_own = Signal::derive(move || is_own_post(&my_pubkey.get(), &own_pubkey));
-    let controls_shown =
-        move || reply_controls_shown(engaged.get(), is_editing.get(), is_own.get());
+    let is_own =
+        Signal::derive(move || is_own_post(&my_pubkey.try_get().unwrap_or_default(), &own_pubkey));
+    let controls_shown = move || {
+        reply_controls_shown(
+            engaged.try_get().unwrap_or_default(),
+            is_editing.try_get().unwrap_or_default(),
+            is_own.try_get().unwrap_or_default(),
+        )
+    };
     let edit_post_id = post_id.clone();
     let edit_post_pubkey = post_pubkey.clone();
     let delete_post_id = post_id.clone();
@@ -2458,7 +2606,7 @@ fn ReplyCard(
                         // The reply row: Reply, then tips at the far right
                         // (ADR-2021), away from the emoji reactions below.
                         <div class="ml-auto flex items-center gap-3">
-                            <Show when=move || can_reply.get()>
+                            <Show when=move || can_reply.try_get().unwrap_or(false)>
                                 <button
                                     class="text-xs text-gray-600 hover:text-[color:var(--zone-accent)] transition-colors"
                                     on:click=move |_: leptos::ev::MouseEvent| {
@@ -2484,7 +2632,7 @@ fn ReplyCard(
                         }
                     })}
                     <Show
-                        when=move || is_editing.get()
+                        when=move || is_editing.try_get().unwrap_or_default()
                         fallback={
                             let content = content.clone();
                             let tags = tags.clone();
@@ -2504,6 +2652,7 @@ fn ReplyCard(
                                 enable_image_upload=true
                                 media_target=media_target
                                 on_cancel_edit=cancel_edit
+                                restore_failed=edit_restore
                             />
                         </div>
                     </Show>
@@ -2699,6 +2848,135 @@ mod tests {
         assert!(reopen_needed(None, &painted, true), "nothing open yet");
     }
 
+    /// The router is mounted at `FORUM_BASE`, so a path handed to
+    /// `use_navigate` must be app-relative. Wrapping it in `base_href` doubles
+    /// the base (`/community/community/…`) and lands on the 404 page; the unit
+    /// tests build with an empty base, so only this source check can see it.
+    #[test]
+    fn no_router_navigation_in_this_file_carries_the_base() {
+        let src = include_str!("thread.rs");
+        let needle = ["nav", "("].concat();
+        let wrapped = ["base", "_href("].concat();
+        let mut offenders = Vec::new();
+        let mut at = 0;
+        while let Some(found) = src[at..].find(&needle) {
+            let start = at + found;
+            let window: String = src[start..].chars().take(160).collect();
+            let first_arg = window.split(',').next().unwrap_or_default();
+            if first_arg.contains(&wrapped) {
+                offenders.push(src[..start].lines().count());
+            }
+            at = start + needle.len();
+        }
+        assert!(
+            offenders.is_empty(),
+            "navigate given a based path at lines {offenders:?}"
+        );
+    }
+
+    /// The page's view closures read page-owned reactive values only through
+    /// `try_*`. Leptos 0.7 can re-run a nested render closure after the page's
+    /// owner is disposed; a plain `get`/`with` on a disposed value panics
+    /// ("Tried to access a reactive value that has already been disposed"),
+    /// which aborts the WASM instance and leaves the client frozen until a
+    /// reload. The reactive graph cannot be driven in a unit test (no lib
+    /// target, no DOM), so this source check holds the line instead.
+    #[test]
+    fn the_page_view_never_reads_a_page_owned_value_with_a_panicking_read() {
+        let src = include_str!("thread.rs");
+        let start = src
+            .find(&["let count_text", " = move ||"].concat())
+            .expect("the view section starts at count_text");
+        let end = src[start..]
+            .find(&["#[cfg(test)]", "\nmod tests"].concat())
+            .map_or(src.len(), |e| start + e);
+        let flat: String = src[start..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let handles = [
+            "position",
+            "root_view",
+            "shown",
+            "topic_path",
+            "reply_target",
+            "can_reply",
+            "has_zone_access",
+            "lookup",
+            "phase",
+            "is_authed",
+        ];
+        let mut offenders = Vec::new();
+        for h in handles {
+            for read in [".get()", ".with("] {
+                let needle = [h, read].concat();
+                if flat.contains(&needle) {
+                    offenders.push(needle);
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "panicking reads of page-owned values in the view: {offenders:?}"
+        );
+    }
+
+    /// A post card's own reactive values (and the reaction bar's) are read only
+    /// through `try_*` as well. Cards are keyed by content, so an edit, a
+    /// decrypt or a new child reply disposes and rebuilds a card on a live
+    /// page; its nested closures stay subscribed to app-level stores
+    /// (reactions, thread subscriptions, the profile cache) for a task hop
+    /// longer, and a store write in that window re-runs them against the
+    /// disposed card. Same panic, same frozen client, as the page-level case.
+    #[test]
+    fn a_post_card_never_reads_its_own_values_with_a_panicking_read() {
+        let flatten =
+            |src: &str| -> String { src.chars().filter(|c| !c.is_whitespace()).collect() };
+        let thread = flatten(include_str!("thread.rs"));
+        let bar = flatten(include_str!("../components/reaction_bar.rs"));
+        let checks: [(&str, &String, &[&str]); 2] = [
+            (
+                "thread.rs",
+                &thread,
+                &[
+                    "is_author",
+                    "can_delete",
+                    "pressed",
+                    "is_editing",
+                    "engaged",
+                    "is_own",
+                ],
+            ),
+            (
+                "reaction_bar.rs",
+                &bar,
+                &[
+                    "reactions",
+                    "reactors",
+                    "who_open",
+                    "show_picker",
+                    "emoji_draft",
+                ],
+            ),
+        ];
+        let mut offenders = Vec::new();
+        for (file, flat, handles) in checks {
+            for h in handles {
+                for (i, _) in flat.match_indices(&[h, ".get()"].concat()) {
+                    // A longer identifier ending in the handle is another value.
+                    let before = flat[..i].chars().next_back();
+                    if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        offenders.push(format!("{file}: {h}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "panicking reads of card-owned values: {offenders:?}"
+        );
+    }
+
     #[test]
     fn a_legacy_topic_address_waits_for_its_canonical_replace() {
         const CANON: &str = "/welcome/s00405652f2bf/teddb1228c6efe63d";
@@ -2782,11 +3060,12 @@ mod tests {
     }
 
     #[test]
-    fn is_media_url_classifies_correctly() {
-        assert!(is_media_url("https://pod.example.com/a/photo.jpg"));
-        assert!(is_media_url("https://pod.example.com/a/clip.mp4?v=2"));
-        assert!(is_media_url("https://youtu.be/abc123"));
-        assert!(!is_media_url("https://example.com/article"));
+    fn is_embed_url_classifies_correctly() {
+        assert!(is_embed_url("https://pod.example.com/a/photo.jpg"));
+        assert!(is_embed_url("https://pod.example.com/a/clip.mp4?v=2"));
+        assert!(is_embed_url("https://pod.example.com/a/book.epub"));
+        assert!(is_embed_url("https://youtu.be/abc123"));
+        assert!(!is_embed_url("https://example.com/article"));
     }
 
     // ── Own-post controls (Edit/Delete on a just-sent post) ─────────────────

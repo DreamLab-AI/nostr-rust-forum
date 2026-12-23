@@ -28,6 +28,16 @@ export const PILE_TARGET = Object.freeze({
   flight: { target: 10, cap: 24 },
 });
 
+/**
+ * The most chips a table of `seats` can show at once: every stack and bet
+ * line at its ceiling, the pot at its, and `flights` stacks in the air at
+ * theirs. `breakdown` never exceeds a pile's cap, so a mesh this size never
+ * leaves a chip off.
+ */
+export function chipCapacity(seats, flights) {
+  return seats * (PILE_TARGET.stack.cap + PILE_TARGET.bet.cap) + PILE_TARGET.pot.cap + flights * PILE_TARGET.flight.cap;
+}
+
 /** Chips per column before a pile starts a new one. */
 export const COLUMN_MAX = 20;
 

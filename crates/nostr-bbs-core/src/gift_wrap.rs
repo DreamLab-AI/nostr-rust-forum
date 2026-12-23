@@ -338,22 +338,36 @@ pub fn create_rumor_kind(
 }
 
 /// The rumor as the JSON a seal carries: the unsigned event plus its NIP-01
-/// `id` (hex sha256 of the canonical form), never a `sig`.
+/// `id` (hex sha256 of the canonical array form, [`crate::event::compute_event_id`]),
+/// never a `sig`.
+///
+/// NIP-01 fixes the id through its array serialisation, so the id never
+/// depended on the build. The plaintext did: it used to be built as a
+/// `serde_json::Value` with `id` inserted, and where `id` landed depended on
+/// whether `serde_json/preserve_order` was unified into the build. It is now
+/// serialised through a fixed struct in rust-nostr's `UnsignedEvent` field
+/// order (`id, pubkey, created_at, kind, tags, content`), so the bytes are
+/// the same in every build and equal to what rust-nostr writes for the same
+/// rumor (FORUM-RUMOR-KEY-ORDER).
 pub fn rumor_json_with_id(rumor: &UnsignedEvent) -> Result<String, GiftWrapError> {
-    let mut v =
-        serde_json::to_value(rumor).map_err(|e| GiftWrapError::Serialization(e.to_string()))?;
-    let id = hex::encode(crate::event::compute_event_id(rumor));
-    match v.as_object_mut() {
-        Some(m) => {
-            m.insert("id".to_string(), serde_json::Value::String(id));
-        }
-        None => {
-            return Err(GiftWrapError::Serialization(
-                "rumor is not a JSON object".into(),
-            ))
-        }
+    #[derive(Serialize)]
+    struct RumorWire<'a> {
+        id: String,
+        pubkey: &'a str,
+        created_at: u64,
+        kind: u64,
+        tags: &'a [Vec<String>],
+        content: &'a str,
     }
-    serde_json::to_string(&v).map_err(|e| GiftWrapError::Serialization(e.to_string()))
+    let wire = RumorWire {
+        id: hex::encode(crate::event::compute_event_id(rumor)),
+        pubkey: &rumor.pubkey,
+        created_at: rumor.created_at,
+        kind: rumor.kind,
+        tags: &rumor.tags,
+        content: &rumor.content,
+    };
+    serde_json::to_string(&wire).map_err(|e| GiftWrapError::Serialization(e.to_string()))
 }
 
 // ── Layer 2: Seal ────────────────────────────────────────────────────────────
@@ -989,6 +1003,39 @@ mod tests {
         // Round-trips through the unsigned type (the extra `id` is ignored on read).
         let back: crate::event::UnsignedEvent = serde_json::from_str(&j).unwrap();
         assert_eq!(back.content, "hello");
+    }
+
+    /// FORUM-RUMOR-KEY-ORDER: the seal plaintext must not depend on whether
+    /// `serde_json/preserve_order` is unified into the build. It is exactly
+    /// the JSON rust-nostr writes for the same unsigned event with its id,
+    /// keys in the struct order `id, pubkey, created_at, kind, tags, content`.
+    /// This crate's tests build WITH `preserve_order` (dev-dependency), where
+    /// the old Value-and-insert path put `id` last.
+    #[test]
+    fn rumor_json_is_build_independent_and_matches_rust_nostr() {
+        use nostr::JsonUtil;
+        let r = super::UnsignedEvent {
+            pubkey: "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
+            created_at: 1_790_078_400,
+            kind: super::KIND_RUMOR,
+            tags: vec![
+                vec!["p".into(), "b".repeat(64)],
+                vec!["subject".into(), "quotes \" and \\ and é".into()],
+            ],
+            content: "hello\nworld \u{1F600}".into(),
+        };
+        let ours = super::rumor_json_with_id(&r).unwrap();
+
+        let upstream = nostr::UnsignedEvent {
+            id: Some(nostr::EventId::from_slice(&crate::event::compute_event_id(&r)).unwrap()),
+            pubkey: nostr::PublicKey::from_hex(&r.pubkey).unwrap(),
+            created_at: nostr::Timestamp::from(r.created_at),
+            kind: nostr::Kind::from(r.kind as u16),
+            tags: nostr::Tags::parse(r.tags.clone()).unwrap(),
+            content: r.content.clone(),
+        };
+        assert_eq!(ours, upstream.as_json());
+        assert!(ours.starts_with("{\"id\":\""), "{ours}");
     }
 
     use super::*;

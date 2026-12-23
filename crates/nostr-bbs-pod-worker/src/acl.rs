@@ -123,6 +123,52 @@ pub fn coerce_required_mode_for_acl(path: &str, method: &str) -> AccessMode {
     effective_acl_target(path, base).1
 }
 
+/// What a request on `path` must be authorised for: the resource whose ACL
+/// decides, and the mode it must grant. A sidecar is decided by the ACL of the
+/// resource it governs, not by one found for the sidecar's own name.
+pub fn access_target(path: &str, method: &str) -> (String, AccessMode) {
+    effective_acl_target(path, method_to_mode(method))
+}
+
+/// Decide a request on `path`: the ACL that applies and whether it lets
+/// `agent` through. `find` looks up the effective ACL of the path it is given,
+/// which is the one [`access_target`] names, never a sidecar's own.
+pub async fn authorise<F>(
+    path: &str,
+    method: &str,
+    agent: Option<&str>,
+    find: impl FnOnce(String) -> F,
+) -> (Option<AclDocument>, bool)
+where
+    F: std::future::Future<Output = Option<AclDocument>>,
+{
+    let (target, mode) = access_target(path, method);
+    let acl = find(target.clone()).await;
+    let allowed = evaluate_access(acl.as_ref(), agent, &target, mode);
+    (acl, allowed)
+}
+
+/// Whether `agent` is shown the listing of the container `path`: its owner is,
+/// and so is an agent the rules name with Read, as `did:nostr:<key>`.
+///
+/// Rules for a class of agents (`foaf:Agent`, `acl:AuthenticatedAgent`) are about
+/// the files. Groups are not looked up, so a rule for a group names nobody.
+pub fn may_list(
+    acl: Option<&AclDocument>,
+    agent: Option<&str>,
+    is_owner: bool,
+    path: &str,
+) -> bool {
+    if is_owner {
+        return true;
+    }
+    let mut named = acl.cloned();
+    for rule in named.iter_mut().flat_map(|doc| &mut doc.graph).flatten() {
+        rule.agent_class = None;
+    }
+    evaluate_access(named.as_ref(), agent, path, AccessMode::Read)
+}
+
 // ---------------------------------------------------------------------------
 // Kit-specific: stricter 64 KiB ACL document cap + R2/KV resolver
 // ---------------------------------------------------------------------------
@@ -712,6 +758,93 @@ mod tests {
             "/media/photo.jpg",
             AccessMode::Read
         ));
+    }
+
+    /// Everyone may read, any signed-in key may read, or one agent is named.
+    fn folder_rules(classes: &[&str], named: Option<&str>) -> AclDocument {
+        let mut graph: Vec<serde_json::Value> = classes
+            .iter()
+            .map(|class| serde_json::json!({"acl:agentClass": {"@id": class}}))
+            .collect();
+        graph.extend(named.map(|agent| serde_json::json!({"acl:agent": {"@id": agent}})));
+        for rule in &mut graph {
+            rule["acl:accessTo"] = serde_json::json!({"@id": "/f/"});
+            rule["acl:default"] = serde_json::json!({"@id": "/f/"});
+            rule["acl:mode"] = serde_json::json!({"@id": "acl:Read"});
+        }
+        serde_json::from_value(serde_json::json!({ "@graph": graph })).unwrap()
+    }
+
+    #[test]
+    fn a_container_is_listed_only_for_its_owner_and_whom_the_rules_name() {
+        const NAMED: &str = "did:nostr:named";
+        const STRANGER: &str = "did:nostr:stranger";
+        for classes in [
+            &["foaf:Agent"][..],
+            &["http://xmlns.com/foaf/0.1/Agent"],
+            &["acl:AuthenticatedAgent"],
+            &["foaf:Agent", "acl:AuthenticatedAgent"],
+            &[],
+        ] {
+            let acl = folder_rules(classes, Some(NAMED));
+            for path in ["/f/", "/f/deep/"] {
+                let list = |agent| may_list(Some(&acl), agent, false, path);
+                assert!(list(Some(NAMED)), "{classes:?} {path}");
+                assert!(!list(Some(STRANGER)), "{classes:?} {path}");
+                assert!(!list(None), "{classes:?} {path}");
+            }
+        }
+        // Reading the files and listing them are separate decisions.
+        let open = folder_rules(&["foaf:Agent"], None);
+        assert!(evaluate_access(Some(&open), None, "/f/", AccessMode::Read));
+        assert!(!may_list(Some(&open), Some(NAMED), false, "/f/"));
+        // The owner needs no rule.
+        assert!(may_list(Some(&open), Some(NAMED), true, "/f/"));
+        assert!(!may_list(None, Some(NAMED), false, "/f/"));
+    }
+
+    #[test]
+    fn a_container_is_listed_only_for_a_key_named_with_read_on_it() {
+        const NAMED: &str = "did:nostr:named";
+        let rules = |rule: serde_json::Value| -> AclDocument {
+            let everyone = serde_json::json!({
+                "acl:agentClass": {"@id": "foaf:Agent"},
+                "acl:accessTo": {"@id": "/f/"},
+                "acl:default": {"@id": "/f/"},
+                "acl:mode": {"@id": "acl:Read"},
+            });
+            serde_json::from_value(serde_json::json!({ "@graph": [everyone, rule] })).unwrap()
+        };
+        let rule = |who: &str, name: &str, mode: &str| {
+            rules(serde_json::json!({
+                who: {"@id": name},
+                "acl:accessTo": {"@id": "/f/"},
+                "acl:default": {"@id": "/f/"},
+                "acl:mode": {"@id": mode},
+            }))
+        };
+        let list = |acl: &AclDocument, path| may_list(Some(acl), Some(NAMED), false, path);
+        assert!(list(&rule("acl:agent", NAMED, "acl:Read"), "/f/"));
+        for mode in ["acl:Append", "acl:Write"] {
+            assert!(!list(&rule("acl:agent", NAMED, mode), "/f/"), "{mode}");
+        }
+        // Neither a group nor a WebID address is looked up.
+        for name in ["/groups#friends", NAMED] {
+            let group = rule("acl:agentGroup", name, "acl:Read");
+            assert!(!list(&group, "/f/"), "{name}");
+        }
+        let webid = rule("acl:agent", "https://example.com/card#me", "acl:Read");
+        assert!(!list(&webid, "/f/"));
+
+        // Named for the parent folder only: that says nothing of one below it.
+        let mut acl = rules(serde_json::json!({
+            "acl:agent": {"@id": NAMED},
+            "acl:accessTo": {"@id": "/f/"},
+            "acl:mode": {"@id": "acl:Read"},
+        }));
+        assert!(list(&acl, "/f/"));
+        acl.inherited = true;
+        assert!(!list(&acl, "/f/deep/"));
     }
 
     #[test]
@@ -1419,6 +1552,49 @@ mod tests {
             .collect()
     }
 
+    /// The decision the resource handler makes, over a store of sidecars.
+    fn may(
+        store: &std::collections::HashMap<String, Vec<u8>>,
+        agent: &str,
+        method: &str,
+        path: &str,
+    ) -> bool {
+        let find = |target: String| {
+            std::future::ready(resolve_effective_acl(
+                r2_candidates_for(&target, store),
+                None,
+            ))
+        };
+        let mut decision = std::pin::pin!(authorise(path, method, Some(agent), find));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(decision.as_mut(), &mut cx) {
+            std::task::Poll::Ready((_, allowed)) => allowed,
+            std::task::Poll::Pending => panic!("parked"),
+        }
+    }
+
+    /// `/shared/` gives the delegate Control; `/shared/x` has its own ACL that
+    /// gives them nothing. The delegate could read and replace `/shared/x.meta`,
+    /// because the folder's ACL was found for the sidecar's own name.
+    #[test]
+    fn control_of_the_folder_does_not_reach_the_meta_of_a_narrower_resource() {
+        let json = |acl: &AclDocument| serde_json::to_vec(acl).unwrap();
+        // The helper never delegates Control, so the delegate is its "owner".
+        let folder = build_delegation_acl(DELEGATE, OWNER, "/shared/", &[AccessMode::Read]);
+        let narrow = build_delegation_acl(OWNER, OWNER, "/shared/x", &[AccessMode::Read]);
+        let store = std::collections::HashMap::from([
+            ("/shared/.acl".to_string(), json(&folder)),
+            ("/shared/x.acl".to_string(), json(&narrow)),
+        ]);
+        for method in ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"] {
+            assert!(!may(&store, DELEGATE, method, "/shared/x.meta"), "{method}");
+            assert!(may(&store, OWNER, method, "/shared/x.meta"), "{method}");
+            // Controls: a sidecar with no narrower ACL, and the folder's own.
+            assert!(may(&store, DELEGATE, method, "/shared/y.meta"), "{method}");
+            assert!(may(&store, DELEGATE, method, "/shared/.meta"), "{method}");
+        }
+    }
+
     #[test]
     fn delegation_grant_is_not_masked_by_legacy_kv_owner_acl() {
         // Scenario: a pod was provisioned via the path that sets the KV
@@ -1556,5 +1732,88 @@ mod tests {
             ),
             PolicyStep::Settled(PolicyOutcome::Unavailable { .. })
         ));
+    }
+
+    // ---- JSON-LD WebID card (`profile/card.jsonld`) ----------------------
+
+    /// The ACL a JSON-LD pod is actually provisioned with covers the new card:
+    /// the world can read it (WebID verification), only the owner can change it.
+    #[test]
+    fn provisioned_profile_acl_covers_the_json_ld_card() {
+        use solid_pod_rs::webid::Layout;
+        let pk = "ab".repeat(32);
+        let owner_did = format!("did:nostr:{pk}");
+        let objects = crate::provision::pod_objects(
+            Layout::JsonLd,
+            &pk,
+            &owner_did,
+            "https://forum.example",
+            None,
+        );
+        let mut store: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+        for o in &objects {
+            if let Some(rel) = o.key.strip_prefix(&format!("pods/{pk}")) {
+                store.insert(rel.to_string(), o.body.clone());
+            }
+        }
+        assert!(store.contains_key("/profile/card.jsonld"));
+
+        let resource = "/profile/card.jsonld";
+        let effective = resolve_effective_acl(r2_candidates_for(resource, &store), None)
+            .expect("an ACL resolves for the card");
+        assert!(!evaluate_access(None, None, resource, AccessMode::Read));
+        assert!(evaluate_access(
+            Some(&effective),
+            None,
+            resource,
+            AccessMode::Read
+        ));
+        assert!(!evaluate_access(
+            Some(&effective),
+            None,
+            resource,
+            AccessMode::Write
+        ));
+        assert!(evaluate_access(
+            Some(&effective),
+            Some(&owner_did),
+            resource,
+            AccessMode::Write
+        ));
+        assert!(evaluate_access(
+            Some(&effective),
+            Some(&owner_did),
+            resource,
+            AccessMode::Control
+        ));
+        assert!(!evaluate_access(
+            Some(&effective),
+            Some(&format!("did:nostr:{}", "cd".repeat(32))),
+            resource,
+            AccessMode::Write
+        ));
+    }
+
+    /// The card's own ACL sidecar needs Control for any access, like the
+    /// legacy card's.
+    #[test]
+    fn the_json_ld_cards_acl_sidecar_needs_control() {
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld.acl", "PUT"),
+            AccessMode::Control
+        );
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld.acl", "GET"),
+            AccessMode::Control
+        );
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld", "PUT"),
+            AccessMode::Write
+        );
+        assert_eq!(
+            coerce_required_mode_for_acl("/profile/card.jsonld", "GET"),
+            AccessMode::Read
+        );
     }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "nostr-bbs-mesh"
-version = "1.0.0-beta.20"
+version = "1.0.0-beta.26"
 edition = "2021"
-description = "Federation mesh worker stub for nostr-bbs deployments (ADR-073)"
+description = "Relay-to-relay federation library for nostr-bbs: message schema, NIP-59 delivery and NIP-26 delegation checks"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-mesh"
 keywords = ["nostr", "bbs", "federation", "mesh", "decentralized"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 nostr-bbs-core = { workspace = true }

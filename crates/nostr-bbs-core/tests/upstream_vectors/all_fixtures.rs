@@ -1,27 +1,29 @@
-// crates/nostr-core/tests/upstream_vectors/all_fixtures.rs
+// crates/nostr-bbs-core/tests/upstream_vectors/all_fixtures.rs
 //! Forum-side L1 reference-vector wiring for all 13 fixtures.
 //!
-//! One test per fixture; each loads the fixture (or skips if absent) and
-//! asserts the metadata block matches the expected spec. Substrate-side
-//! crypto/wire validation hooks are stubbed pending PRD-009 F26 absorption
-//! of the kit into VisionClaw — at that point these tests gain real
-//! assertions against `nostr-core` types.
+//! One test per fixture; each loads the fixture and asserts the metadata block
+//! and a minimum vector count. A missing or unreadable fixture FAILS: until
+//! 20 December 2026 it was skipped with a message, so a deleted or unsynced
+//! fixture left every test green. The cryptographic checks live beside this
+//! suite (`bip340_vectors.rs`, `nip01_vectors.rs`, `nip98_conformance.rs`).
 
 #[path = "mod.rs"]
 mod loader;
-use loader::{assert_meta_block, try_load_fixture};
+use loader::{assert_meta_block, load_fixture};
+
+/// The regression this file once had: a fixture that is not there must fail
+/// the suite, not skip it.
+#[test]
+#[should_panic(expected = "fixture no-such-fixture.json")]
+fn missing_fixture_is_a_failure_not_a_skip() {
+    load_fixture("no-such-fixture.json");
+}
 
 macro_rules! fixture_test {
     ($name:ident, $file:literal, $spec:literal, $min_vectors:expr) => {
         #[test]
         fn $name() {
-            let Some(f) = try_load_fixture($file) else {
-                eprintln!(
-                    "fixture {} not found in tests/fixtures/ — skipping; run scripts/sync-fixtures.sh first",
-                    $file
-                );
-                return;
-            };
+            let f = load_fixture($file);
             assert_meta_block(&f, $spec);
             let vectors = f["vectors"].as_array().or_else(|| {
                 // nip44-v2 has nested vectors; fall back to the valid bucket count

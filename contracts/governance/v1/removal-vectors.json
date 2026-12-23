@@ -1,0 +1,208 @@
+{
+  "decision": {
+    "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+    "created_at": 1790078460,
+    "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+    "kind": 31403,
+    "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+    "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+    "tags": [
+      [
+        "d",
+        "urn:agentbox:thing:golden:proposal-0123456789ab"
+      ],
+      [
+        "e",
+        "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+      ]
+    ]
+  },
+  "missing_attestation_refusal": "invalid: removal_attestation_missing",
+  "moderator": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+  "relay_now": 1790080400,
+  "rule": "A moderator may remove the content of a governance decision in force (the forum's report delete). The relay then keeps, in place of the signed 31403, a redacted record: the fields that still bind the link (id, kind, pubkey, created_at, tags, sig) and the SHA-256 of the removed content, plus who removed it, when, by which route, and the moderator's signed attestation. The attestation is a kind-30914 moderation action signed by the moderator who asks, with tags d = remove-content:<event id>, e = the event id, p = its author and action = remove-content, and a created_at within 600 seconds of the relay's clock; the relay refuses a removal of a decision without one (\"invalid: removal_attestation_missing\") or with one that does not verify, is not a removal, is signed by another key, names another event, or is stale, and removes nothing. The decisions API serves such a link with link_status \"removed_by_moderation\" and a removal object {removed_at, removed_by, route, attestation, bound}; signed_event is null. The removed link cannot be verified (its id commits to the content); the attestation can, and says who removed it.",
+  "vectors": [
+    {
+      "accepted": true,
+      "attestation": {
+        "content": "Unlawful content.",
+        "created_at": 1790080400,
+        "id": "8959266e879b2e0547abd4f8fe5378a16eeebe1778151ddb4d403a204a071187",
+        "kind": 30914,
+        "pubkey": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+        "sig": "0cb85ef520c9d75dcb80364d58e2dc9ea133b35a5e4d7d3037f65f7ccca4face5b4855ca1870325b04fb3f0663b502a94fbde2ecc1debbe6247c4b99ebcd17dd",
+        "tags": [
+          [
+            "d",
+            "remove-content:4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "p",
+            "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+          ],
+          [
+            "action",
+            "remove-content"
+          ]
+        ]
+      },
+      "name": "signed-by-the-moderator-naming-the-decision",
+      "refusal": null
+    },
+    {
+      "accepted": false,
+      "attestation": {
+        "content": "Edited after signing.",
+        "created_at": 1790080400,
+        "id": "8959266e879b2e0547abd4f8fe5378a16eeebe1778151ddb4d403a204a071187",
+        "kind": 30914,
+        "pubkey": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+        "sig": "0cb85ef520c9d75dcb80364d58e2dc9ea133b35a5e4d7d3037f65f7ccca4face5b4855ca1870325b04fb3f0663b502a94fbde2ecc1debbe6247c4b99ebcd17dd",
+        "tags": [
+          [
+            "d",
+            "remove-content:4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "p",
+            "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+          ],
+          [
+            "action",
+            "remove-content"
+          ]
+        ]
+      },
+      "name": "content-changed-after-signing",
+      "refusal": "invalid: removal_attestation_unverified"
+    },
+    {
+      "accepted": false,
+      "attestation": {
+        "content": "Unlawful content.",
+        "created_at": 1790080400,
+        "id": "20dc202bb41596b4e571c86e9156b0c4b33f4dd64046a7a465f05cd104213f9e",
+        "kind": 30914,
+        "pubkey": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+        "sig": "fa8b9b5b76524d75b9830270747fb11103e1aee8e2d264c2b714dcfd6ab346fc28db847a62a7e68565be2bdaec8a29ca2c728f0fb6346e0cc4392dee1dd8d09c",
+        "tags": [
+          [
+            "d",
+            "remove-content:4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "p",
+            "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+          ]
+        ]
+      },
+      "name": "no-remove-content-action",
+      "refusal": "invalid: removal_attestation_not_a_removal"
+    },
+    {
+      "accepted": false,
+      "attestation": {
+        "content": "Unlawful content.",
+        "created_at": 1790080400,
+        "id": "7561cc4bf781ee52f53967d39d0f387d418528682676f5d2dd373c2543099c52",
+        "kind": 30914,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "8ba0c275feba96311925f7a8b3c5c1a5447c56fcd00af7acd7744fa5382fc0e5f4de07c0a557a3c417afbfb3f5c35a414ed99a832b1bebece71de24a166736f4",
+        "tags": [
+          [
+            "d",
+            "remove-content:4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "p",
+            "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+          ],
+          [
+            "action",
+            "remove-content"
+          ]
+        ]
+      },
+      "name": "signed-by-another-key",
+      "refusal": "invalid: removal_attestation_wrong_signer"
+    },
+    {
+      "accepted": false,
+      "attestation": {
+        "content": "Unlawful content.",
+        "created_at": 1790080400,
+        "id": "770c8b2f62a4544a1dfef5f01de2fd9dbf86cd50c819b52fd1c0e4bc9e584a24",
+        "kind": 30914,
+        "pubkey": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+        "sig": "0e0b777724b49191c78be518000d6c946896f58a30b3838f5eb1c00ac2af7ded8e181b30707b25889056e3d060b3b9edf0afe384798055a2e3a64ab9ab01ef51",
+        "tags": [
+          [
+            "d",
+            "remove-content:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          ],
+          [
+            "e",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          ],
+          [
+            "p",
+            "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+          ],
+          [
+            "action",
+            "remove-content"
+          ]
+        ]
+      },
+      "name": "names-another-event",
+      "refusal": "invalid: removal_attestation_wrong_target"
+    },
+    {
+      "accepted": false,
+      "attestation": {
+        "content": "Unlawful content.",
+        "created_at": 1790076800,
+        "id": "df0afcfd7597398adf2ca3e85491e838f98115a0e5e87753dede6491ad1f461f",
+        "kind": 30914,
+        "pubkey": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+        "sig": "29366d994f2a3ec3f94ab2b2348d87492b6bc9b5b1261698535ad45a822e19bfb9a3345039c2bc21bee0c751583f395611883b7718b783dab0fff1db99d4a371",
+        "tags": [
+          [
+            "d",
+            "remove-content:4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+          ],
+          [
+            "p",
+            "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27"
+          ],
+          [
+            "action",
+            "remove-content"
+          ]
+        ]
+      },
+      "name": "signed-an-hour-earlier",
+      "refusal": "invalid: removal_attestation_stale"
+    }
+  ]
+}

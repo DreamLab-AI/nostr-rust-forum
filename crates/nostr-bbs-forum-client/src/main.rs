@@ -6,9 +6,11 @@ mod alloc_stats;
 mod app;
 mod components;
 mod pages;
+#[cfg(any(target_arch = "wasm32", test))]
+mod workspace_panel;
 
 pub(crate) use nostr_bbs_client_core::{
-    auth, dm, poker, relay, stores, topics, utils, wallet, zone_crypto,
+    auth, dm, poker, relay, stores, stratum, topics, utils, wallet, zone_crypto,
 };
 
 use app::App;
@@ -20,6 +22,11 @@ fn main() {
     alloc_stats::install();
 
     web_sys::console::log_1(&"[nostr-bbs] WASM main() started".into());
+
+    // Take any `#stratum-join=` invitation out of the address bar before
+    // routing can redirect to sign-in, so it survives the sign-in and is not
+    // left in history (ADR-2045).
+    stratum::capture_invitation_from_address();
 
     // Cached relay data from another relay is cleared before anything reads
     // it (see `stores::relay_scope`); the app mounts once that is done.
@@ -282,3 +289,6 @@ mod tests {
         assert!(foreground_update_due(5.0, Some(10_000.0), 60_000.0));
     }
 }
+
+#[cfg(test)]
+mod wiring_tests;

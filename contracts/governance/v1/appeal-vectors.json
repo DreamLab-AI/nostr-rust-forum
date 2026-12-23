@@ -1,0 +1,366 @@
+{
+  "decision": {
+    "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+    "created_at": 1790078460,
+    "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+    "kind": 31403,
+    "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+    "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+    "tags": [
+      [
+        "d",
+        "urn:agentbox:thing:golden:proposal-0123456789ab"
+      ],
+      [
+        "e",
+        "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+      ]
+    ]
+  },
+  "rule": "An appeal is a 31402 with an e tag marked appeal naming a decision, and a case tag (distinct from its d) naming the case. It is admitted only if the case exists, the appellant is the author of the request the case holds (compared case-insensitively), the decision named exists and belongs to that case, and the case is decided (decided, delegated, promoted, precedent or superseded); a repeat of an appeal the relay already projected is admitted. The relay checks this before storing the appeal and reopens the case in the same step that finds it decided, so of two appeals of one case, sequential or concurrent, exactly one is stored and broadcast; the other gets blocked: case_not_appealable:reopened. Anything else is answered OK false with the reason given here and is not stored. OK true means the appeal is stored and the case reopened.",
+  "vectors": [
+    {
+      "admitted": true,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "decided"
+      },
+      "cited_decision": {
+        "case_id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "requester-appeals-a-decided-case",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "superseded"
+      },
+      "cited_decision": {
+        "case_id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "requester-appeals-a-superseded-case",
+      "refusal": null
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "0ba10ffabb86714196533ded95427b22e1b2db01de1a4a10cbc05601e8d1805f",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "63dd93392f418d946465bb0cc479b52b66152d7f0e3704e1a2d60b0e7d0d5b7b52e3a0d5933bb69cec1aefe7c71d02c7d5bc2cd37a7513e569b22ec53ece8c40",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "decided"
+      },
+      "cited_decision": {
+        "case_id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "appeal-by-someone-other-than-the-requester",
+      "refusal": "blocked: appeal_no_standing"
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "open"
+      },
+      "cited_decision": {
+        "case_id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "appeal-of-an-open-case",
+      "refusal": "blocked: case_not_appealable:open"
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "reopened"
+      },
+      "cited_decision": {
+        "case_id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "second-appeal-of-a-reopened-case",
+      "refusal": "blocked: case_not_appealable:reopened"
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "closed"
+      },
+      "cited_decision": {
+        "case_id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "appeal-of-a-closed-case",
+      "refusal": "blocked: case_not_appealable:closed"
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "decided"
+      },
+      "cited_decision": null,
+      "name": "appeal-citing-an-unknown-decision",
+      "refusal": "blocked: appeal_target_missing"
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "state": "decided"
+      },
+      "cited_decision": {
+        "case_id": "another-case",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "appeal-citing-a-decision-on-another-case",
+      "refusal": "blocked: appeal_target_mismatch"
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "case": null,
+      "cited_decision": {
+        "case_id": "urn:agentbox:thing:golden:proposal-0123456789ab",
+        "decision_id": "dec-4c4695d51452f59d",
+        "event_id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1"
+      },
+      "name": "appeal-of-an-unknown-case",
+      "refusal": "blocked: case_missing"
+    }
+  ]
+}

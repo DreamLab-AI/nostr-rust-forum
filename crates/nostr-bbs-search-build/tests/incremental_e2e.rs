@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use nostr_bbs_core::keys::{signing_key_from_bytes, SecretKey};
-use nostr_bbs_core::sealed::seal_original;
 use nostr_bbs_core::{sign_event, NostrEvent, UnsignedEvent};
+use nostr_bbs_sealed_original::seal_original;
 use nostr_bbs_sealed_search::build::q_partner;
 use nostr_bbs_sealed_search::format::Kind;
 use nostr_bbs_sealed_search::manifest::{HighWater, Manifest, KIND};
@@ -1372,4 +1372,41 @@ fn a_channel_pinned_to_this_zone_or_no_pins_indexes_as_before() {
         assert_eq!(h.rows.len(), 115);
         assert_eq!(h.pinned_elsewhere, 0);
     }
+}
+
+/// ADR-2052: a post's text carries the key of a file attached to it. The index
+/// is built from the file's name instead.
+#[test]
+fn an_attachments_key_never_reaches_the_index() {
+    let mut f = fixture("attachment-key");
+    let link = format!(
+        "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=My%20book.epub",
+        "Q".repeat(58)
+    );
+    // However the link is written.
+    let links = nostr_bbs_core::attachment::link_spellings(&link);
+    for (i, link) in links.iter().enumerate() {
+        f.relay.insert(native(
+            ALICE,
+            T0 + 200 + i as u64,
+            &format!("Read this\n{link}"),
+            vec![],
+        ));
+    }
+    let h = block_on(harvest(
+        &mut f.relay,
+        ZONE,
+        &ring(&[(1, ZONE_E1)]),
+        None,
+        &HashSet::new(),
+        &rules(),
+        &mut Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(h.rows.len(), 115 + links.len());
+    let is_key = |t: &str| nostr_bbs_core::attachment::carries_key(t);
+    assert!(h.rows.iter().all(|r| !is_key(r.text.as_str())));
+    let named = |t: &str| t == "Read this\n[My book.epub]";
+    let found = h.rows.iter().filter(|r| named(r.text.as_str())).count();
+    assert_eq!(found, links.len());
 }

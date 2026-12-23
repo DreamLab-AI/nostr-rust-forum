@@ -1,0 +1,238 @@
+{
+  "rule": "A case belongs to the first 31402 that opens it (keyed by its d). A later 31402 with the same d takes the case only when it is by the case's author, the case is still open, under_review or reopened, and it is strictly newer than the request the case holds (a held request the relay no longer stores counts as oldest); a repeat of the held request is not refused. Any other 31402 for an existing case is refused before storage with OK false and the reason \"blocked: case_held_by_another_request\", and is not stored. A publisher must treat that reply as a failed publish: decisions on the case bind to the request it holds, not to the refused one.",
+  "vectors": [
+    {
+      "admitted": true,
+      "case": null,
+      "name": "first-request-opens-the-case",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{\"proposal_urn\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"propose_iri\":\"urn:ngm:class:golden-example\",\"score\":0.92,\"term\":\"Golden example\"},\"reasoning\":\"Three independent notes define the term identically.\",\"context_url\":\"urn:ngm:class:golden-example\",\"risk_tier\":\"high\",\"confidence\":0.75,\"task_properties\":{\"verifiability\":\"partial\",\"reversibility\":\"compensable\",\"stakes\":\"significant\"},\"probe\":null}",
+        "created_at": 1790078402,
+        "id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "54a43d9fbc195f538d086c11870e223f7aa833c94a5ee9ae18736d5bbbb4bbcf87a94fa05d84b9573573fb32cfb77b32b12e41d2c41cbc00bf2d1a032ae5d129",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "a",
+            "31400:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa:ontology-governance"
+          ],
+          [
+            "priority",
+            "high"
+          ],
+          [
+            "category",
+            "knowledge_enrichment"
+          ],
+          [
+            "subject-kind",
+            "opaque"
+          ],
+          [
+            "subject-id",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "title",
+            "Promote Golden example"
+          ],
+          [
+            "risk-tier",
+            "high"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "tp-verifiability",
+            "partial"
+          ],
+          [
+            "tp-reversibility",
+            "compensable"
+          ],
+          [
+            "tp-stakes",
+            "significant"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": true,
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "request_created_at": 1790078402,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open"
+      },
+      "name": "authors-newer-repost-on-an-open-case",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078462,
+        "id": "665c1e5e45741fbc246914c5372bf5dbf60364901d51fe709f4d5e405c95eed7",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "de9e651aed48779b313bba2d63f66fac20cc4a24e4b911f3939b0a6173345530523c62c6346ca03be02995abedfbe2db222f807fbbc2c6926fe9e387ed5e379a",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": true,
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "request_created_at": 1790078402,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "approved"
+      },
+      "name": "repeat-of-the-held-request",
+      "refusal": null,
+      "request": {
+        "content": "{\"fields\":{\"proposal_urn\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"propose_iri\":\"urn:ngm:class:golden-example\",\"score\":0.92,\"term\":\"Golden example\"},\"reasoning\":\"Three independent notes define the term identically.\",\"context_url\":\"urn:ngm:class:golden-example\",\"risk_tier\":\"high\",\"confidence\":0.75,\"task_properties\":{\"verifiability\":\"partial\",\"reversibility\":\"compensable\",\"stakes\":\"significant\"},\"probe\":null}",
+        "created_at": 1790078402,
+        "id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "54a43d9fbc195f538d086c11870e223f7aa833c94a5ee9ae18736d5bbbb4bbcf87a94fa05d84b9573573fb32cfb77b32b12e41d2c41cbc00bf2d1a032ae5d129",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "a",
+            "31400:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa:ontology-governance"
+          ],
+          [
+            "priority",
+            "high"
+          ],
+          [
+            "category",
+            "knowledge_enrichment"
+          ],
+          [
+            "subject-kind",
+            "opaque"
+          ],
+          [
+            "subject-id",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "title",
+            "Promote Golden example"
+          ],
+          [
+            "risk-tier",
+            "high"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "tp-verifiability",
+            "partial"
+          ],
+          [
+            "tp-reversibility",
+            "compensable"
+          ],
+          [
+            "tp-stakes",
+            "significant"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "request_created_at": 1790078402,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open"
+      },
+      "name": "another-registered-agents-request-for-the-case",
+      "refusal": "blocked: case_held_by_another_request",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078462,
+        "id": "4c156ead1ce21d3e8267c96027029085c5329fdd3842588fc26130dd2b4810d0",
+        "kind": 31402,
+        "pubkey": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+        "sig": "8c4854c0063c28dceb275caa83436cd9454779c3c915fa45732424d269995311f0f061b5af4122f2ab51a58804d8484aebc84830f19c5fd6c5ed002a77caf06f",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "request_created_at": 1790078402,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "approved"
+      },
+      "name": "authors-repost-on-a-decided-case",
+      "refusal": "blocked: case_held_by_another_request",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078462,
+        "id": "665c1e5e45741fbc246914c5372bf5dbf60364901d51fe709f4d5e405c95eed7",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "de9e651aed48779b313bba2d63f66fac20cc4a24e4b911f3939b0a6173345530523c62c6346ca03be02995abedfbe2db222f807fbbc2c6926fe9e387ed5e379a",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "case": {
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "request_created_at": 1790078402,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open"
+      },
+      "name": "authors-older-repost",
+      "refusal": "blocked: case_held_by_another_request",
+      "request": {
+        "content": "{\"fields\":{}}",
+        "created_at": 1790078342,
+        "id": "74972ebbd16bf9efdc4cb22172bd7175af948c870a7a56e846c920ac3b92feba",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "e0c025a106b6549202177fd73f0e251f37a0db9cd97f823025d071b40d49cc1db177cd9c8823f4d82e7059059e598e896a2e212e3fffc79abdca22d6f4f532da",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ]
+        ]
+      }
+    }
+  ]
+}

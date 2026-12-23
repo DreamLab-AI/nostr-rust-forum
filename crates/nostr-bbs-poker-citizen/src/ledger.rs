@@ -43,7 +43,25 @@ pub struct Owed {
     /// The member's report, once made.
     #[serde(default)]
     pub claimed: Option<Claim>,
+    /// A debt from a group hand (forum ADR-2041): only a transfer carrying
+    /// `from:<hero>` clears it, because several members may owe `to` under
+    /// one root and an untagged payment cannot say whose debt it pays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group: bool,
 }
+
+/// What the chain shows paid to one key under one `hand:<root>` memo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaidTo {
+    /// Every unit paid to the key under the root, tagged or not.
+    pub any: u64,
+    /// Units from transfers that carried `from:<payer>`, by payer.
+    pub by: BTreeMap<String, u64>,
+}
+
+/// The chain's `hand:<root>` payments: root → payee pubkey → what it was
+/// paid ([`PaidTo`]).
+pub type HandPayments = BTreeMap<String, BTreeMap<String, PaidTo>>;
 
 /// A payout transfer the house has signed for a hand: kept with the debt so
 /// every retry sends these same bytes, never a second transfer for the same
@@ -280,22 +298,34 @@ impl Ledger {
         }
     }
 
-    /// The member reported paying for a hand.
-    pub fn claim(&mut self, hero: &str, root: &str, txid: &str, now: u64) -> bool {
-        match self
+    /// The member reported paying for a hand: to `to`, when they named
+    /// the payee (a group hand), or every debt they have for the hand when
+    /// they did not.
+    pub fn claim(
+        &mut self,
+        hero: &str,
+        root: &str,
+        txid: &str,
+        to: Option<&str>,
+        now: u64,
+    ) -> bool {
+        let mut any = false;
+        for o in self
             .owed
             .iter_mut()
-            .find(|o| o.hero == hero && o.root == root)
+            .filter(|o| o.hero == hero && o.root == root && to.is_none_or(|t| o.to == t))
         {
-            Some(o) => {
+            // the grace runs from the first claim: a claim repeated before
+            // the chain shows anything does not restart it
+            if o.claimed.is_none() {
                 o.claimed = Some(Claim {
                     txid: txid.to_string(),
                     at: now,
                 });
-                true
             }
-            None => false,
+            any = true;
         }
+        any
     }
 
     /// The chain shows `hand:<root>` transfers (root → recipient pubkey →
@@ -305,17 +335,20 @@ impl Ledger {
     /// not recorded before a crash is found already made, rather than made
     /// twice. Such a payout counts against the day of `now`. Returns the
     /// roots cleared.
-    pub fn payments_seen(
-        &mut self,
-        paid: &BTreeMap<String, BTreeMap<String, u64>>,
-        now: u64,
-    ) -> Vec<String> {
+    pub fn payments_seen(&mut self, paid: &HandPayments, now: u64) -> Vec<String> {
         let mut cleared = Vec::new();
         self.owed.retain(|o| {
             let done = paid
                 .get(&o.root)
                 .and_then(|by_to| by_to.get(&o.to))
-                .is_some_and(|&n| n >= o.amount);
+                .is_some_and(|p| {
+                    let n = if o.group {
+                        p.by.get(&o.hero).copied().unwrap_or(0)
+                    } else {
+                        p.any
+                    };
+                    n >= o.amount
+                });
             if done {
                 cleared.push(o.root.clone());
             }
@@ -326,7 +359,7 @@ impl Ledger {
             let done = paid
                 .get(&o.root)
                 .and_then(|by_to| by_to.get(&o.hero))
-                .is_some_and(|&n| n >= o.amount);
+                .is_some_and(|p| p.any >= o.amount);
             if done {
                 cleared.push(o.root.clone());
                 if o.accepted_at.is_none() {
@@ -480,6 +513,24 @@ impl Ledger {
         }
     }
 
+    /// A group hand settled: one hand counted, each member's net recorded.
+    pub fn settled_group(&mut self, root: &str, nets: &[(String, i64)], at: u64) {
+        for (hero, net) in nets.iter().rev() {
+            self.history.insert(
+                0,
+                Settled {
+                    hero: hero.clone(),
+                    root: root.to_string(),
+                    hero_net: *net,
+                    txid: None,
+                    at,
+                },
+            );
+        }
+        self.history.truncate(HISTORY_CAP);
+        self.hands = self.hands.saturating_add(1);
+    }
+
     /// Record a hand that was voided, for the record. It moves no funds and
     /// is not a hand dealt to a conclusion, so it is not counted in
     /// [`Ledger::hands`]; `commit` stands where a root would.
@@ -500,6 +551,13 @@ impl Ledger {
 
 #[cfg(test)]
 mod tests {
+    fn untagged(any: u64) -> PaidTo {
+        PaidTo {
+            any,
+            by: BTreeMap::new(),
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -513,6 +571,7 @@ mod tests {
             amount: 5,
             since: 100,
             claimed: None,
+            group: false,
         });
         let back = Ledger::parse(&l.to_json()).unwrap();
         assert_eq!(back, l);
@@ -531,17 +590,24 @@ mod tests {
             amount: 5,
             since: 100,
             claimed: None,
+            group: false,
         });
-        assert!(l.claim("h", "r1", "tx", 120));
-        assert!(!l.claim("h", "nope", "tx", 120));
+        assert!(l.claim("h", "r1", "tx", None, 120));
+        assert!(!l.claim("h", "nope", "tx", None, 120));
         assert_eq!(l.owed[0].claimed.as_ref().unwrap().txid, "tx");
         // an underpayment, or a payment to someone else, does not clear
-        let mut paid: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-        paid.entry("r1".into()).or_default().insert("c".into(), 4);
+        let mut paid: HandPayments = BTreeMap::new();
+        paid.entry("r1".into())
+            .or_default()
+            .insert("c".into(), untagged(4));
         assert!(l.payments_seen(&paid, 130).is_empty());
-        paid.entry("r1".into()).or_default().insert("x".into(), 5);
+        paid.entry("r1".into())
+            .or_default()
+            .insert("x".into(), untagged(5));
         assert!(l.payments_seen(&paid, 130).is_empty());
-        paid.entry("r1".into()).or_default().insert("c".into(), 5);
+        paid.entry("r1".into())
+            .or_default()
+            .insert("c".into(), untagged(5));
         assert_eq!(l.payments_seen(&paid, 130), ["r1"]);
         assert!(l.owed.is_empty());
 
@@ -594,13 +660,19 @@ mod tests {
             refusals: 0,
             halted: None,
         });
-        let mut paid: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut paid: HandPayments = BTreeMap::new();
         // a short payment, or one to someone else, clears nothing
-        paid.entry("r2".into()).or_default().insert("h".into(), 6);
-        paid.entry("r2".into()).or_default().insert("x".into(), 7);
+        paid.entry("r2".into())
+            .or_default()
+            .insert("h".into(), untagged(6));
+        paid.entry("r2".into())
+            .or_default()
+            .insert("x".into(), untagged(7));
         assert!(l.payments_seen(&paid, 86_400 + 9).is_empty());
         assert_eq!(l.owing.len(), 1);
-        paid.entry("r2".into()).or_default().insert("h".into(), 7);
+        paid.entry("r2".into())
+            .or_default()
+            .insert("h".into(), untagged(7));
         assert_eq!(l.payments_seen(&paid, 86_400 + 9), ["r2"]);
         assert!(l.owing.is_empty());
         assert_eq!(l.paid_today(86_400 + 9), 7, "it counts against the day");
@@ -665,7 +737,10 @@ mod tests {
         assert!(l.pay_prepared("r", pending("t1"), 40));
         // until the chain shows it
         let mut paid = BTreeMap::new();
-        paid.insert("r".to_string(), BTreeMap::from([("h".to_string(), 7u64)]));
+        paid.insert(
+            "r".to_string(),
+            BTreeMap::from([("h".to_string(), untagged(7))]),
+        );
         assert_eq!(l.payments_seen(&paid, 50), ["r"]);
         assert!(!l.pay_prepared("r", pending("t2"), 60), "already paid");
         assert_eq!(l.paid_today(50), 7, "counted once, at acceptance");
@@ -729,5 +804,63 @@ mod tests {
         assert_eq!((l.owing_total(), l.paid_today(100)), (0, 7));
         l.rebuild("r", Cause::SpentElsewhere, 101);
         assert_eq!((l.owing_total(), l.paid_today(100)), (7, 0));
+    }
+
+    #[test]
+    fn a_group_debt_clears_only_by_its_own_tagged_payment() {
+        // two losers owe one winner under one root
+        let mut l = Ledger::default();
+        for hero in ["a", "b"] {
+            l.owed.push(Owed {
+                hero: hero.into(),
+                to: "w".into(),
+                root: "r".into(),
+                amount: 10,
+                since: 1,
+                claimed: None,
+                group: true,
+            });
+        }
+        // naming the payee claims only that debt; a and b each claim their own
+        assert!(l.claim("a", "r", "tx", Some("w"), 2));
+        assert!(!l.claim("a", "r", "tx", Some("x"), 2));
+        assert!(l.owed[1].claimed.is_none());
+        // one untagged payment of 10 clears neither: it cannot say whose debt
+        let mut paid: HandPayments = BTreeMap::new();
+        paid.entry("r".into())
+            .or_default()
+            .insert("w".into(), untagged(10));
+        assert!(l.payments_seen(&paid, 3).is_empty());
+        // a's tagged payment clears a's debt and leaves b's
+        let w = paid.get_mut("r").unwrap().get_mut("w").unwrap();
+        w.any = 20;
+        w.by.insert("a".into(), 10);
+        assert_eq!(l.payments_seen(&paid, 3), ["r"]);
+        assert_eq!(l.owed.len(), 1);
+        assert_eq!(l.owed[0].hero, "b");
+        // b paying short, or someone else paying "for" b, does not clear it
+        let w = paid.get_mut("r").unwrap().get_mut("w").unwrap();
+        w.by.insert("b".into(), 9);
+        w.by.insert("c".into(), 10);
+        assert!(l.payments_seen(&paid, 3).is_empty());
+        paid.get_mut("r")
+            .unwrap()
+            .get_mut("w")
+            .unwrap()
+            .by
+            .insert("b".into(), 10);
+        assert_eq!(l.payments_seen(&paid, 3), ["r"]);
+        assert!(l.owed.is_empty());
+        // the flag is left out of a heads-up debt's JSON, so old files read the same
+        let o = Owed {
+            hero: "h".into(),
+            to: "c".into(),
+            root: "r".into(),
+            amount: 1,
+            since: 1,
+            claimed: None,
+            group: false,
+        };
+        assert!(!serde_json::to_string(&o).unwrap().contains("group"));
     }
 }

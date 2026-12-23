@@ -10,7 +10,7 @@ homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
 documentation = "https://docs.rs/nostr-bbs-preview-worker"
 keywords = ["nostr", "bbs", "link-preview", "oembed", "cloudflare-workers"]
 categories = ["web-programming"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [lib]
 crate-type = ["cdylib"]
@@ -24,3 +24,5 @@ js-sys = { workspace = true }
 nostr-bbs-rate-limit = { workspace = true }
 nostr-bbs-ascii = { workspace = true, features = ["decode"] }
 regex = "1"
+nostr = { workspace = true }
+getrandom = { workspace = true }

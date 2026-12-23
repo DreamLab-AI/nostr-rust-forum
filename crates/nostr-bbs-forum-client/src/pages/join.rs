@@ -239,7 +239,7 @@ pub fn JoinPage() -> impl IntoView {
         let zone_bound = matches!(
             preview.get(),
             Some(Ok(ref p))
-                if p.is_valid()
+                if (p.is_valid() || p.state.as_deref()==Some("used"))
                     && p.zone_id.as_deref().map(|z| !z.is_empty()).unwrap_or(false)
         );
         if !zone_bound || auto_redeem_started.get_value() {
@@ -261,7 +261,9 @@ pub fn JoinPage() -> impl IntoView {
     // newly-granted zone is visible (SPA nav would keep the stale cohort read).
     let open_zone = move |_: leptos::ev::MouseEvent| {
         let zid = match preview.get_untracked() {
-            Some(Ok(p)) if p.is_valid() => p.zone_id.clone().unwrap_or_default(),
+            Some(Ok(p)) if (p.is_valid() || p.state.as_deref() == Some("used")) => {
+                p.zone_id.clone().unwrap_or_default()
+            }
             _ => String::new(),
         };
         let path = if zid.is_empty() {
@@ -288,7 +290,7 @@ pub fn JoinPage() -> impl IntoView {
                     </div>
                 }.into_any(),
                 Some(Err(_)) => dead_end_view().into_any(),
-                Some(Ok(p)) if !p.is_valid() => dead_end_view().into_any(),
+                Some(Ok(p)) if !p.is_valid() && !(is_authed.get() && p.state.as_deref()==Some("used")) => dead_end_view().into_any(),
                 Some(Ok(p)) => {
                     let display = zone_display(&p);
                     let accent_style = zone_accent_style_for(&p);
@@ -438,7 +440,7 @@ fn interstitial_view(
                     <span style="color: var(--zone-accent);">{display.clone()}</span>
                 </h1>
                 <p class="text-gray-400 text-sm mb-8">
-                    "Your invite is redeemed and you have been added to the zone."
+                    "You have joined the zone. For encrypted posts, the key arrives when the inviter is online with the zone key."
                 </p>
                 <div class="space-y-3">
                     <button

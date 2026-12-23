@@ -1,7 +1,7 @@
 # ADR-2039 evidence index — thread pages
 
 Index of what is on main for [ADR-2039](../../adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md)
-and what was reported about it, as of kit `47dd6b2` (2026-11-29). **Every figure below is cited from a merged PR body and
+and what was reported about it, as of kit `47dd6b2` (2026-11-29); later changes are listed in ADR-2039, "Changes since the build". **Every figure below is cited from a merged PR body and
 was not re-run for this index.** The PR bodies are the primary record; this file only points at them. Requirements and
 their test names: [`../../prd/prd-thread-pages.md`](../../prd/prd-thread-pages.md).
 
@@ -11,7 +11,7 @@ their test names: [`../../prd/prd-thread-pages.md`](../../prd/prd-thread-pages.m
 |---|---|---|---|
 | #144 | `8bbfacf` | Forum: fixed 300 px picture box and 112 px failed link preview (`media_embed.rs`, `link_preview.rs`, `style.css`) | `cargo test -p nostr-bbs-forum-client` 238 passed. Heights measured in headless Chrome 159 on a static harness (see below) |
 | #145 | `c814bcd` | Client-core: pure page logic, `topics/pages.rs` | `cargo test -p nostr-bbs-client-core` 1,363 passed, 1 ignored (23 new in `topics::pages`); tests written first |
-| #146 | `9da668c` | Relay: `TOPIC-PAGE` verb, `topic_page.rs`, `post_rules.rs`, `single_flight.rs`, NIP-11 advert, memo calls in `nip_handlers.rs`, `Stored::{New, Known, Failed}` in `storage.rs`. Review fixes `c2d8f22`; main merged at `4bf3992` (#147); second security review | `cargo test -p nostr-bbs-relay-worker` 826 + 7 + 4 passed, 0 failed, 5 ignored (measurements); 59 topic-page tests; 28 section-stats tests unchanged. fmt, clippy (native and wasm32), wasm32 check, doc and `scripts/anti-drift-lint.sh` clean |
+| #146 | `9da668c` | Relay: `TOPIC-PAGE` verb, `topic_page.rs`, `post_rules.rs`, `single_flight.rs`, NIP-11 advert, memo calls in `nip_handlers.rs`, `Stored::{New, Known, Failed}` in `storage.rs`. Follow-up `c2d8f22`; main merged at `4bf3992` (#147) | `cargo test -p nostr-bbs-relay-worker` 826 + 7 + 4 passed, 0 failed, 5 ignored (measurements); 59 topic-page tests; 28 section-stats tests unchanged. fmt, clippy (native and wasm32), wasm32 check, doc and `scripts/anti-drift-lint.sh` clean |
 | #147 | `4bf3992` | Relay: frame length (131,072 bytes) and tag size (16 KiB) enforced at ingest; the walk's per-row bound uses this limit | 8 new tests (`size_limit_tests`, `the_size_limits_are_the_enforced_ones`); relay suite 766 passed, 0 failed; clippy `-D warnings` and wasm32 check clean |
 | #148 | `7614a98` | Client-core: reactive layer, `stores/channels/topic_pages.rs`, `stores/topic_read.rs`, one-shot verb map in `relay.rs`, `ReactionStore::ingest` | `cargo test -p nostr-bbs-client-core` 1,410 passed, 1 ignored (27 store tests, 7 relay tests, 8 in `topic_read.rs`, 1 reaction test); forum 238 and BBS 99 passed; five behaviours checked by breaking the code |
 | #150 | `5249017` | BBS: thread view as one numbered page, `views/thread_pages.rs`, router `?page=N` and `/p/<post>`, pager and keys, ASCII picture box | `cargo test -p nostr-bbs-bbs-client` 130 passed (32 added: router 4, `thread_pages.rs` 27, picture box 1); 16 deliberate breaks each failed a named test; `scripts/anti-drift-lint.sh` clean |
@@ -35,17 +35,14 @@ figures. The relay file's 61 is the PR's 59 plus the two ignored measurement tes
 
 ## Known limits reported (not fixed)
 
-From #146: a whitelisted writer can make one topic `too-large` (769 posts of about 16 KiB of tags, 30,001 rows naming the
-root and channel, or 120,001 references of any kind), and the better fix is a chunked walk; memo busting by a backdated
-reply or a kind-5 on one's own post; peak walk memory up to 12 MiB, two walks at once; an edit that arrives before its
-target is not attached until the memo expires; timing differs between a missing topic and a channel the reader is not
-admitted to; four or more signers can push a sealed post's author's edit out of the three places; deletions outside the
-Durable Object reach the memo only through its 30 s TTL; rows stored before #147 with tags over 16 KiB are skipped.
+From #146: a topic past the walk bounds is `too-large` (a chunked walk is not built); an edit that arrives before its target is not attached until the memo expires; deletions outside the Durable Object reach the memo only through its 30 s TTL; rows stored before #147 with tags over 16 KiB are skipped.
 From #150 and #151: see ADR-2039, "Verification", for what was not tested.
 
 ## Outstanding
 
-- **`THREAD_WINDOW`** (`stores/channels.rs:2744`, `configured_thread_window`, `thread_window_max`, used by `enforce_window`): still present after #153. PRD TP-20 is met except for it, and ADR-2039's `implementation_status` stays `partial` until it is removed or shown to be needed.
+As of 2026-11-29 (`THREAD_WINDOW` re-read on 2026-12-23: still present).
+
+- **`THREAD_WINDOW`** (`stores/channels.rs:2914`, `configured_thread_window`, `thread_window_max`, used by `enforce_window`): still present after #153. PRD TP-20 is met except for it, and ADR-2039's `implementation_status` stays `partial` until it is removed or shown to be needed.
 - **Not run anywhere:** the reactive open, settle and scroll wiring of both thread views (compiled and linted for wasm,
   no automated test); real `setTimeout`, the NIP-11 fetch with no cached document, localStorage persistence and
   cross-tab marks, and the account switch in `provide_topic_read` (#148); the relay on a deployed Durable Object or

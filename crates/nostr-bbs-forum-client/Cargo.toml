@@ -10,7 +10,7 @@ homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
 documentation = "https://docs.rs/nostr-bbs-forum-client"
 keywords = ["nostr", "bbs", "leptos", "wasm", "forum"]
 categories = ["web-programming", "wasm"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [[bin]]
 name = "nostr-bbs-forum-client"
@@ -25,6 +25,7 @@ alloc-stats = ["nostr-bbs-client-core/alloc-stats"]
 [dependencies]
 nostr-bbs-client-core = { workspace = true }
 nostr-bbs-core = { workspace = true }
+nostr-bbs-sealed-original = { workspace = true }
 # Sealed per-zone search: manifest verification + key derivation only (no age,
 # no model: those live in the separate search Web Worker).
 nostr-bbs-sealed-search = { path = "../nostr-bbs-sealed-search", version = "0.1.0", default-features = false }
@@ -144,7 +145,9 @@ web-sys = { workspace = true, features = [
     "ServiceWorkerUpdateViaCache",
     # Pointer events (swipe gestures)
     "PointerEvent",
-    # NodeList (focus trap)
+    "MouseEvent",
+    # Node, NodeList (focus trap)
+    "Node",
     "NodeList",
     # Image compression + encrypted media
     "ImageBitmap",
@@ -231,3 +234,5 @@ futures = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+# Runs reactive effects in native tests.
+any_spawner = { version = "0.2", features = ["tokio"] }

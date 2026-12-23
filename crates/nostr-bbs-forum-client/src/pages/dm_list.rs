@@ -259,6 +259,7 @@ pub fn DmListPage() -> impl IntoView {
     };
 
     let conversations = dm_store.conversations();
+    let held = crate::dm::opening::use_held_count();
     // (main list, requests): everything is in the main list with the flag off.
     let split = Memo::new(move |_| {
         let all = conversations.get();
@@ -304,13 +305,13 @@ pub fn DmListPage() -> impl IntoView {
                         {shield_icon()}
                         "Direct Messages"
                     </h1>
-                    <p class="text-gray-400 text-sm">"Private, encrypted conversations"</p>
+                    <p class="text-gray-400 text-sm">"Private conversations with encrypted text"</p>
                     <div class="text-xs text-green-400/60 flex items-center gap-1 mt-1">
                         {lock_icon_small()}
-                        "Encrypted ("
+                        "Text encrypted ("
                         <InfoTerm
                             term="NIP-44"
-                            explainer="The encryption standard that scrambles your messages so only you and the recipient can read them — not even the server."
+                            explainer="The encryption standard that scrambles the text of your messages so only you and the recipient can read it, not even the server. Pictures are not encrypted."
                             slug="nip44"
                         />
                         ")"
@@ -480,6 +481,9 @@ pub fn DmListPage() -> impl IntoView {
                 </div>
             })}
 
+            // Messages an extension has to open first
+            <crate::components::open_messages::OpenMessages />
+
             // Conversation list
             {move || {
                 if is_loading.get() {
@@ -524,6 +528,9 @@ pub fn DmListPage() -> impl IntoView {
                                 }).collect_view()}
                             </div>
                         }.into_any()
+                    } else if convos.is_empty() && held.get() > 0 {
+                        // The line above says what there is.
+                        ().into_any()
                     } else if convos.is_empty() {
                         let empty_icon: Box<dyn FnOnce() -> leptos::prelude::AnyView + Send> = Box::new(|| view! {
                             <svg class="w-7 h-7 text-amber-400/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
@@ -535,7 +542,7 @@ pub fn DmListPage() -> impl IntoView {
                             <crate::components::empty_state::EmptyState
                                 icon=empty_icon
                                 title="No conversations yet".to_string()
-                                description="Start a new encrypted conversation by clicking \"New Message\" above.".to_string()
+                                description="Start a new conversation with encrypted text by clicking \"New Message\" above.".to_string()
                             />
                         }.into_any()
                     } else {

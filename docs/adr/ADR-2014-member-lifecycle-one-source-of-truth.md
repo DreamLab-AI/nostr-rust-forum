@@ -292,3 +292,95 @@ The owner brought the phase 1 slice above forward (decision of 2026-10-02, Q5: l
 DDL is checked in. `verified_commit` is re-anchored there; the D1 map stays the pre-phase-1
 record, with changed rows marked. It reaches the edge when the website's kit pin is bumped
 past `1a26e51`. The rest of phase 1 and phases 2–5 keep the P2 priority above.
+
+## Status note, 2026-12-21
+
+Re-read against branch `fix/estate-audit-2026-12-20` for register row FORUM-ADR-2014-NO-MEMBERS-TABLE ("phases 1 and 2
+are unbuilt; the relay has no `members` table").
+
+- **Phase 1 is not unbuilt; it was three items short, and is now one item short.** The 2026-10-02 slice (`1a26e51`:
+  checked-in `whitelist` DDL and merge-not-replace on the four writers) stands. Of the three items the Verification
+  section lists as owed: invite revoke by code was done since (`7852fe80`; `nostr-bbs-auth-worker/src/invites.rs`,
+  `SQL_FIND_INVITE_FOR_REVOKE` matches `id = ?1 OR code = ?1`); the admin list now returns trust level, suspension and
+  silence (`relay-worker` `whitelist.rs` `LIST_MEMBERS`; the forum client's member table shows them instead of a fixed
+  `TL0` and an always-off silence switch), and the relay's whitelist writers (`/api/whitelist/add`, `/set-admin`, `/update-cohorts`) store
+  lower-case pubkeys, both in the commit that appends this note. Still owed: lower-case pubkeys on the auth worker's
+  writers (`admins.rs` add and remove) and the case-collision merge of rows already stored in mixed case, which is D5
+  step 3 and belongs with phase 2's migration. No schema change was needed: the columns are in `0008_whitelist.sql`.
+- **Phase 2 is not built, and is not self-contained.** It creates `members` as the authoritative store that supersedes
+  `whitelist` (D3), retires auth `members` (phase 5), and gives the auth worker a hard dependency on a relay module. That
+  is the substance of this record, which is still `proposed`. Before building it the owner would have to decide: (1)
+  whether to accept this record at all, given that ADR-2045 moved private storage to Stratum nodes and the census of
+  2026-12-20 (a8 item 13) asks for it to be re-scoped against ADR-2045; (2) how the auth worker reaches the membership
+  module (service binding, or shared SQL over `RELAY_DB` as D3's interim step); and (3) whether `members` ships behind a
+  feature flag that defaults off, as this branch's migration contract requires of every schema change (`089db030`), with
+  D5's dual-write and reconciliation as the flag's later phases. Nothing for phase 2 was built.
+
+Header fields are unchanged.
+
+## Status note, 2026-12-21 (later): lower-case keys
+
+The two items the note above leaves owing are built. The first takes effect on deploy; the second is an operator's step
+that has not been run. No header field changes, and nothing of phase 2 is built.
+
+- **Can mixed-case keys be in a live database? Yes; whether any are is not known,** because no live database was read.
+  Writers that stored a key as typed: the auth worker's `/api/admins/add` (into `whitelist` and `members`),
+  `/api/wot/set-referente` and `/api/wot/override/add`, both moderation tables' `target_pubkey`, and until `299399fd`
+  the relay's three `/api/whitelist/*` writers. The relay also accepted a signed event whose author was spelled in upper
+  case: its id is a hash over the author as written, so the signature verifies.
+- **What such a row does.** Lookups compare text and members present lower-case keys, so it is never found: an admin
+  added in upper case was not an admin, a ban on an upper-case key banned nobody, and removing an admin by another
+  spelling answered `ok` and changed no row. The exception was the upper-case event, which would match an upper-case row.
+- **Writers fixed.** Every one of them stores lower case (`nostr_bbs_core::nip98::normalise_pubkey`). Removing an admin,
+  deleting a member and withdrawing an override also match rows stored in any case. The self-removal guards compare the
+  lower-case key. The relay refuses an event whose author is not lower-case hex (`invalid: event validation failed`), as
+  NIP-01 requires.
+- **Stored rows (D5 step 3).** `scripts/sql/` holds a read-only preview and one fold per database, tested on SQLite.
+  They are not migrations: no worker, deploy or `migrations/` file runs them. Cohorts are united and the earliest
+  `added_at` kept, as D5 says, and each folded row is kept in `admin_log`. D5 is silent on the rest, and folding a row
+  that never worked can grant what it never granted, so the fold keeps the strictest suspension and silence and **never
+  raises an admin flag**. Steps: `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+## Status note, 2026-12-22: what the lower-case change missed
+
+In source and tested; not deployed, and the fold has not been run. No header field changes.
+
+- **Four relay routes.** Deleting a user, suspending, silencing and notes still matched the key as typed, and answered
+  success when they changed nothing. They now match any spelling and answer `404` when no member has the key.
+- **The relay's own `moderation_actions`.** Its ban gate reads that table in lower case, so a ban mirrored against an
+  upper-case key stayed unenforced after the fold. The fold now covers it, and the runbook counts it.
+- **Folding can restore a removed member.** A removal deletes the lower-case row; an upper-case row left behind becomes a
+  membership when folded. The fold now changes a member row only when an operator has recorded a review of that row in
+  `admin_log`, so skipping the preview changes no membership.
+
+## Second status note, 2026-12-22: reviews bind to the row, and bans are reviewed too
+
+In source and tested; not deployed, and the fold has not been run. No header field changes.
+
+- **Every membership, ban and unban the fold would change is printed first** by a read-only plan, and is changed only when
+  an operator has recorded a review of it with a reason. An unban filed later in upper case can no longer lift a ban
+  unseen.
+- **A review holds the whole row as it was read.** If the row changes afterwards the review no longer applies, and the row
+  is left. A review is used once. The note above said that a review names the key; that is no longer so.
+- **Each change is recorded,** in `admin_log` on the relay and in `pubkey_case_log`, a table the operator creates, on the
+  auth database. Steps: `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **Verification.** `verify_event_strict` refuses an event whose key or signature is not lower-case hex, so a relay login
+  can no longer use a second spelling of a key.
+
+## Third status note, 2026-12-22: each row is judged when it is folded, and a fold can be undone
+
+In source and tested; not deployed, and the fold has not been run. No header field changes.
+
+- **A run that stopped does not finish a change that is no longer the reviewed one.** It compared the folded row alone, so
+  a member deleted between the stop and the next run became a member again. Each run now first compares the row, the
+  member's lower-case row and the effect with what was recorded, and every later step compares the rows again. Whatever
+  differs is left as it is and marked abandoned.
+- **One row per key and table in each run.** Two mutes, each reviewed as harmless alone, could make a permanent one
+  together. The next row of a key is judged against what the first one left, and needs a review that still fits.
+- **The record holds the lower-case row before and after,** which a merge used to lose, and `undo-mixed-case-pubkeys-*.sql`
+  takes back a recorded fold on request. It keeps what was changed since, and refuses what it cannot put back.
+- **Old messages under an upper-case author cannot be kept readable.** The clients refuse them since the change to
+  `verify_event_strict`, and serving them under the lower-case key fails the same check, because the author is part of the
+  signed id. The runbook says so and counts them before anything is deployed.
+- **An unfinished deletion stays on the admin page.** When the relay removed a member but the pod or the auth record could
+  not be cleared, the page reported success and the member left the list. It now says what is left and offers to try again.

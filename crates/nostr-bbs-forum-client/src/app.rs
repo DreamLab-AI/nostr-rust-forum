@@ -36,6 +36,7 @@ use crate::stores::preferences::provide_preferences;
 use crate::stores::profile_cache::{provide_profile_cache, try_use_profile_cache};
 use crate::stores::read_position::provide_read_positions;
 use crate::stores::receipts::provide_receipt_store;
+use crate::stores::recent_emoji::provide_recent_emoji_store;
 use crate::stores::zone_access::{provide_zone_access, use_zone_access};
 
 // -- Base path for sub-directory deployment -----------------------------------
@@ -387,6 +388,7 @@ pub fn App() -> impl IntoView {
     // in sync across tabs; `use_custom_emoji_store` self-provisions from
     // localStorage without it, so this only adds the cross-tab listener.
     provide_custom_emoji_store();
+    provide_recent_emoji_store();
 
     // Admin alert producer: bell notifications for new members awaiting zone
     // access (no-op for non-admins). Mounted after the auth / zone-access /
@@ -402,7 +404,7 @@ pub fn App() -> impl IntoView {
         let auth = use_auth();
         let is_pwa = web_sys::window()
             .and_then(|w| w.location().search().ok())
-            .map(|q| nostr_bbs_core::is_pwa_boot(&q))
+            .map(|q| nostr_bbs_client_core::boot_profile::is_pwa_boot(&q))
             .unwrap_or(false);
         if is_pwa {
             if let Some(w) = web_sys::window() {
@@ -502,6 +504,8 @@ pub fn App() -> impl IntoView {
     // Zone end-to-end encryption (ADR-2016): keys load from IndexedDB now,
     // before channel sync, so held keys decrypt the first messages to arrive.
     crate::zone_crypto::store::provide_zone_key_store(use_channel_store());
+    // ADR-2040 rotation registry state: off until a probe finds it on.
+    crate::zone_crypto::rotation_run::provide_rotation_store();
     // Topic subscriptions (unread counts, private cross-device copy). After
     // the relay, channel and zone-key stores it reads; before the bell's
     // `init_sync`, which raises notices for subscribed topics.
@@ -509,10 +513,12 @@ pub fn App() -> impl IntoView {
     // Per-topic read marks: where a topic opens when its URL names no page
     // (the first unread post's page). Follows the signed-in account.
     crate::stores::topic_read::provide_topic_read();
+    nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     crate::stores::subs_panel::provide_subs_panel();
-    // Encrypted-zone search loads at sign-in, not at the first search, and
-    // its worker lives as long as the page (in-app navigation keeps it).
+    // Encrypted-zone search loads at sign-in (at the first search in a session
+    // that signs with an extension), and its worker lives as long as the page
+    // (in-app navigation keeps it).
     crate::utils::sealed_search::autoload();
     #[cfg(feature = "alloc-stats")]
     crate::alloc_stats::install_store_stats(
@@ -535,18 +541,19 @@ pub fn App() -> impl IntoView {
                 let async_signer: crate::relay::AuthSignAsyncCallback =
                     std::rc::Rc::new(move |event| {
                         let auth = a2;
-                        Box::pin(async move { auth.sign_event_async(event).await.ok() })
+                        Box::pin(async move { auth.sign_event_async(event).await })
                     });
                 r.set_auth_signer_async(async_signer);
             } else {
                 let sync_signer = std::rc::Rc::new(move |event: nostr_bbs_core::UnsignedEvent| {
-                    a.sign_event(event).ok()
+                    a.sign_event(event)
                 });
                 r.set_auth_signer(sync_signer);
             }
             r.connect();
         } else {
             let r = expect_context::<RelayConnection>();
+            r.clear_auth_signer();
             r.disconnect();
         }
     });
@@ -765,10 +772,13 @@ pub fn App() -> impl IntoView {
     // This is a replaceable event, so publishing again is idempotent.
     {
         let published_relay_list = RwSignal::new(false);
-        let relay_state = relay.connection_state();
+        let relay_authed = relay.authenticated();
         let auth_k10002 = auth;
         Effect::new(move |_| {
-            if relay_state.get() != ConnectionState::Connected {
+            // Not before the relay has signed us in: the relay refuses the
+            // write until then, and a signing extension that answers one
+            // request at a time should be asked for the sign-in first.
+            if !relay_authed.get() {
                 return;
             }
             if !is_authed.get() {
@@ -882,10 +892,7 @@ pub fn App() -> impl IntoView {
             if !store.ready_for(Some(&me)) {
                 return;
             }
-            // A NIP-07 extension can refuse a decrypt (a denied prompt), so its
-            // failures are retried rather than taken as unreadable wraps.
-            let can_refuse = auth_for_keys.state().with_untracked(|s| s.is_nip07);
-            store.start_grant_sync(&relay_for_keys, signer, me, can_refuse);
+            store.start_grant_sync(&relay_for_keys, signer, me);
         });
     }
 
@@ -897,21 +904,46 @@ pub fn App() -> impl IntoView {
     if let Some(auto_grant) = crate::zone_crypto::auto_grant::AutoGrant::capture() {
         let relay_authed = relay.authenticated();
         let access = use_zone_access();
+        let is_admin = access.is_admin;
         let keys_loaded = auto_grant.keys_loaded();
         let auth_for_sweep = use_auth();
         let swept_for: StoredValue<Option<String>> = StoredValue::new(None);
+        let sweep_grant = auto_grant.clone();
         Effect::new(move |_| {
             let me = auth_for_sweep.pubkey().get();
             if me.is_none()
                 || swept_for.get_value() == me
                 || !relay_authed.get()
-                || !access.is_admin.get()
+                || !is_admin.get()
                 || !keys_loaded.get()
             {
                 return;
             }
             swept_for.set_value(me);
-            auto_grant.sweep();
+            // ADR-2040: with the client flag on, the sweep makes the first
+            // registry probe itself and waits for it before planning (see
+            // `AutoGrant::sweep`). Off (the default) changes nothing.
+            sweep_grant.sweep(is_admin);
+        });
+
+        // Automatic discharge of an owed rotation (ADR-2040 decision 8): once
+        // per identity, when the registry is known to be on, the message sync
+        // has finished and the admin's keys are loaded. With the registry off
+        // this never fires.
+        let discharge_ready = auto_grant.discharge_ready();
+        let auth_for_discharge = use_auth();
+        let discharged_for: StoredValue<Option<String>> = StoredValue::new(None);
+        Effect::new(move |_| {
+            let me = auth_for_discharge.pubkey().get();
+            if me.is_none()
+                || discharged_for.get_value() == me
+                || !is_admin.get()
+                || !discharge_ready.get()
+            {
+                return;
+            }
+            discharged_for.set_value(me);
+            auto_grant.discharge_owed();
         });
     }
 
@@ -1080,6 +1112,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/governance") view=MemberGatedGovernance />
                     <Route path=path!("/governance/admin") view=AdminGatedGovernance />
                     <Route path=path!("/pod") view=AuthGatedPod />
+                    <Route path=path!("/stratum") view=AuthGatedWorkspace />
                     <Route path=path!("/wallet") view=AuthGatedWallet />
                     // Practice poker table: renders a notice unless POKER, the
                     // wallet and the member's own preference are all on.
@@ -1196,6 +1229,12 @@ fn Layout(children: Children) -> impl IntoView {
     };
 
     let zone_access = crate::stores::zone_access::use_zone_access();
+    let mesh_visible = Memo::new(move |_| {
+        is_authed.get()
+            && zone_access.loaded.get()
+            && zone_access.can_access_stratum_mesh(pubkey.get().as_deref())
+            && !crate::stratum::mesh::configured_mesh_nodes().is_empty()
+    });
 
     // The header carries no "Forums" item any more (issue #42): the brand
     // wordmark links to "/", which now lands authed members straight on their
@@ -1303,6 +1342,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <A href=base_href("/dm") attr:class=nav_link_class("/dm")>
                                 {dm_icon()}
                                 <span class=NAV_LABEL_CLASS>"DMs"</span>
+                                <HeldCount />
                             </A>
                             <A href=base_href("/events") attr:class=nav_link_class("/events")>
                                 {events_icon()}
@@ -1320,6 +1360,12 @@ fn Layout(children: Children) -> impl IntoView {
                                 {pod_icon()}
                                 <span class=NAV_LABEL_CLASS>"Pod"</span>
                             </A>
+                            {move || mesh_visible.get().then(|| view! {
+                                <A href=base_href("/stratum") attr:class=nav_link_class("/stratum")>
+                                    {workspace_icon()}
+                                    <span class=NAV_LABEL_CLASS>"Stratum"</span>
+                                </A>
+                            })}
                             // Member wallet (ADR-2015): only where the deployment
                             // switched it on, so other instances' nav is unchanged.
                             {crate::wallet::enabled().then(|| view! {
@@ -1431,6 +1477,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <A href=base_href("/dm") attr:class=mobile_link_class("/dm") on:click=close_mobile>
                                 {dm_icon()}
                                 "DMs"
+                                <HeldCount />
                             </A>
                             <A href=base_href("/events") attr:class=mobile_link_class("/events") on:click=close_mobile>
                                 {events_icon()}
@@ -1445,6 +1492,12 @@ fn Layout(children: Children) -> impl IntoView {
                                 {pod_icon()}
                                 "Pod"
                             </A>
+                            {move || mesh_visible.get().then(|| view! {
+                                <A href=base_href("/stratum") attr:class=mobile_link_class("/stratum") on:click=close_mobile>
+                                    {workspace_icon()}
+                                    "Stratum"
+                                </A>
+                            })}
                             {crate::wallet::enabled().then(|| view! {
                                 <A href=base_href("/wallet") attr:class=mobile_link_class("/wallet") on:click=close_mobile>
                                     {wallet_icon()}
@@ -1497,15 +1550,20 @@ fn Layout(children: Children) -> impl IntoView {
             // data, so the footer starts at the fold instead of sitting in
             // view and being pushed down (a large cumulative layout shift)
             // when posts or topics arrive. style.css re-bases it on `100dvh`.
+            <crate::components::sign_in_notice::SignInNotice />
             <main id="main-content" class="flex-1 min-h-[calc(100vh-64px)]" role="main">
                 {children()}
             </main>
 
             // Global overlays and layout components
+            <crate::components::sign_out_dialog::SignOutDialog />
             <ToastContainer />
             // Subscribed topics: a fixed column (desktop) or drawer (mobile),
             // overlaying the page so it never moves it; nothing signed out.
-            <crate::components::subscriptions_panel::SubscriptionsPanel />
+            // A workspace needs the entire terminal width. pathname() strips FORUM_BASE.
+            <Show when=move || pathname().trim_end_matches('/') != "/stratum">
+                <crate::components::subscriptions_panel::SubscriptionsPanel />
+            </Show>
             <GlobalSearch />
             <MobileBottomNav />
             <BookmarksModal is_open=bookmarks_open />
@@ -1531,7 +1589,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <span class="text-sm">{crate::utils::relay_url::brand_label()}</span>
                         </div>
                         <div class="flex items-center gap-3 text-xs text-gray-600">
-                            <span>"End-to-end encrypted"</span>
+                            <span>"Private message text is end-to-end encrypted"</span>
                             <span class="text-gray-700">"|"</span>
                             <span>"Built with Rust + WASM"</span>
                             <span class="text-gray-700">"|"</span>
@@ -1549,19 +1607,43 @@ fn Layout(children: Children) -> impl IntoView {
     }
 }
 
+// -- Messages waiting for an extension ----------------------------------------
+
+/// How many private messages wait for the signing extension to open them.
+#[component]
+fn HeldCount() -> impl IntoView {
+    let held = crate::dm::opening::use_held_count();
+    move || {
+        let n = held.get();
+        (n > 0).then(|| {
+            view! {
+                <span
+                    class="ml-1 bg-amber-500 text-gray-900 text-xs font-bold rounded-full px-1.5"
+                    data-testid="held-messages"
+                    aria-label=format!("{n} to open")
+                >
+                    {n}
+                </span>
+            }
+        })
+    }
+}
+
 // -- Logout button ------------------------------------------------------------
 
 #[component]
 fn LogoutButton() -> impl IntoView {
-    let auth = use_auth();
+    let sign_out = crate::zone_crypto::sign_out::use_sign_out();
     let toasts = use_toasts();
 
     let on_logout = move |_| {
         // The page loads once a last subscriptions publish ends (≤ 3 s); a
         // repeat click meanwhile does nothing, so it shows nothing.
-        if auth.logout() == crate::auth::LogoutOutcome::Finishing {
-            toasts.show("Signing out\u{2026}", ToastVariant::Info);
-        }
+        sign_out.request(base_href("/"), move |outcome| {
+            if outcome == crate::auth::LogoutOutcome::Finishing {
+                toasts.show("Signing out\u{2026}", ToastVariant::Info);
+            }
+        });
     };
 
     view! {
@@ -1713,6 +1795,12 @@ auth_gated!(AuthGatedSection, SectionPage);
 auth_gated!(AuthGatedThread, ThreadPage);
 auth_gated!(AuthGatedEvents, EventsPage);
 auth_gated!(AuthGatedProfile, ProfilePage);
+#[cfg(target_arch = "wasm32")]
+use crate::workspace_panel::browser::Workspace;
+#[cfg(not(target_arch = "wasm32"))]
+#[component]
+fn Workspace() -> impl IntoView {}
+auth_gated!(AuthGatedWorkspace, Workspace);
 auth_gated!(AuthGatedSettings, SettingsPage);
 auth_gated!(AuthGatedPod, PodBrowserPage);
 auth_gated!(AuthGatedWallet, WalletPage);
@@ -1836,6 +1924,14 @@ fn AdminGatedGovernance() -> impl IntoView {
                 </Show>
             </Show>
         </Show>
+    }
+}
+
+fn workspace_icon() -> impl IntoView {
+    view! {
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="m3 5 5 5-5 5M10 15h7"/>
+        </svg>
     }
 }
 

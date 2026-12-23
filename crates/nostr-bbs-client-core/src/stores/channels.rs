@@ -24,6 +24,7 @@ use crate::utils::lookup::SyncReceipt;
 use crate::zone_crypto::store::{is_restored_original, ZoneKeyStore};
 
 mod topic_pages;
+pub(crate) use topic_pages::is_locked;
 
 pub use topic_pages::{FallbackReason, OwnReply, TopicPageView};
 
@@ -124,7 +125,7 @@ pub struct InsertedMessage {
     /// The event's `created_at`.
     pub created_at: u64,
     /// The topic root it replies to, lower-case
-    /// ([`nostr_bbs_core::sealed::reply_root_of`]); `None` for a topic root.
+    /// ([`nostr_bbs_sealed_original::reply_root_of`]); `None` for a topic root.
     pub reply_root: Option<String>,
     /// Whether it is an edit of another post (`["e", id, "", "edit"]`).
     pub edit: bool,
@@ -142,9 +143,9 @@ impl InsertedMessage {
             id: ev.id.clone(),
             pubkey: ev.pubkey.clone(),
             created_at: ev.created_at,
-            reply_root: nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase),
+            reply_root: nostr_bbs_sealed_original::reply_root_of(ev).map(str::to_lowercase),
             edit: crate::topics::thread::edit_target_of(ev).is_some(),
-            sealed_inner: nostr_bbs_core::sealed::parse_sealed(&ev.tags).map(|s| s.inner_id),
+            sealed_inner: nostr_bbs_sealed_original::parse_sealed(&ev.tags).map(|s| s.inner_id),
         }
     }
 }
@@ -174,6 +175,10 @@ pub struct ChannelStore {
     /// is a real "store is ready" receipt, used by pages instead of a timer to
     /// decide that an empty channel is authoritatively empty.
     pub msg_eose_received: RwSignal<bool>,
+    /// EOSE receipts for that broad subscription, split like
+    /// `channel_receipt`: an anonymous answer says nothing about whether a
+    /// members-only section has posts.
+    pub msg_receipt: RwSignal<SyncReceipt>,
     /// EOSE receipts for the channel-list subscription, split by whether the
     /// relay's REQ ledger judged the answer authenticated (see
     /// `relay::ReceiptCallback`). `eose_received` flips on the FIRST
@@ -274,6 +279,14 @@ pub struct ChannelStore {
     /// Request generation per channel id, so an answer or timeout of an
     /// earlier request never settles a later one.
     section_stats_gen: StoredValue<HashMap<String, u64>>,
+    /// The newest section stats answered per channel id, kept across visits
+    /// (reactive): what an index page counts unread topics from. Fed by
+    /// every answer, a visit's or [`ChannelStore::request_section_snapshots`]'.
+    section_snapshots: RwSignal<HashMap<String, std::sync::Arc<SectionStats>>>,
+    /// Channels waiting for a snapshot, asked one at a time.
+    section_snapshot_queue: StoredValue<std::collections::VecDeque<String>>,
+    /// Whether the snapshot queue is being worked through.
+    section_snapshot_busy: StoredValue<bool>,
     /// The topics open as numbered pages ([`Self::open_topic_page`]): each
     /// one's request, shown page and live posts.
     topic_pages: topic_pages::TopicPages,
@@ -300,6 +313,22 @@ impl ChannelStore {
         store
     }
 
+    /// An empty store.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::with_state(
+            CachedData::default(),
+            deletion_sync::DeletionSyncState::default(),
+        )
+    }
+
+    /// The relay has answered the broad message subscription; `authed`, as a
+    /// signed-in session.
+    fn note_messages_answered(&self, authed: bool) {
+        self.msg_receipt.update(|r| r.record(authed));
+        self.msg_eose_received.set(true);
+    }
+
     /// A store over a channel cache and deletion state already loaded (from
     /// localStorage, or a test's), with no effect running yet.
     fn with_state(cached: CachedData, deletions: deletion_sync::DeletionSyncState) -> Self {
@@ -314,6 +343,7 @@ impl ChannelStore {
             loading: RwSignal::new(!has_cache),
             eose_received: RwSignal::new(false),
             msg_eose_received: RwSignal::new(false),
+            msg_receipt: RwSignal::new(SyncReceipt::default()),
             channel_receipt: RwSignal::new(SyncReceipt::default()),
             history_receipts: RwSignal::new(HashMap::new()),
             sub_id: RwSignal::new(None),
@@ -342,6 +372,9 @@ impl ChannelStore {
             inserted_hooks: StoredValue::new_local(Vec::new()),
             section_stats: RwSignal::new(HashMap::new()),
             section_stats_gen: StoredValue::new(HashMap::new()),
+            section_snapshots: RwSignal::new(HashMap::new()),
+            section_snapshot_queue: StoredValue::new(std::collections::VecDeque::new()),
+            section_snapshot_busy: StoredValue::new(false),
             topic_pages: topic_pages::TopicPages::new(),
         }
     }
@@ -614,8 +647,8 @@ impl ChannelStore {
         let mut out: HashMap<String, (String, u64)> = HashMap::new();
         self.channel_messages.with_untracked(|m| {
             for (cid, events) in m.iter() {
-                if let Some(ev) = events.iter().max_by_key(|e| e.created_at) {
-                    out.insert(cid.clone(), (ev.id.clone(), ev.created_at));
+                if let Some(post) = crate::topics::latest_post(events) {
+                    out.insert(cid.clone(), post);
                 }
             }
         });
@@ -963,21 +996,22 @@ impl ChannelStore {
                     if let Some(root) = topic {
                         store.note_inserted(&topic_key(&root), &event_id, event_ts);
                     }
-                    last_active.update(|m| {
-                        let ts = m.entry(cid).or_insert(0);
-                        if event_ts > *ts {
-                            *ts = event_ts;
-                        }
-                    });
+                    if !inserted.edit {
+                        last_active.update(|m| {
+                            let ts = m.entry(cid).or_insert(0);
+                            if event_ts > *ts {
+                                *ts = event_ts;
+                            }
+                        });
+                    }
                     store.notify_inserted(std::slice::from_ref(&inserted));
                 }
             }
         });
 
         let store_for_eose = store;
-        let msg_eose_sig = self.msg_eose_received;
-        let on_msg_eose = Rc::new(move || {
-            msg_eose_sig.set(true);
+        let on_msg_eose = Rc::new(move |authed: bool| {
+            store_for_eose.note_messages_answered(authed);
             store_for_eose.save_cache();
         });
 
@@ -988,11 +1022,8 @@ impl ChannelStore {
             .iter()
             .map(|c| (c.id.clone(), c.section.clone()))
             .collect();
-        let id = relay.subscribe(
-            message_sync_filters(&known, &zones),
-            on_msg,
-            Some(on_msg_eose),
-        );
+        let id =
+            relay.subscribe_with_receipt(message_sync_filters(&known, &zones), on_msg, on_msg_eose);
         self.msg_sub_id.set(Some(id));
     }
 
@@ -1102,12 +1133,14 @@ impl ChannelStore {
                 if let Some(root) = topic {
                     store.note_inserted(&topic_key(&root), &event_id, event_ts);
                 }
-                last_active.update(|m| {
-                    let ts = m.entry(cid).or_insert(0);
-                    if event_ts > *ts {
-                        *ts = event_ts;
-                    }
-                });
+                if !inserted.edit {
+                    last_active.update(|m| {
+                        let ts = m.entry(cid).or_insert(0);
+                        if event_ts > *ts {
+                            *ts = event_ts;
+                        }
+                    });
+                }
                 store.notify_inserted(std::slice::from_ref(&inserted));
             }
         });
@@ -1254,9 +1287,11 @@ impl ChannelStore {
                 let meta = InsertedMessage::of(&cid, &ev);
                 if insert_message(m.entry(cid.clone()).or_default(), ev) {
                     inserted.push((cid.clone(), id, ts, topic));
+                    if !meta.edit {
+                        let n = newest.entry(cid).or_insert(0);
+                        *n = (*n).max(ts);
+                    }
                     hooked.push(meta);
-                    let n = newest.entry(cid).or_insert(0);
-                    *n = (*n).max(ts);
                 }
             }
         });
@@ -1339,12 +1374,12 @@ impl ChannelStore {
             // (whose inner shape check 7 binds); an unsealed event must be
             // root-shaped itself, so a marker planted on a plaintext reply
             // never lists it as a topic.
-            let sealed = nostr_bbs_core::sealed::parse_sealed(&ev.tags).is_some();
+            let sealed = nostr_bbs_sealed_original::parse_sealed(&ev.tags).is_some();
             let marked = sealed
                 && ev.tags.iter().any(|t| {
-                    t.len() == 2 && t[0] == "t" && t[1] == nostr_bbs_core::sealed::TOPIC_MARKER
+                    t.len() == 2 && t[0] == "t" && t[1] == nostr_bbs_sealed_original::TOPIC_MARKER
                 });
-            let rooty = nostr_bbs_core::sealed::is_topic_root(&ev) || marked;
+            let rooty = nostr_bbs_sealed_original::is_topic_root(&ev) || marked;
             if cid == channel && rooty {
                 return Some((key.to_string(), ev));
             }
@@ -1408,7 +1443,7 @@ impl ChannelStore {
             &key,
             Filter {
                 kinds: Some(vec![42]),
-                t_tags: Some(vec![nostr_bbs_core::sealed::TOPIC_MARKER.to_string()]),
+                t_tags: Some(vec![nostr_bbs_sealed_original::TOPIC_MARKER.to_string()]),
                 e_tags: Some(vec![cid.to_string()]),
                 limit: Some(RELAY_FILTER_LIMIT),
                 ..Default::default()
@@ -1597,11 +1632,11 @@ impl ChannelStore {
         cid: &str,
         ev: &NostrEvent,
     ) {
-        let root = nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase);
+        let root = nostr_bbs_sealed_original::reply_root_of(ev).map(str::to_lowercase);
         // An edit is not activity (`classify_topics`, ADR-2038): it carries
         // its topic's `reply` tag, so a limit-1 answer can be one.
         let opened = crate::topics::thread::edit_target_of(ev).is_none()
-            && nostr_bbs_core::sealed::parse_sealed(&ev.tags).is_none()
+            && nostr_bbs_sealed_original::parse_sealed(&ev.tags).is_none()
             && ev.content != crate::zone_crypto::PLACEHOLDER_MISSING_KEY
             && ev.content != crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE;
         if let Some(root) = root.filter(|r| opened && wanted.get(r).is_some_and(|c| c == cid)) {
@@ -1711,6 +1746,7 @@ impl ChannelStore {
             return;
         }
         if let Some(stats) = state.stats() {
+            self.keep_section_snapshot(stats.clone());
             let as_of = stats.as_of;
             let seeds = section_stats_totals(stats);
             let _ = self.totals.try_update(|m| {
@@ -1728,6 +1764,127 @@ impl ChannelStore {
             if let Some(slot) = m.get_mut(cid).filter(|s| !s.settled()) {
                 *slot = state;
             }
+        });
+    }
+
+    /// Keep `stats` as its channel's snapshot unless a newer answer is held.
+    fn keep_section_snapshot(&self, stats: std::sync::Arc<SectionStats>) {
+        let _ = self.section_snapshots.try_update(|m| {
+            if m.get(&stats.channel)
+                .is_none_or(|held| held.as_of <= stats.as_of)
+            {
+                m.insert(stats.channel.clone(), stats);
+            }
+        });
+    }
+
+    /// The newest section stats answered for channel `cid` this session,
+    /// from a visit to its list or from
+    /// [`Self::request_section_snapshots`]. Reactive.
+    pub fn section_snapshot(&self, cid: &str) -> Option<std::sync::Arc<SectionStats>> {
+        self.section_snapshots.with(|m| m.get(cid).cloned())
+    }
+
+    /// Ask the relay for a fresh section-stats snapshot of each of `cids`
+    /// (ADR-2038), one request at a time: the relay computes at most two
+    /// sections at once and refuses the rest, so an index page listing many
+    /// sections must not ask for them together. Channels already waiting
+    /// are not queued twice. Answers land in [`Self::section_snapshot`]; a
+    /// refusal, a timeout or a relay that does not advertise the request
+    /// leaves the snapshot held (if any) as it was. This is separate from a
+    /// visit's own request ([`Self::request_section_stats`]) and never
+    /// disturbs it. For sections in a gated zone call it once AUTH is
+    /// accepted.
+    pub fn request_section_snapshots(
+        &self,
+        relay: &RelayConnection,
+        cids: impl IntoIterator<Item = String>,
+    ) {
+        let queued = self
+            .section_snapshot_queue
+            .try_update_value(|q| {
+                for cid in cids {
+                    if !q.contains(&cid) {
+                        q.push_back(cid);
+                    }
+                }
+                !q.is_empty()
+            })
+            .unwrap_or(false);
+        if !queued || self.section_snapshot_busy.try_get_value().unwrap_or(true) {
+            return;
+        }
+        self.section_snapshot_busy.set_value(true);
+        let store = *self;
+        let relay = relay.clone();
+        leptos::task::spawn_local(async move {
+            let advertised = crate::relay::info::nip11()
+                .await
+                .is_ok_and(|doc| crate::topics::section_stats::advertised(&doc));
+            // Times each channel has been asked in this run.
+            let mut attempts: HashMap<String, u32> = HashMap::new();
+            loop {
+                let next = store
+                    .section_snapshot_queue
+                    .try_update_value(|q| {
+                        // The channel being asked stays at the front
+                        // until it settles, so it is not queued again.
+                        if advertised {
+                            q.front().cloned()
+                        } else {
+                            q.clear();
+                            None
+                        }
+                    })
+                    .flatten();
+                let Some(cid) = next else { break };
+                let slot: Rc<RefCell<Option<Result<serde_json::Value, String>>>> =
+                    Rc::new(RefCell::new(None));
+                let answer = slot.clone();
+                let id = relay.section_stats(
+                    &cid,
+                    Rc::new(move |res| {
+                        *answer.borrow_mut() = Some(res);
+                    }),
+                );
+                let mut waited = 0;
+                while slot.borrow().is_none() && waited < SECTION_STATS_TIMEOUT_MS {
+                    snapshot_pause(SNAPSHOT_POLL_MS).await;
+                    waited += SNAPSHOT_POLL_MS;
+                }
+                let reply = slot.borrow_mut().take();
+                let outcome = match reply {
+                    Some(res) => SectionStatsState::from_answer(&cid, res),
+                    None => {
+                        relay.cancel_section_stats(&id);
+                        SectionStatsState::Failed("timeout".into())
+                    }
+                };
+                let asked = attempts.entry(cid.clone()).or_insert(0);
+                *asked += 1;
+                // A timeout or a "busy"/rate refusal is worth another try
+                // (a page load is when the relay is busiest); "not readable"
+                // and the like are final.
+                let again = match &outcome {
+                    SectionStatsState::Failed(why) => snapshot_retry(why, *asked),
+                    _ => false,
+                };
+                if let SectionStatsState::Answered(stats) = outcome {
+                    store.keep_section_snapshot(stats);
+                }
+                let _ = store.section_snapshot_queue.try_update_value(|q| {
+                    if q.front() == Some(&cid) {
+                        q.pop_front();
+                    }
+                    if again && !q.contains(&cid) {
+                        q.push_back(cid.clone());
+                    }
+                });
+                if again {
+                    snapshot_pause(SNAPSHOT_RETRY_PAUSE_MS).await;
+                }
+            }
+            let _ = store.section_snapshot_busy.try_set_value(false);
         });
     }
 
@@ -2687,6 +2844,19 @@ mod channel_list_tests {
     }
 
     #[test]
+    fn an_anonymous_answer_says_nothing_about_a_members_only_section() {
+        Owner::new().with(|| {
+            let store = ChannelStore::for_tests();
+            store.note_messages_answered(false);
+            let answered = store.msg_receipt.get_untracked();
+            assert!(answered.settles(false), "a public section is answered");
+            assert!(!answered.settles(true));
+            store.note_messages_answered(true);
+            assert!(store.msg_receipt.get_untracked().settles(true));
+        });
+    }
+
+    #[test]
     fn an_unchanged_list_does_not_notify() {
         // The signal-level contract the section page relies on: a re-sent
         // channel and a prune that drops nothing leave readers untouched.
@@ -2733,14 +2903,14 @@ pub const PAGE_TIMEOUT_MS: u32 = 20_000;
 /// Default size of a channel's history window: the most messages kept in
 /// the store (and so in the DOM) for one channel. Paging past it evicts the
 /// far end, which is reloaded on the way back. At ~13 KB of wasm heap per
-/// loaded message (measured on a 50k-message channel), 3,000 keeps a
+/// loaded message (measured), 3,000 keeps a
 /// channel's history around 40 MB however long it is.
 pub const HISTORY_WINDOW: usize = 3_000;
 
 /// Default window of a single thread's reply list (`topic:<root>` lists).
 /// A reply card renders ~45 DOM nodes (about twice a topic row) and its
-/// controls, so a thread holds fewer rows: at 3,000 a 50k-reply thread
-/// peaked at 179 MB of the 256 MiB wasm heap.
+/// controls, so a thread holds fewer rows: at the channel's window a long
+/// thread takes most of the wasm heap.
 pub const THREAD_WINDOW: usize = 1_200;
 
 /// The smallest window accepted: ten pages, so the older and newer loaders
@@ -2831,7 +3001,36 @@ pub fn reply_topic(ev: &NostrEvent) -> Option<String> {
     if crate::topics::thread::edit_target_of(ev).is_some() {
         return None;
     }
-    nostr_bbs_core::sealed::reply_root_of(ev).map(str::to_lowercase)
+    nostr_bbs_sealed_original::reply_root_of(ev).map(str::to_lowercase)
+}
+
+/// How many times one run asks for a channel's snapshot before giving up.
+const SNAPSHOT_ATTEMPTS: u32 = 3;
+
+/// The pause before a refused or timed-out snapshot is asked again,
+/// milliseconds.
+const SNAPSHOT_RETRY_PAUSE_MS: i32 = 3_000;
+
+/// Whether a snapshot request that failed with `why` on its `asked`th try
+/// is asked again: a timeout, or the relay's "try again" and rate refusals,
+/// up to [`SNAPSHOT_ATTEMPTS`]. Any other refusal (not readable, sign-in
+/// needed, invalid, malformed) is final.
+fn snapshot_retry(why: &str, asked: u32) -> bool {
+    asked < SNAPSHOT_ATTEMPTS
+        && (why == "timeout" || why.starts_with("rate-limited") || why.starts_with("error:"))
+}
+
+/// How often a queued snapshot request checks for its answer, milliseconds.
+const SNAPSHOT_POLL_MS: i32 = 40;
+
+/// Resolve after `ms` milliseconds.
+async fn snapshot_pause(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(win) = web_sys::window() {
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// The topic totals a section stats answer seeds (ADR-2038): for each topic
@@ -4351,6 +4550,26 @@ mod tests {
         let json = serde_json::to_value(pinned.cache_form()).unwrap();
         assert_eq!(json["section"], "open-agents");
         assert_eq!(json["section_tag"], "open-agents");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_retry_tests {
+    use super::{snapshot_retry, SNAPSHOT_ATTEMPTS};
+
+    #[test]
+    fn a_busy_relay_or_a_timeout_is_asked_again_and_a_final_refusal_is_not() {
+        assert!(snapshot_retry("timeout", 1));
+        assert!(snapshot_retry("rate-limited: slow down", 1));
+        assert!(snapshot_retry(
+            "error: section stats unavailable, try again",
+            2
+        ));
+        assert!(!snapshot_retry("timeout", SNAPSHOT_ATTEMPTS), "gives up");
+        assert!(!snapshot_retry("restricted: section not readable", 1));
+        assert!(!snapshot_retry("auth-required: x", 1));
+        assert!(!snapshot_retry("malformed answer", 1));
+        assert!(!snapshot_retry("not advertised", 1));
     }
 }
 

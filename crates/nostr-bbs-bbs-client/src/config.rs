@@ -11,8 +11,8 @@
 //! native target) and a thin wasm [`BbsConfig::load`] that reads + stringifies
 //! the `__ENV__` object.
 
+use nostr_bbs_client_core::boot_profile::BootProfile;
 use nostr_bbs_config::schema::Zone;
-use nostr_bbs_core::BootProfile;
 use serde_json::Value;
 
 use crate::theme::Theme;
@@ -215,7 +215,7 @@ impl BbsConfig {
         let search = web_sys::window()
             .and_then(|w| w.location().search().ok())
             .unwrap_or_default();
-        cfg.pwa_mode = nostr_bbs_core::is_pwa_boot(&search);
+        cfg.pwa_mode = nostr_bbs_client_core::boot_profile::is_pwa_boot(&search);
         cfg.boot_profile = read_boot_profile();
         cfg
     }
@@ -279,14 +279,15 @@ fn read_forum_session_pubkey() -> Option<String> {
 
 /// Read + validate the device-resident [`BootProfile`] from localStorage (wasm).
 /// A corrupt or foreign record reads as `None` (never a panic) via
-/// [`nostr_bbs_core::parse_boot_profile`]. On iOS's isolated installed-app bucket
+/// [`nostr_bbs_client_core::boot_profile::parse_boot_profile`]. On iOS's isolated installed-app bucket
 /// this is absent on first launch — the one-shot boot then falls through to the
 /// rebind screen. Non-secret: the key material lives in IndexedDB, not here.
 #[cfg(target_arch = "wasm32")]
 fn read_boot_profile() -> Option<BootProfile> {
     use gloo::storage::{LocalStorage, Storage};
-    let raw: String = LocalStorage::get(nostr_bbs_core::BOOTPROFILE_KEY).ok()?;
-    nostr_bbs_core::parse_boot_profile(&raw)
+    let raw: String =
+        LocalStorage::get(nostr_bbs_client_core::boot_profile::BOOTPROFILE_KEY).ok()?;
+    nostr_bbs_client_core::boot_profile::parse_boot_profile(&raw)
 }
 
 /// Whether this launch should enter the ADR-109 one-shot PWA boot: either the
@@ -428,7 +429,7 @@ mod tests {
 
     #[test]
     fn boot_is_pwa_truth_table() {
-        use nostr_bbs_core::BootProfile;
+        use nostr_bbs_client_core::boot_profile::BootProfile;
         let valid = BootProfile::new("minimoonoir".into(), 1_784_000_000);
         let mut invalid = valid.clone();
         invalid.zone = "  ".into(); // fails validate()

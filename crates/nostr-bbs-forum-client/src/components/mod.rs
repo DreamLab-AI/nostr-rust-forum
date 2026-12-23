@@ -10,6 +10,7 @@ pub mod message_bubble;
 pub mod particle_canvas;
 pub mod sheet_scanner;
 pub mod welcome_onboarding;
+pub mod zone_rotation_notice;
 
 // -- Visual effects (WebGPU / Canvas2D / CSS fallback) -----------------------
 pub mod fx;
@@ -24,12 +25,14 @@ pub mod bbs_sash;
 pub mod confirm_dialog;
 // Click-to-copy for every abridged public key in the UI.
 pub mod copy_key;
+pub mod emoji_picker;
 pub mod empty_state;
 // Inline plain-English explainer for hard terms (relay / WebID / encrypted …)
 // used across the de-jargoned onboarding surfaces.
 pub mod info_term;
 pub mod modal;
 pub mod popover_coord;
+pub mod sign_out_dialog;
 pub mod toast;
 // Subscribed-topics panel and the topic-row subscribe controls.
 pub mod subscriptions_panel;
@@ -58,8 +61,10 @@ pub mod back_button;
 pub mod breadcrumb;
 pub mod canonical_address;
 pub mod continue_link;
+pub mod key_offer;
 pub mod mobile_bottom_nav;
 pub mod notification_bell;
+pub mod open_messages;
 pub mod pager;
 pub mod swipe_actions;
 
@@ -67,6 +72,8 @@ pub mod swipe_actions;
 pub mod category_card;
 pub mod channel_edit_modal;
 pub mod section_card;
+pub mod section_visitors;
+pub mod topic_groups;
 pub mod topic_list;
 
 // -- Calendar/Events (Stream 6) ----------------------------------------------
@@ -96,13 +103,12 @@ pub mod access_denied;
 
 // -- PWA / Offline (Stream 12) -----------------------------------------------
 pub mod offline_banner;
+pub mod sign_in_notice;
 
 // -- Accessibility & Polish (Stream 11) --------------------------------------
 pub mod nsec_backup;
 pub mod push_settings;
-// Recovery & device-onboarding sheet (ADR-095): printable one-page QR sheet
-// that backs up the account and onboards 0xchat — client-side only.
-pub mod recovery_sheet;
+
 pub mod screen_reader;
 
 // -- Integration (Stream 14) ------------------------------------------------
@@ -123,3 +129,5 @@ pub mod onboarding_modal;
 
 // -- Git Source Control + App Manifest (JSS Phase 1 / ADR-089) -------------
 pub mod git_panel;
+pub mod private_storage;
+pub mod steward_invite;

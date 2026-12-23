@@ -258,7 +258,7 @@ pub struct NotificationStoreV2 {
     /// until the resolver's first pass. Appended to [`SYNC_STATE_KEY`] so state
     /// is scoped per account; a change here (login / account switch) reloads the
     /// baseline and resets the dedup sets.
-    owner: RwSignal<Option<String>>,
+    pub(super) owner: RwSignal<Option<String>>,
     /// Channel ids already turned into a "new topic" notification (in-memory;
     /// channel creations are rare and the persisted `notified_ids` covers reload
     /// dedup for posts, which is where flooding matters).
@@ -481,6 +481,15 @@ impl NotificationStoreV2 {
         self.seen_messages.with_untracked(|s| s.contains(wrap_id))
     }
 
+    /// Remember a wrap that is no chat message, so the watcher does not open it
+    /// again ([`dm_settled`](Self::dm_settled)).
+    pub fn settle_wrap(&self, wrap_id: &str) {
+        self.seen_messages.update(|s| {
+            s.insert(wrap_id.to_string());
+        });
+        self.persist_sync_state();
+    }
+
     /// Notify about a received direct message (Tier 0, ADR-2023).
     ///
     /// Called by the DM store for every gift wrap it successfully opens. The
@@ -701,12 +710,16 @@ impl NotificationStoreV2 {
         });
 
         // -- New posts (kind-42 messages) -------------------------------------
+        let reads = use_context::<super::read_state::ReadStateStore>();
         let messages_sig = channels_store.channel_messages;
         let channels_for_msgs = channels_store.channels;
         Effect::new(move |_| {
             // Tracked read: re-run once the per-pubkey baseline resolves.
             let baseline = store.baseline.get();
             let me = my_pubkey.get();
+            if reads.is_some_and(|r| r.waiting(me.as_deref())) {
+                return;
+            }
             let msgs = messages_sig.get();
             // Channel id -> display name for the notification body.
             let names: std::collections::HashMap<String, String> = channels_for_msgs
@@ -738,6 +751,11 @@ impl NotificationStoreV2 {
                     .unwrap_or_else(|| "a section".to_string());
 
                 for event in events.iter() {
+                    if me.is_some()
+                        && reads.is_some_and(|r| r.suppress(&event.id, event.created_at))
+                    {
+                        continue;
+                    }
                     if store
                         .seen_messages
                         .with_untracked(|s| s.contains(&event.id))
@@ -1530,11 +1548,11 @@ fn followed_marker(
     // it cannot be judged as a subscribed-topic post until it opens.
     if followed.is_empty()
         || crate::topics::thread::edit_target_of(event).is_some()
-        || nostr_bbs_core::sealed::parse_sealed(&event.tags).is_some()
+        || nostr_bbs_sealed_original::parse_sealed(&event.tags).is_some()
     {
         return None;
     }
-    let root = nostr_bbs_core::sealed::reply_root_of(event)?.to_ascii_lowercase();
+    let root = nostr_bbs_sealed_original::reply_root_of(event)?.to_ascii_lowercase();
     followed.get(&root).copied()
 }
 
@@ -1574,7 +1592,10 @@ fn author_display(pubkey: &str) -> String {
 
 /// Trim a post body to a short single-line preview for the notification list.
 fn post_preview(content: &str) -> String {
-    let cleaned: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = crate::utils::sealed_attachment::name_sealed_links(content)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     const MAX: usize = 80;
     if cleaned.chars().count() > MAX {
         let truncated: String = cleaned.chars().take(MAX).collect();
@@ -1999,6 +2020,9 @@ mod tests {
 
     #[test]
     fn an_encrypted_post_body_never_carries_its_text() {
+        for link in crate::utils::sealed_attachment::test_links("a.epub") {
+            assert_eq!(post_body("bob", &link, "Lobby", false), "bob: [a.epub]");
+        }
         let body = post_body("alice", "the family secret", "Family", true);
         assert!(!body.contains("family secret"), "{body}");
         assert!(

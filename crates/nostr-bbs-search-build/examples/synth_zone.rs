@@ -26,8 +26,8 @@ use std::io::Write;
 use std::path::Path;
 
 use nostr_bbs_core::keys::{signing_key_from_bytes, SecretKey};
-use nostr_bbs_core::sealed::seal_original;
 use nostr_bbs_core::{sign_event, NostrEvent, UnsignedEvent};
+use nostr_bbs_sealed_original::seal_original;
 
 const ZONE: &str = "zone2";
 const CHANNEL: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -156,13 +156,13 @@ fn extras_for(
         .collect::<Result<_, _>>()?;
     let mut originals = events
         .iter()
-        .filter(|e| nostr_bbs_core::sealed::has_sealed_tag(&e.tags))
-        .map(|e| nostr_bbs_core::sealed::open_sealed(e, &ZONE_SECRET));
+        .filter(|e| nostr_bbs_sealed_original::has_sealed_tag(&e.tags))
+        .map(|e| nostr_bbs_sealed_original::open_sealed(e, &ZONE_SECRET));
     let first = originals.next().ok_or("no imported post to edit")??;
     let second = originals.next().ok_or("no second imported post")??;
     let live = events
         .iter()
-        .find(|e| e.kind == 42 && !nostr_bbs_core::sealed::has_sealed_tag(&e.tags))
+        .find(|e| e.kind == 42 && !nostr_bbs_sealed_original::has_sealed_tag(&e.tags))
         .ok_or("no live post")?;
     let root = vec![
         "e".to_string(),

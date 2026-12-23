@@ -66,12 +66,10 @@ pub struct FilterQuery {
 /// scans every match but keeps the statement small.
 ///
 /// D1 refuses a compound SELECT of more than five terms, although stock
-/// SQLite allows 500: measured on the live relay (2026-11-26), a `#t` or
-/// `#sealed` filter of 1–5 values answered in ~50 ms, 6, 7, 16 and 32 values
-/// failed in D1 (so `query_events_checked` sent no EOSE and the REQ hung),
-/// and 33 values (the `IN` driver) answered again. The cap was 32, so every
-/// tag read of 6–32 values was silently dropped; sealed search resolving
-/// 2–6 hits (5 ids per hit with decoys) was one of them.
+/// SQLite allows 500. A union of more values than that fails in D1, so
+/// `query_events_checked` sends no EOSE and the REQ hangs. This cap must
+/// therefore never exceed D1's: sealed search, which asks for several ids per
+/// hit (decoys), passes it with two hits and takes the `IN` driver.
 pub const MAX_UNION_BRANCHES: usize = D1_MAX_COMPOUND_SELECT;
 
 /// The most terms D1 accepts in one compound SELECT (see
@@ -423,22 +421,47 @@ pub fn admin_global_count_target(
     Some((kind, f.since, f.until))
 }
 
+/// Whether an event's NIP-40 `expiration` has passed at the bound time `{now}`,
+/// in SQL over `events.tags`: the rule of `storage::nip40_expired`. The first
+/// `expiration` tag with a value decides, read as Rust reads a `u64` (digits
+/// after at most one `+`); any other value never expires. The NUL is looked for
+/// in the value as stored, because `substr` and `GLOB` stop at one. A value
+/// beyond SQLite's integers is cast to the largest, which is still in the
+/// future.
+fn sql_expired(now: &str) -> String {
+    format!(
+        "COALESCE((SELECT v <> '' AND v NOT GLOB '*[^0-9]*' AND instr(raw, char(0)) = 0 \
+           AND CAST(v AS INTEGER) < {now} \
+         FROM (SELECT raw, CASE WHEN raw GLOB '+*' THEN substr(raw, 2) ELSE raw END AS v \
+         FROM (SELECT json_extract(j.value, '$[1]') AS raw FROM json_each(events.tags) j \
+          WHERE j.type = 'array' AND json_array_length(j.value) >= 2 \
+            AND json_extract(j.value, '$[0]') = 'expiration' \
+          ORDER BY j.key LIMIT 1))), 0)"
+    )
+}
+
 /// Exact, unclamped count of every kind-42 (or kind-40) event for an ADMIN reader.
 ///
 /// The generic COUNT path materialises matches and stops at the filter's
-/// `limit` (500 by default), so the admin Overview showed 500 for a forum of
-/// ~242k messages. `grouped` is one aggregate row (`ch` is a constant label,
-/// there is no per-channel grouping: an admin reads every zone, so no per-zone
-/// decision is needed); `exceptions` returns the events carrying an
-/// `expiration` tag, bounded by the caller, for NIP-40 filtering. Expiring
-/// events are told apart through `event_tags`: the total is a covering count on
-/// the kind index, minus the (rare) expiring ones, so no row's JSON tags are
-/// parsed and `events` is not scanned. Limit: the exceptions are read up to the
-/// frame row cap (10,000); beyond that expiring events are under-counted.
+/// `limit` (500 by default), so the admin Overview showed 500 for a large
+/// relay. `grouped` is one aggregate row (`ch` is a constant label, there is no
+/// per-channel grouping: an admin reads every zone, so no per-zone decision is
+/// needed) of the events without an `expiration` tag; `exceptions` returns
+/// those that have one and have not expired at `now`, for the per-event read
+/// decision. Expiring events are told apart through `event_tags`: the total is
+/// a covering count on the kind index, minus the (rare) expiring ones, each
+/// looked up by id. `CROSS JOIN` keeps that order; without it SQLite may open
+/// every event of the kind (`index_choice_tests`).
+///
+/// `exceptions` asks for one row more than `MAX_ROWS_PER_FRAME`, by which
+/// `storage::cut_rows` tells a full answer from a cut one. The expired are left
+/// out before that cut, so they never take the place of one that counts, and
+/// the cut is in id order, so the same relay always gives the same answer.
 pub fn build_admin_kind_count(
     kind: u64,
     since: Option<u64>,
     until: Option<u64>,
+    now: u64,
 ) -> ChannelCountQueries {
     let mut b = Binds { params: Vec::new() };
     let mut range = String::new();
@@ -448,24 +471,27 @@ pub fn build_admin_kind_count(
     if let Some(u) = until {
         range.push_str(&format!(" AND events.created_at <= {}", b.int(u as i64)));
     }
-    let expiring = "SELECT event_id FROM event_tags WHERE name = 'expiration'";
-    let params = b.params;
+    let expiring = format!(
+        "FROM (SELECT DISTINCT event_id FROM event_tags WHERE name = 'expiration') x \
+         CROSS JOIN events ON events.id = x.event_id WHERE events.kind = {kind}{range}"
+    );
+    let grouped = FilterQuery {
+        sql: format!(
+            "SELECT 'all' AS ch, \
+             (SELECT COUNT(*) FROM events WHERE events.kind = {kind}{range}) \
+             - (SELECT COUNT(*) {expiring}) AS n"
+        ),
+        params: b.params.clone(),
+    };
+    let expired = sql_expired(&b.int(now as i64));
     ChannelCountQueries {
-        grouped: FilterQuery {
-            sql: format!(
-                "SELECT 'all' AS ch, \
-                 (SELECT COUNT(*) FROM events WHERE events.kind = {kind}{range}) \
-                 - (SELECT COUNT(*) FROM events \
-                    WHERE events.kind = {kind}{range} AND events.id IN ({expiring})) AS n"
-            ),
-            params: params.clone(),
-        },
+        grouped,
         exceptions: FilterQuery {
             sql: format!(
-                "SELECT {EVENT_COLUMNS} FROM events \
-                 WHERE events.kind = {kind}{range} AND events.id IN ({expiring})"
+                "SELECT {EVENT_COLUMNS} {expiring} AND NOT {expired} ORDER BY events.id LIMIT {}",
+                super::storage::MAX_ROWS_PER_FRAME + 1
             ),
-            params,
+            params: b.params,
         },
     }
 }
@@ -645,19 +671,6 @@ pub fn zone_channel_id(event: &NostrEvent) -> Option<String> {
     }
 }
 
-/// Split a NIP-33 `a` reference, `kind:pubkey:d-tag`, into its parts.
-///
-/// Only the first two colons separate fields: a d-tag may itself contain `:`,
-/// and splitting on every colon truncated it so the deletion matched nothing.
-#[doc(hidden)]
-pub fn split_a_ref(a_ref: &str) -> Option<(f64, &str, &str)> {
-    let mut parts = a_ref.splitn(3, ':');
-    let kind: f64 = parts.next()?.parse().ok()?;
-    let pubkey = parts.next()?;
-    let d_tag = parts.next()?;
-    Some((kind, pubkey, d_tag))
-}
-
 /// Extract the first value for a given tag name from an event.
 #[doc(hidden)]
 pub fn tag_value(event: &NostrEvent, name: &str) -> Option<String> {
@@ -689,14 +702,12 @@ pub fn expiration_admission(event: &NostrEvent, now: u64) -> Result<(), &'static
     }
 }
 
+/// The name an event is stored under: empty when its first `d` tag has none.
 #[doc(hidden)]
 pub fn d_tag_value(event: &NostrEvent) -> String {
-    for tag in &event.tags {
-        if tag.first().map(|s| s.as_str()) == Some("d") {
-            return tag.get(1).cloned().unwrap_or_default();
-        }
-    }
-    String::new()
+    nostr_bbs_core::governance::extract_d_tag(&event.tags)
+        .unwrap_or_default()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,17 +1135,6 @@ mod tests {
     fn like_pattern_escapes_the_escape_character_first() {
         assert_eq!(like_pattern("a\\b"), "%a\\\\b%");
         assert_eq!(like_pattern("50%_"), "%50\\%\\_%");
-    }
-
-    #[test]
-    fn split_a_ref_keeps_colons_inside_the_d_tag() {
-        assert_eq!(
-            split_a_ref("30023:abc:room:2026:notes"),
-            Some((30023.0, "abc", "room:2026:notes"))
-        );
-        assert_eq!(split_a_ref("30023:abc:"), Some((30023.0, "abc", "")));
-        assert_eq!(split_a_ref("30023:abc"), None);
-        assert_eq!(split_a_ref("x:abc:d"), None);
     }
 
     // ── zone_channel_id ──────────────────────────────────────────────────
@@ -1844,7 +1844,7 @@ mod query_builder_tests {
         let c = db();
         store(&c, &events);
         let count = |since, until| -> (i64, usize) {
-            let q = build_admin_kind_count(42, since, until);
+            let q = build_admin_kind_count(42, since, until, 2_000);
             let n: i64 = c
                 .query_row(
                     &q.grouped.sql,

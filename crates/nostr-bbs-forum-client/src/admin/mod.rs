@@ -8,6 +8,7 @@ pub mod agents_roster;
 pub mod audit_log;
 pub mod calendar;
 pub mod channel_form;
+mod deletion;
 pub mod invites;
 pub(crate) mod membership;
 pub mod overview;
@@ -19,6 +20,9 @@ pub mod settings;
 pub mod user_table;
 pub mod zone_encryption;
 
+use deletion::CleanUp;
+pub(crate) use deletion::Unfinished;
+use gloo::storage::{LocalStorage, Storage};
 use leptos::prelude::*;
 use std::rc::Rc;
 
@@ -49,6 +53,24 @@ pub enum AdminTab {
     AuditLog,
     /// Zone end-to-end encryption keys (ADR-2016).
     Encryption,
+}
+
+/// Opens `view` on a tab signal, notifying only when it changes. A click on
+/// the tab already showing leaves its content mounted, so it does not run
+/// again what a mount runs (the Users view's signed steward check, which
+/// spends a request from the steward's window at the storage node).
+/// Returns whether the view changed.
+pub fn select<T: PartialEq + Send + Sync + 'static>(signal: RwSignal<T>, view: T) -> bool {
+    signal
+        .try_maybe_update(|current| {
+            if *current == view {
+                (false, false)
+            } else {
+                *current = view;
+                (true, true)
+            }
+        })
+        .unwrap_or(false)
 }
 
 /// Sub-views within the consolidated Members tab.
@@ -89,10 +111,23 @@ pub struct AdminStats {
     pub pending_approvals: u32,
 }
 
+/// Membership reads have their own lifecycle, independent of channel subscriptions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberLoad {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// Where this browser keeps [`AdminState::unfinished_deletions`].
+const UNFINISHED_DELETIONS_KEY: &str = "nostr_bbs_unfinished_deletions";
+
 /// Reactive admin state held in signals.
 #[derive(Clone)]
 pub struct AdminState {
     pub users: RwSignal<Vec<WhitelistUser>>,
+    pub member_load: RwSignal<MemberLoad>,
+    pub groups: RwSignal<std::collections::HashMap<String, String>>,
     /// Every username reservation from the auth-worker. The pending set (rows
     /// not yet on the relay whitelist) is derived reactively, never stored.
     pub registrations: RwSignal<Vec<Registration>>,
@@ -103,6 +138,9 @@ pub struct AdminState {
     /// The last action's confirmation. A [`KeyedText`] so the member key it
     /// names renders as a click-to-copy [`CopyKey`](crate::components::copy_key::CopyKey).
     pub success: RwSignal<Option<KeyedText>>,
+    /// Deletions whose pod or auth clean-up failed, kept in this browser until
+    /// a retry finishes them.
+    pub(crate) unfinished_deletions: RwSignal<Vec<Unfinished>>,
     pub active_tab: RwSignal<AdminTab>,
     /// True while a channel-creation publish is awaiting relay confirmation.
     /// Drives the create form's pending state so it can reset on success,
@@ -140,12 +178,17 @@ impl AdminStore {
         Self {
             state: AdminState {
                 users: RwSignal::new(Vec::new()),
+                member_load: RwSignal::new(MemberLoad::Loading),
+                groups: RwSignal::new(Default::default()),
                 registrations: RwSignal::new(Vec::new()),
                 channels: RwSignal::new(Vec::new()),
                 stats: RwSignal::new(AdminStats::default()),
                 is_loading: RwSignal::new(false),
                 error: RwSignal::new(None),
                 success: RwSignal::new(None),
+                unfinished_deletions: RwSignal::new(
+                    LocalStorage::get(UNFINISHED_DELETIONS_KEY).unwrap_or_default(),
+                ),
                 active_tab: RwSignal::new(AdminTab::Overview),
                 channel_creating: RwSignal::new(false),
                 channel_bind: RwSignal::new(Default::default()),
@@ -165,20 +208,24 @@ impl AdminStore {
     // -- Signer-based variants (NIP-07 / extension wallets) ------------------
 
     pub async fn fetch_whitelist_signer(&self, signer: &dyn Signer) -> Result<(), String> {
-        self.state.is_loading.set(true);
-        self.state.error.set(None);
-
+        self.state.member_load.set(MemberLoad::Loading);
         match fetch_whitelist_rows(signer).await {
             Ok(mut users) => {
-                if users.is_empty() {
-                    self.state.error.set(Some(
-                        "Whitelist is empty. No users have been approved yet.".to_string(),
-                    ));
-                }
                 // Enrich with admin-only real names from the auth-worker. The
                 // relay never sees real names, so they are joined here by pubkey.
-                Self::enrich_real_names(&mut users, signer).await;
+                let _ = self.fetch_registrations_signer(signer).await;
+                self.state.registrations.with_untracked(|regs| {
+                    let by_key: std::collections::HashMap<_, _> =
+                        regs.iter().map(|r| (&r.pubkey, r)).collect();
+                    for user in &mut users {
+                        if let Some(reg) = by_key.get(&user.pubkey) {
+                            user.real_name = reg.real_name.clone();
+                            user.handle = reg.handle.clone();
+                        }
+                    }
+                });
                 self.state.users.set(users);
+                self.state.member_load.set(MemberLoad::Ready);
                 self.state.stats.update(|s| {
                     s.total_users = self.state.users.get_untracked().len() as u32;
                 });
@@ -187,56 +234,11 @@ impl AdminStore {
                 // out of "pending"). Safe even before registrations are loaded:
                 // it simply yields 0 until the first registrations fetch.
                 self.recompute_pending();
-                self.state.is_loading.set(false);
                 Ok(())
             }
             Err(e) => {
-                let msg = format!("Failed to fetch whitelist: {e}");
-                self.state.error.set(Some(msg.clone()));
-                self.state.is_loading.set(false);
-                Err(msg)
-            }
-        }
-    }
-
-    /// Fetch the admin-only registrations map (pubkey → real_name) from the
-    /// auth-worker and splice the real names onto the whitelist users by
-    /// pubkey. Best-effort: a failure leaves `real_name = None` and the table
-    /// still renders. NEVER surfaces real names on any non-admin path.
-    async fn enrich_real_names(users: &mut [WhitelistUser], signer: &dyn Signer) {
-        let url = format!(
-            "{}/api/admin/registrations",
-            crate::utils::relay_url::auth_api_base()
-        );
-        let Ok(body) = fetch_with_nip98_get_signer(&url, signer).await else {
-            return;
-        };
-        let Ok(resp) = serde_json::from_str::<serde_json::Value>(&body) else {
-            return;
-        };
-        let Some(items) = resp.get("registrations").and_then(|v| v.as_array()) else {
-            return;
-        };
-        for user in users.iter_mut() {
-            if let Some(item) = items
-                .iter()
-                .find(|it| it.get("pubkey").and_then(|v| v.as_str()) == Some(user.pubkey.as_str()))
-            {
-                user.real_name = item
-                    .get("real_name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                // Task #7: also capture the PUBLIC claimed handle. This is the
-                // fallback display name for users whose kind-0 profile has no
-                // name field (the bulk of the live "hex pubkey" rows): the
-                // relay's profiles projection has nothing for them, but the
-                // auth-worker holds the handle they claimed at onboarding.
-                user.handle = item
-                    .get("handle")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
+                self.state.member_load.set(MemberLoad::Failed(e.clone()));
+                Err(e)
             }
         }
     }
@@ -291,6 +293,19 @@ impl AdminStore {
                         })
                     })
                     .collect();
+                let groups = resp
+                    .get("groups")
+                    .and_then(|g| g.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| {
+                        Some((
+                            g.get("member")?.as_str()?.to_owned(),
+                            g.get("leader")?.as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect();
+                self.state.groups.set(groups);
                 self.state.registrations.set(regs);
                 self.recompute_pending();
                 Ok(())
@@ -311,6 +326,9 @@ impl AdminStore {
     /// Derived from the two stored lists so it always reflects the live state
     /// after an approval. Sorted newest-first by reservation time.
     pub fn pending_registrations(&self) -> Vec<Registration> {
+        if self.state.member_load.get_untracked() != MemberLoad::Ready {
+            return Vec::new();
+        }
         membership::pending_registrations(
             &self.state.registrations.get_untracked(),
             &self.state.users.get_untracked(),
@@ -440,7 +458,9 @@ impl AdminStore {
     /// posted messages when `delete_events`), then best-effort removes the
     /// auth-side member record (handle + real_name) via the auth-worker
     /// `POST /api/admins/delete-member`. The relay call is authoritative for
-    /// access revocation; the auth call clears residual identity data.
+    /// access revocation; the auth call clears residual identity data. Deleting
+    /// a member the relay no longer has finishes an earlier deletion
+    /// ([`deletion`]).
     pub async fn delete_user_signer(
         &self,
         pubkey: &str,
@@ -451,69 +471,93 @@ impl AdminStore {
         self.state.error.set(None);
         self.state.success.set(None);
 
-        let body = serde_json::json!({ "pubkey": pubkey, "delete_events": delete_events });
-        let body_json =
-            serde_json::to_string(&body).map_err(|e| format!("JSON serialization failed: {e}"))?;
+        let post = |url: String, body: String| async move {
+            fetch_with_nip98_post_signer(&url, &body, signer).await
+        };
+        let at = Self::deletion_endpoints();
+        let finished = match deletion::delete_member(post, &at, pubkey, delete_events).await {
+            Ok(left) => self.note_unfinished(pubkey, left),
+            Err(msg) => {
+                self.state.error.set(Some(msg.clone()));
+                self.state.is_loading.set(false);
+                return Err(msg);
+            }
+        };
 
-        // 1. Relay: revoke whitelist access (+ optional event purge). Authoritative.
-        let relay_url = format!("{}/api/admin/user/delete", Self::api_base());
-        if let Err(e) = fetch_with_nip98_post_signer(&relay_url, &body_json, signer).await {
-            let msg = e.to_string();
-            self.state.error.set(Some(msg.clone()));
-            self.state.is_loading.set(false);
-            return Err(msg);
+        // Otherwise the page's list of unfinished deletions says what is left.
+        if finished {
+            self.state.success.set(Some(
+                KeyedText::new()
+                    .text("Deleted ")
+                    .key(pubkey, Abbrev::Long.apply(pubkey))
+                    .text(if delete_events {
+                        " (and their messages)"
+                    } else {
+                        ""
+                    }),
+            ));
         }
-
-        // 1b. Pod: deprovision the user's Solid pod on the PRIMARY pod server
-        //     (R2 prefix-delete + quota release). Best-effort — the relay delete
-        //     already revoked access, so a pod-purge failure must not fail the
-        //     whole deletion. Closes the orphaned-pod gap (the relay cannot reach
-        //     pod R2). Federation note: this targets the primary pod server only;
-        //     a federated pod on another home (e.g. a future agentbox native
-        //     server) has nothing here and is intentionally left to its own
-        //     server — the forum never deletes pods it does not host. When
-        //     federation connects, resolve the user's pod home and call THAT
-        //     server's `/.deprovision` (identical contract).
-        let pod_url = format!(
-            "{}/pods/{}/.deprovision",
-            crate::utils::relay_url::pod_api_base(),
-            pubkey
-        );
-        if let Err(e) = fetch_with_nip98_post_signer(&pod_url, "{}", signer).await {
-            web_sys::console::warn_1(
-                &format!("[admin] pod deprovision failed (relay delete succeeded): {e}").into(),
-            );
-        }
-
-        // 2. Auth: drop the member's handle/real_name. Best-effort — a failure
-        //    here must not leave the user half-deleted on the relay side, so we
-        //    only log it and still report success for the access revocation.
-        let auth_url = format!(
-            "{}/api/admins/delete-member",
-            crate::utils::relay_url::auth_api_base()
-        );
-        let auth_body = serde_json::json!({ "pubkey": pubkey });
-        let auth_body_json = serde_json::to_string(&auth_body).unwrap_or_default();
-        if let Err(e) = fetch_with_nip98_post_signer(&auth_url, &auth_body_json, signer).await {
-            web_sys::console::warn_1(
-                &format!("[admin] auth-side member delete failed (relay delete succeeded): {e}")
-                    .into(),
-            );
-        }
-
-        self.state.success.set(Some(
-            KeyedText::new()
-                .text("Deleted ")
-                .key(pubkey, Abbrev::Long.apply(pubkey))
-                .text(if delete_events {
-                    " (and their messages)"
-                } else {
-                    ""
-                }),
-        ));
         self.state.is_loading.set(false);
         let _ = self.fetch_whitelist_signer(signer).await;
         Ok(())
+    }
+
+    /// Try again what is left of an unfinished deletion. Refused, and the entry
+    /// dropped, when the relay lists the member again.
+    pub(crate) async fn finish_deletion_signer(&self, entry: &Unfinished, signer: &dyn Signer) {
+        self.state.is_loading.set(true);
+        self.state.error.set(None);
+        self.state.success.set(None);
+        let pubkey = &entry.pubkey;
+        if let Err(e) = self.fetch_whitelist_signer(signer).await {
+            self.state.error.set(Some(format!(
+                "Nothing was deleted: the member list could not be read ({e})"
+            )));
+        } else if self
+            .state
+            .users
+            .with_untracked(|users| deletion::is_member(users, pubkey))
+        {
+            self.note_unfinished(pubkey, Vec::new());
+            self.state.error.set(Some(
+                "Nothing was deleted: they are a member again. Delete them from the list if you still want to."
+                    .to_string(),
+            ));
+        } else {
+            let post = |url: String, body: String| async move {
+                fetch_with_nip98_post_signer(&url, &body, signer).await
+            };
+            let parts: Vec<CleanUp> = entry.left.iter().map(|(part, _)| *part).collect();
+            let at = Self::deletion_endpoints();
+            let left = deletion::clean_up(post, &at, pubkey, &parts).await;
+            if self.note_unfinished(pubkey, left) {
+                self.state.success.set(Some(
+                    KeyedText::new()
+                        .text("Finished deleting ")
+                        .key(pubkey, Abbrev::Long.apply(pubkey)),
+                ));
+            }
+        }
+        self.state.is_loading.set(false);
+    }
+
+    fn deletion_endpoints() -> deletion::Endpoints {
+        deletion::Endpoints {
+            relay: Self::api_base(),
+            pod: crate::utils::relay_url::pod_api_base(),
+            auth: crate::utils::relay_url::auth_api_base(),
+        }
+    }
+
+    /// Record what an attempt left behind, here and in the browser's storage.
+    /// Returns whether that is nothing.
+    fn note_unfinished(&self, pubkey: &str, left: Vec<(CleanUp, String)>) -> bool {
+        let finished = left.is_empty();
+        self.state.unfinished_deletions.update(|list| {
+            deletion::note(list, pubkey, left);
+            let _ = LocalStorage::set(UNFINISHED_DELETIONS_KEY, &*list);
+        });
+        finished
     }
 
     /// Link a newly-joining `new_pubkey` to a prior `old_pubkey` (Task #7
@@ -959,5 +1003,36 @@ fn parse_channel_content(content: &str) -> (String, String) {
             (name, description)
         }
         Err(_) => ("Unnamed Channel".to_string(), String::new()),
+    }
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_click_on_the_tab_already_showing_notifies_nothing() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let tab = RwSignal::new(MembersView::Active);
+            let renders = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&renders);
+            // Stands in for the `move || match sub_view.get()` that mounts
+            // the view: it reruns exactly when the signal notifies.
+            let shown = Memo::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tab.get()
+            });
+            assert_eq!(shown.get_untracked(), MembersView::Active);
+            assert_eq!(renders.load(Ordering::SeqCst), 1);
+            assert!(!select(tab, MembersView::Active), "unchanged");
+            assert_eq!(shown.get_untracked(), MembersView::Active);
+            assert_eq!(renders.load(Ordering::SeqCst), 1, "not rendered again");
+            assert!(select(tab, MembersView::Pending));
+            assert_eq!(shown.get_untracked(), MembersView::Pending);
+            assert_eq!(renders.load(Ordering::SeqCst), 2);
+        });
     }
 }

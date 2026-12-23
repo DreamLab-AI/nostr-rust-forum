@@ -26,6 +26,7 @@ struct CalEvent {
     start: u64,
     location: String,
     host: String,
+    created_at: u64,
     is_busy: bool,
     venue: String,
     poker: bool,
@@ -40,11 +41,23 @@ fn tag_val<'a>(ev: &'a NostrEvent, key: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// Put `event` in the map, under its author and name, unless a newer version is
+/// there.
+fn keep_latest(events: &mut HashMap<String, CalEvent>, event: CalEvent) {
+    let coord = format!("{}:{}:{}", KIND_CALENDAR_EVENT, event.host, event.d_tag);
+    if events
+        .get(&coord)
+        .is_none_or(|held| held.created_at <= event.created_at)
+    {
+        events.insert(coord, event);
+    }
+}
+
 fn parse_event(ev: &NostrEvent) -> Option<CalEvent> {
     if ev.kind != KIND_CALENDAR_EVENT {
         return None;
     }
-    let d_tag = tag_val(ev, "d")?.to_string();
+    let d_tag = nostr_bbs_core::governance::extract_d_tag(&ev.tags)?.to_string();
     let start: u64 = tag_val(ev, "start")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -59,6 +72,7 @@ fn parse_event(ev: &NostrEvent) -> Option<CalEvent> {
         start,
         location: tag_val(ev, "location").unwrap_or("").to_string(),
         host: ev.pubkey.clone(),
+        created_at: ev.created_at,
         is_busy,
         venue: tag_val(ev, "venue").unwrap_or("").to_string(),
         poker,
@@ -95,6 +109,8 @@ pub fn EventsView() -> impl IntoView {
     let rsvps = RwSignal::new(HashMap::<String, HashMap<String, String>>::new());
     let tab = RwSignal::new("upcoming"); // "upcoming" | "past"
     let show_create = RwSignal::new(false);
+    // An event is on its way to the relay: a second press would publish it twice.
+    let publishing = RwSignal::new(false);
     let new_title = RwSignal::new(String::new());
     let new_loc = RwSignal::new(String::new());
     let new_desc = RwSignal::new(String::new());
@@ -110,10 +126,7 @@ pub fn EventsView() -> impl IntoView {
         let on_ev = Rc::new(move |ev: NostrEvent| {
             if ev.kind == KIND_CALENDAR_EVENT {
                 if let Some(ce) = parse_event(&ev) {
-                    let coord = format!("{}:{}:{}", KIND_CALENDAR_EVENT, ce.host, ce.d_tag);
-                    events.update(|m| {
-                        m.insert(coord, ce);
-                    });
+                    events.update(|m| keep_latest(m, ce));
                 }
             } else if ev.kind == KIND_CALENDAR_RSVP {
                 if let (Some(a), Some(status)) = (tag_val(&ev, "a"), tag_val(&ev, "status")) {
@@ -168,7 +181,7 @@ pub fn EventsView() -> impl IntoView {
         let relay = relay.clone();
         move |_| {
             let title = new_title.get_untracked().trim().to_string();
-            if title.is_empty() {
+            if title.is_empty() || publishing.get_untracked() {
                 return;
             }
             let Some(signer) = auth.get_signer() else {
@@ -201,18 +214,25 @@ pub fn EventsView() -> impl IntoView {
                 content: new_desc.get_untracked().trim().to_string(),
             };
             let relay = relay.clone();
+            publishing.set(true);
             wasm_bindgen_futures::spawn_local(async move {
                 match signer.sign_event(unsigned).await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        new_title.set(String::new());
-                        new_loc.set(String::new());
-                        new_desc.set(String::new());
-                        show_create.set(false);
-                        toasts.show("Event published", ToastVariant::Success);
-                    }
+                    // The form keeps what was typed until the relay has it.
+                    Ok(signed) => match relay.publish_and_wait(&signed).await {
+                        Ok(()) => {
+                            let _ = new_title.try_set(String::new());
+                            let _ = new_loc.try_set(String::new());
+                            let _ = new_desc.try_set(String::new());
+                            let _ = show_create.try_set(false);
+                            toasts.show("Event published", ToastVariant::Success);
+                        }
+                        Err(why) => {
+                            toasts.show(format!("Event not published: {why}"), ToastVariant::Error);
+                        }
+                    },
                     Err(e) => toasts.show(format!("Publish failed: {e}"), ToastVariant::Error),
                 }
+                let _ = publishing.try_set(false);
             });
         }
     };
@@ -272,12 +292,13 @@ pub fn EventsView() -> impl IntoView {
                     <button
                         type="button"
                         class="bbs-btn bbs-btn-primary"
+                        prop:disabled=move || publishing.try_get().unwrap_or(false)
                         on:click={
                             let cb = create_event.clone();
                             move |ev| cb(ev)
                         }
                     >
-                        "Publish Event ▶"
+                        {move || if publishing.try_get().unwrap_or(false) { "Publishing…" } else { "Publish Event ▶" }}
                     </button>
                 </div>
             </Show>
@@ -416,5 +437,33 @@ pub fn EventsView() -> impl IntoView {
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_replaces_only_an_older_one_of_its_author() {
+        let mut events = HashMap::new();
+        for (author, at) in [("a", 5), ("b", 9), ("a", 7), ("a", 6)] {
+            let event = NostrEvent {
+                id: at.to_string(),
+                pubkey: author.into(),
+                created_at: at,
+                kind: KIND_CALENDAR_EVENT,
+                tags: vec![vec!["d".into(), "x".into()]],
+                content: String::new(),
+                sig: String::new(),
+            };
+            keep_latest(&mut events, parse_event(&event).unwrap());
+        }
+        let mut held: Vec<_> = events
+            .values()
+            .map(|e| (e.host.as_str(), e.created_at))
+            .collect();
+        held.sort_unstable();
+        assert_eq!(held, [("a", 7), ("b", 9)]);
     }
 }

@@ -16,6 +16,11 @@ domain: BASELINE-architecture.md
 
 # ADR-2017 — Migrate plaintext history into encrypted zones as sealed originals, then purge the plaintext silently
 
+> **Note 2026-12-21.** The agent runtime is retired, so its reader (`zone-keys.js`) and its nightly suggestions job are not live readers,
+> and the follow-on that asks for that job to fetch by channel no longer applies. Whatever reads zone history next must meet
+> the same rule. The retro BBS client holds zone keys and opens sealed originals through the shared store (ADR-2036); the text
+> that says it masks them is out of date.
+
 ## External review qualification — 2026-11-02
 
 The [dated source reconciliation](../audit/external-review-2026-11-02.md) records the current
@@ -221,16 +226,16 @@ migrator = the house admin key, keys obtained with `--fetch-grants`:
 
 | Zone | Channels | Sealed | Verified | Purged | Failed |
 |---|---|---|---|---|---|
-| zone4 (dreamlab) | 4 | 236 | 236 | 236 | 0 |
-| zone2 + zone3 (minimoonoir, family) | 6 | 194 | 194 | 194 | 0 |
+| zone4 (dreamlab) | 4 | [figure recorded privately] | [figure recorded privately] | [figure recorded privately] | 0 |
+| zone2 + zone3 (minimoonoir, family) | 6 | [figure recorded privately] | [figure recorded privately] | [figure recorded privately] | 0 |
 
 Independent read-back, separate from the migrator: agentbox's
 `management-api/lib/zone-keys.js` reader, NIP-42 authenticated, opened
-236 / 236 zone4 envelopes with JunkieJarvis's own key store and 194 / 194
+[figure recorded privately] / [figure recorded privately] zone4 envelopes with JunkieJarvis's own key store and [figure recorded privately] / [figure recorded privately]
 zone2/3 envelopes with keys unwrapped from the migrator's grants. After the
 purge a logged-out reader received 0 events across all ten channels, D1 held
-430 `sealed` rows and 0 plaintext kind-42 in the private zones, and
-`admin_log` carried three `events.delete` rows (200 + 36 + 194 ids). A full
+[figure recorded privately] `sealed` rows and 0 plaintext kind-42 in the private zones, and
+`admin_log` carried three `events.delete` rows ([figure recorded privately] ids). A full
 backup containing every plaintext original was taken before the first purge.
 
 Observed: an admin migrator keeps read access to the sealed history for as
@@ -265,3 +270,21 @@ around it. `verified_commit` above is not re-asserted; the points below were rea
   > Note 2026-11-23: kit PR #99 (`4a73a7a`) corrected both comments; they now name `tombstones::fold_deletion`
   > (`admin_events.rs:18`, `nip_handlers.rs:2941`). Checked at `4a73a7a` by
   > `grep -rn "fold_deletions" crates | wc -l` (returned `0`).
+
+## Re-verification note, 2026-12-20
+
+The "six checks" in Decision (Opening) and in Verification are now seven. `open_with` in `crates/nostr-bbs-core/src/sealed.rs:626-690`, the shared body of `open_sealed` and `open_sealed_with_conversation_key`, runs, after decryption and the strict seven-field inner parse (`MalformedInner`):
+
+1. `inner.kind == 42` (`WrongKind`);
+2. `verify_event(inner)`, id recomputed and BIP-340 signature valid (`InvalidSignature`);
+3. `inner.id` equals the `sealed` tag's inner id (`IdMismatch`);
+4. the inner event has no `zk` tag (`NestedZoneKey`);
+5. the inner event's channel equals the outer event's channel (`ChannelMismatch`);
+6. `inner.created_at == outer.created_at` (`CreatedAtMismatch`);
+7. thread placement and outer shape (all `ChannelMismatch`): the outer carries no `e` tag other than the channel and an optional topic tag and no `p` tag (`outer_shape_ok`); an outer topic tag equals the inner event's `reply` root; and a topic-root marker `t` tag appears only on a root-shaped inner event (`is_topic_root`). Envelopes sealed before the topic tag existed (no outer topic) still open.
+
+Check 7 was added with the outer topic and reply tags (see `crates/nostr-bbs-core/CHANGELOG.md`, "outer topic and reply tags on sealed envelopes with a stricter outer-shape check on open"). The rustdoc on `open_sealed` and `open_sealed_with_conversation_key`, which said "all six checks", now names all seven (same branch, 2026-12-20). The agentbox reader named above is retired; the "each of the six checks shown to be load-bearing" test claim describes the six checks that existed then.
+
+## Amendment, 2026-12-20 (owner ruling)
+
+Decision text above names `nostr_bbs_core::sealed` as the published home of the wire format. By owner ruling of 2026-12-20 the envelope is no longer public API of any published crate: the module moved unchanged into the private workspace crate `nostr-bbs-sealed-original` (`crates/nostr-bbs-sealed-original`, `publish = false`), and `nostr-bbs-core` from `1.0.0-beta.24` no longer exports it. The relay worker, `client-core`, both clients, `zone-migrate` and `search-build` depend on it by path. The wire format, the seven open checks and their tests are unchanged; it remains the single source of truth for building and opening envelopes inside this repository.

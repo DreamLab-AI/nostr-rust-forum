@@ -1,0 +1,361 @@
+{
+  "appeals": [
+    {
+      "admitted": true,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a3afe058893c59b194a6ac5822079ae00677d3d7485f3a2045ed446fa1c982c1",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "36711719b314f6643a52fe26eae982ace6aa4d4fd9b2555a289b79f1cfa954ef1f93ea68161c55003dbb8ee35f437a3406b443e57b0a4e0492665cd7113a0cdf",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "name": "full-id",
+      "refusal": null,
+      "relay_holds_a_decision_with_this_full_id": true
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "5a87c5bb7f8ed1e381f3b6297873145a0bb8787b289dec5a8401dea36be71018",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "ee124009f10603e698f20c105ad53527bcf84fb185d062c1dc5d1ddf5c82b3bd74201fcf9ac22e1b15731c4c333955ee59e37f867ef651b90c80a4bd79663ff6",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59dffffffffffffffffffffffffffffffffffffffffffffffff",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "name": "shares-only-the-first-16-digits",
+      "refusal": "blocked: appeal_target_missing",
+      "relay_holds_a_decision_with_this_full_id": false
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "6c26ece3ea10d0395de92eec973d9c86d5f1b7b9f14673913e724f7e6401a2da",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "0a4d2583cc77dd0e2ee28ef00b54b74425b4a830378e7facb91f8c029e73f31e78f470a8d747b85a65bb509dfe21cd4c2c438c255fa39b665fc9495ceee29320",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4C4695D51452F59DA530FF38A4AAA4AA71EC7CC0F2FC1FA3111141F587958FA1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "name": "upper-case",
+      "refusal": "invalid: appeal_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "89a71ec297a1a51028cac1b4c062df02b12328f480c1d6307a7a99837d504597",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "16ff9825c8faa68f328d31822728cc24ac348aa396d1698c02bf96b88c60f81e5bd510487760f6c1b3af076ade7a83d142fa08c36a716a0925d08eb1e8db4bbe",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59d",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "name": "short-form",
+      "refusal": "invalid: appeal_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "a6b5d25ef3706e9f05087554c1d4fb3f553e7dbe7a4c0c24f6b6ddaf483090e7",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "ce3ca04a2940c25e98830bb4fb1d0ddb4d2244034386239189f316aa66dd849e527464b8607d4de9d9fa616e85753566f3b8f8db2d7c7b179be17106c228af28",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958faz",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "name": "non-hex-character",
+      "refusal": "invalid: appeal_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false
+    },
+    {
+      "admitted": false,
+      "appeal": {
+        "content": "{\"fields\":{\"grounds\":\"The cited source was misread.\"}}",
+        "created_at": 1790079300,
+        "id": "874bb09512491c2293ba9d8373f733b4ee85a9950b294ace56b3216053543d6f",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "8dd8c2677bae231dc0070b00f2abf8e0becb151e5b653c48118af381c00f54a430f04b6fe44b3ae2a72eed5ce42a546bfd1cde71c96e61e6c85ed93a4bb6d91f",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab:appeal-1"
+          ],
+          [
+            "case",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            " c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "appeal"
+          ]
+        ]
+      },
+      "name": "leading-whitespace",
+      "refusal": "invalid: appeal_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false
+    }
+  ],
+  "decision": {
+    "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+    "created_at": 1790078460,
+    "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+    "kind": 31403,
+    "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+    "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+    "tags": [
+      [
+        "d",
+        "urn:agentbox:thing:golden:proposal-0123456789ab"
+      ],
+      [
+        "e",
+        "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+      ]
+    ]
+  },
+  "rule": "A supersession names the decision it supersedes (its e tag marked supersedes), and an appeal the decision it appeals (its e tag marked appeal), by that decision's full event id: 64 lower-case hex digits. A relay keys its decision rows by a short form (dec- and the first 16 hex digits of the id), which is a display key only, and matches the named id against the full id of the decision it holds. A target in any other spelling (upper case, the 16-character short form, a non-hex character, whitespace) is refused before storage with \"invalid: supersession_target_malformed\" or \"invalid: appeal_target_malformed\", whoever signs it. A canonical id that is not the full id of a decision the relay holds, including one that shares only its first 16 digits with one, names no decision and is refused with \"blocked: supersession_target_missing\" or \"blocked: appeal_target_missing\".",
+  "supersessions": [
+    {
+      "admitted": true,
+      "name": "full-id",
+      "refusal": null,
+      "relay_holds_a_decision_with_this_full_id": true,
+      "supersession": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The cited source was withdrawn after the decision was made.\"}",
+        "created_at": 1790079000,
+        "id": "39f0a65c6f9a59797213f26515f08c4300b8b52904364c4fae3a8115c67c0803",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "385c149551fadb839a172c210164b50a91887060215ef3e188ec95c3585736cb7522780c8268b64c641c2df0187c98ddbb6d4be4f13f764be56aef75593121d2",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "supersedes"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "name": "shares-only-the-first-16-digits",
+      "refusal": "blocked: supersession_target_missing",
+      "relay_holds_a_decision_with_this_full_id": false,
+      "supersession": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The cited source was withdrawn after the decision was made.\"}",
+        "created_at": 1790079000,
+        "id": "f75ddec977451906b1dbc4571465aa985831c782afd39192ae6eb44419162e4f",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "661077c62f69a4998dd59f4f417f2c025148480fc58d2ea72299d39b43cfa7916330c66196b85b98191346cf567b970f7e099336f59c5f0e1c7518112e660eea",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59dffffffffffffffffffffffffffffffffffffffffffffffff",
+            "",
+            "supersedes"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "name": "upper-case",
+      "refusal": "invalid: supersession_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false,
+      "supersession": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The cited source was withdrawn after the decision was made.\"}",
+        "created_at": 1790079000,
+        "id": "8f4a9d1a92d8fadcfb63a9201d8fbc6283583fbc2bb901f8370e9b22c3139d07",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "668b01f296be5989ef24984d4be30a93196907436609bfafb677eecbb3f23db00db96050a6a879cbc7d91f97da9d04ac84db947845859b6c065258e79dc574b5",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4C4695D51452F59DA530FF38A4AAA4AA71EC7CC0F2FC1FA3111141F587958FA1",
+            "",
+            "supersedes"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "name": "short-form",
+      "refusal": "invalid: supersession_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false,
+      "supersession": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The cited source was withdrawn after the decision was made.\"}",
+        "created_at": 1790079000,
+        "id": "744525c3c2252e6e4e74293b1d592681a6c3745b76bfde86bc6add7c8945eb63",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "43ff803ca8160f7b56b0da5e7a66c4ba02f17389e59bd8e15d25bc5b0a28bc9159106a34ab968797b9841ba662bfc5a12eb7593eead86f97464452c97abce6d4",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59d",
+            "",
+            "supersedes"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "name": "non-hex-character",
+      "refusal": "invalid: supersession_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false,
+      "supersession": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The cited source was withdrawn after the decision was made.\"}",
+        "created_at": 1790079000,
+        "id": "3ea534224f755ec997fbfe38d14b74760b92a6e64265595498677eb223b25d7d",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "f8f87fe696928653c6e0bb86508ff41bfaf6071551d9ec0762b756ce812a9dad293d77d340a9b11a118822c1118141ff5ef73d60e610a4c49b54b4a6d980d085",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958faz",
+            "",
+            "supersedes"
+          ]
+        ]
+      }
+    },
+    {
+      "admitted": false,
+      "name": "leading-whitespace",
+      "refusal": "invalid: supersession_target_malformed",
+      "relay_holds_a_decision_with_this_full_id": false,
+      "supersession": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The cited source was withdrawn after the decision was made.\"}",
+        "created_at": 1790079000,
+        "id": "b4bddf648b8021ef19edea718a01025883fd70882a110bb994f9f63c46a2a73d",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "d40d4b4190b8c6a578b6b5e86a4c9d59862dbb3ab937a767eca0c9c1a360aabc7713e25e952c64b8c82378476e51d033edf8ec126534e0749cd689b7f3d361c3",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            " c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+            "",
+            "supersedes"
+          ]
+        ]
+      }
+    }
+  ]
+}

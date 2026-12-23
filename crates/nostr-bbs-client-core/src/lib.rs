@@ -8,11 +8,16 @@
 pub mod agent_disclosure;
 pub mod auth;
 pub mod base;
+pub mod boot_profile;
+#[cfg(test)]
+mod counting_signer;
 pub mod dm;
+pub mod emoji;
 pub mod name_cache;
 pub mod poker;
 pub mod relay;
 pub mod stores;
+pub mod stratum;
 pub mod toast;
 pub mod topics;
 pub mod types;

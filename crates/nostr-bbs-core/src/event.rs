@@ -27,6 +27,14 @@ use thiserror::Error;
 /// ```
 pub const MAX_CREATED_AT_DRIFT_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// The most subscriptions the relay holds for one connection. It answers a REQ
+/// beyond them with CLOSED. Clients size what they open from this.
+///
+/// ```
+/// assert_eq!(nostr_bbs_core::event::MAX_SUBSCRIPTIONS_PER_CONNECTION, 20);
+/// ```
+pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 20;
+
 /// Errors returned by event operations.
 #[derive(Debug, Error)]
 pub enum EventError {
@@ -217,6 +225,10 @@ pub fn verify_event(event: &NostrEvent) -> bool {
 ///
 /// Same checks as [`verify_event`] but returns a typed [`EventError`] on failure
 /// instead of a bare `false`, making it easier to log or propagate the reason.
+///
+/// The id, key and signature must be lower-case hex, as NIP-01 spells them. An
+/// event signed under another spelling of its author's key does not verify: a
+/// consumer that keys anything on `pubkey` would see a second author.
 pub fn verify_event_strict(event: &NostrEvent) -> Result<(), EventError> {
     // Recompute ID — never trust the provided id field
     let expected_id = recompute_event_id(event);
@@ -227,6 +239,18 @@ pub fn verify_event_strict(event: &NostrEvent) -> Result<(), EventError> {
             actual: event.id.clone(),
             expected: expected_id_hex,
         });
+    }
+
+    // NIP-01 spells keys and signatures in lower case. The id above is compared
+    // with a lower-case one already.
+    let lower_hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if !lower_hex(&event.pubkey, 64) {
+        return Err(EventError::InvalidPubkey);
+    }
+    if !lower_hex(&event.sig, 128) {
+        return Err(EventError::InvalidSignature);
     }
 
     // Decode pubkey
@@ -410,6 +434,88 @@ mod tests {
 
         let signed = sign_event(unsigned, &sk).unwrap();
         assert!(verify_event(&signed));
+    }
+
+    /// NIP-01: ids, keys and signatures are lower-case hex. A consumer that
+    /// keys anything on `pubkey` must not meet one key in two spellings.
+    #[test]
+    fn upper_case_hex_does_not_verify() {
+        let sk = test_signing_key();
+        let key = hex::encode(sk.verifying_key().to_bytes());
+        // Signed over the respelt key, so its id and signature are its own.
+        let signed_as = |pubkey: String| {
+            let mut e = NostrEvent {
+                id: String::new(),
+                pubkey,
+                created_at: 1,
+                kind: 22242,
+                tags: vec![],
+                content: String::new(),
+                sig: String::new(),
+            };
+            let id = recompute_event_id(&e);
+            e.id = hex::encode(id);
+            e.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+            e
+        };
+        let good = signed_as(key.clone());
+        assert!(verify_event_strict(&good).is_ok());
+
+        let mixed = format!("{}{}", key[..32].to_uppercase(), &key[32..]);
+        for spelling in [key.to_uppercase(), mixed] {
+            assert_ne!(spelling, key);
+            assert!(matches!(
+                verify_event_strict(&signed_as(spelling)),
+                Err(EventError::InvalidPubkey)
+            ));
+        }
+        let mut sig = good.clone();
+        sig.sig = sig.sig.to_uppercase();
+        assert!(matches!(
+            verify_event_strict(&sig),
+            Err(EventError::InvalidSignature)
+        ));
+        let mut id = good;
+        id.id = id.id.to_uppercase();
+        assert!(matches!(
+            verify_event_strict(&id),
+            Err(EventError::IdMismatch { .. })
+        ));
+    }
+
+    /// Whether an event stored under an upper-case author could be served under
+    /// the canonical key: no. The author is part of the id, the id is what is
+    /// signed, so every respelt form fails one of the two checks, in any client.
+    #[test]
+    fn an_upper_case_author_cannot_be_respelt_without_signing_again() {
+        let sk = test_signing_key();
+        let mut stored = NostrEvent {
+            id: String::new(),
+            pubkey: hex::encode(sk.verifying_key().to_bytes()).to_uppercase(),
+            created_at: 1,
+            kind: 1,
+            tags: vec![],
+            content: "an old post".into(),
+            sig: String::new(),
+        };
+        let id = recompute_event_id(&stored);
+        stored.id = hex::encode(id);
+        stored.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+
+        let mut served = stored.clone();
+        served.pubkey = served.pubkey.to_lowercase();
+        assert!(matches!(
+            verify_event_strict(&served),
+            Err(EventError::IdMismatch { .. })
+        ));
+        // With the id its new spelling has, the old signature is over another id.
+        served.id = hex::encode(recompute_event_id(&served));
+        assert_ne!(served.id, stored.id);
+        assert!(verify_event_strict(&served).is_err());
+        // Only the key's holder can publish it again, as a new event.
+        let id = recompute_event_id(&served);
+        served.sig = hex::encode(sk.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+        assert!(verify_event_strict(&served).is_ok());
     }
 
     #[test]

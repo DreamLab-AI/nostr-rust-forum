@@ -136,15 +136,6 @@ fn first_tag_value<'a>(event: &'a NostrEvent, name: &str) -> Option<&'a str> {
         .map(|t| t[1].as_str())
 }
 
-/// Return the first value of the tag `name` from an unsigned event.
-fn first_tag_value_unsigned<'a>(event: &'a UnsignedEvent, name: &str) -> Option<&'a str> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.len() >= 2 && t[0] == name)
-        .map(|t| t[1].as_str())
-}
-
 /// Is `s` a lowercase 64-char hex string? Matches Nostr pubkey / event-id shape.
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -172,7 +163,8 @@ pub fn validate_moderation_event(
     }
 
     // All moderation kinds are parameterized-replaceable: require a non-empty `d` tag.
-    let d = first_tag_value(event, "d").ok_or(ModerationEventError::MissingDTag)?;
+    let d =
+        crate::governance::extract_d_tag(&event.tags).ok_or(ModerationEventError::MissingDTag)?;
     if d.is_empty() {
         return Err(ModerationEventError::EmptyDTag);
     }
@@ -279,6 +271,159 @@ pub fn mute_expires_at(event: &NostrEvent) -> Result<Option<u64>, ModerationEven
             .map(Some)
             .map_err(|e| ModerationEventError::InvalidExpires(e.to_string())),
     }
+}
+
+// ── Removal attestations ───────────────────────────────
+
+/// The `action` tag value of a [`KIND_MODERATION_ACTION`] that attests a
+/// moderator's removal of one event's content.
+pub const REMOVAL_ACTION: &str = "remove-content";
+
+/// How far a removal attestation's `created_at` may be from the relay's clock
+/// when it is presented, in seconds.
+pub const REMOVAL_ATTESTATION_MAX_SKEW_SECS: u64 = 600;
+
+/// The attestation's id or signature does not verify.
+pub const REMOVAL_ATTESTATION_UNVERIFIED: &str = "invalid: removal_attestation_unverified";
+/// The attestation is not a kind-30914 moderation action with
+/// `["action", "remove-content"]`.
+pub const REMOVAL_ATTESTATION_NOT_A_REMOVAL: &str = "invalid: removal_attestation_not_a_removal";
+/// The attestation is signed by another key than the moderator's who asks.
+pub const REMOVAL_ATTESTATION_WRONG_SIGNER: &str = "invalid: removal_attestation_wrong_signer";
+/// The attestation's `e` tag does not name the event being removed.
+pub const REMOVAL_ATTESTATION_WRONG_TARGET: &str = "invalid: removal_attestation_wrong_target";
+/// The attestation's `created_at` is more than
+/// [`REMOVAL_ATTESTATION_MAX_SKEW_SECS`] from now.
+pub const REMOVAL_ATTESTATION_STALE: &str = "invalid: removal_attestation_stale";
+/// A removal of a governance decision came with no attestation.
+pub const REMOVAL_ATTESTATION_MISSING: &str = "invalid: removal_attestation_missing";
+
+/// Build the unsigned kind-30914 moderation action by which a moderator
+/// attests that they removed the content of event `target_event_id` (written
+/// by `target_author`). The caller signs it with the moderator's own key.
+///
+/// The `d` tag is `remove-content:<event id>`, so one moderator's attestation
+/// of one removal is one address; `e` names the event, `p` its author, and
+/// `action` is [`REMOVAL_ACTION`]. `content` is the moderator's reason (it may
+/// be empty). A relay keeps the signed attestation in the removal record it
+/// serves in place of the content, so a consumer can verify who removed it
+/// even though the removed event itself can no longer be verified.
+///
+/// ```
+/// use nostr_bbs_core::moderation_events::{build_removal_attestation, KIND_MODERATION_ACTION};
+/// let target = "ab".repeat(32);
+/// let att = build_removal_attestation(&"cd".repeat(32), &target, &"ef".repeat(32), "unlawful", 1);
+/// assert_eq!(att.kind, KIND_MODERATION_ACTION);
+/// assert!(att.tags.contains(&vec!["e".to_string(), target.clone()]));
+/// ```
+pub fn build_removal_attestation(
+    moderator_pubkey: &str,
+    target_event_id: &str,
+    target_author: &str,
+    reason: &str,
+    created_at: u64,
+) -> UnsignedEvent {
+    UnsignedEvent {
+        pubkey: moderator_pubkey.to_string(),
+        created_at,
+        kind: KIND_MODERATION_ACTION,
+        tags: vec![
+            vec![
+                "d".to_string(),
+                format!("{REMOVAL_ACTION}:{target_event_id}"),
+            ],
+            vec!["e".to_string(), target_event_id.to_string()],
+            vec!["p".to_string(), target_author.to_string()],
+            vec!["action".to_string(), REMOVAL_ACTION.to_string()],
+        ],
+        content: reason.to_string(),
+    }
+}
+
+/// Why `attestation` does not attest that `moderator` removed the content of
+/// `target_event_id` now (`None` when it does). In this order: the id and
+/// signature verify; it is a kind-30914 with `["action", "remove-content"]`;
+/// its signer is `moderator`; its first `e` tag is `target_event_id`; its
+/// `created_at` is within [`REMOVAL_ATTESTATION_MAX_SKEW_SECS`] of `now`.
+pub fn removal_attestation_refusal(
+    attestation: &NostrEvent,
+    moderator: &str,
+    target_event_id: &str,
+    now: u64,
+) -> Option<&'static str> {
+    if verify_event_strict(attestation).is_err() {
+        return Some(REMOVAL_ATTESTATION_UNVERIFIED);
+    }
+    if attestation.kind != KIND_MODERATION_ACTION
+        || first_tag_value(attestation, "action") != Some(REMOVAL_ACTION)
+    {
+        return Some(REMOVAL_ATTESTATION_NOT_A_REMOVAL);
+    }
+    if attestation.pubkey != moderator {
+        return Some(REMOVAL_ATTESTATION_WRONG_SIGNER);
+    }
+    if first_tag_value(attestation, "e") != Some(target_event_id) {
+        return Some(REMOVAL_ATTESTATION_WRONG_TARGET);
+    }
+    if attestation.created_at.abs_diff(now) > REMOVAL_ATTESTATION_MAX_SKEW_SECS {
+        return Some(REMOVAL_ATTESTATION_STALE);
+    }
+    None
+}
+
+/// The refusal a relay sends for a kind-31403 whose content a moderator has
+/// removed: the relay's decision record for it carries a removal record.
+pub const DECISION_REMOVED_BY_MODERATION: &str = "blocked: decision_removed_by_moderation";
+
+/// Why a relay refuses to store `event` again, given `record`, the text the
+/// relay keeps for the decision `event` projected (its decision row's copy of
+/// the signed event, or the redacted record that replaced it): `None` when it
+/// does not refuse.
+///
+/// It refuses ([`DECISION_REMOVED_BY_MODERATION`]) a kind-31403 when `record`
+/// is a JSON object whose `id` is the event's own id and which carries a
+/// `removed` object, the removal record a moderator's removal leaves. That
+/// record outlives every tombstone (a database reset empties those), so
+/// anyone who still holds the original signed event cannot have it stored and
+/// served again once a moderator has removed it. A record of another event,
+/// a record that still holds the full event, or no record at all refuses
+/// nothing; any other kind is never refused by this rule.
+///
+/// ```
+/// use nostr_bbs_core::event::NostrEvent;
+/// use nostr_bbs_core::moderation_events::{
+///     removed_decision_refusal, DECISION_REMOVED_BY_MODERATION,
+/// };
+/// let decision = NostrEvent {
+///     id: "ab".repeat(32),
+///     pubkey: "cd".repeat(32),
+///     created_at: 1,
+///     kind: 31403,
+///     tags: vec![vec!["d".into(), "case-1".into()]],
+///     content: "{}".into(),
+///     sig: "00".repeat(64),
+/// };
+/// let removed = format!(
+///     r#"{{"id":"{}","removed":{{"by":"{}","at":2}}}}"#,
+///     decision.id,
+///     "ef".repeat(32)
+/// );
+/// assert_eq!(
+///     removed_decision_refusal(&decision, Some(&removed)),
+///     Some(DECISION_REMOVED_BY_MODERATION)
+/// );
+/// assert_eq!(removed_decision_refusal(&decision, None), None);
+/// ```
+pub fn removed_decision_refusal(event: &NostrEvent, record: Option<&str>) -> Option<&'static str> {
+    if event.kind != crate::governance::KIND_ACTION_RESPONSE {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_str(record?).ok()?;
+    let names_event = record.get("id").and_then(serde_json::Value::as_str) == Some(&event.id);
+    let removed = record
+        .get("removed")
+        .is_some_and(serde_json::Value::is_object);
+    (names_event && removed).then_some(DECISION_REMOVED_BY_MODERATION)
 }
 
 // ── Public API: unsigned event builders ───────────────────────────────────
@@ -448,7 +593,7 @@ pub fn build_moderation_action(
 /// Convenience: inspect an unsigned event's d-tag (e.g. for building logging
 /// output before signing).
 pub fn d_tag_of(event: &UnsignedEvent) -> Option<&str> {
-    first_tag_value_unsigned(event, "d")
+    crate::governance::extract_d_tag(&event.tags)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────

@@ -9,7 +9,7 @@ Each plaintext kind-42 in a listed channel is re-published as a zone-encrypted
 kind-42, signed by an admin, that carries the **full original signed event**.
 Its id, author, timestamp and replies survive, and the author's own signature
 still proves the text. Members holding the zone key see the original message
-unchanged. The wire format lives in `nostr_bbs_core::sealed`.
+unchanged. The wire format lives in `nostr_bbs_sealed_original`.
 
 **Runbook:** [`docs/security/encrypted-zone-history-migration.md`](../../docs/security/encrypted-zone-history-migration.md).
 Read it before running `purge`, which cannot be undone.

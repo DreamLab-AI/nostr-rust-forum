@@ -69,6 +69,8 @@ pub enum Route {
     Wallet,
     /// Authenticated Solid Pod browser + Git panel.
     Pod { path: String },
+    /// Gated cross-federation Stratum terminal, voice & graphical telemetry workspace.
+    Stratum,
     /// Member directory (kind-0 / did:nostr).
     Members,
     /// Single member profile (bio, did:nostr, WebID, NIP-58 badges, activity).
@@ -129,6 +131,7 @@ impl Route {
             Route::Wallet => "#/wallet".into(),
             Route::Pod { path } if path.is_empty() => "#/pod".into(),
             Route::Pod { path } => format!("#/pod/{}", path.trim_start_matches('/')),
+            Route::Stratum => "#/stratum".into(),
             Route::Members => "#/members".into(),
             Route::Profile { pubkey } => format!("#/profile/{pubkey}"),
             Route::Notifications => "#/notifications".into(),
@@ -217,6 +220,7 @@ impl Route {
             ["pod", rest @ ..] => Route::Pod {
                 path: rest.join("/"),
             },
+            ["stratum"] | ["mesh"] | ["voice"] | ["telemetry"] => Route::Stratum,
             ["members"] | ["users"] => Route::Members,
             ["profile", pubkey] => Route::Profile {
                 pubkey: (*pubkey).to_string(),
@@ -272,6 +276,7 @@ impl Route {
             Route::Poker { .. } => "Poker Table",
             Route::Wallet => "Sidestr Wallet",
             Route::Pod { .. } => "Solid Pod",
+            Route::Stratum => "Stratum Mesh",
             Route::Members => "Members",
             Route::Profile { .. } => "Profile",
             Route::Notifications => "Notifications",
@@ -378,7 +383,8 @@ impl Route {
             Route::Profile { pubkey } => format!("/profile/{pubkey}"),
             Route::Settings => "/settings".into(),
             Route::Poker { .. } => "/table".into(),
-            Route::Landing
+            Route::Stratum
+            | Route::Landing
             | Route::Rebind
             | Route::Games
             | Route::Members
@@ -450,6 +456,7 @@ pub fn parse_slash_command(raw: &str) -> CommandAction {
         "pod" | "files" | "git" | "9" => CommandAction::Navigate(Route::Pod {
             path: arg.unwrap_or("").to_string(),
         }),
+        "stratum" | "mesh" | "voice" | "telemetry" => CommandAction::Navigate(Route::Stratum),
         "members" | "users" | "who" => CommandAction::Navigate(Route::Members),
         "bookmarks" | "saved" => CommandAction::Navigate(Route::Bookmarks),
         "notifications" | "alerts" | "notifs" => CommandAction::Navigate(Route::Notifications),
@@ -774,6 +781,23 @@ mod tests {
                 zone: "friends".into()
             })
         );
+        for cmd in ["/stratum", "mesh", "/voice", "telemetry"] {
+            assert_eq!(
+                parse_slash_command(cmd),
+                CommandAction::Navigate(Route::Stratum),
+                "slash command {cmd} should navigate to Route::Stratum"
+            );
+        }
+        assert_eq!(Route::Stratum.to_hash(), "#/stratum");
+        assert_eq!(Route::from_hash("#/stratum"), Route::Stratum);
+        assert_eq!(Route::from_hash("#/mesh"), Route::Stratum);
+        assert_eq!(Route::from_hash("#/voice"), Route::Stratum);
+        assert_eq!(Route::from_hash("#/telemetry"), Route::Stratum);
+    }
+
+    #[test]
+    fn switching_clients_leaves_the_bbs_only_terminal() {
+        assert_eq!(Route::Stratum.forum_path(&[], &[]), "/");
     }
 
     #[test]

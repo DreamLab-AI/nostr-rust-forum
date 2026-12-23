@@ -7,7 +7,8 @@ use nostr_bbs_client_core::stores::channels::{distinct_posts, use_channel_store}
 use nostr_bbs_client_core::stores::read_position::use_read_positions;
 use nostr_bbs_client_core::stores::zone_access::use_zone_access;
 use nostr_bbs_client_core::stores::zones::{
-    load_zones, resolve_zone_param, section_cmp, section_to_zone, zone_slug, ZoneVisibility,
+    load_zones, resolve_zone_param, section_cmp, section_to_zone, zone_id_for_section, zone_slug,
+    ZoneVisibility,
 };
 use nostr_bbs_client_core::utils::format_relative_time;
 use nostr_bbs_client_core::zone_crypto::encryption_enabled;
@@ -51,6 +52,7 @@ pub fn ZonesView() -> impl IntoView {
 
             {move || {
                 let zones = load_zones();
+                let zones_for_boards = zones.clone();
                 let is_admin = zone_access.is_admin.get();
                 let cohorts = zone_access.cohorts.get();
                 let all_channels = channels.channels.get();
@@ -91,7 +93,7 @@ pub fn ZonesView() -> impl IntoView {
                             let has_kanban = z.kanban;
                             let board_count = all_channels
                                 .iter()
-                                .filter(|c| c.section == zid || c.section.starts_with(&format!("{zid}-")))
+                                .filter(|c| zone_id_for_section(&c.section, &zones_for_boards).as_deref() == Some(zid.as_str()))
                                 .count();
                             let vis_label = match z.visibility {
                                 ZoneVisibility::Public => "PUBLIC",
@@ -147,6 +149,7 @@ pub fn ZoneView(slug: String) -> impl IntoView {
     let router = use_router();
     let channels = use_channel_store();
     let read_pos = use_read_positions();
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     let relay = expect_context::<RelayConnection>();
     let zk_store = try_use_zone_key_store();
     let enc_gate = encryption_enabled();
@@ -244,11 +247,12 @@ pub fn ZoneView(slug: String) -> impl IntoView {
             })}
 
             {move || {
+                let zones = load_zones();
                 let mut list: Vec<_> = channels
                     .channels
                     .get()
                     .into_iter()
-                    .filter(|c| c.section == zone_id || c.section.starts_with(&format!("{zone_id}-")))
+                    .filter(|c| zone_id_for_section(&c.section, &zones).as_deref() == Some(zone_id.as_str()))
                     .collect();
                 list.sort_by(|a, b| {
                     section_cmp(&a.section, &b.section, &section_order)
@@ -277,7 +281,7 @@ pub fn ZoneView(slug: String) -> impl IntoView {
                             let count = channels.count_for(&cid);
                             let unread = channels.channel_messages.with(|m| {
                                 m.get(&cid).map_or(0, |evs| {
-                                    nostr_bbs_client_core::topics::unread_count(
+                                    reads.unread_count(
                                         evs,
                                         read_ts.get(&cid).copied().unwrap_or(0),
                                     )
@@ -381,7 +385,7 @@ pub fn LiveFeedView() -> impl IntoView {
                                 .unwrap_or_else(|| "public".to_string());
                             let root_id = nostr_bbs_core::thread::reply_parent(&ev)
                                 .unwrap_or_else(|| ev.id.clone());
-                            let preview: String = ev.content.chars().take(160).collect();
+                            let preview = crate::views::thread::snippet(&ev.content, 160);
                             let ts = format_relative_time(ev.created_at);
                             let cid_go = cid.clone();
 

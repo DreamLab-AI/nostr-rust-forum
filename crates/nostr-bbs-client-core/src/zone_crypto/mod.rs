@@ -42,7 +42,7 @@
 //! each ciphertext by event id ([`read_cache::ReadCache`]) so a key that
 //! arrives later re-decrypts what is already on screen.
 //!
-//! A **sealed original** (ADR-2017, `nostr_bbs_core::sealed`) is a kind-42
+//! A **sealed original** (ADR-2017, `nostr_bbs_sealed_original`) is a kind-42
 //! envelope, authored by an admin migrator, that carries a complete older
 //! plaintext message encrypted to the zone key. It is recognised by its
 //! `sealed` tag alone, never by the shape of its plaintext. When it opens and
@@ -83,18 +83,24 @@ mod grant_paging_local_relay;
 #[cfg(test)]
 mod grant_sync_sim;
 pub mod inbox_key;
+pub mod key_check;
 pub mod key_owner;
 pub mod keyset;
+pub mod log_out;
 pub mod nip171;
 pub mod public_inbox;
 pub mod read_cache;
+pub mod rotation;
+pub mod rotation_run;
+pub mod sign_out;
 pub mod store;
 pub mod tickets;
+pub mod unbound_tickets;
 pub mod wrap_queue;
 
-use nostr_bbs_core::sealed::{has_sealed_tag, open_sealed_with_conversation_key};
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::{verify_event_strict, NostrEvent, UnsignedEvent};
+use nostr_bbs_sealed_original::{has_sealed_tag, open_sealed_with_conversation_key};
 use serde::{Deserialize, Serialize};
 
 /// NIP-59 rumor kind carrying a zone-key grant. Lives in the ephemeral range:
@@ -566,7 +572,7 @@ pub enum ReadOutcome {
     /// Decrypted text.
     Decrypted(String),
     /// A sealed original (ADR-2017) that opened and passed every
-    /// `nostr_bbs_core::sealed::open_sealed` check: the complete original
+    /// `nostr_bbs_sealed_original::open_sealed` check: the complete original
     /// signed event, with its own id, author, timestamp and reply tags.
     /// Readers substitute the whole event for the envelope
     /// ([`resolve_event`]); its text alone must never be shown under the
@@ -734,6 +740,20 @@ pub fn write_plan(
         .ok_or_else(|| missing_key_message(zone_display_name))
 }
 
+/// Let an event out unencrypted, unless its text carries the key of an
+/// encrypted attachment (ADR-2052): published in clear, that key would open the
+/// file for the server.
+pub fn plain_outgoing(unsigned: UnsignedEvent) -> Result<UnsignedEvent, String> {
+    if crate::utils::sealed_attachment::carries_key(&unsigned.content) {
+        return Err(
+            "This message links to an attachment from an encrypted zone, and this section is not \
+             encrypted. Remove the link, or attach the file again here."
+                .into(),
+        );
+    }
+    Ok(unsigned)
+}
+
 /// Apply `plan` to an outgoing unsigned kind-42: encrypt its content to the
 /// zone key through the author's signer (local key or NIP-07
 /// `window.nostr.nip44.encrypt`) and add the `zk` tag. Plain plans pass the
@@ -744,7 +764,7 @@ pub async fn apply_write_plan(
     mut unsigned: UnsignedEvent,
 ) -> Result<UnsignedEvent, String> {
     let WritePlan::Encrypt(key) = plan else {
-        return Ok(unsigned);
+        return plain_outgoing(unsigned);
     };
     if unsigned.content.is_empty() {
         return Err("An encrypted message cannot be empty.".into());
@@ -761,13 +781,20 @@ pub async fn apply_write_plan(
     Ok(unsigned)
 }
 
-/// Turn a relay rejection into something a member can act on.
-pub fn explain_relay_rejection(message: &str) -> Option<String> {
-    message.contains(RELAY_REJECT_PLAINTEXT).then(|| {
-        "The relay refused this post because this zone is end-to-end encrypted and the \
-         message was not. Reload the page so the forum picks up your zone key, then try again."
-            .to_string()
-    })
+/// Turn a relay rejection into something a member can act on. `asks` as in
+/// [`rotation::explain_rotation_refusal`]. Clients go through
+/// [`store::ZoneWriter::refused`], which also acts on it.
+fn explain_relay_rejection(message: &str, asks: bool) -> Option<String> {
+    if message.contains(RELAY_REJECT_PLAINTEXT) {
+        return Some(
+            "The relay refused this post because this zone is end-to-end encrypted and the \
+             message was not. Reload the page so the forum picks up your zone key, then try again."
+                .to_string(),
+        );
+    }
+    // ADR-2040: the two refusals of the rotation registry. The relay sends
+    // them only with the registry on.
+    rotation::explain_rotation_refusal(message, asks)
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,7 +1054,7 @@ mod tests {
     use nostr_bbs_core::keys::generate_keypair;
     use nostr_bbs_core::signer::PrfSigner;
 
-    fn signer() -> PrfSigner {
+    pub(super) fn signer() -> PrfSigner {
         PrfSigner::new(generate_keypair().unwrap())
     }
 
@@ -1043,7 +1070,7 @@ mod tests {
         }
     }
 
-    fn msg(author: &PrfSigner, content: &str, tags: Vec<Vec<String>>) -> NostrEvent {
+    pub(super) fn msg(author: &PrfSigner, content: &str, tags: Vec<Vec<String>>) -> NostrEvent {
         NostrEvent {
             id: "id".into(),
             pubkey: author.public_key().to_string(),
@@ -1055,7 +1082,7 @@ mod tests {
         }
     }
 
-    fn unsigned42(author: &PrfSigner, content: &str) -> UnsignedEvent {
+    pub(super) fn unsigned42(author: &PrfSigner, content: &str) -> UnsignedEvent {
         UnsignedEvent {
             pubkey: author.public_key().to_string(),
             created_at: 1,
@@ -1356,11 +1383,12 @@ mod tests {
 
     #[test]
     fn relay_rejection_is_explained() {
-        assert!(
-            explain_relay_rejection("blocked: encrypted zone requires zone-key ciphertext")
-                .is_some()
-        );
-        assert!(explain_relay_rejection("rate limited").is_none());
+        assert!(explain_relay_rejection(
+            "blocked: encrypted zone requires zone-key ciphertext",
+            false
+        )
+        .is_some());
+        assert!(explain_relay_rejection("rate limited", false).is_none());
     }
 
     /// Regression: a grant wrap was marked processed before its key was

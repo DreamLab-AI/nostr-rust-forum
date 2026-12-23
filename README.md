@@ -33,7 +33,7 @@ cd crates/nostr-bbs-forum-client
 trunk serve
 ```
 
-A local client still needs configured worker/relay endpoints for account and messaging operations. [SETUP.md](SETUP.md) covers Cloudflare resources, secrets, bindings, migrations, client builds and DNS. The workspace declares Rust 1.85, while individual dependencies/build tools may impose later requirements; use the lockfile and CI toolchain when reproducing a release.
+A local client still needs configured worker/relay endpoints for account and messaging operations. [SETUP.md](SETUP.md) covers Cloudflare resources, secrets, bindings, migrations, client builds and DNS. The workspace declares Rust 1.89, the highest minimum that a locked dependency declares; `nostr-bbs-ascii`, `nostr-bbs-poker` and `nostr-bbs-emoji-gen` need 1.85. CI checks that the locked tree builds with those versions, and does everything else with the current stable Rust (`rust-toolchain.toml`), so use that and the lock file when reproducing a release.
 
 ```sh
 # From the repository root, with the required native dependencies available:
@@ -60,12 +60,14 @@ flowchart TB
     RELAY -.-> MESH["Mesh transport: configured peer routing"]
     RELAY --> DB["Durable Objects and D1"]
     POD --> R2["Worker-native pod storage"]
-    NATIVE["Optional native pod server"] -.-> AUTH
+    CLIENTS -.->|"member-signed requests, when configured"| STRATUM["Stratum node: private member storage"]
 ```
 
 Source ownership is divided across the [workspace manifests](Cargo.toml), [architecture guide](docs/architecture.md) and [baseline](docs/BASELINE-architecture.md). The core, configuration, mesh and operator tools are distinct from deployed clients/workers. A package release is not a complete community deployment.
 
 ### Zones and identity
+
+See [member access and private sign-in](docs/forum-access.md) for invite delivery, grouped keys and recovery links.
 
 Zones group channels by cohort policy. `public`, `locked` and `hidden` visibility control listing and reading; write permissions are configured separately. The relay enforces access, while clients render the corresponding tiles. TOML, worker bindings and injected browser configuration must agree; duplicated projections are a contract to check, not an automatic guarantee of consistency.
 
@@ -77,8 +79,8 @@ Passkeys, extension signers and configured keys offer different custody paths. N
 - Forum topics, nested replies, chat, profiles, direct messages and a retro client share the event substrate.
 - Zones and cohorts separate openly readable areas from restricted groups. Encryption and key distribution add a separate boundary to relay access control.
 - Calendar projection can return full event detail, free/busy information or omission for a viewer. A projected/redacted representation is not the original signed event.
-- Pod routes expose a Worker-compatible Solid tier. Native git-backed capabilities require the separate native pod integration; the Worker cannot run a native git process.
-- Search uses the configured worker/embedding/storage stack. Preview fetching has its own network and SSRF policy.
+- Pod routes expose a Worker-compatible Solid tier. Private member storage is a Stratum node that the browser reaches directly with member-signed requests, when the operator sets `[stratum]` ([ADR-2045](docs/adr/ADR-2045-stratum-node-replaces-native-pod-tier.md), proposed, built). The former native pod tier was removed. The Worker cannot run git, and the pod browser's git panel stays hidden.
+- Encrypted zones are searched on the member's device from sealed indexes ([ADR-2047](docs/adr/ADR-2047-sealed-per-zone-search-replaces-server-search-on-encrypted-zones.md)); the search worker answers admins only, and plaintext zones use relay NIP-50 text search. Preview fetching has its own network and SSRF policy.
 - Optional poker, sidestr and governance tools need their corresponding services and configuration; compiling the workspace does not activate every feature.
 
 Read [architecture](docs/architecture.md), [consumer surfaces](docs/consumer-surface-map.md), [security policy](SECURITY.md) and the operator setup before enabling a surface.
@@ -121,7 +123,7 @@ See [ADR-2011](docs/adr/ADR-2011-operator-task-properties-set-the-escalation-bou
 
 ## Interoperability and deployment profiles
 
-**The NIP-17 and NIP-171 work is on main, switched off.** The upgrade branch `feat/upgrade-phase-0-1` merged into main at `a80c572` (2026-11-16). Its NIP-17 overlay and inbox keys ship dormant behind `RECIPIENT_KEYS_ENABLED`, and its NIP-171 zone key plane dormant behind `ZONE_GROUPS_ENABLED`; both are off unless an operator sets them to `"true"`.
+**The NIP-17 and NIP-171 work, and the key rotation owed on removal, are on main, switched off.** The upgrade branch `feat/upgrade-phase-0-1` merged into main at `a80c572` (2026-11-16). Its NIP-17 overlay and inbox keys ship dormant behind `RECIPIENT_KEYS_ENABLED`, its NIP-171 zone key plane dormant behind `ZONE_GROUPS_ENABLED`, and the rotation debt of [ADR-2040](docs/adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md) dormant behind `ZONE_ROTATION_ENABLED` (`"false"` in the relay and auth worker templates). All three are off unless an operator sets them to `"true"`.
 
 Standard event formats do not guarantee that any client can join every restricted community. Admission, channel dialect, encryption, key delivery and relay discovery must agree.
 
@@ -131,29 +133,33 @@ Standard event formats do not guarantee that any client can join every restricte
 | Mesh transport | Concrete transport and delegation validation exist | Peer configuration and a live cross-node run are separate evidence |
 | NIP-17 overlay | Implemented on main under [ADR-2027](docs/adr/ADR-2027-nip17-overlay-for-nostr-chat-interop.md), flagged off | `RECIPIENT_KEYS_ENABLED` is off by default |
 | NIP-171 zone key plane | Partly implemented on main behind a flag; design remains proposed in [ADR-2028](docs/adr/ADR-2028-zones-adopt-nip171-key-plane.md) | `ZONE_GROUPS_ENABLED` is off; pre-activation blockers remain |
+| Zone key rotation on removal | Partly implemented on main under [ADR-2040](docs/adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md) (proposed); migration 0018 | `ZONE_ROTATION_ENABLED` is off; enable the relay worker, the auth worker and the client flag together |
 | `room` profile | Configuration and roadmap described by [ADR-2029](docs/adr/ADR-2029-room-profile-deployment-type.md) | Channel-dialect implementation is not built |
 
 The implemented `forum` profile uses the existing channel dialect. Consult [deployment profiles](docs/deployment-profiles.md) and [interop assessments](docs/interop/) for the transition and recovery constraints. A proposed interoperability layer is not a claim of a completed acceptance session with another app.
 
 ## Working status
 
-**Checked 23 November 2026 against main `4a73a7a`.** The four published library crates (`nostr-bbs-core`, `-config`,
-`-mesh`, `-rate-limit`) are at **1.0.0-beta.20** on crates.io, released together on 22 November. The newest kit tag is
-`v1.0.0-beta.21-rc.3` (`fd31193`); the workers and the forum and BBS clients are not published and are built from source
-at a kit commit, and the other crates keep their own manifest versions. The upgrade branch `feat/upgrade-phase-0-1`
-merged at `a80c572` (16 November); its NIP-17 overlay and NIP-171 zone key plane ship switched off (see below).
+**Checked 23 November 2026 against main `4a73a7a`; library versions updated 22 December 2026 for 1.0.0-beta.26; the private-storage, search and dormant-flag statements above were re-checked on 20 December 2026 against the worktree HEAD `3537801d` (not a full re-check of this page).** The
+four published library crates (`nostr-bbs-core`, `-config`, `-mesh`, `-rate-limit`) are at **1.0.0-beta.26** on
+crates.io, released together on 22 December. The newest kit tag is `v1.0.0-beta.26`; the workers and the
+forum and BBS clients are not published and are built from source at a kit commit, and the other crates keep their own
+manifest versions. The upgrade branch `feat/upgrade-phase-0-1` merged at `a80c572` (16 November); its NIP-17 overlay and
+NIP-171 zone key plane ship switched off (see below).
 
-Since 1.0.0-beta.20, main has added relay NIP-09 tombstones and a member deletion gate, incremental deleter-scoped
-deletion sync in the client, per-identity zone keys, drafts and bookmarks, and cold deep links that report "not found"
-only after an authenticated relay answer and, in an encrypted zone, after the zone keys arrive. The [changelog](CHANGELOG.md)
-`[Unreleased]` section lists them; open follow-ups are in [known findings](docs/security/known-findings.md). The operator
-has exercised the encrypted-zone cold link live on a deployment of `fd31193`; the rest of that work has not been
-re-verified live for this page. The [decision ledger](docs/adr/README.md) records decisions, implementation and
-activation on independent axes.
+Between 1.0.0-beta.20 and 1.0.0-beta.23, main added relay NIP-09 tombstones and a member deletion gate, incremental
+deleter-scoped deletion sync in the client, per-identity zone keys, drafts and bookmarks, cold deep links that
+report "not found" only after an authenticated relay answer and, in an encrypted zone, after the zone keys arrive, and
+the gated cross-federation Stratum BBS text, capybara voice and graphical telemetry workspace (ADR-2046). The
+[changelog](CHANGELOG.md) `[1.0.0-beta.21]` through `[1.0.0-beta.23]` sections list them with the rest of those releases, `[1.0.0-beta.24]`
+lists breaking library changes, and `[1.0.0-beta.26]` the current release; open follow-ups are in
+[known findings](docs/security/known-findings.md). The operator has exercised the encrypted-zone cold link live on a
+deployment of `fd31193`; the rest of that work has not been re-verified live for this page. The [decision
+ledger](docs/adr/README.md) records decisions, implementation and activation on independent axes.
 
 ## Where it sits in VisionFlow
 
-[VisionFlow](https://github.com/DreamLab-AI/VisionFlow) owns the estate architecture. This kit owns communication and review surfaces; [DreamLab's website](https://github.com/DreamLab-AI/dreamlab-ai-website) consumes selected revisions and supplies its operator overlay. [Agentbox](https://github.com/DreamLab-AI/agentbox) runs agents and product-specific bridges; [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) owns knowledge application and mutation paths. [solid-pod-rs](https://github.com/DreamLab-AI/solid-pod-rs) supplies foundation functionality with tier-specific consumption.
+[VisionFlow](https://github.com/DreamLab-AI/VisionFlow) owns the estate architecture. This kit owns communication and review surfaces; [DreamLab's website](https://github.com/DreamLab-AI/dreamlab-ai-website) consumes selected revisions and supplies its operator overlay. Agentbox (now a private repository; its public successor is [Stratum](https://github.com/DreamLab-AI/stratum)) runs agents and product-specific bridges; [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) owns knowledge application and mutation paths. [solid-pod-rs](https://github.com/DreamLab-AI/solid-pod-rs) supplies foundation functionality with tier-specific consumption.
 
 An event signed here does not establish every other service's state. The estate's compatibility and acceptance records describe those seams.
 

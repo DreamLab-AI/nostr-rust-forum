@@ -37,7 +37,6 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
 use std::collections::HashMap;
-use std::rc::Rc;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::app::base_href;
@@ -54,7 +53,6 @@ use crate::components::topic_list::{
 use crate::components::zone_hero::ZoneHero;
 use crate::relay::{ConnectionState, RelayConnection};
 use crate::stores::channels::{use_channel_store, ChannelMeta};
-use crate::stores::read_position::use_read_positions;
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, section_to_zone, Zone, ZoneVisibility};
 use crate::topics::{
@@ -63,7 +61,8 @@ use crate::topics::{
 };
 use crate::utils::capitalize;
 use crate::utils::lookup::{
-    deadline_for, key_state_memo, zone_is_encrypted, zone_is_gated, Lookup,
+    deadline_after_sign_in, key_state_memo, timeout_detail, zone_is_encrypted, zone_is_gated,
+    Lookup,
 };
 use crate::utils::section_url::{canonical_section_path, find_by_section_slug};
 use crate::utils::zone_theme::zone_accent_style_cfg;
@@ -249,7 +248,6 @@ pub fn SectionPage() -> impl IntoView {
     let auth = use_auth();
     let zone_writer = crate::zone_crypto::store::ZoneWriter::capture();
     let store = use_channel_store();
-    let read_store = use_read_positions();
     let zone_access = use_zone_access();
     // Copy for the zone-first breadcrumb (ADR-107); `ZoneAccess` is `Copy`.
     let za_breadcrumb = zone_access;
@@ -419,6 +417,7 @@ pub fn SectionPage() -> impl IntoView {
             store.request_topic_stats(&relay_for_stats, &cid, &ids, gated);
         });
     }
+    let groups = crate::components::topic_groups::Session::new(channel_id);
     let topics: Signal<Vec<TopicSummary>> = topics_memo.into();
 
     // Fetch the section's topic roots once (decision ii: sealed roots carry
@@ -455,40 +454,6 @@ pub fn SectionPage() -> impl IntoView {
         });
     }
 
-    // Mark this channel read when its topic list is viewed (BBS reading flow).
-    //
-    // The forum index ("N new" chip) computes unread as messages newer than the
-    // channel's last-read position, but the BBS flow (zones → sections → topics)
-    // never recorded one — only the flat /chat view (channel.rs) did — so every
-    // post counted as "new" forever. Mirroring channel.rs:431, we record the
-    // LATEST kind-42 message's id + created_at the moment a user opens this
-    // section's topic list. The index Memo subscribes to `read_timestamps()`, so
-    // it re-runs and clears the chip on return.
-    //
-    // Gated on the latest message id so the Effect is a no-op once that channel
-    // is already marked at its newest message — it only re-fires when a genuinely
-    // newer message arrives, never on every render.
-    {
-        let last_marked = RwSignal::new(String::new());
-        Effect::new(move |_| {
-            let Some(cid) = channel_id.get() else {
-                return;
-            };
-            // Latest kind-42 message in the channel (max created_at, tie-broken by
-            // id for determinism — matches the index's `created_at >` semantics).
-            let latest = store.channel_messages.with(|m| {
-                m.get(&cid)
-                    .and_then(|events| crate::topics::latest_post(events))
-            });
-            if let Some((last_id, last_ts)) = latest {
-                if last_marked.get_untracked() != last_id {
-                    read_store.mark_read(&cid, &last_id, last_ts);
-                    last_marked.set(last_id);
-                }
-            }
-        });
-    }
-
     // Found / loading / not found, for the section and then its topic list.
     // Absence is only reported on the relay's EOSE for the subscription that
     // would have carried the thing (the channel list for the section, this
@@ -497,7 +462,12 @@ pub fn SectionPage() -> impl IntoView {
     // from cache) and so let "Section Not Found" and "No topics yet" show
     // before a cold deep link had synced.
     // Re-armed per section: the route component is reused across sections.
-    let deadline = deadline_for(move || (category_slug(), section_slug()));
+    // In a members-only zone the deadline starts again once signed in.
+    let deadline = deadline_after_sign_in(
+        move || (category_slug(), section_slug()),
+        move || zone_is_gated(&category_slug(), &load_zones()),
+        expect_context::<RelayConnection>().sign_in(),
+    );
     let section_lookup = Memo::new(move |_| {
         let gated = zone_is_gated(&category_slug(), &load_zones());
         Lookup::decide(
@@ -535,6 +505,18 @@ pub fn SectionPage() -> impl IntoView {
             )
         })
     });
+    let visits = crate::components::section_visitors::observe(
+        Memo::new(move |_| {
+            if has_zone_access.get()
+                && matches!(topics_lookup.get(), Lookup::Found | Lookup::NotFound)
+            {
+                channel_id.get()
+            } else {
+                None
+            }
+        }),
+        true,
+    );
     let section_loading = Memo::new(move |_| section_lookup.get().is_loading());
 
     // First paint (cause: a list painted on its first topic, then filled in
@@ -582,9 +564,10 @@ pub fn SectionPage() -> impl IntoView {
     }
     let hold_expired_here =
         Memo::new(move |_| visit.with(|v| hold_expired.with(|e| e.as_ref() == Some(v))));
+    let sign_in = expect_context::<RelayConnection>().sign_in();
     let branch = Memo::new(move |prev: Option<&ListBranch>| {
         let cid = channel_id.get();
-        list_branch(prev, topics_lookup.get(), cid.clone(), || {
+        let branch = list_branch(prev, topics_lookup.get(), cid.clone(), || {
             let window_settled = cid.as_deref().is_some_and(|c| {
                 store
                     .history_receipt(c)
@@ -596,7 +579,22 @@ pub fn SectionPage() -> impl IntoView {
                 section_stats_settled.get(),
                 hold_expired_here.get(),
             )
-        })
+        });
+        match branch {
+            ListBranch::Unavailable { heading, detail }
+                if topics_lookup.get() == Lookup::TimedOut =>
+            {
+                ListBranch::Unavailable {
+                    heading,
+                    detail: timeout_detail(
+                        zone_is_gated(&category_slug(), &load_zones()),
+                        sign_in.get().page_reason(auth.get().is_nip07),
+                        detail,
+                    ),
+                }
+            }
+            other => other,
+        }
     });
 
     // Display order (cause: every stats answer re-sorted the painted list).
@@ -614,7 +612,7 @@ pub fn SectionPage() -> impl IntoView {
     // this visit are rendered (a section switch shows nothing of the last
     // section's rows while the board catches up).
     let order = RwSignal::new((Option::<Visit>::None, Vec::<String>::new()));
-    let shown_order = Memo::new(move |_| {
+    let board_order_ids = Memo::new(move |_| {
         visit.with(|v| {
             order.with(|(for_visit, ids)| {
                 if for_visit.as_ref() == Some(v) {
@@ -634,7 +632,7 @@ pub fn SectionPage() -> impl IntoView {
                 .collect::<HashMap<_, _>>()
         });
         if let Some(prev) = prev {
-            shown_order.with(|shown| {
+            board_order_ids.with(|shown| {
                 for id in shown {
                     if !map.contains_key(id) {
                         if let Some(t) = prev.get(id) {
@@ -645,6 +643,26 @@ pub fn SectionPage() -> impl IntoView {
             });
         }
         map
+    });
+    let raw_by_id = by_id;
+    let by_id = Memo::new(move |_| {
+        let mut map = raw_by_id.get();
+        groups.fold(&mut map);
+        map
+    });
+    let shown_order = Memo::new(move |_| {
+        board_order_ids.with(|ids| {
+            by_id.with(|map| {
+                ids.iter()
+                    .filter(|id| map.contains_key(*id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    provide_context(crate::components::topic_groups::Board {
+        raw: raw_by_id,
+        groups: groups.snapshot,
     });
     // Sealed envelopes and their originals in this channel's lists.
     let sealed_pairs = Memo::new(move |_| {
@@ -914,12 +932,21 @@ pub fn SectionPage() -> impl IntoView {
             <div class="flex items-start justify-between gap-3 mt-2 mb-4">
                 <div class="min-w-0">
                     <h1 class="text-2xl font-bold text-white">{header_name}</h1>
+                    <crate::components::zone_rotation_notice::ZoneRotationNotice zone_slug=Signal::derive(move || {
+                        params.try_with(|p| p.get("category").unwrap_or_default()).unwrap_or_default()
+                    }) />
                     {move || header_desc().and_then(|d| {
                         if d.is_empty() { None } else {
                             Some(view! { <p class="text-sm text-gray-400 mt-1">{d}</p> })
                         }
                     })}
-                    <span class="inline-block mt-2 text-xs text-gray-500 border border-gray-600 rounded px-1.5 py-0.5">
+                    <crate::components::section_visitors::SectionVisitors members=visits />
+                    <span
+                        class="inline-block mt-2 text-xs text-gray-500 border border-gray-600 rounded px-1.5 py-0.5"
+                        // Laid out but unseen until the list is known: "0
+                        // topics" is a claim a pending lookup cannot make.
+                        class:invisible=move || !matches!(branch.try_get(), Some(ListBranch::List(_)))
+                    >
                         // `try_*` in this page's nested closures: Leptos 0.7
                         // drops them a task hop after the route disposed the
                         // page, and a store write in between re-runs them
@@ -1001,6 +1028,9 @@ pub fn SectionPage() -> impl IntoView {
                 <div class="bg-gray-800 border border-gray-700 rounded-lg p-4 mb-5 space-y-2">
                     <MessageInput
                         media_target=topic_media_target
+                        destination=Signal::derive(move || {
+                            format!("{}/{}", category_slug(), section_slug())
+                        })
                         placeholder="Start a new topic — the first line becomes the title"
                         // Attach an image when starting a topic (parity with replies,
                         // which already set this). Without it the composer renders no
@@ -1029,14 +1059,22 @@ pub fn SectionPage() -> impl IntoView {
                             let relay = composer_relay.get_value();
                             let body_for_restore = body.clone();
                             spawn_local(async move {
-                                match publish_topic_root(&auth, zone_writer, &relay, &cid, &body, mentions, toasts).await {
+                                let sent = publish_topic_root(&auth, zone_writer, &relay, &cid, &body, mentions).await;
+                                // The page may have gone, or show another section by now.
+                                let here = resolved_channel.try_get_untracked().flatten().is_some_and(|c| c.id == cid);
+                                match sent {
                                     Ok(()) => {
-                                        show_new_topic.set(false);
+                                        if here {
+                                            let _ = show_new_topic.try_set(false);
+                                        }
                                         toasts.show("Topic created".to_string(), ToastVariant::Success);
                                     }
                                     Err(e) => {
-                                        create_error.set(Some(e));
-                                        topic_restore.set(Some(body_for_restore));
+                                        toasts.show(format!("Topic not created: {e}"), ToastVariant::Error);
+                                        if here {
+                                            let _ = create_error.try_set(Some(e));
+                                            let _ = topic_restore.try_set(Some(body_for_restore));
+                                        }
                                     }
                                 }
                             });
@@ -1107,6 +1145,9 @@ pub fn SectionPage() -> impl IntoView {
                                 direction=crate::components::history_loader::HistoryDirection::Newer
                                 exhausted=topics_complete
                             />
+                            <Show when=move ||zone_access.is_admin.get() && (groups.ready.get()||!groups.error.get().is_empty())>
+                                <crate::components::topic_groups::MergeTools session=groups topics=topics_memo />
+                            </Show>
                             <TopicList
                                 channel_id=cid
                                 category=category_for_topics.get_untracked()
@@ -1148,7 +1189,6 @@ async fn publish_topic_root(
     section_channel_id: &str,
     body: &str,
     mentions: Vec<String>,
-    toasts: crate::components::toast::ToastStore,
 ) -> Result<(), String> {
     if relay.connection_state().get_untracked() != ConnectionState::Connected {
         return Err("Relay not connected".to_string());
@@ -1196,24 +1236,8 @@ async fn publish_topic_root(
         .await?;
     let signed = auth.sign_event_async(unsigned).await?;
 
-    let on_ok = Rc::new(move |accepted: bool, msg: String| {
-        if !accepted {
-            let display = if let Some(why) = crate::zone_crypto::explain_relay_rejection(&msg) {
-                why
-            } else if msg.contains("whitelist") {
-                "Your account isn't active yet — try refreshing the page.".to_string()
-            } else if msg.trim().is_empty() {
-                "Topic rejected by relay".to_string()
-            } else {
-                format!("Topic rejected: {msg}")
-            };
-            toasts.show(display, ToastVariant::Error);
-        }
-    });
-    relay
-        .publish_with_ack(&signed, Some(on_ok))
-        .map_err(|e| format!("Send failed: {e}"))?;
-    Ok(())
+    // The form stays as it is until the relay has taken the topic.
+    zone_writer.publish(relay, &signed).await
 }
 
 // The previous flat-chat helpers (`event_to_message`, message rendering, typing

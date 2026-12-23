@@ -49,7 +49,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use nostr_bbs_core::{sealed, NostrEvent};
+use nostr_bbs_core::NostrEvent;
+use nostr_bbs_sealed_original as sealed;
 
 use super::{
     deletion_targets, insert_message, reply_topic, topic_key, ChannelStore, InsertedMessage,
@@ -1255,6 +1256,7 @@ impl ChannelStore {
             channel: channel.to_string(),
             root: root.to_string(),
             keys,
+            merged: Vec::new(),
             as_of: now,
             total: u32::try_from(counted.saturating_add(1)).unwrap_or(u32::MAX),
             pages: 1,
@@ -1579,7 +1581,7 @@ fn adopt(
 
 /// Whether the reader cannot read `ev` for now: a sealed envelope not
 /// opened, or a zone-encrypted post showing a placeholder.
-fn is_locked(ev: &NostrEvent) -> bool {
+pub(crate) fn is_locked(ev: &NostrEvent) -> bool {
     sealed::has_sealed_tag(&ev.tags)
         || (crate::zone_crypto::is_zone_message(ev)
             && (ev.content == crate::zone_crypto::PLACEHOLDER_MISSING_KEY
@@ -1852,7 +1854,7 @@ mod tests {
             assert_eq!(
                 r.verb_frames(),
                 vec![
-                    json!(["TOPIC-PAGE", r.verb_id(), {"channel": CHAN, "root": ROOT, "page": 2}])
+                    json!(["TOPIC-PAGE", r.verb_id(), {"channel": CHAN, "root": ROOT, "groups":true, "chronological":true, "page": 2}])
                 ]
             );
             assert_eq!(r.state(), TopicPageState::Pending);
@@ -2766,7 +2768,7 @@ mod tests {
             assert_eq!(frames.len(), 2);
             assert_eq!(
                 frames[1][2],
-                json!({"channel": CHAN, "root": ROOT, "focus": "own"})
+                json!({"channel": CHAN, "root": ROOT, "groups":true, "chronological":true, "focus": "own"})
             );
             assert_eq!(r.state(), TopicPageState::Pending);
 

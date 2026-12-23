@@ -15,11 +15,11 @@
 //! [`decode_envelope_hex`], and the manifest-invariant tests) live alongside the
 //! wasm-only ceremony so the boot logic is testable on the native target.
 
+use nostr_bbs_client_core::boot_profile::{BootProfile, AES_IV_LEN};
 use nostr_bbs_config::schema::Zone;
-use nostr_bbs_core::{BootProfile, AES_IV_LEN};
 
 #[cfg(target_arch = "wasm32")]
-use nostr_bbs_core::{
+use nostr_bbs_client_core::boot_profile::{
     WrappedKeyEnvelope, AES_ALG, AES_KEY_BITS, BAKED_DB, BAKED_RECORD_ID, BAKED_STORE,
     BOOTPROFILE_KEY,
 };
@@ -66,7 +66,7 @@ pub fn rebind_path(has_passkey: bool) -> RebindPath {
 ///
 /// - With a [`BootProfile`] (Android/desktop carry-in, or a prior local re-bake):
 ///   resolve its bound zone id exactly via
-///   [`nostr_bbs_core::resolve_pinned_zone_index`]. `None` when that zone was
+///   [`nostr_bbs_client_core::boot_profile::resolve_pinned_zone_index`]. `None` when that zone was
 ///   renamed/removed since the bake → the caller falls back to an unpinned boot
 ///   (never a widened one; the relay stays the boundary).
 /// - Without one (iOS first launch, before the local re-bake — the BootProfile
@@ -80,7 +80,7 @@ pub fn resolve_boot_zone_index(
 ) -> Option<usize> {
     if let Some(bp) = boot_profile {
         let ids: Vec<String> = zones.iter().map(|z| z.id.clone()).collect();
-        return nostr_bbs_core::resolve_pinned_zone_index(&bp.zone, &ids);
+        return nostr_bbs_client_core::boot_profile::resolve_pinned_zone_index(&bp.zone, &ids);
     }
     let locked: Vec<usize> = zones
         .iter()
@@ -97,7 +97,7 @@ pub fn resolve_boot_zone_index(
     None
 }
 
-/// Hex-decode a [`nostr_bbs_core::WrappedKeyEnvelope`] into `(iv, ciphertext)`, validating the IV
+/// Hex-decode a [`nostr_bbs_client_core::boot_profile::WrappedKeyEnvelope`] into `(iv, ciphertext)`, validating the IV
 /// length against [`AES_IV_LEN`]. `None` on any malformed hex or a wrong-length
 /// IV — a corrupt record must read as "not baked", never a decrypt attempt with
 /// a bad IV. Pure so the codec boundary is testable off-wasm.
@@ -222,7 +222,7 @@ pub async fn bake_local(secret: &[u8; 32], zone_id: &str) -> Result<(), JsValue>
 /// PWA mode on `zone_slug`, or route to [`crate::router::Route::Rebind`] when
 /// nothing is baked (no valid boot profile, as the forum's `is_baked`).
 ///
-/// The key is held in memory only (ADR-2008): the bake is the installed app's
+/// The key is held in memory only (ADR-2036): the bake is the installed app's
 /// durable copy, so it is never copied into web storage as plain hex.
 #[cfg(target_arch = "wasm32")]
 pub async fn adopt_baked_or_rebind(
@@ -238,7 +238,7 @@ pub async fn adopt_baked_or_rebind(
         use gloo::storage::{LocalStorage, Storage};
         LocalStorage::get::<String>(BOOTPROFILE_KEY)
             .ok()
-            .and_then(|raw| nostr_bbs_core::parse_boot_profile(&raw))
+            .and_then(|raw| nostr_bbs_client_core::boot_profile::parse_boot_profile(&raw))
             .is_some()
     };
     if !has_profile {
@@ -577,6 +577,8 @@ mod tests {
             kanban: false,
             search: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: nostr_bbs_config::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }
     }
 

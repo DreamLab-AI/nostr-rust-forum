@@ -244,7 +244,12 @@ following symlinks, owner and mode checked) for the run only.
   sha256, owner}`; the runbook turns it into `wrangler r2 object put` lines. A bulk R2
   put bypasses the pod's accounting, so `upload/quota.sql` (for the auth database,
   `REPLAY_DB`, which holds `quota_usage`) raises the archivist pod's `used_bytes` by the
-  uploaded total (`MAX`, idempotent). The pod must be provisioned through the pod API
+  uploaded total (`MAX`, idempotent). It also records every imported member key as a known
+  key with a `NULL` profile layout (`INSERT … ON CONFLICT DO NOTHING`, the `--pod-quota-mb`
+  limit bound), so that a member's first provision on the new stack is never read as a
+  brand-new pod and given the JSON-LD profile card and a different WebID. Members of the old
+  stack that the import does not carry need the one-off backfill in
+  `docs/runbooks/profile-layout-rollout.md`. The pod must be provisioned through the pod API
   (first sign-in) before its listing shows the objects.
 * **Names.** Objects are named by the full source SHA-256 (`<sha256>.webp`,
   `<sha256>_thumb.webp`); a 64-bit prefix could be collided by a crafted archive.

@@ -7,8 +7,13 @@ human signer (`PRD-sovereign-corpus` §2 Q7).
 **Records:** forum [ADR-2013](../adr/ADR-2013-ontology-governance-panel-promote-demote-expiry.md),
 [ADR-2011](../adr/ADR-2011-operator-task-properties-set-the-escalation-boundary.md)
 (tiering), [ADR-2010](../adr/ADR-2010-durable-governance-outcome-receipts.md)
-(receipts), agentbox ADR-2109 (apply), VisionClaw ADR-2116 (what this replaced),
+(receipts), VisionClaw ADR-2116 (what this replaced),
 VisionFlow `PRD-sovereign-corpus` §3.3 (the state machine).
+
+**Status, 2026-12-21: signing a decision does not change the page.** The agent runtime that applied signed decisions is
+retired. Its replacement, an apply command for VisionClaw's `vault`, is not on that repository's default branch yet.
+Until it is released, a signed decision is recorded by the forum and nothing writes it to the corpus. The forum half
+described here (tiering, rationale, receipts up to `projection-committed`, expiry) works as stated.
 
 ---
 
@@ -28,10 +33,9 @@ machine-confirmed          verified: [process:vault/<ver>]
       │                    tier = panel properties ⊔ level ⊔ agent declaration
       │                    level: schema|demotion  ⇒  stakes critical  ⇒  HIGH
       │
-      ├─ you sign 31403 Promote{iri} ──► status: stable, verified += human:<npub>
-      │                                  ledger entry, case → promoted
+      ├─ you sign 31403 Promote{iri} ──► case → promoted. (Demote{iri} on a demotion.)
+      │                                  The page changes only when it is applied.
       ├─ you sign 31403 Reject ────────► receipt `rejected`. Nothing is written.
-      ├─ you sign 31403 Demote{iri} ───► status: deprecated. Case → decided.
       │
       └─ 14 d unattended ─────────────► `escalated-on-age` receipt, then
          (panel deadline = stale_after)     `expired` receipt: case CLOSED without
@@ -54,12 +58,12 @@ because a signature you cannot justify is worse than no signature.
 
 | Field | What it is | What to do with it |
 |---|---|---|
-| **Subject IRI** (`context_url`) | `urn:ngm:class:…` — the page's OKF `resource` | The subject of your decision. The apply path resolves it to a page by re-slugifying candidates; if two pages claim it, the write **stops** rather than guessing. |
+| **Subject IRI** (`context_url`) | `urn:ngm:class:…` — the page's OKF `resource` | The subject of your decision. |
 | **Vault page** | the `knowledge/pages/…` id | Open it in Obsidian before you sign. |
 | **Level** | `content` \| `schema` \| `demotion` | `schema` and `demotion` are floored at tier **High**: they change what every other page means. |
 | **Hypothesis** | the proposer's one-sentence claim | The thing you are agreeing or disagreeing with. If it is vague, reject — a hypothesis you cannot falsify is not a proposal. |
 | **Frontmatter diff** | unified diff of the proposed frontmatter | The whole change. Nothing outside this diff is written. |
-| **Content digest** | `sha256:…` of the proposed frontmatter | Correlates the decision to the ledger entry. Also the case id and the 31402's `d` tag — one value, three names. |
+| **Content digest** | `sha256:…` of the proposed frontmatter | The case id and the 31402's `d` tag carry its hex, after a prefix in newer `vault` builds. |
 | **Generation** | `visionGraph@<sha>` | Which build the diff was computed against. If it is far behind `main`, the diff may no longer apply — that is what expiry exists to catch. |
 | **Expires** (`stale_after`) | 14 days from proposal | After this the case closes itself. |
 
@@ -72,46 +76,30 @@ applies to a script publishing directly as much as to you in the forum.
 
 ## What each decision does
 
-### Approve → `Promote{iri}`
+### Promote → `Promote{iri}` (content and schema proposals)
 
 The forum publishes a kind-31403 whose content is
 `{"action":"promote","iri":"<iri>","reasoning":"…"}`. The IRI is in **your**
 signed bytes, redundantly with the request's `context_url`, so a later edit to
 the request cannot repoint your decision at a different page.
 
-agentbox's `handleGovernanceDecision` then runs, in order:
-
-```
-vault edit <page> \
-  --set status=stable \
-  --set 'verified+={"by":"human:<your npub>","at":"<your 31403 created_at, ISO>"}' \
-  --expect docs=1,blocks=1 --json
-POST http://loom:8080/loom/attest  {case_id, digest, outcome, signer, at}
-```
-
-- `verified+=` **appends**. Your signature joins the machine's attestation; it
-  does not replace it.
-- `--expect docs=1,blocks=1` is the blast-radius guard. One decision, one page.
-  If the vault disagrees the edit fails and **nothing is written** — the right
-  outcome when the page moved under your decision.
-- The timestamp is when *you* decided, not when agentbox got round to it.
-- The ledger call is **fail-open**. A 404 or an unreachable Loom is logged and
-  the write still counts, because the page has in fact changed.
+The case moves to promoted. The page does not change until the decision is applied (see the status note above).
 
 ### Reject
 
-Receipt `rejected`. No `vault` call, no ledger entry, no write. The proposal is
+Receipt `rejected`. Nothing is written. The proposal is
 dead; the proposer regenerates if it still believes the hypothesis.
 
-### Demote → `Demote{iri}`
+### Demote → `Demote{iri}` (demotion proposals)
 
-```
-vault edit <page> --set status=deprecated --expect docs=1,blocks=1 --json
-```
+A `level: demotion` case offers **Demote** in place of **Promote**. Signing it agrees with the proposal: the case moves
+to decided, and the page is deprecated once an apply command that follows the contract applies it. Nothing does that
+today (see the status note above).
 
-No `verified` stamp is appended. Stamping "a human vouches for this" onto a page
-you have just deprecated would say the opposite of what happened. A demotion is
-the only decision that may be raised about an already-stable page.
+Each proposal has one adopting verb, so a signature cannot mean the opposite of the change it was given for. `promote` on
+a demotion, or `demote` on any other proposal, is refused by the relay (`blocked: decision_level_mismatch`) and the case stays
+open. A relay may hold one it took before 2026-12-22; it must be applied by nobody. `approve`, which a script may sign,
+adopts either. A proposal whose level is missing or unknown can be adopted by nothing, so its card offers **Reject** alone. The rule and its vectors: `contracts/governance/v1/proposal-decision-vectors.json`.
 
 ### Do nothing
 
@@ -127,6 +115,9 @@ panel they fall due together:
    describes the page": the corpus has moved on, the digest no longer matches,
    and applying it would write stale frontmatter over newer.
 
+A decision or appeal signed after that instant is refused even before the case is closed
+(`blocked: proposal_expired`); a supersession that rejects is still taken (ADR-2013, note of 2026-12-21).
+
 The panel deadline is set to match `stale_after` on purpose (forum ADR-2013), so
 both sweeps land on the same five-minute cron tick rather than a day either side
 of each other. Both receipts land on the same case, and that is the honest
@@ -138,7 +129,7 @@ generation.
 
 ---
 
-## The receipt ladder, and how it correlates with Loom's ledger
+## The receipt ladder
 
 Every decision accrues receipts (ADR-2010). Four are the relay's; four are the
 mutation owner's. Two are side receipts that never advance the ladder.
@@ -146,12 +137,12 @@ mutation owner's. Two are side receipts that never advance the ladder.
 | Stage | Who writes it | What it certifies |
 |---|---|---|
 | `signed` | relay | valid signature, correlates to a case |
-| `relay-accepted` | relay | the envelope is **stored**. That is all a relay `OK` means. |
+| `relay-accepted` | relay | the envelope passed the relay's checks. A relay `OK` on a decision means more: stored **and** projected. |
 | `projection-committed` | relay | decision row, case state and receipt committed together |
 | `projection-failed` | relay | terminal until a reconciliation retry supersedes it |
-| `consumer-received` | agentbox | it has read the decision. It has not acted. |
-| `applied` | agentbox | `vault edit` ran and took effect |
-| `not-applied` | agentbox | it did not run the act, and says so |
+| `consumer-received` | the agent that raised the case, or an admin | it has read the decision |
+| `applied` | the agent that raised the case, or an admin | the page was written |
+| `not-applied` | the agent that raised the case, or an admin | the act was not carried out |
 | `applied-manually` | operator | you did it by hand during an outage |
 | `escalated-on-age` | cron | *side*: past the panel deadline, still open |
 | `expired` | cron | *side*: past `stale_after`, closed without a decision |
@@ -163,25 +154,16 @@ which is true. Never reduce them with `max()` — treat them as a set, and if yo
 ever see more than one on a decision, surface it as the contradiction it is
 rather than resolving it.
 
-**Correlation with Loom.** One value ties the three systems together: the
-content digest. It is the 31402's `d` tag, the `broker_cases.id`, the `case_id`
-on every receipt, and the `digest` in the Loom `/loom/attest` body. To audit one
-decision end to end:
+A decision with no application receipt has not been applied, or nobody has reported it.
+
+**Correlation.** The case id is the 31402's `d` tag, `broker_cases.id` and the `case_id` on every receipt. To follow one
+decision:
 
 ```
-forum   GET /api/governance/cases/<digest>          state + effective_tier + receipts
-forum   GET /api/governance/decisions?case=<digest> the signed outcome and your rationale
-loom    GET /loom/ledger?case=<digest>              the chain-hashed attestation
-vault   frontmatter `verified: [{by: human:<npub>, at: …}]`  the page's own record
+forum   GET /api/governance/cases/<case id>              state and effective tier
+forum   GET /api/governance/decisions?case_id=<case id>  the signed decision and your rationale
+relay   GET /api/governance/receipts?case=<case id>      the receipt stages
 ```
-
-If Loom has no entry but the page carries your attestation, the ledger call
-failed open — that is by design, not corruption. Re-attest; the page is correct.
-
-If Loom **has** an entry and the page does **not** carry your attestation, that
-is the serious one: a write was reported that did not land. Check the
-`not-applied` receipt and the agentbox log for the `vault edit` refusal, most
-likely `--expect` failing because the page changed.
 
 ---
 
@@ -191,9 +173,6 @@ likely `--expect` failing because the page changed.
 |---|---|---|
 | A proposal you expected never appears | It had blockers (Whelk inconsistency, subclass cycle, relation contradiction, vocabulary violation). Blocked proposals are never posted. | Read `vault conflicts` / `vault gate` output. This is correct behaviour — an inconsistent ontology is not yours to approve. |
 | A case shows `medium` when you expected `high` | The 31402's `level` tag is missing or misspelled. An unrecognised level falls back to `content`, the loosest. | Reject it. A schema change that arrived mistyped is a proposal you cannot trust the tiering of. |
-| A promote returns `attested: false` | Loom's `/loom/attest` 404'd or was unreachable. Fail-open by design. | The page **is** written. Re-attest when Loom is back. |
-| A promote fails with an `--expect` error | The page has more docs or blocks than the decision assumed — it changed under you. | Do not widen the guard. Have the proposer regenerate against the current generation. |
-| Two pages claim one IRI | Corpus conflict. The apply stops rather than choosing. | `vault conflicts --severity high`. Fix the duplicate before re-deciding. |
 | A `system:` actor tried to resolve a High case | A reasoner attempted to close a case reserved for a person. Refused by the relay. | Expected. Nothing to do; it is the floor working. |
 
 ---
@@ -201,13 +180,9 @@ likely `--expect` failing because the page changed.
 ## Verifying the loop without touching the corpus
 
 ```sh
-cd nostr-rust-forum
-scripts/e2e-ontology-promotion.sh          # 29 assertions, stub vault
-E2E_REAL_VAULT=1 scripts/e2e-ontology-promotion.sh   # once WS-C's binary exists
+scripts/e2e-ontology-promotion.sh
 ```
 
-It signs real 31402/31403 events, asserts the `High` floor, runs the relay's own
-projection and expiry SQL against SQLite loaded from this repository's
-migrations, and drives agentbox's apply path — asserting the exact `vault edit`
-argv, including the blast-radius guard and that the attestation instant is the
-31403's `created_at` rather than wall clock.
+It signs real 31402/31403 events, asserts the `High` floor, and runs the relay's own projection and expiry SQL against
+SQLite loaded from this repository's migrations. Its apply step (step 4) still targets the retired agent runtime: without
+a checkout of it the script records a failure there and exits 1. It does not test the replacement in VisionClaw.

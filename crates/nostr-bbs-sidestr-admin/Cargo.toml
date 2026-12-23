@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-sidestr-admin"
 keywords = ["nostr", "sidestr", "bbs", "wallet", "cli"]
 categories = ["command-line-utilities"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 # An operator tool for this kit's pinned chains; not a reusable library.
 publish = false
 

@@ -203,6 +203,7 @@ pub fn view_key(r: &ReplyView) -> u64 {
 
 /// First non-empty line of content, trimmed and length-clipped, for titles.
 pub fn first_line(content: &str) -> String {
+    let content = crate::utils::sealed_attachment::name_sealed_links(content);
     let line = content
         .lines()
         .map(str::trim)
@@ -265,7 +266,7 @@ pub fn topic_root_tags(channel_id: &str) -> Vec<Vec<String>> {
         ],
         vec![
             "t".to_string(),
-            nostr_bbs_core::sealed::TOPIC_MARKER.to_string(),
+            nostr_bbs_sealed_original::TOPIC_MARKER.to_string(),
         ],
     ]
 }
@@ -521,7 +522,7 @@ mod tests {
         // The reply is found by the topic's own paging and folds into it.
         let mut r = ev("r", "ann", 2, "hi", vec![]);
         r.tags = quoted;
-        assert_eq!(nostr_bbs_core::sealed::reply_root_of(&r), Some("root"));
+        assert_eq!(nostr_bbs_sealed_original::reply_root_of(&r), Some("root"));
         let root = ev("root", "op", 1, "t", vec![vec!["e", "chan", "", "root"]]);
         assert_eq!(
             crate::topics::classify_topics("chan", &[root, r])[0].reply_count,
@@ -575,11 +576,11 @@ mod tests {
     fn topic_root_tags_list_the_root_as_a_topic() {
         let mut root = ev("r", "op", 1, "t", vec![]);
         root.tags = topic_root_tags("chan");
-        assert!(nostr_bbs_core::sealed::is_topic_root(&root));
+        assert!(nostr_bbs_sealed_original::is_topic_root(&root));
         assert!(root
             .tags
             .iter()
-            .any(|t| t == &["t", nostr_bbs_core::sealed::TOPIC_MARKER]));
+            .any(|t| t == &["t", nostr_bbs_sealed_original::TOPIC_MARKER]));
         assert_eq!(crate::topics::classify_topics("chan", &[root]).len(), 1);
     }
 

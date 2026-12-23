@@ -20,7 +20,12 @@ mod content_negotiation;
 mod contexts;
 mod deposit_address;
 mod did;
+mod expiry;
 mod git;
+#[cfg(test)]
+mod golden_tests;
+mod layout;
+mod media_types;
 mod notifications;
 mod patch;
 mod pay_ledger;
@@ -28,7 +33,13 @@ mod payments;
 mod provision;
 mod quota;
 mod remote_storage;
+mod serving;
+mod settings;
+mod sql;
+mod ticket;
 mod webid;
+mod zone_files;
+mod zone_gate;
 mod zone_media;
 
 // JSS Phase 1 staging (ADR-086/087): inert re-export shim for the upstream
@@ -88,6 +99,21 @@ fn is_safe_resource_path(resource_path: &str) -> bool {
     }
 
     true
+}
+
+/// The rules an upload is judged by, for the clients' own tests.
+#[cfg(feature = "test-exports")]
+pub mod test_exports {
+    pub use crate::media_types::{judge_zone_put, Upload, ZonePut};
+    pub use crate::zone_media::{
+        classify, clear_write, decide, Access, AccessRequest, Decision, Purpose, WhitelistRow,
+        ZoneMediaPath, ZonePolicy,
+    };
+
+    /// The owner and the path inside the pod of a `/pods/<owner>/…` path.
+    pub fn pod_route(path: &str) -> Option<(&str, &str)> {
+        crate::parse_pod_route(path)
+    }
 }
 
 /// Regex-equivalent pattern for pod routes: `/pods/{64 hex chars}{optional path}`.
@@ -210,7 +236,7 @@ fn non_container_post_gate(
 }
 
 /// Return a quota reservation that will not be used (refused or failed write).
-async fn refund_reservation(db: &D1Database, account: &str, bytes: u64, limit: u64) {
+async fn refund_reservation(db: &impl sql::Sql, account: &str, bytes: u64, limit: u64) {
     if bytes > 0 {
         quota::update_usage_d1(db, account, -(bytes as i64), limit)
             .await
@@ -294,6 +320,11 @@ fn method_str(m: &Method) -> &'static str {
     }
 }
 
+/// The worker's variables by name, for the code that must run without an `Env`.
+fn worker_vars(env: &Env) -> impl Fn(&str) -> Option<String> + '_ {
+    |name| env.var(name).ok().map(|v| v.to_string())
+}
+
 /// Build CORS headers from the `EXPECTED_ORIGIN` env var.
 ///
 /// Uses the canonical [`nostr_bbs_core::POD_CORS_HEADERS`] constant for the
@@ -323,43 +354,6 @@ fn cors_headers(env: &Env) -> Headers {
     // shared builder.
     headers.set("X-Content-Type-Options", "nosniff").ok();
     headers
-}
-
-/// Neutralize active content for resources served as HTML.
-///
-/// Pod resources are *data*, not applications. A party who can store HTML in a
-/// world-readable container (e.g. `public/`, or a poisoned `/profile/card`)
-/// could otherwise execute script on the pod's web origin — a stored-XSS that,
-/// on a shared app/pod origin, can read another user's persisted key material.
-/// `Content-Security-Policy: sandbox` (without `allow-scripts`) runs the
-/// document with scripting disabled; `default-src 'none'` blocks subresource
-/// loads. JSON-LD (`application/ld+json`) WebID data is unaffected — browsers
-/// and RDF consumers parse it rather than execute it.
-fn add_html_safety_headers(headers: &Headers, content_type: &str) {
-    if is_active_document_type(content_type) {
-        headers
-            .set("Content-Security-Policy", "default-src 'none'; sandbox")
-            .ok();
-    }
-}
-
-/// Whether a stored `Content-Type` is one a browser executes script from
-/// when the resource is opened directly: HTML, XHTML, SVG, and XML (which can
-/// carry an XSLT or an embedded SVG/XHTML island). The media type is compared
-/// case-insensitively and without parameters, since the uploader chose the
-/// spelling: `Text/HTML` is parsed as HTML all the same. An SVG shown through
-/// `<img>` is unaffected by the sandbox; only direct navigation is.
-fn is_active_document_type(content_type: &str) -> bool {
-    let media = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        media.as_str(),
-        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml"
-    ) || media.ends_with("+xml")
 }
 
 /// Recover an image `Content-Type` from a resource path extension when the
@@ -581,11 +575,19 @@ async fn rl_nostr_json(kv: &worker::kv::KvStore, ip: &str) -> bool {
 /// Delegates to `crate::did::render_did_document_tier3`, which calls through
 /// to the canonical `solid_pod_rs::did_nostr_types` module (upstream since
 /// v0.4.0-alpha.8).
-fn build_did_nostr_document(pubkey_hex: &str, pod_base: &str) -> serde_json::Value {
+///
+/// `layout` is the pod's RECORDED layout ([`layout::read_layout`]), never a
+/// guess from which files exist: a Legacy pod's WebID is `…/profile/card#me`
+/// for ever, a JSON-LD pod's is `…/profile/card.jsonld#me`.
+fn build_did_nostr_document(
+    pubkey_hex: &str,
+    pod_base: &str,
+    pod_layout: nostr_bbs_core::pod_layout::Layout,
+) -> serde_json::Value {
     match did::NostrPubkey::from_hex(pubkey_hex) {
         Ok(pk) => {
             let pod_url = format!("{pod_base}/pods/{pubkey_hex}/");
-            let webid_url = format!("{pod_url}profile/card#me");
+            let webid_url = nostr_bbs_core::pod_layout::webid_for(pod_base, pubkey_hex, pod_layout);
             did::render_did_document_tier3(
                 &pk,
                 Some(&webid_url),
@@ -596,6 +598,78 @@ fn build_did_nostr_document(pubkey_hex: &str, pod_base: &str) -> serde_json::Val
             )
         }
         Err(_) => serde_json::json!({ "error": "invalid pubkey" }),
+    }
+}
+
+/// The one spelling a pod's key is stored under: lower-case hex.
+fn canonical_pod_key(key: &str) -> String {
+    key.to_ascii_lowercase()
+}
+
+/// The 503 answer when a pod's recorded layout cannot be read or is not a
+/// value this build knows. Never answered as Legacy: that would print the
+/// wrong WebID for a JSON-LD pod during an outage.
+fn layout_unavailable(env: &Env, err: &Error) -> Result<Response> {
+    console_error!("[pod] profile layout unavailable: {err}");
+    json_error_with_reason(
+        env,
+        "pod profile layout unavailable, retry shortly",
+        503,
+        Some("layout_unavailable"),
+    )
+}
+
+/// A JSON-LD pod's WebID card is `profile/card.jsonld`; `profile/card` is the
+/// original layout's WebID document, and a second card in the other layout
+/// would be a second live WebID document for one pod. Refuse (409) to create
+/// or change it on a pod whose RECORDED layout is JSON-LD. A Legacy pod, and
+/// every other path, is untouched; a layout that cannot be read is a 503, never
+/// a guess. `Some` is the response to answer with.
+async fn refuse_legacy_card_on_jsonld_pod(
+    env: &Env,
+    db: &D1Database,
+    owner_pubkey: &str,
+    path: &str,
+) -> Result<Option<Response>> {
+    if path != "/profile/card" {
+        return Ok(None);
+    }
+    match layout::read_layout(db, owner_pubkey).await {
+        Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => Ok(None),
+        Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => json_error(
+            env,
+            "This pod's WebID card is profile/card.jsonld; profile/card cannot be created or changed",
+            409,
+        )
+        .map(Some),
+        Err(e) => layout_unavailable(env, &e).map(Some),
+    }
+}
+
+/// True for any method that can change a pod's contents.
+fn changes_pod(method: &Method) -> bool {
+    !matches!(method, Method::Get | Method::Head | Method::Options)
+}
+
+/// Make sure the key has a `quota_usage` row before an authorised write or
+/// delete touches its pod. A Legacy pod that never took a write has no row; if
+/// its owner then deleted everything, "no row, nothing stored" is exactly what
+/// provisioning reads as a brand-new pod, and the key would come back with a
+/// JSON-LD card and a different WebID. The row is settled by the rule
+/// provisioning uses ([`provision::settle_layout`]): objects stored means `NULL`
+/// (Legacy) while the pod still has them, nothing stored means `jsonld`, so a
+/// new member's first write does not fix them as Legacy. Never changes an
+/// existing row. `Some` is the 503 to answer with:
+/// the write does not happen if the row cannot be ensured.
+async fn ensure_row_before_change(
+    env: &Env,
+    bucket: &Bucket,
+    db: &D1Database,
+    owner_pubkey: &str,
+) -> Result<Option<Response>> {
+    match provision::settle_layout_cf(bucket, db, owner_pubkey, quota::default_quota(env)).await {
+        Ok(_) => Ok(None),
+        Err(e) => layout_unavailable(env, &e).map(Some),
     }
 }
 
@@ -630,79 +704,313 @@ fn schema_check_due(last_ms: f64, now_ms: f64) -> bool {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let header = |name| req.headers().get(name).ok().flatten();
+    let read = serving::VideoRead::new(
+        method_str(&req.method()),
+        header("Authorization").as_deref(),
+        header("Origin").as_deref(),
+    );
+    let answer = match route(req, env.clone()).await {
+        Ok(answer) => answer,
+        // Answered here, so that a failure carries the same headers.
+        Err(e) => {
+            console_error!("[pod] {e}");
+            json_error(&env, "Internal error", 500)?
+        }
+    };
+    Ok(finalise_response(answer, read))
+}
+
+/// Apply [`serving::rules`] to a response, and [`serving::VideoRead::cors`] to a
+/// read. A disposition the handler chose stays: only the worker's own pages set
+/// one. This comes after the zone rules, which leave out the CORS header.
+fn finalise_response(resp: Response, read: Option<serving::VideoRead>) -> Response {
+    let headers = resp.headers();
+    let get = |name| headers.get(name).ok().flatten();
+    let chosen = get("Content-Disposition").is_some();
+    for (name, value) in serving::rules(get("Content-Type").as_deref()) {
+        if !(chosen && name == "Content-Disposition") {
+            headers.set(name, value).ok();
+        }
+    }
+    let (varies, open) = read.map_or((false, false), |r| {
+        r.cors(resp.status_code(), get("Content-Type").as_deref())
+    });
+    if varies {
+        let vary = get("Vary").unwrap_or_default();
+        if !vary.split(',').any(|v| v.trim() == "Origin") {
+            headers.append("Vary", "Origin").ok();
+        }
+    }
+    if open {
+        headers.set("Access-Control-Allow-Origin", "null").ok();
+        headers.delete("Access-Control-Allow-Credentials").ok();
+    }
+    resp
+}
+
+/// Answer a request, with the zone serving rules where they apply.
+async fn route(req: Request, env: Env) -> Result<Response> {
+    // The request-arrival clock, read before any D1 call or body read: the
+    // NIP-98 tolerance, the video-name time check and ticket expiry use it.
+    let arrival_secs = sql::secs(js_sys::Date::now());
+
     // Zone media paths get their serving rules applied to EVERY response,
     // preflights and errors included, so no early return can miss them.
-    let zone_acao = match req.url() {
-        Ok(u) if is_zone_media_route(u.path()) => {
-            let allowed = zone_media::allowed_origins(
-                env.var("ALLOWED_ORIGINS")
-                    .ok()
-                    .map(|v| v.to_string())
-                    .as_deref(),
-                env.var("EXPECTED_ORIGIN")
-                    .ok()
-                    .map(|v| v.to_string())
-                    .as_deref(),
-            );
-            let origin = req.headers().get("Origin").ok().flatten();
-            Some(zone_media::select_origin(&allowed, origin.as_deref()))
-        }
-        _ => None,
+    let url = req.url().ok();
+    let zone_route = url.as_ref().and_then(|u| zone_route_parts(u.path()));
+    let Some(object_name) = zone_route else {
+        return fetch_inner(req, env, arrival_secs, false).await;
     };
-    match zone_acao {
-        None => fetch_inner(req, env).await,
-        Some(acao) => {
-            let err_env = env.clone();
+    let allowed = zone_media::allowed_origins(
+        env.var("ALLOWED_ORIGINS")
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref(),
+        env.var("EXPECTED_ORIGIN")
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref(),
+    );
+    let origin = req.headers().get("Origin").ok().flatten();
+    let acao = zone_media::select_origin(&allowed, origin.as_deref());
+
+    // A request carrying `exp`/`sig` is judged on the ticket alone, here,
+    // before the handler: the finaliser must know whether to open CORP.
+    let judgement = match url.as_ref() {
+        Some(u) => {
+            let query = ticket::classify_query(u.query());
+            let key = match query {
+                ticket::TicketQuery::Presented { .. } => load_ticket_key(&env),
+                _ => None,
+            };
+            judge_ticket(
+                u.path(),
+                query,
+                method_str(&req.method()),
+                key.as_ref(),
+                arrival_secs,
+            )
+        }
+        None => TicketJudgement::NotPresented,
+    };
+
+    let err_env = env.clone();
+    let (resp, ticketed) = match judgement {
+        TicketJudgement::Refused {
+            status,
+            message,
+            reason,
+        } => (
+            json_error_with_reason(&env, message, status, Some(reason))?,
+            false,
+        ),
+        TicketJudgement::NotPresented | TicketJudgement::Valid => {
+            let ticketed = judgement == TicketJudgement::Valid;
             // An internal error on a zone path still leaves through the
             // finaliser (no-store, origin-scoped CORS), as a plain 500.
-            let resp = match fetch_inner(req, env).await {
+            let resp = match fetch_inner(req, env, arrival_secs, ticketed).await {
                 Ok(resp) => resp,
                 Err(_) => json_error(&err_env, "Internal error", 500)?,
             };
-            Ok(finalise_zone_response(resp, acao))
+            (resp, ticketed)
         }
+    };
+    Ok(finalise_zone_response(
+        resp,
+        acao.as_deref(),
+        ticketed,
+        object_name.as_deref(),
+    ))
+}
+
+// Invoked via wasm-bindgen glue generated by `#[event(scheduled)]`; native
+// builds have no caller.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    expiry::sweep(&env).await;
+}
+
+/// For a request path on a zone media route, `Some(object name)` (the name is
+/// `None` for containers); `None` when the path is not a zone route at all.
+fn zone_route_parts(path: &str) -> Option<Option<String>> {
+    let (_, rp) = parse_pod_route(path)?;
+    match zone_media::classify(rp)? {
+        zone_media::ZoneMediaPath::Object { name, .. }
+        | zone_media::ZoneMediaPath::Search { name, .. } => Some(Some(name.to_string())),
+        _ => Some(None),
     }
 }
 
-/// Whether a request path addresses a zone media container or object.
-fn is_zone_media_route(path: &str) -> bool {
-    parse_pod_route(path).is_some_and(|(_, rp)| zone_media::classify(rp).is_some())
+/// The ticket key from the `MEDIA_TICKET_KEY` secret; `None` when it is
+/// absent or not 64 hex characters (never logged).
+fn load_ticket_key(env: &Env) -> Option<ticket::TicketKey> {
+    let secret = env.secret(ticket::TICKET_KEY_SECRET).ok()?;
+    let hex_key = zeroize::Zeroizing::new(secret.to_string());
+    ticket::TicketKey::from_hex(&hex_key)
 }
 
-/// Apply the zone serving rules to a response: never cached by anyone but the
-/// requesting browser's memory, varied on the credentials and origin, CORS
-/// reflected only to an allowed origin (no wildcard), no sniffing, no active
-/// content, no cross-site no-cors embedding, and anything that is not an
-/// allow-listed raster type downloaded rather than rendered.
-fn finalise_zone_response(resp: Response, acao: Option<String>) -> Response {
-    let h = resp.headers();
-    h.set("Cache-Control", zone_media::ZONE_CACHE_CONTROL).ok();
-    h.set("Vary", zone_media::ZONE_VARY).ok();
-    h.set("X-Content-Type-Options", "nosniff").ok();
-    h.set("Content-Security-Policy", "default-src 'none'; sandbox")
-        .ok();
-    h.set("Cross-Origin-Resource-Policy", "same-site").ok();
-    match acao {
-        Some(origin) => {
-            h.set("Access-Control-Allow-Origin", &origin).ok();
-        }
-        None => {
-            h.delete("Access-Control-Allow-Origin").ok();
-            h.delete("Access-Control-Allow-Credentials").ok();
-        }
+/// What [`judge_ticket`] decided for a zone request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketJudgement {
+    /// No `exp`/`sig`: the ordinary NIP-98 rules apply.
+    NotPresented,
+    /// A good ticket: serve the object without NIP-98 or membership checks,
+    /// with `Cross-Origin-Resource-Policy: cross-origin`.
+    Valid,
+    /// Refuse with this status, message and reason.
+    Refused {
+        status: u16,
+        message: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// Judge a zone request's ticket: method first (GET/HEAD, else 405), then
+/// the path (a zone video object, else 403), the query shape, the key (503
+/// when unset), and finally the tag and expiry.
+fn judge_ticket(
+    path: &str,
+    query: ticket::TicketQuery<'_>,
+    method: &str,
+    key: Option<&ticket::TicketKey>,
+    now: u64,
+) -> TicketJudgement {
+    use ticket::{TicketQuery, Verdict};
+    let refused = |status, message, reason| TicketJudgement::Refused {
+        status,
+        message,
+        reason,
+    };
+    let invalid = refused(403, "Media link is not valid", "ticket_invalid");
+    let (exp, sig) = match query {
+        TicketQuery::Absent | TicketQuery::Mint => return TicketJudgement::NotPresented,
+        TicketQuery::Presented { exp, sig } => (exp, sig),
+        TicketQuery::Malformed => ("", ""),
+    };
+    if !matches!(method, "GET" | "HEAD") {
+        return refused(
+            405,
+            "Media links allow GET and HEAD only",
+            "method_not_allowed",
+        );
     }
-    let is_octet = h.get("Content-Type").ok().flatten().is_some_and(|ct| {
-        ct.to_ascii_lowercase()
-            .starts_with("application/octet-stream")
+    let is_video_object = parse_pod_route(path).is_some_and(|(_, rp)| {
+        matches!(
+            zone_media::classify(rp),
+            Some(zone_media::ZoneMediaPath::Object { name, .. }) if media_types::is_video_name(name)
+        )
     });
-    if is_octet {
-        h.set("Content-Disposition", "attachment").ok();
+    if !is_video_object || matches!(query, TicketQuery::Malformed) {
+        return invalid;
+    }
+    let Some(key) = key else {
+        return refused(503, "Media links are not configured", "ticket_key_missing");
+    };
+    match ticket::verify(key, path, exp, sig, now) {
+        Verdict::Valid => TicketJudgement::Valid,
+        Verdict::Expired => refused(403, "Media link has expired", "ticket_expired"),
+        Verdict::Invalid => invalid,
+    }
+}
+
+/// One header change made by the zone finaliser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderOp {
+    /// Set `name` to `value`.
+    Set(&'static str, String),
+    /// Remove `name`.
+    Delete(&'static str),
+}
+
+/// The zone serving rules as a list of header changes (pure, so the final
+/// headers are testable natively): never cached by anyone but the requesting
+/// browser's memory, varied on the credentials and origin, CORS reflected only
+/// to an allowed origin (no wildcard), no sniffing, no active content, no
+/// cross-site no-cors embedding except through a valid ticket, and anything
+/// but an allow-listed raster or video type (or the worker's own JSON)
+/// downloaded rather than rendered.
+fn zone_header_plan(
+    content_type: Option<&str>,
+    acao: Option<&str>,
+    ticketed: bool,
+    object_name: Option<&str>,
+) -> Vec<HeaderOp> {
+    let mut ops = vec![
+        HeaderOp::Set("Cache-Control", zone_media::ZONE_CACHE_CONTROL.into()),
+        HeaderOp::Set("Vary", zone_media::ZONE_VARY.into()),
+        HeaderOp::Set("X-Content-Type-Options", "nosniff".into()),
+        HeaderOp::Set("Content-Security-Policy", serving::SCRIPT_BLOCK.into()),
+        HeaderOp::Set(
+            "Cross-Origin-Resource-Policy",
+            if ticketed {
+                "cross-origin"
+            } else {
+                "same-site"
+            }
+            .into(),
+        ),
+    ];
+    match acao {
+        Some(origin) => ops.push(HeaderOp::Set("Access-Control-Allow-Origin", origin.into())),
+        None => {
+            ops.push(HeaderOp::Delete("Access-Control-Allow-Origin"));
+            ops.push(HeaderOp::Delete("Access-Control-Allow-Credentials"));
+        }
+    }
+    if let Some(ct) = content_type {
+        let media = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let inline = zone_media::ALLOWED_IMAGE_TYPES.contains(&media.as_str())
+            || media_types::is_served_video_type(&media)
+            || media == "application/json"
+            || media == "application/ld+json";
+        if !inline {
+            // Object names are `[A-Za-z0-9._-]`: no quoting needed.
+            let value = match object_name {
+                Some(name) => format!("attachment; filename=\"{name}\""),
+                None => "attachment".to_string(),
+            };
+            ops.push(HeaderOp::Set("Content-Disposition", value));
+        }
+    }
+    ops
+}
+
+/// Apply [`zone_header_plan`] to a response.
+fn finalise_zone_response(
+    resp: Response,
+    acao: Option<&str>,
+    ticketed: bool,
+    object_name: Option<&str>,
+) -> Response {
+    let h = resp.headers();
+    let content_type = h.get("Content-Type").ok().flatten();
+    for op in zone_header_plan(content_type.as_deref(), acao, ticketed, object_name) {
+        match op {
+            HeaderOp::Set(name, value) => {
+                h.set(name, &value).ok();
+            }
+            HeaderOp::Delete(name) => {
+                h.delete(name).ok();
+            }
+        }
     }
     resp
 }
 
 /// The request handler proper; [`fetch`] wraps it with the zone serving rules.
-async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
+async fn fetch_inner(
+    mut req: Request,
+    env: Env,
+    arrival_secs: u64,
+    ticketed: bool,
+) -> Result<Response> {
     // CORS preflight: answered before any D1 work. A preflight never touches
     // storage, and every authenticated pod GET (zone media) is preceded by one.
     if req.method() == Method::Options {
@@ -711,16 +1019,19 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             .with_headers(cors_headers(&env)));
     }
 
-    // Idempotent schema bootstrap plus replay-table prune: five D1 statements,
-    // so run them at most once per `SCHEMA_RECHECK_MS` per isolate rather than
-    // on every request. The replay table stays bounded by its 120 s TTL.
-    // The timestamp is set only once both have run, so a request that
+    // Idempotent schema bootstrap (replay, payment/quota and media-expiry
+    // tables) plus the replay-table prune: run at most once per
+    // `SCHEMA_RECHECK_MS` per isolate rather than on every request.
+    // The timestamp is set only once all have run, so a request that
     // arrives during a cold isolate's first bootstrap runs it too rather than
-    // racing ahead of the tables (both are idempotent).
+    // racing ahead of the tables (all are idempotent).
     let now_ms = js_sys::Date::now();
     if SCHEMA_CHECKED_AT.with(|t| schema_check_due(t.get(), now_ms)) {
         nostr_bbs_rate_limit::ensure_replay_schema(&env, "REPLAY_DB").await;
         payments::ensure_payment_schema(&env, "REPLAY_DB").await;
+        if let Ok(db) = env.d1("REPLAY_DB") {
+            expiry::ensure_media_schema(&db).await;
+        }
         SCHEMA_CHECKED_AT.with(|t| t.set(now_ms));
     }
 
@@ -770,9 +1081,19 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             .map(|(_, v)| v.to_string())
             .unwrap_or_default();
         if let Some(pk) = remote_storage::parse_webfinger_resource(&resource) {
+            // One spelling per identity: an upper-case lookup answers with the
+            // lower-case DID, WebID and links, never a second spelling.
+            let pk = canonical_pod_key(&pk);
             let host = url.host_str().unwrap_or("example.test");
             let pod_base = format!("https://{host}");
-            let body = remote_storage::webfinger_response(&pk, host, &pod_base);
+            let pod_layout = match env.d1("REPLAY_DB") {
+                Ok(db) => match layout::read_layout(&db, &pk).await {
+                    Ok(l) => l,
+                    Err(e) => return layout_unavailable(&env, &e),
+                },
+                Err(e) => return layout_unavailable(&env, &Error::RustError(e.to_string())),
+            };
+            let body = remote_storage::webfinger_response(&pk, host, &pod_base, pod_layout);
             let json_str =
                 serde_json::to_string(&body).map_err(|e| Error::RustError(e.to_string()))?;
             let cors = cors_headers(&env);
@@ -857,9 +1178,20 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
         if let Some(pk) = rest.strip_suffix(".json") {
             // Validate: must be exactly 64 lowercase hex chars
             if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // One spelling per identity: an upper-case lookup is answered
+                // with the lower-case DID and WebID, never a second spelling.
+                let pk = canonical_pod_key(pk);
+                let pk = pk.as_str();
                 let host = url.host_str().unwrap_or("example.test");
                 let pod_base = format!("https://{host}");
-                let did_doc = build_did_nostr_document(pk, &pod_base);
+                let pod_layout = match env.d1("REPLAY_DB") {
+                    Ok(db) => match layout::read_layout(&db, pk).await {
+                        Ok(l) => l,
+                        Err(e) => return layout_unavailable(&env, &e),
+                    },
+                    Err(e) => return layout_unavailable(&env, &Error::RustError(e.to_string())),
+                };
+                let did_doc = build_did_nostr_document(pk, &pod_base, pod_layout);
                 let json_str =
                     serde_json::to_string(&did_doc).map_err(|e| Error::RustError(e.to_string()))?;
                 let cors = cors_headers(&env);
@@ -896,12 +1228,17 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
         let auth_header = req.headers().get("Authorization").ok().flatten();
         let request_url = url.to_string();
         let Some(admin) = (match auth_header.as_deref() {
-            Some(header) => {
-                auth::verify_nip98_replay(header, &request_url, "POST", Some(&body), &env)
-                    .await
-                    .ok()
-                    .map(|token| token.pubkey)
-            }
+            Some(header) => auth::verify_nip98_replay(
+                header,
+                &request_url,
+                "POST",
+                Some(&body),
+                arrival_secs,
+                &env,
+            )
+            .await
+            .ok()
+            .map(|token| token.pubkey),
             None => None,
         }) else {
             return json_error(&env, "NIP-98 authentication required", 401);
@@ -968,23 +1305,32 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
         let body = req.bytes().await.unwrap_or_default();
         let parsed: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|e| Error::RustError(format!("Invalid JSON body: {e}")))?;
-        let name = parsed
+        let typed_name = parsed
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        if !is_valid_worker_pod_name(name) {
+        if !is_valid_worker_pod_name(typed_name) {
             return json_error(&env, "Pod name must be a 64-character Nostr pubkey", 400);
         }
+        // One spelling per pod (see the `/pods/{pubkey}` route): the name is
+        // folded to lower case before it is compared, checked or stored.
+        let name_owned = canonical_pod_key(typed_name);
+        let name = name_owned.as_str();
 
         let auth_header = req.headers().get("Authorization").ok().flatten();
         let request_url = url.to_string();
         let requester_pubkey = match auth_header.as_deref() {
-            Some(header) => {
-                auth::verify_nip98_replay(header, &request_url, "POST", Some(&body), &env)
-                    .await
-                    .ok()
-                    .map(|token| token.pubkey)
-            }
+            Some(header) => auth::verify_nip98_replay(
+                header,
+                &request_url,
+                "POST",
+                Some(&body),
+                arrival_secs,
+                &env,
+            )
+            .await
+            .ok()
+            .map(|token| token.pubkey),
             None => None,
         };
         if requester_pubkey.as_deref() != Some(name) {
@@ -993,15 +1339,27 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
 
         let kv = env.kv("POD_META")?;
         let bucket = env.bucket("PODS")?;
+        let layout_db = env
+            .d1("REPLAY_DB")
+            .map_err(|e| Error::RustError(format!("REPLAY_DB D1 binding missing: {e}")))?;
         if provision::pod_exists(&bucket, name).await {
             return json_error(&env, "Pod already provisioned", 409);
         }
 
         let pod_base = public_pod_base_url(&env, &request_origin(&url));
-        provision::provision_pod(&bucket, &kv, name, &pod_base, None).await?;
+        let pod_layout = provision::provision_pod(
+            &bucket,
+            &layout_db,
+            &kv,
+            name,
+            &pod_base,
+            None,
+            quota::default_quota(&env),
+        )
+        .await?;
 
         let pod_uri = format!("{pod_base}/pods/{name}/");
-        let web_id = format!("{pod_uri}profile/card#me");
+        let web_id = provision::webid_of(&pod_base, name, pod_layout);
         let resp = json_ok(
             &env,
             &serde_json::json!({
@@ -1037,10 +1395,17 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             let requester: Option<(String, String)> = if let Some(ref header) = pay_auth_header {
                 let method_name = method_str(&method);
                 let body_ref = pay_body.as_deref();
-                auth::verify_nip98_replay(header, &request_url, method_name, body_ref, &env)
-                    .await
-                    .ok()
-                    .map(|t| (t.pubkey, t.event_id))
+                auth::verify_nip98_replay(
+                    header,
+                    &request_url,
+                    method_name,
+                    body_ref,
+                    arrival_secs,
+                    &env,
+                )
+                .await
+                .ok()
+                .map(|t| (t.pubkey, t.event_id))
             } else {
                 None
             };
@@ -1095,19 +1460,29 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
         return git::git_not_implemented();
     }
 
+    // A pod has ONE spelling, lower-case hex: an upper-case path would name a
+    // second R2 namespace and a second quota row for the same identity, and a
+    // `did:nostr:` agent no ACL, DID document or WebID elsewhere uses. Every
+    // later use of the key (authorisation, R2 keys, layout reads, provisioning,
+    // answers) sees this spelling. The NIP-98 verifier already refuses a token
+    // whose own pubkey is not lower-case, so the two compare equal only for the
+    // owner.
+    let owner_pubkey = canonical_pod_key(owner_pubkey);
+
     // We need owned copies before we borrow `req` mutably for the body
-    let owner_pubkey = owner_pubkey.to_string();
     let resource_path = resource_path.to_string();
     let method = req.method();
     let req_headers = req.headers().clone();
     let auth_header = req_headers.get("Authorization").ok().flatten();
     let slug_header = req_headers.get("Slug").ok().flatten();
     let accept_header = req_headers.get("Accept").ok().flatten();
-    let content_type = req_headers
-        .get("Content-Type")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "application/octet-stream".to_string());
+    // `None`: not one plain media type. A write is refused below, once the
+    // requester is known to be allowed to make it.
+    let sent_type = req_headers.get("Content-Type").ok().flatten();
+    let stored_type = serving::stored_type(sent_type.as_deref());
+    let content_type = stored_type
+        .clone()
+        .unwrap_or_else(|| serving::UNKNOWN.to_string());
     let content_length: u64 = req_headers
         .get("Content-Length")
         .ok()
@@ -1116,6 +1491,30 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
         .unwrap_or(0);
 
     // Read body early so we can use it for both NIP-98 payload verification and R2 upload
+    // A zone object write is refused from its headers when it declares a
+    // length above the largest cap for its name, or is a video or EPUB with no
+    // length at all, so an oversized body is never buffered.
+    if matches!(method, Method::Put | Method::Post) {
+        if let Some(zone_media::ZoneMediaPath::Object { name, .. }) =
+            zone_media::classify(&resource_path)
+        {
+            let declared = req_headers
+                .get("Content-Length")
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Err(refusal) =
+                media_types::precheck_declared_length(name, declared, MAX_BODY_SIZE)
+            {
+                return json_error_with_reason(
+                    &env,
+                    refusal.message(),
+                    refusal.status(),
+                    Some(refusal.reason()),
+                );
+            }
+        }
+    }
     let body_bytes: Option<Vec<u8>> = match method {
         Method::Put | Method::Post | Method::Patch => req.bytes().await.ok(),
         _ => None,
@@ -1137,7 +1536,16 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
     let requester_pubkey: Option<String> = if let Some(ref header) = auth_header {
         let method_name = method_str(&method);
         let body_ref = body_bytes.as_deref();
-        match auth::verify_nip98_replay(header, &request_url, method_name, body_ref, &env).await {
+        match auth::verify_nip98_replay(
+            header,
+            &request_url,
+            method_name,
+            body_ref,
+            arrival_secs,
+            &env,
+        )
+        .await
+        {
             Ok(token) => {
                 // If the event carries a `["webid", uri]` tag, verify the URI
                 // is controlled by the signing pubkey. Reject tokens where the
@@ -1211,17 +1619,19 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             });
 
         let pod_base = public_pod_base_url(&env, &nip98_origin);
-        provision::provision_pod(
+        let pod_layout = provision::provision_pod(
             &bucket,
+            &quota_db,
             &kv,
             &owner_pubkey,
             &pod_base,
             display_name.as_deref(),
+            quota::default_quota(&env),
         )
         .await?;
 
         let pod_url = format!("{pod_base}/pods/{owner_pubkey}/");
-        let webid_url = format!("{pod_url}profile/card#me");
+        let webid_url = provision::webid_of(&pod_base, &owner_pubkey, pod_layout);
         return json_ok(
             &env,
             &serde_json::json!({
@@ -1266,9 +1676,40 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             return json_error(&env, "Only the pod owner or an admin can deprovision", 403);
         }
 
+        // Keep the pod's identity record. A Legacy pod that never took a write
+        // has no `quota_usage` row; without one, the emptied prefix below would
+        // make this key look brand new and a later provision would give it a
+        // JSON-LD card, and so a different WebID. The row (layout `NULL`) keeps it
+        // Legacy; a JSON-LD pod already has its row. Nothing is deleted if this
+        // fails.
+        if let Err(e) = provision::settle_layout_cf(
+            &bucket,
+            &quota_db,
+            &owner_pubkey,
+            quota::default_quota(&env),
+        )
+        .await
+        {
+            return layout_unavailable(&env, &e);
+        }
+
         // Prefix-delete every object under `pods/{owner_pubkey}`. Pubkeys are a
         // fixed 64-hex length always followed by `/`, so this prefix can match
         // only THIS pod's keys — never a different owner's.
+        // Drop the pod's expiry rows first: the objects and their bytes are
+        // accounted for below, so a surviving row would make a later sweep
+        // refund them a second time. Failing here changes nothing, so a retry
+        // repeats the whole teardown; the object deletes and the quota
+        // decrement that follow are the existing best-effort steps.
+        if expiry::forget_pod(&quota_db, &owner_pubkey).await.is_err() {
+            return json_error_with_reason(
+                &env,
+                "storage temporarily unavailable, retry shortly",
+                503,
+                Some("quota_store_unavailable"),
+            );
+        }
+
         let prefix = format!("pods/{owner_pubkey}");
         let mut objects_deleted: u64 = 0;
         let mut bytes_freed: i64 = 0;
@@ -1328,29 +1769,33 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
     // gets the same answer whether or not the object exists.
     // -----------------------------------------------------------------------
     let zone_path = zone_media::classify(&resource_path);
+    let mut attachment: Option<zone_files::Attachment> = None;
     if let Some(ref zp) = zone_path {
-        // One canonical spelling per zone object: lower-case owner hex (a
-        // mixed-case pubkey would otherwise be a separate R2 namespace).
-        if owner_pubkey.bytes().any(|b| b.is_ascii_uppercase()) {
-            return json_error(&env, "Not found", 404);
-        }
-        if let Some(resp) = zone_media_gate(
-            &env,
-            zp,
-            &method,
-            &owner_pubkey,
-            requester_pubkey.as_deref(),
-            nip98_reason.as_deref(),
-            &content_type,
-            req.headers()
+        // `owner_pubkey` was folded to lower case at the route, so a zone
+        // object has one spelling.
+        let gate = zone_gate::Input {
+            method: &method,
+            resource_path: &resource_path,
+            owner_pubkey: &owner_pubkey,
+            requester: requester_pubkey.as_deref(),
+            nip98_reason: nip98_reason.as_deref(),
+            content_type: &content_type,
+            content_length: req
+                .headers()
                 .get("Content-Length")
                 .ok()
                 .flatten()
                 .and_then(|v| v.trim().parse::<u64>().ok()),
-        )
-        .await?
-        {
-            return Ok(resp);
+            body: body_bytes.as_deref(),
+            arrival_secs,
+            ticketed,
+        };
+        let relay = env.d1("RELAY_DB").ok();
+        match zone_gate::judge(&worker_vars(&env), relay.as_ref(), zp, &gate).await {
+            Ok(accepted) => attachment = accepted,
+            Err(no) => {
+                return json_error_with_reason(&env, &no.message, no.status, no.reason.as_deref())
+            }
         }
     }
 
@@ -1358,6 +1803,16 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
     // ACL CRUD: paths ending with .acl
     // -----------------------------------------------------------------------
     if is_acl_path(&resource_path) {
+        // An owner's own change to an ACL sidecar ensures the row first too.
+        // (Authorisation of a non-owner is decided inside the handler, so only
+        // the owner, who always passes, is recorded here.)
+        if changes_pod(&method) && requester_pubkey.as_deref() == Some(owner_pubkey.as_str()) {
+            if let Some(resp) =
+                ensure_row_before_change(&env, &bucket, &quota_db, &owner_pubkey).await?
+            {
+                return Ok(resp);
+            }
+        }
         return handle_acl_request(
             &env,
             &bucket,
@@ -1380,20 +1835,35 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
     // For `.acl` sidecars we coerce write-class methods up to acl:Control so
     // a principal with mere acl:Write cannot escalate by overwriting the
     // sidecar (audit C3). Non-acl resources retain the standard mapping.
+    // The ACL that decides is the protected resource's (`acl::authorise`).
+    let (access_path, _) = acl::access_target(&resource_path, method_str(&method));
     let (acl_doc, has_access) = if zone_path.is_some() {
         // Already decided by the zone gate above; no ACL document applies.
         (None, true)
     } else {
-        let required_mode = coerce_required_mode_for_acl(&resource_path, method_str(&method));
-        let acl_doc = find_effective_acl(&bucket, &kv, &owner_pubkey, &resource_path).await;
-        let has_access = evaluate_access(
-            acl_doc.as_ref(),
-            agent_uri.as_deref(),
+        let (bucket, kv, owner) = (&bucket, &kv, &owner_pubkey);
+        acl::authorise(
             &resource_path,
-            required_mode,
-        );
-        (acl_doc, has_access)
+            method_str(&method),
+            agent_uri.as_deref(),
+            |target| async move { find_effective_acl(bucket, kv, owner, &target).await },
+        )
+        .await
     };
+
+    // Reading a folder lists it, which takes more than reading its files (see
+    // `acl::may_list`). A zone folder is the zone gate's to decide.
+    let is_container_path = container::is_container(&resource_path);
+    let lists =
+        is_container_path && zone_path.is_none() && matches!(method, Method::Get | Method::Head);
+    let has_access = has_access
+        && (!lists
+            || acl::may_list(
+                acl_doc.as_ref(),
+                agent_uri.as_deref(),
+                requester_pubkey.as_deref() == Some(owner_pubkey.as_str()),
+                &access_path,
+            ));
 
     if !has_access {
         return if requester_pubkey.is_some() {
@@ -1408,11 +1878,50 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
         };
     }
 
-    // Detect container vs resource
-    let is_container_path = container::is_container(&resource_path);
+    // Pictures from a zone's board never go to the world-readable container.
+    // The writes below need `cleared`.
+    let cleared = zone_media::clear_write(&method, &resource_path, &url, &worker_vars(&env));
+    // One line per write that says nothing, so the operator can see when old
+    // clients have gone. No key, name or path.
+    if !matches!(cleared, Ok((_, zone_media::Purpose::Fine))) {
+        console_log!(
+            "{{\"public_media_without_purpose\":{{\"accepted\":{}}}}}",
+            cleared.is_ok()
+        );
+    }
+    let Ok((cleared, _)) = cleared else {
+        return json_error_with_reason(
+            &env,
+            "This would make the file public. Reload the forum and try again; other clients \
+             must say what a public file is for (?for=profile, dm or zone:<public zone>)",
+            400,
+            Some("public_purpose_required"),
+        );
+    };
+
+    // Authorised to change the pod: record that its key is known to this
+    // server before anything is written or deleted (see
+    // `ensure_row_before_change`).
+    if changes_pod(&method) {
+        if let Some(resp) =
+            ensure_row_before_change(&env, &bucket, &quota_db, &owner_pubkey).await?
+        {
+            return Ok(resp);
+        }
+    }
 
     // R2 operations
-    let r2_key = format!("pods/{owner_pubkey}{resource_path}");
+    let r2_key = zone_files::r2_key(&owner_pubkey, &resource_path);
+
+    // Allowed to write, but the type is not one a file can be stored with.
+    if matches!(method, Method::Put | Method::Post) && stored_type.is_none() {
+        return json_error_with_reason(
+            &env,
+            "Content-Type must be one media type, such as image/png",
+            415,
+            Some("bad_content_type"),
+        );
+    }
 
     match method {
         Method::Get | Method::Head => {
@@ -1432,14 +1941,57 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
-                add_cache_control(resp.headers(), &resource_path);
+                // Decided per requester, so no cache may keep it.
+                resp.headers()
+                    .set("Cache-Control", "private, no-store")
+                    .ok();
                 return Ok(resp);
             }
 
+            // JSON-LD WebID card (`profile/card.jsonld`): only a pod whose
+            // RECORDED layout is JSON-LD treats it as the card. Stored bytes
+            // are served as `application/ld+json`; an absent card is 404 and
+            // is never generated. On a Legacy pod the same name is an ordinary
+            // document and falls through to the generic read below.
+            if resource_path == "/profile/card.jsonld" {
+                let pod_layout = match layout::read_layout(&quota_db, &owner_pubkey).await {
+                    Ok(l) => l,
+                    Err(e) => return layout_unavailable(&env, &e),
+                };
+                if pod_layout == nostr_bbs_core::pod_layout::Layout::JsonLd {
+                    let Some(obj) = bucket.get(&r2_key).execute().await? else {
+                        return json_error(&env, "Not found", 404);
+                    };
+                    let body = obj
+                        .body()
+                        .ok_or_else(|| Error::RustError("R2 object has no body".into()))?;
+                    let bytes = body.bytes().await?;
+                    let cors = cors_headers(&env);
+                    let resp = Response::from_bytes(bytes)?.with_headers(cors);
+                    resp.headers()
+                        .set(
+                            "Content-Type",
+                            nostr_bbs_core::pod_layout::Layout::JsonLd.card_content_type(),
+                        )
+                        .ok();
+                    add_ldp_headers(resp.headers(), false, &resource_path);
+                    add_wac_allow(
+                        resp.headers(),
+                        acl_doc.as_ref(),
+                        agent_uri.as_deref(),
+                        &access_path,
+                    );
+                    add_cache_control(resp.headers(), &resource_path);
+                    return Ok(resp);
+                }
+            }
+
             // WebID profile document (special path): serve from R2 if stored,
-            // otherwise generate dynamically.
+            // otherwise generate dynamically. Generation is for Legacy pods
+            // only: on a JSON-LD pod `/profile/card` is an ordinary path and an
+            // absent object is 404.
             if resource_path == "/profile/card" {
                 let html = match bucket.get(&r2_key).execute().await? {
                     Some(obj) => {
@@ -1451,42 +2003,63 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                             webid::generate_webid_html(&owner_pubkey, None, &expected_origin)
                         })
                     }
-                    None => webid::generate_webid_html(&owner_pubkey, None, &expected_origin),
+                    None => {
+                        match layout::read_layout(&quota_db, &owner_pubkey).await {
+                            Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => {}
+                            Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => {
+                                return json_error(&env, "Not found", 404)
+                            }
+                            Err(e) => return layout_unavailable(&env, &e),
+                        }
+                        webid::generate_webid_html(&owner_pubkey, None, &expected_origin)
+                    }
                 };
                 let cors = cors_headers(&env);
                 let resp = Response::ok(html)?.with_headers(cors);
                 resp.headers().set("Content-Type", "text/html").ok();
-                // WebID cards are world-readable; sandbox them so a poisoned
-                // card cannot run script on the pod origin (validate_webid_html
-                // checks for a JSON-LD block but does not sanitize surrounding
-                // markup).
-                add_html_safety_headers(resp.headers(), "text/html");
+                // The profile page opens in the browser. Scripts in it are
+                // blocked, as in every answer (validate_webid_html checks for a
+                // JSON-LD block but does not sanitize surrounding markup).
+                resp.headers().set("Content-Disposition", "inline").ok();
                 add_ldp_headers(resp.headers(), false, &resource_path);
                 add_wac_allow(
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 add_cache_control(resp.headers(), &resource_path);
                 return Ok(resp);
             }
 
-            // Regular resource GET
-            let object = match bucket.get(&r2_key).execute().await? {
+            // Video ticket mint: `GET …/<video>?ticket`, NIP-98 signed over
+            // that exact URL; membership was decided by the zone gate.
+            if method == Method::Get
+                && !ticketed
+                && ticket::classify_query(url.query()) == ticket::TicketQuery::Mint
+            {
+                if let Some(zone_media::ZoneMediaPath::Object { name, .. }) = &zone_path {
+                    return mint_ticket(&env, &bucket, &url, &r2_key, name, arrival_secs).await;
+                }
+            }
+
+            // Regular resource GET/HEAD: metadata first; the body is streamed
+            // from R2 (one range or the whole object) and never buffered,
+            // except for the opt-in image→ASCII transform below.
+            let meta = match bucket.head(r2_key.as_str()).await? {
                 Some(obj) => obj,
                 None => return json_error(&env, "Not found", 404),
             };
 
-            let stored_content_type = object
-                .http_metadata()
-                .content_type
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+            // The serving rule is applied to every answer, whatever the stored type.
+            let stored_content_type =
+                serving::served_type(meta.http_metadata().content_type.as_deref());
             // Recover a real image type for legacy octet-stream uploads so they
             // render in `<img>` (nosniff) and reach the image→ASCII transform.
             let stored_content_type = match &zone_path {
-                // Zone objects: allow-listed rasters only, never SVG; anything
-                // else is octet-stream (the wrapper adds the attachment header).
+                // Zone objects: allow-listed rasters and matching video/EPUB
+                // only, never SVG; anything else is octet-stream (the
+                // finaliser adds the attachment header).
                 Some(zone_media::ZoneMediaPath::Object { name, .. })
                 | Some(zone_media::ZoneMediaPath::Search { name, .. }) => {
                     zone_media::served_content_type(&stored_content_type, name).0
@@ -1508,19 +2081,24 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                     return Ok(resp);
                 }
             };
-            let etag = object.etag();
+            let etag = meta.etag();
+            let size = meta.size();
             let cors = cors_headers(&env);
 
             // Conditional request check
             if let Some(status) = conditional::check_preconditions(&req_headers, &etag) {
                 let resp = Response::empty()?.with_status(status).with_headers(cors);
+                // For `serving::VideoRead::cors`, which goes by the type.
+                if status == 304 && obj_content_type.starts_with("video/") {
+                    resp.headers().set("Content-Type", &obj_content_type).ok();
+                }
                 resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
                 add_ldp_headers(resp.headers(), false, &resource_path);
                 add_wac_allow(
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 return Ok(resp);
             }
@@ -1528,6 +2106,7 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             if method == Method::Head {
                 let resp = Response::empty()?.with_headers(cors);
                 resp.headers().set("Content-Type", &obj_content_type).ok();
+                resp.headers().set("Content-Length", &size.to_string()).ok();
                 resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
                 resp.headers().set("Vary", "Accept").ok();
                 add_ldp_headers(resp.headers(), false, &resource_path);
@@ -1535,16 +2114,11 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 add_cache_control(resp.headers(), &resource_path);
                 return Ok(resp);
             }
-
-            let body = object
-                .body()
-                .ok_or_else(|| Error::RustError("R2 object has no body".to_string()))?;
-            let bytes = body.bytes().await?;
 
             // ── Server-side image→ASCII rendering ───────────────────────────
             // Presentation transform applied STRICTLY AFTER the WAC/WebID gate
@@ -1554,7 +2128,7 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             // `image/*` resources are transformed. `cols`/`ramp`/`invert` query
             // params tune the output. Any decode failure falls through to serve
             // the original bytes unchanged; absent the opt-in, behaviour below
-            // is identical to before.
+            // is identical to before. The only path that buffers an object.
             if obj_content_type.starts_with("image/") {
                 let mut format_param: Option<String> = None;
                 let mut opts = nostr_bbs_ascii::RenderOptions::default();
@@ -1584,69 +2158,108 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 if zone_path.is_none()
                     && ascii_requested(format_param.as_deref(), accept_header.as_deref())
                 {
+                    let bytes = match bucket.get(&r2_key).execute().await? {
+                        Some(obj) => match obj.body() {
+                            Some(body) => body.bytes().await?,
+                            None => Vec::new(),
+                        },
+                        None => return json_error(&env, "Not found", 404),
+                    };
                     if let Ok(art) = nostr_bbs_ascii::render_bytes(&bytes, &opts) {
-                        // We are now emitting HTML built from pod bytes, so apply
-                        // the same active-content neutralization the worker uses
-                        // for any served HTML (`add_html_safety_headers`); the
-                        // shared `cors` builder already sets `nosniff`.
+                        // A page the worker made from pod bytes: shown, with
+                        // scripts blocked as in every answer.
                         let resp = Response::ok(art.to_html())?.with_headers(cors);
                         resp.headers()
                             .set("Content-Type", "text/html; charset=utf-8")
                             .ok();
                         resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
                         resp.headers().set("Vary", "Accept").ok();
-                        add_html_safety_headers(resp.headers(), "text/html; charset=utf-8");
+                        resp.headers().set("Content-Disposition", "inline").ok();
                         add_ldp_headers(resp.headers(), false, &resource_path);
                         add_wac_allow(
                             resp.headers(),
                             acl_doc.as_ref(),
                             agent_uri.as_deref(),
-                            &resource_path,
+                            &access_path,
                         );
                         add_cache_control(resp.headers(), &resource_path);
                         return Ok(resp);
                     }
-                    // Decode failed → fall through and serve the original bytes.
+                    // Decode failed → fall through and stream the original.
                 }
             }
 
-            // Range request support
-            if let Some((start, end)) = conditional::parse_range(&req_headers, bytes.len() as u64) {
-                let slice = &bytes[start as usize..=end as usize];
-                let resp = Response::from_bytes(slice.to_vec())?
-                    .with_status(206)
-                    .with_headers(cors);
-                resp.headers().set("Content-Type", &obj_content_type).ok();
-                resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
+            // Range: one `bytes=` range, honoured only while `If-Range` (if
+            // any) still names this version.
+            let range_header = req_headers.get("Range").ok().flatten();
+            let if_range = req_headers.get("If-Range").ok().flatten();
+            let outcome = match range_header.as_deref() {
+                Some(v) if conditional::if_range_allows(if_range.as_deref(), &etag) => {
+                    conditional::parse_range_value(v, size)
+                }
+                _ => conditional::RangeOutcome::Ignore,
+            };
+
+            if outcome == conditional::RangeOutcome::Unsatisfiable {
+                let resp = Response::empty()?.with_status(416).with_headers(cors);
                 resp.headers()
-                    .set(
-                        "Content-Range",
-                        &format!("bytes {start}-{end}/{}", bytes.len()),
-                    )
+                    .set("Content-Range", &format!("bytes */{size}"))
                     .ok();
-                add_html_safety_headers(resp.headers(), &obj_content_type);
+                resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
                 add_ldp_headers(resp.headers(), false, &resource_path);
-                add_wac_allow(
-                    resp.headers(),
-                    acl_doc.as_ref(),
-                    agent_uri.as_deref(),
-                    &resource_path,
-                );
                 add_cache_control(resp.headers(), &resource_path);
                 return Ok(resp);
             }
 
-            let resp = Response::from_bytes(bytes)?.with_headers(cors);
+            // The get is pinned to the version the head saw, so a range is
+            // never cut from a different object written in between.
+            let pinned = Conditional {
+                etag_matches: Some(etag.clone()),
+                ..Default::default()
+            };
+            let get = bucket.get(&r2_key).only_if(pinned);
+            let (get, status, length) = match outcome {
+                conditional::RangeOutcome::Satisfiable(start, end) => (
+                    get.range(Range::OffsetWithLength {
+                        offset: start,
+                        length: end - start + 1,
+                    }),
+                    206,
+                    end - start + 1,
+                ),
+                _ => (get, 200, size),
+            };
+            let object = match get.execute().await? {
+                Some(obj) => obj,
+                None => return json_error(&env, "Not found", 404),
+            };
+            let Some(body) = object.body() else {
+                // Replaced between the head and the get: let the client retry.
+                let resp = json_error(&env, "Resource changed, retry", 503)?;
+                resp.headers().set("Retry-After", "1").ok();
+                return Ok(resp);
+            };
+            // Hand R2's stream to the runtime: no copy through the isolate.
+            let resp = Response::from_body(body.response_body()?)?
+                .with_status(status)
+                .with_headers(cors);
             resp.headers().set("Content-Type", &obj_content_type).ok();
+            resp.headers()
+                .set("Content-Length", &length.to_string())
+                .ok();
             resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
             resp.headers().set("Vary", "Accept").ok();
-            add_html_safety_headers(resp.headers(), &obj_content_type);
+            if let conditional::RangeOutcome::Satisfiable(start, end) = outcome {
+                resp.headers()
+                    .set("Content-Range", &format!("bytes {start}-{end}/{size}"))
+                    .ok();
+            }
             add_ldp_headers(resp.headers(), false, &resource_path);
             add_wac_allow(
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             add_cache_control(resp.headers(), &resource_path);
             Ok(resp)
@@ -1680,6 +2293,22 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             {
                 return json_error(&env, "Search object exceeds 32 MB", 413);
             }
+            if zone_path.is_none() && media_types::is_zone_only(&content_type, &resource_path) {
+                return zone_only_error(&env);
+            }
+            if let Some(file) = &attachment {
+                return put_zone_attachment(
+                    &env,
+                    &bucket,
+                    &kv,
+                    &quota_db,
+                    file,
+                    &owner_pubkey,
+                    &resource_path,
+                    data,
+                )
+                .await;
+            }
 
             // Conditional check: If-Match for safe overwrites
             if let Ok(Some(existing)) = bucket.get(&r2_key).execute().await {
@@ -1697,11 +2326,33 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 }
             }
 
+            if let Some(resp) =
+                refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &resource_path)
+                    .await?
+            {
+                return Ok(resp);
+            }
+
             // WebID profile: validate HTML with JSON-LD before storing (and
             // before reserving quota, so a 422 leaves no reservation behind).
             if resource_path == "/profile/card" {
                 if let Err(msg) = validate_webid_html(&data) {
                     return json_error(&env, &msg, 422);
+                }
+            }
+
+            // JSON-LD WebID card of a JSON-LD pod: must be a JSON object of
+            // bounded size (422 otherwise). On a Legacy pod this name is an
+            // ordinary document and is not validated.
+            if resource_path == "/profile/card.jsonld" {
+                match layout::read_layout(&quota_db, &owner_pubkey).await {
+                    Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => {
+                        if let Err(msg) = webid::validate_webid_jsonld(&data) {
+                            return json_error(&env, &msg, 422);
+                        }
+                    }
+                    Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => {}
+                    Err(e) => return layout_unavailable(&env, &e),
                 }
             }
 
@@ -1717,8 +2368,8 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 return reserve_error(&env, &e.to_string());
             }
 
-            if let Err(e) = bucket
-                .put(&r2_key, data)
+            if let Err(e) = cleared
+                .put(&bucket, &r2_key, data)
                 .http_metadata(HttpMetadata {
                     content_type: Some(content_type),
                     ..Default::default()
@@ -1746,7 +2397,7 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
@@ -1772,6 +2423,10 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                         413,
                     );
                 }
+                // Zone paths never reach here (the zone gate refuses POST).
+                if media_types::is_zone_only(&content_type, &resource_path) {
+                    return zone_only_error(&env);
+                }
 
                 // Append (the mode POST maps to) may create but never modify:
                 // replacing an existing object needs acl:Write on it as well.
@@ -1779,7 +2434,7 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 let agent_has_write = evaluate_access(
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                     AccessMode::Write,
                 );
                 // Existence pre-check for Append-only agents. This is defence
@@ -1794,6 +2449,13 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                         return json_error(&env, refusal.message(), refusal.status());
                     }
                 };
+
+                if let Some(resp) =
+                    refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &resource_path)
+                        .await?
+                {
+                    return Ok(resp);
+                }
 
                 let (quota_account, quota_limit) = quota::reservation_account(
                     &owner_pubkey,
@@ -1812,10 +2474,12 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                     return reserve_error(&env, &e.to_string());
                 }
 
-                let put = bucket.put(&r2_key, data).http_metadata(HttpMetadata {
-                    content_type: Some(content_type),
-                    ..Default::default()
-                });
+                let put = cleared
+                    .put(&bucket, &r2_key, data)
+                    .http_metadata(HttpMetadata {
+                        content_type: Some(content_type),
+                        ..Default::default()
+                    });
                 let put = match policy {
                     ExistingObject::Replace => put,
                     ExistingObject::Refuse => put.only_if(create_only_condition()),
@@ -1844,7 +2508,7 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                     resp.headers(),
                     acl_doc.as_ref(),
                     agent_uri.as_deref(),
-                    &resource_path,
+                    &access_path,
                 );
                 return Ok(resp);
             }
@@ -1891,6 +2555,15 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
             if !is_safe_resource_path(&child_path) {
                 return json_error(&env, "Invalid resource path", 400);
             }
+            // The declared type every time, and the name too: `resolve_slug`
+            // may have replaced the requested name with a random one.
+            if media_types::is_zone_only(&content_type, &child_path)
+                || slug_header
+                    .as_deref()
+                    .is_some_and(|slug| media_types::is_zone_only("", slug))
+            {
+                return zone_only_error(&env);
+            }
             // The container's Append authorises the POST; the CHILD must also
             // be an ordinary member (never an ACL/meta sidecar) that the agent
             // may append under its own effective ACL — a flat `{child}.acl`
@@ -1916,6 +2589,12 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                     )
                 };
             }
+            if let Some(resp) =
+                refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &child_path)
+                    .await?
+            {
+                return Ok(resp);
+            }
             let child_r2_key = format!("pods/{owner_pubkey}{child_path}");
 
             let (quota_account, quota_limit) = quota::reservation_account(
@@ -1935,10 +2614,12 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 return reserve_error(&env, &e.to_string());
             }
 
-            let put = bucket.put(&child_r2_key, data).http_metadata(HttpMetadata {
-                content_type: Some(content_type),
-                ..Default::default()
-            });
+            let put = cleared
+                .put(&bucket, &child_r2_key, data)
+                .http_metadata(HttpMetadata {
+                    content_type: Some(content_type),
+                    ..Default::default()
+                });
             // A container POST never replaces, whatever else the agent holds.
             let put = match post_write_policy(true, false) {
                 ExistingObject::Replace => put,
@@ -1974,7 +2655,7 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
@@ -2013,10 +2694,30 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 serde_json::to_vec(&document).map_err(|e| Error::RustError(e.to_string()))?;
             let updated_len = updated.len() as u64;
 
+            if let Some(resp) =
+                refuse_legacy_card_on_jsonld_pod(&env, &quota_db, &owner_pubkey, &resource_path)
+                    .await?
+            {
+                return Ok(resp);
+            }
+
             // WebID profile: validate after patching, before reserving quota.
             if resource_path == "/profile/card" {
                 if let Err(msg) = validate_webid_html(&updated) {
                     return json_error(&env, &msg, 422);
+                }
+            }
+
+            // JSON-LD WebID card of a JSON-LD pod: validate after patching.
+            if resource_path == "/profile/card.jsonld" {
+                match layout::read_layout(&quota_db, &owner_pubkey).await {
+                    Ok(nostr_bbs_core::pod_layout::Layout::JsonLd) => {
+                        if let Err(msg) = webid::validate_webid_jsonld(&updated) {
+                            return json_error(&env, &msg, 422);
+                        }
+                    }
+                    Ok(nostr_bbs_core::pod_layout::Layout::Legacy) => {}
+                    Err(e) => return layout_unavailable(&env, &e),
                 }
             }
 
@@ -2041,8 +2742,8 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 }
             }
 
-            if let Err(e) = bucket
-                .put(&r2_key, updated)
+            if let Err(e) = cleared
+                .put(&bucket, &r2_key, updated)
                 .http_metadata(HttpMetadata {
                     content_type: Some("application/ld+json".into()),
                     ..Default::default()
@@ -2074,14 +2775,37 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
 
         Method::Delete => {
+            // A zone video, EPUB or encrypted file: the object, then the refund
+            // batch (bytes from the row, returned once whoever runs it).
+            if let Some(zone_media::ZoneMediaPath::Object { name, .. }) = &zone_path {
+                let files = zone_files::Stored {
+                    bucket: &bucket,
+                    db: &quota_db,
+                    quota_limit: quota::default_quota(&env),
+                };
+                match zone_files::delete(&files, &owner_pubkey, name, &r2_key).await {
+                    zone_files::Deleted::NoRow => {}
+                    zone_files::Deleted::Busy => return storage_busy(&env),
+                    zone_files::Deleted::Missing => return json_error(&env, "Not found", 404),
+                    zone_files::Deleted::Done => {
+                        notifications::notify_change(&kv, &owner_pubkey, &resource_path, "Delete")
+                            .await;
+                        let resp_body = serde_json::json!({ "status": "deleted" });
+                        let resp = json_ok(&env, &resp_body, 200)?;
+                        add_ldp_headers(resp.headers(), false, &resource_path);
+                        return Ok(resp);
+                    }
+                }
+            }
+
             // Estimate size of deleted resource for quota tracking
-            let deleted_size: u64 = match bucket.get(&r2_key).execute().await? {
+            let deleted_size: u64 = match bucket.head(r2_key.as_str()).await? {
                 Some(obj) => obj.size(),
                 None => return json_error(&env, "Not found", 404),
             };
@@ -2114,13 +2838,133 @@ async fn fetch_inner(mut req: Request, env: Env) -> Result<Response> {
                 resp.headers(),
                 acl_doc.as_ref(),
                 agent_uri.as_deref(),
-                &resource_path,
+                &access_path,
             );
             Ok(resp)
         }
 
         _ => json_error(&env, "Method not allowed", 405),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Zone video and EPUB attachments
+// ---------------------------------------------------------------------------
+
+/// 415 `zone_only`: video and EPUB live only in zone containers.
+fn zone_only_error(env: &Env) -> Result<Response> {
+    json_error_with_reason(
+        env,
+        "Video and EPUB files can only be stored in zone media containers",
+        415,
+        Some("zone_only"),
+    )
+}
+
+/// 503 `quota_store_unavailable`, to be tried again shortly.
+fn storage_busy(env: &Env) -> Result<Response> {
+    let mut resp = json_error_with_reason(
+        env,
+        "storage temporarily unavailable, retry shortly",
+        503,
+        Some("quota_store_unavailable"),
+    )?;
+    resp.headers_mut().set("Retry-After", "2").ok();
+    Ok(resp)
+}
+
+/// 412 `exists`: video and EPUB objects are create-only.
+fn exists_error(env: &Env) -> Result<Response> {
+    json_error_with_reason(env, "Object already exists", 412, Some("exists"))
+}
+
+/// Store an accepted video, EPUB or encrypted file ([`zone_files::store`]).
+#[allow(clippy::too_many_arguments)]
+async fn put_zone_attachment(
+    env: &Env,
+    bucket: &Bucket,
+    kv: &kv::KvStore,
+    quota_db: &D1Database,
+    file: &zone_files::Attachment,
+    owner_pubkey: &str,
+    resource_path: &str,
+    data: Vec<u8>,
+) -> Result<Response> {
+    let files = zone_files::Stored {
+        bucket,
+        db: quota_db,
+        quota_limit: quota::default_quota(env),
+    };
+    match zone_files::store(&files, file, data).await {
+        zone_files::Outcome::Stored => {}
+        zone_files::Outcome::NotReserved(message) => return reserve_error(env, &message),
+        zone_files::Outcome::Exists => return exists_error(env),
+        zone_files::Outcome::Busy => return storage_busy(env),
+        zone_files::Outcome::PutFailed => {
+            return Err(Error::RustError("the file could not be stored".into()))
+        }
+        zone_files::Outcome::Cancelled => {
+            return json_error_with_reason(
+                env,
+                "The upload was cancelled by a delete while it was in flight",
+                409,
+                Some("upload_cancelled"),
+            )
+        }
+    }
+
+    notifications::notify_change(kv, owner_pubkey, resource_path, "Update").await;
+    let resp = json_ok(env, &serde_json::json!({ "status": "ok" }), 201)?;
+    add_ldp_headers(resp.headers(), false, resource_path);
+    Ok(resp)
+}
+
+/// Answer `GET …/<video>?ticket` (membership already decided): 400 for a
+/// non-video name, 410 once the video's 14 days are up, 404 when the object
+/// is gone, 503 without a ticket key, else the ticketed URL.
+async fn mint_ticket(
+    env: &Env,
+    bucket: &Bucket,
+    url: &worker::Url,
+    r2_key: &str,
+    name: &str,
+    now: u64,
+) -> Result<Response> {
+    if !media_types::is_video_name(name) {
+        return json_error_with_reason(
+            env,
+            "Media links are issued for videos only",
+            400,
+            Some("not_video"),
+        );
+    }
+    let Some(expires_at) = media_types::video_expiry_for_name(name) else {
+        return json_error_with_reason(
+            env,
+            "Object name is not a valid attachment name",
+            400,
+            Some("bad_object_name"),
+        );
+    };
+    if now >= expires_at {
+        return json_error_with_reason(env, "Video has expired", 410, Some("expired"));
+    }
+    if bucket.head(r2_key).await?.is_none() {
+        return json_error(env, "Not found", 404);
+    }
+    let Some(key) = load_ticket_key(env) else {
+        return json_error_with_reason(
+            env,
+            "Media links are not configured",
+            503,
+            Some("ticket_key_missing"),
+        );
+    };
+    let exp = ticket::mint_exp(now, expires_at);
+    let path = url.path();
+    let sig = ticket::sign(&key, path, exp);
+    let link = format!("{}{path}?exp={exp}&sig={sig}", request_origin(url));
+    json_ok(env, &serde_json::json!({ "url": link, "exp": exp }), 200)
 }
 
 // ---------------------------------------------------------------------------
@@ -2462,13 +3306,7 @@ fn extract_webid_tag_from_header(auth_header: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn load_pay_config(env: &Env) -> payments::PayConfig {
-    let enabled = env
-        .var("PAY_ENABLED")
-        .map(|v| {
-            let s = v.to_string();
-            s == "true" || s == "1"
-        })
-        .unwrap_or(false);
+    let enabled = settings::Setting::Pay.is_on(&worker_vars(env));
     let cost_sats = env
         .var("PAY_COST_SATS")
         .ok()
@@ -2516,211 +3354,6 @@ fn load_pay_config(env: &Env) -> payments::PayConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Zone media gate
-// ---------------------------------------------------------------------------
-
-/// Decide a request on a zone media path. `Ok(None)` lets the request through
-/// to the ordinary resource handling (with the WAC walk skipped); `Ok(Some)` is
-/// the refusal to return.
-#[allow(clippy::too_many_arguments)]
-async fn zone_media_gate(
-    env: &Env,
-    path: &zone_media::ZoneMediaPath<'_>,
-    method: &Method,
-    owner_pubkey: &str,
-    requester: Option<&str>,
-    nip98_reason: Option<&str>,
-    content_type: &str,
-    content_length: Option<u64>,
-) -> Result<Option<Response>> {
-    use zone_media::{Access, AccessRequest, Decision};
-
-    let method_name = method_str(method);
-    let access = zone_media::access_for_method(method_name);
-    let zones = zone_media::parse_zone_config(
-        env.var("ZONE_CONFIG")
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    );
-    let static_admin = requester.is_some_and(|pk| {
-        zone_media::is_static_admin(
-            env.var("ADMIN_PUBKEYS")
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-            pk,
-        )
-    });
-    let now = (js_sys::Date::now() / 1000.0) as i64;
-    let archivist = requester.is_some_and(|pk| {
-        zone_media::is_static_admin(
-            env.var("SEARCH_ARCHIVISTS")
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-            pk,
-        )
-    });
-
-    let mut req = AccessRequest {
-        access,
-        owner: owner_pubkey,
-        requester,
-        static_admin,
-        archivist,
-        requester_row: None,
-        device_owner_row: None,
-        zones: zones.as_deref(),
-        now,
-    };
-
-    // Rows only when the decision can depend on them; a failed authority read
-    // refuses (503) rather than guessing.
-    let requester_row;
-    let device_owner_row;
-    if zone_media::needs_whitelist(path, &req) {
-        let Ok(db) = env.d1("RELAY_DB") else {
-            return json_error(env, "Membership authority unavailable", 503).map(Some);
-        };
-        let pk = requester.unwrap_or_default();
-        requester_row = match load_whitelist_row(&db, pk).await {
-            Ok(r) => r,
-            Err(_) => return json_error(env, "Membership authority unavailable", 503).map(Some),
-        };
-        let device_keys_enabled = env
-            .var("DEVICE_KEYS_ENABLED")
-            .map(|v| v.to_string().trim() == "true")
-            .unwrap_or(false);
-        device_owner_row = if device_keys_enabled {
-            match device_owner_of(&db, pk).await {
-                Some(owner) => match load_whitelist_row(&db, &owner).await {
-                    Ok(r) => Some(r),
-                    Err(_) => {
-                        return json_error(env, "Membership authority unavailable", 503).map(Some)
-                    }
-                },
-                None => None,
-            }
-        } else {
-            None
-        };
-        req.requester_row = requester_row.as_ref();
-        req.device_owner_row = device_owner_row.as_ref().map(|r| r.as_ref());
-    }
-
-    match zone_media::decide(path, &req) {
-        Decision::Allow => {}
-        Decision::Unauthenticated => {
-            return json_error_with_reason(env, "Authentication required", 401, nip98_reason)
-                .map(Some)
-        }
-        Decision::Forbidden => return json_error(env, "Forbidden", 403).map(Some),
-        Decision::NotFound => return json_error(env, "Not found", 404).map(Some),
-    }
-
-    if access == Access::Write {
-        // Objects in a zone container are written whole (PUT) or removed
-        // (DELETE, its own access class); POST/PATCH have no meaning here.
-        if *method != Method::Put {
-            return json_error(env, "Method not allowed; use PUT or DELETE", 405).map(Some);
-        }
-        if let zone_media::ZoneMediaPath::Search { zone, name } = path {
-            if !zone_media::is_allowed_search_upload_type(content_type, name) {
-                return json_error(
-                    env,
-                    "Search objects: application/octet-stream (.age) or application/json (m.json)",
-                    415,
-                )
-                .map(Some);
-            }
-            if content_length.is_some_and(|n| n > zone_media::MAX_SEARCH_OBJECT_BYTES) {
-                return json_error(env, "Search object exceeds 32 MB", 413).map(Some);
-            }
-            let known = zones
-                .as_deref()
-                .is_some_and(|zs| zs.iter().any(|z| z.id == *zone));
-            if !known {
-                return json_error(env, "Unknown zone", 400).map(Some);
-            }
-            return Ok(None);
-        }
-        if !zone_media::is_allowed_upload_type(content_type) {
-            return json_error(
-                env,
-                "Zone media accepts image/jpeg, image/png, image/webp, image/gif or image/avif",
-                415,
-            )
-            .map(Some);
-        }
-        let zone_known = match path {
-            zone_media::ZoneMediaPath::Object { zone, .. } => zones
-                .as_deref()
-                .is_some_and(|zs| zs.iter().any(|z| z.id == *zone)),
-            _ => false,
-        };
-        if !zone_known {
-            return json_error(env, "Unknown zone", 400).map(Some);
-        }
-    }
-    Ok(None)
-}
-
-/// The relay `whitelist` row for `pubkey` (via `RELAY_DB`), or `None` when
-/// there is none. A D1 error is an `Err`, which the gate turns into a 503.
-async fn load_whitelist_row(
-    db: &D1Database,
-    pubkey: &str,
-) -> std::result::Result<Option<zone_media::WhitelistRow>, String> {
-    #[derive(serde::Deserialize)]
-    struct Row {
-        cohorts: Option<String>,
-        is_admin: Option<f64>,
-        suspended_until: Option<f64>,
-        expires_at: Option<f64>,
-    }
-    let stmt = db
-        .prepare(
-            "SELECT cohorts, is_admin, suspended_until, expires_at FROM whitelist WHERE pubkey = ?1",
-        )
-        .bind(&[wasm_bindgen::JsValue::from_str(pubkey)])
-        .map_err(|e| e.to_string())?;
-    let row = stmt.first::<Row>(None).await.map_err(|e| e.to_string())?;
-    Ok(row.map(|r| zone_media::WhitelistRow {
-        cohorts: r
-            .cohorts
-            .as_deref()
-            .and_then(|c| serde_json::from_str(c).ok())
-            .unwrap_or_default(),
-        is_admin: r.is_admin.is_some_and(|v| v as i64 == 1),
-        suspended_until: r.suspended_until.map(|v| v as i64),
-        expires_at: r.expires_at.map(|v| v as i64),
-    }))
-}
-
-/// The owner of a registered, unrevoked device key (relay `device_keys`), as
-/// the relay's `device_owner`. A missing table or query error reads as "not a
-/// device", which then needs the key's own whitelist row (fail-safe).
-async fn device_owner_of(db: &D1Database, pubkey: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct OwnerRow {
-        owner_pubkey: String,
-    }
-    let stmt = db
-        .prepare(
-            "SELECT owner_pubkey FROM device_keys WHERE device_pubkey = ?1 AND revoked = 0 LIMIT 1",
-        )
-        .bind(&[wasm_bindgen::JsValue::from_str(pubkey)])
-        .ok()?;
-    stmt.first::<OwnerRow>(None)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.owner_pubkey)
-        .filter(|o| o.len() == 64 && o.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-// ---------------------------------------------------------------------------
 // Admin check helper
 // ---------------------------------------------------------------------------
 
@@ -2759,30 +3392,255 @@ async fn is_admin_user(env: &Env, pubkey: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // ── Media tickets and the zone finaliser ────────────────────────────
+
+    use super::{judge_ticket, zone_header_plan, HeaderOp, TicketJudgement};
+    use crate::ticket::{self, TicketKey, TicketQuery};
+
+    const TK_OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TK_NOW: u64 = 1_800_000_000;
+
+    fn tk_key() -> TicketKey {
+        TicketKey::from_hex(&"42".repeat(32)).unwrap()
+    }
+
+    fn video_path() -> String {
+        format!("/pods/{TK_OWNER}/media/zones/zone2/1800000000000-0a1b-clip.mp4")
+    }
+
+    fn judge(path: &str, query: &str, method: &str, key: Option<&TicketKey>) -> TicketJudgement {
+        judge_ticket(
+            path,
+            ticket::classify_query(Some(query)),
+            method,
+            key,
+            TK_NOW,
+        )
+    }
+
+    fn reason(j: TicketJudgement) -> (u16, &'static str) {
+        match j {
+            TicketJudgement::Refused { status, reason, .. } => (status, reason),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn active_document_types_are_sandboxed_whatever_their_spelling() {
-        for t in [
-            "text/html",
-            "Text/HTML; charset=utf-8",
-            "TEXT/HTML",
-            "application/xhtml+xml",
-            "image/svg+xml",
-            "text/xml",
-            "application/xml",
-            "application/rss+xml",
-        ] {
-            assert!(super::is_active_document_type(t), "{t}");
+    fn a_minted_ticket_is_valid_for_get_and_head() {
+        let exp = TK_NOW + 900;
+        let sig = ticket::sign(&tk_key(), &video_path(), exp);
+        let q = format!("exp={exp}&sig={sig}");
+        assert_eq!(
+            judge(&video_path(), &q, "GET", Some(&tk_key())),
+            TicketJudgement::Valid
+        );
+        assert_eq!(
+            judge(&video_path(), &q, "HEAD", Some(&tk_key())),
+            TicketJudgement::Valid
+        );
+    }
+
+    #[test]
+    fn a_valid_ticket_on_another_method_is_405() {
+        let exp = TK_NOW + 900;
+        let sig = ticket::sign(&tk_key(), &video_path(), exp);
+        let q = format!("exp={exp}&sig={sig}");
+        for m in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            assert_eq!(
+                reason(judge(&video_path(), &q, m, Some(&tk_key()))),
+                (405, "method_not_allowed"),
+                "{m}"
+            );
         }
-        for t in [
+    }
+
+    #[test]
+    fn ticket_refusals() {
+        let exp = TK_NOW + 900;
+        let sig = ticket::sign(&tk_key(), &video_path(), exp);
+        let good = format!("exp={exp}&sig={sig}");
+        // Extra or reordered parameters.
+        for q in [format!("{good}&x=1"), format!("sig={sig}&exp={exp}")] {
+            assert_eq!(
+                reason(judge(&video_path(), &q, "GET", Some(&tk_key()))),
+                (403, "ticket_invalid"),
+                "{q}"
+            );
+        }
+        // The same ticket on another object, an image, or outside zones.
+        let other = video_path().replace("clip", "clap");
+        assert_eq!(
+            reason(judge(&other, &good, "GET", Some(&tk_key()))),
+            (403, "ticket_invalid")
+        );
+        let image = video_path().replace(".mp4", ".png");
+        assert_eq!(
+            reason(judge(&image, &good, "GET", Some(&tk_key()))),
+            (403, "ticket_invalid")
+        );
+        let public = format!("/pods/{TK_OWNER}/media/public/1800000000000-0a1b-clip.mp4");
+        assert_eq!(
+            reason(judge(&public, &good, "GET", Some(&tk_key()))),
+            (403, "ticket_invalid")
+        );
+        // Expired.
+        let old = TK_NOW;
+        let old_sig = ticket::sign(&tk_key(), &video_path(), old);
+        assert_eq!(
+            reason(judge(
+                &video_path(),
+                &format!("exp={old}&sig={old_sig}"),
+                "GET",
+                Some(&tk_key())
+            )),
+            (403, "ticket_expired")
+        );
+        // No key configured: fail closed.
+        assert_eq!(
+            reason(judge(&video_path(), &good, "GET", None)),
+            (503, "ticket_key_missing")
+        );
+    }
+
+    #[test]
+    fn requests_without_ticket_parameters_are_not_judged() {
+        for q in ["", "ticket", "format=ascii"] {
+            assert_eq!(
+                judge_ticket(
+                    &video_path(),
+                    ticket::classify_query(if q.is_empty() { None } else { Some(q) }),
+                    "PUT",
+                    None,
+                    TK_NOW
+                ),
+                TicketJudgement::NotPresented
+            );
+        }
+        assert_eq!(
+            judge_ticket(&video_path(), TicketQuery::Absent, "GET", None, TK_NOW),
+            TicketJudgement::NotPresented
+        );
+    }
+
+    fn header<'a>(ops: &'a [HeaderOp], name: &str) -> Option<&'a str> {
+        ops.iter().rev().find_map(|op| match op {
+            HeaderOp::Set(n, v) if *n == name => Some(v.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn final_headers_of_a_ticketed_video_response() {
+        let ops = zone_header_plan(
+            Some("video/mp4"),
+            None,
+            true,
+            Some("1800000000000-0a1b-clip.mp4"),
+        );
+        assert_eq!(
+            header(&ops, "Cross-Origin-Resource-Policy"),
+            Some("cross-origin")
+        );
+        assert_eq!(header(&ops, "Cache-Control"), Some("private, no-store"));
+        assert_eq!(header(&ops, "X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(
+            header(&ops, "Content-Security-Policy"),
+            Some(serving::SCRIPT_BLOCK)
+        );
+        assert_eq!(
+            header(&ops, "Content-Disposition"),
+            None,
+            "video plays inline"
+        );
+        assert!(ops.contains(&HeaderOp::Delete("Access-Control-Allow-Origin")));
+    }
+
+    #[test]
+    fn a_nip98_read_keeps_same_site() {
+        let ops = zone_header_plan(
+            Some("video/mp4"),
+            Some("https://app.example"),
+            false,
+            Some("x.mp4"),
+        );
+        assert_eq!(
+            header(&ops, "Cross-Origin-Resource-Policy"),
+            Some("same-site")
+        );
+        assert_eq!(
+            header(&ops, "Access-Control-Allow-Origin"),
+            Some("https://app.example")
+        );
+        let ops = zone_header_plan(Some("image/png"), None, false, Some("x.png"));
+        assert_eq!(
+            header(&ops, "Cross-Origin-Resource-Policy"),
+            Some("same-site")
+        );
+    }
+
+    #[test]
+    fn epub_headers_match_the_contract() {
+        let name = "1700000000000-0a1b-book.epub";
+        let ops = zone_header_plan(
+            Some("application/epub+zip"),
+            Some("https://app.example"),
+            false,
+            Some(name),
+        );
+        assert_eq!(
+            header(&ops, "Content-Disposition"),
+            Some("attachment; filename=\"1700000000000-0a1b-book.epub\"")
+        );
+        assert_eq!(header(&ops, "X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(
+            header(&ops, "Content-Security-Policy"),
+            Some(serving::SCRIPT_BLOCK)
+        );
+        assert_eq!(
+            header(&ops, "Cross-Origin-Resource-Policy"),
+            Some("same-site")
+        );
+        assert_eq!(header(&ops, "Cache-Control"), Some("private, no-store"));
+        assert_eq!(header(&ops, "Vary"), Some("Origin, Authorization, Accept"));
+        assert_eq!(
+            header(&ops, "Access-Control-Allow-Origin"),
+            Some("https://app.example")
+        );
+    }
+
+    #[test]
+    fn finaliser_attachment_rule() {
+        let attach = |ct: &str| {
+            header(
+                &zone_header_plan(Some(ct), None, false, None),
+                "Content-Disposition",
+            )
+            .map(str::to_string)
+        };
+        assert_eq!(
+            attach("application/octet-stream").as_deref(),
+            Some("attachment")
+        );
+        assert_eq!(attach("text/html").as_deref(), Some("attachment"));
+        assert_eq!(attach("image/svg+xml").as_deref(), Some("attachment"));
+        for inline in [
             "image/png",
-            "image/jpeg",
-            "text/plain",
+            "image/avif",
+            "video/webm",
+            "video/quicktime",
+            "application/json; charset=utf-8",
             "application/ld+json",
-            "application/octet-stream",
-            "",
         ] {
-            assert!(!super::is_active_document_type(t), "{t}");
+            assert_eq!(attach(inline), None, "{inline}");
         }
+        // A bodiless response has no type and gets no disposition.
+        assert_eq!(
+            header(
+                &zone_header_plan(None, None, false, None),
+                "Content-Disposition"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2845,6 +3703,32 @@ mod tests {
                 "application/octet-stream".to_string()
             ),
             "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn an_upper_case_pod_route_names_the_lower_case_pod() {
+        let typed = "ABCDEF0123456789".repeat(4);
+        let path = format!("/pods/{typed}/profile/card.jsonld");
+        let (pk, rp) = parse_pod_route(&path).unwrap();
+        assert_eq!(canonical_pod_key(pk), "abcdef0123456789".repeat(4));
+        assert_eq!(rp, "/profile/card.jsonld");
+    }
+
+    #[test]
+    fn an_admin_typed_upper_case_key_is_provisioned_in_lower_case() {
+        let typed = "ABCDEF0123456789".repeat(4);
+        let canon = canonical_pod_key(&typed);
+        assert_eq!(canon, "abcdef0123456789".repeat(4));
+        assert_eq!(canonical_pod_key(&canon), canon);
+        // Every derived name uses the one spelling.
+        assert_eq!(
+            provision::webid_of(
+                "https://forum.example",
+                &canon,
+                solid_pod_rs::webid::Layout::JsonLd
+            ),
+            format!("https://forum.example/pods/{canon}/profile/card.jsonld#me")
         );
     }
 

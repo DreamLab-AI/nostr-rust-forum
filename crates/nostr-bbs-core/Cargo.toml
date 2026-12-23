@@ -1,6 +1,6 @@
 [package]
 name = "nostr-bbs-core"
-version = "1.0.0-beta.20"
+version = "1.0.0-beta.26"
 edition = "2021"
 description = "nostr-bbs community forum — core types"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,11 @@ documentation = "https://docs.rs/nostr-bbs-core"
 readme = "README.md"
 keywords = ["nostr", "bbs", "forum", "nip04", "nip44"]
 categories = ["cryptography", "web-programming"]
-rust-version = "1.85"
+rust-version = "1.89"
+# The fixtures directory is a symlink to the workspace's shared vectors. Its
+# provenance notes and checksum lists are for this repository, not the crate:
+# they name paths outside it, and no test reads them.
+exclude = ["tests/fixtures/*.md", "tests/fixtures/CHECKSUM*.txt"]
 
 [lib]
 crate-type = ["lib", "cdylib"]
@@ -44,6 +48,7 @@ thiserror = { workspace = true }
 aes = { workspace = true }
 cbc = { workspace = true }
 bech32 = { workspace = true }
+percent-encoding = { workspace = true }
 async-trait = { workspace = true }
 # Canonical did:nostr types + payments (upstream).
 solid-pod-rs = { workspace = true, optional = true }

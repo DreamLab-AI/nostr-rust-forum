@@ -23,7 +23,6 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use crate::base::base_href;
 use crate::stores::zone_access::first_accessible_zone_for;
 use crate::stores::zones::Zone;
 
@@ -85,30 +84,7 @@ fn is_ios_ua(ua: &str, platform: &str, max_touch_points: i32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// (c) Install flow — the MAIN interface is the installed app
-// ---------------------------------------------------------------------------
-
-/// Full-document navigate to the forum's own one-shot boot URL
-/// (`<base>/?pwa=1`, the manifest `start_url`). The forum page now carries its
-/// own manifest + service worker, so `beforeinstallprompt` fires here and the
-/// stashed prompt (see below) is the primary install path; this navigation is
-/// the fallback for browsers that never fired it (iOS: Share → Add to Home
-/// Screen from this page). The retro BBS keeps its nested-scope manifest at
-/// `<base>/bbs/` for users who prefer installing that interface instead.
-/// `zone_id` is the bound zone (already in the BootProfile) — logged for
-/// traceability.
-pub fn open_installed_app(zone_id: &str) {
-    let href = base_href("/?pwa=1");
-    web_sys::console::log_1(
-        &format!("[pwa_install] opening installed app for zone '{zone_id}' → {href}").into(),
-    );
-    if let Some(w) = web_sys::window() {
-        let _ = w.location().set_href(&href);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// (d) Defensive beforeinstallprompt capture
+// (c) Defensive beforeinstallprompt capture
 // ---------------------------------------------------------------------------
 
 thread_local! {
@@ -205,16 +181,20 @@ pub async fn trigger_prompt() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// (e) iOS instruction copy (owned here so the strings are testable + single-source)
+// (d) iOS instruction copy (owned here so the strings are testable + single-source)
 // ---------------------------------------------------------------------------
 
 /// The manual Add-to-Home-Screen steps shown on iOS (no `beforeinstallprompt`
-/// there). UK English.
-pub fn ios_instructions() -> [&'static str; 3] {
+/// there). Safari hides its toolbar while scrolling and, depending on layout,
+/// tucks Share behind the `···` menu, so the steps cover both before naming
+/// the menu item. The last step says plainly that installing means leaving
+/// Safari: nothing on the page can tell whether the icon was added. UK English.
+pub fn ios_instructions() -> [&'static str; 4] {
     [
-        "Tap the Share button in Safari's toolbar.",
-        "Choose \"Add to Home Screen\".",
-        "Tap \"Add\", then open the new icon from your home screen.",
+        "If Safari's toolbar is hidden, tap the bottom of the screen or scroll up a little to show it.",
+        "Tap the Share button (a square with an arrow pointing up). If you can't see it, tap \"···\" first.",
+        "Choose \"Add to Home Screen\", then tap \"Add\".",
+        "Leave Safari and open the new icon on your Home Screen.",
     ]
 }
 
@@ -230,7 +210,7 @@ pub fn ios_rebind_note() -> &'static str {
 /// The scan-again instruction shown after the iOS Add-to-Home-Screen steps
 /// in the post-sign-in onboarding. UK English.
 pub fn ios_scan_again_note() -> &'static str {
-    "Then open the new app and tap \"Scan your sheet\". Your iPhone keeps the \
+    "Inside the new app, tap \"Scan your sheet\". Your iPhone keeps the \
      app's sign-in separate from Safari, so you scan the same code once more \
      inside the app."
 }
@@ -541,9 +521,12 @@ mod tests {
 
     #[test]
     fn ios_copy_mentions_home_screen_and_rebind() {
-        assert!(ios_instructions()
-            .iter()
-            .any(|s| s.contains("Add to Home Screen")));
+        let steps = ios_instructions();
+        assert!(steps.iter().any(|s| s.contains("Add to Home Screen")));
+        // The toolbar is often collapsed when the steps are read.
+        assert!(steps[0].contains("toolbar is hidden"));
+        // Installing ends outside Safari, at the Home Screen icon.
+        assert!(steps.last().unwrap().contains("Leave Safari"));
         let note = ios_rebind_note();
         assert!(note.contains("passkey") && note.contains("recovery key"));
         assert!(note.contains("Scan your sheet"));

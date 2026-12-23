@@ -125,11 +125,6 @@ const POD_API: &str = match option_env!("VITE_POD_API_URL") {
     None => "https://pod.example.com",
 };
 
-const NATIVE_POD_URL: &str = match option_env!("NATIVE_POD_URL") {
-    Some(u) => u,
-    None => "",
-};
-
 // ── Data types ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -356,11 +351,20 @@ struct QuickLink {
 }
 
 const QUICK_LINKS: &[QuickLink] = &[
+    // A pod keeps its WebID card in one place, by the layout recorded when it
+    // was created: `profile/card` (every pod made before the JSON-LD card) or
+    // `profile/card.jsonld` (newer pods). The other link is simply empty.
     QuickLink {
         label: "Profile",
         path: "/profile/card",
         icon: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
         description: "WebID document",
+    },
+    QuickLink {
+        label: "Profile (JSON-LD)",
+        path: "/profile/card.jsonld",
+        icon: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
+        description: "WebID document (JSON-LD)",
     },
     QuickLink {
         label: "Inbox",
@@ -484,7 +488,7 @@ fn MediaViewer(object_url: String, kind: MediaKind, mime: String, path: String) 
 // ── Main page component ─────────────────────────────────────────────────────
 
 /// Result of probing the pod for a `.git/HEAD` file. The CF Workers tier
-/// returns 404 (no git-init); native/agentbox tiers serve the HEAD ref.
+/// returns 404 (no git-init) or 501; a git-enabled pod serves the HEAD ref.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GitProbeState {
     Idle,
@@ -504,7 +508,6 @@ pub fn PodBrowserPage() -> impl IntoView {
     let resource_content = RwSignal::new(None::<ResourceView>);
     let viewing_resource = RwSignal::new(false);
     let git_probe = RwSignal::new(GitProbeState::Idle);
-    let native_probe = RwSignal::new(GitProbeState::Idle);
     let toasts = crate::components::toast::use_toasts();
 
     let pod_base_url = Memo::new(move |_| {
@@ -594,8 +597,7 @@ pub fn PodBrowserPage() -> impl IntoView {
                         git_probe.set(GitProbeState::Available { branch });
                     }
                 }
-                // 404: no git-init ran at provisioning (native tier, feature
-                //      flag off). 501: CF Workers tier (ADR-089 limitation).
+                // 404: no git-init ran at provisioning (feature flag off). 501: CF Workers tier (ADR-089 limitation).
                 Err(e) if e.contains("404") || e.contains("501") => {
                     git_probe.set(GitProbeState::Unavailable)
                 }
@@ -615,52 +617,6 @@ pub fn PodBrowserPage() -> impl IntoView {
         } else {
             false
         }
-    });
-
-    // Native pod base URL derived from pubkey + NATIVE_POD_URL constant.
-    let native_pod_base_url = Memo::new(move |_| {
-        if NATIVE_POD_URL.is_empty() {
-            return None;
-        }
-        pubkey
-            .get()
-            .map(|pk| format!("{}/{}", NATIVE_POD_URL.trim_end_matches('/'), pk))
-    });
-
-    // Auto-probe native pod once the URL and signer are ready.
-    Effect::new(move |ran: Option<bool>| {
-        if ran == Some(true) || NATIVE_POD_URL.is_empty() {
-            return true;
-        }
-        let Some(base) = native_pod_base_url.get() else {
-            return false;
-        };
-        let Some(signer) = auth.get_signer() else {
-            return false;
-        };
-        native_probe.set(GitProbeState::Probing);
-        let head_url = format!("{}/HEAD", base.trim_end_matches('/'));
-        wasm_bindgen_futures::spawn_local(async move {
-            match pod_fetch(&head_url, &*signer).await {
-                Ok(body) => {
-                    let branch = body
-                        .trim()
-                        .strip_prefix("ref: refs/heads/")
-                        .unwrap_or(body.trim())
-                        .to_string();
-                    if branch.is_empty() {
-                        native_probe.set(GitProbeState::Unavailable);
-                    } else {
-                        native_probe.set(GitProbeState::Available { branch });
-                    }
-                }
-                Err(e) if e.contains("404") || e.contains("501") => {
-                    native_probe.set(GitProbeState::Unavailable)
-                }
-                Err(e) => native_probe.set(GitProbeState::Error(e)),
-            }
-        });
-        true
     });
 
     let on_probe_git = move |_| run_git_probe();
@@ -994,74 +950,9 @@ pub fn PodBrowserPage() -> impl IntoView {
                 },
             }}
 
-            // Native pod section — only rendered when NATIVE_POD_URL is configured.
-            {move || {
-                if NATIVE_POD_URL.is_empty() { return view! {<div></div>}.into_any(); }
-                match native_probe.get() {
-                    GitProbeState::Idle | GitProbeState::Probing => view! {
-                        <div class="mb-4 flex items-center gap-2 text-sm text-gray-500 py-2">
-                            <div class="animate-spin rounded-full h-4 w-4 border-b-2 border-green-400/50"></div>
-                            "Connecting to native pod\u{2026}"
-                        </div>
-                    }.into_any(),
-                    GitProbeState::Available { branch } => {
-                        let branch_for_header = branch.clone();
-                        let branch_sig = Signal::derive({ let b = branch.clone(); move || b.clone() });
-                        view! {
-                            <section class="mb-4 bg-gradient-to-br from-green-500/10 to-emerald-500/5 border border-green-400/20 rounded-lg p-4">
-                                <div class="flex items-center gap-2 mb-2">
-                                    <span class="text-green-400 text-lg">"\u{2387}"</span>
-                                    <h2 class="text-base font-semibold text-white">
-                                        {format!("Native pod \u{00b7} branch: {branch_for_header}")}
-                                    </h2>
-                                    <span class="ml-auto text-xs bg-green-500/20 text-green-300 px-2 py-0.5 rounded-full">"Git enabled"</span>
-                                </div>
-                                <p class="text-xs text-gray-400 mb-3">
-                                    "Full git version control \u{00b7} hosted on the agentbox native server"
-                                </p>
-                            </section>
-                            <crate::components::git_panel::GitPanel
-                                pod_base_url=native_pod_base_url
-                                branch=branch_sig
-                            />
-                            <crate::components::git_panel::AppManifestPanel
-                                pod_base_url=native_pod_base_url
-                            />
-                        }.into_any()
-                    },
-                    // Reachable native server with no git pod for this user yet
-                    // (404/501). The git-backed mesh tier simply isn't available
-                    // on this deployment — say so plainly rather than implying an
-                    // in-progress setup that will never complete.
-                    GitProbeState::Unavailable => view! {
-                        <div class="mb-4 text-xs text-gray-500 bg-gray-800/20 border border-gray-700/20 rounded px-3 py-2">
-                            "A git-backed pod (mesh tier) isn\u{2019}t available on this deployment yet. "
-                            "Your files live on the standard pod above."
-                        </div>
-                    }.into_any(),
-                    // Transport/DNS failure reaching the configured native host
-                    // (e.g. the mesh pod server isn\u{2019}t wired up). Surface the
-                    // real error instead of a misleading \u{201c}being set up\u{201d} message.
-                    GitProbeState::Error(e) => {
-                        web_sys::console::warn_1(
-                            &format!("[PodBrowser] Native pod probe failed: {e}").into(),
-                        );
-                        let detail = e.clone();
-                        view! {
-                            <div class="mb-4 flex flex-col gap-1 text-xs text-gray-500 bg-gray-800/20 border border-gray-700/20 rounded px-3 py-2">
-                                <span>
-                                    "The git-backed mesh pod server isn\u{2019}t reachable right now. "
-                                    "Your files live on the standard pod above."
-                                </span>
-                                <details class="text-gray-600">
-                                    <summary class="cursor-pointer select-none hover:text-gray-400">"Details"</summary>
-                                    <span class="block mt-1 font-mono">{detail}</span>
-                                </details>
-                            </div>
-                        }.into_any()
-                    },
-                }
-            }}
+            // Private storage on a Stratum node (ADR-2045): renders nothing
+            // unless window.__ENV__ names a node.
+            <crate::components::private_storage::PrivateStorageCard />
 
             // Quick-access cards
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
@@ -1283,6 +1174,7 @@ mod tests {
     fn non_media_extensions_stay_text() {
         for p in [
             "/profile/card",
+            "/profile/card.jsonld",
             "settings/publicTypeIndex.jsonld",
             "notes.txt",
             "data.ttl",

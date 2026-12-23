@@ -303,7 +303,10 @@ Plaintext and embeddings exist only in the job's memory, while it runs.
    list for `NBSS_PUBLISHERS`.
 6. **Choose the machine.** It needs about 1 GB of RAM, outbound access to the
    relay and pod, and the bge-small FP32 checkpoint plus the Q8 GGUF the index
-   pins (the job refuses an update with a different model).
+   pins (the job refuses an update with a different model). The FP32 file must
+   be the publisher's `pytorch_model.bin` (`BAAI/bge-small-en-v1.5`, revision
+   `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`): the builder checks its SHA-256
+   and refuses any other, before it parses it.
 
    **What that machine can then read:** with the indexer key and its grants,
    everything any zone2 member can read. That means every post in the zone, in
@@ -325,7 +328,7 @@ Plaintext and embeddings exist only in the job's memory, while it runs.
    takedown can then remove it from the index. A full build from the relay
    seeds the book too.
 9. **Check the first run.** The first update has no high-water mark, so it reads
-   the whole zone (241,929 envelopes, paged). It finds them all indexed and
+   the whole zone (the relay's sealed envelopes, paged). It finds them all indexed and
    publishes nothing unless something is new. Later runs read about 8 days.
 10. **Retire the archivist (later).** Run `compact --all` once, then remove the
    archivist from `SEARCH_PUBLISHERS`.
@@ -360,9 +363,26 @@ never archive text.
 - Sealing takes under 0.1 s.
 - A nightly update uploads one pair per epoch: about 0.47 KB per row sealed.
 - A browser with the base cached downloads only that pair.
-- Reading the relay is the other cost. Paging is 1,000 events per REQ at
-  about 16 frames per second, so the first full read of 241,929 envelopes is
-  roughly 4 minutes.
+- Reading the relay is the other cost. Paging is 1,000 events per REQ, so
+  the first full read of the relay's sealed envelopes takes longest.
+
+## Planned with the next index rebuild
+
+Move `candle-core` and `candle-nn` from 0.9 to 0.11.1 or later (recorded
+2026-12-22, not done). It brings `zip` 9.1.3 or later and so clears the five
+Dependabot alerts on `zip` 7.4.0. It may also change the vectors the model
+gives, and vectors from two versions must not share an index. So, in one change:
+
+0. For this and any other index build, use a release that checks the model file
+   against its pinned SHA-256: 1.0.0-beta.26 or later.
+1. Embed a fixed set of texts with the old version and keep the vectors.
+2. Bump, embed the same texts, and compare. Write the difference down.
+3. Make the Q8 file again (`model-q8`), build the whole index again from the
+   relay, and publish both, so the clients load the new pair together.
+4. Drop the `zip` entries from `deny.toml`, `scripts/security-audit.sh` and
+   `docs/security/advisory-exceptions.md`.
+
+Until then the archive parser sees only the pinned checkpoint file.
 
 ## Not tested against real infrastructure
 

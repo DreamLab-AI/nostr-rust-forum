@@ -213,6 +213,7 @@ pub fn ChannelPage() -> impl IntoView {
 
     // Read-position store for mark-as-read
     let read_store = use_read_positions();
+    let reads = crate::stores::read_state::use_read_state();
 
     // State
     let messages = RwSignal::new(Vec::<MessageData>::new());
@@ -841,6 +842,17 @@ pub fn ChannelPage() -> impl IntoView {
             if let Some((id, created_at)) = last {
                 let cid = channel_id();
                 read_store.mark_read(&cid, &id, created_at);
+                messages.with(|rows| {
+                    reads.record(
+                        rows.iter()
+                            .filter(|e| {
+                                !e.is_hidden
+                                    && e.content != crate::zone_crypto::PLACEHOLDER_MISSING_KEY
+                                    && e.content != crate::zone_crypto::PLACEHOLDER_UNDECRYPTABLE
+                            })
+                            .map(|e| (e.id.clone(), e.created_at)),
+                    )
+                });
             }
         }
     });
@@ -929,7 +941,19 @@ pub fn ChannelPage() -> impl IntoView {
             };
             match auth.sign_event_async(unsigned).await {
                 Ok(signed) => {
-                    relay.publish(&signed);
+                    let post = signed.clone();
+                    let on_ok = Rc::new(move |accepted: bool, message: String| {
+                        if !accepted {
+                            let why = zone_writer
+                                .refused(&post, &message)
+                                .unwrap_or_else(|| format!("Message rejected: {message}"));
+                            let _ = error_msg.try_set(Some(why));
+                            let _ = restore_failed.try_set(Some(content_for_index.clone()));
+                        }
+                    });
+                    if let Err(e) = relay.publish_with_ack(&signed, Some(on_ok)) {
+                        error_msg.set(Some(format!("Send failed: {e}")));
+                    }
 
                     // No indexing from the client (sealed-search design):
                     // encrypted zones are indexed offline into sealed per-zone
@@ -1294,6 +1318,7 @@ pub fn ChannelPage() -> impl IntoView {
                             on_send_with_mentions=send_callback
                             enable_image_upload=true
                             media_target=channel_media_target
+                            destination=Signal::derive(channel_id)
                             channel_id=channel_id()
                             restore_failed=restore_failed
                         />

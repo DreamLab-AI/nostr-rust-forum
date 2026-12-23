@@ -88,6 +88,16 @@ governance API (`/api/governance/agents/register`) and the relay worker, which o
 the `whitelist` cohort table and the `agent_registry` table in the
 `nostr-bbs-relay` D1.
 
+### An agent that posts need not hold its key — ADR-2053 (proposed, not running)
+
+`crates/nostr-bbs-agent-signer` is a NIP-46 remote signer for one agent key. The key
+is a NIP-49 file that only the signer's user can read; the agents that draft posts
+hold their own revocable client keys. The signer signs what its policy names (by
+default kind-42 replies in named sections, each approved by the owner), never a
+kind-31403 decision, and offers no decryption and no key export. To the relay such a
+post is an ordinary event by the agent: it needs the same whitelist row and cohort as
+before. Operator steps: [`runbooks/agent-signer.md`](runbooks/agent-signer.md).
+
 ### DM delivery & gift-wrap admission
 
 DMs use NIP-17/NIP-59 gift-wrap. On the **send** side, multi-device delivery
@@ -171,17 +181,17 @@ notification previews are scoped the same way. The decision is recorded in ADR-2
   not (`auth.rs:182-188`, `whitelist.rs:139-141`). A static-only admin's deletion of a sealed
   original is therefore not honoured by clients. Recorded as `known-findings.md` KF-27.
 - **BBS client key custody consolidated (ADR-2036).** The retro client's
-  separate `BbsSigner` (ADR-2008) has been deleted; both `nostr-bbs-forum-client`
+  separate `BbsSigner` ([ADR-2008](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md), archived) has been deleted; both `nostr-bbs-forum-client`
   and `nostr-bbs-bbs-client` now share `nostr_bbs_client_core::auth::AuthStore`
   (`crates/nostr-bbs-client-core/src/auth/mod.rs`), consolidating key handling
   into a single browser-client implementation.
 
 ## Invariants (must not silently change)
 
-1. **`derive_subkey` is a byte-for-byte cross-stack contract** with agentbox's JS
-   mirror derivation — the JS-parity known-answer vector (`keys.rs:478-486`) must
-   keep passing; changing the HKDF construction silently forks every derived
-   identity across both stacks.
+1. **`derive_subkey` is a byte-for-byte contract**: the known-answer vector that the Rust
+   suite and an independent Node implementation (`scripts/identity-vector-parity.mjs`) both check must
+   keep passing; changing the HMAC construction silently forks every derived
+   identity.
 2. **`derive_from_prf` and `derive_subkey` are distinct** and must never be
    substituted for one another — different inputs, different security properties.
 3. **`DEVICE_KEYS_ENABLED` enables only on exact `"true"`** and is checked
@@ -245,8 +255,8 @@ relay key whose pubkey is the home identity of every space it homes. The propose
 - **Coherence (decision 10).** For a zone-backed group the home signs 39002 only while the
   projection is coherent with the cohort authority (`["proj", <cohort-rev>]`); on lag or failure
   it stops signing, so a removed cohort member cannot be kept fresh.
-- **One key per role.** The group-signing key is not the VisionClaw node federation key, which
-  agentbox holds (round-2 C5), and VisionClaw holds no group-signing key.
+- **One key per role.** The group-signing key is not the VisionClaw node federation key, whose
+  holder since the agent runtime was retired is not recorded here, and VisionClaw holds no group-signing key.
 - **Bridge read grant (ADR-2030 decision 5).** VisionClaw's bridge key reads private groups under
   a forum-issued grant that is separate from membership: it confers no write, never appears in
   39002, and is revoked by the forum.
@@ -256,3 +266,14 @@ Group admission has two layers: for a zone-backed group it is derived from zone 
 home signs the authoritative 39002 either way. Neither adds a new trust level; gift-wrap
 admission (invariant 4) is unchanged. No invariant is added until the ADRs are accepted and
 implemented.
+
+## Zone key rotation is owed on removal — ADR-2040 (implemented, switched off)
+
+Until [ADR-2040](adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md) is enabled (`ZONE_ROTATION_ENABLED`, absent means off), zone rotation stays manual and a removed member's keys stay current until an admin rotates. Enabled, the key lifecycle for a zone changes in four ways:
+
+- **A removal owes a rotation.** Losing read access to an encrypted zone records a debt on the relay; the relay holds no key and learns only the epoch number and the new epoch public key.
+- **The relay is the authority on epoch numbers.** An admin claims a number over NIP-98; numbers are never reissued, so two admin devices cannot mint different keys for one epoch. Resuming an unfinished rotation needs the device that holds that epoch's secret.
+- **Removed pubkeys are excluded by name** from every grant for the zone while the debt is open, whatever the relay roster says. This extends the rule that the roster never widens key holders.
+- **A demoted admin's claim is cancelled,** and the zones they read only as an admin owe a rotation.
+
+Unchanged: no forward secrecy within an epoch; earlier epochs stay readable by whoever holds them; newcomers still receive earlier epochs by default; zone keys at rest are as described under "Zone keys at rest on a device". No invariant is added while the feature is off.

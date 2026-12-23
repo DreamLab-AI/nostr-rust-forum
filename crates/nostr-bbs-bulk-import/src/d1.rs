@@ -319,11 +319,9 @@ impl Ledger {
 }
 
 fn d_tag(ev: &NostrEvent) -> String {
-    ev.tags
-        .iter()
-        .find(|t| t.first().map(String::as_str) == Some("d"))
-        .and_then(|t| t.get(1).cloned())
+    nostr_bbs_core::governance::extract_d_tag(&ev.tags)
         .unwrap_or_default()
+        .to_string()
 }
 
 /// Insert one event with the relay's rows. Returns whether the event row

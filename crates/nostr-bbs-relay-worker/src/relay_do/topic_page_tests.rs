@@ -363,7 +363,7 @@ fn oracle(channel: &str, keys: &[String], all: &[NostrEvent]) -> Vec<String> {
         .iter()
         .filter(counts)
         .filter(|e| {
-            nostr_bbs_core::sealed::parse_sealed(&e.tags)
+            nostr_bbs_sealed_original::parse_sealed(&e.tags)
                 .is_none_or(|s| !counted.contains(s.inner_id.as_str()))
         })
         .collect();
@@ -2562,7 +2562,7 @@ fn the_memo_keeps_to_its_row_budget_by_dropping_the_least_recently_read() {
 fn after_the_save() -> String {
     let src = include_str!("nip_handlers.rs");
     let start = src
-        .find("let stored = self.save_event(&event, treatment).await;")
+        .find("None => self.save_event(&event, treatment).await,")
         .expect("handle_event saves the event");
     let end = src[start..]
         .find("fn validate_event")
@@ -2831,4 +2831,85 @@ fn emit_local_d1_check() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn merged_pages_keep_originals_sort_replies_and_preserve_focus() {
+    let c = db();
+    let ids = plain_topic(&c, 26);
+    store(
+        &c,
+        &[
+            root(&hex(2), C, 800),
+            reply(&hex(3), C, &hex(2), 1004),
+            edit(&hex(4), C, &hex(2), &hex(3), 1040),
+        ],
+    );
+    let make = |selector| {
+        combined(
+            vec![index(&c, C, &hex(1)), index(&c, C, &hex(2))],
+            &Request {
+                channel: C.into(),
+                root: hex(1),
+                selector,
+            },
+            false,
+        )
+        .unwrap()
+    };
+    let first = make(Selector::Page(1));
+    assert_eq!(first["total"], 28);
+    assert_eq!(page_ids(&first)[..2], [hex(1), hex(2)]);
+    assert_eq!(first["merged"][1][1], 1004);
+    assert_eq!(first["edits"][0][0], hex(4));
+    let last = make(Selector::Focus(Id::parse(&ids[25])));
+    assert_eq!(last["page"], 2);
+    assert_eq!(last["merged"][1][1], serde_json::Value::Null);
+    assert_eq!(page_ids(&last), ids[23..]);
+    assert_eq!(
+        page_ids(&index(&c, C, &hex(1)).answer(&hex(1), &Selector::Page(1))),
+        ids[..25]
+    );
+}
+
+#[test]
+fn chronological_groups_keep_order_across_primaries_pages_and_edits() {
+    let c = db();
+    let ids = plain_topic(&c, 26);
+    store(
+        &c,
+        &[
+            root(&hex(2), C, 1024),
+            reply(&hex(3), C, &hex(2), 1026),
+            edit_by(&hex(4), C, &hex(2), &hex(2), &hex(7), 1040),
+        ],
+    );
+    let make = |a, b, selector| {
+        combined(
+            vec![index(&c, C, &hex(a)), index(&c, C, &hex(b))],
+            &Request {
+                channel: C.into(),
+                root: hex(a),
+                selector,
+            },
+            true,
+        )
+        .unwrap()
+    };
+    let first = make(2, 1, Selector::Page(1));
+    assert_eq!(first["total"], 28);
+    assert_eq!(first["merged"][0][1], 1024);
+    assert_eq!(first["merged"][1][1], 1023);
+    assert_eq!(first["posts"], make(1, 2, Selector::Page(1))["posts"]);
+    assert_eq!(page_ids(&first)[..24], ids[..24]);
+    assert_eq!(page_ids(&first)[24], hex(2));
+    let last = make(2, 1, Selector::After(1024));
+    assert_eq!(last["page"], 2);
+    assert_eq!(last["edits"][0][0], hex(4));
+    assert_eq!(page_ids(&last), [ids[24].clone(), ids[25].clone(), hex(3)]);
+    assert_eq!(last["posts"], make(1, 2, Selector::Page(2))["posts"]);
+    assert_eq!(
+        make(2, 1, Selector::Focus(Id::parse(&hex(4))))["focus"],
+        hex(2)
+    );
 }

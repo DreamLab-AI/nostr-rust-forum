@@ -8,14 +8,16 @@
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
-use nostr_bbs_client_core::dm::use_dm_store;
+use nostr_bbs_client_core::dm::{opening::use_held_count, use_dm_store};
 use nostr_bbs_client_core::name_cache::use_display_name_tracked;
 use nostr_bbs_client_core::relay::{ConnectionState, RelayConnection};
 use nostr_bbs_client_core::stores::channels::use_channel_store;
 use nostr_bbs_client_core::stores::notifications::use_notification_store;
 use nostr_bbs_client_core::stores::panel_registry::use_panel_registry;
 use nostr_bbs_client_core::stores::zone_access::use_zone_access;
-use nostr_bbs_client_core::stores::zones::{load_zones, zone_slug, ZoneVisibility};
+use nostr_bbs_client_core::stores::zones::{
+    load_zones, zone_id_for_section, zone_slug, ZoneVisibility,
+};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 
 use crate::components::{launch_sentry, BbsToastBar};
@@ -258,6 +260,7 @@ fn Sidebar() -> impl IntoView {
     let auth = use_auth();
     let channels = use_channel_store();
     let zone_access = use_zone_access();
+    let mesh_access = crate::app::use_mesh_access();
     let dm = use_dm_store();
     let panels = use_panel_registry();
     let notifs = use_notification_store();
@@ -267,7 +270,9 @@ fn Sidebar() -> impl IntoView {
         router.go(r);
     };
 
-    let dm_unread = dm.total_unread();
+    let (unread, held) = (dm.total_unread(), use_held_count());
+    // With an extension, messages count before they are opened.
+    let dm_unread = Memo::new(move |_| unread.get() + held.get());
 
     let pending_gov = Memo::new(move |_| {
         let st = panels.state.get();
@@ -299,6 +304,7 @@ fn Sidebar() -> impl IntoView {
                 </div>
                 {move || {
                     let zones = load_zones();
+                    let zones_for_boards = zones.clone();
                     let pinned = router.pinned_zone.get();
                     let pwa = router.pwa_mode.get();
                     let is_admin = zone_access.is_admin.get();
@@ -333,7 +339,7 @@ fn Sidebar() -> impl IntoView {
                             let zone_active = matches!(&cur, Route::Zone { slug } if slug == &zslug || slug == &zid);
                             let zone_boards: Vec<_> = all_channels
                                 .iter()
-                                .filter(|c| c.section == zid || c.section.starts_with(&format!("{zid}-")))
+                                .filter(|c| zone_id_for_section(&c.section, &zones_for_boards).as_deref() == Some(zid.as_str()))
                                 .cloned()
                                 .collect();
                             let zid_nav = zslug.clone();
@@ -549,6 +555,17 @@ fn Sidebar() -> impl IntoView {
                     <span class="tui-side-glyph">"▤"</span>
                     <span class="tui-side-label">"Solid Pod & Git"</span>
                 </button>
+                <Show when=move || mesh_access.get().granted()>
+                    <button
+                        type="button"
+                        class="tui-side-item"
+                        class:active=move || router.route.get() == Route::Stratum
+                        on:click=move |_| nav(Route::Stratum)
+                    >
+                        <span class="tui-side-glyph">">_"</span>
+                        <span class="tui-side-label">"Stratum Mesh"</span>
+                    </button>
+                </Show>
                 <button
                     type="button"
                     class="tui-side-item"
@@ -581,6 +598,7 @@ fn Sidebar() -> impl IntoView {
 /// `/` command bar (power-user accelerator).
 #[component]
 fn CommandBar() -> impl IntoView {
+    let mesh_access = crate::app::use_mesh_access();
     let prefs = use_bbs_prefs();
     let router = use_router();
     // Looked up here: `/forum` runs in a handler, which has no reactive owner.
@@ -604,6 +622,9 @@ fn CommandBar() -> impl IntoView {
         text.set(String::new());
         prefs.cmd_open.set(false);
         match parse_slash_command(&raw) {
+            CommandAction::Navigate(Route::Stratum) if !mesh_access.get_untracked().granted() => {
+                toasts.show("Stratum access required".to_owned(), ToastVariant::Warning);
+            }
             CommandAction::Navigate(r) => router.go(r),
             CommandAction::Search(q) => search.open_with(q),
             CommandAction::CycleTheme => prefs.cycle_theme(),
@@ -731,7 +752,9 @@ fn MobileBottomNav() -> impl IntoView {
     let dm = use_dm_store();
     let panels = use_panel_registry();
 
-    let dm_unread = dm.total_unread();
+    let (unread, held) = (dm.total_unread(), use_held_count());
+    // With an extension, messages count before they are opened.
+    let dm_unread = Memo::new(move |_| unread.get() + held.get());
     let gov_pending = Memo::new(move |_| {
         let st = panels.state.get();
         st.actions

@@ -18,6 +18,9 @@ use crate::components::agent_badge::AgentBadge;
 use crate::components::copy_key::{CopyKey, KeyName};
 use crate::relay::RelayConnection;
 use crate::stores::case_projection::use_case_projection_store;
+use crate::stores::kanban_cases::{
+    decision_tags, is_kanban_case, may_sign, KanbanCases, KANBAN_CASE_TITLE,
+};
 use crate::stores::panel_registry::{use_panel_registry, ActionEntry, DecisionView, PanelEntry};
 use crate::stores::receipts::use_receipt_store;
 use crate::stores::signer_admin::SignerAdminCache;
@@ -26,6 +29,7 @@ use crate::utils::governance_view::{
     self, CardSection, CaseBoundary, DecisionControls, PanelAck, ACK_ALERTS_ACTION,
     MIN_RATIONALE_LEN,
 };
+use crate::utils::untrusted_text::{case_body, updates_notice};
 use nostr_bbs_core::governance::broker::DecisionOutcome;
 use wasm_bindgen_futures::spawn_local;
 
@@ -68,6 +72,11 @@ use wasm_bindgen_futures::spawn_local;
 pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoView {
     let registry = use_panel_registry();
     let state = registry.state;
+
+    // The cards behind kanban requests, for this page's life.
+    let relay = StoredValue::new_local(expect_context::<RelayConnection>());
+    let kanban = relay.with_value(KanbanCases::for_page);
+    provide_context(kanban);
 
     // An admin who lands on the read-only member route gets a link across to the
     // write surface. Rendering a navigation link is not a write handler, so the
@@ -135,7 +144,7 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
                     &a.agent_pubkey,
                 );
                 let panel = resolved.map(|p| p.context());
-                // ADR-2013: an ontology case is decided by Promote / Demote on
+                // ADR-2013: an ontology case is decided by Promote or Demote on
                 // the subject IRI, which the signed 31403 must name.
                 let controls = governance_view::decision_controls(
                     &a.tags,
@@ -228,6 +237,17 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
         v
     });
 
+    // The cards of the archive are asked for once it is open, not before.
+    let archive_open = RwSignal::new(false);
+    Effect::new(move |_| {
+        let mut listed = pending.get();
+        if archive_open.get() {
+            listed.extend(archived.get());
+        }
+        let listed: Vec<ActionEntry> = listed.into_iter().map(|c| c.item).collect();
+        let _ = relay.try_with_value(|r| kanban.want(r, &listed));
+    });
+
     let panel_count = Memo::new(move |_| state.read().panels.len());
     // Count only the open requests this surface renders, so the stat and the
     // empty-state gate agree with the member suppression and the archive split.
@@ -285,6 +305,8 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
                 </div>
             </div>
 
+            {updates_notice(kanban)}
+
             <Show
                 when=move || action_count.get() != 0
                 fallback=move || if member_view {
@@ -334,7 +356,12 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
             // where work waits. The same decidability split as the inbox, so an
             // admin can still supersede a decision from here.
             <Show when=move || archived_count.get() != 0>
-                <details class="governance-archive mb-8 bg-gray-800/40 rounded-lg">
+                <details
+                    class="governance-archive mb-8 bg-gray-800/40 rounded-lg"
+                    on:toggle=move |ev| {
+                        archive_open.set(event_target::<web_sys::Element>(&ev).has_attribute("open"))
+                    }
+                >
                     <summary class="cursor-pointer select-none px-4 py-3 text-gray-300 font-semibold">
                         {move || format!("Archive — {} decided", archived_count.get())}
                     </summary>
@@ -455,14 +482,7 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let panel_d_tag = panel.d_tag.clone();
     let panel_event_id = panel.event_id.clone();
-    // The `a` tag binds a panel-level decision to THIS author's panel even
-    // after the definition is republished under a new event id.
-    let panel_a_tag = format!(
-        "{}:{}:{}",
-        nostr_bbs_core::governance::KIND_PANEL_DEFINITION,
-        panel.agent_pubkey,
-        panel.d_tag
-    );
+    let panel_agent = panel.agent_pubkey.clone();
     // F6: supersession history for this panel's case (DDD §7a.3).
     let history_d_tag = panel.d_tag.clone();
 
@@ -498,7 +518,7 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
                         let action_id = action_id.clone();
                         let d_tag = panel_d_tag.clone();
                         let event_id = panel_event_id.clone();
-                        let a_tag = panel_a_tag.clone();
+                        let agent = panel_agent.clone();
                         let relay = relay.clone();
                         move |_: web_sys::MouseEvent| {
                             if loading.get_untracked() || sent.get_untracked() {
@@ -510,22 +530,17 @@ fn PanelCard(panel: PanelEntry) -> impl IntoView {
                             };
                             loading.set(true);
                             rejected.set(false);
-                            let content = nostr_bbs_core::governance::canonical_json_string(&serde_json::json!({
-                                "action": action_id,
-                                "reasoning": format!("Human selected '{action_id}' on this panel via the governance UI"),
-                            }));
                             let now = (js_sys::Date::now() / 1000.0) as u64;
-                            let unsigned = nostr_bbs_core::UnsignedEvent {
-                                pubkey,
-                                created_at: now,
-                                kind: nostr_bbs_core::governance::KIND_ACTION_RESPONSE,
-                                tags: vec![
-                                    vec!["d".to_string(), d_tag.clone()],
-                                    vec!["e".to_string(), event_id.clone()],
-                                    vec!["a".to_string(), a_tag.clone()],
-                                ],
-                                content,
-                            };
+                            let unsigned = governance_view::panel_action_response(
+                                &governance_view::PanelTarget {
+                                    agent_pubkey: &agent,
+                                    d_tag: &d_tag,
+                                    event_id: &event_id,
+                                },
+                                &action_id,
+                                &pubkey,
+                                now,
+                            );
                             // Async sign so NIP-07 / extension users can respond.
                             let relay = relay.clone();
                             spawn_local(async move {
@@ -601,14 +616,18 @@ pub struct ActionCardData {
     /// The panel-level `acknowledge-alerts` that dismissed this alert, when no
     /// decision on the case itself has. Never set alongside `decided`.
     pub acknowledged: Option<PanelAck>,
-    /// Approve / Reject, or Promote / Demote on an ontology case's subject.
+    /// Approve / Reject, or Promote or Demote on an ontology case's subject.
     pub controls: DecisionControls,
 }
 
 /// Human-readable title for a request: its `title` tag, else a `title` or
 /// `page` field (an ontology proposal names its page, and its `d` is a digest),
-/// else its `d`-tag.
+/// else its `d`-tag. A kanban request gets a fixed one: its words are shown as
+/// the requester's, apart.
 fn card_title(item: &ActionEntry) -> String {
+    if is_kanban_case(item) {
+        return KANBAN_CASE_TITLE.to_string();
+    }
     nostr_bbs_core::governance::extract_tag(&item.tags, "title")
         .map(str::to_string)
         .or_else(|| {
@@ -618,6 +637,69 @@ fn card_title(item: &ActionEntry) -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| item.d_tag.clone())
+}
+
+/// The first row of a card, its title between what the page puts before and after
+/// it, then the body of a kanban request.
+fn card_header(
+    item: &ActionEntry,
+    before: impl IntoView,
+    after: impl IntoView,
+    kanban: Option<impl IntoView>,
+) -> impl IntoView {
+    view! {
+        <div class="flex flex-wrap items-center gap-2 mb-1">
+            {before}
+            <span class="text-white font-medium">{card_title(item)}</span>
+            {after}
+        </div>
+        {kanban}
+    }
+}
+
+/// The agent's own prose, verbatim. Absent where it wrote none, and for a kanban
+/// request, whose body holds it.
+fn agent_words(item: &ActionEntry) -> Option<impl IntoView> {
+    let words = item.reasoning.clone();
+    words
+        .filter(|r| !is_kanban_case(item) && !r.trim().is_empty())
+        .map(|words| {
+            view! { <p class="text-gray-400 text-sm whitespace-pre-wrap mb-2">{words}</p> }
+        })
+}
+
+/// FR2.1: the proposed change itself, pretty-printed, in full, never truncated.
+/// The container scrolls; the text does not shorten.
+fn proposal(item: &ActionEntry) -> Option<impl IntoView> {
+    let shown = !is_kanban_case(item) && governance_view::has_proposal(&item.fields);
+    shown.then(|| {
+        view! {
+            <div class="mb-2">
+                <span class="text-xs uppercase tracking-wide text-gray-500 block mb-1">"Proposed change"</span>
+                <pre class="governance-proposal text-xs text-gray-200 bg-gray-900/70 border border-gray-700/60 rounded p-3 max-h-96 overflow-auto whitespace-pre-wrap break-words">{governance_view::pretty_fields(&item.fields)}</pre>
+            </div>
+        }
+    })
+}
+
+/// The request's link, unless it is a kanban request's. Re-checked here even
+/// though the store validated on ingest: this is the DOM sink, and a sink that
+/// trusts its feed is one refactor from stored XSS.
+fn context_link(item: &ActionEntry) -> Option<impl IntoView> {
+    let url = item
+        .context_url
+        .as_deref()
+        .filter(|_| !is_kanban_case(item))
+        .and_then(governance_view::safe_context_url)?;
+    let href = url.clone();
+    Some(view! {
+        <a
+            href=href
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-block text-xs text-amber-400 hover:text-amber-300 underline mb-2 break-all"
+        >{url}</a>
+    })
 }
 
 fn tier_class(tier: &str) -> &'static str {
@@ -639,7 +721,6 @@ fn card_body_parts(card: &ActionCardData) -> Vec<(CardSection, AnyView)> {
     let item = &card.item;
     let b = &card.boundary;
 
-    let title = card_title(item);
     let agent_pk = item.agent_pubkey.clone();
     let agent_badge_pubkey = item.agent_pubkey.clone();
 
@@ -670,13 +751,13 @@ fn card_body_parts(card: &ActionCardData) -> Vec<(CardSection, AnyView)> {
     let probe =
         governance_view::visible_probe(card.decided, b.probe_digest.as_deref()).map(str::to_string);
 
-    let header = view! {
-        <div class="flex flex-wrap items-center gap-2 mb-1">
+    let before = view! {
             <span class=format!(
                 "inline-block px-2 py-1 text-xs font-medium rounded border {}",
                 tier_class(b.effective.as_str()),
             )>{b.effective.as_str()}</span>
-            <span class="text-white font-medium">{title}</span>
+    };
+    let after = view! {
             <span class="text-gray-500 text-xs"><KeyName pubkey=agent_pk.clone() key_class="font-mono" /></span>
             <AgentBadge pubkey=agent_badge_pubkey compact=true />
             <span
@@ -717,60 +798,22 @@ fn card_body_parts(card: &ActionCardData) -> Vec<(CardSection, AnyView)> {
                     title=format!("Seeded probe {p}")
                 >"probe"</span>
             })}
-        </div>
-    }
-    .into_any();
-
+    };
+    let kanban = is_kanban_case(item).then(|| case_body(expect_context::<KanbanCases>(), item));
+    let header = card_header(item, before, after, kanban).into_any();
     let mut parts: Vec<(CardSection, AnyView)> = vec![(CardSection::Header, header)];
-
-    // The agent's own prose, verbatim. Absent where it wrote none.
-    if let Some(reasoning) = item.reasoning.clone().filter(|r| !r.trim().is_empty()) {
-        parts.push((
+    let sections = [
+        (
             CardSection::AgentReasoning,
-            view! {
-                <p class="text-gray-400 text-sm whitespace-pre-wrap mb-2">{reasoning}</p>
-            }
-            .into_any(),
-        ));
-    }
-
-    // FR2.1: the proposed change itself, pretty-printed, in full, never
-    // truncated. The container scrolls; the text does not shorten.
-    if governance_view::has_proposal(&item.fields) {
-        let pretty = governance_view::pretty_fields(&item.fields);
-        parts.push((
-            CardSection::Proposal,
-            view! {
-                <div class="mb-2">
-                    <span class="text-xs uppercase tracking-wide text-gray-500 block mb-1">"Proposed change"</span>
-                    <pre class="governance-proposal text-xs text-gray-200 bg-gray-900/70 border border-gray-700/60 rounded p-3 max-h-96 overflow-auto whitespace-pre-wrap break-words">{pretty}</pre>
-                </div>
-            }
-            .into_any(),
-        ));
-    }
-
-    // Re-checked here even though the store validated on ingest: this is the
-    // DOM sink, and a sink that trusts its feed is one refactor from stored XSS.
-    if let Some(url) = item
-        .context_url
-        .as_deref()
-        .and_then(governance_view::safe_context_url)
-    {
-        let href = url.clone();
-        parts.push((
+            agent_words(item).map(|v| v.into_any()),
+        ),
+        (CardSection::Proposal, proposal(item).map(|v| v.into_any())),
+        (
             CardSection::ContextLink,
-            view! {
-                <a
-                    href=href
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="inline-block text-xs text-amber-400 hover:text-amber-300 underline mb-2 break-all"
-                >{url}</a>
-            }
-            .into_any(),
-        ));
-    }
+            context_link(item).map(|v| v.into_any()),
+        ),
+    ];
+    parts.extend(sections.into_iter().filter_map(|(k, v)| Some((k, v?))));
 
     // FR2.1: the agent's framing, BELOW the controls. Declared tier and
     // effective tier are both shown — their divergence is exactly how a
@@ -838,10 +881,7 @@ fn assemble_card(
 }
 
 fn has_context_url(item: &ActionEntry) -> bool {
-    item.context_url
-        .as_deref()
-        .and_then(governance_view::safe_context_url)
-        .is_some()
+    context_link(item).is_some()
 }
 
 fn has_agent_reasoning(item: &ActionEntry) -> bool {
@@ -870,8 +910,6 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
 
     let item = card.item.clone();
     let effective = card.boundary.effective;
-    let d_tag = item.d_tag.clone();
-    let event_id = item.event_id.clone();
     let ctx_url = has_context_url(&item);
     let agent_reasoning = has_agent_reasoning(&item);
 
@@ -891,13 +929,17 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     // panic kills the whole WASM runtime.
     let relay_stored = StoredValue::new_local(expect_context::<RelayConnection>());
 
+    let decision_tags = StoredValue::new(decision_tags(&card.item));
+    // A kanban request is approved only as shown, or rejected.
+    let cases = expect_context::<KanbanCases>();
+    let is_kanban = is_kanban_case(&card.item);
+    let asked = StoredValue::new(card.item.clone());
     let publish = {
-        let event_id = event_id.clone();
-        let d_tag = d_tag.clone();
         move |outcome: DecisionOutcome| {
+            if !asked.with_value(|a| may_sign(a, &untrack(|| cases.card(a)), &outcome)) {
+                return;
+            }
             let label = outcome.action_str().to_string();
-            let event_id = event_id.clone();
-            let d_tag = d_tag.clone();
             pending.set(Some(label));
             response_rejected.set(false);
 
@@ -915,10 +957,7 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                 pubkey,
                 created_at: now,
                 kind: nostr_bbs_core::governance::KIND_ACTION_RESPONSE,
-                tags: vec![
-                    vec!["d".to_string(), d_tag],
-                    vec!["e".to_string(), event_id],
-                ],
+                tags: decision_tags.get_value(),
                 content,
             };
 
@@ -977,23 +1016,33 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
     // control block would fail to compile.
     let publish = StoredValue::new_local(Rc::new(publish) as Rc<dyn Fn(DecisionOutcome)>);
 
-    let on_approve = move |_| (publish.get_value())(DecisionOutcome::Approve);
+    let may_approve = Memo::new(move |_| {
+        asked.with_value(|asked| may_sign(asked, &cases.card(asked), &DecisionOutcome::Approve))
+    });
     let on_reject = move |_| (publish.get_value())(DecisionOutcome::Reject);
     // ADR-2013: on an ontology case the signed decision names its subject in
     // its own bytes, so the applier never reads the IRI back off the request.
-    let subject = match card.controls.clone() {
-        DecisionControls::PromoteDemote { iri } => Some(iri),
-        DecisionControls::ApproveReject => None,
+    let ontology = card.controls.ontology();
+    let approve = card.controls.approve();
+    let reject_only = card.controls == DecisionControls::RejectOnly;
+    let subject = ontology.as_ref().map(|(iri, _)| iri.clone());
+    // Promote, or Demote on a demotion proposal: the one that applies it.
+    let (adopt_verb, adopt_label, adopt_colour) = match &ontology {
+        Some((_, DecisionOutcome::Demote { .. })) => (
+            "demote",
+            "Demote",
+            "bg-amber-500/10 text-amber-400 border-amber-500/20 hover:bg-amber-500/20",
+        ),
+        _ => (
+            "promote",
+            "Promote",
+            "bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20",
+        ),
     };
-    let subject_stored = StoredValue::new(subject.clone());
-    let on_promote = move |_| {
-        if let Some(iri) = subject_stored.get_value() {
-            (publish.get_value())(DecisionOutcome::Promote { iri })
-        }
-    };
-    let on_demote = move |_| {
-        if let Some(iri) = subject_stored.get_value() {
-            (publish.get_value())(DecisionOutcome::Demote { iri })
+    let adopt = StoredValue::new(ontology.map(|(_, outcome)| outcome));
+    let on_adopt = move |_| {
+        if let Some(outcome) = adopt.get_value() {
+            (publish.get_value())(outcome)
         }
     };
     let on_amend = move |_| {
@@ -1051,22 +1100,18 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 "Subject: "<code class="text-gray-300">{iri}</code>
                             </span>
                         })}
+                        {reject_only.then(|| view! {
+                            <span class="text-amber-400/80 text-xs">{governance_view::REJECT_ONLY_NOTE}</span>
+                        })}
                         <div class="flex flex-wrap gap-2">
                             {if subject.is_some() {
                                 view! {
                                     <button
-                                        class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
+                                        class=format!("{btn} {adopt_colour}")
                                         disabled=blocked
-                                        on:click=on_promote
+                                        on:click=on_adopt
                                     >
-                                        {move || if pending.get().as_deref() == Some("promote") { "…" } else { "Promote" }}
-                                    </button>
-                                    <button
-                                        class=format!("{btn} bg-red-500/10 text-red-400 border-red-500/20 hover:bg-red-500/20")
-                                        disabled=blocked
-                                        on:click=on_demote
-                                    >
-                                        {move || if pending.get().as_deref() == Some("demote") { "…" } else { "Demote" }}
+                                        {move || if pending.get().as_deref() == Some(adopt_verb) { "…" } else { adopt_label }}
                                     </button>
                                     <button
                                         class=format!("{btn} bg-gray-500/10 text-gray-300 border-gray-500/30 hover:bg-gray-500/20")
@@ -1079,13 +1124,19 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 .into_any()
                             } else {
                                 view! {
-                                    <button
-                                        class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
-                                        disabled=blocked
-                                        on:click=on_approve
-                                    >
-                                        {move || if pending.get().as_deref() == Some("approve") { "…" } else { "Approve" }}
-                                    </button>
+                                    {approve.clone().map(|outcome| view! {
+                                        <button
+                                            class=format!("{btn} bg-green-500/10 text-green-400 border-green-500/20 hover:bg-green-500/20")
+                                            disabled=move || blocked() || !may_approve.get()
+                                            on:click=move |_| {
+                                                if may_approve.get_untracked() {
+                                                    (publish.get_value())(outcome.clone())
+                                                }
+                                            }
+                                        >
+                                            {move || if pending.get().as_deref() == Some("approve") { "…" } else { "Approve" }}
+                                        </button>
+                                    })}
                                     <button
                                         class=format!("{btn} bg-red-500/10 text-red-400 border-red-500/20 hover:bg-red-500/20")
                                         disabled=blocked
@@ -1096,14 +1147,16 @@ fn ActionRow(card: ActionCardData) -> impl IntoView {
                                 }
                                 .into_any()
                             }}
+                            {(!is_kanban).then(|| view! {
                             <button
                                 class=format!("{btn} bg-blue-500/10 text-blue-400 border-blue-500/20 hover:bg-blue-500/20")
                                 disabled=blocked
                                 on:click=move |_| amend_open.update(|o| *o = !*o)
                             >"Amend…"</button>
+                            })}
                             // FR6.2: delegation is an ADMIN act. A delegatee
                             // deciding their own case cannot re-delegate it.
-                            {move || is_admin.get().then(|| view! {
+                            {move || (!is_kanban && is_admin.get()).then(|| view! {
                                 <button
                                     class=format!("{btn} bg-purple-500/10 text-purple-400 border-purple-500/20 hover:bg-purple-500/20")
                                     disabled=blocked
@@ -1458,5 +1511,101 @@ fn DecisionChainRow(view: DecisionView) -> impl IntoView {
                 </span>
             })}
         </li>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::kanban_cases::REQUESTER_TEXT_LABEL;
+
+    /// A request that says something of its own in every place a request can.
+    fn wordy(d: &str) -> ActionEntry {
+        ActionEntry {
+            d_tag: d.into(),
+            agent_pubkey: "bb".into(),
+            fields: serde_json::json!({ "title": "Field words" }),
+            reasoning: Some("Own words".into()),
+            priority: String::new(),
+            created_at: 1,
+            event_id: "r1".into(),
+            confidence: None,
+            risk_tier: None,
+            context_url: Some("https://example.org/own-link".into()),
+            tags: vec![
+                vec!["d".into(), d.into()],
+                vec!["title".into(), "Tag words".into()],
+            ],
+        }
+    }
+
+    /// Every section of a card that is the request's own word, as put out.
+    fn rendered(item: &ActionEntry) -> String {
+        let kanban = is_kanban_case(item).then(|| case_body(KanbanCases::new(), item));
+        [
+            card_header(item, "[before]", "[after]", kanban).to_html(),
+            agent_words(item).map(|v| v.to_html()).unwrap_or_default(),
+            proposal(item).map(|v| v.to_html()).unwrap_or_default(),
+            context_link(item).map(|v| v.to_html()).unwrap_or_default(),
+        ]
+        .concat()
+    }
+
+    /// A kanban request's card says nothing in the request's words but what is
+    /// under their label; the title, the link and the rest are left out.
+    #[test]
+    fn a_kanban_requests_words_are_only_under_their_label() {
+        Owner::new().with(|| {
+            let html = rendered(&wordy("kanban-approval:1"));
+            let at = |text: &str| {
+                assert_eq!(html.matches(text).count(), 1, "{text}: {html}");
+                html.find(text).unwrap()
+            };
+            let title = format!(">{KANBAN_CASE_TITLE}</span>");
+            let order = [
+                at("[before]"),
+                at(&title),
+                at("[after]"),
+                at("not about a card on this board"),
+                at(&format!("<strong>{REQUESTER_TEXT_LABEL}</strong>")),
+                at("Own words"),
+            ];
+            assert!(order.is_sorted(), "{order:?}: {html}");
+            for other in ["Tag words", "Field words", "own-link", "<a "] {
+                assert!(!html.contains(other), "{other}: {html}");
+            }
+            assert!(!has_context_url(&wordy("kanban-approval:1")));
+
+            // Any other request is shown as it is written.
+            let html = rendered(&wordy("vc-elev-1"));
+            for own in ["Tag words", "Own words", "Field words", "own-link"] {
+                assert!(html.contains(own), "{own}: {html}");
+            }
+            assert!(!html.contains(REQUESTER_TEXT_LABEL), "{html}");
+            assert!(has_context_url(&wordy("vc-elev-1")));
+        });
+    }
+
+    /// The page needs a browser: hold that a kanban request is shown by its card,
+    /// and approved only when that may be.
+    #[test]
+    fn a_kanban_request_is_approved_only_as_shown() {
+        let page = include_str!("governance.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        for lines in [
+            r"may_sign(asked, &cases.card(asked), &DecisionOutcome::Approve)",
+            r"let publish = { move |outcome: DecisionOutcome| { if !asked.with_value(|a| may_sign(a, &untrack(|| cases.card(a)), &outcome)) { return; }",
+            r#"{(!is_kanban).then(|| view! { <button class=format!("{btn} bg-blue-500/10"#,
+            r"{move || (!is_kanban && is_admin.get()).then(|| view! {",
+            r"disabled=move || blocked() || !may_approve.get() on:click=move |_| { if may_approve.get_untracked() { (publish.get_value())(outcome.clone()) } }",
+            r"tags: decision_tags.get_value(),",
+            r"{updates_notice(kanban)}",
+            r"let header = card_header(item, before, after, kanban).into_any();",
+            r"if archive_open.get() { listed.extend(archived.get()); }",
+            r"let decision_tags = StoredValue::new(decision_tags(&card.item));",
+        ] {
+            assert!(page.contains(lines), "{lines}");
+        }
     }
 }

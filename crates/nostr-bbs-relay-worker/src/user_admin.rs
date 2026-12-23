@@ -46,6 +46,52 @@ fn valid_pubkey(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The routes below match a member by key whatever its spelling: a row an older
+/// build stored in upper case is the same person. Each binds the key in lower
+/// case.
+const DELETE_MEMBER_SQL: &str = "DELETE FROM whitelist WHERE lower(pubkey) = ?1";
+const DELETE_ALIASES_SQL: &str =
+    "DELETE FROM pubkey_aliases WHERE lower(old_pubkey) = ?1 OR lower(new_pubkey) = ?1";
+const SET_SUSPENDED_SQL: &str =
+    "UPDATE whitelist SET suspended_until = ?2 WHERE lower(pubkey) = ?1";
+const SET_SILENCED_SQL: &str = "UPDATE whitelist SET silenced = ?2 WHERE lower(pubkey) = ?1";
+const SET_NOTES_SQL: &str = "UPDATE whitelist SET user_notes = ?2 WHERE lower(pubkey) = ?1";
+/// The row the relay reads comes first, then any row that has notes.
+const GET_NOTES_SQL: &str = "SELECT user_notes FROM whitelist WHERE lower(pubkey) = ?1 \
+     ORDER BY pubkey = ?1 AND user_notes IS NOT NULL DESC, user_notes IS NULL, pubkey LIMIT 1";
+/// Whether `?1` is the only admin. An `is_admin` row under an upper-case key
+/// confers nothing, so it is not counted.
+const IS_LAST_ADMIN_SQL: &str = "SELECT \
+     EXISTS (SELECT 1 FROM whitelist WHERE pubkey = ?1 AND is_admin = 1) \
+     AND NOT EXISTS (SELECT 1 FROM whitelist \
+       WHERE is_admin = 1 AND pubkey = lower(pubkey) AND pubkey <> ?1) AS count";
+
+/// Run a write and count the rows it changed.
+async fn changed(db: &worker::D1Database, sql: &str, binds: &[JsValue]) -> Result<usize> {
+    let result = db.prepare(sql).bind(binds)?.run().await?;
+    Ok(crate::zone_rotation::changes_of(&result))
+}
+
+/// The answer when no member has the key: nothing was changed or logged.
+fn no_such_member(env: &Env, target: &str) -> Result<Response> {
+    json_response(
+        env,
+        &json!({ "error": "No member has this key; nothing was changed", "pubkey": target }),
+        404,
+    )
+}
+
+/// The key as the relay stores it, then as the admin typed it when that
+/// differs: old events and profiles can be filed under that spelling.
+fn spellings(typed: &str) -> Vec<String> {
+    let lower = typed.to_ascii_lowercase();
+    if lower == typed {
+        vec![lower]
+    } else {
+        vec![lower, typed.to_string()]
+    }
+}
+
 /// Build the exact absolute request URL, including its query string, for
 /// NIP-98 verification.
 fn request_url(req: &Request) -> Result<String> {
@@ -267,48 +313,70 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
     let target = match body.pubkey {
-        Some(ref pk) if valid_pubkey(pk) => pk.clone(),
+        Some(ref pk) if valid_pubkey(pk) => pk.to_ascii_lowercase(),
         _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
+    let spellings = spellings(body.pubkey.as_deref().unwrap_or_default());
 
     let db = env.d1("DB")?;
 
-    // Safety: never delete the last admin. If the target is an admin and is the
-    // only one left, refuse.
-    let target_is_admin = {
-        let stmt = db
-            .prepare("SELECT COUNT(*) as count FROM whitelist WHERE pubkey = ?1 AND is_admin = 1");
-        let bound = stmt.bind(&[js_str(&target)])?;
-        matches!(bound.first::<CountRow>(None).await, Ok(Some(r)) if r.count > 0.0)
-    };
-    if target_is_admin {
-        let stmt = db.prepare("SELECT COUNT(*) as count FROM whitelist WHERE is_admin = 1");
-        if let Ok(Some(row)) = stmt.first::<CountRow>(None).await {
-            if (row.count as u64) <= 1 {
-                return json_response(
-                    env,
-                    &json!({ "error": "Cannot delete the last admin" }),
-                    400,
-                );
-            }
-        }
+    // Safety: never delete the last admin.
+    let last_admin = db
+        .prepare(IS_LAST_ADMIN_SQL)
+        .bind(&[js_str(&target)])?
+        .first::<CountRow>(None)
+        .await?
+        .is_some_and(|r| r.count > 0.0);
+    if last_admin {
+        return json_response(
+            env,
+            &json!({ "error": "Cannot delete the last admin" }),
+            400,
+        );
     }
 
+    // ADR-2040: what the target could read, read only with the feature on. A
+    // failed read skips the debt write, never the removal.
+    let rotation_on = crate::zone_rotation::enabled(env);
+    let rotation_before = if rotation_on {
+        match crate::zone_rotation::read_scope(&db, &target).await {
+            Ok(scope) => scope,
+            Err(e) => {
+                worker::console_warn!("zone rotation: reading {target} failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Remove the whitelist row (revokes all relay access).
-    db.prepare("DELETE FROM whitelist WHERE pubkey = ?1")
-        .bind(&[js_str(&target)])?
-        .run()
-        .await?;
+    let removed = changed(&db, DELETE_MEMBER_SQL, &[js_str(&target)]).await?;
+
+    // ADR-2040: record the departure after the removal has succeeded, as its
+    // own write. Failure is logged inside and never undoes the removal.
+    if let Some(before) = rotation_before.filter(|_| removed > 0) {
+        crate::zone_rotation::record_departure(
+            env,
+            &target,
+            &before,
+            &crate::zone_rotation::ReadScope::default(),
+            crate::zone_rotation::REASON_ROW_DELETED,
+        )
+        .await;
+    }
 
     // Drop any alias rows referencing the deleted pubkey so stale attribution
     // cannot survive the user.
-    let _ = db
-        .prepare("DELETE FROM pubkey_aliases WHERE old_pubkey = ?1 OR new_pubkey = ?1")
-        .bind(&[js_str(&target)])?
-        .run()
-        .await;
+    let mut also_removed = changed(&db, DELETE_ALIASES_SQL, &[js_str(&target)])
+        .await
+        .unwrap_or(0);
 
     let mut events_purged = false;
+    // The purge keeps the user's governance events that have
+    // taken effect (a request a case holds, a decision with a decision row,
+    // an admitted appeal) and says how many; see `governance_evidence`.
+    let mut governance_events_kept: Option<u64> = None;
     // Reported, never acted on: a failed tombstone cannot be retried once the
     // rows are gone, so the admin must be told, but the purge still proceeds.
     // `None` when no purge was asked for: nothing was attempted, so the reply
@@ -320,25 +388,79 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         // Tombstone them first: the whitelist row is gone, so the ingest gate
         // refuses this author for now, but re-admission must not let anyone
         // re-publish what the admin chose to remove. Fails open.
-        tombstoned = Some(
-            crate::tombstone_before_delete(
-                &db,
-                crate::TombstoneTarget::Author(&target),
-                auth::js_now_secs(),
+        let now = auth::js_now_secs();
+        let mut all = true;
+        for key in &spellings {
+            all &=
+                crate::tombstone_before_delete(&db, crate::TombstoneTarget::Author(key), now).await;
+        }
+        tombstoned = Some(all);
+        #[derive(Deserialize)]
+        struct N {
+            n: f64,
+        }
+        let mut kept = Some(0);
+        let mut purged = Ok(());
+        for key in &spellings {
+            let n = db
+                .prepare(crate::governance_evidence::COUNT_AUTHOR_EVIDENCE_SQL)
+                .bind(&[js_str(key)])?
+                .first::<N>(None)
+                .await;
+            match n {
+                Ok(row) => kept = kept.map(|k| k + row.map_or(0, |r| r.n as u64)),
+                Err(e) => {
+                    worker::console_warn!("purge of {key}: governance count failed: {e}");
+                    kept = None;
+                }
+            }
+            let purge = crate::governance_evidence::PURGE_AUTHOR_EVENTS_SQL;
+            match changed(&db, purge, &[js_str(key)]).await {
+                Ok(n) => also_removed += n,
+                Err(e) => {
+                    purged = Err(e);
+                    break;
+                }
+            }
+        }
+        governance_events_kept = kept;
+        if let Err(e) = purged {
+            // Say so rather than reporting a purge that did not finish.
+            worker::console_error!("purge of {target}: events not deleted: {e}");
+            tombstoned = Some(false);
+            let _ = audit::log_admin_action(
+                env,
+                &admin_pubkey,
+                "user_delete",
+                Some(&target),
+                None,
+                None,
+                Some(&json!({ "events_purge_error": e.to_string() }).to_string()),
+                body.reason.as_deref(),
             )
-            .await,
-        );
-        let _ = db
-            .prepare("DELETE FROM events WHERE pubkey = ?1")
-            .bind(&[js_str(&target)])?
-            .run()
             .await;
-        let _ = db
-            .prepare("DELETE FROM profiles WHERE pubkey = ?1")
-            .bind(&[js_str(&target)])?
-            .run()
-            .await;
+            return json_response(
+                env,
+                &json!({
+                    "success": true,
+                    "pubkey": target,
+                    "member_removed": removed > 0,
+                    "events_purged": false,
+                    "tombstoned": tombstoned,
+                    "error": format!("the user is not a member, but their events were not all removed: {e}"),
+                }),
+                200,
+            );
+        }
+        for key in &spellings {
+            let sql = "DELETE FROM profiles WHERE pubkey = ?1";
+            also_removed += changed(&db, sql, &[js_str(key)]).await.unwrap_or(0);
+        }
         events_purged = true;
+    }
+
+    if removed + also_removed == 0 {
+        return no_such_member(env, &target);
     }
 
     let _ = audit::log_admin_action(
@@ -353,7 +475,10 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
         None,
         None,
         tombstoned
-            .map(|t| json!({ "tombstoned": t }).to_string())
+            .map(|t| {
+                json!({ "tombstoned": t, "governance_events_kept": governance_events_kept })
+                    .to_string()
+            })
             .as_deref(),
         body.reason.as_deref(),
     )
@@ -362,10 +487,12 @@ pub async fn handle_delete_user(mut req: Request, env: &Env) -> Result<Response>
     let mut reply = json!({
         "success": true,
         "pubkey": target,
+        "member_removed": removed > 0,
         "events_purged": events_purged,
     });
     if let Some(t) = tombstoned {
         reply["tombstoned"] = json!(t);
+        reply["governance_events_kept"] = json!(governance_events_kept);
     }
     json_response(env, &reply, 200)
 }
@@ -399,7 +526,7 @@ pub async fn handle_suspend(mut req: Request, env: &Env) -> Result<Response> {
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
     let target = match body.pubkey {
-        Some(ref pk) if valid_pubkey(pk) => pk.clone(),
+        Some(ref pk) if valid_pubkey(pk) => pk.to_ascii_lowercase(),
         _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
 
@@ -420,10 +547,9 @@ pub async fn handle_suspend(mut req: Request, env: &Env) -> Result<Response> {
         Some(ts) => js_f64(ts as f64),
         None => JsValue::NULL,
     };
-    db.prepare("UPDATE whitelist SET suspended_until = ?1 WHERE pubkey = ?2")
-        .bind(&[until_val, js_str(&target)])?
-        .run()
-        .await?;
+    if changed(&db, SET_SUSPENDED_SQL, &[js_str(&target), until_val]).await? == 0 {
+        return no_such_member(env, &target);
+    }
 
     let _ = audit::log_admin_action(
         env,
@@ -477,16 +603,22 @@ pub async fn handle_silence(mut req: Request, env: &Env) -> Result<Response> {
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
     let target = match body.pubkey {
-        Some(ref pk) if valid_pubkey(pk) => pk.clone(),
+        Some(ref pk) if valid_pubkey(pk) => pk.to_ascii_lowercase(),
         _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
 
     let db = env.d1("DB")?;
     let val = if body.silenced { 1i32 } else { 0i32 };
-    db.prepare("UPDATE whitelist SET silenced = ?1 WHERE pubkey = ?2")
-        .bind(&[js_f64(val as f64), js_str(&target)])?
-        .run()
-        .await?;
+    if changed(
+        &db,
+        SET_SILENCED_SQL,
+        &[js_str(&target), js_f64(val as f64)],
+    )
+    .await?
+        == 0
+    {
+        return no_such_member(env, &target);
+    }
 
     let _ = audit::log_admin_action(
         env,
@@ -530,16 +662,20 @@ pub async fn handle_notes_get(req: &Request, env: &Env, pubkey: &str) -> Result<
     if !valid_pubkey(pubkey) {
         return json_response(env, &json!({ "error": "Invalid pubkey" }), 400);
     }
+    let target = pubkey.to_ascii_lowercase();
 
     let db = env.d1("DB")?;
-    let stmt = db.prepare("SELECT user_notes FROM whitelist WHERE pubkey = ?1");
-    let bound = stmt.bind(&[js_str(pubkey)])?;
-    let notes = match bound.first::<NotesRow>(None).await {
-        Ok(Some(row)) => row.user_notes.unwrap_or_default(),
-        _ => String::new(),
+    let row = db
+        .prepare(GET_NOTES_SQL)
+        .bind(&[js_str(&target)])?
+        .first::<NotesRow>(None)
+        .await?;
+    let Some(row) = row else {
+        return no_such_member(env, &target);
     };
+    let notes = row.user_notes.unwrap_or_default();
 
-    json_response(env, &json!({ "pubkey": pubkey, "notes": notes }), 200)
+    json_response(env, &json!({ "pubkey": target, "notes": notes }), 200)
 }
 
 /// Write the private admin notes for a user.
@@ -567,7 +703,7 @@ pub async fn handle_notes_set(mut req: Request, env: &Env) -> Result<Response> {
         serde_json::from_slice(&body_bytes).map_err(|e| worker::Error::RustError(e.to_string()))?;
 
     let target = match body.pubkey {
-        Some(ref pk) if valid_pubkey(pk) => pk.clone(),
+        Some(ref pk) if valid_pubkey(pk) => pk.to_ascii_lowercase(),
         _ => return json_response(env, &json!({ "error": "Invalid or missing pubkey" }), 400),
     };
 
@@ -578,10 +714,9 @@ pub async fn handle_notes_set(mut req: Request, env: &Env) -> Result<Response> {
     } else {
         js_str(&notes)
     };
-    db.prepare("UPDATE whitelist SET user_notes = ?1 WHERE pubkey = ?2")
-        .bind(&[notes_val, js_str(&target)])?
-        .run()
-        .await?;
+    if changed(&db, SET_NOTES_SQL, &[js_str(&target), notes_val]).await? == 0 {
+        return no_such_member(env, &target);
+    }
 
     let _ = audit::log_admin_action(
         env,
@@ -970,6 +1105,73 @@ mod tests {
         assert!(!valid_pubkey(&"a".repeat(65)));
         assert!(!valid_pubkey(&format!("g{}", "a".repeat(63))));
         assert!(!valid_pubkey(""));
+    }
+
+    #[test]
+    fn a_member_is_matched_whatever_the_spelling_and_a_stranger_changes_nothing() {
+        let (low, up) = ("ab".repeat(32), "AB".repeat(32));
+        let db = || {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER DEFAULT 0, \
+                   suspended_until INTEGER, silenced INTEGER DEFAULT 0, user_notes TEXT); \
+                 CREATE TABLE pubkey_aliases (old_pubkey TEXT, new_pubkey TEXT); \
+                 INSERT INTO whitelist (pubkey, user_notes) VALUES ('{low}', NULL), ('{up}', 'n'), \
+                   ('other', 'theirs'); \
+                 INSERT INTO pubkey_aliases VALUES ('{up}', 'x'), ('y', '{low}'), ('x', 'y');"
+            ))
+            .unwrap();
+            c
+        };
+        assert_eq!(spellings(&up), [low.clone(), up.clone()]);
+        assert_eq!(spellings(&low), std::slice::from_ref(&low));
+        let stranger = "cd".repeat(32);
+        for sql in [SET_SUSPENDED_SQL, SET_SILENCED_SQL, SET_NOTES_SQL] {
+            let c = db();
+            assert_eq!(c.execute(sql, (&stranger, 1)).unwrap(), 0, "{sql}");
+            assert_eq!(c.execute(sql, (&low, 1)).unwrap(), 2, "{sql}");
+        }
+        for sql in [DELETE_MEMBER_SQL, DELETE_ALIASES_SQL] {
+            let c = db();
+            assert_eq!(c.execute(sql, [&stranger]).unwrap(), 0, "{sql}");
+            assert_eq!(c.execute(sql, [&low]).unwrap(), 2, "{sql}");
+        }
+        let c = db();
+        let notes = |key: &str| {
+            c.query_row(GET_NOTES_SQL, [key], |r| r.get::<_, Option<String>>(0))
+                .ok()
+        };
+        assert_eq!(notes(&stranger), None);
+        assert_eq!(
+            notes(&low),
+            Some(Some("n".into())),
+            "only one row has notes"
+        );
+        c.execute(
+            "UPDATE whitelist SET user_notes = 'mine' WHERE pubkey = ?1",
+            [&low],
+        )
+        .unwrap();
+        assert_eq!(notes(&low), Some(Some("mine".into())));
+    }
+
+    #[test]
+    fn the_last_admin_is_counted_by_rows_that_confer_it() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE whitelist (pubkey TEXT PRIMARY KEY, is_admin INTEGER); \
+             INSERT INTO whitelist VALUES ('ab', 1), ('AB', 1), ('CD', 1), ('ef', 0);",
+        )
+        .unwrap();
+        let last = |key: &str| {
+            c.query_row(IS_LAST_ADMIN_SQL, [key], |r| r.get::<_, bool>(0))
+                .unwrap()
+        };
+        assert!(last("ab"), "the upper-case rows are nobody's admin rights");
+        assert!(!last("cd") && !last("ef"));
+        c.execute("UPDATE whitelist SET is_admin = 1 WHERE pubkey = 'ef'", [])
+            .unwrap();
+        assert!(!last("ab"));
     }
 }
 

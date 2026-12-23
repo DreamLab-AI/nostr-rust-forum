@@ -116,6 +116,7 @@ pub(crate) fn MobileBottomNav() -> impl IntoView {
                     }</span>
                 </A>
 
+
                 // Profile
                 <A href={
                     let auth = use_auth();

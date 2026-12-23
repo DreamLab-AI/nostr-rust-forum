@@ -17,6 +17,11 @@ lineage: distils legacy ADR-102 (inactivity-decay demotion sweep) and the TL0–
 
 # ADR-2006 — Run trust demotion time-driven on the cron trigger with hysteresis; never auto-demote TL3
 
+> **Note 2026-12-21.** The note of 2026-09-07 below says tests run the exact production SQL. None did: the sweep's tests use
+> an in-memory store. They do now (`trust_sweep.rs`, `trust.rs`). Writing them for the promotion path showed that it, unlike
+> the demotion, overwrote whatever level an admin had set since it read the row, and logged a promotion either way. It is now
+> guarded in the same way.
+
 ## External review qualification — 2026-11-02
 
 The [dated source reconciliation](../audit/external-review-2026-11-02.md) records the current

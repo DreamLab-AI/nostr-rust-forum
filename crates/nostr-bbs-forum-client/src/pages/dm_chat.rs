@@ -16,6 +16,7 @@ use crate::auth::use_auth;
 use crate::components::copy_key::KeyName;
 use crate::components::image_upload::ImageUpload;
 use crate::components::info_term::InfoTerm;
+use crate::components::message_input::{pasted_file, Incoming};
 use crate::dm::{provide_dm_store, use_dm_store, DMMessage};
 use crate::relay::{ConnectionState, RelayConnection};
 use crate::utils::{arrow_left_svg, format_relative_time, pubkey_color, set_timeout_once};
@@ -182,20 +183,24 @@ pub fn DmChatPage() -> impl IntoView {
     // that image staged for preview. Nothing is uploaded on paste; the panel's
     // own Upload button writes it to the pod (media/public) only once the
     // member has seen what they pasted.
-    let staged_image: RwSignal<Option<web_sys::File>> = RwSignal::new(None);
+    let staged_image = RwSignal::new(None::<Incoming<web_sys::File>>);
     let on_paste = move |ev: web_sys::Event| {
         let Some(cev) = ev.dyn_ref::<web_sys::ClipboardEvent>() else {
             return;
         };
-        let Some(file) = crate::components::message_input::pasted_image(cev) else {
+        // Any file is staged: the panel says why it cannot take one that is
+        // not a picture, or more than one.
+        let incoming = pasted_file(cev);
+        if matches!(incoming, Incoming::Nothing) {
             return;
-        };
+        }
         ev.prevent_default();
         show_image_upload.set(true);
-        staged_image.set(Some(file));
+        staged_image.set(Some(incoming));
     };
 
     let is_loading = dm_store.is_loading();
+    let held = crate::dm::opening::use_held_count();
     let my_pubkey = auth.pubkey();
 
     // Short display name for recipient (resolved from NameCache)
@@ -272,8 +277,8 @@ pub fn DmChatPage() -> impl IntoView {
                                 <span class="text-xs text-green-400/50 flex items-center gap-1">
                                     {lock_icon_tiny()}
                                     <InfoTerm
-                                        term="End-to-end encrypted"
-                                        explainer="Messages are scrambled on your device and only unscrambled on theirs — the server (and anyone watching it) only ever sees gibberish."
+                                        term="Text end-to-end encrypted"
+                                        explainer="This covers the text of your messages: it is scrambled on your device and only unscrambled on theirs, so the server only sees gibberish. Pictures are not encrypted."
                                         slug="encryption"
                                     />
                                 </span>
@@ -299,6 +304,9 @@ pub fn DmChatPage() -> impl IntoView {
                 })
             }}
 
+            // Messages an extension has to open first
+            <crate::components::open_messages::OpenMessages />
+
             // Messages area
             <div
                 class="flex-1 overflow-y-auto p-4 bg-gray-900"
@@ -320,13 +328,13 @@ pub fn DmChatPage() -> impl IntoView {
                                         <div class="animate-gentle-float mb-4">
                                             {chat_bubble_icon_large()}
                                         </div>
-                                        <p class="text-center text-gray-400">"No messages yet. Send the first one!"</p>
+                                        <p class="text-center text-gray-400">{move || if held.get() > 0 { "Nothing opened yet." } else { "No messages yet. Send the first one!" }}</p>
                                         <p class="text-xs text-green-400/40 mt-2 flex items-center gap-1">
                                             {lock_icon_tiny()}
-                                            "Messages are encrypted ("
+                                            "The text of messages is encrypted ("
                                             <InfoTerm
                                                 term="NIP-44"
-                                                explainer="The encryption standard that scrambles your messages so only you and the recipient can read them — not even the server."
+                                                explainer="The encryption standard that scrambles the text of your messages so only you and the recipient can read it, not even the server. Pictures are not encrypted."
                                                 slug="nip44"
                                             />
                                             ")"
@@ -451,7 +459,7 @@ fn MessageListWithDateSeparators(msgs: Vec<DMMessage>, my_pk: String) -> impl In
 #[component]
 fn DmBubble(message: DMMessage, is_mine: bool) -> impl IntoView {
     let time_display = format_relative_time(message.timestamp);
-    let content = message.content.clone();
+    let content = crate::utils::sealed_attachment::name_sealed_links(&message.content);
 
     view! {
         <div class=move || {

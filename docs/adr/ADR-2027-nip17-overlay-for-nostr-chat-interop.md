@@ -135,3 +135,43 @@ the settings page renders them verbatim.
 - `nostr-bbs-core` 1.0.0-beta.20 adds `gift_wrap_rumor_with_signer` and its pair form so
   reactions, deletions, replies and `imeta` travel through the ADR-2025 envelope; the forum client
   restricts a rumor's `p` tags to the recipient and self.
+
+## Owner ruling (2026-12-20)
+
+Upgrade phases 0 to 4 (merged into `main` at `a80c572`; deployment steps in `docs/runbooks/deploy-phase-0-4.md`) stay switched off by decision of the owner on 2026-12-20. The flags that carry them remain off in every template: `RECIPIENT_KEYS_ENABLED` (Phase 2 inbox keys and the Phase 3 NIP-17 overlay, ADR-2027) and `ZONE_GROUPS_ENABLED` (the Phase 4 NIP-171 zone key plane, ADR-2028), both `"false"` in the relay worker's `wrangler.toml` and `RECIPIENT_KEYS_ENABLED` also in the auth worker's. Applying migrations `0012` to `0014` to the live databases, and any deployment that switches a phase on, are not decided and await the owner. This note changes no status field.
+
+## Adoption tests and restore drill (2026-12-21)
+
+The five things the Verification section asks for now exist and pass. **Nothing is switched on:**
+`RECIPIENT_KEYS_ENABLED` is `"false"` in both worker templates and a test holds it there. No header field changes;
+turning the overlay on is still the owner's decision.
+
+| Condition | Test |
+|---|---|
+| A wrap published to a foreign relay is byte-identical to ours | `relay_do/nip17_adoption_tests.rs`, `a_wrap_sent_to_a_foreign_relay_is_byte_identical_to_ours` |
+| A 21453 grant is never addressed to a `public_inbox` key | same file, `a_zone_key_grant_is_never_addressed_to_a_public_inbox_key` (one gap, below) |
+| An outsider's AUTH plus a wrap to a non-member is refused | same file, `an_authenticated_outsiders_wrap_to_a_non_member_is_refused` |
+| A wrap to a member's registered inbox key is admitted | same file, `a_wrap_to_a_members_registered_inbox_key_is_admitted` |
+| A restore with `event_tags` compared before and after | `schema_replay_tests/restore_drill.rs`, `a_restore_into_an_empty_database_keeps_every_count_and_tag_row`, with the doubling hazard as its control |
+
+- **How they run.** The recipient gate's decision moved out of the Durable Object into
+  `recipient_keys::admit_recipient`, which takes its lookups through a trait. The relay answers them from D1, the tests
+  from SQLite with the same statements; the client half is the client's own code. The WebSocket, D1 and a second relay
+  are not exercised. The drill is SQLite with the statement order `wrangler d1 export` was seen to use; the rehearsal
+  against D1 itself is the one the disaster-recovery runbook records for 2026-10-20.
+- **Flag off changes nothing.** `with_the_flag_off_the_gate_is_the_original_rule_and_reads_only_the_whitelist` compares
+  the gate with the rule as it stood before inbox keys, over every kind of recipient, and shows that the
+  `recipient_keys` table is not read.
+- **Fixed on the way.** With the flag on, the relay words a non-member refusal "not registered" where it used to say
+  "not whitelisted". The client recognised only the old wording as an expected answer, so a delivered message would have
+  been shown as partly failed. It now knows both.
+- **Open, before any opt-in ships.** The admin lookup lists unrevoked inbox keys only. A member whose key an admin
+  revoked therefore looks like a member who never had one, and the next grant goes to their identity key, which is the
+  public key if they opted in. The client already withholds a grant when a reply lists keys and none is usable, so
+  listing revoked keys in the reply would close it; the cost is that such a member receives no zone keys until they
+  register a new inbox key, which no client does by itself today. Which of the two is wanted is the owner's choice.
+
+## Wording of the confirmation (2026-12-23)
+
+The one-time confirmation described in the Phase 3 notes now ends "The text of your message remains encrypted." instead
+of "Message contents remain encrypted." A picture added to a private message is not encrypted. The rest is unchanged.

@@ -403,10 +403,8 @@ async fn load_mapping(
 async fn handle_search(req: &Request, env: &Env) -> Result<Response> {
     // No public search (sealed-search design): zone1 gets no search, encrypted
     // zones are searched in the browser, and server mode for unencrypted
-    // private zones (Phase 3) will add the cohort check. Until then: admins.
-    if let Some(denied) = require_admin(req, env).await? {
-        return Ok(denied);
-    }
+    // private zones (Phase 3) will add the cohort check. Until then: admins
+    // (`Route::admin_only`).
     let mut req_clone = req.clone()?;
     let body: SearchRequest = match req_clone.json().await {
         Ok(b) => b,
@@ -571,10 +569,7 @@ fn search_body(
 
 async fn handle_embed(req: &Request, env: &Env) -> Result<Response> {
     // The browser embeds queries on the device; only operators may spend
-    // embedding capacity here.
-    if let Some(denied) = require_admin(req, env).await? {
-        return Ok(denied);
-    }
+    // embedding capacity here (`Route::admin_only`).
     let mut req_clone = req.clone()?;
     let body: EmbedRequest = req_clone.json().await?;
 
@@ -632,24 +627,8 @@ async fn handle_embed(req: &Request, env: &Env) -> Result<Response> {
 }
 
 async fn handle_ingest(req: &Request, env: &Env) -> Result<Response> {
-    // NIP-98 admin auth
-    let url = req.url()?;
-    let request_url = url.to_string();
-    let auth_header = req.headers().get("Authorization")?;
     let mut req_clone = req.clone()?;
     let raw_body = req_clone.bytes().await?;
-
-    if let Err((err_body, status)) = auth::require_nip98_admin(
-        auth_header.as_deref(),
-        &request_url,
-        "POST",
-        Some(&raw_body),
-        env,
-    )
-    .await
-    {
-        return json_response(req, env, &err_body, status);
-    }
 
     let body: IngestRequest =
         serde_json::from_slice(&raw_body).map_err(|e| Error::RustError(e.to_string()))?;
@@ -836,9 +815,6 @@ async fn require_admin(req: &Request, env: &Env) -> Result<Option<Response>> {
 /// every v2 shard and manifest (security review H2: locking `/search` does
 /// not remove what was already indexed).
 async fn handle_purge(req: &Request, env: &Env) -> Result<Response> {
-    if let Some(denied) = require_admin(req, env).await? {
-        return Ok(denied);
-    }
     let key = store_key(env);
     let bucket = env.bucket("VECTORS")?;
     let mut deleted = 0u32;
@@ -995,35 +971,99 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
 }
 
+/// The worker's routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Status,
+    Search,
+    Embed,
+    Ingest,
+    Purge,
+}
+
+impl Route {
+    fn of(method: &Method, path: &str) -> Option<Self> {
+        match (method, path) {
+            (Method::Get, "/health" | "/status" | "/") => Some(Self::Status),
+            (Method::Post, "/search") => Some(Self::Search),
+            (Method::Post, "/embed") => Some(Self::Embed),
+            (Method::Post, "/ingest") => Some(Self::Ingest),
+            (Method::Post, "/admin/purge") => Some(Self::Purge),
+            _ => None,
+        }
+    }
+
+    /// Whether the route needs a NIP-98 admin. Every route does except the
+    /// status one, so a route added later is closed until it is named here.
+    fn admin_only(self) -> bool {
+        !matches!(self, Self::Status)
+    }
+
+    /// The refusal of a request to this route, if any. `admin_check` answers
+    /// `None` for an admin; it runs only where an admin is needed.
+    async fn denied<R>(
+        self,
+        admin_check: impl std::future::Future<Output = Result<Option<R>>>,
+    ) -> Result<Option<R>> {
+        if self.admin_only() {
+            admin_check.await
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 async fn route(req: &Request, env: &Env, path: &str) -> Result<Response> {
-    let method = req.method();
+    let Some(route) = Route::of(&req.method(), path) else {
+        return json_response(req, env, &serde_json::json!({ "error": "Not found" }), 404);
+    };
+    if let Some(denied) = route.denied(require_admin(req, env)).await? {
+        return Ok(denied);
+    }
+    match route {
+        Route::Status => handle_status(req, env).await,
+        Route::Search => handle_search(req, env).await,
+        Route::Embed => handle_embed(req, env).await,
+        Route::Ingest => handle_ingest(req, env).await,
+        Route::Purge => handle_purge(req, env).await,
+    }
+}
 
-    // Health / status
-    if (path == "/health" || path == "/status" || path == "/") && method == Method::Get {
-        return handle_status(req, env).await;
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use std::future::Future as _;
+
+    /// What a caller who is not an admin is told.
+    fn denied(route: Route) -> Option<u16> {
+        let mut check = std::pin::pin!(route.denied(async { Ok(Some(401)) }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match check.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(answer) => answer.unwrap(),
+            std::task::Poll::Pending => panic!("parked"),
+        }
     }
 
-    // Search
-    if path == "/search" && method == Method::Post {
-        return handle_search(req, env).await;
+    #[test]
+    fn every_route_but_status_needs_an_admin() {
+        for (path, route) in [
+            ("/search", Route::Search),
+            ("/embed", Route::Embed),
+            ("/ingest", Route::Ingest),
+            ("/admin/purge", Route::Purge),
+        ] {
+            assert_eq!(Route::of(&Method::Post, path), Some(route));
+            assert!(route.admin_only(), "{path}");
+            assert_eq!(denied(route), Some(401), "{path}");
+            assert_eq!(Route::of(&Method::Get, path), None);
+        }
+        for path in ["/", "/health", "/status"] {
+            assert_eq!(Route::of(&Method::Get, path), Some(Route::Status));
+        }
+        assert!(!Route::Status.admin_only());
+        assert_eq!(denied(Route::Status), None);
+        assert_eq!(Route::of(&Method::Post, "/admin/purge/"), None);
     }
-
-    // Embed
-    if path == "/embed" && method == Method::Post {
-        return handle_embed(req, env).await;
-    }
-
-    // Ingest (NIP-98 admin only)
-    if path == "/ingest" && method == Method::Post {
-        return handle_ingest(req, env).await;
-    }
-
-    // Purge every stored vector (NIP-98 admin only)
-    if path == "/admin/purge" && method == Method::Post {
-        return handle_purge(req, env).await;
-    }
-
-    json_response(req, env, &serde_json::json!({ "error": "Not found" }), 404)
 }
 
 // ---------------------------------------------------------------------------

@@ -40,7 +40,7 @@ pub(crate) fn grouped(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -422,7 +422,7 @@ pub(crate) fn TipControl(
                 <button
                     class="inline-flex items-center justify-center w-6 h-6 rounded-full text-gray-500 opacity-70 hover:opacity-100 hover:text-amber-400 hover:bg-gray-700/50 focus-visible:opacity-100 focus-visible:text-amber-400 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/60 transition-all"
                     on:click=toggle
-                    aria-label=move || format!("Tip {}", author_name.get())
+                    aria-label=move || format!("Tip {}", author_name.try_get().unwrap_or_default())
                     aria-haspopup="dialog"
                     aria-expanded=move || if open.get() { "true" } else { "false" }
                     title="Tip"

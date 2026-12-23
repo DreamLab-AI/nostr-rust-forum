@@ -1,0 +1,1116 @@
+//! Gated BBS-style Stratum Mesh Workspace UI: Text Terminal, Capybara Voice
+//! Cockpit, and graphical telemetry for the retro BBS client at `#/stratum`.
+//!
+//! Zero `inner_html`, zero inline scripts, pure Rust `<canvas>` rendering with
+//! geometric 2×4 Braille dots so mobile fonts never break alignment.
+
+use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use stratum_animation::{
+    Host as AnimHost, Playback as AnimPlayback, Pose as AnimPose, Scene as AnimScene,
+};
+
+use crate::auth::use_auth;
+use crate::stratum::mesh::configured_mesh_nodes;
+#[cfg(target_arch = "wasm32")]
+use crate::stratum::terminal::{braille_dots, Osc7701Event, VoicePose};
+use crate::stratum::terminal::{TelemetryHost, TermColor, VtTerminal};
+use crate::stratum::windows;
+
+/// Sub-tab inside the gated Stratum Mesh interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StratumTab {
+    /// Interactive BBS-style text terminal (`<canvas>` VT + Braille).
+    Text,
+    /// Capybara-centric client-side voice cockpit (`Scene::Voice`).
+    Voice,
+    /// Graphical federation telemetry globe & terrain (`Scene::Federation` / `Scene::Terrain`).
+    Telemetry,
+}
+
+/// Active phosphor palette for the BBS-style Stratum surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhosphorPalette {
+    /// Theme identifier (`amber`, `green`, `purple`, `sky`).
+    pub id: &'static str,
+    /// Primary glowing foreground hex.
+    pub fg: &'static str,
+    /// Dim secondary foreground hex.
+    pub dim: &'static str,
+    /// Deep CRT background hex.
+    pub bg: &'static str,
+    /// Accent border / active pill hex.
+    pub accent: &'static str,
+}
+
+/// Resolves a BBS phosphor palette by theme name.
+pub fn phosphor_palette(theme: &str) -> PhosphorPalette {
+    match theme {
+        "green" => PhosphorPalette {
+            id: "green",
+            fg: "#4ade80",
+            dim: "#166534",
+            bg: "#051109",
+            accent: "#22c55e",
+        },
+        "purple" => PhosphorPalette {
+            id: "purple",
+            fg: "#d8b4fe",
+            dim: "#6b21a8",
+            bg: "#0e0717",
+            accent: "#a855f7",
+        },
+        "sky" => PhosphorPalette {
+            id: "sky",
+            fg: "#7dd3fc",
+            dim: "#0369a1",
+            bg: "#06101a",
+            accent: "#38bdf8",
+        },
+        _ => PhosphorPalette {
+            id: "amber",
+            fg: "#fbbf24",
+            dim: "#92400e",
+            bg: "#120c04",
+            accent: "#f59e0b",
+        },
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn to_anim_pose(pose: VoicePose) -> AnimPose {
+    match pose {
+        VoicePose::Idle => AnimPose::Idle,
+        VoicePose::Listening => AnimPose::Listening,
+        VoicePose::Thinking => AnimPose::Thinking,
+        VoicePose::Speaking => AnimPose::Speaking,
+        VoicePose::Delighted => AnimPose::Delighted,
+        VoicePose::Startled => AnimPose::Startled,
+        VoicePose::Shy => AnimPose::Shy,
+        VoicePose::Sleepy => AnimPose::Sleepy,
+    }
+}
+
+/// Maps a [`TermColor`] onto an HTML colour string using the active BBS palette.
+pub fn resolve_term_color(
+    color: TermColor,
+    is_fg: bool,
+    bold: bool,
+    pal: PhosphorPalette,
+) -> String {
+    match color {
+        TermColor::Default => {
+            if is_fg {
+                pal.fg.to_owned()
+            } else {
+                pal.bg.to_owned()
+            }
+        }
+        TermColor::Rgb(r, g, b) => format!("rgb({r},{g},{b})"),
+        TermColor::Indexed(idx) => {
+            let idx = if is_fg && bold && idx < 8 {
+                idx + 8
+            } else {
+                idx
+            };
+            match idx {
+                0 => "#0b0f17".to_owned(),
+                1 => "#ef4444".to_owned(),
+                2 => "#4ade80".to_owned(),
+                3 => "#fbbf24".to_owned(),
+                4 => "#60a5fa".to_owned(),
+                5 => "#c084fc".to_owned(),
+                6 => "#2dd4bf".to_owned(),
+                7 => "#e2e8f0".to_owned(),
+                8 => "#475569".to_owned(),
+                9 => "#f87171".to_owned(),
+                10 => "#86efac".to_owned(),
+                11 => "#fde047".to_owned(),
+                12 => "#93c5fd".to_owned(),
+                13 => "#e9d5ff".to_owned(),
+                14 => "#5eead4".to_owned(),
+                15 => "#f8fafc".to_owned(),
+                16..=231 => {
+                    let n = idx - 16;
+                    let r = (n / 36) * 51;
+                    let g = ((n / 6) % 6) * 51;
+                    let b = (n % 6) * 51;
+                    format!("rgb({r},{g},{b})")
+                }
+                232..=255 => {
+                    let v = 8 + (idx - 232) * 10;
+                    format!("rgb({v},{v},{v})")
+                }
+            }
+        }
+    }
+}
+
+/// Renders a [`VtTerminal`] grid onto a 2D `<canvas>` using geometric 2×4
+/// Braille dots for `U+2800..=U+28FF` and monospace glyphs for all other cells.
+#[cfg(target_arch = "wasm32")]
+fn draw_terminal_canvas(
+    canvas: &web_sys::HtmlCanvasElement,
+    term: &VtTerminal,
+    scroll_offset: usize,
+    pal: PhosphorPalette,
+    show_cursor: bool,
+) {
+    use wasm_bindgen::JsCast;
+
+    let Ok(Some(ctx_val)) = canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = ctx_val.dyn_into::<web_sys::CanvasRenderingContext2d>() else {
+        return;
+    };
+
+    let cols = term.cols().max(1);
+    let rows = term.rows().max(1);
+    let w = canvas.width().max(1) as f64;
+    let h = canvas.height().max(1) as f64;
+    let cell_w = w / cols as f64;
+    let cell_h = h / rows as f64;
+
+    ctx.set_fill_style_str(pal.bg);
+    ctx.fill_rect(0.0, 0.0, w, h);
+
+    let font_px = (cell_h * 0.82).clamp(8.0, 22.0);
+    let font_regular =
+        format!("{font_px:.1}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace");
+    let font_bold = format!(
+        "bold {font_px:.1}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+    );
+    ctx.set_text_baseline("top");
+
+    let (cur_x, cur_y) = term.cursor();
+    let dot_r = (cell_w.min(cell_h * 0.5) * 0.22).max(1.0);
+
+    for r in 0..rows {
+        let line = term.visible_row(r, scroll_offset);
+        let y = r as f64 * cell_h;
+        for (c, cell) in line.iter().enumerate() {
+            let x = c as f64 * cell_w;
+            let (fg_c, bg_c) = if cell.inverse {
+                (cell.bg, cell.fg)
+            } else {
+                (cell.fg, cell.bg)
+            };
+
+            if bg_c != TermColor::Default || cell.inverse {
+                let bg_str = resolve_term_color(bg_c, false, false, pal);
+                ctx.set_fill_style_str(&bg_str);
+                ctx.fill_rect(x, y, cell_w + 0.5, cell_h + 0.5);
+            }
+
+            if cell.ch != ' ' {
+                let fg_str = if cell.dim && fg_c == TermColor::Default {
+                    pal.dim.to_owned()
+                } else {
+                    resolve_term_color(fg_c, true, cell.bold, pal)
+                };
+                ctx.set_fill_style_str(&fg_str);
+
+                if let Some(mask) = braille_dots(cell.ch) {
+                    // Geometric 2×4 Braille dot matrix: crisp on every phone DPI.
+                    const BITS: [(u8, f64, f64); 8] = [
+                        (0x01, 0.28, 0.14),
+                        (0x02, 0.28, 0.38),
+                        (0x04, 0.28, 0.62),
+                        (0x40, 0.28, 0.86),
+                        (0x08, 0.72, 0.14),
+                        (0x10, 0.72, 0.38),
+                        (0x20, 0.72, 0.62),
+                        (0x80, 0.72, 0.86),
+                    ];
+                    for (bit, dx, dy) in BITS {
+                        if (mask & bit) != 0 {
+                            ctx.begin_path();
+                            let _ = ctx.arc(
+                                x + cell_w * dx,
+                                y + cell_h * dy,
+                                dot_r,
+                                0.0,
+                                std::f64::consts::TAU,
+                            );
+                            ctx.fill();
+                        }
+                    }
+                } else {
+                    ctx.set_font(if cell.bold { &font_bold } else { &font_regular });
+                    let mut s = [0u8; 4];
+                    let text = cell.ch.encode_utf8(&mut s);
+                    let _ = ctx.fill_text(text, x + 0.5, y + cell_h * 0.08);
+                }
+            }
+
+            if show_cursor && scroll_offset == 0 && r == cur_y && c == cur_x {
+                ctx.set_fill_style_str(pal.accent);
+                ctx.fill_rect(x, y + cell_h * 0.82, cell_w, cell_h * 0.18);
+            }
+        }
+    }
+}
+
+/// Renders one `stratum-animation` scene frame onto a `<canvas>` by feeding
+/// its ANSI-escaped Braille rows through a scratch [`VtTerminal`].
+#[cfg(target_arch = "wasm32")]
+fn draw_animation_scene(
+    canvas: &web_sys::HtmlCanvasElement,
+    cols: u16,
+    rows: u16,
+    scene: AnimScene,
+    seconds: f64,
+    hosts: &[TelemetryHost],
+    pal: PhosphorPalette,
+) {
+    let anim_hosts: Vec<AnimHost> = hosts
+        .iter()
+        .map(|h| AnimHost {
+            name: h.name.clone(),
+            sample: Some((h.age_secs, f64::from(h.cpu_pct), f64::from(h.ram_pct))),
+        })
+        .collect();
+    let voice = matches!(scene, AnimScene::Voice(_));
+    let lines = stratum_animation::render(
+        (cols, rows),
+        scene,
+        seconds,
+        &anim_hosts,
+        AnimPlayback::Playing,
+    );
+    let mut grid = VtTerminal::new(usize::from(cols), usize::from(rows));
+    for (idx, line) in lines.iter().enumerate() {
+        // The terminal demo prints its own keyboard shortcuts and simulated
+        // status around the artwork. Neither describes this web client.
+        if !voice || (2..lines.len().saturating_sub(4)).contains(&idx) {
+            grid.feed(line.as_bytes());
+        }
+        if idx + 1 < lines.len() {
+            grid.feed(b"\r\n");
+        }
+    }
+    draw_terminal_canvas(canvas, &grid, 0, pal, false);
+}
+
+#[cfg(target_arch = "wasm32")]
+struct LiveStream {
+    socket: web_sys::WebSocket,
+    _open: wasm_bindgen::closure::Closure<dyn FnMut()>,
+    _message: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::MessageEvent)>,
+    _close: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::CloseEvent)>,
+    _error: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+}
+
+// The local StoredValue owns the handlers, including when access is revoked
+// and the BBS unmounts this component without an explicit Disconnect.
+#[cfg(target_arch = "wasm32")]
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onclose(None);
+        self.socket.set_onerror(None);
+        let _ = self.socket.close();
+    }
+}
+
+/// Live Stratum terminal, voice and telemetry using the BBS shell palette.
+#[component]
+pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
+    let auth = use_auth();
+    let nodes_sig = RwSignal::new(configured_mesh_nodes());
+    let selected_idx = RwSignal::new(0usize);
+    let active_tab = RwSignal::new(StratumTab::Text);
+    let terrain_mode = RwSignal::new(false);
+
+    let connected = RwSignal::new(false);
+    let connecting = RwSignal::new(false);
+    let status_line = RwSignal::new("Detached".to_owned());
+    let error_msg = RwSignal::new(Option::<String>::None);
+
+    let terminal_sv = StoredValue::new_local(VtTerminal::new(80, 24));
+    let terminal_rev = RwSignal::new(0u64);
+    let scroll_offset = RwSignal::new(0usize);
+    let cmd_input = RwSignal::new(String::new());
+
+    let windows = RwSignal::new(windows::Windows::default());
+    let advertised = RwSignal::new(false);
+    let owner = RwSignal::new(None::<String>);
+    let key = auth.pubkey();
+    let authenticated = auth.is_authenticated();
+    let zones = crate::stores::zone_access::use_zone_access();
+    let principal = Memo::new(move |_| {
+        key.get()
+            .filter(|k| authenticated.get() && zones.can_access_stratum_mesh(Some(k)))
+    });
+    #[cfg(target_arch = "wasm32")]
+    let pose = RwSignal::new(VoicePose::Idle);
+    let probes = RwSignal::new(Vec::<String>::new());
+    let telemetry_hosts = RwSignal::new(Vec::<TelemetryHost>::new());
+    #[cfg(target_arch = "wasm32")]
+    let ws_sv = StoredValue::new_local(Option::<LiveStream>::None);
+    #[cfg(target_arch = "wasm32")]
+    let generation = StoredValue::new(0u64);
+
+    let text_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let voice_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let tele_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+
+    let active_node = Memo::new(move |_| {
+        let list = nodes_sig.get();
+        let idx = selected_idx.get();
+        list.get(idx).cloned().or_else(|| list.into_iter().next())
+    });
+
+    let active_palette = Memo::new(move |_| phosphor_palette(&theme.get()));
+
+    // A closed socket must never look like a successful command.
+    let send_pty_bytes = move |bytes: &[u8]| -> bool {
+        if bytes.is_empty()
+            || !connected.get_untracked()
+            || windows.with_untracked(windows::Windows::input_frozen)
+            || owner.get_untracked() != principal.get_untracked()
+        {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if ws_sv.with_value(|slot| {
+            slot.as_ref().is_some_and(|live| {
+                live.socket.ready_state() == web_sys::WebSocket::OPEN
+                    && live.socket.send_with_u8_array(bytes).is_ok()
+            })
+        }) {
+            return true;
+        }
+        error_msg.set(Some(
+            "Could not send input. Check the connection.".to_owned(),
+        ));
+        false
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    // Helper: feed incoming PTY bytes + apply any untrusted display-only OSC 7701 events.
+    let ingest_pty = Callback::new(move |bytes: Vec<u8>| {
+        let mut events = Vec::new();
+        terminal_sv.update_value(|t| {
+            t.feed(&bytes);
+            events = t.drain_osc_events();
+        });
+        terminal_rev.update(|n| *n = n.wrapping_add(1));
+        for ev in events {
+            match ev {
+                Osc7701Event::Pose(_) | Osc7701Event::Say(_) => (),
+                Osc7701Event::Telemetry(hosts) => {
+                    telemetry_hosts.set(hosts);
+                }
+            }
+        }
+    });
+
+    // Disconnect active WS cleanly.
+    let disconnect_ws = Callback::new(move |()| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            generation.update_value(|n| *n = n.wrapping_add(1));
+
+            ws_sv.set_value(None);
+        }
+        connected.set(false);
+        connecting.set(false);
+        windows.set(windows::Windows::default());
+        advertised.set(false);
+        if active_tab.get_untracked() == StratumTab::Voice {
+            active_tab.set(StratumTab::Text);
+        }
+        owner.set(None);
+        cmd_input.set(String::new());
+        terminal_sv.set_value(VtTerminal::new(80, 24));
+        terminal_rev.update(|n| *n = n.wrapping_add(1));
+        status_line.set("Detached".to_owned());
+    });
+
+    // Switch federated mesh node (anti-footgun: closes WS, clears unsent voice draft).
+    let select_node = Callback::new(move |idx: usize| {
+        if idx == selected_idx.get_untracked() {
+            return;
+        }
+        disconnect_ws.run(());
+        scroll_offset.set(0);
+        telemetry_hosts.set(Vec::new());
+
+        selected_idx.set(idx);
+
+        error_msg.set(None);
+        if let Some(node) = nodes_sig.get_untracked().get(idx).cloned() {
+            status_line.set(format!(
+                "Selected {} ({}) — detached",
+                node.alias, node.origin
+            ));
+        }
+    });
+
+    Effect::new(move |_| {
+        if owner.get().is_some() && owner.get() != principal.get() {
+            disconnect_ws.run(());
+        }
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let control = move |frame: &str| {
+        ws_sv.with_value(|slot| {
+            slot.as_ref().is_some_and(|live| {
+                live.socket.ready_state() == web_sys::WebSocket::OPEN
+                    && live.socket.send_with_str(frame).is_ok()
+            })
+        })
+    };
+    #[cfg(target_arch = "wasm32")]
+    let pin = Callback::new(move |()| {
+        if !connected.get_untracked() || owner.get_untracked() != principal.get_untracked() {
+            return;
+        }
+        let started = cmd_input
+            .try_update(|draft| windows.try_update(|w| w.pin_over(draft)).flatten())
+            .flatten();
+        if let Some(frame) = started {
+            if !control(&frame) {
+                return disconnect_ws.run(());
+            }
+            let attempt = generation.get_value();
+            wasm_bindgen_futures::spawn_local(async move {
+                crate::stratum::sleep_ms(10000).await;
+                if generation.try_get_value() == Some(attempt)
+                    && windows.with_untracked(|w| w.pending.is_some() || w.entries.is_empty())
+                {
+                    disconnect_ws.run(());
+                }
+            });
+        }
+    });
+    // Attach to currently selected Stratum node via NIP-98 + browser WS ticket.
+    let on_attach = Callback::new(move |()| {
+        let Some(node) = active_node.get_untracked() else {
+            error_msg.set(Some("No Stratum mesh node configured.".to_owned()));
+            return;
+        };
+        let Some(signer) = auth.get_signer() else {
+            error_msg.set(Some("Sign in with your key or passkey first.".to_owned()));
+            return;
+        };
+        let Some(account) = principal
+            .get_untracked()
+            .filter(|key| key == signer.public_key())
+        else {
+            return;
+        };
+        disconnect_ws.run(());
+        owner.set(Some(account));
+        error_msg.set(None);
+        connecting.set(true);
+        status_line.set(format!("Signing attach ticket for {}…", node.alias));
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let attempt = generation.get_value();
+            wasm_bindgen_futures::spawn_local(async move {
+                let reply =
+                    crate::stratum::session::request_attach_ticket(&*signer, &node, 80, 24).await;
+                if generation.try_with_value(|n| *n) != Some(attempt) {
+                    return;
+                }
+                match reply {
+                    Ok(ticket) => {
+                        if ticket.session != node.session
+                            || owner.get_untracked() != principal.get_untracked()
+                        {
+                            return disconnect_ws.run(());
+                        }
+                        status_line.set(format!(
+                            "Opening stream to {} (slot {}, session {})…",
+                            node.alias, ticket.slot, ticket.session
+                        ));
+                        match crate::stratum::session::open_session_websocket(&node, &ticket.ticket)
+                        {
+                            Ok(ws) => {
+                                use wasm_bindgen::closure::Closure;
+                                use wasm_bindgen::JsCast;
+
+                                let alias_open = node.alias.clone();
+                                let opening = ws.clone();
+                                let onopen = Closure::<dyn FnMut()>::new(move || {
+                                    connecting.set(false);
+                                    if opening.protocol()
+                                        != crate::stratum::session::ATTACH_WS_SUBPROTOCOL
+                                    {
+                                        return disconnect_ws.run(());
+                                    }
+                                    connected.set(true);
+                                    if ticket.voice {
+                                        advertised.set(true);
+                                        windows.update(|w| {
+                                            w.probe();
+                                        });
+                                        control(windows::LIST);
+                                    }
+                                    status_line.set(format!("LIVE :: {alias_open}"));
+                                });
+                                ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+
+                                let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+                                    move |ev: web_sys::MessageEvent| {
+                                        if let Ok(ab) = ev.data().dyn_into::<js_sys::ArrayBuffer>()
+                                        {
+                                            let arr = js_sys::Uint8Array::new(&ab);
+                                            ingest_pty.run(arr.to_vec());
+                                        } else if let Some(text) = ev.data().as_string() {
+                                            let Some(action) = cmd_input
+                                                .try_update(|draft| {
+                                                    windows
+                                                        .try_update(|w| w.reply_over(draft, &text))
+                                                })
+                                                .flatten()
+                                            else {
+                                                return;
+                                            };
+                                            match action {
+                                                windows::Action::Resume(frame) => {
+                                                    terminal_sv.set_value(VtTerminal::new(80, 24));
+                                                    terminal_rev.update(|n| *n = n.wrapping_add(1));
+                                                    if !control(&frame) {
+                                                        return disconnect_ws.run(());
+                                                    }
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        crate::stratum::sleep_ms(1100).await;
+                                                        if generation.try_get_value()
+                                                            == Some(attempt)
+                                                            && windows.try_update(|w| w.probe())
+                                                                == Some(true)
+                                                        {
+                                                            control(windows::LIST);
+                                                        }
+                                                    });
+                                                }
+                                                windows::Action::Close => disconnect_ws.run(()),
+                                                _ => (),
+                                            }
+                                        }
+                                    },
+                                );
+                                ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+
+                                let alias_close = node.alias.clone();
+                                let onclose = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(
+                                    move |ev: web_sys::CloseEvent| {
+                                        connecting.set(false);
+                                        connected.set(false);
+                                        advertised.set(false);
+                                        cmd_input.set(String::new());
+                                        if active_tab.get_untracked() == StratumTab::Voice {
+                                            active_tab.set(StratumTab::Text);
+                                        }
+                                        status_line.set(format!(
+                                            "Closed :: {alias_close} (code {})",
+                                            ev.code()
+                                        ));
+                                    },
+                                );
+                                ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+                                let onerror = Closure::<dyn FnMut(web_sys::Event)>::new(
+                                    move |_| {
+                                        connecting.set(false);
+                                        connected.set(false);
+                                        advertised.set(false);
+                                        cmd_input.set(String::new());
+                                        if active_tab.get_untracked() == StratumTab::Voice {
+                                            active_tab.set(StratumTab::Text);
+                                        }
+                                        status_line.set("Detached".to_owned());
+                                        error_msg.set(Some(
+                                            "WebSocket stream refused or unreachable. Verify node.session_browser_origins includes this origin."
+                                                .to_owned(),
+                                        ));
+                                    },
+                                );
+                                ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+
+                                ws_sv.set_value(Some(LiveStream {
+                                    socket: ws,
+                                    _open: onopen,
+                                    _message: onmessage,
+                                    _error: onerror,
+                                    _close: onclose,
+                                }));
+                            }
+                            Err(e) => {
+                                connecting.set(false);
+                                status_line.set("Detached".to_owned());
+                                error_msg.set(Some(e));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        connecting.set(false);
+                        status_line.set("Detached".to_owned());
+                        error_msg.set(Some(format!("Could not attach to {}. {e}", node.alias)));
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = signer;
+            connecting.set(false);
+        }
+    });
+
+    // Probe all configured federated mesh nodes for live reachability + RTT.
+    let on_probe_mesh = move |_| {
+        let list = nodes_sig.get_untracked();
+        if !list.is_empty() {
+            active_tab.set(StratumTab::Telemetry);
+            probes.set(vec!["Checking public notices…".to_owned()]);
+            #[cfg(target_arch = "wasm32")]
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut results = Vec::with_capacity(list.len());
+                for node in list {
+                    let (ok, rtt) = crate::stratum::session::probe_node_reachability(&node).await;
+                    let result = match (ok, rtt) {
+                        (true, Some(ms)) => format!("notice {ms} ms"),
+                        (true, None) => "notice available".to_owned(),
+                        (false, _) => "notice unavailable".to_owned(),
+                    };
+                    results.push(format!("{} · {}", node.alias, result));
+                    if probes.try_get_untracked().is_none() {
+                        return;
+                    }
+                }
+                probes.set(results);
+            });
+        }
+    };
+
+    // Redraw text terminal canvas whenever bytes arrive or palette/scroll changes.
+    #[cfg(target_arch = "wasm32")]
+    {
+        Effect::new(move |_| {
+            let _rev = terminal_rev.get();
+            let _tab = active_tab.get();
+            let pal = active_palette.get();
+            let offset = scroll_offset.get();
+            if let Some(canvas) = text_canvas_ref.get() {
+                terminal_sv.with_value(|term| {
+                    draw_terminal_canvas(&canvas, term, offset, pal, true);
+                });
+            }
+        });
+    }
+
+    // 15 fps animation loop for Capybara Voice scene and Graphical Telemetry globe.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let start_ms = js_sys::Date::now();
+        let tick = RwSignal::new(0u64);
+        Effect::new(move |_| {
+            use wasm_bindgen::closure::Closure;
+            use wasm_bindgen::JsCast;
+            if active_tab.get() == StratumTab::Text {
+                return;
+            }
+            if let Some(w) = web_sys::window() {
+                let cb = Closure::<dyn FnMut()>::new(move || {
+                    tick.update(|n| *n = n.wrapping_add(1));
+                });
+                if let Ok(id) = w.set_interval_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    66,
+                ) {
+                    let cb_sv = StoredValue::new_local(cb);
+                    on_cleanup(move || {
+                        if let Some(w) = web_sys::window() {
+                            w.clear_interval_with_handle(id);
+                        }
+                        cb_sv.dispose();
+                    });
+                }
+            }
+        });
+
+        Effect::new(move |_| {
+            let _ = tick.get();
+            let tab = active_tab.get();
+            let pal = active_palette.get();
+            let elapsed = (js_sys::Date::now() - start_ms) / 1000.0;
+            if tab == StratumTab::Voice {
+                if let Some(canvas) = voice_canvas_ref.get() {
+                    let pose = pose.get();
+                    draw_animation_scene(
+                        &canvas,
+                        84,
+                        28,
+                        AnimScene::Voice(Some(to_anim_pose(pose))),
+                        elapsed,
+                        &[],
+                        pal,
+                    );
+                }
+            } else if tab == StratumTab::Telemetry {
+                if let Some(canvas) = tele_canvas_ref.get() {
+                    let hosts = telemetry_hosts.get();
+                    let scene = if terrain_mode.get() {
+                        AnimScene::Terrain
+                    } else {
+                        AnimScene::Federation
+                    };
+                    draw_animation_scene(&canvas, 96, 30, scene, elapsed, &hosts, pal);
+                }
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    let speech = move || {
+        view! {
+            <crate::stratum::speech::bbs::Choice windows pin pose advertised
+                node=Signal::derive(move||if connected.get() && active_tab.get()==StratumTab::Voice{active_node.get()}else{None})
+                owner=Signal::derive(move||owner.get().filter(|o|principal.get().as_ref()==Some(o))) send=Callback::new(move|line:String|send_pty_bytes(line.as_bytes()))/>
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let speech = || ();
+    view! {
+        <section
+            class="stratum-mesh-shell rounded-xl border p-3 sm:p-4 font-mono space-y-3"
+            style=move || {
+                let p = active_palette.get();
+                format!(
+                    "background:{}; color:{}; border-color:{};",
+                    p.bg, p.fg, p.accent
+                )
+            }
+        >
+            // ── Top BBS Status & Mesh Switcher Bar ──
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-2" style=move || format!("border-color:{};", active_palette.get().dim)>
+                <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-bold tracking-wider text-sm">">_ STRATUM MESH"</span>
+                    <span class="text-xs px-2 py-0.5 rounded border" style=move || format!("border-color:{};", active_palette.get().accent)>
+                        {move || active_node.get().map(|n| n.alias).unwrap_or_else(|| "No node".to_owned())}
+                    </span>
+                    <span class="text-xs opacity-80" role="status">{move || status_line.get()}</span>
+                </div>
+            </div>
+
+            // ── Cross-Federation Mesh Node Picker ──
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="opacity-70 uppercase">"Mesh Nodes:"</span>
+                {move || {
+                    let list = nodes_sig.get();
+                    if list.is_empty() {
+                        view! { <span class="opacity-70">"No mesh nodes configured"</span> }.into_any()
+                    } else {
+                        list.into_iter().enumerate().map(|(idx, node)| {
+                            let is_sel = move || selected_idx.get() == idx;
+                            let pal = active_palette.get();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="px-2.5 py-1 rounded border font-semibold transition-opacity"
+                                    style=move || if is_sel() {
+                                        format!("border-color:{}; background:{}; color:{};", pal.accent, pal.accent, pal.bg)
+                                    } else {
+                                        format!("border-color:{}; color:{}; opacity:0.8;", pal.dim, pal.fg)
+                                    }
+                                    aria-pressed=move || is_sel().to_string()
+                                    on:click=move |_| select_node.run(idx)
+                                >
+                                    {node.alias}
+                                </button>
+                            }
+                        }).collect_view().into_any()
+                    }
+                }}
+                <div class="ml-auto flex items-center gap-1.5 flex-wrap">
+                    <Show
+                        when=move || connected.get()
+                        fallback=move || view! {
+                            <button
+                                type="button"
+                                class="px-3 py-1 rounded border font-bold"
+                                disabled=move || active_node.get().is_none()
+                                on:click=move |_| if connecting.get_untracked() { disconnect_ws.run(()) } else { on_attach.run(()) }
+                            >
+                                {move || if connecting.get() { "CANCEL ATTACH" } else { "ATTACH LIVE" }}
+                            </button>
+                        }
+                    >
+                        <button
+                            type="button"
+                            class="px-3 py-1 rounded border border-red-400 text-red-300 font-bold"
+                            on:click=move |_| disconnect_ws.run(())
+                        >
+                            "DISCONNECT"
+                        </button>
+                    </Show>
+                    <button
+                        type="button"
+                        class="px-2.5 py-1 rounded border opacity-85 hover:opacity-100"
+                        on:click=on_probe_mesh
+                    >
+                        "PROBE MESH"
+                    </button>
+                </div>
+            </div>
+
+            {move || error_msg.get().map(|msg| view! {
+                <div class="text-xs rounded border border-red-500/60 bg-red-950/60 text-red-200 px-3 py-2">
+                    {msg}
+                </div>
+            })}
+
+            // ── Primary BBS Sub-Tabs: Text | Voice | Telemetry ──
+            <div class="grid grid-cols-3 gap-2 text-xs sm:text-sm font-bold">
+                <button
+                    type="button"
+                    class="py-2 px-3 rounded border text-center"
+                    style=move || if active_tab.get() == StratumTab::Text {
+                        let p = active_palette.get();
+                        format!("background:{}; color:{}; border-color:{};", p.accent, p.bg, p.accent)
+                    } else {
+                        let p = active_palette.get();
+                        format!("border-color:{}; color:{};", p.dim, p.fg)
+                    }
+                    aria-pressed=move || (active_tab.get() == StratumTab::Text).to_string()
+                    on:click=move |_| active_tab.set(StratumTab::Text)
+                >
+                    "BBS TEXT"
+                </button>
+                <button
+                    type="button"
+                    class="py-2 px-3 rounded border text-center"
+                    style=move || if active_tab.get() == StratumTab::Voice {
+                        let p = active_palette.get();
+                        format!("background:{}; color:{}; border-color:{};", p.accent, p.bg, p.accent)
+                    } else {
+                        let p = active_palette.get();
+                        format!("border-color:{}; color:{};", p.dim, p.fg)
+                    }
+                    disabled=move|| !connected.get()
+                    title="Attach first. Browser speech requires separate consent."
+                    aria-pressed=move || (active_tab.get() == StratumTab::Voice).to_string()
+                    on:click=move |_| active_tab.set(StratumTab::Voice)
+                >
+                    "VOICE"
+                </button>
+                <button
+                    type="button"
+                    class="py-2 px-3 rounded border text-center"
+                    style=move || if active_tab.get() == StratumTab::Telemetry {
+                        let p = active_palette.get();
+                        format!("background:{}; color:{}; border-color:{};", p.accent, p.bg, p.accent)
+                    } else {
+                        let p = active_palette.get();
+                        format!("border-color:{}; color:{};", p.dim, p.fg)
+                    }
+                    aria-pressed=move || (active_tab.get() == StratumTab::Telemetry).to_string()
+                    on:click=move |_| active_tab.set(StratumTab::Telemetry)
+                >
+                    "TELEMETRY"
+                </button>
+            </div>
+
+            // ── TAB 1: BBS-STYLE TEXT TERMINAL ──
+            <Show when=move || active_tab.get() == StratumTab::Text>
+                <div class="space-y-2">
+                    <div class="rounded border overflow-hidden" style=move || format!("border-color:{};", active_palette.get().dim)>
+                        <canvas
+                            node_ref=text_canvas_ref
+                            width="960"
+                            height="480"
+                            class="w-full h-auto block"
+                            aria-label="Stratum BBS text terminal canvas"
+                        />
+                    </div>
+                    // Mobile accessory keybar + tmux tab quick-switchers
+                    <div class="flex flex-wrap gap-1.5 text-xs">
+                        {[
+                            ("ESC", b"\x1b".to_vec()),
+                            ("TAB", b"\t".to_vec()),
+                            ("CTRL-C", b"\x03".to_vec()),
+                            ("CTRL-D", b"\x04".to_vec()),
+                            ("↑", b"\x1b[A".to_vec()),
+                            ("↓", b"\x1b[B".to_vec()),
+                            ("←", b"\x1b[D".to_vec()),
+                            ("→", b"\x1b[C".to_vec()),
+                            ("ENTER", b"\r".to_vec()),
+                        ].into_iter().map(|(label, seq)| {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="px-2 py-1 rounded border"
+                                    disabled=move || !connected.get()
+                                    on:click=move |_| { send_pty_bytes(&seq); }
+                                >
+                                    {label}
+                                </button>
+                            }
+                        }).collect_view()}
+                        {(0u8..=5u8).map(|win| {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="px-2 py-1 rounded border opacity-80"
+                                    title="Switch tmux window"
+                                    disabled=move || !connected.get()
+                                    on:click=move |_| { send_pty_bytes(&[0x02, b'0' + win]); }
+                                >
+                                    {format!("T{win}")}
+                                </button>
+                            }
+                        }).collect_view()}
+                        <button
+                            type="button"
+                            class="px-2 py-1 rounded border ml-auto"
+                            on:click=move |_| scroll_offset.update(|o| *o = o.saturating_add(5))
+                        >
+                            "PGUP"
+                        </button>
+                        <button
+                            type="button"
+                            class="px-2 py-1 rounded border"
+                            on:click=move |_| scroll_offset.set(0)
+                        >
+                            "LIVE"
+                        </button>
+                    </div>
+                    // Direct command input bar for mobile soft keyboards
+                    <form
+                        class="flex gap-2"
+                        on:submit=move |ev: leptos::ev::SubmitEvent| {
+                            ev.prevent_default();
+                            let line = cmd_input
+                                .with_untracked(|draft| windows.with_untracked(|w| w.command_line(draft)));
+                            if line.is_some_and(|bytes| send_pty_bytes(&bytes)) {
+                                cmd_input.set(String::new());
+                            }
+                        }
+                    >
+                        <input
+                            type="text"
+                            class="flex-1 rounded border bg-black/50 px-3 py-2 text-sm focus:outline-none"
+                            style=move || format!("border-color:{}; color:{};", active_palette.get().dim, active_palette.get().fg)
+                            placeholder="Type command for active pane…"
+                            prop:value=move || cmd_input.get()
+                            disabled=move || windows.with(windows::Windows::input_frozen)
+                            on:input=move |ev| {
+                                let typed = event_target_value(&ev);
+                                cmd_input.update(|draft| {
+                                    windows.with_untracked(|w| w.type_into(draft, typed));
+                                });
+                            }
+                        />
+                        <button
+                            type="submit"
+                            disabled=move || !connected.get() || windows.with(windows::Windows::input_frozen)
+                            class="px-4 py-2 rounded border font-bold text-xs"
+                        >
+                            "RUN ↵"
+                        </button>
+                    </form>
+                </div>
+            </Show>
+
+            // ── TAB 2: VOICE COCKPIT ──
+            <Show when=move || active_tab.get() == StratumTab::Voice>
+                <div class="space-y-3">
+                    <div class="rounded border overflow-hidden" style=move || format!("border-color:{};", active_palette.get().dim)>
+                        <canvas
+                            node_ref=voice_canvas_ref
+                            width="840"
+                            height="420"
+                            class="w-full h-auto block"
+                            aria-label="Capybara voice avatar canvas"
+                        />
+                    </div>
+
+                    <p role="status">{move||{
+                        if !connected.get(){return "Attach a workspace to use voice.".to_owned();}
+                        windows.with(|w|{
+                            if w.pending.is_some(){return "Confirming window…".to_owned();}
+                            let Some(node)=active_node.get() else{return String::new();};
+                            let target=w.entries.iter().find(|t|t.active && w.pinned.as_ref()==Some(&t.id))
+                                .map(|t|format!("{} ({})",t.name,t.id)).unwrap_or_else(||"Shared session · active window can change".into());
+                            format!("{} / {} / {target}",node.alias,node.session)
+                        })
+                    }}</p>
+                    <pre data-session-output="" tabindex="0" aria-label="Window output for selection" style="max-height:9rem;overflow:auto;user-select:text">{move||{
+                        terminal_rev.track();
+                        if connected.get() {terminal_sv.with_value(|t|t.screen_text().join("\n").trim_end().to_string())}else{String::new()}
+                    }}</pre>
+                    {speech}
+                </div>
+            </Show>
+
+            // ── TAB 3: GRAPHICAL FEDERATION TELEMETRY ──
+            <Show when=move || active_tab.get() == StratumTab::Telemetry>
+                <div class="space-y-3">
+                    <div class="flex items-center justify-between text-xs">
+                        <span>"MESH TELEMETRY"</span>
+                        <button
+                            type="button"
+                            class="px-2.5 py-1 rounded border"
+                            on:click=move |_| terrain_mode.update(|v| *v = !*v)
+                        >
+                            {move || if terrain_mode.get() { "SCENE: TERRAIN" } else { "SCENE: FEDERATION GLOBE" }}
+                        </button>
+                    </div>
+                    <div class="rounded border overflow-hidden" style=move || format!("border-color:{};", active_palette.get().dim)>
+                        <canvas
+                            node_ref=tele_canvas_ref
+                            width="960"
+                            height="450"
+                            class="w-full h-auto block"
+                            aria-label="Stratum federation graphical telemetry canvas"
+                        />
+                    </div>
+                    <div class="text-xs" role="status">
+                        <p>"Probes check public notices only. Attach Live tests session access."</p>
+                        {move || probes.get().join("  |  ")}
+                    </div>
+                    <Show when=move || telemetry_hosts.get().is_empty()>
+                        <p class="text-xs">"No telemetry samples received."</p>
+                    </Show>
+                    // Live telemetry cards for each federated host
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        {move || telemetry_hosts.get().into_iter().map(|h| {
+                            let stale = h.age_secs > 330;
+                            let rtt_str = h.rtt_ms.map(|ms| format!("{ms}ms")).unwrap_or_else(|| "—".to_owned());
+                            let state_label = match h.reachable {
+                                Some(true) => "ONLINE",
+                                Some(false) => "UNREACHABLE",
+                                None if stale => "STALE",
+                                None => "MESH SAMPLE",
+                            };
+                            view! {
+                                <div
+                                    class="rounded border p-2.5 space-y-1.5"
+                                    style=move || format!("border-color:{};", if stale { "#f59e0b" } else { active_palette.get().dim })
+                                >
+                                    <div class="flex items-center justify-between font-bold">
+                                        <span>{h.name}</span>
+                                        <span class="opacity-80">{format!("{state_label} · {rtt_str}")}</span>
+                                    </div>
+                                    <div class="flex items-center justify-between opacity-85">
+                                        <span>{format!("CPU {}%", h.cpu_pct)}</span>
+                                        <span>{format!("RAM {}%", h.ram_pct)}</span>
+                                        <span>{format!("age {}s", h.age_secs)}</span>
+                                    </div>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                </div>
+            </Show>
+        </section>
+    }
+}

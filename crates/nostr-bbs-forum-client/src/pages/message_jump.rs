@@ -151,7 +151,7 @@ pub fn MessageJumpPage() -> impl IntoView {
         let hint_for_events = hinted.clone();
         let on_event = Rc::new(move |ev: NostrEvent| {
             let outer_is_target = ev.id.eq_ignore_ascii_case(&wanted);
-            if nostr_bbs_core::sealed::parse_sealed(&ev.tags).is_none() {
+            if nostr_bbs_sealed_original::parse_sealed(&ev.tags).is_none() {
                 if outer_is_target {
                     // Only a plaintext post is one the note view can show; a
                     // live zone-encrypted post resolves through the store.
@@ -304,7 +304,7 @@ pub fn MessageJumpPage() -> impl IntoView {
         let Some(root) = topic_root_of(&focus, &cid, &events) else {
             // Ancestors still streaming in; the effect re-runs. Meanwhile
             // remember the topic the post names, for the give-up path.
-            let guess = nostr_bbs_core::sealed::reply_root_of(&ev).and_then(topic_url);
+            let guess = nostr_bbs_sealed_original::reply_root_of(&ev).and_then(topic_url);
             topic_guess.set_value(guess);
             return;
         };

@@ -149,10 +149,11 @@ pub fn WelcomeOnboarding() -> impl IntoView {
         navigate.with_value(|n| n(&dest, NavigateOptions::default()));
     };
 
+    let leave = crate::zone_crypto::sign_out::use_sign_out();
     let sign_out = move |_: web_sys::MouseEvent| {
         // Signs out and loads the login page itself (after a last
         // subscriptions publish, if one is pending).
-        let _ = auth.logout_to(&crate::app::base_href("/login"));
+        leave.request(crate::app::base_href("/login"), |_| {});
     };
 
     // Bake the key for the installed app, bound to the home zone. Waits for

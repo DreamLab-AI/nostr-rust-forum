@@ -603,7 +603,9 @@ html.bbs-crt-off .bbs-crt::after {
   flex: 0 0 auto;
   white-space: nowrap;
 }
+.bbs-topic-title.bbs-topic-unseen { font-weight: bold; }
 .bbs-topic-title {
+  font-weight: normal;
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -2286,4 +2288,83 @@ html.bbs-reduced-motion .tui-subs-drawer {
   .bbs-post-children {
     margin-left: 0.6rem;
   }
+}
+
+/* ADR-2046. The terminal receives the BBS theme, scanlines and text scale
+   from the shell. Scope its layout here since this client loads no Tailwind. */
+.stratum-mesh-shell {
+  max-width: 64rem;
+  margin-inline: auto;
+  padding: clamp(0.5rem, 2vw, 1rem);
+  border: 1px solid var(--border-bright);
+  overflow-wrap: anywhere;
+}
+.stratum-mesh-shell :is(button, input, textarea) {
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  color: inherit;
+  background: var(--bg-input);
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border-bright);
+}
+.stratum-mesh-shell button {
+  min-height: 2rem;
+  cursor: pointer;
+}
+.stratum-mesh-shell button:enabled:hover {
+  background: var(--accent-soft);
+}
+.stratum-mesh-shell button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.stratum-mesh-shell canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.stratum-mesh-shell .flex {
+  display: flex;
+  gap: 0.4rem;
+}
+.stratum-mesh-shell .flex-wrap { flex-wrap: wrap; }
+.stratum-mesh-shell .items-center { align-items: center; }
+.stratum-mesh-shell .justify-between { justify-content: space-between; }
+.stratum-mesh-shell .ml-auto { margin-left: auto; }
+.stratum-mesh-shell .flex-1 { flex: 1 1 0%; }
+.stratum-mesh-shell .w-full { width: 100%; }
+.stratum-mesh-shell .grid {
+  display: grid;
+  gap: 0.5rem;
+}
+.stratum-mesh-shell .grid-cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.stratum-mesh-shell :is(.flex, .grid) > * { min-width: 0; }
+.stratum-mesh-shell :is(.space-y-2, .space-y-3) > * + *,
+.stratum-mesh-shell > * + * { margin-top: 0.7rem; }
+.stratum-mesh-shell .border { border: 1px solid var(--border-bright); }
+.stratum-mesh-shell .border-b {
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid var(--border-bright);
+}
+.stratum-mesh-shell .rounded { border-radius: 0.2rem; }
+.stratum-mesh-shell .p-3 { padding: 0.75rem; }
+.stratum-mesh-shell :is(.px-3, .p-2\.5):not(button, input, textarea) { padding: 0.5rem; }
+.stratum-mesh-shell .text-xs { font-size: 0.825rem; }
+.stratum-mesh-shell .text-sm { font-size: 0.9rem; }
+.stratum-mesh-shell .font-bold { font-weight: 700; }
+.stratum-mesh-shell .text-red-200 { color: var(--danger); }
+
+@media (min-width: 640px) {
+  .stratum-mesh-shell .sm\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (pointer: coarse), (max-width: 640px) {
+  .stratum-mesh-shell :is(button, input, textarea) {
+    min-height: 44px;
+    padding-inline: 0.35rem;
+  }
+  .stratum-mesh-shell button { min-width: min(44px, 100%); }
+  .stratum-mesh-shell :is(input, textarea) { font-size: 1rem; }
 }

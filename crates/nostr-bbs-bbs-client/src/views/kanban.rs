@@ -2,7 +2,7 @@
 //!
 //! Speaks Kanbanstr-compatible addressable kind-30301 (board) and kind-30302
 //! (card) scoped by `["zone", id]` using `nostr_bbs_core::kanban`, with:
-//! - Multi-author newest-wins card folding (`fold_cards`)
+//! - Multi-author newest-wins card folding (`fold_board_cards`)
 //! - Mobile-friendly column filter tabs + desktop horizontal column grid
 //! - Create card, move card across columns (including approval-gated columns
 //!   raising kind-31402 ActionRequest), and kind-38000 "Send to agent" dispatch!
@@ -13,17 +13,49 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::{Filter, RelayConnection};
+use nostr_bbs_client_core::stores::kanban_ask::ask_to_move;
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
-use nostr_bbs_core::governance::KIND_ACTION_REQUEST;
 use nostr_bbs_core::kanban::{
-    fold_cards, KanbanBoard, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
-    PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
+    create_agent_intent_signer, create_card_signer, fold_board_cards, CardInput, KanbanBoard,
+    KanbanCard, KIND_KANBAN_BOARD, KIND_KANBAN_CARD, RANK_TAG, STATUS_TAG,
 };
 
 use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
 use crate::router::{use_router, Route};
+
+/// The cards `board` shows, from every card version received.
+fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCard> {
+    let mut cards = fold_board_cards(board, versions);
+    cards.retain(|c| !c.deleted);
+    cards
+}
+
+/// `card` moved to `target`.
+fn moved_card(card: &KanbanCard, target: String) -> CardInput {
+    CardInput {
+        d_tag: Some(card.d_tag.clone()),
+        board: card.board.clone(),
+        title: card.title.clone(),
+        description: card.description.clone(),
+        column: target,
+        rank: card.rank,
+        assignees: card.assignees.clone(),
+        due: card.due,
+        zone: card.zone.clone(),
+        pending_move: None,
+        deleted: card.deleted,
+    }
+}
+
+/// Whether `key` can name the agent of an intent: a hex public key.
+fn is_agent_key(key: &str) -> bool {
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 /// Per-zone Kanban board (`#/z/<zone>/kanban`).
 #[component]
@@ -141,7 +173,10 @@ pub fn KanbanView(zone: String) -> impl IntoView {
         wasm_bindgen_futures::spawn_local(async move {
             match signer.sign_event(unsigned).await {
                 Ok(signed) => {
-                    relay.publish(&signed);
+                    if let Err(why) = relay.publish_and_wait(&signed).await {
+                        toasts.show(format!("Card failed: {why}"), ToastVariant::Error);
+                        return;
+                    }
                     new_title.set(String::new());
                     new_desc.set(String::new());
                     show_new_card.set(false);
@@ -154,77 +189,29 @@ pub fn KanbanView(zone: String) -> impl IntoView {
 
     let move_card = {
         let relay = relay.clone();
-        let zid = zone_id.clone();
         move |card: KanbanCard, target_col: String, needs_approval: bool| {
             let Some(signer) = auth.get_signer() else {
                 toasts.show("Sign in to move cards", ToastVariant::Warning);
                 return;
             };
-            let now = (js_sys::Date::now() / 1000.0) as u64;
             let relay = relay.clone();
-            let zid = zid.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let mut tags = vec![
-                    vec!["d".into(), card.d_tag.clone()],
-                    vec!["a".into(), card.board.clone()],
-                    vec!["title".into(), card.title.clone()],
-                    vec![RANK_TAG.into(), card.rank.to_string()],
-                    vec!["zone".into(), zid.clone()],
-                ];
-                for a in &card.assignees {
-                    tags.push(vec!["p".into(), a.clone()]);
-                }
-                if needs_approval {
-                    // Publish kind-31402 approval request first
-                    let req_d = format!("kanban-move-{}-{now}", card.d_tag);
-                    let req_unsigned = UnsignedEvent {
-                        pubkey: signer.public_key().to_string(),
-                        created_at: now,
-                        kind: KIND_ACTION_REQUEST,
-                        tags: vec![
-                            vec!["d".into(), req_d],
-                            vec!["a".into(), card.board.clone()],
-                            vec!["zone".into(), zid.clone()],
-                            vec!["t".into(), "kanban-approval".into()],
-                        ],
-                        content: serde_json::json!({
-                            "summary": format!("Approve moving '{}' → {}", card.title, target_col),
-                            "fields": { "card": card.d_tag, "from": card.column, "to": target_col }
-                        })
-                        .to_string(),
-                    };
-                    if let Ok(req_signed) = signer.sign_event(req_unsigned).await {
-                        let req_id = req_signed.id.clone();
-                        relay.publish(&req_signed);
-                        tags.push(vec![STATUS_TAG.into(), card.column.clone()]);
-                        tags.push(vec![PENDING_MOVE_TAG.into(), target_col, req_id]);
-                    } else {
-                        return;
-                    }
+                let moved = if needs_approval {
+                    ask_to_move(&relay, signer.as_ref(), &card, &target_col).await
                 } else {
-                    tags.push(vec![STATUS_TAG.into(), target_col]);
-                }
-
-                let unsigned = UnsignedEvent {
-                    pubkey: signer.public_key().to_string(),
-                    created_at: now,
-                    kind: KIND_KANBAN_CARD,
-                    tags,
-                    content: card.description,
-                };
-                match signer.sign_event(unsigned).await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show(
-                            if needs_approval {
-                                "Approval requested (kind-31402)"
-                            } else {
-                                "Card moved"
-                            },
-                            ToastVariant::Success,
-                        );
+                    match create_card_signer(signer.as_ref(), &moved_card(&card, target_col)).await
+                    {
+                        Ok(signed) => relay.publish_and_wait(&signed).await,
+                        Err(e) => Err(e.to_string()),
                     }
-                    Err(e) => toasts.show(format!("Move failed: {e}"), ToastVariant::Error),
+                    .map_err(|why| format!("Move failed: {why}"))
+                };
+                match moved {
+                    Ok(()) if needs_approval => {
+                        toasts.show("Approval requested (kind-31402)", ToastVariant::Success)
+                    }
+                    Ok(()) => toasts.show("Card moved", ToastVariant::Success),
+                    Err(why) => toasts.show(why, ToastVariant::Error),
                 }
             });
         }
@@ -232,37 +219,26 @@ pub fn KanbanView(zone: String) -> impl IntoView {
 
     let dispatch_agent = {
         let relay = relay.clone();
-        let zid = zone_id.clone();
-        move |card: KanbanCard| {
+        move |card: KanbanCard, agent: String| {
             let Some(signer) = auth.get_signer() else {
                 toasts.show("Sign in first", ToastVariant::Warning);
                 return;
             };
-            let now = (js_sys::Date::now() / 1000.0) as u64;
-            let unsigned = UnsignedEvent {
-                pubkey: signer.public_key().to_string(),
-                created_at: now,
-                kind: KIND_AGENT_INTENT,
-                tags: vec![
-                    vec!["a".into(), card.board.clone()],
-                    vec!["zone".into(), zid.clone()],
-                    vec!["t".into(), "kanban-dispatch".into()],
-                ],
-                content: serde_json::json!({
-                    "card_id": card.d_tag,
-                    "title": card.title,
-                    "description": card.description,
-                    "column": card.column,
-                })
-                .to_string(),
-            };
+            if !is_agent_key(&agent) {
+                toasts.show("Agent pubkey must be 64 hex chars", ToastVariant::Error);
+                return;
+            }
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match signer.sign_event(unsigned).await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show("Dispatched to agent (kind-38000)", ToastVariant::Info);
-                    }
+                match create_agent_intent_signer(signer.as_ref(), &card, &agent, "").await {
+                    Ok(signed) => match relay.publish_and_wait(&signed).await {
+                        Ok(()) => {
+                            toasts.show("Dispatched to agent (kind-38000)", ToastVariant::Info)
+                        }
+                        Err(why) => {
+                            toasts.show(format!("Dispatch failed: {why}"), ToastVariant::Error)
+                        }
+                    },
                     Err(e) => toasts.show(format!("Dispatch failed: {e}"), ToastVariant::Error),
                 }
             });
@@ -342,15 +318,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                     return view! { <EmptyCard title="Loading board…" body="Waiting for board definition." /> }.into_any();
                 };
 
-                let all_folded: Vec<KanbanCard> = fold_cards(
-                    raw_cards
-                        .get()
-                        .into_iter()
-                        .filter(|c| c.board == coord),
-                )
-                .into_iter()
-                .filter(|c| !c.deleted)
-                .collect();
+                let all_folded = visible_cards(&board, raw_cards.get());
 
                 let filter_sel = col_filter.get();
                 let cols_for_tabs = board.columns.clone();
@@ -417,6 +385,8 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                                                 let mv = move_card.clone();
                                                 let disp = dispatch_agent.clone();
                                                 let card_disp = card.clone();
+                                                let show_agent = RwSignal::new(false);
+                                                let agent = RwSignal::new(String::new());
 
                                                 view! {
                                                     <div class="bbs-kanban-card">
@@ -455,8 +425,25 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                                                             <button
                                                                 type="button"
                                                                 class="bbs-btn bbs-btn-ghost bbs-btn-sm"
-                                                                on:click=move |_| disp(card_disp.clone())
+                                                                on:click=move |_| show_agent.update(|s| *s = !*s)
                                                             >"◈ Agent"</button>
+                                                        </div>
+                                                        <div class="tui-row" hidden=move || !show_agent.get()>
+                                                            <input
+                                                                type="text"
+                                                                aria-label="Agent pubkey (hex)"
+                                                                placeholder="Agent pubkey (hex)"
+                                                                prop:value=move || agent.get()
+                                                                on:input=move |ev| agent.set(event_target_value(&ev))
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                class="bbs-btn bbs-btn-ghost bbs-btn-sm"
+                                                                on:click=move |_| disp(
+                                                                    card_disp.clone(),
+                                                                    agent.get_untracked().trim().to_ascii_lowercase(),
+                                                                )
+                                                            >"Send"</button>
                                                         </div>
                                                     </div>
                                                 }
@@ -470,5 +457,90 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: u64, at: u64, zone: Option<&str>, tags: Vec<Vec<String>>) -> NostrEvent {
+        let mut tags = tags;
+        tags.extend(zone.map(|z| vec!["zone".into(), z.into()]));
+        NostrEvent {
+            id: format!("{at:064}"),
+            pubkey: "22".repeat(32),
+            created_at: at,
+            kind,
+            tags,
+            content: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_board_shows_the_newest_version_in_its_own_zone() {
+        let board_tags = vec![
+            vec!["d".into(), "board1".into()],
+            vec!["col".into(), "todo".into(), "To do".into(), "0".into()],
+        ];
+        let board = event(KIND_KANBAN_BOARD, 1, Some("family"), board_tags);
+        let board = KanbanBoard::from_event(&board).unwrap();
+        let card = |at: u64, zone: Option<&str>| {
+            let tags = vec![
+                vec!["d".into(), "card1".into()],
+                vec!["a".into(), board.coord()],
+                vec![STATUS_TAG.into(), "todo".into()],
+            ];
+            KanbanCard::from_event(&event(KIND_KANBAN_CARD, at, zone, tags)).unwrap()
+        };
+        let old = card(5, Some("family"));
+        let new = card(6, Some("family"));
+        for zone in [None, Some("public")] {
+            assert_eq!(
+                visible_cards(&board, vec![old.clone(), new.clone(), card(9, zone)]),
+                vec![new.clone()]
+            );
+        }
+        let mut gone = card(9, Some("family"));
+        gone.deleted = true;
+        assert!(visible_cards(&board, vec![new, gone]).is_empty());
+    }
+
+    /// A move keeps the rest of the card, its due date included.
+    #[test]
+    fn a_moved_card_keeps_everything_but_its_column() {
+        let tags = vec![
+            vec!["d".into(), "card1".into()],
+            vec!["a".into(), format!("30301:{}:board1", "22".repeat(32))],
+            vec![STATUS_TAG.into(), "todo".into()],
+            vec!["due".into(), "1766400000".into()],
+        ];
+        let card = event(KIND_KANBAN_CARD, 1, Some("family"), tags);
+        let card = KanbanCard::from_event(&card).unwrap();
+
+        let moved = moved_card(&card, "done".into());
+        assert_eq!((moved.column.as_str(), moved.pending_move), ("done", None));
+        assert_eq!(moved.due, Some(1766400000));
+        assert_eq!(moved.zone.as_deref(), Some("family"));
+    }
+
+    /// The page needs a browser: hold that it says nothing was done before the
+    /// relay has said so.
+    #[test]
+    fn the_relays_answer_is_waited_for() {
+        let page = include_str!("kanban.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        assert!(!page.contains("relay.publish("));
+        assert_eq!(page.matches("publish_and_wait(").count(), 3);
+        assert_eq!(page.matches("ask_to_move(").count(), 1);
+    }
+
+    #[test]
+    fn an_agent_is_named_by_a_hex_key() {
+        assert!(is_agent_key(&"ab".repeat(32)));
+        for key in ["", "ab", &"AB".repeat(32), &"zz".repeat(32)] {
+            assert!(!is_agent_key(key), "{key}");
+        }
     }
 }

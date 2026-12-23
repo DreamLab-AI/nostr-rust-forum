@@ -5,6 +5,7 @@
 
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
+use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen_futures::spawn_local;
 
@@ -79,6 +80,44 @@ type AdminToggleCallback = Rc<dyn Fn(String, bool)>;
 /// Callback type for user deletion: (pubkey, also_delete_events).
 type DeleteCallback = Rc<dyn Fn(String, bool)>;
 
+/// Only group explicit links to a listed parent. Keep missing or
+/// malformed links visible and never infer a link from a name.
+fn group_users(
+    users: Vec<WhitelistUser>,
+    links: &HashMap<String, String>,
+) -> Vec<(WhitelistUser, Vec<WhitelistUser>)> {
+    let mut roots = Vec::new();
+    let mut children: HashMap<String, Vec<WhitelistUser>> = HashMap::new();
+    let present: std::collections::HashSet<_> = users.iter().map(|u| u.pubkey.clone()).collect();
+    for u in users {
+        if let Some(parent) = links
+            .get(&u.pubkey)
+            .filter(|p| present.contains(*p) && !links.contains_key(*p))
+        {
+            children.entry(parent.clone()).or_default().push(u);
+        } else {
+            roots.push(u);
+        }
+    }
+    roots
+        .into_iter()
+        .map(|u| {
+            let previous = children.remove(&u.pubkey).unwrap_or_default();
+            (u, previous)
+        })
+        .collect()
+}
+
+fn member_label(u: &WhitelistUser) -> String {
+    let name = u
+        .display_name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .or(u.handle.as_deref())
+        .unwrap_or("Member");
+    format!("{name} · {}", Abbrev::Long.apply(&u.pubkey))
+}
+
 /// Whitelist user table. Shows username, cohorts, and an edit button for each user.
 /// Calls `on_update_cohorts` with the cohorts added and removed when a user's
 /// cohorts are changed.
@@ -96,10 +135,133 @@ pub fn UserTable(
     let admin_callback = on_toggle_admin.0;
     let delete_callback = on_delete_user.0;
 
+    let admin = super::use_admin();
+    let groups = admin.state.groups;
+    let cache = crate::stores::profile_cache::try_use_profile_cache();
+    let auth = use_auth();
+    let checked = RwSignal::new(std::collections::HashSet::<String>::new());
+    let links = Memo::new(move |_| {
+        let mut links = groups.get();
+        if let Some(cache) = cache {
+            links.extend(cache.successors.get());
+        }
+        links
+    });
+    // Derive choices from current rows so a refresh cannot submit hidden keys.
+    let selected = Memo::new(move |_| {
+        let keys = checked.get();
+        let links = links.get();
+        users.with(|rows| {
+            rows.iter()
+                .filter(|u| keys.contains(&u.pubkey) && !links.contains_key(&u.pubkey))
+                .map(|u| {
+                    (
+                        u.pubkey.clone(),
+                        member_label(u),
+                        links.values().any(|k| k == &u.pubkey),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let target = RwSignal::new(String::new());
+    let primary = Memo::new(move |_| {
+        let rows = selected.get();
+        let mut parents = rows.iter().filter(|(_, _, parent)| *parent);
+        if let Some((key, _, _)) = parents.next() {
+            return parents.next().is_none().then(|| key.clone());
+        }
+        let choice = target.get();
+        rows.iter().any(|(k, _, _)| *k == choice).then_some(choice)
+    });
+    let busy = RwSignal::new(false);
+    let save = Callback::new(
+        move |(members, leader, remove): (Vec<String>, String, bool)| {
+            if members.is_empty() || leader.is_empty() || busy.get_untracked() {
+                return;
+            }
+            let Some(signer) = auth.get_signer() else {
+                admin.state.error.set(Some("Please sign in again.".into()));
+                return;
+            };
+            let state = admin.state.clone();
+            busy.set(true);
+            let url = format!(
+                "{}/api/admin/user-groups",
+                crate::utils::relay_url::auth_api_base()
+            );
+            let body =
+                serde_json::json!({"members":members,"leader":leader,"remove":remove}).to_string();
+            spawn_local(async move {
+                match fetch_with_nip98_post_signer(&url, &body, &*signer).await {
+                    Ok(_) => {
+                        state.error.try_set(None);
+                        groups.try_update(|m| {
+                            for member in members {
+                                if remove {
+                                    m.remove(&member);
+                                } else {
+                                    m.insert(member, leader.clone());
+                                }
+                            }
+                        });
+                        checked.try_update(|keys| keys.clear());
+                        target.try_set(String::new());
+                    }
+                    Err(e) => {
+                        state
+                            .error
+                            .try_set(Some(format!("Could not update group: {e}")));
+                    }
+                }
+                busy.try_set(false);
+            });
+        },
+    );
+    let merge = move |_| {
+        if let Some(key) = primary.get_untracked() {
+            let members = selected
+                .get_untracked()
+                .into_iter()
+                .map(|(k, _, _)| k)
+                .filter(|k| k != &key)
+                .collect();
+            save.run((members, key, false));
+        }
+    };
     view! {
-        <div class="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden">
+        <div class="bg-gray-800 border border-gray-700 rounded-lg">
+            <div class="sticky top-0 z-10 rounded-t-lg bg-gray-900 p-3 text-sm space-y-2">
+                <p class="text-gray-300">"Select accounts to group under one primary account in Admin. Posts, permissions and decryption keys stay separate."</p>
+                <div class="flex items-center gap-3 flex-wrap">
+                    <span aria-live="polite">{move || format!("{} selected",selected.with(Vec::len))}</span>
+                    {move || {
+                        let rows=selected.get();
+                        if rows.len()<2 {return ().into_any();}
+                        let parents:Vec<_>=rows.iter().filter(|(_,_,parent)|*parent).collect();
+                        match parents.as_slice() {
+                            [] => view!{
+                                <select aria-label="Primary account" class="bg-gray-800 rounded p-2 max-w-full"
+                                    disabled=move ||busy.get() on:change=move |ev|target.set(event_target_value(&ev))>
+                                    <option value="">"Choose primary account…"</option>
+                                    {rows.into_iter().map(|(key,label,_)|view!{<option selected={target.get_untracked()==key} value=key>{label}</option>}).collect_view()}
+                                </select>
+                            }.into_any(),
+                            [(_,label,_)] => view!{<span>{format!("Primary account · {label}")}</span>}.into_any(),
+                            _ => view!{<span class="text-amber-300">"Select only one existing group."</span>}.into_any(),
+                        }
+                    }}
+                    <button class="bg-amber-500 text-gray-900 rounded px-3 py-2 font-semibold disabled:opacity-40"
+                        disabled=move || { busy.get() || selected.with(Vec::len) < 2 || primary.get().is_none() }
+                        on:click=merge>"Merge selected"</button>
+                    <Show when=move || !selected.with(Vec::is_empty)>
+                        <button class="text-gray-300 underline" disabled=move ||busy.get()
+                            on:click=move |_|{checked.update(|keys|keys.clear());target.set(String::new());}>"Clear selection"</button>
+                    </Show>
+                </div>
+            </div>
             // Table header
-            <div class="grid grid-cols-12 gap-2 px-4 py-3 bg-gray-750 border-b border-gray-700 text-xs font-semibold text-gray-400 uppercase tracking-wider">
+            <div class="grid grid-cols-12 gap-2 pl-12 pr-4 py-3 bg-gray-750 border-b border-gray-700 text-xs font-semibold text-gray-400 uppercase tracking-wider">
                 <div class="col-span-3">"User"</div>
                 <div class="col-span-3">"Cohorts"</div>
                 <div class="col-span-3">"Status"</div>
@@ -117,22 +279,57 @@ pub fn UserTable(
                             </div>
                         }.into_any()
                     } else {
-                        let cb = callback.clone();
-                        let acb = admin_callback.clone();
-                        let dcb = delete_callback.clone();
-                        user_list.into_iter().map(move |user| {
-                            let cb_for_row = cb.clone();
-                            let acb_for_row = acb.clone();
-                            let dcb_for_row = dcb.clone();
-                            view! {
-                                <UserRow
-                                    user=user
-                                    editing_pubkey=editing_pubkey
-                                    editing_cohorts=editing_cohorts
-                                    on_save=UpdateCohortsCb(cb_for_row)
-                                    on_toggle_admin=AdminToggleCb(acb_for_row)
-                                    on_delete_user=DeleteCb(dcb_for_row)
-                                />
+                        let aliases = cache.map(|c| c.successors.get()).unwrap_or_default();
+                        let links = links.get();
+                        let grouped = group_users(user_list, &links);
+                        let row=|user|view! {
+                            <UserRow user=user editing_pubkey=editing_pubkey editing_cohorts=editing_cohorts
+                                on_save=UpdateCohortsCb(callback.clone()) on_toggle_admin=AdminToggleCb(admin_callback.clone())
+                                on_delete_user=DeleteCb(delete_callback.clone()) />
+                        };
+                        grouped.into_iter().map(|(user,children)|{
+                            let pk=user.pubkey.clone();
+                            let count=children.len();
+                            let parent=pk.clone();
+                            let label=format!("Select {}",member_label(&user));
+                            let key=pk.clone();
+                            let selectable=!links.contains_key(&pk);
+                            view!{
+                                <div>
+                                    <div class="flex items-center pl-4">
+                                        <div class="w-4 shrink-0">
+                                            {selectable.then(||view!{
+                                                <input type="checkbox" class="accent-amber-500 cursor-pointer"
+                                                    aria-label=label disabled=move ||busy.get()
+                                                    prop:checked=move ||checked.with(|keys|keys.contains(&key))
+                                                    on:change=move |ev|{
+                                                        target.set(String::new());
+                                                        checked.update(|keys|{
+                                                            if event_target_checked(&ev) {keys.insert(pk.clone());}
+                                                            else {keys.remove(&pk);}
+                                                        });
+                                                    }/>
+                                            })}
+                                        </div>
+                                        <div class="min-w-0 flex-1">{row(user)}</div>
+                                    </div>
+                                    {(count>0).then(||view!{
+                                        <details class="pl-4 pb-2 border-l-2 border-amber-500/40">
+                                            <summary class="cursor-pointer text-sm text-amber-300">{format!("Linked keys ({count})")}</summary>
+                                            {children.into_iter().map(|child|{
+                                                let member=child.pubkey.clone();
+                                                let leader=parent.clone();
+                                                let alias=aliases.contains_key(&member);
+                                                view!{<div class="bg-gray-900 py-2">
+                                                    {if alias {view!{<span class="ml-4 text-xs text-gray-400">"Previous key · public alias"</span>}.into_any()}
+                                                    else {view!{<button class="block ml-auto mr-4 text-xs text-amber-300 underline" disabled=move ||busy.get()
+                                                        on:click=move |_|save.run((vec![member.clone()],leader.clone(),true))>"Remove from group"</button>}.into_any()}}
+                                                    {row(child)}
+                                                </div>}
+                                            }).collect_view()}
+                                        </details>
+                                    })}
+                                </div>
                             }
                         }).collect_view().into_any()
                     }
@@ -379,6 +576,9 @@ fn NotesModal(
     let notes = RwSignal::new(String::new());
     let is_loading = RwSignal::new(true);
     let is_saving = RwSignal::new(false);
+    // Saving before the stored notes were read would overwrite them.
+    let loaded = RwSignal::new(false);
+    let error_msg = RwSignal::new(None::<String>);
 
     // Load existing notes
     let pk_for_load = pubkey.clone();
@@ -391,14 +591,21 @@ fn NotesModal(
                     crate::utils::relay_url::relay_api_base(),
                     pk
                 );
-                if let Ok(body) =
-                    crate::auth::nip98::fetch_with_nip98_get_signer(&url, &*signer).await
-                {
-                    if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&body) {
-                        if let Some(n) = resp.get("notes").and_then(|v| v.as_str()) {
-                            notes.set(n.to_string());
-                        }
+                let answer = crate::auth::nip98::fetch_with_nip98_get_signer(&url, &*signer)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|body| {
+                        serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("notes")?.as_str().map(str::to_string))
+                            .ok_or_else(|| "unreadable answer".to_string())
+                    });
+                match answer {
+                    Ok(stored) => {
+                        notes.set(stored);
+                        loaded.set(true);
                     }
+                    Err(e) => error_msg.set(Some(format!("Could not load the notes: {e}"))),
                 }
                 is_loading.set(false);
             });
@@ -423,9 +630,12 @@ fn NotesModal(
                     "{}/api/admin/notes",
                     crate::utils::relay_url::relay_api_base()
                 );
-                let _ = fetch_with_nip98_post_signer(&url, &body_json, &*signer).await;
+                let saved = fetch_with_nip98_post_signer(&url, &body_json, &*signer).await;
                 is_saving.set(false);
-                close_fn();
+                match saved {
+                    Ok(_) => close_fn(),
+                    Err(e) => error_msg.set(Some(format!("Not saved: {e}"))),
+                }
             });
         }
     };
@@ -454,6 +664,10 @@ fn NotesModal(
                     </span>
                 </p>
 
+                {move || error_msg.get().map(|msg| view! {
+                    <div class="mb-3 bg-red-900/50 border border-red-700 rounded-lg px-3 py-2 text-red-200 text-sm">{msg}</div>
+                })}
+
                 <Show
                     when=move || !is_loading.get()
                     fallback=|| view! {
@@ -478,7 +692,7 @@ fn NotesModal(
                     </button>
                     <button
                         on:click=on_save
-                        disabled=move || is_saving.get()
+                        disabled=move || is_saving.get() || !loaded.get()
                         class="bg-amber-500 hover:bg-amber-400 disabled:bg-gray-600 text-gray-900 font-semibold px-4 py-2 rounded-lg transition-colors text-sm"
                     >
                         {move || if is_saving.get() { "Saving..." } else { "Save Notes" }}
@@ -586,6 +800,9 @@ fn UserRow(
     let pk_display = Abbrev::Long.apply(&pk);
     let cohorts = user.cohorts.clone();
     let is_admin_user = user.is_admin;
+    // ADR-2014 phase 1: trust level and silence come from the relay's list.
+    let trust_label = user.trust_label();
+    let silenced_now = user.silenced;
     // Admin-only real name (enriched from the auth-worker). Rendered on this
     // admin surface only so admins can provision the right person.
     let real_name = user.real_name.clone();
@@ -654,7 +871,7 @@ fn UserRow(
     let show_suspend_modal = RwSignal::new(false);
     let show_notes_modal = RwSignal::new(false);
     let show_delete_modal = RwSignal::new(false);
-    let is_silenced = RwSignal::new(false);
+    let is_silenced = RwSignal::new(silenced_now);
 
     // Delete callback (pubkey, also_delete_events).
     let delete_cb = on_delete_user.0;
@@ -669,8 +886,36 @@ fn UserRow(
     };
 
     let save_cb = on_save.0;
+    let save_cb_mesh = save_cb.clone();
     let pk_save = pk_for_save.clone();
+    let pk_mesh = pk.clone();
     let cohorts_before_edit = cohorts.clone();
+    let cohorts_for_mesh = cohorts.clone();
+    let default_delegated =
+        nostr_bbs_client_core::stratum::mesh::configured_default_delegated_pubkeys();
+    let mesh_is_default =
+        nostr_bbs_client_core::stratum::mesh::is_default_delegated(&pk_mesh, &default_delegated);
+    let mesh_enabled = RwSignal::new(
+        nostr_bbs_client_core::stratum::mesh::is_stratum_mesh_delegated(
+            &pk_mesh,
+            &cohorts_for_mesh,
+            &default_delegated,
+            true,
+        ),
+    );
+    let on_mesh_toggle = move |ev: leptos::ev::Event| {
+        let want = event_target_checked(&ev);
+        let (add, remove) = nostr_bbs_client_core::stratum::mesh::delegation_cohort_delta(
+            &pk_mesh,
+            &cohorts_for_mesh,
+            &default_delegated,
+            want,
+        );
+        mesh_enabled.set(want);
+        if !add.is_empty() || !remove.is_empty() {
+            save_cb_mesh(pk_mesh.clone(), add, remove);
+        }
+    };
     let on_save_click = move |_| {
         let updated = editing_cohorts.get_untracked();
         // Send what changed, not the final set: a grant made elsewhere since
@@ -783,13 +1028,28 @@ fn UserRow(
                 </Show>
             </div>
 
-            // Status column -- trust level, silenced indicator
+            // Status column -- trust level, silenced indicator, cross-federation Stratum delegation checkbox
             <div class="col-span-3">
-                <div class="flex flex-wrap gap-1 items-center">
-                    // Trust level badge (default TL0 since we don't have trust_level on WhitelistUser yet)
+                <div class="flex flex-wrap gap-2 items-center">
+                    // Trust level badge, from the relay's list (TL0 for a relay that predates it).
                     <span class="inline-block text-xs rounded px-1.5 py-0.5 bg-gray-500/20 text-gray-300 border border-gray-500/30">
-                        "TL0"
+                        {trust_label}
                     </span>
+                    <label
+                        class="inline-flex items-center gap-1.5 text-xs text-amber-300 cursor-pointer select-none"
+                        title="Enable cross-federation Stratum terminal, voice & graphical telemetry interface for this user"
+                    >
+                        <input
+                            type="checkbox"
+                            class="accent-amber-500 cursor-pointer rounded border-gray-600 bg-gray-900"
+                            prop:checked=move || mesh_enabled.get()
+                            on:change=on_mesh_toggle
+                        />
+                        <span>"Stratum Mesh"</span>
+                        {mesh_is_default.then(|| view! {
+                            <span class="text-[10px] text-emerald-300/90">"(default)"</span>
+                        })}
+                    </label>
                     {move || is_silenced.get().then(|| view! {
                         <span class="inline-block text-xs rounded px-1.5 py-0.5 bg-yellow-500/20 text-yellow-300 border border-yellow-500/30">
                             "Silenced"
@@ -1118,6 +1378,22 @@ mod tests {
 
     /// The live shape: Welcome widened its `write_cohorts` so migrated members
     /// can post in Support; Minimoonoir is gated by its dual-accept cohorts.
+    #[test]
+    fn only_explicit_links_with_a_parent_are_collapsed() {
+        let user = |pk: &str| {
+            serde_json::from_value(serde_json::json!({"pubkey":pk,"displayName":"same"})).unwrap()
+        };
+        let users = vec![user("old"), user("new"), user("other"), user("orphan")];
+        let links = HashMap::from([
+            ("old".into(), "new".into()),
+            ("orphan".into(), "missing".into()),
+        ]);
+        let grouped = group_users(users, &links);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].0.pubkey, "new");
+        assert_eq!(grouped[0].1[0].pubkey, "old");
+    }
+
     fn live_zones() -> Vec<crate::stores::zones::Zone> {
         serde_json::from_str(
             r#"[

@@ -6,6 +6,7 @@ use worker::*;
 
 use super::calendar_projection;
 use super::filter::{event_matches_filters, tag_value, NostrFilter};
+use super::kanban_zone;
 #[cfg(test)]
 use super::nip42::protected_read_permitted;
 use super::nip42::{is_protected_read_kind, protected_read_permitted_with_keys};
@@ -83,10 +84,10 @@ impl NostrRelayDO {
         };
 
         // Only zone-scoped kinds (kind-40 defs, kind-42 content, NIP-52 calendar,
-        // kanban boards/cards) require the per-recipient read gate. Everything
+        // kanban boards/cards) and events that quote a card require the per-recipient read gate. Everything
         // else broadcasts to every matching subscriber as before, so the common
         // hot path adds no async work.
-        let needs_gate = needs_read_gate(event.kind);
+        let needs_gate = needs_read_gate(event.kind) || kanban_zone::quoted(event).is_some();
 
         // Snapshot delivery candidates so we never hold the `sessions` borrow
         // across the async zone/cohort lookups in the read gate below.
@@ -297,11 +298,18 @@ impl NostrRelayDO {
     }
 
     pub(crate) fn send_count(ws: &WebSocket, sub_id: &str, count: u64) {
-        Self::send(
-            ws,
-            &serde_json::json!(["COUNT", sub_id, { "count": count }]),
-        );
+        Self::send(ws, &count_answer(sub_id, count, false));
     }
+}
+
+/// The NIP-45 answer to a COUNT. `cut`: more matched than were counted, which
+/// the NIP's optional `approximate` key says; an exact answer omits the key.
+pub(crate) fn count_answer(sub_id: &str, count: u64, cut: bool) -> serde_json::Value {
+    let mut answer = serde_json::json!({ "count": count });
+    if cut {
+        answer["approximate"] = true.into();
+    }
+    serde_json::json!(["COUNT", sub_id, answer])
 }
 
 // ---------------------------------------------------------------------------

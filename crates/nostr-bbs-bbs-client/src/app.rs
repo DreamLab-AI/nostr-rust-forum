@@ -9,7 +9,7 @@
 use leptos::prelude::*;
 use nostr_bbs_client_core::agent_disclosure::provide_agent_disclosure;
 use nostr_bbs_client_core::auth::{provide_auth, use_auth};
-use nostr_bbs_client_core::dm::{provide_dm_store, use_dm_store};
+use nostr_bbs_client_core::dm::{provide_dm_store, start_incoming_watcher, use_dm_store};
 use nostr_bbs_client_core::name_cache::provide_name_cache;
 use nostr_bbs_client_core::relay::{ConnectionState, EventCallback, Filter, RelayConnection};
 use nostr_bbs_client_core::stores::badges::{init_badge_sync, provide_badges};
@@ -33,6 +33,7 @@ use nostr_bbs_client_core::wallet::provide_wallet;
 use nostr_bbs_client_core::zone_crypto;
 use nostr_bbs_core::NostrEvent;
 
+use crate::components::{SignInNotice, SignOutDialog};
 use crate::config::BbsConfig;
 use crate::prefs::{provide_bbs_prefs, BbsPrefs};
 use crate::pwa;
@@ -85,6 +86,15 @@ pub fn App() -> impl IntoView {
     // 2. Mount shared headless client-core providers (order matches forum-client)
     provide_auth();
     provide_zone_access();
+    let access = nostr_bbs_client_core::stores::zone_access::use_zone_access();
+    let authed = use_auth().is_authenticated();
+    let key = use_auth().pubkey();
+    let mesh_access = Memo::new(move |_| {
+        let pk = key.get();
+        let delegated = access.can_access_stratum_mesh(pk.as_deref());
+        MeshAccess::resolve(authed.get(), access.loaded.get(), pk, delegated)
+    });
+    provide_context(mesh_access);
     provide_toasts();
     provide_notification_store();
     provide_name_cache();
@@ -110,9 +120,11 @@ pub fn App() -> impl IntoView {
     nostr_bbs_client_core::stores::thread_subs::provide_thread_subs();
     // Per-topic read marks: where a thread opens (its first unread post).
     nostr_bbs_client_core::stores::topic_read::provide_topic_read();
+    nostr_bbs_client_core::stores::read_state::provide_read_state();
     // The subscriptions panel's open/closed state on this device.
     nostr_bbs_client_core::stores::subs_panel::provide_subs_panel();
-    // Encrypted-zone search loads at sign-in, not at the first search.
+    // Encrypted-zone search loads at sign-in, or at the first search in a
+    // session that signs with an extension.
     nostr_bbs_client_core::utils::sealed_search::autoload();
     provide_reaction_store();
     provide_dm_store();
@@ -179,17 +191,19 @@ pub fn App() -> impl IntoView {
                     let async_signer: nostr_bbs_client_core::relay::AuthSignAsyncCallback =
                         std::rc::Rc::new(move |event| {
                             let a = a2;
-                            Box::pin(async move { a.sign_event_async(event).await.ok() })
+                            Box::pin(async move { a.sign_event_async(event).await })
                         });
                     r.set_auth_signer_async(async_signer);
                 } else {
                     let a2 = auth;
                     let sync_signer =
                         std::rc::Rc::new(move |event: nostr_bbs_core::UnsignedEvent| {
-                            a2.sign_event(event).ok()
+                            a2.sign_event(event)
                         });
                     r.set_auth_signer(sync_signer);
                 }
+            } else {
+                r.clear_auth_signer();
             }
             r.connect();
         });
@@ -286,8 +300,7 @@ pub fn App() -> impl IntoView {
             if !store.ready_for(Some(&me)) {
                 return;
             }
-            let can_refuse = auth.state().with_untracked(|s| s.is_nip07);
-            store.start_grant_sync(&relay_for_keys, signer, me, can_refuse);
+            store.start_grant_sync(&relay_for_keys, signer, me);
         });
     }
 
@@ -311,7 +324,14 @@ pub fn App() -> impl IntoView {
                 return;
             }
             let r = expect_context::<RelayConnection>();
-            dm.subscribe_incoming(&r, signer, &me);
+            if signer.raw_key_bytes().is_some() {
+                dm.subscribe_incoming(&r, signer, &me);
+            } else {
+                // Each message costs an extension's member two requests, so
+                // those already announced are left alone here. The message
+                // pages fetch them all themselves.
+                start_incoming_watcher(&r, signer, &me);
+            }
             dm_owner.set(Some(me));
         });
     }
@@ -349,6 +369,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class=root_class>
             <TuiShell>
+                <SignInNotice />
                 {move || match screen.get() {
                     Route::Landing => view! { <LandingView/> }.into_any(),
                     Route::Zones => view! { <ZonesView/> }.into_any(),
@@ -379,6 +400,26 @@ pub fn App() -> impl IntoView {
                     Route::Poker { chain } => view! { <PokerView chain=chain/> }.into_any(),
                     Route::Wallet => view! { <WalletView/> }.into_any(),
                     Route::Pod { path } => view! { <PodView path=path/> }.into_any(),
+                    Route::Stratum => match mesh_access.get() {
+                        MeshAccess::Granted(_) => view! {
+                            <div on:keydown=move |ev| ev.stop_propagation()>
+                                <nostr_bbs_client_core::stratum::ui::StratumMeshWorkspace
+                                    theme=Signal::derive(move || prefs.theme.get().label().to_owned())
+                                />
+                            </div>
+                        }.into_any(),
+                        MeshAccess::Loading => view! {
+                            <p role="status">"Checking Stratum access…"</p>
+                        }.into_any(),
+                        MeshAccess::SignedOut => view! {
+                            <button type="button" class="bbs-btn" on:click=move |_| router.go(Route::Settings)>
+                                "Sign in to access Stratum"
+                            </button>
+                        }.into_any(),
+                        MeshAccess::Denied => view! {
+                            <p role="status">"Stratum is unavailable for this account. Ask an administrator to check mesh access."</p>
+                        }.into_any(),
+                    },
                     Route::Members => view! { <MembersView/> }.into_any(),
                     Route::Profile { pubkey } => view! { <ProfileView pubkey=pubkey/> }.into_any(),
                     Route::Bookmarks => view! { <BookmarksView/> }.into_any(),
@@ -389,6 +430,53 @@ pub fn App() -> impl IntoView {
                 }}
             </TuiShell>
             <SearchOverlay/>
+            <SignOutDialog />
         </div>
+    }
+}
+
+/// Include the identity in the memo so an account change remounts the workspace
+/// even when both identities are delegated. All navigation uses the same gate.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum MeshAccess {
+    SignedOut,
+    Loading,
+    Denied,
+    Granted(String),
+}
+
+impl MeshAccess {
+    fn resolve(authed: bool, loaded: bool, key: Option<String>, delegated: bool) -> Self {
+        match (authed, loaded, key, delegated) {
+            (false, _, _, _) | (_, _, None, _) => Self::SignedOut,
+            (_, false, _, _) => Self::Loading,
+            (_, _, Some(key), true) => Self::Granted(key),
+            _ => Self::Denied,
+        }
+    }
+
+    pub(crate) fn granted(&self) -> bool {
+        matches!(self, Self::Granted(_))
+    }
+}
+
+pub(crate) fn use_mesh_access() -> Memo<MeshAccess> {
+    expect_context::<Memo<MeshAccess>>()
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use super::MeshAccess;
+
+    #[test]
+    fn only_mount_for_the_current_authenticated_delegated_identity() {
+        let user = || Some("alice".to_owned());
+        assert!(!MeshAccess::resolve(false, true, user(), true).granted());
+        assert!(!MeshAccess::resolve(true, true, None, true).granted());
+        assert!(!MeshAccess::resolve(true, false, user(), true).granted());
+        assert!(!MeshAccess::resolve(true, true, user(), false).granted());
+        let alice = MeshAccess::resolve(true, true, user(), true);
+        assert!(alice.granted());
+        assert!(alice != MeshAccess::resolve(true, true, Some("bob".to_owned()), true));
     }
 }

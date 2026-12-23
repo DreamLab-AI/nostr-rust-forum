@@ -27,7 +27,6 @@
 use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
-use std::rc::Rc;
 
 use crate::app::base_href;
 use crate::auth::use_auth;
@@ -42,7 +41,7 @@ use crate::stores::channels::{use_channel_store, ChannelMeta};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, section_to_zone, Zone, ZoneVisibility};
 use crate::utils::capitalize;
-use crate::utils::lookup::{deadline_for, zone_is_gated, Lookup};
+use crate::utils::lookup::{deadline_after_sign_in, timeout_detail, zone_is_gated, Lookup};
 use crate::utils::zone_theme::zone_accent_style_cfg;
 use wasm_bindgen_futures::spawn_local;
 
@@ -73,8 +72,16 @@ fn sections_for_zone(
         })
         .cloned()
         .collect();
-    // Stable, deterministic order: by name.
-    out.sort_by_key(|a| a.name.to_lowercase());
+    // Operator-pinned sections (the zone's `section_order`) first, in the
+    // configured order, then by name: the same rule the Forums index tile and
+    // the retro BBS use, so a pinned section leads on every surface.
+    let section_order = crate::stores::zones::resolve_zone_param(category_slug, zones)
+        .map(|z| z.section_order.clone())
+        .unwrap_or_default();
+    out.sort_by(|a, b| {
+        crate::stores::zones::section_cmp(&a.section, &b.section, &section_order)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     out
 }
 
@@ -153,13 +160,30 @@ pub fn CategoryPage() -> impl IntoView {
         sections_for_zone(&chans, &category_slug(), &zones)
     });
 
+    // Section stats for this zone's sections, so each card can say whether
+    // it holds unread topics: asked one at a time, once AUTH is accepted.
+    // A signed-out reader has no read state, so nothing is asked.
+    Effect::new(move |_| {
+        let cids: Vec<String> =
+            zone_sections.with(|secs| secs.iter().map(|s| s.id.clone()).collect());
+        let authed = relay_for_totals.with_value(|r| r.authenticated().get());
+        if is_authed.get() && authed {
+            relay_for_totals.with_value(|r| store.request_section_snapshots(r, cids));
+        }
+    });
+
     // Loading until a section shows up, the relay's channel-list EOSE says
     // there are none, or the deadline passes. Not `store.loading`: that clears
     // on the first EOSE, which before NIP-42 AUTH is an anonymous answer
     // without a Hidden zone's sections, so "No sections yet" showed on a cold
     // deep link before the authenticated replay had arrived.
     // Re-armed per zone: the route component is reused across zones.
-    let deadline = deadline_for(category_slug);
+    // In a members-only zone the deadline starts again once signed in.
+    let deadline = deadline_after_sign_in(
+        category_slug,
+        move || zone_is_gated(&category_slug(), &load_zones()),
+        relay_for_totals.with_value(|r| r.sign_in()),
+    );
     let sections_lookup = Memo::new(move |_| {
         let gated = zone_is_gated(&category_slug(), &load_zones());
         Lookup::decide(
@@ -424,6 +448,9 @@ pub fn CategoryPage() -> impl IntoView {
                                             type="button"
                                             disabled=move || creating.get() || topic_name.get().trim().len() < 3
                                             on:click=move |_| {
+                                                if creating.get_untracked() {
+                                                    return;
+                                                }
                                                 let title = topic_name.get_untracked();
                                                 let section_cid = selected_section.get_untracked();
                                                 if section_cid.is_empty() {
@@ -447,19 +474,24 @@ pub fn CategoryPage() -> impl IntoView {
                                                         &relay,
                                                         &section_cid,
                                                         &title,
-                                                        toasts,
                                                     ).await {
                                                         Ok(()) => {
-                                                            topic_name.set(String::new());
-                                                            show_new_topic.set(false);
+                                                            let _ = topic_name.try_set(String::new());
+                                                            let _ = show_new_topic.try_set(false);
                                                             toasts.show(
                                                                 "Topic created".to_string(),
                                                                 ToastVariant::Success,
                                                             );
                                                         }
-                                                        Err(e) => create_error.set(Some(e)),
+                                                        Err(e) => {
+                                                            toasts.show(
+                                                                format!("Topic not created: {e}"),
+                                                                ToastVariant::Error,
+                                                            );
+                                                            let _ = create_error.try_set(Some(e));
+                                                        }
                                                     }
-                                                    creating.set(false);
+                                                    let _ = creating.try_set(false);
                                                 });
                                             }
                                             class="za-solid disabled:bg-gray-600 disabled:cursor-not-allowed text-gray-900 font-semibold px-4 py-2 rounded-lg transition-colors text-sm"
@@ -554,7 +586,13 @@ pub fn CategoryPage() -> impl IntoView {
                             <div class="glass-card p-8 text-center">
                                 <h2 class="text-xl font-bold text-white mb-2">"Sections Unavailable"</h2>
                                 <p class="text-gray-400 text-sm">
-                                    "This zone's sections did not finish loading. Check your connection and try again."
+                                    {timeout_detail(
+                                        zone_is_gated(&category_slug(), &load_zones()),
+                                        relay_for_totals
+                                            .with_value(|r| r.sign_in().get())
+                                            .page_reason(auth.get().is_nip07),
+                                        "This zone's sections did not finish loading. Check your connection and try again.",
+                                    )}
                                 </p>
                             </div>
                         }.into_any()
@@ -692,7 +730,6 @@ async fn publish_topic_root(
     relay: &RelayConnection,
     section_channel_id: &str,
     title: &str,
-    toasts: crate::components::toast::ToastStore,
 ) -> Result<(), String> {
     if relay.connection_state().get_untracked() != ConnectionState::Connected {
         return Err("Relay not connected".to_string());
@@ -716,7 +753,7 @@ async fn publish_topic_root(
         ],
         vec![
             "t".to_string(),
-            nostr_bbs_core::sealed::TOPIC_MARKER.to_string(),
+            nostr_bbs_sealed_original::TOPIC_MARKER.to_string(),
         ],
     ];
     // @handles typed into the topic title/body get ["p", pubkey] tags so
@@ -745,24 +782,63 @@ async fn publish_topic_root(
 
     let signed = auth.sign_event_async(unsigned).await?;
 
-    // Publish with ack so relay rejections (e.g. not-yet-whitelisted) surface.
-    let on_ok = Rc::new(move |accepted: bool, msg: String| {
-        if !accepted {
-            let display = if let Some(why) = crate::zone_crypto::explain_relay_rejection(&msg) {
-                why
-            } else if msg.contains("whitelist") {
-                "Your account isn't active yet — try refreshing the page.".to_string()
-            } else if msg.trim().is_empty() {
-                "Topic rejected by relay".to_string()
-            } else {
-                format!("Topic rejected: {msg}")
-            };
-            toasts.show(display, ToastVariant::Error);
-        }
-    });
-    relay
-        .publish_with_ack(&signed, Some(on_ok))
-        .map_err(|e| format!("Send failed: {e}"))?;
+    // The form stays as it is until the relay has taken the topic.
+    zone_writer.publish(relay, &signed).await
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(name: &str, section: &str) -> ChannelMeta {
+        ChannelMeta {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            description: String::new(),
+            section: section.to_string(),
+            section_tag: section.to_string(),
+            picture: String::new(),
+            created_at: 0,
+        }
+    }
+
+    fn zones(section_order: &str) -> Vec<Zone> {
+        serde_json::from_str(&format!(
+            r#"[{{"id":"zone2","slug":"minimoonoir","display_name":"Minimoonoir",
+                "required_cohorts":["zone2"],"visibility":"locked","encrypted":true,
+                "section_order":{section_order}}}]"#
+        ))
+        .expect("zone config parses")
+    }
+
+    fn names(list: &[ChannelMeta]) -> Vec<&str> {
+        list.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_pinned_section_leads_the_zone_page() {
+        let channels = [
+            channel("Events", "zone2-events"),
+            channel("Music", "zone2-music"),
+            channel("Photos", "zone2-photos"),
+            channel("Rants", "zone2-rants"),
+        ];
+        let zs = zones(r#"["zone2-rants"]"#);
+        // By the zone's slug and by its id: both addresses reach the page.
+        for param in ["minimoonoir", "zone2"] {
+            let out = sections_for_zone(&channels, param, &zs);
+            assert_eq!(names(&out), ["Rants", "Events", "Music", "Photos"]);
+        }
+    }
+
+    #[test]
+    fn a_zone_with_no_pins_lists_sections_by_name() {
+        let channels = [
+            channel("photos", "zone2-photos"),
+            channel("Events", "zone2-events"),
+            channel("Music", "zone2-music"),
+        ];
+        let out = sections_for_zone(&channels, "minimoonoir", &zones("[]"));
+        assert_eq!(names(&out), ["Events", "Music", "photos"]);
+    }
 }

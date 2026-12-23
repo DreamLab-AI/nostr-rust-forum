@@ -1,0 +1,6 @@
+.session-speech {display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;min-width:0}
+.session-speech [hidden]{display:none!important}
+.session-speech [role=status]{font-size:.85rem;line-height:1.35;flex:1 1 10rem}
+.session-speech [role=status]:empty{display:none}
+.session-speech input{background:#081625;color:#f8fcff;font:16px/1.4 monospace;min-width:8rem;flex:1 1 14rem;padding:.55rem;border-radius:.4rem;border:1px solid #78a9bd}
+.stratum-mesh-shell .session-speech button,.stratum-mesh-shell .voice-pin{border:1px solid currentColor;padding:.4rem .65rem;min-height:44px}

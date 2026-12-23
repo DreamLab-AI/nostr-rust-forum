@@ -1,0 +1,289 @@
+{
+  "refusal": "blocked: decision_removed_by_moderation",
+  "rule": "A moderator's removal of a decision (removal-vectors.json) replaces the relay's kept copy of it with a redacted record carrying a removed object. From then on the relay refuses, before storage and before every other check, any kind-31403 whose id is that decision's id, with \"blocked: decision_removed_by_moderation\", whatever its NIP-09 tombstones hold (a database reset empties them). A record that still holds the full signed event, a removal record of another event, or no record refuses nothing by this rule, and no other kind is refused by it. The removal's route answers HTTP 409 {\"error\": \"nothing_removed\"} and leaves the report pending when it removed nothing, and HTTP 200 with alreadyRemoved: true, changing nothing, when an earlier removal already removed the decision; the first removal's record and attestation stand.",
+  "vectors": [
+    {
+      "accepted": false,
+      "event": {
+        "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "kept_record": {
+        "content_sha256": "a4ccb6328f409ac07067f5c24b1e327aea971e8c2f7c62e1ed616d71d0d23982",
+        "created_at": 1790078460,
+        "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "removed": {
+          "at": 1790080400,
+          "by": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+          "route": "report-delete"
+        },
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "removed-decision-sent-again",
+      "refusal": "blocked: decision_removed_by_moderation"
+    },
+    {
+      "accepted": true,
+      "event": {
+        "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "kept_record": {
+        "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "record-keeps-the-full-signed-event",
+      "refusal": null
+    },
+    {
+      "accepted": true,
+      "event": {
+        "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "kept_record": {
+        "content_sha256": "a4ccb6328f409ac07067f5c24b1e327aea971e8c2f7c62e1ed616d71d0d23982",
+        "created_at": 1790078460,
+        "id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "removed": {
+          "at": 1790080400,
+          "by": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+          "route": "report-delete"
+        },
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "removal-record-of-another-event",
+      "refusal": null
+    },
+    {
+      "accepted": true,
+      "event": {
+        "content": "{\"action\":\"promote\",\"case_id\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"iri\":\"urn:ngm:class:golden-example\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "4c4695d51452f59da530ff38a4aaa4aa71ec7cc0f2fc1fa3111141f587958fa1",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "4b5c8f6f70d569b74928dd62788fe7ffc9dfd76c2ca2db492c6da8228785a1c4b873bd536480b62c4551bdceec2884809500b91f3c3975ebccef82c2d1add8f8",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "kept_record": null,
+      "name": "no-record",
+      "refusal": null
+    },
+    {
+      "accepted": true,
+      "event": {
+        "content": "{\"fields\":{\"proposal_urn\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"propose_iri\":\"urn:ngm:class:golden-example\",\"score\":0.92,\"term\":\"Golden example\"},\"reasoning\":\"Three independent notes define the term identically.\",\"context_url\":\"urn:ngm:class:golden-example\",\"risk_tier\":\"high\",\"confidence\":0.75,\"task_properties\":{\"verifiability\":\"partial\",\"reversibility\":\"compensable\",\"stakes\":\"significant\"},\"probe\":null}",
+        "created_at": 1790078402,
+        "id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "54a43d9fbc195f538d086c11870e223f7aa833c94a5ee9ae18736d5bbbb4bbcf87a94fa05d84b9573573fb32cfb77b32b12e41d2c41cbc00bf2d1a032ae5d129",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "a",
+            "31400:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa:ontology-governance"
+          ],
+          [
+            "priority",
+            "high"
+          ],
+          [
+            "category",
+            "knowledge_enrichment"
+          ],
+          [
+            "subject-kind",
+            "opaque"
+          ],
+          [
+            "subject-id",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "title",
+            "Promote Golden example"
+          ],
+          [
+            "risk-tier",
+            "high"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "tp-verifiability",
+            "partial"
+          ],
+          [
+            "tp-reversibility",
+            "compensable"
+          ],
+          [
+            "tp-stakes",
+            "significant"
+          ]
+        ]
+      },
+      "kept_record": {
+        "content_sha256": "96d489a3c6927f6ce0f74078e5db7e3be7004416670a465c5a1672609e52c07e",
+        "created_at": 1790078402,
+        "id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "kind": 31402,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "removed": {
+          "at": 1790080400,
+          "by": "2c0b7cf95324a07d05398b240174dc0c2be444d96b159aa6c7f7b1e668680991",
+          "route": "report-delete"
+        },
+        "sig": "54a43d9fbc195f538d086c11870e223f7aa833c94a5ee9ae18736d5bbbb4bbcf87a94fa05d84b9573573fb32cfb77b32b12e41d2c41cbc00bf2d1a032ae5d129",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "a",
+            "31400:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa:ontology-governance"
+          ],
+          [
+            "priority",
+            "high"
+          ],
+          [
+            "category",
+            "knowledge_enrichment"
+          ],
+          [
+            "subject-kind",
+            "opaque"
+          ],
+          [
+            "subject-id",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "title",
+            "Promote Golden example"
+          ],
+          [
+            "risk-tier",
+            "high"
+          ],
+          [
+            "context_url",
+            "urn:ngm:class:golden-example"
+          ],
+          [
+            "tp-verifiability",
+            "partial"
+          ],
+          [
+            "tp-reversibility",
+            "compensable"
+          ],
+          [
+            "tp-stakes",
+            "significant"
+          ]
+        ]
+      },
+      "name": "a-request-is-never-refused-by-this-rule",
+      "refusal": null
+    }
+  ]
+}

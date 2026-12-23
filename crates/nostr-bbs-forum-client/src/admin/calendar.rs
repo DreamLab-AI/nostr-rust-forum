@@ -25,9 +25,30 @@ struct CalendarEventEntry {
     location: String,
     max_attendees: Option<u32>,
     host_pubkey: String,
+    created_at: u64,
     rsvp_accepted: u32,
     rsvp_declined: u32,
     rsvp_tentative: u32,
+}
+
+impl CalendarEventEntry {
+    /// Whether this is the event of that author and name.
+    fn is(&self, author: &str, name: &str) -> bool {
+        self.host_pubkey == author && self.d_tag == name
+    }
+}
+
+/// Put `entry` in the list, in place of the version it replaces: the newest
+/// version of an author's event stands.
+fn keep_latest(list: &mut Vec<CalendarEventEntry>, entry: CalendarEventEntry) {
+    match list
+        .iter_mut()
+        .find(|e| e.is(&entry.host_pubkey, &entry.d_tag))
+    {
+        Some(held) if held.created_at > entry.created_at => {}
+        Some(held) => *held = entry,
+        None => list.push(entry),
+    }
 }
 
 /// Admin calendar management view with event listing and delete actions.
@@ -69,12 +90,7 @@ pub fn AdminCalendar() -> impl IntoView {
             let entry = parse_calendar_event(&event);
 
             evts.update(|list| {
-                // Replace if same d_tag (parameterized replaceable)
-                if let Some(pos) = list.iter().position(|e| e.d_tag == entry.d_tag) {
-                    list[pos] = entry;
-                } else {
-                    list.push(entry);
-                }
+                keep_latest(list, entry);
                 list.sort_by_key(|x| std::cmp::Reverse(x.start_time));
             });
         });
@@ -124,11 +140,14 @@ pub fn AdminCalendar() -> impl IntoView {
             };
 
             if let Some(a_ref) = a_tag {
-                // a_ref format: "31923:<pubkey>:<d-tag>"
-                let d_tag = a_ref.split(':').nth(2).unwrap_or("").to_string();
+                // a_ref format: "31923:<pubkey>:<d-tag>", read by the one
+                // coordinate parser (a `d` may itself contain colons).
+                let (author, d_tag) = nostr_bbs_core::coordinate::parse_coordinate(&a_ref)
+                    .map(|c| (c.pubkey.to_string(), c.d.to_string()))
+                    .unwrap_or_default();
                 if !d_tag.is_empty() {
                     evts_for_rsvp.update(|list| {
-                        if let Some(entry) = list.iter_mut().find(|e| e.d_tag == d_tag) {
+                        if let Some(entry) = list.iter_mut().find(|e| e.is(&author, &d_tag)) {
                             match status.as_str() {
                                 "accepted" | "yes" => entry.rsvp_accepted += 1,
                                 "declined" | "no" => entry.rsvp_declined += 1,
@@ -327,13 +346,13 @@ fn delete_event(entry: CalendarEventEntry, events: RwSignal<Vec<CalendarEventEnt
         content: "Deleted calendar event".to_string(),
     };
 
-    let entry_d_tag = entry.d_tag.clone();
+    let (entry_host, entry_d_tag) = (entry.host_pubkey.clone(), entry.d_tag.clone());
     let entry_title = entry.title.clone();
     wasm_bindgen_futures::spawn_local(async move {
         match auth.sign_event_async(unsigned).await {
             Ok(signed) => {
                 relay.publish(&signed);
-                events.update(|list| list.retain(|e| e.d_tag != entry_d_tag));
+                events.update(|list| list.retain(|e| !e.is(&entry_host, &entry_d_tag)));
                 toasts.show(format!("Deleted: {}", entry_title), ToastVariant::Success);
             }
             Err(e) => {
@@ -363,6 +382,7 @@ fn parse_calendar_event(event: &NostrEvent) -> CalendarEventEntry {
         location: tag("location").unwrap_or_default(),
         max_attendees: tag("max_attendees").and_then(|s| s.parse().ok()),
         host_pubkey: event.pubkey.clone(),
+        created_at: event.created_at,
         rsvp_accepted: 0,
         rsvp_declined: 0,
         rsvp_tentative: 0,
@@ -391,5 +411,34 @@ fn calendar_icon() -> impl IntoView {
             <line x1="8" y1="2" x2="8" y2="6"/>
             <line x1="3" y1="10" x2="21" y2="10"/>
         </svg>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_replaces_only_an_older_one_of_its_author() {
+        let version = |author: &str, at: u64| {
+            parse_calendar_event(&NostrEvent {
+                id: at.to_string(),
+                pubkey: author.into(),
+                created_at: at,
+                kind: 31923,
+                tags: vec![vec!["d".into(), "x".into()]],
+                content: String::new(),
+                sig: String::new(),
+            })
+        };
+        let mut list = vec![];
+        for (author, at) in [("a", 5), ("b", 9), ("a", 7), ("a", 6)] {
+            keep_latest(&mut list, version(author, at));
+        }
+        let held: Vec<_> = list
+            .iter()
+            .map(|e| (e.host_pubkey.as_str(), e.created_at))
+            .collect();
+        assert_eq!(held, [("a", 7), ("b", 9)]);
     }
 }

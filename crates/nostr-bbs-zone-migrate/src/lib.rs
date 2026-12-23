@@ -5,7 +5,7 @@
 //! ADR-2016 encrypts new posts in encrypted zones; older kind-42 messages
 //! stay on the relay as plaintext. This tool re-publishes each of them as a
 //! zone-encrypted envelope, signed by an admin, that carries the **full
-//! original signed event** ([`nostr_bbs_core::sealed`]). Ids, authorship,
+//! original signed event** ([`nostr_bbs_sealed_original`]). Ids, authorship,
 //! timestamps and the reply graph survive, and the author's own signature
 //! still proves the text. Once every envelope has been read back and checked,
 //! the plaintext rows are deleted through the relay's silent admin endpoint.

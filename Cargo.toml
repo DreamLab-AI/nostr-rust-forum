@@ -43,6 +43,10 @@ members = [
     # poker, wallet, pod/search utilities) consumed by both browser clients.
     "crates/nostr-bbs-client-core",
 
+    # Maintainer tool: emojibase-data -> the forum client's lazily fetched
+    # emoji catalogue (assets/emoji/). Pure library + native-only binary.
+    "crates/nostr-bbs-emoji-gen",
+
     # Leptos CSR forum client.
     "crates/nostr-bbs-forum-client",
 
@@ -53,6 +57,9 @@ members = [
     # sealed-original envelopes, verify, then purge the plaintext (ADR-2017).
     # Pure library + native-only binary, so it still passes the wasm32 check.
     "crates/nostr-bbs-zone-migrate",
+    # Sealed originals (ADR-2017): the zone-encrypted envelope format, kept
+    # private (publish = false) by owner ruling 2026-12-20. Pure, wasm32.
+    "crates/nostr-bbs-sealed-original",
     # Operator CLI: offline bulk import of external chat archives (adapters,
     # identity plan, ingest-parity D1 build, sealing glue, upload plan).
     # Pure planning library + native-only binary (wasm32 check covers the lib).
@@ -66,6 +73,14 @@ members = [
     # and auth API and writes one receipt per probe. Pure library + native bin.
     "crates/nostr-bbs-governance-probe",
 
+    # NIP-46 remote signer for a forum agent (ADR-2053): holds the agent's key,
+    # signs only what a written policy allows. Native library + bin.
+    "crates/nostr-bbs-agent-signer",
+
+    # Isolated VPS link-preview fetcher: NIP-59 request/reply with the preview
+    # Worker over the public relay; outbound only. Native bin.
+    "crates/nostr-bbs-preview-fetcher",
+
     # F26 / ADR-076 D5 — upstream `nostr` crate WASM/CF Workers compatibility
     # canary. Validates that the absorption path (Shape A) is viable on the
     # forum's specific build matrix before any nostr-core module deletion.
@@ -76,7 +91,7 @@ members = [
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.metadata.ci]
 # Crates verified to compile for wasm32-unknown-unknown without extra system
@@ -134,6 +149,7 @@ schemars = { version = "0.8", features = ["url"] }
 
 # URL parsing (authority-exact first-party checks — wasm-safe, pure Rust)
 url = "2"
+percent-encoding = "2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -145,7 +161,7 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = "0.3"
-gloo = "0.11"
+gloo = { version = "0.13", default-features = false, features = ["events", "net", "storage", "timers", "utils"] }
 
 # Markdown
 comrak = { version = "0.38", default-features = false }
@@ -190,26 +206,35 @@ wasm-bindgen-test = "0.3"
 # `format_multibase_sec1`) and the full-point decoder (`parse_multibase_sec1`)
 # that nostr-bbs-core re-exports; `did-nostr-types` now pulls k256.
 # (alpha.7 introduced the three-context `@context` the tier1 tests assert.)
-# NOTE: requires solid-pod-rs 0.5.0-alpha.12 to be PUBLISHED to crates.io
-# (cargo publish from the solid-pod-rs workspace) before `cargo update` here
-# will resolve.
+# 0.5.0-alpha.27: the JSON-LD WebID card (`profile/card.jsonld`) and its
+# `Layout` helpers (`webid_url_for`, `generate_webid_jsonld`,
+# `validate_webid_jsonld`). The forum records each pod's layout itself (D1
+# `quota_usage.profile_layout`) and never infers it from file presence; the
+# unsuffixed `webid_url` / `generate_webid_html` stay byte-identical and are
+# the legacy layout's helpers.
 # Caret range, not an `=` pin (estate register ER-35, owner decision
 # 2026-10-18). An exact pin here turned every solid-pod-rs security release into
 # a republish of nostr-bbs-core for its consumers. Cargo.lock still fixes what a
 # build resolves, so moving to a newer alpha remains a reviewed `cargo update`.
-solid-pod-rs = { version = "0.5.0-alpha.24", default-features = false, features = ["core"] }
+solid-pod-rs = { version = "0.5.0-alpha.27", default-features = false, features = ["core"] }
 
 # Internal crates (workspace path deps). core, config, mesh and rate-limit are
-# published to crates.io together at 1.0.0-beta.20; ascii is published too.
+# published to crates.io together (1.0.0-beta.26, 2026-12-22); ascii and
+# setup-skill are published too, at their own versions.
 # Each `version` is that crate's own manifest version.
-nostr-bbs-core = { path = "crates/nostr-bbs-core", version = "1.0.0-beta.20" }
-nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.20" }
-nostr-bbs-mesh = { path = "crates/nostr-bbs-mesh", version = "1.0.0-beta.20" }
-nostr-bbs-rate-limit = { path = "crates/nostr-bbs-rate-limit", version = "1.0.0-beta.20" }
+nostr-bbs-core = { path = "crates/nostr-bbs-core", version = "1.0.0-beta.26" }
+nostr-bbs-config = { path = "crates/nostr-bbs-config", version = "1.0.0-beta.26" }
+nostr-bbs-mesh = { path = "crates/nostr-bbs-mesh", version = "1.0.0-beta.26" }
+nostr-bbs-rate-limit = { path = "crates/nostr-bbs-rate-limit", version = "1.0.0-beta.26" }
 nostr-bbs-jev = { path = "crates/nostr-bbs-jev", version = "1.0.0-beta.16" }
-nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.10" }
+nostr-bbs-ascii = { path = "crates/nostr-bbs-ascii", version = "1.0.0-beta.12" }
 nostr-bbs-poker = { path = "crates/nostr-bbs-poker", version = "1.0.0-beta.15" }
 nostr-bbs-client-core = { path = "crates/nostr-bbs-client-core", version = "1.0.0-beta.10" }
+# Private (publish = false): never a crates.io dependency. It still carries its
+# own manifest version, like every internal path dependency above, because
+# deny.toml sets `wildcards = "deny"` and a path dependency without a version
+# is a wildcard requirement to cargo-deny.
+nostr-bbs-sealed-original = { path = "crates/nostr-bbs-sealed-original", version = "0.1.0" }
 
 # Image decoders for server-side ASCII rendering (nostr-bbs-ascii `decode`
 # feature, enabled by the preview/pod workers). default-features off so no

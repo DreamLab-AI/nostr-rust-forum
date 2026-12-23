@@ -21,12 +21,30 @@ use web_sys::WebSocket;
 
 pub mod info;
 mod receipt;
+pub mod sign_in;
+pub mod sign_in_line;
+#[cfg(test)]
+mod sign_in_tests;
 mod verified;
+use crate::utils::host;
 use receipt::{
     classify_auth_ok, explain_write_refusal, logical_id, release_held_writes, req_watch_delay,
     req_wire_id, route, watch_due, wire_id, AuthReply, HandshakeView, ReqLedger, Route, Watch,
     WatchDue, AUTH_ANSWER_TIMEOUT_MS, AUTH_SIGN_TIMEOUT_MS,
 };
+use sign_in::{AskAgain, Cue, RelayFault, SignIn, SignInLedger, SignerAnswer, Unsigned};
+
+/// Why an event that shows an attachment's key is not sent.
+const KEY_IN_CLEAR: &str = "Not sent: it contains the link of an encrypted attachment, and would \
+     be readable by the server. Remove the link.";
+
+/// Whether `event` would show a relay the key of an encrypted attachment
+/// (ADR-2052). Every event passes here before it leaves, of any kind: an
+/// encrypted one holds only ciphertext, so a key found is a key in clear.
+fn shows_attachment_key(event: &NostrEvent) -> bool {
+    use nostr_bbs_core::attachment::carries_key;
+    carries_key(&event.content) || event.tags.iter().flatten().any(|v| carries_key(v))
+}
 
 /// Default relay URL when VITE_RELAY_URL is not set.
 const DEFAULT_RELAY_URL: &str = "wss://relay.example.com";
@@ -228,14 +246,17 @@ struct PendingCount {
     on_count: CountCallback,
 }
 
-/// Synchronous signer for NIP-42 AUTH (nsec / passkey logins).
-pub type AuthSignCallback = Rc<dyn Fn(UnsignedEvent) -> Option<NostrEvent>>;
+/// Synchronous signer for NIP-42 AUTH (nsec / passkey logins). The error is
+/// the reason, for the console.
+pub type AuthSignCallback = Rc<dyn Fn(UnsignedEvent) -> Result<NostrEvent, String>>;
 
-/// Async signer for NIP-42 AUTH (NIP-07 browser extension logins).
+/// Async signer for NIP-42 AUTH (NIP-07 browser extension logins). An error
+/// that is [`WRONG_ACCOUNT`](crate::auth::nip07::WRONG_ACCOUNT) is told to the
+/// member as that; any other is a refusal or failure.
 pub type AuthSignAsyncCallback = Rc<
     dyn Fn(
         UnsignedEvent,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<NostrEvent>>>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<NostrEvent, String>>>>,
 >;
 
 /// Internal mutable state for the relay connection.
@@ -268,6 +289,9 @@ struct RelayInner {
     /// where one-shot requests ask ([`socket_open`]).
     #[cfg(test)]
     test_open: Option<bool>,
+    /// How often a test connection was asked to connect.
+    #[cfg(test)]
+    test_connects: u32,
     relay_url: String,
     /// A one-shot connection to a foreign relay (see [`RelayConnection::to_url`]):
     /// writes go out as soon as the socket is open instead of waiting for a
@@ -323,6 +347,10 @@ struct RelayInner {
     /// on. Turns the relay's bare `auth-required:` refusal of a post into an
     /// explanation (see [`receipt::explain_write_refusal`]).
     auth_note: Option<String>,
+    /// The signer requests made for this socket's challenge.
+    sign_in: SignInLedger,
+    /// Reactive sink for [`RelayConnection::sign_in`].
+    sign_in_sink: Option<RwSignal<SignIn>>,
     /// When each wire subscription id's latest REQ actually left the paced
     /// send queue on the current socket (epoch ms). A REQ's answer timeout
     /// runs from this, not from when it was queued.
@@ -368,6 +396,8 @@ pub struct RelayConnection {
     /// challenge round-trips through `window.nostr` (and may prompt the user),
     /// which can easily exceed a fixed re-subscribe timer.
     authenticated: RwSignal<bool>,
+    /// Where the current socket's sign-in stands (see [`sign_in`]).
+    sign_in: RwSignal<SignIn>,
 }
 
 // SAFETY: In WASM, there is only one thread. SendWrapper enforces this
@@ -396,7 +426,7 @@ fn queue_paced(inner_rc: &Rc<RefCell<RelayInner>>, msg: String) {
 fn drain_send_queue(inner_rc: Rc<RefCell<RelayInner>>) {
     let (batch, ws, retry_in) = {
         let mut inner = inner_rc.borrow_mut();
-        let now = js_sys::Date::now();
+        let now = host::now_ms();
         inner.send_times.retain(|&ts| ts >= now - SEND_WINDOW_MS);
 
         let ws = match &inner.ws {
@@ -486,6 +516,8 @@ impl RelayConnection {
             drain_scheduled: false,
             #[cfg(test)]
             test_open: None,
+            #[cfg(test)]
+            test_connects: 0,
             relay_url,
             immediate_writes,
             seen_events: HashSet::new(),
@@ -502,6 +534,8 @@ impl RelayConnection {
             auth_refused: false,
             auth_challenge_at: None,
             auth_note: None,
+            sign_in: SignInLedger::default(),
+            sign_in_sink: None,
             req_sent_at: HashMap::new(),
             conn_gen: 0,
             _on_open: None,
@@ -511,15 +545,18 @@ impl RelayConnection {
         }));
         let notice = RwSignal::new(None);
         let authenticated = RwSignal::new(false);
+        let sign_in = RwSignal::new(SignIn::default());
         {
             let mut b = inner.borrow_mut();
             b.notice_sink = Some(notice);
             b.authed_sink = Some(authenticated);
+            b.sign_in_sink = Some(sign_in);
         }
         Self {
             inner: SendWrapper::new(inner),
             state: RwSignal::new(ConnectionState::Disconnected),
             authenticated,
+            sign_in,
         }
     }
 
@@ -532,22 +569,130 @@ impl RelayConnection {
         self.authenticated
     }
 
+    /// Reactive signal: where the current socket's sign-in stands, so a page
+    /// can say what members-only content is waiting for.
+    pub fn sign_in(&self) -> RwSignal<SignIn> {
+        self.sign_in
+    }
+
+    /// Ask the signer again after a sign-in that is unanswered or failed. On
+    /// a live socket the same challenge is signed, so an earlier request the
+    /// signer still holds stays valid; a request that may still be open there
+    /// is left to be answered ([`SignInLedger::ask_again`]). Without a
+    /// challenge that can be signed, reconnect.
+    pub fn retry_sign_in(&self) {
+        let ask = self.with_inner(|rc| {
+            let mut inner = rc.borrow_mut();
+            let ask = match inner.sign_in.ask_again(host::now_ms()) {
+                AskAgain::Sign if !socket_open(&inner) => AskAgain::Reconnect,
+                ask => ask,
+            };
+            if ask != AskAgain::Wait {
+                inner.sign_in.member_asked();
+            }
+            if ask == AskAgain::Sign {
+                // Unresolved again: writes wait for the answer once more.
+                inner.auth_refused = false;
+                inner.auth_note = None;
+            }
+            ask
+        });
+        match ask {
+            AskAgain::Wait => {}
+            AskAgain::Sign => self.with_inner(ask_auth_signature),
+            // A new socket brings a new challenge.
+            AskAgain::Reconnect => self.connect(),
+        }
+    }
+
+    /// The member asks again for a page that never loaded: the sign-in if it
+    /// is what the page waits for, else a new socket, which asks the relay for
+    /// everything again.
+    pub fn retry_page(&self) {
+        let signed_in = self.sign_in.get_untracked() == SignIn::Accepted;
+        if signed_in {
+            self.connect();
+        } else {
+            self.retry_sign_in();
+        }
+    }
+
     /// Get the reactive connection state signal.
     pub fn connection_state(&self) -> RwSignal<ConnectionState> {
         self.state
     }
 
-    /// Register a synchronous signer for NIP-42 AUTH challenges (nsec / passkey).
+    /// Register a synchronous signer for NIP-42 AUTH challenges (nsec /
+    /// passkey), replacing any signer of an earlier session.
     pub fn set_auth_signer(&self, signer: AuthSignCallback) {
         self.with_inner(|rc| {
-            rc.borrow_mut().auth_signer = Some(signer);
+            let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(false);
+            inner.auth_signer = Some(signer);
+            inner.auth_signer_async = None;
         });
     }
 
-    /// Register an async signer for NIP-42 AUTH challenges (NIP-07 extension).
+    /// Register an async signer for NIP-42 AUTH challenges (NIP-07 extension),
+    /// replacing any signer of an earlier session.
     pub fn set_auth_signer_async(&self, signer: AuthSignAsyncCallback) {
         self.with_inner(|rc| {
-            rc.borrow_mut().auth_signer_async = Some(signer);
+            let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(true);
+            inner.auth_signer = None;
+            inner.auth_signer_async = Some(signer);
+        });
+        let conn = self.clone();
+        crate::auth::nip07::when_it_answers(Rc::new(move || conn.signer_cue(Cue::Signed)));
+        self.watch_visibility();
+    }
+
+    /// Tell the sign-in each time the page comes back into view.
+    fn watch_visibility(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            thread_local!(static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            if WATCHING.replace(true) {
+                return;
+            }
+            let conn = self.clone();
+            let page = doc.clone();
+            gloo::events::EventListener::new(&doc, "visibilitychange", move |_| {
+                if !page.hidden() {
+                    conn.signer_cue(Cue::Visible);
+                }
+            })
+            .forget();
+        }
+    }
+
+    /// `cue` suggests the signer would sign now: ask it, on the same socket,
+    /// if the sign-in is waiting for it ([`SignInLedger::on_cue`]).
+    pub(crate) fn signer_cue(&self, cue: Cue) {
+        let ask = self.with_inner(|rc| {
+            let mut inner = rc.borrow_mut();
+            let ask = inner.sign_in.on_cue(cue, host::now_ms()) && socket_open(&inner);
+            if ask {
+                inner.auth_refused = false;
+                inner.auth_note = None;
+            }
+            ask
+        });
+        if ask {
+            self.with_inner(ask_auth_signature);
+        }
+    }
+
+    /// Nobody is signed in: a challenge from here on has no signer.
+    pub fn clear_auth_signer(&self) {
+        self.with_inner(|rc| {
+            let mut inner = rc.borrow_mut();
+            inner.sign_in.signer_changed(false);
+            inner.auth_signer = None;
+            inner.auth_signer_async = None;
         });
     }
 
@@ -575,6 +720,8 @@ impl RelayConnection {
         // schedule_reconnect() (state is not Disconnected here) → reconnect storm.
         self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
+            // A signature for the old socket's challenge is no use now.
+            inner.sign_in.reset();
             if let Some(ws) = inner.ws.take() {
                 ws.set_onopen(None);
                 ws.set_onmessage(None);
@@ -587,8 +734,20 @@ impl RelayConnection {
             inner._on_error = None;
             inner._on_close = None;
         });
+        // What the old socket's sign-in came to is not this one's: a visitor
+        // who has just signed in must not be told that it failed.
+        self.with_inner(publish_sign_in);
 
         self.state.set(ConnectionState::Connecting);
+
+        // Test connections have no socket: the test plays the relay.
+        #[cfg(test)]
+        if self.inner.borrow().test_open.is_some() {
+            let mut inner = self.inner.borrow_mut();
+            inner.test_open = Some(false);
+            inner.test_connects += 1;
+            return;
+        }
 
         let ws = match WebSocket::new(url) {
             Ok(ws) => ws,
@@ -608,75 +767,8 @@ impl RelayConnection {
         let inner_rc = (*self.inner).clone();
         let state = self.state;
         let on_open = Closure::wrap(Box::new(move || {
-            web_sys::console::log_1(&"[Relay] WebSocket connected".into());
-            let (frames, watches, authed_sink) = {
-                let mut inner = inner_rc.borrow_mut();
-                inner.reconnect_attempts = 0;
-                inner.seen_events.clear();
-                inner.conn_gen += 1;
-                // A fresh socket starts anonymous until the relay accepts AUTH.
-                inner.auth_accepted = false;
-                inner.pending_auth = None;
-                inner.auth_refused = false;
-                inner.auth_note = None;
-                // Send times belong to the old socket's frames.
-                inner.req_sent_at.clear();
-                // The handshake clock starts at connect, so a relay that never
-                // sends a challenge cannot hold writes forever either; the
-                // challenge, when it arrives, restarts the clock.
-                inner.auth_challenge_at = Some(js_sys::Date::now());
-                // One-shot requests still unanswered: taken out of the queues
-                // before they are flushed (a gated one must not go out ahead
-                // of this socket's AUTH); those that only need a socket are
-                // sent below.
-                let one_shots = one_shots_on_open(&mut inner);
-                // Flush pending frames queued while the socket was down —
-                // EXCEPT REQs: every live subscription is replayed below, so
-                // flushing a queued REQ too double-sends it (observed at boot,
-                // where the duplicate burned rate-limit budget).
-                let mut frames: Vec<String> = inner
-                    .pending_messages
-                    .drain(..)
-                    .filter(|m| !m.starts_with("[\"REQ\""))
-                    .collect();
-                // Same for REQs still in the paced queue from the previous
-                // socket (a reconnect without `disconnect` keeps the queue):
-                // the replay below re-sends them, and an uncounted extra REQ
-                // would let the ledger call an anonymous answer authenticated.
-                let before = inner.send_queue.len();
-                inner.send_queue.retain(|m| !m.starts_with("[\"REQ\""));
-                inner.left_total += (before - inner.send_queue.len()) as u64;
-                // Replay subscriptions on (re)connect. Answers owed on the old
-                // socket will never arrive, so each ledger restarts here.
-                let mut watches = Vec::new();
-                for (sub_id, sub) in inner.subscriptions.iter_mut() {
-                    sub.ledger.reset();
-                    let seq = sub.ledger.sent(false);
-                    if let Some(msg) = req_frame(&sub.wire_id, &sub.filters) {
-                        frames.push(msg);
-                    }
-                    watches.push((sub_id.clone(), seq, 0));
-                }
-                // One-shot requests the old socket never answered go again.
-                frames.extend(one_shots);
-                (frames, watches, inner.authed_sink)
-            };
-            // Borrow released — the paced queue re-borrows per frame.
-            for msg in frames {
-                queue_paced(&inner_rc, msg);
-            }
-            for (sub_id, seq, resends) in watches {
-                arm_req_watch(&inner_rc, sub_id, seq, resends);
-            }
-            arm_auth_stall_check(&inner_rc, AUTH_SIGN_TIMEOUT_MS);
-            // A fresh socket is not yet NIP-42 authenticated. Cleared BEFORE
-            // Connected is announced, so an effect fired by Connected never
-            // sees the previous socket's `true` and writes before AUTH. Set
-            // after the borrow ends so a reactive effect reading
-            // `authenticated` cannot re-enter this RefCell.
-            if let Some(sig) = authed_sink {
-                sig.set(false);
-            }
+            host::log("[Relay] WebSocket connected");
+            socket_opened(&inner_rc);
             // Announce Connected only now: an effect that subscribes on it
             // then sends (and counts) its own REQ after the replay above has
             // reset and counted every ledger, so no REQ goes uncounted.
@@ -704,17 +796,8 @@ impl RelayConnection {
         // --- onclose ---
         let self_clone = self.clone();
         let on_close = Closure::wrap(Box::new(move |_e: web_sys::CloseEvent| {
-            web_sys::console::log_1(&"[Relay] WebSocket closed".into());
-            // Invalidate every timer armed for this socket (AUTH retry, stall
-            // check, REQ timeouts) now, not at the next open: a stall check
-            // firing during the reconnect backoff would otherwise release held
-            // writes into a queue that the next socket flushes before its AUTH.
-            self_clone.with_inner(|rc| {
-                let mut inner = rc.borrow_mut();
-                inner.conn_gen += 1;
-                // A request in flight will not be answered on this socket.
-                hold_one_shots(&mut inner);
-            });
+            host::log("[Relay] WebSocket closed");
+            self_clone.with_inner(socket_closed);
             let current = self_clone.state.get_untracked();
             if current != ConnectionState::Disconnected {
                 self_clone.state.set(ConnectionState::Reconnecting);
@@ -758,6 +841,7 @@ impl RelayConnection {
             inner.auth_refused = false;
             inner.auth_challenge_at = None;
             inner.auth_note = None;
+            inner.sign_in.reset();
             inner.conn_gen += 1;
             // NOTE: subscriptions are preserved so they can be replayed on reconnect.
             inner.pending_publishes.clear();
@@ -776,6 +860,7 @@ impl RelayConnection {
             // AUTH: it must not go out under the next session's sign-in.
             fail_one_shots_on_disconnect(&mut inner)
         });
+        self.with_inner(publish_sign_in);
         // Borrow released: a callback may use the connection.
         for on_answer in failed {
             on_answer(Err(DISCONNECTED_REASON.to_string()));
@@ -891,6 +976,28 @@ impl RelayConnection {
         });
         self.send_raw(&count_frame(&id, &filters));
         id
+    }
+
+    /// Read or update a section's moderator-owned topic groups.
+    pub fn topic_groups(&self, body: Value, answer: VerbCallback) -> String {
+        self.one_shot("TOPIC-GROUPS", "groups", Gate::None, answer, |id| {
+            serde_json::json!(["TOPIC-GROUPS", id, body]).to_string()
+        })
+    }
+    /// Forget a timed out topic group request.
+    pub fn cancel_topic_groups(&self, id: &str) {
+        self.cancel_one_shot(id);
+    }
+
+    /// Request recent visitors after AUTH. Only an explicit share records a visit.
+    pub fn section_visitors(&self, channel: &str, share: bool, answer: VerbCallback) -> String {
+        self.one_shot("SECTION-VISITORS", "visitors", Gate::None, answer, |id| {
+            serde_json::json!(["SECTION-VISITORS",id,{"channel":channel,"share":share}]).to_string()
+        })
+    }
+    /// Drop the callback when the page changes or a request times out.
+    pub fn cancel_section_visitors(&self, id: &str) {
+        self.cancel_one_shot(id);
     }
 
     /// Ask for one section's topic stats (ADR-2038): `["SECTION-STATS", id,
@@ -1061,11 +1168,16 @@ impl RelayConnection {
         self.send_raw(&close_msg);
     }
 
-    /// Publish a signed event to the relay.
+    /// Publish a signed event to the relay. One that carries an attachment's
+    /// key in clear is dropped.
     pub fn publish(&self, event: &NostrEvent) {
-        let msg = serde_json::json!(["EVENT", event]);
-        let serialized = serde_json::to_string(&msg).unwrap_or_default();
-        self.send_or_defer_write(&serialized);
+        match event_frame(event) {
+            Ok(frame) => self.send_or_defer_write(&frame),
+            Err(_why) => {
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::error_1(&_why.into());
+            }
+        }
     }
 
     /// Send an EVENT (write) frame, or DEFER it until NIP-42 AUTH completes.
@@ -1108,17 +1220,47 @@ impl RelayConnection {
         event: &NostrEvent,
         on_ok: Option<PublishCallback>,
     ) -> Result<(), String> {
+        let frame = match event_frame(event) {
+            Ok(frame) => frame,
+            // Answered as a refusal by the relay is, which every caller shows.
+            Err(why) if why == KEY_IN_CLEAR => {
+                if let Some(cb) = on_ok {
+                    cb(false, why);
+                }
+                return Ok(());
+            }
+            Err(why) => return Err(why),
+        };
         let event_id = event.id.clone();
         self.with_inner(|rc| {
             rc.borrow_mut()
                 .pending_publishes
                 .insert(event_id, PendingPublish { on_ok });
         });
-        let msg = serde_json::json!(["EVENT", event]);
-        let serialized =
-            serde_json::to_string(&msg).map_err(|e| format!("serialize error: {}", e))?;
-        self.send_or_defer_write(&serialized);
+        self.send_or_defer_write(&frame);
         Ok(())
+    }
+
+    /// Publish `event` and wait for the relay's answer: `Ok` once it is
+    /// accepted, otherwise the relay's reason, or [`NO_ANSWER`] when none came
+    /// within [`ANSWER_WAIT_MS`]. A form that clears itself waits for this, so
+    /// that a refusal does not cost the member what they wrote.
+    pub async fn publish_and_wait(&self, event: &NostrEvent) -> Result<(), String> {
+        let slot = OneShot::new();
+        let answer = slot.clone();
+        self.publish_with_ack(
+            event,
+            Some(Rc::new(move |accepted, why| {
+                answer.fill(match accepted {
+                    true => Ok(()),
+                    false if why.trim().is_empty() => Err("refused by the relay".into()),
+                    false => Err(why),
+                })
+            })),
+        )?;
+        host::within(ANSWER_WAIT_MS, slot.wait())
+            .await
+            .unwrap_or_else(|| Err(NO_ANSWER.to_string()))
     }
 
     /// Frames this connection has accepted but not yet put on the wire: the
@@ -1137,7 +1279,7 @@ impl RelayConnection {
     /// relay's answer and not the frames ahead of it. Frames queued after the
     /// call are not waited for, so a busy page cannot starve the wait.
     pub async fn wait_until_sent(&self, cap_ms: u32) -> bool {
-        let start = js_sys::Date::now();
+        let start = host::now_ms();
         let mark = self.with_inner(|rc| {
             let inner = rc.borrow();
             send_mark(
@@ -1149,7 +1291,7 @@ impl RelayConnection {
             if self.with_inner(|rc| rc.borrow().left_total) >= mark {
                 return true;
             }
-            if js_sys::Date::now() - start >= f64::from(cap_ms) {
+            if host::now_ms() - start >= f64::from(cap_ms) {
                 return false;
             }
             let promise = js_sys::Promise::new(&mut |resolve, _| {
@@ -1196,14 +1338,11 @@ impl RelayConnection {
             rc.borrow_mut().reconnect_attempts = attempts + 1;
         });
 
-        web_sys::console::log_1(
-            &format!(
-                "[Relay] Reconnecting in {}ms (attempt {})",
-                delay,
-                attempts + 1
-            )
-            .into(),
-        );
+        host::log(&format!(
+            "[Relay] Reconnecting in {}ms (attempt {})",
+            delay,
+            attempts + 1
+        ));
 
         let self_clone = self.clone();
         crate::utils::set_timeout_once(
@@ -1261,6 +1400,13 @@ impl<T> OneShot<T> {
     }
 }
 
+/// How long [`RelayConnection::publish_and_wait`] waits.
+pub const ANSWER_WAIT_MS: i32 = 20_000;
+
+/// Said when the relay did not answer a publish in that time.
+pub const NO_ANSWER: &str =
+    "There was no answer from the relay. Check whether this went through before you send it again.";
+
 /// Publish one event to a relay that is not ours and report what it said.
 ///
 /// Opens a short-lived [`RelayConnection::to_url`] socket, sends the event,
@@ -1290,7 +1436,21 @@ pub async fn publish_to(url: &str, event: &NostrEvent, timeout_ms: i32) -> Resul
     outcome
 }
 
-/// Parse and route incoming relay messages to the appropriate subscription callbacks.
+/// The wire frame that publishes `event`. A function of the event alone, so
+/// every relay it is sent to receives the same bytes.
+///
+/// # Errors
+///
+/// An event that would show a relay the key of an encrypted attachment has no
+/// frame, so there is nothing to send.
+pub fn event_frame(event: &NostrEvent) -> Result<String, String> {
+    if shows_attachment_key(event) {
+        return Err(KEY_IN_CLEAR.to_string());
+    }
+    serde_json::to_string(&serde_json::json!(["EVENT", event]))
+        .map_err(|e| format!("serialize error: {e}"))
+}
+
 /// The wire frame of a NIP-45 COUNT request.
 fn count_frame(id: &str, filters: &[Filter]) -> String {
     let mut req = vec![Value::String("COUNT".into()), Value::String(id.into())];
@@ -1322,8 +1482,10 @@ fn on_auth_ok(inner_rc: &Rc<RefCell<RelayInner>>, accepted: bool, message: &str)
                 // A late acceptance after a stall un-refuses the socket.
                 inner.auth_refused = false;
                 inner.auth_note = None;
+                inner.sign_in.accepted();
             }
             replay_after_auth(inner_rc);
+            publish_sign_in(inner_rc);
         }
         AuthReply::Retry => {
             let rc = inner_rc.clone();
@@ -1333,13 +1495,12 @@ fn on_auth_ok(inner_rc: &Rc<RefCell<RelayInner>>, accepted: bool, message: &str)
                         let mut inner = rc.borrow_mut();
                         // Tied to the socket that was refused: after a
                         // reconnect `pending_auth` belongs to a new challenge.
-                        let ws_open =
-                            matches!(&inner.ws, Some(ws) if ws.ready_state() == WebSocket::OPEN);
+                        let ws_open = socket_open(&inner);
                         let same_socket = inner.conn_gen == gen;
                         match inner.pending_auth.as_mut() {
                             Some(p) if ws_open && same_socket => {
                                 p.attempts += 1;
-                                p.sent_at = js_sys::Date::now();
+                                p.sent_at = host::now_ms();
                                 Some(p.frame.clone())
                             }
                             _ => None,
@@ -1354,7 +1515,11 @@ fn on_auth_ok(inner_rc: &Rc<RefCell<RelayInner>>, accepted: bool, message: &str)
             );
         }
         AuthReply::Rejected => {
-            refuse_auth(inner_rc, &format!("the relay rejected it: {message}"));
+            refuse_auth(
+                inner_rc,
+                RelayFault::Refused,
+                &format!("the relay rejected it: {message}"),
+            );
         }
     }
 }
@@ -1365,15 +1530,14 @@ fn on_auth_ok(inner_rc: &Rc<RefCell<RelayInner>>, accepted: bool, message: &str)
 /// `OK false "auth-required…"` reaches each publish callback and the user sees
 /// an error instead of a post that waits forever. Subscriptions are not
 /// replayed and `authenticated` stays false. A late `OK true` still wins.
-fn refuse_auth(inner_rc: &Rc<RefCell<RelayInner>>, reason: &str) {
+fn refuse_auth(inner_rc: &Rc<RefCell<RelayInner>>, fault: RelayFault, reason: &str) {
     let deferred = {
         let mut inner = inner_rc.borrow_mut();
         // Only on a live socket. Released writes go to the send queue, and a
         // closed socket's queue is flushed on reconnect BEFORE the next AUTH,
         // where the relay refuses them; held, they go out once that AUTH is
         // accepted instead.
-        let open = matches!(&inner.ws, Some(ws) if ws.ready_state() == WebSocket::OPEN);
-        if !open {
+        if !socket_open(&inner) {
             return;
         }
         inner.auth_note = Some(reason.to_string());
@@ -1382,16 +1546,18 @@ fn refuse_auth(inner_rc: &Rc<RefCell<RelayInner>>, reason: &str) {
         // and take the Accepted path. A new socket resets it.
         inner.auth_challenge_at = None;
         inner.auth_refused = true;
+        inner.sign_in.given_up(fault);
         // One-shot requests held for AUTH go out too: the relay's refusal
         // is their answer.
         let mut deferred = std::mem::take(&mut inner.deferred_writes);
         deferred.extend(release_one_shots(&mut inner, |_| true));
         deferred
     };
+    publish_sign_in(inner_rc);
     for msg in deferred {
         queue_paced(inner_rc, msg);
     }
-    web_sys::console::warn_1(&format!("[Relay] NIP-42 AUTH not completed: {reason}").into());
+    host::warn(&format!("[Relay] NIP-42 AUTH not completed: {reason}"));
 }
 
 /// Check, `delay_ms` from now, whether this socket's handshake has stalled
@@ -1407,21 +1573,25 @@ fn arm_auth_stall_check(inner_rc: &Rc<RefCell<RelayInner>>, delay_ms: i32) {
                 release_held_writes(
                     HandshakeView {
                         same_socket: inner.conn_gen == gen,
-                        socket_open: matches!(
-                            &inner.ws,
-                            Some(ws) if ws.ready_state() == WebSocket::OPEN
-                        ),
+                        socket_open: socket_open(&inner),
                         immediate_writes: inner.immediate_writes,
-                        accepted: inner.auth_accepted,
+                        // A new challenge on a signed-in socket is a new
+                        // handshake, with the same limits.
+                        accepted: inner.auth_accepted && !inner.sign_in.is_renewal(),
                         refused: inner.auth_refused,
                         challenge_at: inner.auth_challenge_at,
                         sent_at: inner.pending_auth.as_ref().map(|p| p.sent_at),
                     },
-                    js_sys::Date::now(),
+                    host::now_ms(),
                 )
             };
             if stalled {
-                refuse_auth(&rc, "the relay did not answer in time");
+                let why = if rc.borrow().sign_in.state().is_waiting() {
+                    "the signer has not answered"
+                } else {
+                    "the relay did not answer in time"
+                };
+                refuse_auth(&rc, RelayFault::Silent, why);
             }
         },
         delay_ms,
@@ -1483,7 +1653,7 @@ fn arm_req_watch_in(
                 }
                 let ws_open = matches!(&inner.ws, Some(ws) if ws.ready_state() == WebSocket::OPEN);
                 let accepted = inner.auth_accepted;
-                let now = js_sys::Date::now();
+                let now = host::now_ms();
                 let RelayInner {
                     subscriptions,
                     req_sent_at,
@@ -1504,10 +1674,9 @@ fn arm_req_watch_in(
                     match sub.ledger.on_watch(seq) {
                         Watch::Settled => Next::Nothing,
                         Watch::GiveUp => {
-                            web_sys::console::warn_1(
-                                &format!("[Relay] {sub_id} unanswered after re-sends; not waiting")
-                                    .into(),
-                            );
+                            host::warn(&format!(
+                                "[Relay] {sub_id} unanswered after re-sends; not waiting"
+                            ));
                             Next::Nothing
                         }
                         // A closed socket's on_open replays (and re-arms) it.
@@ -1522,10 +1691,10 @@ fn arm_req_watch_in(
                             sub.wire_gen += 1;
                             sub.wire_id = wire_id(&sub_id, sub.wire_gen);
                             let seq = sub.ledger.sent(accepted);
-                            web_sys::console::log_1(
-                                &format!("[Relay] {old} unanswered; re-sending as {}", sub.wire_id)
-                                    .into(),
-                            );
+                            host::log(&format!(
+                                "[Relay] {old} unanswered; re-sending as {}",
+                                sub.wire_id
+                            ));
                             match req_frame(&sub.wire_id, &sub.filters) {
                                 Some(frame) => Next::Resend(
                                     close_frame(&old),
@@ -1554,7 +1723,99 @@ fn arm_req_watch_in(
     );
 }
 
-/// Whether the socket is open, as far as one-shot requests are concerned.
+/// A new socket is open and still anonymous: start its handshake clock and
+/// send everything it should carry (queued frames, every subscription, the
+/// one-shot requests that only waited for a socket).
+fn socket_opened(inner_rc: &Rc<RefCell<RelayInner>>) {
+    let (frames, watches, authed_sink) = {
+        let mut inner = inner_rc.borrow_mut();
+        inner.reconnect_attempts = 0;
+        inner.seen_events.clear();
+        inner.conn_gen += 1;
+        // A fresh socket starts anonymous until the relay accepts AUTH.
+        inner.auth_accepted = false;
+        inner.pending_auth = None;
+        inner.auth_refused = false;
+        inner.auth_note = None;
+        inner.sign_in.reset();
+        // Send times belong to the old socket's frames.
+        inner.req_sent_at.clear();
+        // The handshake clock starts at connect, so a relay that never
+        // sends a challenge cannot hold writes forever either; the
+        // challenge, when it arrives, restarts the clock.
+        inner.auth_challenge_at = Some(host::now_ms());
+        // One-shot requests still unanswered: taken out of the queues
+        // before they are flushed (a gated one must not go out ahead
+        // of this socket's AUTH); those that only need a socket are
+        // sent below.
+        let one_shots = one_shots_on_open(&mut inner);
+        // Flush pending frames queued while the socket was down —
+        // EXCEPT REQs: every live subscription is replayed below, so
+        // flushing a queued REQ too double-sends it (observed at boot,
+        // where the duplicate burned rate-limit budget).
+        let mut frames: Vec<String> = inner
+            .pending_messages
+            .drain(..)
+            .filter(|m| !m.starts_with("[\"REQ\""))
+            .collect();
+        // Same for REQs still in the paced queue from the previous
+        // socket (a reconnect without `disconnect` keeps the queue):
+        // the replay below re-sends them, and an uncounted extra REQ
+        // would let the ledger call an anonymous answer authenticated.
+        let before = inner.send_queue.len();
+        inner.send_queue.retain(|m| !m.starts_with("[\"REQ\""));
+        inner.left_total += (before - inner.send_queue.len()) as u64;
+        // Replay subscriptions on (re)connect. Answers owed on the old
+        // socket will never arrive, so each ledger restarts here.
+        let mut watches = Vec::new();
+        for (sub_id, sub) in inner.subscriptions.iter_mut() {
+            sub.ledger.reset();
+            let seq = sub.ledger.sent(false);
+            if let Some(msg) = req_frame(&sub.wire_id, &sub.filters) {
+                frames.push(msg);
+            }
+            watches.push((sub_id.clone(), seq, 0));
+        }
+        // One-shot requests the old socket never answered go again.
+        frames.extend(one_shots);
+        (frames, watches, inner.authed_sink)
+    };
+    // Borrow released — the paced queue re-borrows per frame.
+    for msg in frames {
+        queue_paced(inner_rc, msg);
+    }
+    for (sub_id, seq, resends) in watches {
+        arm_req_watch(inner_rc, sub_id, seq, resends);
+    }
+    arm_auth_stall_check(inner_rc, AUTH_SIGN_TIMEOUT_MS);
+    publish_sign_in(inner_rc);
+    // A fresh socket is not yet NIP-42 authenticated. Cleared BEFORE
+    // Connected is announced, so an effect fired by Connected never
+    // sees the previous socket's `true` and writes before AUTH. Set
+    // after the borrow ends so a reactive effect reading
+    // `authenticated` cannot re-enter this RefCell.
+    if let Some(sig) = authed_sink {
+        sig.set(false);
+    }
+}
+
+/// The socket closed. Every timer armed for it (AUTH retry, stall check, REQ
+/// timeouts) is made stale now, not at the next open: a stall check firing
+/// during the reconnect backoff would otherwise release held writes into a
+/// queue that the next socket flushes before its AUTH.
+fn socket_closed(inner_rc: &Rc<RefCell<RelayInner>>) {
+    {
+        let mut inner = inner_rc.borrow_mut();
+        inner.conn_gen += 1;
+        // Nor can a signature still being waited for sign it in.
+        inner.sign_in.reset();
+        // A request in flight will not be answered on this socket.
+        hold_one_shots(&mut inner);
+    }
+    publish_sign_in(inner_rc);
+}
+
+/// Whether the socket is open.
 fn socket_open(inner: &RelayInner) -> bool {
     #[cfg(test)]
     if let Some(open) = inner.test_open {
@@ -1708,7 +1969,7 @@ fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
         for msg in frames {
             queue_paced(inner_rc, msg);
         }
-        web_sys::console::log_1(&"[Relay] replayed subscriptions post-AUTH (paced)".into());
+        host::log("[Relay] replayed subscriptions post-AUTH (paced)");
     }
     for (sub_id, seq, resends) in watches {
         arm_req_watch(inner_rc, sub_id, seq, resends);
@@ -1718,9 +1979,9 @@ fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
         queue_paced(inner_rc, msg);
     }
     if deferred_count > 0 {
-        web_sys::console::log_1(
-            &format!("[Relay] flushed {deferred_count} deferred write(s) post-AUTH").into(),
-        );
+        host::log(&format!(
+            "[Relay] flushed {deferred_count} deferred write(s) post-AUTH"
+        ));
     }
     // Mark the session authenticated so AUTH-gated consumers (DM store) can
     // now safely (re-)issue their kind-1059 REQs.
@@ -1729,11 +1990,135 @@ fn replay_after_auth(inner_rc: &Rc<RefCell<RelayInner>>) {
     }
 }
 
+/// Copy the sign-in state to its signal, when it moved. Never called with
+/// `inner_rc` borrowed: the signal's readers may use the connection.
+fn publish_sign_in(inner_rc: &Rc<RefCell<RelayInner>>) {
+    let (now, sink) = {
+        let inner = inner_rc.borrow();
+        (inner.sign_in.state(), inner.sign_in_sink)
+    };
+    if let Some(sink) = sink {
+        if sink.get_untracked() != now {
+            sink.set(now);
+        }
+    }
+}
+
+/// Have this session's signer sign the current challenge, and answer the
+/// relay with it.
+fn ask_auth_signature(inner_rc: &Rc<RefCell<RelayInner>>) {
+    let (epoch, unsigned, sync_signer, async_signer) = {
+        let mut inner = inner_rc.borrow_mut();
+        let Some(challenge) = inner.sign_in.challenge().map(str::to_string) else {
+            return;
+        };
+        // Start the handshake clock: a challenge left unsigned (e.g. a NIP-07
+        // prompt never answered) releases held writes after
+        // AUTH_SIGN_TIMEOUT_MS.
+        let now = host::now_ms();
+        inner.auth_challenge_at = Some(now);
+        let unsigned = UnsignedEvent {
+            pubkey: String::new(),
+            created_at: (now / 1000.0) as u64,
+            kind: 22242,
+            tags: vec![
+                vec!["relay".into(), inner.relay_url.clone()],
+                vec!["challenge".into(), challenge],
+            ],
+            content: String::new(),
+        };
+        (
+            inner.sign_in.asked(now),
+            unsigned,
+            inner.auth_signer.clone(),
+            inner.auth_signer_async.clone(),
+        )
+    };
+    publish_sign_in(inner_rc);
+    arm_auth_stall_check(inner_rc, AUTH_SIGN_TIMEOUT_MS);
+    if let Some(sign) = sync_signer {
+        on_auth_signature(inner_rc, epoch, sign(unsigned).map_err(unsigned_because));
+    } else if let Some(sign) = async_signer {
+        let rc = inner_rc.clone();
+        host::spawn_local(async move {
+            let signed = sign(unsigned).await;
+            on_auth_signature(&rc, epoch, signed.map_err(unsigned_because));
+        });
+    } else {
+        let none = (Unsigned::NoSigner, "nobody is signed in".to_string());
+        on_auth_signature(inner_rc, epoch, Err(none));
+    }
+}
+
+/// What the signer's error means for the member, with the reason itself.
+fn unsigned_because(reason: String) -> (Unsigned, String) {
+    let why = if reason == crate::auth::nip07::WRONG_ACCOUNT {
+        Unsigned::WrongAccount
+    } else {
+        Unsigned::Failed
+    };
+    (why, format!("the signer did not sign: {reason}"))
+}
+
+/// The signer answered a request made in `epoch` (see [`SignInLedger`]).
+///
+/// The AUTH frame is remembered when sent: subscriptions are replayed only
+/// when the relay ACCEPTS it (its `OK true`, see `on_auth_ok`). Replaying on
+/// send let the anonymous answer to a REQ the relay began before AUTH be
+/// taken for an authenticated one.
+fn on_auth_signature(
+    inner_rc: &Rc<RefCell<RelayInner>>,
+    epoch: u64,
+    signed: Result<NostrEvent, (Unsigned, String)>,
+) {
+    let outcome = match &signed {
+        Ok(_) => Ok(()),
+        Err((why, _)) => Err(*why),
+    };
+    let answer = inner_rc.borrow_mut().sign_in.answered(epoch, outcome);
+    match (answer, signed) {
+        (SignerAnswer::Send, Ok(signed)) => {
+            let frame = serde_json::json!(["AUTH", &signed]).to_string();
+            let event_id = signed.id;
+            let ws = {
+                let mut inner = inner_rc.borrow_mut();
+                inner.pending_auth = Some(PendingAuth {
+                    event_id,
+                    frame: frame.clone(),
+                    attempts: 1,
+                    sent_at: host::now_ms(),
+                });
+                // After a stall the clock was stopped; the relay's answer is
+                // bounded again from here.
+                inner.auth_challenge_at.get_or_insert_with(host::now_ms);
+                inner.auth_refused = false;
+                inner.ws.clone()
+            };
+            #[cfg(test)]
+            inner_rc.borrow_mut().pending_messages.push(frame.clone());
+            if let Some(ws) = ws {
+                let _ = ws.send_with_str(&frame);
+                host::log("[Relay] NIP-42 AUTH response sent");
+            }
+            publish_sign_in(inner_rc);
+            // An OK that is lost or never sent must not hold writes forever.
+            arm_auth_stall_check(inner_rc, AUTH_ANSWER_TIMEOUT_MS);
+        }
+        // The fault is not the relay's: nothing was sent to it.
+        (SignerAnswer::GiveUp, Err((_, reason))) => {
+            refuse_auth(inner_rc, RelayFault::Silent, &reason);
+        }
+        (SignerAnswer::Ask, _) => ask_auth_signature(inner_rc),
+        _ => {}
+    }
+}
+
+/// Parse and route incoming relay messages to the appropriate subscription callbacks.
 fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
-            web_sys::console::warn_1(&format!("[Relay] Failed to parse message: {}", e).into());
+            host::warn(&format!("[Relay] Failed to parse message: {}", e));
             return;
         }
     };
@@ -1768,9 +2153,7 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
             let event: NostrEvent = match serde_json::from_value(arr[2].clone()) {
                 Ok(e) => e,
                 Err(e) => {
-                    web_sys::console::warn_1(
-                        &format!("[Relay] Failed to parse event: {}", e).into(),
-                    );
+                    host::warn(&format!("[Relay] Failed to parse event: {}", e));
                     return;
                 }
             };
@@ -1785,9 +2168,10 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
             let known = inner_rc.borrow_mut().verified.already_verified(&event);
             if !known {
                 if let Err(e) = nostr_bbs_core::verify_event_strict(&event) {
-                    web_sys::console::warn_1(
-                        &format!("[Relay] Dropping event failing verification: {:?}", e).into(),
-                    );
+                    host::warn(&format!(
+                        "[Relay] Dropping event failing verification: {:?}",
+                        e
+                    ));
                     return;
                 }
                 inner_rc.borrow_mut().verified.insert(&event);
@@ -1892,6 +2276,8 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
             }
         }
         crate::topics::section_stats::SECTION_STATS_VERB
+        | "TOPIC-GROUPS"
+        | "SECTION-VISITORS"
         | crate::topics::pages::TOPIC_PAGE_VERB => {
             // ["SECTION-STATS", <id>, {payload}] (ADR-2038) or
             // ["TOPIC-PAGE", <id>, {payload}]: the answer to the request
@@ -1934,13 +2320,13 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
                         }
                         return;
                     }
-                    web_sys::console::warn_1(&format!("[Relay] NOTICE: {}", notice).into());
+                    host::warn(&format!("[Relay] NOTICE: {}", notice));
 
                     // Surface to the UI as a warn toast, rate-limiting rapid
                     // duplicates: the same notice text within 5s is dropped so a
                     // chatty relay cannot spam the user.
                     const NOTICE_DEDUP_WINDOW_MS: f64 = 5_000.0;
-                    let now = js_sys::Date::now();
+                    let now = host::now_ms();
                     let mut inner = inner_rc.borrow_mut();
                     let is_dup = inner
                         .last_notice
@@ -1978,9 +2364,7 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
                     return;
                 }
                 if !accepted {
-                    web_sys::console::warn_1(
-                        &format!("[Relay] Event {} rejected: {}", event_id, message).into(),
-                    );
+                    host::warn(&format!("[Relay] Event {} rejected: {}", event_id, message));
                 }
                 // Dispatch to pending publish callback if registered. A
                 // refusal that follows a sign-in which did not complete on
@@ -2006,109 +2390,37 @@ fn handle_relay_message(inner_rc: &Rc<RefCell<RelayInner>>, text: &str) {
         "AUTH" => {
             if arr.len() >= 2 {
                 if let Some(challenge) = arr[1].as_str() {
-                    let inner = inner_rc.borrow();
-                    let relay_url = inner.relay_url.clone();
-                    let sync_signer = inner.auth_signer.clone();
-                    let async_signer = inner.auth_signer_async.clone();
-                    let ws = inner.ws.clone();
-                    drop(inner);
-
-                    let now = (js_sys::Date::now() / 1000.0) as u64;
-                    let make_unsigned = |url: String, ch: &str| UnsignedEvent {
-                        pubkey: String::new(),
-                        created_at: now,
-                        kind: 22242,
-                        tags: vec![
-                            vec!["relay".into(), url],
-                            vec!["challenge".into(), ch.to_string()],
-                        ],
-                        content: String::new(),
-                    };
-
-                    // Send the AUTH response and remember it: subscriptions are
-                    // replayed only when the relay ACCEPTS it (its `OK true`,
-                    // see `on_auth_ok`). Replaying on send let the anonymous
-                    // answer to a REQ the relay began before AUTH be taken for
-                    // an authenticated one.
-                    let send_auth =
-                        |signed: &NostrEvent,
-                         ws: &Option<WebSocket>,
-                         rc: &Rc<RefCell<RelayInner>>| {
-                            if let Ok(msg) =
-                                serde_json::to_string(&serde_json::json!(["AUTH", signed]))
-                            {
-                                if let Some(ws) = ws {
-                                    rc.borrow_mut().pending_auth = Some(PendingAuth {
-                                        event_id: signed.id.clone(),
-                                        frame: msg.clone(),
-                                        attempts: 1,
-                                        sent_at: js_sys::Date::now(),
-                                    });
-                                    let _ = ws.send_with_str(&msg);
-                                    web_sys::console::log_1(
-                                        &"[Relay] NIP-42 AUTH response sent".into(),
-                                    );
-                                    // An OK that is lost or never sent must
-                                    // not hold writes forever.
-                                    arm_auth_stall_check(rc, AUTH_ANSWER_TIMEOUT_MS);
-                                }
-                            }
-                        };
-
-                    // Start the handshake clock: a challenge left unsigned
-                    // (e.g. a NIP-07 prompt never answered) releases held
-                    // writes after AUTH_SIGN_TIMEOUT_MS.
-                    {
+                    let held = {
                         let mut inner = inner_rc.borrow_mut();
-                        inner.auth_challenge_at = Some(js_sys::Date::now());
+                        if !inner.sign_in.challenged(challenge) {
+                            return;
+                        }
                         // A new challenge supersedes any AUTH still pending:
                         // that one answered the old challenge, and its
                         // `sent_at` must not drive this handshake's clock.
                         inner.pending_auth = None;
-                    }
-                    arm_auth_stall_check(inner_rc, AUTH_SIGN_TIMEOUT_MS);
-
-                    if let Some(sign_fn) = sync_signer {
-                        let unsigned = make_unsigned(relay_url, challenge);
-                        if let Some(signed) = sign_fn(unsigned) {
-                            send_auth(&signed, &ws, inner_rc);
-                        } else {
-                            refuse_auth(inner_rc, "signing failed");
+                        inner.auth_refused = false;
+                        // The handshake is bounded while it waits as well.
+                        let held = inner.sign_in.holds_back();
+                        if held {
+                            inner.auth_challenge_at = Some(host::now_ms());
                         }
-                    } else if let Some(async_sign) = async_signer {
-                        let unsigned = make_unsigned(relay_url, challenge);
-                        let rc = inner_rc.clone();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            if let Some(signed) = async_sign(unsigned).await {
-                                // The socket may have been replaced while the
-                                // extension was signing; answer only the one
-                                // that issued this challenge.
-                                let current = rc.borrow().ws.clone();
-                                let same = match (&ws, &current) {
-                                    (Some(a), Some(b)) => a == b,
-                                    _ => false,
-                                };
-                                if same {
-                                    send_auth(&signed, &ws, &rc);
-                                }
-                            } else {
-                                // A denied extension prompt lands here.
-                                let current = rc.borrow().ws.clone();
-                                if ws.is_some() && ws == current {
-                                    refuse_auth(&rc, "signing was denied or failed");
-                                }
-                            }
-                        });
+                        held
+                    };
+                    if !held {
+                        ask_auth_signature(inner_rc);
+                    } else if inner_rc.borrow().sign_in.state().is_waiting() {
+                        publish_sign_in(inner_rc);
+                        arm_auth_stall_check(inner_rc, AUTH_SIGN_TIMEOUT_MS);
                     } else {
-                        refuse_auth(inner_rc, "no signing key was available");
+                        let why = "the signer did not sign earlier, and has not been asked again";
+                        refuse_auth(inner_rc, RelayFault::Silent, why);
                     }
                 }
             }
         }
         _ => {
-            web_sys::console::log_1(
-                &format!("[Relay] Unhandled message type: {}", msg_type).into(),
-            );
+            host::log(&format!("[Relay] Unhandled message type: {}", msg_type));
         }
     }
 }
@@ -2186,6 +2498,27 @@ mod section_stats_tests {
 
     fn feed(c: &RelayConnection, frame: Value) {
         handle_relay_message(&c.inner, &frame.to_string());
+    }
+
+    #[test]
+    fn visitors_are_scoped_to_the_request_and_cancellable() {
+        let c = RelayConnection::for_tests();
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        for share in [false, true] {
+            let sink = seen.clone();
+            let id = c.section_visitors("chan", share, Rc::new(move |r| sink.borrow_mut().push(r)));
+            let frame: Value = serde_json::from_str(c.test_sent().last().unwrap()).unwrap();
+            assert_eq!(
+                frame,
+                serde_json::json!(["SECTION-VISITORS",id,{"channel":"chan","share":share}])
+            );
+            c.test_feed(&serde_json::json!(["SECTION-STATS", id, {}]));
+            if share {
+                c.cancel_section_visitors(&id);
+            }
+            c.test_feed(&serde_json::json!(["SECTION-VISITORS",id,{"members":[]}]));
+        }
+        assert_eq!(*seen.borrow(), vec![Ok(serde_json::json!({"members":[]}))]);
     }
 
     #[test]
@@ -2289,7 +2622,7 @@ mod topic_page_tests {
         assert_eq!(sent.len(), 1, "one frame");
         assert_eq!(
             serde_json::from_str::<Value>(&sent[0]).unwrap(),
-            serde_json::json!(["TOPIC-PAGE", id, {"channel": "chan", "root": "root", "page": 3}])
+            serde_json::json!(["TOPIC-PAGE", id, {"channel": "chan", "root": "root", "groups":true, "chronological":true, "page": 3}])
         );
         c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 3}]));
         c.test_feed(&serde_json::json!(["TOPIC-PAGE", id, {"page": 4}]));
@@ -2559,25 +2892,26 @@ impl RelayConnection {
 
     /// Forget the frames handed over so far.
     pub(crate) fn test_clear_sent(&self) {
-        self.inner.borrow_mut().pending_messages.clear();
+        let mut inner = self.inner.borrow_mut();
+        inner.pending_messages.clear();
+        inner.send_queue.clear();
     }
 
-    /// The socket closed: what `on_close` does for one-shot requests.
+    /// The socket closed.
     pub(crate) fn test_socket_closed(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.test_open = Some(false);
-        hold_one_shots(&mut inner);
+        self.inner.borrow_mut().test_open = Some(false);
+        socket_closed(&self.inner);
     }
 
-    /// A new socket opened, still anonymous: what `on_open` does for
-    /// one-shot requests (its other work needs a real socket).
+    /// A new socket opened, still anonymous.
     pub(crate) fn test_socket_opened(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.test_open = Some(true);
-        inner.auth_accepted = false;
-        inner.auth_refused = false;
-        let frames = one_shots_on_open(&mut inner);
-        inner.pending_messages.extend(frames);
+        self.inner.borrow_mut().test_open = Some(true);
+        socket_opened(&self.inner);
+    }
+
+    /// How often a socket was asked for.
+    pub(crate) fn test_connects(&self) -> u32 {
+        self.inner.borrow().test_connects
     }
 
     /// The sign-in on this socket was given up on: what `refuse_auth` does
@@ -2591,7 +2925,9 @@ impl RelayConnection {
 
     /// Every frame handed to the connection so far, in order.
     pub(crate) fn test_sent(&self) -> Vec<String> {
-        self.inner.borrow().pending_messages.clone()
+        let inner = self.inner.borrow();
+        let waiting = inner.pending_messages.iter();
+        waiting.chain(&inner.send_queue).cloned().collect()
     }
 
     /// Deliver one relay frame.
@@ -2655,5 +2991,56 @@ impl RelayConnection {
                 cb(authed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attachment_key_tests {
+    use super::*;
+
+    /// Reports, quotes, pins, calendar entries, profiles: whatever the kind,
+    /// a key in clear is not sent, in the text or in a tag.
+    #[test]
+    fn no_event_of_any_kind_takes_an_attachments_key_out_in_clear() {
+        let link = format!(
+            "https://pods.example.com/x-keep.age#age=AGE-SECRET-KEY-1{}&sha256=00&name=a.epub",
+            "Q".repeat(58)
+        );
+        let event = |kind: u64, content: &str, tag: &str| NostrEvent {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1,
+            kind,
+            tags: vec![vec!["report".into(), tag.into()]],
+            content: content.into(),
+            sig: "c".repeat(128),
+        };
+        for kind in [0, 1, 41, 42, 1984, 31923] {
+            for link in nostr_bbs_core::attachment::link_spellings(&link) {
+                let refused = Err(KEY_IN_CLEAR.to_string());
+                assert_eq!(event_frame(&event(kind, &format!("x {link}"), "")), refused);
+                assert_eq!(event_frame(&event(kind, "", &link)), refused);
+            }
+            assert!(event_frame(&event(kind, "https://x.test/a.png", "spam")).is_ok());
+        }
+        let quiet = RelayConnection::to_url("wss://relay.example.com");
+        quiet.publish(&event(1, &link, ""));
+        assert_eq!(quiet.queued_frames(), 0);
+        quiet.publish(&event(1, "hello", ""));
+        assert_eq!(quiet.queued_frames(), 1);
+        let answer = Rc::new(RefCell::new(None));
+        let seen = answer.clone();
+        let relay = RelayConnection::to_url("wss://relay.example.com");
+        relay
+            .publish_with_ack(
+                &event(1984, "", &link),
+                Some(Rc::new(move |ok, why| *seen.borrow_mut() = Some((ok, why)))),
+            )
+            .unwrap();
+        assert_eq!(
+            answer.borrow().clone(),
+            Some((false, KEY_IN_CLEAR.to_string()))
+        );
+        assert_eq!(relay.queued_frames(), 0);
     }
 }

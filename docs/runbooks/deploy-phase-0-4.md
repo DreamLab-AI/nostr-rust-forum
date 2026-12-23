@@ -69,13 +69,49 @@ actually deploys from.
 5. **Deploy the auth worker.** `RECIPIENT_KEYS_ENABLED="false"` keeps the
    recipient-key routes returning 404. No migration applied.
 6. **Deploy the pod worker** (unchanged by this work; deploy only if its code
-   moved).
+   moved). After every deploy of it, in this plan or any other: upload a small
+   EPUB on a zone board and check that it still downloads **two hours later**.
+   An EPUB is due for removal within the hour until the worker has confirmed it
+   as stored; if that step fails, the hourly sweep removes every new one. Look
+   for `unclear_setting` in its log too: an on/off variable has a value that is
+   neither on nor off.
 7. **Deploy the clients** (forum-client, bbs-client) to GitHub Pages. Do not
    inject `RECIPIENT_KEYS_ENABLED`, `ZONE_GROUPS_ENABLED` or `GRANT_SWEEP_ENABLED`
    into `window.__ENV__`; absent means off.
 8. **Verify dormancy.** A member sends a DM and a channel post, reads existing
    zone content, opens the kanban. All unchanged. The DM relay-list, requests
    inbox, tickets and inbox keys do nothing yet.
+
+## Recording the epochs that already exist
+
+> Not part of this deploy, and never run. It is the step that must come **before** `ZONE_GROUPS_ENABLED` is turned on
+> for a relay whose encrypted zones already have keys (ADR-2028). It needs the owner's go.
+
+With `ZONE_GROUPS_ENABLED` on, the relay takes for each `(zone, epoch)` only the key in `zone_epoch_registry`. Zones
+that were encrypted before the registry existed have no rows there. Until they do, posts at any epoch above 1 are
+refused with `blocked: zone epoch not registered`.
+
+1. Take the export and the Time Travel bookmark (`disaster-recovery.md`).
+2. Turn on `ZONE_ROTATION_ENABLED` in the relay and auth workers, and leave `ZONE_GROUPS_ENABLED` off. The route below
+   answers 404 without the first. Rotation has behaviour of its own: read ADR-2040 first.
+3. List the epochs in use (read-only):
+   `wrangler d1 execute <RELAY_DB_NAME> --remote --file scripts/sql/zone-epoch-keys-seen.sql`.
+   Members write `zk` tags, so this shows what was used, not what is right.
+4. For each line, compare the key with the one the zone owner's browser holds: IndexedDB `zone_keys`, field `pubkey`
+   (never copy the `secret` beside it). A key the owner does not hold is not recorded; find out why it is there. An
+   epoch the owner holds that no post names is recorded too.
+5. For each zone, send the list as an admin, NIP-98 signed over the exact URL and body, first without `apply`:
+   `POST /api/admin/zone-rotation/record`
+   `{"zone": "<ZONE>", "epochs": [{"epoch": 1, "pubkey": "<HEX>"}]}`.
+   The answer names what would be `recorded`, what is `already_registered`, and in `still_unregistered` every lower
+   epoch with no key: those stay open to the first member who names one. A `409` lists the `problems`; nothing was
+   written.
+6. Send it again with `"apply": true`. Repeating it is safe: it answers `already_registered` and writes nothing.
+7. Check: `SELECT zone, epoch, pubkey, state FROM zone_epoch_registry ORDER BY zone, epoch` shows each epoch once, as
+   `recorded`. Only then can `ZONE_GROUPS_ENABLED` be considered.
+
+To undo it before `ZONE_GROUPS_ENABLED` is on: `DELETE FROM zone_epoch_registry WHERE state = 'recorded'`. Recorded rows
+also raise the number the next rotation takes, so do not undo it once a rotation has followed.
 
 ## Rollback
 
@@ -97,8 +133,9 @@ executable yet**:
   `register_group_identity` / `HeldGroupIdentities` await it). This is Phase 4
   step 4 and was deliberately deferred; it must be built before any zone moves.
 - **The epoch-binding hard blocker** (ADR-2028): `ZONE_GROUPS_ENABLED` must not
-  be turned on anywhere until the epoch binding is owner-only. That is part of
-  the same owner tooling.
+  be turned on anywhere until the epoch binding is owner-only. The gate reads
+  the owner's registry since 2026-12-20; the epochs that already exist must
+  still be recorded in it (the section above).
 - **Activation sequence, when the tooling exists**, per the Phase 2 design's
   landing section: turn on `RECIPIENT_KEYS_ENABLED`, register inbox keys,
   re-issue grants to them, confirm the ledger, then (optionally) the sweep; then

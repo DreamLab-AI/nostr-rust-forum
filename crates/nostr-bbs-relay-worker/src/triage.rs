@@ -261,9 +261,8 @@ pub fn flag_on(env: &Env) -> bool {
 ///
 /// Join order is fixed with CROSS JOIN: start from the few eligible (public,
 /// unencrypted) channels and walk `idx_event_tags_time` into their posts.
-/// Left to the planner, SQLite started from every `e` tag in the database
-/// (~900k rows, ~4 s of D1 time per tick), which together with the
-/// per-channel COUNT overloaded D1 for every member (2026-11-26).
+/// Left to the planner, SQLite may start from every `e` tag in the database on
+/// each tick, which on a large relay takes time every member's reads need.
 pub(crate) fn candidate_sql(n_zones: usize) -> String {
     let marks: Vec<String> = (0..n_zones).map(|i| format!("?{}", i + 3)).collect();
     format!(

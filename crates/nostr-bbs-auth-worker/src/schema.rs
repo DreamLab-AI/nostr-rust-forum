@@ -4,25 +4,38 @@
 //! worker can self-apply the schema on cold start without requiring
 //! `wrangler d1 migrations apply` to run first. All statements are safe
 //! to re-run: tables use `CREATE TABLE IF NOT EXISTS`, indexes use
-//! `CREATE INDEX IF NOT EXISTS`, and `ALTER TABLE ADD COLUMN` errors
-//! are silently swallowed when the column already exists.
+//! `CREATE INDEX IF NOT EXISTS`, and each `ALTER TABLE ADD COLUMN` runs only
+//! when a probe of its column fails. An ALTER failure is accepted only when a
+//! second probe then finds the column (another isolate added it); otherwise
+//! the bootstrap fails and the isolate retries on its next request
+//! ([`add_columns`]).
 
 use worker::Env;
 
-/// Apply the moderation / WoT / invites / welcome schema idempotently.
-///
-/// Called from the top of every `fetch` handler in `lib.rs`. Failure to
-/// create a table is logged but does not short-circuit the request:
-/// most handlers will return a useful error when they later hit the
-/// missing table, and swallowing the error here keeps unrelated endpoints
-/// (e.g. `/health`) working during a partial-provisioning state.
-pub async fn ensure_schema(env: &Env) {
-    let db = match env.d1("DB") {
-        Ok(db) => db,
-        Err(_) => return,
-    };
+thread_local! {
+    static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-    // --- Base tables that webauthn.rs depends on (existed pre-sprint) ----
+/// Batch the bootstrap once per isolate. Retry on the next request after a
+/// partial failure. Replay protection still runs on every signed request.
+pub async fn ensure_schema(env: &Env) {
+    if READY.with(|ready| ready.get()) {
+        return;
+    }
+    if let Err(e) = bootstrap(env).await {
+        worker::console_error!("auth schema bootstrap failed: {e}");
+        return;
+    }
+    nostr_bbs_rate_limit::ensure_replay_schema(env, "DB").await;
+    READY.with(|ready| ready.set(true));
+}
+
+/// Every statement of the one-batch bootstrap, in the order `bootstrap` issues them. Each is
+/// idempotent (`IF NOT EXISTS`, `INSERT OR IGNORE`); the column additions that follow the batch
+/// are [`COLUMN_ADDITIONS`].
+pub(crate) fn bootstrap_statements() -> Vec<&'static str> {
+    let mut batch: Vec<&'static str> = Vec::new();
+
     let base_stmts = [
         "CREATE TABLE IF NOT EXISTS registration_salts (challenge TEXT PRIMARY KEY, prf_salt TEXT NOT NULL, created_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS challenges (\
@@ -39,9 +52,7 @@ pub async fn ensure_schema(env: &Env) {
             created_at INTEGER NOT NULL\
         )",
     ];
-    for stmt in base_stmts {
-        let _ = db.prepare(stmt).run().await;
-    }
+    batch.extend(base_stmts);
 
     // The dead `nip1984_reports` table (never written) was dropped; kind-1984
     // reports live in the relay's `reports` table (see migration 0005).
@@ -75,9 +86,7 @@ pub async fn ensure_schema(env: &Env) {
         "CREATE INDEX IF NOT EXISTS idx_mod_reports_status ON mod_reports(status)",
         "CREATE INDEX IF NOT EXISTS idx_mod_reports_target ON mod_reports(target_pubkey)",
     ];
-    for stmt in mod_stmts {
-        let _ = db.prepare(stmt).run().await;
-    }
+    batch.extend(mod_stmts);
 
     // --- WI-3: WoT table + instance_settings extensions -----------------
     let wot_stmts = [
@@ -88,9 +97,7 @@ pub async fn ensure_schema(env: &Env) {
         )",
         "CREATE INDEX IF NOT EXISTS idx_wot_source ON wot_entries(source)",
     ];
-    for stmt in wot_stmts {
-        let _ = db.prepare(stmt).run().await;
-    }
+    batch.extend(wot_stmts);
 
     // --- WI-4: members + invitations tables -----------------------------
     let invite_stmts = [
@@ -122,23 +129,7 @@ pub async fn ensure_schema(env: &Env) {
             FOREIGN KEY (invitation_id) REFERENCES invitations(id)\
         )",
     ];
-    for stmt in invite_stmts {
-        let _ = db.prepare(stmt).run().await;
-    }
-
-    // --- Zone-bound invites: nullable zone_id column --------------------
-    //
-    // A zone-bound invite additionally grants the zone's `required_cohorts`
-    // to the redeemer's whitelist row. Only the zone *id* is frozen into the
-    // row; the required_cohorts are resolved from `ZONE_CONFIG` at redeem
-    // time (config-derived, so re-scoping a zone in config re-scopes every
-    // outstanding invite for it). `ALTER TABLE ADD COLUMN` is idempotent
-    // here: the error when the column already exists is swallowed by design,
-    // matching the `real_name` evolution pattern below.
-    let _ = db
-        .prepare("ALTER TABLE invitations ADD COLUMN zone_id TEXT")
-        .run()
-        .await;
+    batch.extend(invite_stmts);
 
     // --- WI-5: welcome-bot outbox --------------------------------------
     let welcome_stmts = [
@@ -153,14 +144,11 @@ pub async fn ensure_schema(env: &Env) {
         "CREATE INDEX IF NOT EXISTS idx_welcome_messages_pending \
          ON welcome_messages(sent_at) WHERE sent_at IS NULL",
     ];
-    for stmt in welcome_stmts {
-        let _ = db.prepare(stmt).run().await;
-    }
+    batch.extend(welcome_stmts);
 
     // --- Shared: instance_settings (single-row config) ------------------
-    let _ = db
-        .prepare(
-            "CREATE TABLE IF NOT EXISTS instance_settings (\
+    batch.push(
+        "CREATE TABLE IF NOT EXISTS instance_settings (\
                 id INTEGER PRIMARY KEY CHECK (id = 1), \
                 wot_enabled INTEGER NOT NULL DEFAULT 0, \
                 wot_referente_pubkey TEXT, \
@@ -176,13 +164,8 @@ pub async fn ensure_schema(env: &Env) {
                 welcome_bot_pubkey TEXT, \
                 welcome_bot_nsec_encrypted TEXT\
             )",
-        )
-        .run()
-        .await;
-    let _ = db
-        .prepare("INSERT OR IGNORE INTO instance_settings (id) VALUES (1)")
-        .run()
-        .await;
+    );
+    batch.push("INSERT OR IGNORE INTO instance_settings (id) VALUES (1)");
 
     // --- Sprint v10: username reservations (idempotent) -----------------
     let username_stmts = [
@@ -196,27 +179,91 @@ pub async fn ensure_schema(env: &Env) {
         "CREATE INDEX IF NOT EXISTS idx_username_reservations_pubkey \
          ON username_reservations(pubkey)",
     ];
-    for stmt in username_stmts {
-        let _ = db.prepare(stmt).run().await;
-    }
+    batch.extend(username_stmts);
 
-    // --- Real-name redesign: admin-only legal/provisioning name ----------
-    //
-    // `real_name` is the OPTIONAL real name a user supplies so admins can
-    // provision access. It is NEVER published to the relay or kind-0 (which
-    // are public) and is only ever returned on admin-gated read routes plus
-    // the owner's own authed read. Co-located with the username reservation
-    // (one row per pubkey) so the admin registration view is a single-table
-    // read joined on the handle. `ALTER TABLE ADD COLUMN` is idempotent here:
-    // the error when the column already exists is swallowed by design.
-    let _ = db
-        .prepare("ALTER TABLE username_reservations ADD COLUMN real_name TEXT")
-        .run()
-        .await;
-
-    // Agent Control Surface Protocol tables (agent_registry, broker_cases,
-    // broker_decisions, broker_roles) live in the relay worker's D1
-    // (nostr-bbs-relay, bound as RELAY_DB). They are NOT created here.
-    // The relay-worker's ensure_tables_exist() manages their schema.
-    // The governance_api.rs handlers read/write via the RELAY_DB binding.
+    batch.push(nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE);
+    batch.push(FULFILMENT);
+    batch.push(crate::groups::CREATE);
+    batch
 }
+
+/// Columns added after the tables exist: `(probe, ddl)`. The probe is a `SELECT` of the column;
+/// the `ALTER TABLE ... ADD COLUMN` runs only when the probe fails, so a database that has the
+/// column is never sent the failing statement.
+pub(crate) const COLUMN_ADDITIONS: [(&str, &str); 3] = [
+    (
+        "SELECT zone_id FROM invitations LIMIT 0",
+        "ALTER TABLE invitations ADD COLUMN zone_id TEXT",
+    ),
+    (
+        "SELECT real_name FROM username_reservations LIMIT 0",
+        "ALTER TABLE username_reservations ADD COLUMN real_name TEXT",
+    ),
+    (
+        "SELECT profile_layout FROM quota_usage LIMIT 0",
+        nostr_bbs_core::pod_layout::DDL_QUOTA_USAGE_PROFILE_LAYOUT,
+    ),
+];
+
+async fn bootstrap(env: &Env) -> worker::Result<()> {
+    let db = env.d1("DB")?;
+    let batch: Vec<_> = bootstrap_statements()
+        .into_iter()
+        .map(|stmt| db.prepare(stmt))
+        .collect();
+    db.batch(batch).await?;
+
+    // Existing databases may already have some or all of these columns.
+    add_columns(&D1Columns(&db), &COLUMN_ADDITIONS).await
+}
+
+/// The two operations the column step needs, so the rule can be replayed
+/// against SQLite with injected failures.
+pub(crate) trait ColumnStatements {
+    /// The error both operations return.
+    type Error;
+    /// Run a probe `SELECT`; `Ok` means the column exists.
+    async fn probe(&self, sql: &str) -> Result<(), Self::Error>;
+    /// Run an `ALTER TABLE ... ADD COLUMN`.
+    async fn alter(&self, sql: &str) -> Result<(), Self::Error>;
+}
+
+struct D1Columns<'a>(&'a worker::D1Database);
+
+impl ColumnStatements for D1Columns<'_> {
+    type Error = worker::Error;
+    async fn probe(&self, sql: &str) -> Result<(), Self::Error> {
+        self.0.prepare(sql).all().await.map(|_| ())
+    }
+    async fn alter(&self, sql: &str) -> Result<(), Self::Error> {
+        self.0.prepare(sql).run().await.map(|_| ())
+    }
+}
+
+/// Add each `(probe, ddl)` column whose probe fails. An ALTER that fails is
+/// accepted only if a second probe now finds the column (another cold isolate
+/// added it concurrently, so the ALTER saw `duplicate column name`); any other
+/// failure (the ALTER's error) is returned, so [`ensure_schema`] leaves the isolate unready and the
+/// next request runs the bootstrap again. A failing first probe on a database
+/// that has the column costs one ALTER, which answers `duplicate column name`,
+/// and the second probe confirms it.
+pub(crate) async fn add_columns<S: ColumnStatements>(
+    db: &S,
+    additions: &[(&str, &str)],
+) -> Result<(), S::Error> {
+    for (probe, ddl) in additions {
+        if db.probe(probe).await.is_err() {
+            if let Err(e) = db.alter(ddl).await {
+                // Report the ALTER's own error, the cause worth logging.
+                if db.probe(probe).await.is_err() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub const FULFILMENT: &str = "CREATE TABLE IF NOT EXISTS invite_fulfilment (
+        invitation_id TEXT NOT NULL, pubkey TEXT NOT NULL, attempt TEXT NOT NULL,
+        complete INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(invitation_id, pubkey))";

@@ -13,11 +13,14 @@
 //! a refused requester learns nothing about which objects exist.
 //!
 //! Rules (mirroring the relay where the relay has a rule):
-//! - Writes (`PUT`/`DELETE`; `POST`/`PATCH` are refused by the caller): the pod
+//! - Writes (`PUT`; `POST`/`PATCH` are refused by the caller): the pod
 //!   owner's raw key only, and only while the owner may post in the zone: an
 //!   active whitelist row and either admin or the zone's effective write
 //!   cohorts (`write_cohorts ?? required_cohorts`, the relay's
 //!   `cohorts_can_write`; empty denies non-admins).
+//! - `DELETE` of an object: the owner's raw key whatever their membership;
+//!   for moderation also a static `ADMIN_PUBKEYS` key or a raw key whose own
+//!   active whitelist row has `is_admin = 1`.
 //! - Container reads (listing): the pod owner only.
 //! - Object reads: the owner; a static `ADMIN_PUBKEYS` key; a raw key whose
 //!   own active whitelist row has `is_admin = 1`; or an active whitelisted
@@ -36,20 +39,18 @@
 //!   admin-only, exactly as the relay's `cohorts_can_read`.
 //! - Unknown zone, or `ZONE_CONFIG` missing or malformed: owner and admins only.
 
+use crate::settings::Setting;
 use serde::Deserialize;
 
 /// Path prefix of the zone media containers inside a pod.
 pub const ZONE_MEDIA_ROOT: &str = "/media/zones";
 
-/// Raster image types accepted into, and served from, zone containers. SVG is
-/// deliberately absent: it is an active document type.
-pub const ALLOWED_IMAGE_TYPES: &[&str] = &[
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/gif",
-    "image/avif",
-];
+/// Path prefix of the world-readable media container.
+const PUBLIC_MEDIA_ROOT: &str = "/media/public/";
+
+/// Raster image types accepted into, and served from, zone containers (never
+/// SVG, an active document type).
+pub use nostr_bbs_core::attachment::ZONE_PICTURE_TYPES as ALLOWED_IMAGE_TYPES;
 
 /// `Cache-Control` for every response on a zone path, errors included.
 pub const ZONE_CACHE_CONTROL: &str = "private, no-store";
@@ -188,7 +189,7 @@ pub enum Access {
     /// `GET` / `HEAD`.
     Read,
     /// `DELETE`: the owner's raw key, whatever their membership, so a former
-    /// member can always withdraw their own images.
+    /// member can always withdraw their own files; or an admin (moderation).
     Delete,
     /// `PUT` / `POST` / `PATCH` and anything unexpected.
     Write,
@@ -219,6 +220,9 @@ pub struct ZoneRule {
     /// `"public"`, `"locked"` (the default) or `"hidden"`.
     #[serde(default)]
     pub visibility: Option<String>,
+    /// Whether the zone's messages are end-to-end encrypted (ADR-2016).
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 impl ZoneRule {
@@ -257,6 +261,143 @@ pub fn parse_zone_config(raw: Option<&str>) -> Option<Vec<ZoneRule>> {
     }
     serde_json::from_str::<Vec<ZoneRule>>(raw).ok()
 }
+
+/// Whether files for `zone` must arrive encrypted (ADR-2052): the zone is
+/// flagged so, and the deployment's `ENCRYPTION_ENABLED` (`gate`) is on.
+pub fn requires_encryption(zones: Option<&[ZoneRule]>, gate: bool, zone: &str) -> bool {
+    gate && zones.is_some_and(|zs| zs.iter().any(|z| z.id == zone && z.encrypted))
+}
+
+/// Whether a write to `resource_path` may go ahead as far as `media/public/` is
+/// concerned: always outside it, and always on a deployment without zones.
+///
+/// `media/public/` is world-readable, and the path does not say which board a
+/// picture is from. So with zones configured the request must say what it is for
+/// (`purpose`, the `for` parameter, [`nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM`]):
+/// `profile`, `dm`, or `zone:<id>` of a zone that is itself public. A client
+/// that predates the parameter is refused, whatever board it posts to. An
+/// author who lies publishes a file of their own, nobody else's.
+pub fn public_write_allowed(
+    resource_path: &str,
+    zone_config: Option<&str>,
+    purpose: Option<&str>,
+) -> bool {
+    use nostr_bbs_core::attachment::{PUBLIC_FOR_DM, PUBLIC_FOR_PROFILE, PUBLIC_FOR_ZONE_PREFIX};
+    if !resource_path.starts_with(PUBLIC_MEDIA_ROOT) {
+        return true;
+    }
+    let raw = zone_config.map(str::trim).unwrap_or_default();
+    // A configuration that does not parse still says there are zones.
+    let zones = parse_zone_config(zone_config);
+    if raw.is_empty() || zones.as_ref().is_some_and(Vec::is_empty) {
+        return true;
+    }
+    match purpose {
+        Some(PUBLIC_FOR_PROFILE | PUBLIC_FOR_DM) => true,
+        Some(p) => p.strip_prefix(PUBLIC_FOR_ZONE_PREFIX).is_some_and(|id| {
+            zones
+                .iter()
+                .flatten()
+                .any(|z| z.id == id && z.is_public() && z.required_cohorts.is_empty())
+        }),
+        None => false,
+    }
+}
+
+/// What a request says a public file is for (its `for` parameter).
+pub fn public_purpose(url: &worker::Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == nostr_bbs_core::attachment::PUBLIC_MEDIA_PARAM)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// The worker's variables by name.
+pub type Vars<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The variables that decide what a zone container takes.
+#[derive(Debug, Clone)]
+pub struct ZonePolicy {
+    /// `ZONE_CONFIG` (`None` = missing or malformed).
+    pub zones: Option<Vec<ZoneRule>>,
+    /// `ENCRYPTION_ENABLED`.
+    pub gate: bool,
+    /// `ZONE_MEDIA_VIDEO_EPUB`.
+    pub video_epub: bool,
+}
+
+impl ZonePolicy {
+    /// Read the variables.
+    pub fn from_vars(vars: Vars<'_>) -> Self {
+        Self {
+            zones: parse_zone_config(vars("ZONE_CONFIG").as_deref()),
+            gate: Setting::Encryption.is_on(vars),
+            video_epub: Setting::VideoEpub.is_on(vars),
+        }
+    }
+
+    /// [`requires_encryption`] for `zone`.
+    pub fn requires_encryption(&self, zone: &str) -> bool {
+        requires_encryption(self.zones.as_deref(), self.gate, zone)
+    }
+}
+
+/// Proof that a request went through [`clear_write`]. The ordinary writes of
+/// the resource handler go through [`WriteCleared::put`], so the handler
+/// cannot store anything without having asked.
+#[derive(Debug)]
+pub struct WriteCleared(());
+
+impl WriteCleared {
+    /// `bucket.put`.
+    pub fn put<'b>(
+        &self,
+        bucket: &'b worker::Bucket,
+        key: &str,
+        data: Vec<u8>,
+    ) -> worker::PutOptionsBuilder<'b> {
+        bucket.put(key, data)
+    }
+}
+
+/// How a request passed [`clear_write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Nothing to say, or said.
+    Fine,
+    /// It should have said what the file is for, and did not.
+    Unstated,
+}
+
+/// Whether a request to `resource_path` may go ahead as far as `media/public/`
+/// is concerned ([`public_write_allowed`]).
+///
+/// While `MEDIA_PUBLIC_REQUIRE_FOR` is off, as it is when unset, a write that
+/// does not say what it is for passes as [`Purpose::Unstated`], to be counted,
+/// so that the worker can be deployed before every client has reloaded. A
+/// purpose that is stated and does not hold is refused either way.
+pub fn clear_write(
+    method: &worker::Method,
+    resource_path: &str,
+    url: &worker::Url,
+    vars: Vars<'_>,
+) -> Result<(WriteCleared, Purpose), PurposeRequired> {
+    use worker::Method;
+    let writes = matches!(method, Method::Put | Method::Post | Method::Patch);
+    let purpose = public_purpose(url);
+    let zones = vars("ZONE_CONFIG");
+    if !writes || public_write_allowed(resource_path, zones.as_deref(), purpose.as_deref()) {
+        return Ok((WriteCleared(()), Purpose::Fine));
+    }
+    let required = Setting::PublicPurpose.is_on(vars);
+    if purpose.is_none() && !required {
+        return Ok((WriteCleared(()), Purpose::Unstated));
+    }
+    Err(PurposeRequired)
+}
+
+/// Refusal of [`clear_write`]: 400 `public_purpose_required`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PurposeRequired;
 
 /// The relay `whitelist` columns the decision needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -348,7 +489,8 @@ pub fn needs_whitelist(path: &ZoneMediaPath<'_>, req: &AccessRequest<'_>) -> boo
     match req.access {
         Access::Read => req.requester.is_some_and(|r| r != req.owner),
         Access::Write => req.requester == Some(req.owner),
-        Access::Delete => false,
+        // Moderation: a non-owner's delete turns on their own admin row.
+        Access::Delete => req.requester.is_some_and(|r| r != req.owner),
     }
 }
 
@@ -396,7 +538,13 @@ pub fn decide(path: &ZoneMediaPath<'_>, req: &AccessRequest<'_>) -> Decision {
         };
     };
     if req.access == Access::Delete {
-        return if is_owner {
+        // The owner always (a former member can withdraw their own files);
+        // otherwise moderation: a static admin, or the raw key's own active
+        // whitelist row with `is_admin` (never a device owner's flag).
+        let row_admin = req
+            .requester_row
+            .is_some_and(|r| r.is_admin && r.is_active(req.now));
+        return if is_owner || req.static_admin || row_admin {
             Decision::Allow
         } else {
             Decision::Forbidden
@@ -496,13 +644,22 @@ fn raster_type_for_name(name: &str) -> Option<&'static str> {
 }
 
 /// The `Content-Type` to serve for a stored zone object, and whether it must be
-/// served as a download (`Content-Disposition: attachment`). Only allow-listed
-/// raster types are served as themselves; everything else, SVG included, is
-/// `application/octet-stream` as an attachment.
+/// served as a download (`Content-Disposition: attachment`). Allow-listed
+/// raster types are served as themselves; videos and EPUBs as themselves when
+/// the stored type matches the extension (EPUB as a download); everything
+/// else, SVG included, is `application/octet-stream` as an attachment.
 pub fn served_content_type(stored: &str, name: &str) -> (String, bool) {
     if name.ends_with(".age") || name == "m.json" {
         // Sealed search objects: always bytes, always a download.
         return ("application/octet-stream".to_string(), true);
+    }
+    if crate::media_types::kind_for_name(name).is_some() {
+        // Video and EPUB: as themselves only when the stored type and the
+        // extension agree (video inline, EPUB as a download).
+        return match crate::media_types::served_type(stored, name) {
+            Some((t, attachment)) => (t.to_string(), attachment),
+            None => ("application/octet-stream".to_string(), true),
+        };
     }
     let media = media_type(stored);
     if ALLOWED_IMAGE_TYPES.contains(&media.as_str()) {
@@ -560,6 +717,123 @@ mod tests {
                 {"id":"zone6","required_cohorts":[]}]"#,
         ))
         .unwrap()
+    }
+
+    const CONFIG: &str = r#"[{"id":"lobby","visibility":"public"},
+            {"id":"half","visibility":"public","required_cohorts":["x"]},
+            {"id":"members","visibility":"locked"}]"#;
+
+    #[test]
+    fn a_zone_requires_encryption_by_its_flag_and_the_gate() {
+        let z = zones();
+        let at = |gate, zone| requires_encryption(Some(&z), gate, zone);
+        assert!(at(true, "zone2"));
+        assert!(!at(false, "zone2"));
+        assert!(!at(true, "zone1"));
+        assert!(!at(true, "nowhere"));
+        assert!(!requires_encryption(None, true, "zone2"));
+    }
+
+    #[test]
+    fn nested_zone_ids_never_stand_in_for_each_other() {
+        let config = r#"[{"id":"members","required_cohorts":["a"]},
+            {"id":"members-inner","required_cohorts":["b"],"encrypted":true}]"#;
+        let z = parse_zone_config(Some(config)).unwrap();
+        assert!(!requires_encryption(Some(&z), true, "members"));
+        assert!(requires_encryption(Some(&z), true, "members-inner"));
+        assert!(!requires_encryption(Some(&z), true, "members-inn"));
+        for (zone, cohort, want) in [
+            ("members", "a", Decision::Allow),
+            ("members", "b", Decision::Forbidden),
+            ("members-inner", "a", Decision::Forbidden),
+            ("members-inner", "b", Decision::Allow),
+            ("members-other", "a", Decision::Forbidden),
+        ] {
+            let path = ZoneMediaPath::Object {
+                zone,
+                name: "a.png",
+            };
+            assert_eq!(
+                decide(&path, &read(Some(OTHER), Some(&row(&[cohort])), &z)),
+                want,
+                "{zone} {cohort}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_public_upload_must_say_what_it_is_for_once_there_are_zones() {
+        let put = |purpose| public_write_allowed("/media/public/a.jpg", Some(CONFIG), purpose);
+        // What a client from before the parameter sends.
+        assert!(!put(None));
+        assert!(put(Some("profile")));
+        assert!(put(Some("dm")));
+        assert!(put(Some("zone:lobby")));
+        for refused in [
+            "zone:members",
+            "zone:half",
+            "zone:lob",
+            "zone:lobby-inner",
+            "zone:",
+            "",
+            "board",
+        ] {
+            assert!(!put(Some(refused)), "{refused}");
+        }
+        let bare = |config| public_write_allowed("/media/public/a.jpg", config, None);
+        assert!(bare(None) && bare(Some(" ")) && bare(Some("[]")));
+        assert!(!bare(Some("{not json")), "broken config fails closed");
+        assert!(public_write_allowed("/public/a", Some(CONFIG), None));
+        assert!(public_write_allowed("/media/private/a", Some(CONFIG), None));
+    }
+
+    #[test]
+    fn a_public_write_that_says_nothing_is_counted_until_the_switch_is_on() {
+        use worker::Method;
+        let clear = |method: Method, query: &str, switch: Option<&str>| {
+            let url = format!("https://pods.example.com/media/public/a.jpg{query}");
+            clear_write(
+                &method,
+                "/media/public/a.jpg",
+                &worker::Url::parse(&url).unwrap(),
+                &|name| match name {
+                    "ZONE_CONFIG" => Some(CONFIG.to_string()),
+                    "MEDIA_PUBLIC_REQUIRE_FOR" => switch.map(str::to_string),
+                    _ => None,
+                },
+            )
+            .map(|(_, purpose)| purpose)
+        };
+        for off in [
+            None,
+            Some(""),
+            Some("off"),
+            Some(" False "),
+            Some("0"),
+            Some("no"),
+            Some("disabled"),
+        ] {
+            assert_eq!(
+                clear(Method::Put, "", off),
+                Ok(Purpose::Unstated),
+                "{off:?}"
+            );
+        }
+        // The last is not a value of a switch: the safer reading.
+        for on in ["on", "true", "1", "perhaps"].map(Some) {
+            assert_eq!(clear(Method::Put, "", on), Err(PurposeRequired), "{on:?}");
+        }
+        for switch in [None, Some("on")] {
+            assert_eq!(clear(Method::Put, "?for=dm", switch), Ok(Purpose::Fine));
+            assert_eq!(
+                clear(Method::Put, "?for=nothing", switch),
+                Err(PurposeRequired)
+            );
+            assert_eq!(clear(Method::Get, "", switch), Ok(Purpose::Fine), "a read");
+            for method in [Method::Post, Method::Patch] {
+                assert_ne!(clear(method, "", switch), Ok(Purpose::Fine));
+            }
+        }
     }
 
     fn row(cohorts: &[&str]) -> WhitelistRow {
@@ -897,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lapsed_owner_can_still_delete_and_nobody_else_can() {
+    fn a_lapsed_owner_can_still_delete() {
         let z = zones();
         let mut lapsed = row(&["members"]);
         lapsed.suspended_until = Some(NOW + 100);
@@ -905,11 +1179,87 @@ mod tests {
         del.access = Access::Delete;
         assert!(!needs_whitelist(&Z2, &del));
         assert_eq!(decide(&Z2, &del), Decision::Allow);
-        del.requester = Some(OTHER);
-        del.static_admin = true;
-        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
         del.requester = None;
         assert_eq!(decide(&Z2, &del), Decision::Unauthenticated);
+    }
+
+    #[test]
+    fn moderation_deletes_by_static_or_whitelist_admin_only() {
+        let z = zones();
+        // Static admin: allowed without a whitelist read.
+        let mut del = read(Some(OTHER), None, &z);
+        del.access = Access::Delete;
+        del.static_admin = true;
+        assert!(!needs_whitelist(&Z2, &del));
+        assert_eq!(decide(&Z2, &del), Decision::Allow);
+        // Anyone else needs their row read.
+        del.static_admin = false;
+        assert!(needs_whitelist(&Z2, &del));
+        // Whitelist admin with an active row: allowed.
+        let adm = admin_row(&[]);
+        del.requester_row = Some(&adm);
+        assert_eq!(decide(&Z2, &del), Decision::Allow);
+        // Suspended or expired admin: refused.
+        let mut suspended = admin_row(&[]);
+        suspended.suspended_until = Some(NOW + 1);
+        del.requester_row = Some(&suspended);
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        let mut expired = admin_row(&[]);
+        expired.expires_at = Some(NOW);
+        del.requester_row = Some(&expired);
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        // A member who may read and write the zone: refused.
+        let member = row(&["zone2"]);
+        del.requester_row = Some(&member);
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        // No row: refused.
+        del.requester_row = None;
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+        // A device key never inherits its owner's admin flag.
+        del.device_owner_row = Some(Some(&adm));
+        assert_eq!(decide(&Z2, &del), Decision::Forbidden);
+    }
+
+    #[test]
+    fn search_object_deletes_stay_owner_only() {
+        let z = zones();
+        let path = ZoneMediaPath::Search {
+            zone: "zone2",
+            name: "m.json",
+        };
+        let adm = admin_row(&[]);
+        let mut del = read(Some(OTHER), Some(&adm), &z);
+        del.access = Access::Delete;
+        assert_eq!(decide(&path, &del), Decision::Forbidden);
+    }
+
+    #[test]
+    fn video_and_epub_serving_types() {
+        assert_eq!(
+            served_content_type("video/mp4", "1800000000000-0a1b-c.mp4"),
+            ("video/mp4".to_string(), false)
+        );
+        assert_eq!(
+            served_content_type("video/quicktime", "1800000000000-0a1b-c.mov"),
+            ("video/quicktime".to_string(), false)
+        );
+        assert_eq!(
+            served_content_type("application/epub+zip", "1700000000000-0a1b-b.epub"),
+            ("application/epub+zip".to_string(), true)
+        );
+        // Stored type and extension disagree: bytes, as a download.
+        assert_eq!(
+            served_content_type("video/webm", "1800000000000-0a1b-c.mp4"),
+            ("application/octet-stream".to_string(), true)
+        );
+        assert_eq!(
+            served_content_type("text/html", "1700000000000-0a1b-b.epub"),
+            ("application/octet-stream".to_string(), true)
+        );
+        assert_eq!(
+            served_content_type("video/mp4", "x.png"),
+            ("application/octet-stream".to_string(), true)
+        );
     }
 
     #[test]

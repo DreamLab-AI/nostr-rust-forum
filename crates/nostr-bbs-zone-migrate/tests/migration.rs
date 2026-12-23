@@ -4,8 +4,8 @@
 mod common;
 
 use common::*;
-use nostr_bbs_core::sealed::{open_sealed, parse_sealed};
 use nostr_bbs_core::{sign_event, NostrEvent, UnsignedEvent};
+use nostr_bbs_sealed_original::{open_sealed, parse_sealed};
 use nostr_bbs_zone_migrate::channels::ChannelSpec;
 use nostr_bbs_zone_migrate::engine::{self, EngineError, PURGE_REASON};
 use nostr_bbs_zone_migrate::grants::{

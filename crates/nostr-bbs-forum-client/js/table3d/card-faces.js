@@ -1,10 +1,10 @@
 // card-faces.js — the card atlas: which card sits in which slot of one
 // canvas texture, and how each face and the back are painted.
 //
-// Heads-up shows at most nine distinct faces in a hand (two hole cards each,
-// five on the board), so one 2048² canvas with fifteen card slots holds every
-// face the table needs plus the back, repainted as cards are dealt, and GPU
-// memory stays fixed whatever the deck. Pips, indices and the back are drawn
+// A six-seat showdown shows at most seventeen distinct faces in a hand (two
+// hole cards each, five on the board), so one 2048² canvas with twenty card
+// slots holds every face the table needs plus the back, repainted as cards
+// are dealt, and GPU memory stays fixed whatever the deck. Pips, indices and the back are drawn
 // in code; the twelve court figures are Dmitry Fomin's English-pattern deck
 // (CC0, Wikimedia Commons; see assets/cards/LICENSE.md), loaded only when a
 // court card is first dealt, with a drawn court standing in until it arrives.
@@ -13,17 +13,17 @@
 // context) run under node in tools/table3d-test.mjs; `CardAtlas` is the
 // browser half and is the only thing here that touches the DOM.
 
-/** The atlas grid: 5 × 3 cells of 408 × 568 px, each a 400 × 560 card. */
+/** The atlas grid: 5 × 4 cells of 368 × 512 px, each a 360 × 504 card. */
 export const ATLAS = Object.freeze({
   width: 2048,
   height: 2048,
   cols: 5,
-  rows: 3,
-  slots: 15,
-  cellW: 408,
-  cellH: 568,
-  cardW: 400,
-  cardH: 560,
+  rows: 4,
+  slots: 20,
+  cellW: 368,
+  cellH: 512,
+  cardW: 360,
+  cardH: 504,
   gutter: 4,
   back: 0, // slot 0 is always the back
 });
@@ -360,7 +360,7 @@ export function drawBack(ctx, x, y, w, h, { colour = '#7a1d2e', accent = '#d9b46
 
 /**
  * Which card is in which atlas slot. Slot 0 is the back; faces take slots
- * 1…14 and the least recently used face not in the current hand is the one
+ * 1…19 and the least recently used face not in the current hand is the one
  * given up when a new card needs room.
  */
 export class AtlasSlots {

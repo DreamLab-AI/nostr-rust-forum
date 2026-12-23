@@ -1,14 +1,15 @@
 // cards.js — every card on the table as one instanced mesh.
 //
-// Nine cards can be in play heads-up (`CARD_IDS` in choreography.js), plus a
-// short deck stub the dealer works from. Each has a visual state — position,
+// Two hole cards for each of up to six seats and five on the board can be in
+// play (`CARD_IDS` in choreography.js), plus a short deck stub the dealer
+// works from. Each has a visual state — position,
 // yaw, how far it is turned face up, lift, opacity, glow, dim, and the face
 // it shows — that the timeline tweens; `commit()` writes the instance
 // matrices and attributes once per rendered frame. The fourth fx channel is
 // the inspection sheen (inspect.js): gloss, and a glint while it is positive.
 
 import * as THREE from './three.js';
-import { CARD, LAYOUT } from './layout.js';
+import { CARD, spotsFor } from './layout.js';
 import { CARD_IDS } from './choreography.js';
 import { cardMaterial } from './materials.js';
 
@@ -97,14 +98,24 @@ export class CardSet {
     this._s = new THREE.Vector3(1, 1, 1);
     this._yAxis = new THREE.Vector3(0, 1, 0);
     this._zAxis = new THREE.Vector3(0, 0, 1);
+    this.seats = 2;
     this.layDeck();
+  }
+
+  /** The table's seat count: the deck stub sits where that table keeps it. */
+  setSeats(n) {
+    if (n === this.seats) return;
+    this.seats = n;
+    this.layDeck();
+    this.touch();
   }
 
   /** The deck stub: a squared-up pile of backs at the dealer's place. */
   layDeck() {
+    const deck = spotsFor(this.seats).deck;
     for (let k = 0; k < DECK_STUB; k++) {
       const i = CARD_IDS.length + k;
-      this._p.set(LAYOUT.deck.x + (k % 2) * 0.0004, CARD.t * (k + 0.5), LAYOUT.deck.z);
+      this._p.set(deck.x + (k % 2) * 0.0004, CARD.t * (k + 0.5), deck.z);
       this._q.setFromAxisAngle(this._yAxis, Math.PI / 2 + (k % 3) * 0.004);
       this._qf.setFromAxisAngle(this._zAxis, Math.PI);
       this._q.multiply(this._qf);

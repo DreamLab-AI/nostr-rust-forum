@@ -21,6 +21,9 @@
 #   3. Reject re-introduction of branded operator strings (DreamLab) in kit
 #      source — operators must inject branding via forum-config/ overlay,
 #      not hardcode it back into the substrate.
+#   4. Reject re-introduction of the removed native pod tier (ADR-2045): the
+#      `NATIVE_POD_*` bindings and the auth-worker provision route that
+#      forwarded a shared admin key to an external pod server.
 #
 # Exit code 0 = clean, 1 = drift detected.
 
@@ -174,6 +177,24 @@ if [ -n "$BRANDED_RES" ]; then
   echo "::error::ADR-085 + PRD-012 X1: branded operator strings detected in kit substrate."
   echo "Move branding into the forum-config/ overlay, not the kit crates."
   echo "$BRANDED_RES"
+  EXIT=1
+fi
+
+# --- Rule 4: removed native pod tier re-introduced -------------------------
+# ADR-2045 removed the native pod tier: no Worker holds a pod-server credential
+# and no Worker forwards provisioning to one. Private member storage is a
+# Stratum node the browser reaches directly with member-signed requests.
+NATIVE_POD_RES=$(
+  grep -RIn -E 'NATIVE_POD|native-pod/provision|native_pod_provision|NativePod' crates 2>/dev/null \
+    | grep -v '/target/' \
+    | grep -v 'node_modules' \
+    || true
+)
+
+if [ -n "$NATIVE_POD_RES" ]; then
+  echo "::error::ADR-2045: the removed native pod tier is referenced in kit source."
+  echo "Private member storage is the [stratum] section; no Worker may hold a pod-server key."
+  echo "$NATIVE_POD_RES"
   EXIT=1
 fi
 

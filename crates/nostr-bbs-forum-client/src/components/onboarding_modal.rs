@@ -12,11 +12,6 @@
 //!   `POST /api/profile/real-name` (handler `handle_set_own_real_name`). Never
 //!   published to a relay; only admins can read it.
 //!
-//! A short line points the user at **Settings** to download their keys +
-//! identity data (the existing recovery / `/connect` device-onboarding surface
-//! that produces the printable identity sheet — see
-//! `components/recovery_sheet.rs`). This modal does NOT reimplement that PDF;
-//! it only links to it.
 //!
 //! ## Dormant (still compiled & exported) — DO NOT remove
 //!

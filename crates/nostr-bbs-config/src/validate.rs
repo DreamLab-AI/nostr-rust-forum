@@ -238,6 +238,7 @@ pub fn validate_config(cfg: &ForumConfig) -> Result<(), String> {
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_slugs = std::collections::HashSet::new();
         for zone in &cfg.zones {
+            check_zone_id(&zone.id)?;
             if !seen_ids.insert(zone.id.as_str()) {
                 return Err(format!(
                     "duplicate zone id '{}' — zone ids must be unique (a duplicate \
@@ -316,6 +317,23 @@ pub fn validate_config(cfg: &ForumConfig) -> Result<(), String> {
                     ));
                 }
             }
+            // ADR-2040: `freeze` only has meaning where there is a key to
+            // rotate, and the grace period must be a sane bound.
+            if zone.rotate_on_removal == crate::schema::RotateOnRemoval::Freeze && !zone.encrypted {
+                return Err(format!(
+                    "zone '{}' has rotate_on_removal = \"freeze\" but encrypted = false — \
+                     there is no zone key to rotate; set encrypted = true or remove the setting",
+                    zone.id
+                ));
+            }
+            if zone.rotate_freeze_grace_secs > crate::schema::MAX_ROTATE_FREEZE_GRACE_SECS {
+                return Err(format!(
+                    "zone '{}' rotate_freeze_grace_secs must be at most {} (got {})",
+                    zone.id,
+                    crate::schema::MAX_ROTATE_FREEZE_GRACE_SECS,
+                    zone.rotate_freeze_grace_secs
+                ));
+            }
             // Slug (issue #45): the client resolves a URL segment to a zone by
             // slug-or-id, so a slug must be a clean URL segment, unique, and must
             // not equal a *different* zone's id (which would make one URL resolve
@@ -349,6 +367,10 @@ pub fn validate_config(cfg: &ForumConfig) -> Result<(), String> {
         if let Err(why) = preview_host_problem(host) {
             return Err(format!("preview.allowed_hosts entry '{host}' {why}"));
         }
+    }
+
+    if let Some(stratum) = &cfg.stratum {
+        stratum.validate().map_err(|e| e.to_string())?;
     }
 
     for pk in &cfg.search_archivists {
@@ -518,6 +540,8 @@ pub const ZONE_SCHEMA_KEYS: &[&str] = &[
     "kanban",
     "search",
     "channels",
+    "rotate_on_removal",
+    "rotate_freeze_grace_secs",
 ];
 
 /// Zone keys a deployed `ZONE_CONFIG` legitimately carries that the config
@@ -526,8 +550,17 @@ pub const ZONE_SCHEMA_KEYS: &[&str] = &[
 /// every live projection.
 pub const CLIENT_ONLY_ZONE_KEYS: &[&str] = &["section_order"];
 
-/// Check a `ZONE_CONFIG` JSON value as deployed (ADR-2037): misspelt pin
-/// keys, malformed or duplicate `channels` entries, and pinning zone ids that
+/// A zone's id is what events, invitations and channels name it by, so it may
+/// not be empty.
+fn check_zone_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("a zone has an empty id; every zone needs one".into());
+    }
+    Ok(())
+}
+
+/// Check a `ZONE_CONFIG` JSON value as deployed (ADR-2037): empty zone ids,
+/// misspelt pin keys, malformed or duplicate `channels` entries, and pinning zone ids that
 /// extend another zone's id. Use it on a hand-edited projection before it is
 /// handed to the workers; `forum.toml` gets the same checks on load.
 ///
@@ -586,6 +619,9 @@ pub fn validate_zone_config_json(raw: &str) -> Result<(), String> {
             serde_json::from_value(z).map_err(|e| format!("ZONE_CONFIG zone: {e}"))
         })
         .collect::<Result<_, String>>()?;
+    for zone in &zones {
+        check_zone_id(&zone.id)?;
+    }
     validate_channel_pins(&zones)
 }
 
@@ -699,13 +735,7 @@ mod tests {
                 operator: "tier-2".into(),
             },
             nip05: Nip05::default(),
-            native_pod: NativePod {
-                enabled: false,
-                base_url: "https://pods-native.example.com".into(),
-                allowlist_cohorts: Vec::new(),
-                git_enabled: true,
-                admin_provision_url: String::new(),
-            },
+            stratum: None,
             provision: Provision::default(),
             export: Export::default(),
             git: Git::default(),
@@ -1026,6 +1056,24 @@ operator = "tier-2"
     }
 
     #[test]
+    fn poker_group_seats_bounded_and_off_by_default() {
+        let mut cfg = baseline_cfg();
+        assert!(!cfg.poker.group.practice);
+        cfg.poker.group.practice = true;
+        for (seats, ok) in [(2, false), (3, true), (6, true), (9, true), (10, false)] {
+            cfg.poker.group.max_seats = seats;
+            let got = validate_config(&cfg);
+            assert_eq!(got.is_ok(), ok, "max_seats {seats}: {got:?}");
+            if !ok {
+                assert!(got.unwrap_err().contains("poker.group.max_seats"));
+            }
+        }
+        // a misspelt key under [poker.group] is refused, not silently ignored
+        let typo: Result<Poker, _> = toml::from_str("[group]\npractise = true\n");
+        assert!(typo.is_err());
+    }
+
+    #[test]
     fn provision_relative_private_dir_rejected() {
         let mut cfg = baseline_cfg();
         cfg.provision.private_dir = "private/".into();
@@ -1114,6 +1162,20 @@ operator = "tier-2"
     }
 
     #[test]
+    fn a_zone_with_an_empty_id_is_rejected() {
+        for id in ["", " "] {
+            let mut cfg = baseline_cfg();
+            let zone = format!("id = \"{id}\"\ndisplay_name = \"General\"");
+            cfg.zones = vec![toml::from_str(&zone).unwrap()];
+            assert!(validate_config(&cfg).unwrap_err().contains("empty id"));
+            let deployed = format!(r#"[{{"id":"{id}"}}]"#);
+            let refused = validate_zone_config_json(&deployed).unwrap_err();
+            assert!(refused.contains("empty id"), "{refused}");
+        }
+        assert_eq!(validate_zone_config_json(r#"[{"id":"general"}]"#), Ok(()));
+    }
+
+    #[test]
     fn duplicate_zone_id_rejected() {
         let mut cfg = baseline_cfg();
         let zone: Zone = toml::from_str("id = \"general\"\ndisplay_name = \"General\"").unwrap();
@@ -1179,6 +1241,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }
     }
 
@@ -1217,6 +1281,59 @@ operator = "tier-2"
         assert!(validate_config(&cfg)
             .unwrap_err()
             .contains("encrypted = false"));
+    }
+
+    #[test]
+    fn rotate_on_removal_rules() {
+        use crate::schema::RotateOnRemoval;
+        // Freeze on an encrypted zone with the default grace: accepted.
+        let mut cfg = baseline_cfg();
+        let mut z = zone_for_encryption(ZoneVisibility::Locked, true);
+        z.rotate_on_removal = RotateOnRemoval::Freeze;
+        cfg.zones = vec![z];
+        assert!(validate_config(&cfg).is_ok());
+
+        // Freeze on a plaintext zone: rejected.
+        let mut cfg = baseline_cfg();
+        let mut z = zone_for_encryption(ZoneVisibility::Locked, false);
+        z.rotate_on_removal = RotateOnRemoval::Freeze;
+        cfg.zones = vec![z];
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .contains("rotate_on_removal"));
+
+        // A grace beyond the bound: rejected.
+        let mut cfg = baseline_cfg();
+        let mut z = zone_for_encryption(ZoneVisibility::Locked, true);
+        z.rotate_freeze_grace_secs = crate::schema::MAX_ROTATE_FREEZE_GRACE_SECS + 1;
+        cfg.zones = vec![z];
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .contains("rotate_freeze_grace_secs"));
+    }
+
+    #[test]
+    fn rotation_fields_are_optional_and_omitted_when_default() {
+        use crate::schema::RotateOnRemoval;
+        // A zone as deployed today has neither field: it parses to the defaults.
+        let z: Zone = serde_json::from_str(r#"{"id":"z","display_name":"Z"}"#).unwrap();
+        assert_eq!(z.rotate_on_removal, RotateOnRemoval::Owed);
+        assert_eq!(
+            z.rotate_freeze_grace_secs,
+            crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS
+        );
+        // And projects byte-for-byte as before: neither key is emitted.
+        let json = serde_json::to_value(&z).unwrap();
+        assert!(json.get("rotate_on_removal").is_none());
+        assert!(json.get("rotate_freeze_grace_secs").is_none());
+        // Set, both appear and round-trip.
+        let z: Zone = serde_json::from_str(
+            r#"{"id":"z","display_name":"Z","rotate_on_removal":"freeze","rotate_freeze_grace_secs":60}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&z).unwrap();
+        assert_eq!(json["rotate_on_removal"], "freeze");
+        assert_eq!(json["rotate_freeze_grace_secs"], 60);
     }
 
     #[test]
@@ -1296,6 +1413,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }];
         assert!(validate_config(&cfg).is_ok());
     }
@@ -1320,6 +1439,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }];
         assert!(validate_config(&cfg).is_err());
     }
@@ -1344,6 +1465,8 @@ operator = "tier-2"
             search: None,
             group_pubkey: None,
             channels: Vec::new(),
+            rotate_on_removal: Default::default(),
+            rotate_freeze_grace_secs: crate::schema::DEFAULT_ROTATE_FREEZE_GRACE_SECS,
         }
     }
 
@@ -1665,6 +1788,8 @@ bot_profile = "tag"
             kanban: true,
             search: Some(SearchMode::Sealed),
             channels: vec![PIN_A.into()],
+            rotate_on_removal: RotateOnRemoval::Freeze,
+            rotate_freeze_grace_secs: 1,
         };
         // Every field is set to a non-default value above, so no
         // `skip_serializing_if` can hide one, and this exhaustive pattern (no
@@ -1686,8 +1811,10 @@ bot_profile = "tag"
             kanban: _,
             search: _,
             channels: _,
+            rotate_on_removal: _,
+            rotate_freeze_grace_secs: _,
         } = full.clone();
-        const SCHEMA_FIELDS: usize = 16;
+        const SCHEMA_FIELDS: usize = 18;
         let json = serde_json::to_value(&full).unwrap();
         assert_eq!(json.as_object().unwrap().len(), SCHEMA_FIELDS);
         assert_eq!(ZONE_SCHEMA_KEYS.len(), SCHEMA_FIELDS);
@@ -1729,6 +1856,119 @@ bot_profile = "tag"
             let raw = format!(r#"[{{"id":"open","section_order":{bad}}}]"#);
             let err = validate_zone_config_json(&raw).unwrap_err();
             assert!(err.contains("section_order"), "{bad}: {err}");
+        }
+    }
+
+    /// A deployment's `forum.toml` may still carry the removed `[native_pod]`
+    /// section until it is repinned. `ForumConfig` ignores unknown sections,
+    /// so the leftover table must keep loading rather than break the deploy.
+    #[test]
+    fn a_leftover_native_pod_section_is_ignored() {
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../forum.example.toml"),
+        )
+        .unwrap();
+        let toml = format!(
+            "{base}\n[native_pod]\nenabled = true\nbase_url = \"https://pods-native.example.com\"\n\
+             allowlist_cohorts = [\"members\"]\ngit_enabled = true\n\
+             admin_provision_url = \"https://pods-native.example.com/_admin/provision\"\n"
+        );
+        assert!(crate::load_from_str(&toml).is_ok());
+    }
+
+    fn example_with(extra: &str) -> Result<ForumConfig, crate::ConfigError> {
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../forum.example.toml"),
+        )
+        .unwrap();
+        crate::load_from_str(&format!("{base}\n{extra}"))
+    }
+
+    const NODE_DID: &str =
+        "did:nostr:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    #[test]
+    fn stratum_absent_or_empty_is_off() {
+        let absent = example_with("").expect("example loads");
+        assert!(absent.stratum.is_none());
+        let empty = example_with("[stratum]\n").expect("empty section loads");
+        assert!(empty
+            .stratum
+            .expect("section parsed")
+            .node()
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stratum_with_both_fields_loads_and_projects() {
+        let cfg = example_with(&format!(
+            "[stratum]\norigin = \"https://stratum.example\"\nnode = \"{NODE_DID}\"\n"
+        ))
+        .expect("valid section loads");
+        let node = cfg.stratum.unwrap().node().unwrap().expect("configured");
+        assert_eq!(
+            node.env_vars(),
+            [
+                ("STRATUM_ORIGIN", "https://stratum.example"),
+                ("STRATUM_NODE", NODE_DID)
+            ]
+        );
+    }
+
+    #[test]
+    fn stratum_one_field_without_the_other_is_refused() {
+        let err = example_with("[stratum]\norigin = \"https://stratum.example\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stratum.node is required"), "{err}");
+        let err = example_with(&format!("[stratum]\nnode = \"{NODE_DID}\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stratum.origin is required"), "{err}");
+    }
+
+    #[test]
+    fn stratum_non_canonical_values_are_refused_on_load() {
+        for (origin, node, needle) in [
+            ("http://stratum.example", NODE_DID, "https://"),
+            ("https://stratum.example/", NODE_DID, "trailing slash"),
+            ("https://stratum.example/pods", NODE_DID, "path"),
+            ("https://Stratum.example", NODE_DID, "lowercase"),
+            ("https://stratum.example:443", NODE_DID, "not 443"),
+            (
+                "https://stratum.example",
+                "did:nostr:79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798",
+                "64 lowercase hex",
+            ),
+            (
+                "https://stratum.example",
+                "did:nostr:abc",
+                "64 lowercase hex",
+            ),
+        ] {
+            let err = example_with(&format!(
+                "[stratum]\norigin = \"{origin}\"\nnode = \"{node}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(needle), "{origin} {node}: {err}");
+        }
+    }
+
+    #[test]
+    fn stratum_unknown_keys_are_refused() {
+        for key in [
+            "enabled = true",
+            "allowlist_cohorts = []",
+            "base_url = \"x\"",
+        ] {
+            let err = example_with(&format!(
+                "[stratum]\norigin = \"https://stratum.example\"\nnode = \"{NODE_DID}\"\n{key}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("unknown field"), "{key}: {err}");
         }
     }
 }

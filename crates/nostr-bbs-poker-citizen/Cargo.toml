@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-poker-citizen"
 keywords = ["nostr", "poker", "sidestr", "bbs", "agent"]
 categories = ["command-line-utilities", "games"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 # A deployment's service, built from source at the kit pin; not a library
 # other crates depend on.
 publish = false

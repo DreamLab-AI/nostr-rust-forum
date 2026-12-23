@@ -6,8 +6,6 @@
 //! - **NIP-01** event creation, signing, and verification
 //! - **NIP-44** encrypted direct messages (ChaCha20-Poly1305)
 //! - **NIP-98** HTTP auth token creation and verification
-//! - **Sealed originals** ([`sealed`]) — zone-encrypted envelopes carrying a
-//!   complete signed plaintext event, for migrating encrypted-zone history (ADR-2017)
 //! - **DID:nostr** document generation (feature `did`; delegates to
 //!   `solid_pod_rs::did_nostr_types`, which is AGPL-3.0-only, so the feature is
 //!   off by default and a build that enables it is AGPL as a whole)
@@ -26,7 +24,9 @@
 //! (`render_did_document_tier1` / `tier3`); this crate only adds the
 //! forum-side Tier-1/Tier-3 conveniences and the conformance wiring.
 
+pub mod attachment;
 pub mod calendar;
+pub mod coordinate;
 pub mod deletion;
 pub mod event;
 pub mod gift_wrap;
@@ -39,13 +39,11 @@ pub mod nip44;
 pub mod nip98;
 pub mod ontology_governance;
 pub mod push;
-pub mod sealed;
 pub mod signer;
 pub mod thread;
 pub mod types;
 
 pub mod admin_shared;
-pub mod boot_profile;
 pub mod cors;
 pub mod d1_helpers;
 #[cfg(feature = "did")]
@@ -53,9 +51,12 @@ pub mod did;
 pub mod feature_gate;
 pub mod governance;
 pub mod kanban;
+#[cfg(feature = "did")]
+pub mod pod_layout;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_bridge;
 pub mod whitelist_sql;
+pub mod zone_rotation_sql;
 
 // ── Re-exports for ergonomic top-level use ─────────────────────────────────
 
@@ -94,12 +95,6 @@ pub use nip98::{
 };
 pub use types::{EventId, Tag, Timestamp};
 
-pub use boot_profile::{
-    is_pwa_boot, parse_boot_profile, resolve_pinned_zone_index, BootProfile, WrappedKeyEnvelope,
-    AES_ALG, AES_IV_LEN, AES_KEY_BITS, BAKED_DB, BAKED_RECORD_ID, BAKED_STORE, BOOTPROFILE_KEY,
-    BOOTPROFILE_MODE, BOOTPROFILE_V, PWA_QUERY_FLAG, PWA_QUERY_VALUE,
-};
-
 pub use calendar::{
     create_calendar_event, create_calendar_event_signer, create_calendar_event_signer_spec,
     create_date_calendar_event, create_rsvp, create_rsvp_signer, is_known_venue, read_venue_tag,
@@ -109,15 +104,29 @@ pub use calendar::{
 };
 
 pub use kanban::{
-    board_coord, card_coord, check_approved_entry, create_agent_intent_signer, create_board,
-    create_board_signer, create_card, create_card_approval_request_signer,
-    create_card_approval_response_signer, create_card_due_event_signer, create_card_signer,
+    agent_column, agent_intent_d, approval_response_tags, board_coord, card_coord,
+    card_text_digest, card_to_approve, check_approved_entry, check_before_move,
+    check_before_pending_move, create_agent_intent_signer, create_agent_prompt_intent_signer,
+    create_board, create_board_signer, create_card, create_card_approval_request_signer,
+    create_card_approval_response_signer, create_card_approval_response_with_reasoning_signer,
+    create_card_due_event_signer, create_card_result_approval_request_signer, create_card_signer,
     decision_request_link, deletion_reveals_approval_entry, entry_requires_approval,
-    entry_requires_approval_at, evaluate_pending_move, fold_cards, is_kanban_approval_request,
-    is_kanban_kind, parse_approval_decision, parse_coord, ApprovalDecision, ApprovalFacts,
-    ApprovalRefusal, ApprovedEntry, BoardColumn, CardInput, DecisionFacts, KanbanBoard, KanbanCard,
-    KanbanError, PendingMoveState, APPROVAL_COL_TAG, COL_TAG, DUE_TAG, FUTURE_SKEW_SECS,
-    KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD, PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
+    entry_requires_approval_at, evaluate_pending_move, fold_board_cards, fold_cards,
+    has_visible_text, is_kanban_approval_d, is_kanban_approval_request, is_kanban_case_d,
+    is_kanban_case_tags, is_kanban_kind, is_refused_request_char, kanban_namespace_refusal,
+    kanban_request_predates_namespace, parse_agent_intent, parse_approval_decision, parse_coord,
+    quoted_request_text, read_card_result, request_decision, requests_answering_card,
+    validate_agent_columns, AgentColumn, AgentColumnRefusal, AgentIntent, AnsweringRequest,
+    ApprovalDecision, ApprovalFacts, ApprovalRefusal, ApprovedEntry, BoardColumn, CardCheckRefusal,
+    CardInput, CardResult, CardResultRefusal, DecisionFacts, IntentReaders, IntentRefusal,
+    KanbanBoard, KanbanCard, KanbanError, MoveToApprove, PendingMoveState, PinnedRef,
+    ReferenceError, ResultStanding, ResultWriteRefusal, RunRef, AGENT_COL_TAG,
+    AGENT_INTENT_D_PREFIX, AGENT_INTENT_TTL_SECS, APPROVAL_COL_TAG, CARD_TEXT_TAG,
+    CARD_VERSION_TAG, COL_TAG, DUE_TAG, FUTURE_SKEW_SECS, KANBAN_APPROVAL_D_PREFIX,
+    KANBAN_NAMESPACE_RESERVED, KANBAN_REQUEST_OUTSIDE_NAMESPACE, KIND_AGENT_INTENT,
+    KIND_KANBAN_BOARD, KIND_KANBAN_CARD, MAX_REFERENCE_BYTES, MAX_REQUEST_TEXT_CHARS,
+    MAX_RESULT_REFERENCE_BYTES, PENDING_MOVE_TAG, PROMPT_TAG, RANK_TAG, RESULT_TAG, RUN_TAG,
+    STATUS_TAG,
 };
 
 pub use moderation_events::{
@@ -139,10 +148,6 @@ pub use nip19::{
     decode_naddr, decode_nevent, decode_note, decode_nprofile, decode_npub, decode_nsec,
     encode_naddr, encode_nevent, encode_note, encode_nprofile, encode_npub, encode_nsec, NAddr,
     NEvent, NProfile, Nip19Error,
-};
-pub use sealed::{
-    channel_of, has_sealed_tag, open_sealed, parse_sealed, seal_original, SealError, SealedRef,
-    SEALED_TAG, SEALED_VERSION,
 };
 pub use signer::{PrfSigner, Signer, SignerError};
 

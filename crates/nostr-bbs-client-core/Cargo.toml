@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 keywords = ["nostr", "bbs", "leptos", "wasm"]
 categories = ["web-programming", "wasm"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [features]
 default = []
@@ -17,6 +17,14 @@ alloc-stats = []
 
 [dependencies]
 nostr-bbs-core = { workspace = true }
+nostr-bbs-sealed-original = { workspace = true }
+nostr-bbs-config = { workspace = true }
+# Stratum's wire types (admission claim and notice, pod paths, profile card,
+# member states, browser session attach constants) and its signed-request
+# verifier for tests (ADR-2045 / ADR-2046). Exact pins: pre-1.0 wire & render
+# contracts.
+stratum-node-core = "=0.1.0-alpha.30"
+stratum-animation = "=0.1.0-alpha.30"
 nostr-bbs-sealed-search = { path = "../nostr-bbs-sealed-search", version = "0.1.0", default-features = false }
 nostr = { workspace = true }
 nostr-bbs-poker = { workspace = true }
@@ -34,6 +42,7 @@ web-sys = { workspace = true, features = [
     "BinaryType",
     "Window",
     "Document",
+    "FocusOptions",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlCanvasElement",
@@ -67,10 +76,16 @@ web-sys = { workspace = true, features = [
     "RequestCache",
     "RequestMode",
     "RequestCredentials",
+    "AbortController",
+    "AbortSignal",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ResponseType",
     "RequestRedirect",
     "Request",
     "Response",
     "PageTransitionEvent",
+    "DomException",
     "DomRect",
     "MediaQueryList",
     "MouseEvent",
@@ -123,6 +138,12 @@ web-sys = { workspace = true, features = [
     "HtmlMediaElement",
     "HtmlVideoElement",
     "ImageData",
+    "XmlHttpRequest",
+    "XmlHttpRequestUpload",
+    "XmlHttpRequestEventTarget",
+    "ProgressEvent",
+    "HtmlAnchorElement",
+    "MediaError",
 ] }
 gloo = { workspace = true }
 futures-util = { workspace = true }
@@ -132,6 +153,9 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 hex = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
+# Encrypted attachments (ADR-2052); the same version sealed search uses.
+age = { version = "0.11", default-features = false, features = ["async"] }
+percent-encoding = { workspace = true }
 bip39 = { workspace = true }
 hkdf = { workspace = true }
 getrandom = { workspace = true }
@@ -156,6 +180,13 @@ bitcoin = { version = "0.32", features = ["secp-lowmemory"] }
 [dev-dependencies]
 futures = "0.3"
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# Storage tests in a real browser (tests/zone_key_storage.rs).
+wasm-bindgen-test = { workspace = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
+proptest = { workspace = true }
+# WHATWG URL parser, a native stand-in for the browser's, for URL round trips.
+url = "2.5"

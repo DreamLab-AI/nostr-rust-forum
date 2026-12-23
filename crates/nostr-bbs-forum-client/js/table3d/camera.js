@@ -27,6 +27,9 @@ const RIM = (() => {
   return pts;
 })();
 
+/** How far across the frame a group table's rail may reach (heads-up 0.97). */
+export const GROUP_X = 0.86;
+
 /** Where the camera looks: just behind the board. */
 const LOOK_AT = new THREE.Vector3(0, 0, 0.035);
 
@@ -48,6 +51,8 @@ export class CameraRig {
     this.reducedMotion = reducedMotion;
     this.freeLook = freeLook;
     this.aspect = 1;
+    this.wide = false;
+    this.size = null;
     this.base = { polar: 50 * DEG, radius: 2 };
     // the lean the member asked for (target) and where the camera is (now)
     this.want = { az: 0, polar: 0, zoom: 1 };
@@ -62,8 +67,20 @@ export class CameraRig {
     this.applyTouchAction();
   }
 
+  /**
+   * The table's seat count. A group table's corner seats carry their name
+   * tags beyond the rail's ends, so it is framed a little wider.
+   */
+  setSeats(n) {
+    const wide = n > 2;
+    if (wide === this.wide) return;
+    this.wide = wide;
+    if (this.size) this.fit(this.size.w, this.size.h);
+  }
+
   /** Frame the table for a canvas of `w` × `h` CSS pixels. */
   fit(w, h) {
+    this.size = { w, h };
     this.aspect = Math.max(0.3, w / Math.max(1, h));
     const { polar, fov } = seatedView(this.aspect);
     this.camera.fov = fov / DEG;
@@ -92,7 +109,7 @@ export class CameraRig {
     this.camera.updateMatrixWorld(true);
     for (const p of RIM) {
       this._v.set(p[0], p[1], p[2]).project(this.camera);
-      if (Math.abs(this._v.x) > 0.97 || Math.abs(this._v.y) > 0.84 || this._v.z > 1) return false;
+      if (Math.abs(this._v.x) > (this.wide ? GROUP_X : 0.97) || Math.abs(this._v.y) > 0.84 || this._v.z > 1) return false;
     }
     return true;
   }

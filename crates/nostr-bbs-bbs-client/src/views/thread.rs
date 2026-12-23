@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
+use nostr_bbs_client_core::relay::sign_in::SignIn;
 use nostr_bbs_client_core::relay::RelayConnection;
 use nostr_bbs_client_core::stores::channels::OwnReply;
 use nostr_bbs_client_core::stores::channels::{
@@ -32,9 +33,10 @@ use nostr_bbs_client_core::stores::custom_emoji::use_custom_emoji_store;
 use nostr_bbs_client_core::stores::mute::use_mute_store;
 use nostr_bbs_client_core::stores::profile_cache::try_use_profile_cache;
 use nostr_bbs_client_core::stores::reactions::use_reaction_store;
-use nostr_bbs_client_core::stores::read_position::use_read_positions;
 use nostr_bbs_client_core::stores::thread_subs::use_thread_subs;
 use nostr_bbs_client_core::stores::topic_read::{read_mark_for, use_topic_read};
+#[cfg(target_arch = "wasm32")]
+use nostr_bbs_client_core::stores::zones::media_target_for_section;
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_client_core::topics::pages::{scroll_target, PageCard, PageSelector, TopicPageState};
@@ -45,8 +47,12 @@ use nostr_bbs_client_core::topics::{
     topic_title, updated_accessible_name, updated_label, with_topic_stats, BoardInputs,
     FrozenBoard, ReplyView, TopicSummary, FIRST_PAINT_TIMEOUT_MS, FREEZE_CAP_MS,
 };
-use nostr_bbs_client_core::utils::lookup::{deadline_for, key_state_memo, zone_is_gated};
+use nostr_bbs_client_core::utils::attachment::ACCEPT_IMAGES_ONLY;
+use nostr_bbs_client_core::utils::lookup::{
+    deadline_after_sign_in, deadline_for, key_state_memo, timeout_detail, zone_is_gated,
+};
 use nostr_bbs_client_core::utils::scroll_anchor;
+use nostr_bbs_client_core::utils::sealed_attachment::{carries_key, name_sealed_links};
 use nostr_bbs_client_core::utils::{format_relative_time, set_timeout_once, shorten_pubkey};
 use nostr_bbs_client_core::zone_crypto::store::{
     restored_envelope_of, try_use_zone_key_store, ZoneWriter,
@@ -55,7 +61,7 @@ use nostr_bbs_client_core::zone_crypto::{encryption_enabled, has_zk_tag};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 
 use crate::ascii_img::{extract_image_urls, is_protected_media, AsciiImg};
-use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
+use crate::components::{AuthorChip, EmptyCard, KeyOffer, MarkdownBody};
 use crate::config::BbsConfig;
 use crate::router::{use_router, Route};
 use crate::subs::{read_marker_ids, row_key, RowKey, RowSubs, SubsAnnouncer, SubsRowFrame};
@@ -71,6 +77,11 @@ const BUILTIN_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉", "
 /// Id of the scrolling content pane (`shell.rs`): the BBS scrolls it, not
 /// the window.
 const MAIN_PANE_ID: &str = "bbs-main";
+
+/// The text of a draft as it is stored.
+fn draft_text(text: &str) -> String {
+    name_sealed_links(text)
+}
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn draft_key(pubkey: &str, scope: &str) -> String {
@@ -93,7 +104,10 @@ fn load_draft(pubkey: Option<&str>, scope: &str) -> String {
     String::new()
 }
 
+/// Save the member's draft. An encrypted attachment is kept by name only: its
+/// key belongs nowhere but in the encrypted message.
 fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
+    let text = &draft_text(text);
     #[cfg(target_arch = "wasm32")]
     if let Some(pk) = pubkey {
         if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
@@ -109,7 +123,8 @@ fn save_draft(pubkey: Option<&str>, scope: &str, text: &str) {
     let _ = (pubkey, scope, text);
 }
 
-fn snippet(content: &str, max: usize) -> String {
+pub(crate) fn snippet(content: &str, max: usize) -> String {
+    let content = name_sealed_links(content);
     let line = content
         .lines()
         .map(str::trim)
@@ -124,6 +139,99 @@ fn snippet(content: &str, max: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// What a board without rows says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoardCard {
+    title: &'static str,
+    body: &'static str,
+    /// Offer to ask the relay again.
+    retry: bool,
+}
+
+/// What a board without rows has observed.
+#[derive(Clone, Copy, Debug, Default)]
+struct BoardWait {
+    /// Topics are here but held back for the first paint.
+    held: bool,
+    /// The relay's answer for this board counts and is complete.
+    settled: bool,
+    /// The wait has outlasted `LOOKUP_DEADLINE_MS`.
+    deadline_passed: bool,
+    /// The zone withholds content from anonymous readers.
+    gated: bool,
+    /// A member is signed in.
+    signed_in: bool,
+}
+
+/// The card for a board without rows. "Empty" is only said on the relay's
+/// answer; a wait that outlasts the deadline says why and offers a retry.
+/// `sign_in` is the relay sign-in's own explanation, if it has one.
+fn board_card(wait: BoardWait, sign_in: Option<&'static str>) -> BoardCard {
+    let out_of_time = !wait.held && !wait.settled && wait.deadline_passed;
+    if out_of_time && wait.gated && !wait.signed_in {
+        BoardCard {
+            title: "Members only",
+            body: "Sign in to read this board.",
+            retry: false,
+        }
+    } else if out_of_time {
+        BoardCard {
+            title: "Topics unavailable",
+            body: timeout_detail(
+                wait.gated,
+                sign_in,
+                "This board's topics did not finish loading. Check your connection and try again.",
+            ),
+            retry: true,
+        }
+    } else if wait.held || !wait.settled {
+        BoardCard {
+            title: "Loading topics…",
+            body: "Fetching this board's topics (and zone keys if encrypted) from the relay.",
+            retry: false,
+        }
+    } else if wait.signed_in {
+        BoardCard {
+            title: "Board is empty",
+            body: "No topics in this board yet. Tap '+ New Topic' to start the conversation.",
+            retry: false,
+        }
+    } else {
+        BoardCard {
+            title: "Board is empty",
+            body: "No topics loaded yet. If this is a gated zone, sign in to read and post.",
+            retry: false,
+        }
+    }
+}
+
+/// [`board_card`] as it changes. The wait has the lookup deadline
+/// (`LOOKUP_DEADLINE_MS`), afresh for each `attempt` and, in a `gated` zone,
+/// from when the relay accepts the sign-in.
+fn board_card_memo(
+    held: impl Fn() -> bool + Send + Sync + 'static,
+    settled: impl Fn() -> bool + Send + Sync + 'static,
+    session: impl Fn() -> (bool, bool) + Send + Sync + 'static,
+    gated: bool,
+    attempt: RwSignal<u32>,
+    sign_in: RwSignal<SignIn>,
+) -> Memo<BoardCard> {
+    let deadline = deadline_after_sign_in(move || attempt.get(), move || gated, sign_in);
+    Memo::new(move |_| {
+        let (signed_in, extension) = session();
+        board_card(
+            BoardWait {
+                held: held(),
+                settled: settled(),
+                deadline_passed: deadline.try_get().unwrap_or(false),
+                gated,
+                signed_in,
+            },
+            sign_in.get().page_reason(extension),
+        )
+    })
 }
 
 /// "N reply" / "N replies".
@@ -181,7 +289,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
     let relay = expect_context::<RelayConnection>();
     let channels = use_channel_store();
     let auth = use_auth();
-    let read_pos = use_read_positions();
     let zk_store = try_use_zone_key_store();
     let enc_gate = encryption_enabled();
 
@@ -200,6 +307,23 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
     // answer counts (`SyncReceipt::settles`).
     let gated = zone_is_gated(&zone, &zones);
     let cid = StoredValue::new(channel_id.clone());
+    // Counts the visits' attempts: "Try again" starts the next one, with a
+    // deadline of its own.
+    let attempt = RwSignal::new(0u32);
+    let sign_in = relay.sign_in();
+    let relay_retry = StoredValue::new(relay.clone());
+    let try_again = move || {
+        let id = cid.get_value();
+        channels.rearm_topic_roots(&id);
+        channels.rearm_section_stats(&id);
+        relay_retry.with_value(RelayConnection::retry_page);
+        attempt.update(|n| *n += 1);
+        // The button goes while the board loads again: keep the keyboard's
+        // place in the board.
+        if let Some(pane) = main_pane() {
+            let _ = pane.focus();
+        }
+    };
 
     // The channel's history, then (once that answer counts) its first page
     // for paging and the section's root list: every topic, dormant ones
@@ -212,6 +336,7 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
         channels.rearm_topic_roots(&cid.get_value());
         channels.rearm_section_stats(&cid.get_value());
         Effect::new(move |_| {
+            attempt.track();
             let cid = cid.get_value();
             channels.ensure_subscribed(&relay, &cid);
             // The root list goes out alongside the history REQ (once AUTH
@@ -278,26 +403,20 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
         });
     }
 
-    // What counts as new is what arrived since the reader last opened the
-    // board; opening it then marks the channel read at its newest post.
-    let last_read_at_open = read_pos
-        .last_read_timestamp(channel_id.clone())
-        .get_untracked();
-    Effect::new(move |_| {
-        let cid = cid.get_value();
-        let latest = channels
-            .channel_messages
-            .with(|m| m.get(&cid).and_then(|evs| latest_post(evs)));
-        if let Some((id, ts)) = latest {
-            read_pos.mark_read(&cid, &id, ts);
-        }
-    });
-
     let settled = Memo::new(move |_| {
         let cid = cid.get_value();
         channels.history_receipt(&cid).settles(gated)
             && (channels.topic_roots_answered(&cid) || channels.topic_roots_failed(&cid))
     });
+    let is_authed = auth.is_authenticated();
+    let card = board_card_memo(
+        move || !topics.try_with(Vec::is_empty).unwrap_or(true),
+        move || settled.try_get().unwrap_or(false),
+        move || (is_authed.get(), auth.get().is_nip07),
+        gated,
+        attempt,
+        sign_in,
+    );
 
     // First paint: once topics are found the board waits (on its "Loading
     // topics" card) for its history window's settled answer, its root list
@@ -595,7 +714,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
             <Show when=move || show_new_topic.try_get().unwrap_or(false) fallback=|| ()>
                 <PostComposer
                     channel_id=cid.get_value()
-                    zone_id=zone_id.clone()
                     topic=None
                     reply_to=RwSignal::new(None)
                     placeholder="Start a new topic (Markdown supported · paste or attach images)…"
@@ -607,15 +725,19 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
                 if !order.try_with(Vec::is_empty).unwrap_or(false) {
                     return ().into_any();
                 }
-                let held = !topics.try_with(Vec::is_empty).unwrap_or(true);
-                let (title, body) = if held || !settled.try_get().unwrap_or(false) {
-                    ("Loading topics…", "Fetching this board's topics (and zone keys if encrypted) from the relay.")
-                } else if auth.is_authenticated().get() {
-                    ("Board is empty", "No topics in this board yet. Tap '+ New Topic' to start the conversation.")
-                } else {
-                    ("Board is empty", "No topics loaded yet. If this is a gated zone, sign in to read and post.")
+                let Some(card) = card.try_get() else {
+                    return ().into_any();
                 };
-                view! { <EmptyCard title=title body=body /> }.into_any()
+                view! {
+                    <EmptyCard title=card.title body=card.body />
+                    {card.retry.then(|| view! {
+                        <button
+                            type="button"
+                            class="bbs-btn bbs-btn-primary"
+                            on:click=move |_| try_again()
+                        >"[ Try again ]"</button>
+                    })}
+                }.into_any()
             }}
 
             <SubsAnnouncer subs=row_subs />
@@ -632,7 +754,6 @@ pub fn BoardView(zone: String, channel_id: String) -> impl IntoView {
                                 topics=by_id
                                 zone=zone_rows.try_get_value().unwrap_or_default()
                                 channel_id=cid.try_get_value().unwrap_or_default()
-                                last_read_at_open=last_read_at_open
                                 encrypted=is_enc
                                 subs=row_subs
                             />
@@ -679,9 +800,6 @@ fn TopicRow(
     topics: Memo<HashMap<String, TopicSummary>>,
     zone: String,
     channel_id: String,
-    /// The channel's read position when the board was opened: a topic
-    /// active since then is NEW.
-    last_read_at_open: u64,
     encrypted: bool,
     /// The board's subscribe toggle: `[ ]`/`[*]` beside the card, a swipe on
     /// touch, `s` on the focused card.
@@ -722,11 +840,19 @@ fn TopicRow(
             })
             .unwrap_or(false)
     });
+    let topic_read = use_topic_read();
+    let row_subs = nostr_bbs_client_core::stores::thread_subs::try_use_thread_subs();
     let is_unread = Memo::new(move |_| {
         topic
             .try_with(|t| {
-                t.as_ref()
-                    .is_some_and(|t| t.last_activity > last_read_at_open)
+                t.as_ref().is_some_and(|t| {
+                    nostr_bbs_client_core::stores::topic_read::topic_unseen(
+                        row_subs.as_ref(),
+                        &topic_read,
+                        &t.id,
+                        t.last_activity,
+                    )
+                })
             })
             .unwrap_or(false)
     });
@@ -778,6 +904,7 @@ fn TopicRow(
                 // ellipsises it.
                 <strong
                     class="bbs-topic-title"
+                    class:bbs-topic-unseen=move || is_unread.get()
                     title=move || title.try_get().unwrap_or_default()
                 >
                     {move || title.try_get().unwrap_or_default()}
@@ -897,7 +1024,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
     let relay = expect_context::<RelayConnection>();
     let channels = use_channel_store();
     let mute = use_mute_store();
-    let read_pos = use_read_positions();
     let auth = use_auth();
     let toasts = use_toasts();
     let topic_read = use_topic_read();
@@ -906,10 +1032,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
 
     let zones = load_zones();
     let resolved_zone = resolve_zone_param(&zone, &zones).cloned();
-    let zone_id = resolved_zone
-        .as_ref()
-        .map(|z| z.id.clone())
-        .unwrap_or_else(|| zone.clone());
     let is_enc = encryption_enabled() && resolved_zone.as_ref().is_some_and(|z| z.encrypted);
     let gated = zone_is_gated(&zone, &zones);
     let cid = StoredValue::new(channel_id.clone());
@@ -1302,6 +1424,16 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         });
     }
 
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
+    Effect::new(move |_| {
+        if ready.get() {
+            if answered.with(|p| p.as_ref().is_some_and(|p| !p.merged.is_empty())) {
+                cards.with(|cards| reads.record_page(None, cards));
+            } else {
+                topic_root.with(|root| cards.with(|cards| reads.record_page(root.as_ref(), cards)));
+            }
+        }
+    });
     // Reading a page marks the topic read up to the newest post on it, never
     // further: the per-topic mark (where the topic next opens) and, for a
     // followed topic, the subscriptions panel's count.
@@ -1321,17 +1453,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
         };
         for id in read_ids() {
             topic_read.mark(&id, upto);
-        }
-    });
-
-    // Reading the topic marks its channel read at the newest post held.
-    Effect::new(move |_| {
-        let cid = cid.get_value();
-        let latest = channels
-            .channel_messages
-            .with(|m| m.get(&cid).and_then(|evs| latest_post(evs)));
-        if let Some((id, ts)) = latest {
-            read_pos.mark_read(&cid, &id, ts);
         }
     });
 
@@ -1461,7 +1582,10 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
             <div class="bbs-card-slot" node_ref=slot_ref>
                 {move || match card.try_get().flatten() {
                     Some(PageCard::Post { reply, children }) => view! {
-                        {post_card(reply, false)}
+                        {{
+                            let primary = root_view.try_with(|r| r.as_ref().is_some_and(|r| r.id == reply.id)).unwrap_or(false);
+                            post_card(reply, primary)
+                        }}
                         {(!children.is_empty()).then(|| view! {
                             <div class="bbs-post-children">
                                 {children.into_iter().map(|c| post_card(c, false)).collect_view()}
@@ -1487,6 +1611,7 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                     Some(PageCard::Locked { id }) => view! {
                         <div class="tui-card bbs-post-gone bbs-post-reply-indent" id=post_anchor_id(&id)>
                             <span class="tui-muted">"🔒 Encrypted post: no key on this device opens it"</span>
+                            <KeyOffer />
                         </div>
                     }.into_any(),
                     None => ().into_any(),
@@ -1561,7 +1686,7 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                         {new_marker(false)}
                     })}
                     {move || {
-                        let first = answered.try_with(|p| p.as_ref().is_some_and(|p| p.page == 1)).unwrap_or(false);
+                        let first = answered.try_with(|p| p.as_ref().is_some_and(|p| p.page == 1 && p.merged.is_empty())).unwrap_or(false);
                         first.then(|| root_view.try_get().flatten().map(|r| post_card(r, true)))
                     }}
                     <For
@@ -1578,7 +1703,6 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
 
             <PostComposer
                 channel_id=channel_id.clone()
-                zone_id=zone_id
                 topic=Some(topic_sig)
                 reply_to=reply_to
                 placeholder="Write a reply (Markdown · @mention · paste/attach image)…"
@@ -1724,7 +1848,12 @@ fn PostCard(
     let author_pk = post.pubkey.clone();
     let is_e2e = has_zk_tag(&post.tags);
     let is_edited = post.edited;
-    let imgs = extract_image_urls(&post.content);
+    // An encrypted attachment (ADR-2052) is named here and opened in the forum;
+    // its link holds the file's key and is never shown or requested.
+    let has_sealed_file = carries_key(&post.content);
+    let shown_text = name_sealed_links(&post.content);
+    let closed = post.content == nostr_bbs_client_core::zone_crypto::PLACEHOLDER_MISSING_KEY;
+    let imgs = extract_image_urls(&shown_text);
     // The post in the forum, for images the BBS cannot render: its
     // canonical topic URL, focused on this post.
     let post_forum_href = {
@@ -1755,6 +1884,7 @@ fn PostCard(
 
     let show_picker = RwSignal::new(false);
     let editing = RwSignal::new(false);
+    let saving = RwSignal::new(false);
     let edit_text = RwSignal::new(post.content.clone());
     let bm_tick = RwSignal::new(0u32);
 
@@ -1815,7 +1945,7 @@ fn PostCard(
         let relay = relay.clone();
         move |_| {
             let body = edit_text.get_untracked().trim().to_string();
-            if body.is_empty() {
+            if body.is_empty() || saving.get_untracked() {
                 return;
             }
             let Some(signer) = auth.get_signer() else {
@@ -1825,7 +1955,6 @@ fn PostCard(
             let cid = cid.clone();
             let ev_id = ev_id.clone();
             let relay = relay.clone();
-            editing.set(false);
             // As the forum tags an edit: it stays in the topic's paged list
             // and keeps reaching the root author.
             let root = topic.get_untracked();
@@ -1834,6 +1963,7 @@ fn PostCard(
                 root.as_ref().map(|r| (r.id.as_str(), r.pubkey.as_str())),
                 &ev_id,
             );
+            saving.set(true);
             wasm_bindgen_futures::spawn_local(async move {
                 let unsigned = UnsignedEvent {
                     pubkey: me,
@@ -1845,17 +1975,25 @@ fn PostCard(
                 let unsigned = match writer.prepare(&cid, Some(signer.clone()), unsigned).await {
                     Ok(u) => u,
                     Err(e) => {
+                        let _ = saving.try_set(false);
                         toasts.show(e, ToastVariant::Error);
                         return;
                     }
                 };
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show("Edit published", ToastVariant::Success);
+                        // The edit box stays open until the relay has it.
+                        match writer.publish(&relay, &signed).await {
+                            Ok(()) => {
+                                let _ = editing.try_set(false);
+                                toasts.show("Edit published", ToastVariant::Success);
+                            }
+                            Err(why) => toasts.show(why, ToastVariant::Error),
+                        }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
                 }
+                let _ = saving.try_set(false);
             });
         }
     };
@@ -1968,8 +2106,13 @@ fn PostCard(
                             on:input=move |ev| edit_text.set(event_target_value(&ev))
                         ></textarea>
                         <div class="tui-row">
-                            <button type="button" class="bbs-btn bbs-btn-primary bbs-btn-sm" on:click=move |ev| save_edit_cb.run(ev)>
-                                "Save Edit"
+                            <button
+                                type="button"
+                                class="bbs-btn bbs-btn-primary bbs-btn-sm"
+                                prop:disabled=move || saving.try_get().unwrap_or(false)
+                                on:click=move |ev| save_edit_cb.run(ev)
+                            >
+                                {move || if saving.try_get().unwrap_or(false) { "Saving…" } else { "Save Edit" }}
                             </button>
                             <button type="button" class="bbs-btn bbs-btn-sm" on:click=move |_| editing.set(false)>
                                 "Cancel"
@@ -1978,8 +2121,18 @@ fn PostCard(
                     </div>
                 }.into_any()
             } else {
-                view! { <MarkdownBody content=post.content.clone() /> }.into_any()
+                view! {
+                    <MarkdownBody content=shown_text.clone() />
+                    {closed.then(|| view! { <KeyOffer /> })}
+                }.into_any()
             }}
+
+            {has_sealed_file.then(|| view! {
+                <p class="tui-muted">
+                    "Encrypted attachment. "
+                    <a href=post_forum_href.clone() target="_blank" rel="noopener">"Open it in the forum"</a>
+                </p>
+            })}
 
             {(!imgs.is_empty()).then(|| view! {
                 <div class="tui-stack">
@@ -2163,7 +2316,6 @@ fn PostImage(src: String, forum_href: String) -> impl IntoView {
 #[component]
 fn PostComposer(
     channel_id: String,
-    zone_id: String,
     topic: Option<Signal<Option<NostrEvent>>>,
     reply_to: RwSignal<Option<(String, String)>>,
     placeholder: &'static str,
@@ -2181,6 +2333,7 @@ fn PostComposer(
     let relay = expect_context::<RelayConnection>();
     let toasts = use_toasts();
     let cfg = use_context::<StoredValue<BbsConfig>>().expect("BbsConfig");
+    let channels = use_channel_store();
 
     let initial_draft = load_draft(auth.pubkey().get_untracked().as_deref(), &channel_id);
     let text = RwSignal::new(initial_draft);
@@ -2191,7 +2344,9 @@ fn PostComposer(
     // Auto-save per-identity draft
     let cid_draft = channel_id.clone();
     Effect::new(move |_| {
-        let val = text.get();
+        let Some(val) = text.try_get() else {
+            return;
+        };
         let pk = auth.pubkey().get();
         save_draft(pk.as_deref(), &cid_draft, &val);
     });
@@ -2223,12 +2378,13 @@ fn PostComposer(
                     topic_reply_tags(&cid, &root.id, &root.pubkey, quote)
                 }
             };
-            let me = signer.public_key().to_string();
             let cid = cid.clone();
             let relay = relay.clone();
             sending.set(true);
 
             wasm_bindgen_futures::spawn_local(async move {
+                let sent = body.clone();
+                let me = signer.public_key().to_string();
                 // Resolve @handles against ProfileCache
                 if let Some(pc) = profiles {
                     let handles: Vec<String> = body
@@ -2270,7 +2426,7 @@ fn PostComposer(
                 }
 
                 let unsigned = UnsignedEvent {
-                    pubkey: me,
+                    pubkey: me.clone(),
                     created_at: (js_sys::Date::now() / 1000.0) as u64,
                     kind: 42,
                     tags,
@@ -2279,46 +2435,44 @@ fn PostComposer(
                 let unsigned = match writer.prepare(&cid, Some(signer.clone()), unsigned).await {
                     Ok(u) => u,
                     Err(e) => {
-                        sending.set(false);
+                        let _ = sending.try_set(false);
                         toasts.show(e, ToastVariant::Error);
                         return;
                     }
                 };
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
-                        let toasts_ack = toasts;
-                        let own = signed.clone();
-                        let cb = Rc::new(move |ok: bool, msg: String| {
-                            if ok {
-                                // The view may have gone since: `try_set`.
+                        // The text stays in the box until the relay has it.
+                        match writer.publish(&relay, &signed).await {
+                            Ok(()) => {
                                 if let Some(accepted) = accepted {
-                                    let _ = accepted.try_set(Some(own.clone()));
+                                    let _ = accepted.try_set(Some(signed));
                                 }
-                            } else {
-                                toasts_ack.show(
-                                    if msg.is_empty() {
-                                        "Relay rejected post".to_string()
-                                    } else {
-                                        format!("Relay rejected: {msg}")
-                                    },
-                                    ToastVariant::Error,
-                                );
+                                // The view may have gone since: `try_`.
+                                if text.try_with_untracked(|t| t.trim() == sent) == Some(true) {
+                                    let _ = text.try_set(String::new());
+                                }
+                                let _ = reply_to.try_set(None);
+                                // Its callback goes with it, and would panic;
+                                // what stays is the draft, now sent.
+                                if !sending.is_disposed() {
+                                    on_sent.run(());
+                                } else if load_draft(Some(&me), &cid).trim() == sent {
+                                    save_draft(Some(&me), &cid, "");
+                                }
                             }
-                        });
-                        let _ = relay.publish_with_ack(&signed, Some(cb));
-                        text.set(String::new());
-                        reply_to.set(None);
-                        on_sent.run(());
+                            Err(why) => toasts.show(why, ToastVariant::Error),
+                        }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
                 }
-                sending.set(false);
+                let _ = sending.try_set(false);
             });
         }
     };
 
     let on_pick_file = {
-        let zid = zone_id.clone();
+        let cid = channel_id.clone();
         move |ev: web_sys::Event| {
             #[cfg(target_arch = "wasm32")]
             {
@@ -2333,13 +2487,31 @@ fn PostComposer(
                     return;
                 };
                 inp.set_value("");
+                // The board's own section decides, as in the forum; one not
+                // loaded yet is in no zone, so nothing is uploaded.
+                let section = channels.channels.with_untracked(|cs| {
+                    cs.iter().find(|c| c.id == cid).map(|c| c.section.clone())
+                });
+                let container = match crate::upload::plan_upload(
+                    &file.name(),
+                    &file.type_(),
+                    file.size() as u64,
+                    &media_target_for_section(section.as_deref()),
+                    &load_zones(),
+                    encryption_enabled(),
+                ) {
+                    Ok(container) => container,
+                    Err(refusal) => {
+                        toasts.show(refusal, ToastVariant::Warning);
+                        return;
+                    }
+                };
                 let Some(signer) = auth.get_signer() else {
                     toasts.show("Sign in to upload images", ToastVariant::Warning);
                     return;
                 };
                 let pk = signer.public_key().to_string();
                 let pod_api = cfg.with_value(|c| c.pod_api.clone());
-                let zid = zid.clone();
                 uploading.set(true);
                 wasm_bindgen_futures::spawn_local(async move {
                     let effective_pod = if !pod_api.is_empty() {
@@ -2347,12 +2519,12 @@ fn PostComposer(
                     } else {
                         nostr_bbs_client_core::utils::relay_url::pod_api_base()
                     };
-                    let _ = zid;
                     let res = crate::upload::compress_and_upload(
                         &file,
                         &pk,
                         signer.as_ref(),
                         &effective_pod,
+                        &container,
                     )
                     .await;
                     match res {
@@ -2371,7 +2543,7 @@ fn PostComposer(
                 });
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = (ev, &zid, &cfg);
+            let _ = (ev, &cid, &cfg, channels);
         }
     };
 
@@ -2396,7 +2568,7 @@ fn PostComposer(
             let op = on_pick_file.clone();
             view! {
                 <div class="bbs-composer" id="bbs-reply-composer">
-                    {move || reply_to.get().map(|(id, _)| view! {
+                    {move || reply_to.try_get().flatten().map(|(id, _)| view! {
                         <div class="tui-row-between" style="font-size:0.8rem">
                             <span class="tui-muted">"↳ Quoting " {shorten_pubkey(&id)} " · replies to the topic"</span>
                             <button
@@ -2409,7 +2581,7 @@ fn PostComposer(
                     <textarea
                         class="bbs-textarea"
                         placeholder=placeholder
-                        prop:value=move || text.get()
+                        prop:value=move || text.try_get().unwrap_or_default()
                         on:input=move |ev| text.set(event_target_value(&ev))
                         on:keydown=move |ev| {
                             if (ev.ctrl_key() || ev.meta_key()) && ev.key() == "Enter" {
@@ -2423,19 +2595,19 @@ fn PostComposer(
                             <button
                                 type="button"
                                 class="bbs-btn bbs-btn-sm"
-                                disabled=move || uploading.get()
+                                disabled=move || uploading.try_get().unwrap_or(false)
                                 on:click=move |_| {
                                     if let Some(el) = file_ref.get_untracked() {
                                         el.click();
                                     }
                                 }
                             >
-                                {move || if uploading.get() { "… Uploading" } else { "▞ Image" }}
+                                {move || if uploading.try_get().unwrap_or(false) { "… Uploading" } else { "▞ Image" }}
                             </button>
                             <input
                                 node_ref=file_ref
                                 type="file"
-                                accept="image/*"
+                                accept=ACCEPT_IMAGES_ONLY
                                 class="bbs-file-input"
                                 on:change=op
                             />
@@ -2444,10 +2616,13 @@ fn PostComposer(
                         <button
                             type="button"
                             class="bbs-btn bbs-btn-primary"
-                            disabled=move || sending.get() || text.get().trim().is_empty()
+                            disabled=move || {
+                                sending.try_get().unwrap_or(true)
+                                    || text.try_with(|t| t.trim().is_empty()).unwrap_or(true)
+                            }
                             on:click=move |_| sc()
                         >
-                            {move || if sending.get() { "Sending…" } else { "Send ▶" }}
+                            {move || if sending.try_get().unwrap_or(false) { "Sending…" } else { "Send ▶" }}
                         </button>
                     </div>
                 </div>
@@ -2458,6 +2633,130 @@ fn PostComposer(
 
 #[cfg(test)]
 mod tests {
+    use super::{board_card, board_card_memo, BoardWait};
+    use leptos::prelude::*;
+    use nostr_bbs_client_core::relay::sign_in::SignIn;
+    use nostr_bbs_client_core::utils::host::virtual_time as clock;
+
+    /// A members-only board the relay never answers for, `session` being
+    /// (signed in, with an extension).
+    fn unanswered_board(
+        session: (bool, bool),
+    ) -> (
+        Owner,
+        Memo<super::BoardCard>,
+        RwSignal<u32>,
+        RwSignal<SignIn>,
+    ) {
+        clock::install();
+        let owner = Owner::new();
+        let (card, attempt, sign_in) = owner.with(|| {
+            let (attempt, sign_in) = (RwSignal::new(0), RwSignal::new(SignIn::AwaitingSigner));
+            let card = board_card_memo(|| false, || false, move || session, true, attempt, sign_in);
+            (card, attempt, sign_in)
+        });
+        clock::settle();
+        (owner, card, attempt, sign_in)
+    }
+
+    #[test]
+    fn an_unanswered_board_stops_loading_and_try_again_starts_over() {
+        let (_owner, card, attempt, _) = unanswered_board((true, true));
+        clock::advance(14_999);
+        assert_eq!(card.get_untracked().title, "Loading topics…");
+        clock::advance(1);
+        let late = card.get_untracked();
+        assert_eq!((late.title, late.retry), ("Topics unavailable", true));
+        assert!(late.body.contains("signing extension"), "{}", late.body);
+        attempt.set(1);
+        assert_eq!(card.get_untracked().title, "Loading topics…");
+        clock::advance(15_000);
+        assert!(card.get_untracked().retry);
+    }
+
+    #[test]
+    fn a_sign_in_just_before_the_limit_is_not_a_connection_fault() {
+        let (_owner, card, _, sign_in) = unanswered_board((true, true));
+        clock::advance(14_000);
+        sign_in.set(SignIn::Accepted);
+        clock::advance(14_000);
+        assert_eq!(card.get_untracked().title, "Loading topics…");
+        clock::advance(1_000);
+        assert!(card.get_untracked().body.contains("Check your connection"));
+    }
+
+    #[test]
+    fn a_visitor_is_told_to_sign_in_not_to_check_the_connection() {
+        let (_owner, card, _, sign_in) = unanswered_board((false, false));
+        sign_in.set(SignIn::NoSigner);
+        clock::advance(15_000);
+        assert_eq!(card.get_untracked().title, "Members only");
+    }
+
+    #[test]
+    fn a_board_the_relay_never_answers_for_stops_waiting_and_says_why() {
+        let wait = BoardWait {
+            gated: true,
+            signed_in: true,
+            ..Default::default()
+        };
+        let why = Some("Waiting for your signing extension to answer.");
+        let before = board_card(wait, why);
+        assert_eq!((before.title, before.retry), ("Loading topics…", false));
+
+        let late = BoardWait {
+            deadline_passed: true,
+            ..wait
+        };
+        let card = board_card(late, why);
+        assert_eq!(card.title, "Topics unavailable");
+        assert_eq!(Some(card.body), why);
+        assert!(card.retry);
+        // Sign-in is not what a public board waits for.
+        let public = board_card(
+            BoardWait {
+                gated: false,
+                ..late
+            },
+            why,
+        );
+        assert!(public.body.contains("Check your connection") && public.retry);
+        assert!(board_card(late, None)
+            .body
+            .contains("Check your connection"));
+    }
+
+    #[test]
+    fn a_late_answer_beats_the_deadline() {
+        let late = BoardWait {
+            deadline_passed: true,
+            signed_in: true,
+            ..Default::default()
+        };
+        let held = board_card(BoardWait { held: true, ..late }, None);
+        assert_eq!((held.title, held.retry), ("Loading topics…", false));
+        let empty = board_card(
+            BoardWait {
+                settled: true,
+                ..late
+            },
+            None,
+        );
+        assert_eq!((empty.title, empty.retry), ("Board is empty", false));
+    }
+
+    #[test]
+    fn no_bbs_text_shows_or_stores_an_attachment_key() {
+        use nostr_bbs_client_core::utils::sealed_attachment::test_links;
+        for link in test_links("a.epub") {
+            assert_eq!(super::snippet(&link, 160), "[a.epub]");
+            assert_eq!(super::draft_text(&link), "[a.epub]");
+        }
+        for link in test_links("a.png") {
+            assert!(super::extract_image_urls(&super::name_sealed_links(&link)).is_empty());
+        }
+    }
+
     /// The sheet's text with comments removed, for rule checks.
     fn css() -> String {
         let raw = include_str!("../../assets/bbs.css");

@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 keywords = ["nostr", "bbs", "ascii", "tui", "leptos", "wasm"]
 categories = ["web-programming", "wasm"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 # Pure logic (config/theme/router/prefs/pod/pwa/ascii) lives in the lib so it is
 # unit-testable on the native target; `main.rs` mounts the Leptos app for wasm.
@@ -28,6 +28,7 @@ nostr-bbs-client-core = { workspace = true }
 nostr-bbs-config = { workspace = true }
 # Kit core: event types, governance, kanban, calendar, sealed originals, signer.
 nostr-bbs-core = { workspace = true, features = ["did"] }
+nostr-bbs-sealed-original = { workspace = true }
 # Poker engine types & rules (shared with poker-citizen and forum-client).
 nostr-bbs-poker = { workspace = true }
 # Solid pod / WebID / did:nostr URL formatting.
@@ -125,8 +126,11 @@ console_error_panic_hook = "0.1"
 hex = { workspace = true }
 zeroize = { workspace = true }
 gloo = { workspace = true }
-base64 = { workspace = true }
-sha2 = { workspace = true }
 send_wrapper = "0.6"
 url = { workspace = true }
 async-trait = { workspace = true }
+
+# The upload URLs the BBS builds are put to the pod worker's own rules.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+nostr-bbs-pod-worker = { path = "../nostr-bbs-pod-worker", version = "1.0.0-beta.10", features = ["test-exports"] }
+worker = { workspace = true }

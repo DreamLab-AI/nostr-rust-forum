@@ -17,32 +17,86 @@
 //! - `filter` -- NIP-01 filter type, SQL query builder, in-memory matching
 //! - `broadcast` -- Event broadcasting, NIP-16 treatment, wire protocol, rate limiting
 //! - `nip_handlers` -- NIP-01/09/42/45 protocol handlers, event storage, whitelist
+//! - `panel_binding` -- ADR-2024 operator-bound escalation panels (`GOVERNANCE_PANEL_BINDING`)
+//! - `governance_deletion` -- KF-44: a kind-5 may not delete a projected governance envelope
+//! - `case_namespace` -- per-agent case-id prefixes for kind-31402 (`GOVERNANCE_CASE_NAMESPACE`)
 //! - `section_stats` -- `SECTION-STATS`: one section's topics with activity and counts (ADR-2038)
 //! - `topic_page` -- `TOPIC-PAGE`: one numbered page of one topic's posts (ADR-2039)
 //! - `post_rules` -- the SQL tag readers `SECTION-STATS` builds its statements from
 //! - `single_flight` -- one computation per key at a time, for both verbs
 
+pub(crate) mod appeal_gate;
 mod broadcast;
 mod calendar_projection;
+pub(crate) mod case_holding;
+pub(crate) mod case_namespace;
+#[cfg(test)]
+mod d_tag_tests;
+pub(crate) mod decision_binding;
+mod decision_evidence;
+pub(crate) mod decision_gate;
+#[cfg(test)]
+mod decision_level_tests;
+pub(crate) mod envelope_repair;
 mod filter;
+mod governance_deletion;
+#[cfg(test)]
+pub(crate) mod governance_evidence_tests;
+#[cfg(test)]
+pub(crate) mod governance_harness;
+#[cfg(test)]
+mod index_choice_tests;
 mod kanban_gate;
+mod kanban_request;
+mod kanban_zone;
+#[cfg(test)]
+mod moderator_removal_tests;
+#[cfg(test)]
+mod proposal_expiry_tests;
+#[cfg(test)]
+mod removal_is_a_fact_tests;
 pub(crate) use kanban_gate::{KANBAN_MOVE_APPROVALS_CREATE_SQL, KANBAN_MOVE_APPROVALS_INDEX_SQL};
-mod mod_cache;
+pub(crate) mod mod_cache;
+#[cfg(test)]
+mod nip17_adoption_tests;
 mod nip42;
 mod nip_handlers;
+#[cfg(test)]
+mod panel_action_tests;
+mod panel_binding;
+#[cfg(test)]
+mod panel_binding_tests;
 mod post_rules;
+pub(crate) mod projection_schema;
 mod push_fanout;
 mod read_cache;
 pub(crate) mod receipts;
+pub(crate) mod reference_lookup;
 mod section_stats;
 mod session;
 mod single_flight;
 mod storage;
+pub(crate) mod supersession_gate;
+mod topic_groups;
 mod topic_page;
+mod visitors;
+mod writes_closed;
 
 use crate::auth::AdminCache;
+pub(crate) use case_namespace::{
+    case_namespace_mode_var, AGENT_CASE_PREFIX_ALTER_SQL, GOVERNANCE_CASE_NAMESPACE_VAR,
+};
 pub(crate) use mod_cache::ModCache;
+#[cfg(test)]
+pub(crate) use nip_handlers::CASE_UPSERT_SQL;
+pub(crate) use panel_binding::{
+    panel_binding_mode_var, AGENT_PANEL_ADDRESS_ALTER_SQL, GOVERNANCE_PANEL_BINDING_VAR,
+};
 use read_cache::{ActivityLedger, TtlCache, LOOKUP_TTL_SECS, NEGATIVE_LOOKUP_TTL_SECS};
+#[cfg(test)]
+pub(crate) use storage::ADDRESSABLE_INSERT_SQL;
+#[cfg(test)]
+pub(crate) use storage::WHITELIST_LOOKUP_SQL;
 
 #[cfg(feature = "test-exports")]
 #[doc(hidden)]
@@ -63,6 +117,7 @@ pub mod test_exports {
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+pub(crate) use storage::EventRow;
 
 use nostr_bbs_core::event::NostrEvent;
 use worker::*;
@@ -139,14 +194,13 @@ pub struct NostrRelayDO {
     pub(crate) admin_cache: AdminCache,
     /// ADR-2018: 60s-TTL memo of channel → zone (positive results only).
     pub(crate) channel_zone_cache: TtlCache<String>,
-    /// F4: 60s-TTL memo of a referenced event id -> its channel (`None`: the
-    /// target is stored but not channel-scoped). Unknown targets are not
-    /// cached (they may arrive later).
-    pub(crate) ref_target_cache: TtlCache<Vec<String>>,
-    /// F4: short-TTL memo of referenced ids that resolved to nothing stored.
-    pub(crate) ref_unknown_cache: TtlCache<()>,
+    /// F4: memos of the channels referenced event ids belong to.
+    pub(crate) ref_memos: reference_lookup::TargetMemos,
     /// Short-TTL memo of channels with no channel_zones row (finding 4).
     pub(crate) channel_zone_none_cache: TtlCache<()>,
+    /// Short-TTL memo of the zone of each stored kanban board, by coordinate,
+    /// for reading its cards.
+    pub(crate) board_zone_cache: TtlCache<kanban_zone::StoredBoard>,
     /// Memory copy of message-count snapshots per `(value, since)`; the
     /// durable copy is in DO storage (`count_snap:` keys).
     pub(crate) count_cache: TtlCache<read_cache::CountSnapshot>,
@@ -169,11 +223,17 @@ pub struct NostrRelayDO {
     pub(crate) epoch_rows_cache: TtlCache<Vec<(String, String)>>,
     /// ADR-2028: 60s memo of `zone/epoch` → first stored pubkey (positive only).
     pub(crate) zone_epoch_cache: TtlCache<String>,
+    /// ADR-2040: per-zone rotation state for the event-path gates.
+    pub(crate) zone_rotation_cache: TtlCache<crate::zone_rotation::RotationMemo>,
+    /// ADR-2040: zones whose memo load just failed (fail-open marker, short TTL).
+    pub(crate) zone_rotation_failopen: TtlCache<()>,
     /// ADR-2018: per-pubkey throttle for the trust-ledger activity writes.
     pub(crate) activity: ActivityLedger,
     /// ADR-2038: computed `SECTION-STATS` payloads per channel, reused for
     /// `section_stats::MEMO_TTL_SECS`. Read only after admission.
     pub(crate) section_stats_cache: TtlCache<serde_json::Value>,
+    visitors: std::cell::RefCell<visitors::Visitors>,
+    group_write: std::cell::Cell<bool>,
     /// ADR-2038: one computation per channel, a few at once.
     pub(crate) section_stats_flight: section_stats::SingleFlight,
     /// ADR-2038: until when (seconds) to skip migration 0017's roots index
@@ -198,9 +258,12 @@ impl DurableObject for NostrRelayDO {
             mod_cache: ModCache::new(),
             admin_cache: AdminCache::new(),
             channel_zone_cache: TtlCache::new(LOOKUP_TTL_SECS),
-            ref_target_cache: TtlCache::new(LOOKUP_TTL_SECS),
-            ref_unknown_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
+            ref_memos: reference_lookup::TargetMemos::new(
+                LOOKUP_TTL_SECS,
+                NEGATIVE_LOOKUP_TTL_SECS,
+            ),
             channel_zone_none_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
+            board_zone_cache: TtlCache::new(NEGATIVE_LOOKUP_TTL_SECS),
             count_cache: TtlCache::new(read_cache::COUNT_CACHE_TTL_SECS),
             count_inflight: RefCell::new(std::collections::HashSet::new()),
             count_full_running: std::cell::Cell::new(0),
@@ -211,8 +274,12 @@ impl DurableObject for NostrRelayDO {
             epoch_zone_cache: TtlCache::new(LOOKUP_TTL_SECS),
             epoch_rows_cache: TtlCache::new(LOOKUP_TTL_SECS),
             zone_epoch_cache: TtlCache::new(LOOKUP_TTL_SECS),
+            zone_rotation_cache: TtlCache::new(LOOKUP_TTL_SECS),
+            zone_rotation_failopen: TtlCache::new(crate::zone_rotation::MEMO_FAILOPEN_TTL_SECS),
             activity: ActivityLedger::new(),
             section_stats_cache: TtlCache::new(section_stats::MEMO_TTL_SECS),
+            visitors: Default::default(),
+            group_write: Default::default(),
             section_stats_flight: section_stats::SingleFlight::default(),
             section_stats_index_retry: std::cell::Cell::new(0),
             topic_pages: topic_page::TopicPages::default(),
@@ -220,6 +287,15 @@ impl DurableObject for NostrRelayDO {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
+        // The cron's envelope repair. The Worker forwards only
+        // WebSocket upgrades here, so a plain POST to this path can come only
+        // from its own `scheduled` handler.
+        if req.headers().get("Upgrade")?.as_deref() != Some("websocket")
+            && req.method() == Method::Post
+            && req.path() == envelope_repair::REPAIR_PATH
+        {
+            return self.handle_envelope_repair().await;
+        }
         if req.headers().get("Upgrade")?.as_deref() != Some("websocket") {
             return Response::error("Expected WebSocket", 426);
         }
@@ -450,6 +526,34 @@ impl DurableObject for NostrRelayDO {
                 }
                 self.handle_count(session_id, &ip, &ws, &sub_id, filters)
                     .await;
+            }
+            "TOPIC-GROUPS" => {
+                let Some(id) = arr.get(1).and_then(|v| v.as_str()).filter(|s| sub_id_ok(s)) else {
+                    Self::send_notice(&ws, "Invalid request ID");
+                    return Ok(());
+                };
+                self.handle_groups(
+                    session_id,
+                    &ip,
+                    &ws,
+                    id,
+                    arr.get(2).unwrap_or(&serde_json::Value::Null),
+                )
+                .await;
+            }
+            "SECTION-VISITORS" => {
+                let Some(id) = arr.get(1).and_then(|v| v.as_str()).filter(|s| sub_id_ok(s)) else {
+                    Self::send_notice(&ws, "Invalid subscription ID");
+                    return Ok(());
+                };
+                self.handle_visitors(
+                    session_id,
+                    &ip,
+                    &ws,
+                    id,
+                    arr.get(2).unwrap_or(&serde_json::Value::Null),
+                )
+                .await;
             }
             section_stats::VERB => {
                 // ADR-2038: ["SECTION-STATS", <id>, {"channel": <id>}]. A

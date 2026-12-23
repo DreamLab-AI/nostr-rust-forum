@@ -2,7 +2,7 @@
 //!
 //! Motivated by user feedback on the reaction bar: *"Configurable / add your
 //! own emojis"*. The picker previously offered exactly the eight hardcoded
-//! entries in `REACTION_EMOJIS` (`components::reaction_bar`), which is
+//! entries in the reaction bar's quick set (now `emoji::REACTION_QUICK`), which is
 //! fine for a first pass and useless the moment a community develops its own
 //! in-jokes. This store holds whatever emoji the viewer types in, keeps them
 //! across reloads and tabs, and the reaction bar renders them next to the

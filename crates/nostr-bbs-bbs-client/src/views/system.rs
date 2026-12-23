@@ -98,6 +98,7 @@ pub fn LandingView() -> impl IntoView {
 #[component]
 pub fn NotificationsView() -> impl IntoView {
     let notifs = use_notification_store();
+    let reads = nostr_bbs_client_core::stores::read_state::use_read_state();
     let router = use_router();
     let channels = use_channel_store();
 
@@ -114,7 +115,7 @@ pub fn NotificationsView() -> impl IntoView {
                     <button
                         type="button"
                         class="bbs-btn bbs-btn-sm"
-                        on:click=move |_| notifs.mark_all_read()
+                        on:click=move |_| reads.mark_all_read()
                     >
                         "MARK ALL READ"
                     </button>
@@ -339,6 +340,7 @@ pub fn SettingsView() -> impl IntoView {
 
                 {move || match auth.pubkey().get() {
                     Some(pk) => {
+                        let sign_out = nostr_bbs_client_core::zone_crypto::sign_out::use_sign_out();
                         let st = auth.get();
                         let npub = nostr_bbs_core::encode_npub(&pk).unwrap_or_else(|_| pk.clone());
                         let mode = if st.is_nip07 {
@@ -422,7 +424,8 @@ pub fn SettingsView() -> impl IntoView {
                                             // topic subscriptions may delay the page.
                                             // A repeat click while that runs does nothing.
                                             use nostr_bbs_client_core::auth::LogoutOutcome;
-                                            match auth.logout() {
+                                            let home = nostr_bbs_client_core::base::base_href("/");
+                                            sign_out.request(home, move |outcome| match outcome {
                                                 LogoutOutcome::Finishing => toasts.show(
                                                     "Signing out\u{2026}",
                                                     ToastVariant::Info,
@@ -431,7 +434,7 @@ pub fn SettingsView() -> impl IntoView {
                                                     toasts.show("Signed out.", ToastVariant::Info)
                                                 }
                                                 LogoutOutcome::AlreadyFinishing => {}
-                                            }
+                                            });
                                         }
                                     >
                                         "SIGN OUT"
@@ -850,13 +853,16 @@ pub fn RebindView() -> impl IntoView {
                         busy.set(true);
                         wasm_bindgen_futures::spawn_local(async move {
                             match auth.login_with_passkey(None).await {
-                                Ok(()) => {
-                                    if let Some(sk) = auth.get_privkey_bytes() {
-                                        let _ = bake::bake(&sk, &zb).await;
+                                Ok(()) => match bake_for_rebind(auth, &zb).await {
+                                    Ok(()) => {
+                                        toasts.show("Rebind complete!", ToastVariant::Success);
+                                        router.enter_pwa(sl);
                                     }
-                                    toasts.show("Rebind complete!", ToastVariant::Success);
-                                    router.enter_pwa(sl);
-                                }
+                                    Err(e) => {
+                                        toasts.show("Rebind failed.", ToastVariant::Error);
+                                        err_msg.set(Some(e));
+                                    }
+                                },
                                 Err(e) => err_msg.set(Some(e)),
                             }
                             busy.set(false);
@@ -891,15 +897,20 @@ pub fn RebindView() -> impl IntoView {
                         busy.set(true);
                         wasm_bindgen_futures::spawn_local(async move {
                             // The bake below is this app's durable copy; the
-                            // raw key itself stays in memory (ADR-2008).
+                            // raw key itself stays in memory (ADR-2036).
                             match auth.login_with_local_key_scoped(&raw, KeyPersistence::MemoryOnly) {
                                 Ok(()) => {
-                                    if let Some(sk) = auth.get_privkey_bytes() {
-                                        let _ = bake::bake(&sk, &zb).await;
-                                    }
                                     key_input.set(String::new());
-                                    toasts.show("Rebind complete!", ToastVariant::Success);
-                                    router.enter_pwa(sl);
+                                    match bake_for_rebind(auth, &zb).await {
+                                        Ok(()) => {
+                                            toasts.show("Rebind complete!", ToastVariant::Success);
+                                            router.enter_pwa(sl);
+                                        }
+                                        Err(e) => {
+                                            toasts.show("Rebind failed.", ToastVariant::Error);
+                                            err_msg.set(Some(e));
+                                        }
+                                    }
                                 }
                                 Err(e) => err_msg.set(Some(e)),
                             }
@@ -916,8 +927,36 @@ pub fn RebindView() -> impl IntoView {
     }
 }
 
+/// Whether a rebind finished: the sign-in succeeded AND the key was baked
+/// into this installed app. `baked` is `None` when the session holds no raw
+/// key to bake, else the bake's result. Only `Ok` may say "Rebind complete";
+/// anything else is shown as the failure it is, because the next launch of
+/// the installed app would otherwise open signed out.
+fn rebind_outcome(baked: Option<Result<(), String>>) -> Result<(), String> {
+    match baked {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(format!(
+            "Signed in, but the key could not be baked into this app: {e}"
+        )),
+        None => Err(
+            "Signed in, but this session has no key to bake into this app. Try the recovery key instead."
+                .to_string(),
+        ),
+    }
+}
+
+/// Bake the signed-in key for `zone_id` and judge the rebind; see
+/// [`rebind_outcome`].
+async fn bake_for_rebind(auth: AuthStore, zone_id: &str) -> Result<(), String> {
+    let baked = match auth.get_privkey_bytes() {
+        Some(sk) => Some(bake::bake(&sk, zone_id).await.map_err(|e| e.to_string())),
+        None => None,
+    };
+    rebind_outcome(baked)
+}
+
 /// Sign in with a pasted key. The BBS stores a raw key only when the member
-/// ticked "Stay signed in" (ADR-2008); otherwise it stays in memory and a
+/// ticked "Stay signed in" (ADR-2036); otherwise it stays in memory and a
 /// reload signs out. The key moves to durable storage only once the sign-in
 /// succeeded, so a mistyped key never re-saves the previous session's key.
 fn sign_in_with_key(auth: AuthStore, key: &str, stay_signed_in: bool) -> Result<(), String> {
@@ -941,6 +980,7 @@ fn generate_key(auth: AuthStore, label: &str, stay_signed_in: bool) -> Result<St
 /// Interactive Help, Slash Commands, and Keybindings reference (`#/help`).
 #[component]
 pub fn HelpView() -> impl IntoView {
+    let mesh_access = crate::app::use_mesh_access();
     view! {
         <div class="bbs-view">
             <div class="bbs-view-head">
@@ -991,6 +1031,9 @@ pub fn HelpView() -> impl IntoView {
                         <div class="bbs-kv-row"><code>"/games"</code><span>"Door Games hub"</span></div>
                         <div class="bbs-kv-row"><code>"/poker"</code><span>"Practice Hold'em poker table"</span></div>
                         <div class="bbs-kv-row"><code>"/wallet"</code><span>"Sidestr multi-chain wallet"</span></div>
+                        <Show when=move || mesh_access.get().granted()>
+                            <div class="bbs-kv-row"><code>"/stratum"</code><span>"Stratum terminal, voice and telemetry · also under More → System"</span></div>
+                        </Show>
                         <div class="bbs-kv-row"><code>"/pod"</code><span>"Authenticated Solid Pod & Git"</span></div>
                         <div class="bbs-kv-row"><code>"/members"</code><span>"Member directory & badges"</span></div>
                         <div class="bbs-kv-row"><code>"/bookmarks"</code><span>"Saved posts"</span></div>
@@ -1066,6 +1109,18 @@ fn format_ts(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebind_is_complete_only_when_the_bake_succeeded() {
+        assert_eq!(rebind_outcome(Some(Ok(()))), Ok(()));
+        let failed = rebind_outcome(Some(Err("browser crypto unavailable".into())))
+            .expect_err("a failed bake is not a completed rebind");
+        assert!(failed.contains("browser crypto unavailable"), "{failed}");
+        assert!(
+            rebind_outcome(None).is_err(),
+            "no key to bake is not a completed rebind"
+        );
+    }
 
     fn channel(id: &str, section: &str) -> ChannelMeta {
         serde_json::from_value(serde_json::json!({

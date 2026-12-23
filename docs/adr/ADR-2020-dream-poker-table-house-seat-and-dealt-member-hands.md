@@ -99,3 +99,10 @@ Decision 4's description of the house's book is brought up to date (state file, 
 ## Close-out 2026-10-30
 
 No status change; `review_trigger` now leads with the activation event. Sidestr work is parked by the owner, so this record stays staged until that event is recorded.
+
+## Amendment 2026-12-01
+
+[ADR-2041](ADR-2041-group-no-limit-tables-opted-into-per-deployment.md) lifts the heads-up-only rule as
+policy. A deployment may opt into group no-limit hold'em with `[poker.group]`, starting at the practice
+table. The money tables this record describes stay heads-up fixed-limit until ADR-2041 Decision 8's
+settlement, bind and protocol work lands. No decision here changes yet.

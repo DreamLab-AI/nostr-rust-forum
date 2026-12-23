@@ -5,6 +5,7 @@
 //! larger data sets (messages, profiles, outbox queue).
 
 pub mod admin_alerts;
+mod app_data;
 pub mod badges;
 pub mod case_projection;
 pub mod channels;
@@ -12,6 +13,8 @@ pub mod custom_emoji;
 pub mod deletion_sync;
 #[allow(dead_code)]
 pub mod indexed_db;
+pub mod kanban_ask;
+pub mod kanban_cases;
 pub mod mute;
 pub mod notifications;
 pub mod panel_registry;
@@ -19,7 +22,9 @@ pub mod preferences;
 pub mod profile_cache;
 pub mod reactions;
 pub mod read_position;
+pub mod read_state;
 pub mod receipts;
+pub mod recent_emoji;
 pub mod relay_scope;
 pub mod signer_admin;
 pub mod subs_panel;

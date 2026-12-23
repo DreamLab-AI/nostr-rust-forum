@@ -38,99 +38,76 @@ sequenceDiagram
 
 | Worker | Bindings | Responsibilities |
 |--------|----------|-----------------|
-| `nostr-bbs-auth-worker` | D1, KV (SESSIONS, POD_META, ADMIN_KV), R2 | WebAuthn passkey registration and authentication, PRF-based Nostr key derivation, NIP-98 token issuance and verification, first-user-is-admin flow, pod provisioning, governance REST API (agent registry, broker cases/decisions, role management), rate limiting |
-| `nostr-bbs-relay-worker` | D1, Durable Objects | NIP-01 WebSocket relay, event persistence, subscription management, hibernation-safe sessions, NIP-42 AUTH gate, whitelist/cohort enforcement, NIP-29 group access, Agent Control Surface event routing (kinds 31400-31405), agent registry gate, action request projection to broker_cases |
-| `nostr-bbs-pod-worker` | KV (POD_META), R2 | Solid pod CRUD, LDP container management, WAC access control, JSON Patch, conditional requests (ETag/If-Match), per-user quotas, WebID profiles, HTTP 402 micropayments |
-| `nostr-bbs-search-worker` | R2, KV (SEARCH_CONFIG) | Vector indexing in RVF binary format, in-memory cosine k-NN search, NIP-50 search protocol, rate limiting |
+| `nostr-bbs-auth-worker` | D1 (DB, RELAY_DB), KV (SESSIONS, POD_META, KV), R2 (PODS) | WebAuthn passkey registration and authentication, PRF-based Nostr key derivation, NIP-98 token issuance and verification, first-user-is-admin flow, governance REST API (agent registry, broker cases/decisions, role management), rate limiting |
+| `nostr-bbs-relay-worker` | D1, Durable Objects | NIP-01 WebSocket relay, event persistence, subscription management, hibernation-safe sessions, NIP-42 AUTH gate, whitelist/cohort enforcement, gating of NIP-29 admin kinds (no group semantics; NIP-29 is not advertised in NIP-11), Agent Control Surface event routing (kinds 31400-31405), agent registry gate, action request projection to broker_cases |
+| `nostr-bbs-pod-worker` | R2 (PODS), KV (POD_META), D1 (REPLAY_DB, RELAY_DB) | Solid pod CRUD, LDP container management, WAC access control, JSON Patch, conditional requests (ETag/If-Match), per-user quotas, WebID profiles, HTTP 402 micropayments |
+| `nostr-bbs-search-worker` | R2 (VECTORS), KV (SEARCH_CONFIG), D1 (REPLAY_DB), Workers AI (AI) | Admin-only vector indexing in the sharded RVF v2 format (1-bit codes with exact rescoring). `/search`, `/embed`, `/ingest` and `/admin/purge` all require a NIP-98 admin; there is no public search and no open `/embed`. Members search encrypted zones on their own device ([ADR-2047](adr/ADR-2047-sealed-per-zone-search-replaces-server-search-on-encrypted-zones.md)) |
 | `nostr-bbs-preview-worker` | KV (RATE_LIMIT) | URL metadata extraction, Open Graph and oEmbed parsing, SSRF protection (private IP rejection, redirect limits), response caching |
 
-## Pod Storage Tiers
+## Pod Storage
 
-NRF operates two independent pod storage tiers. Users are assigned to one tier
-at provisioning time; the pod browser auto-discovers which tiers are available
-on mount.
+Every member's pod lives on the Cloudflare Workers tier (`nostr-bbs-pod-worker`,
+R2 + KV), provisioned automatically at registration. The browser signs each pod
+request with NIP-98 over the member's own key; the pod worker verifies it.
 
 ```
 Browser (WASM)
     │
-    ├─── NIP-98 signed ──► CF Workers tier (pods.example.com)
-    │                        nostr-bbs-pod-worker
-    │                        Storage: R2 + KV
-    │                        Git: No (returns 501 on /_git/*)
-    │                        Provisioned: automatically at registration
-    │
-    └─── NIP-98 signed ──► Native tier (pods-native.example.com)
-                             solid-pod-rs-server --features git
-                             Storage: host filesystem
-                             Git: Yes (/_git/<pubkey>/ smart HTTP)
-                             /.well-known/apps: Yes (JSS #464)
-                             Provisioned: admin action via auth-worker PSK
-                             Transport: Cloudflare Tunnel (zero-config TLS)
+    └─── NIP-98 signed ──► CF Workers tier (pods.example.com)
+                             nostr-bbs-pod-worker
+                             Storage: R2 + KV
+                             Git: No (returns 501 on /_git/*)
+                             Provisioned: automatically at registration
 ```
 
-### Trust bridge
+### WebID profile card layout
 
-Both tiers verify requests using NIP-98 Schnorr signatures over the user's
-secp256k1 pubkey. The signature is self-contained — it covers the URL, HTTP
-method, and optional body hash — so each tier verifies independently from the
-same pubkey. No token exchange and no cross-tier session sharing is required.
+A pod's WebID profile card has one of two layouts, **recorded per pod** and never inferred from which files exist:
 
-### WebID-based tier routing
+| Recorded layout | Card | WebID | Pods |
+|---|---|---|---|
+| none (`NULL`) = Legacy | `profile/card`, HTML with a JSON-LD island, `text/html` | `<pod>/pods/<pk>/profile/card#me` | every pod that existed before the JSON-LD card, for ever |
+| `jsonld` | `profile/card.jsonld`, plain JSON-LD, `application/ld+json` | `<pod>/pods/<pk>/profile/card.jsonld#me` | pods provisioned since |
 
-Each user's WebID document includes a `pod_base_url` field that encodes which
-tier they are on:
+- The record is the nullable `quota_usage.profile_layout` column in the shared auth D1 database (the pod worker's
+  `REPLAY_DB`, the auth worker's `DB`). No row, or `NULL`, is Legacy. Exactly `jsonld` is JSON-LD. Any other value is
+  an error, and so is a failed read: neither is read as Legacy.
+- **The D1 row is the only decider.** Provisioning reads the row; with no row it lists the pod's R2 prefix only to
+  *propose* a value (something stored: `NULL`, Legacy; nothing stored: `jsonld`), inserts the proposal with
+  `INSERT … ON CONFLICT DO NOTHING`, reads the row back and follows what the row says, whatever it proposed. Two
+  concurrent first provisions therefore agree on one layout, written by whichever insert came first. A JSON-LD pod
+  always has its row before its first object, so "something stored and no row" can only be a pod from before layouts
+  were recorded.
+- A new pod then writes every object create-only and writes the root marker (which `pod_exists` checks) **last**. An
+  interrupted creation is resumed under the same layout and never leaves a card in the other layout. Re-provisioning a
+  pod that exists, or whose key already has a row, leaves it as recorded and adds no `card.jsonld`.
+- Any authorised write or delete on a pod, and `.deprovision`, first settles the key's row by the same rule (objects stored: `NULL`; nothing stored: `jsonld`; never changing an
+  existing row), so a Legacy pod can never be emptied into "no row, nothing stored" and come back as a JSON-LD pod.
+- A pod key has one spelling, lower-case hex. The NIP-98 verifier refuses a token whose pubkey is not lower-case, and
+  the pod worker folds every pod key it takes from a path or body to lower case.
+- On a pod recorded as JSON-LD, creating or changing `profile/card` (PUT, PATCH, POST) is refused with 409: a second
+  card would be a second live WebID document for one pod.
+- The DID document, WebFinger answer, provision responses and `/api/profile` all follow the recorded layout. The
+  BBS client takes a member's WebID from that member's DID document.
+- A Legacy pod's `profile/card.jsonld` is an ordinary document; writing or deleting it never changes the WebID.
+- Known limits: a key that gets a row by another route before it has a pod (admin `/.quota`, bulk-import `quota.sql`, a
+  zone-media write, the owner's own first upload) is Legacy when provisioned; a Legacy pod deprovisioned before this
+  release has no row and looks new. The one-off backfill and the order of the rollout are in
+  [`runbooks/profile-layout-rollout.md`](runbooks/profile-layout-rollout.md).
 
-| Tier | WebID URL | `pod_base_url` value |
-|------|-----------|---------------------|
-| CF Workers | `https://pods.example.com/{pubkey}/profile/card#me` | `https://pods.example.com` |
-| Native | `https://pods-native.example.com/{pubkey}/profile/card#me` | `https://pods-native.example.com` |
+`pages/pod_browser.rs` lists the pod root (LDP container listing, quota, WAC
+ACL editor) and probes `.git/HEAD` once on mount; on the Workers tier that probe
+answers 404 or 501 and the page says version history is unavailable.
 
-Consumers that need to resolve a user's pod storage root (e.g. link-preview
-worker, external Solid clients) dereference the WebID and read `pod_base_url`
-rather than assuming a fixed hostname.
+When `window.__ENV__` names a Stratum node (`STRATUM_ORIGIN`, `STRATUM_NODE`, from `[stratum]` in `forum.toml`),
+the page also shows a private storage card (`components/private_storage.rs`): the member's pod on that node,
+reached directly from the browser with member-signed requests, and an in-app join with an invitation. The logic
+lives in `nostr-bbs-client-core::stratum`; no Worker calls the node.
 
-### Pod browser auto-probe
-
-`pages/pod_browser.rs` mounts two independent `Effect::new` probes on
-component load:
-
-1. **CF probe** — always runs; calls `{CF_POD_URL}/{pubkey}/` and renders the
-   standard pod card (LDP container listing, quota, WAC ACL editor).
-2. **Native probe** — runs only when the `NATIVE_POD_URL` build-time env var
-   is set and the authenticated user's cohort is in `[native_pod].allowlist_cohorts`;
-   calls `{NATIVE_POD_URL}/{pubkey}/` and renders a second pod card with a git
-   badge, `git clone` URL, and `AppManifestPanel` (JSS #464 app index).
-
-Each probe fails independently; a network error or 404 on one does not suppress
-the other. On CF-only deployments where `NATIVE_POD_URL` is unset, the native
-probe is never scheduled.
-
-### Cloudflare Tunnel
-
-The native `solid-pod-rs-server` instance runs on a host you control and is
-exposed via a Cloudflare Tunnel at `pods-native.example.com`. The tunnel
-terminates TLS at the Cloudflare edge and forwards plaintext to the container on
-an internal port — no public inbound port is opened on the host, and no TLS
-certificate management is required on the operator side.
-
-### Admin provisioning
-
-Native pods are provisioned on demand by an administrator. The provisioning
-path is:
-
-```
-Admin UI  →  POST /api/native-pod/provision  →  auth-worker
-                                                  │ X-Pod-Admin-Key (PSK)
-                                                  ↓
-                                         POST /_admin/provision/{pubkey}
-                                              (native server)
-                                                  │
-                                         mkdir + .acl + git init -b main
-```
-
-The pre-shared key (`X-Pod-Admin-Key`) is stored in `ADMIN_KV` and never
-returned to clients. See ADR-093 for the full decision record and PSK
-rotation procedure.
+The self-hosted "native" pod tier of ADR-093 (a solid-pod-rs server behind a
+Cloudflare Tunnel, provisioned through an auth-worker route holding a shared
+admin key) has been removed; see
+[ADR-2045](adr/ADR-2045-stratum-node-replaces-native-pod-tier.md).
 
 ## Data Flow
 
@@ -147,7 +124,7 @@ graph TD
     subgraph "Storage"
         D1A["D1: auth<br/>(webauthn_credentials,<br/>challenges,<br/>agent_registry,<br/>broker_cases,<br/>broker_decisions,<br/>broker_roles)"]
         D1R["D1: relay<br/>(events, whitelist,<br/>agent_registry,<br/>broker_cases,<br/>broker_decisions,<br/>broker_roles)"]
-        KV["KV: sessions,<br/>pod_meta, rate_limit,<br/>search_config,<br/>admin_kv"]
+        KV["KV: sessions,<br/>pod_meta, rate_limit,<br/>search_config"]
         R2P["R2: pods"]
         R2V["R2: vectors"]
         DO["Durable Objects:<br/>relay sessions"]
@@ -179,7 +156,7 @@ graph TD
 |-------|---------|
 | `nostr-bbs-core` | Nostr protocol primitives shared by all workers and the client. Event creation, signing, validation, filter matching, NIP-44 encryption, NIP-98 HTTP auth, bech32 encoding, WASM bridge. **Includes `governance` module**: Agent Control Surface types (kinds 31400-31405), `BrokerCase` aggregate root with `DecisionOrchestrator`, `RegisteredAgent`, tag-extraction helpers. |
 | `nostr-bbs-config` | Operator configuration schema. Zone definitions, deployment topology, branding overlay points. Consumed by `forum-config/` packages. |
-| `nostr-bbs-mesh` | **Scaffold only** (ADR-073 — upstream/historical kit record, not filed in `docs/adr/`; deferred). Defines the `MeshTransport` trait and `PeerSession` state for a future NIP-42-gated relay federation. No concrete transport, peer discovery, or IS-Envelope routing exists in code, and the crate is **not** a dependency of `nostr-bbs-relay-worker`. Standalone is the supported deployment mode. |
+| `nostr-bbs-mesh` | Transport, envelope and delegation types for relay federation (ADR-073, an upstream historical record not filed in `docs/adr/`). `nostr-bbs-relay-worker` depends on it, but its outbound socket (`PeerConnector`) has no implementation, so no live federation runs from the workers. Standalone is the supported deployment mode. |
 | `nostr-bbs-setup-skill` | Provider-abstracted AI configurator. Guides operators through initial deployment setup with LLM backend independence. |
 | `nostr-bbs-rate-limit` | Shared application-layer rate limiting via Cloudflare KV, consumed by all workers. |
 
@@ -310,7 +287,7 @@ and the page freezes on the window and the root list, with the per-topic pump fi
 
 ## Thread pages
 
-Built and on main (`f732599`, with the client-core retirement at `47dd6b2`), not deployed and not yet observed in a browser ([ADR-2039](adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md), including its Departures from the design; requirements and test pointers in [`prd/prd-thread-pages.md`](prd/prd-thread-pages.md)). A thread page (forum `pages/thread.rs`, BBS `views/thread.rs`) shows one numbered page of 25 posts, the topic root being post #1. The relay says which posts are on the page; the shared client-core logic (`topics::pages`, `stores::channels::topic_pages`, `stores::topic_read`) fetches them with one REQ and paints once. The relay side is `relay_do/topic_page.rs`, with the tag readers in `post_rules.rs` and the single flight in `single_flight.rs`, both shared with SECTION-STATS.
+Built on 2026-11-29 and released from kit 1.0.0-beta.21; no live verification is recorded ([ADR-2039](adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md), including its Departures from the design; requirements and test pointers in [`prd/prd-thread-pages.md`](prd/prd-thread-pages.md)). A thread page (forum `pages/thread.rs`, BBS `views/thread.rs`) shows one numbered page of 25 posts, the topic root being post #1 (in a [merged topic](forum-access.md#merge-topics) the relay instead pages all the members' posts in date order). The relay says which posts are on the page; the shared client-core logic (`topics::pages`, `stores::channels::topic_pages`, `stores::topic_read`) fetches them with one REQ and paints once. The relay side is `relay_do/topic_page.rs`, with the tag readers in `post_rules.rs` and the single flight in `single_flight.rs`, both shared with SECTION-STATS.
 
 ```mermaid
 sequenceDiagram
@@ -339,10 +316,10 @@ sequenceDiagram
             R-->>C: TOPIC-PAGE {posts, edits, total, pages, page, focus, first_unread, last}
         end
     end
-    C->>R: REQ page body (ids of posts, edits, quotes; kinds 5, 7, 42, 1111 by e-tag of page ids and sealed originals)
+    C->>R: REQ page body (ids of posts, edits, quotes; kinds 5, 7, 42, 1111 by e-tag of page ids and sealed originals; 5 and 7 of the root)
     R-->>C: EVENT for each (gated per event as any REQ), then EOSE
     Note over C: decrypt, fold edits, reactions and deletions
-    Note over C: paint once when all of it is in, then scroll once to the linked post or the first unread one
+    Note over C: paint once when all of it is in, then scroll once to the linked post or the first unread one (forum, all read: the newest)
     Note over C: mark read up to the newest post on this page
     Note over C: no frame, a stale NOTICE, too-large or 8 s without an answer: newest 25 posts as one page, no pager
 ```
@@ -380,7 +357,7 @@ sequenceDiagram
     Human->>Client: clicks Approve
     Client->>Client: sign kind 31403 ActionResponse
     Client->>Relay: EVENT kind 31403
-    Relay->>Relay: admin-only gate (governance_response_blocked)
+    Relay->>Relay: admit an admin, or a reviewer the case is delegated to
     Relay->>D1: store event + project to broker_decisions,<br/>update broker_cases state
     Relay-->>Agent: subscription push on kind 31403
 ```
@@ -466,8 +443,8 @@ stateDiagram-v2
 |-------|------------|------|
 | Agent (registered) | Publish PanelDefinition, PanelState, ActionRequest, PanelUpdate, PanelRetired | `agent_registry` D1 table (admin-approved) |
 | Agent (unregistered) | None | Rejected at relay ingress |
-| Human (admin) | Publish kind-31403 ActionResponses | `governance_response_blocked` admin-only gate at relay ingress |
-| Human (broker role) | Read cases/roles via the governance REST API | `broker_roles` D1 table (REST surface only — not consulted at relay ingress) |
+| Human (admin) | Publish kind-31403 ActionResponses | admin check at relay ingress |
+| Human (broker role) | Read cases and roles over REST; a `reviewer` may publish a 31403 on a case delegated to them | `broker_roles` and `case_delegations`, consulted at relay ingress |
 | Human (member) | View panels | Standard forum membership |
 | Admin | Register/deregister agents, grant broker roles | `whitelist.is_admin` |
 
@@ -484,7 +461,7 @@ The governance dashboard at `/governance` uses these components:
 
 ### Governance REST API (auth-worker)
 
-Nine NIP-98-gated endpoints for programmatic access to governance data:
+Ten NIP-98-gated endpoints for programmatic access to governance data (the table omits the decisions, receipts and reviewers routes listed in the module header of `governance_api.rs`):
 
 | Method | Path | Gate | Purpose |
 |--------|------|------|---------|
@@ -492,6 +469,7 @@ Nine NIP-98-gated endpoints for programmatic access to governance data:
 | POST | `/api/governance/agents/provision` | admin | Atomic `whitelist` + `agent_registry` provisioning in one D1 `batch()` (ADR-097) |
 | POST | `/api/governance/agents/register` | admin | Register an agent pubkey |
 | POST | `/api/governance/agents/revoke` | admin | Deactivate an agent |
+| POST | `/api/governance/agents/case-prefix` | admin | Assign an agent its unique case-id prefix (`{pubkey, case_prefix}`; ADR-2024 option 2; `409` on overlap with another agent's) |
 | GET | `/api/governance/cases` | any authenticated | List broker cases (optional `?state=` filter) |
 | GET | `/api/governance/cases/:id` | any authenticated | Get a single broker case with details |
 | POST | `/api/governance/roles/grant` | admin | Grant a broker role to a pubkey |
@@ -551,9 +529,13 @@ retired; both forms remain reachable so migration is non-breaking.
 `nostr-bbs-core` exposes `derive_subkey(root: &SecretKey, tag: &str) ->
 Result<SecretKey, KeyError>` = HMAC-SHA-256(`root.secret_bytes_32`, utf8(`tag`))
 mapped through the validating secp256k1 scalar constructor, with a wasm bridge
-(`derive_subkey_js`). It is byte-for-byte identical to agentbox's JS mirror
-derivation, pinned by a known-answer vector (root `0x01`×32 + tag
-`agentbox-mirror-v1` → `2d07f2ce93d0361687fdd81d2690082b5d6c35b93e3ece2d44bcf115ef8f695d`).
+(`derive_subkey_js`). It is pinned by a known-answer vector (root `0x01`×32 + tag
+`agentbox-mirror-v1` → `2d07f2ce93d0361687fdd81d2690082b5d6c35b93e3ece2d44bcf115ef8f695d`;
+the tag is a historical label, kept because the vector is frozen). The shared fixture
+`crates/nostr-bbs-core/tests/vectors/identity-subkey-vectors.v1.json` is checked in CI by the
+Rust suite and by an independent Node implementation
+(`scripts/identity-vector-parity.mjs`). Agentbox is retired and its repository is private,
+so CI no longer pins its copy of the derivation.
 Rotation is by tag suffix. It provides domain separation, **not** compromise
 isolation (subkeys are recoverable from the root) — for revocable delegation use
 NIP-26. This is distinct from `derive_from_prf` (HKDF, WebAuthn-PRF path), which

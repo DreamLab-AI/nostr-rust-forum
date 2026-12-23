@@ -52,6 +52,11 @@ pub struct ZoneAccess {
     /// check-whitelist response). Drives config-driven zone membership so the
     /// tile renderer is no longer coupled to the legacy 3-flag model.
     pub cohorts: RwSignal<Vec<String>>,
+    /// Key whose latest whitelist request succeeded. Cleared while pending.
+    resolved_key: RwSignal<Option<String>>,
+    /// Master toggle for the cross-federation Stratum interface (defaults to
+    /// `true`; admins can toggle `stratum_federation_enabled` in Settings).
+    pub stratum_federation_enabled: RwSignal<bool>,
     /// Bumped to force a re-fetch of the whitelist. Signup grants the user's
     /// cohorts server-side AFTER the client's initial fetch (username-claim
     /// creates the whitelist row), so a brand-new joiner would otherwise be
@@ -168,6 +173,66 @@ impl ZoneAccess {
             _ => false,
         }
     }
+
+    /// Reactively checks whether `pubkey` is delegated access to the
+    /// cross-federation Stratum terminal, voice and graphical telemetry
+    /// interface (D28 / ADR-2046).
+    ///
+    /// Enabled by default for pubkeys in `STRATUM_DELEGATED_PUBKEYS` (the
+    /// operator's pubkey) and for any member granted the `stratum-mesh` cohort
+    /// via the Admin Users checkbox, unless disabled via the global
+    /// `stratum_federation_enabled` checkbox or explicitly revoked.
+    pub fn can_access_stratum_mesh(&self, pubkey: Option<&str>) -> bool {
+        let master = self.stratum_federation_enabled.get();
+        let cohorts = self.cohorts.get();
+        let Some(pk) = pubkey else {
+            return false;
+        };
+        if !has_current_lookup(self.loaded.get(), self.resolved_key.get().as_deref(), pk) {
+            return false;
+        }
+        let defaults = crate::stratum::mesh::configured_default_delegated_pubkeys();
+        crate::stratum::mesh::is_stratum_mesh_delegated(pk, &cohorts, &defaults, master)
+    }
+
+    /// Update the master Stratum federation toggle and mirror it into
+    /// `localStorage` so reloads and the sibling BBS PWA stay consistent.
+    pub fn set_stratum_federation_enabled(&self, enabled: bool) {
+        self.stratum_federation_enabled.set(enabled);
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(storage) = web_sys::window()
+                .and_then(|w| w.local_storage().ok())
+                .flatten()
+            {
+                let _ = storage.set_item(
+                    crate::stratum::mesh::STRATUM_FEDERATION_SETTING_KEY,
+                    if enabled { "true" } else { "false" },
+                );
+            }
+        }
+    }
+}
+
+fn has_current_lookup(loaded: bool, resolved: Option<&str>, active: &str) -> bool {
+    loaded && resolved == Some(active)
+}
+
+fn initial_stratum_federation_enabled() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(storage) = web_sys::window()
+            .and_then(|w| w.local_storage().ok())
+            .flatten()
+        {
+            if let Ok(Some(val)) =
+                storage.get_item(crate::stratum::mesh::STRATUM_FEDERATION_SETTING_KEY)
+            {
+                return val.trim() != "false";
+            }
+        }
+    }
+    true
 }
 
 /// Create and provide the zone access store into Leptos context.
@@ -182,6 +247,10 @@ pub fn provide_zone_access() {
     let is_admin_sig = RwSignal::new(false);
     let loaded = RwSignal::new(false);
     let cohorts_sig = RwSignal::new(Vec::<String>::new());
+    let stratum_federation_enabled = RwSignal::new(initial_stratum_federation_enabled());
+    let resolved_key = RwSignal::new(None::<String>);
+    #[cfg(not(feature = "dev-auth"))]
+    let request_id = RwSignal::new(0_u64);
     let refresh_trigger = RwSignal::new(0u32);
 
     let home = Memo::new(move |_| flags.get().0);
@@ -201,6 +270,8 @@ pub fn provide_zone_access() {
         loaded,
         flags,
         cohorts: cohorts_sig,
+        resolved_key,
+        stratum_federation_enabled,
         refresh_trigger,
     };
     provide_context(access);
@@ -212,50 +283,65 @@ pub fn provide_zone_access() {
         refresh_trigger.track();
         let authed = is_authed.get();
         let pk = pubkey.get();
-        if authed {
-            if let Some(pk) = pk {
-                let flags_sig = flags;
-                let admin_sig = is_admin_sig;
-                let loaded_sig = loaded;
-                let cohorts_set = cohorts_sig;
-                loaded_sig.set(false);
+        resolved_key.set(None);
+        #[cfg(not(feature = "dev-auth"))]
+        let request = {
+            let next = request_id.get_untracked().wrapping_add(1);
+            request_id.set(next);
+            next
+        };
+        if let (true, Some(pk)) = (authed, pk) {
+            let flags_sig = flags;
+            let admin_sig = is_admin_sig;
+            let loaded_sig = loaded;
+            let cohorts_set = cohorts_sig;
+            loaded_sig.set(false);
 
-                // Dev-auth: bypass the relay API and apply local flags
-                #[cfg(feature = "dev-auth")]
+            // Dev-auth: bypass the relay API and apply local flags
+            #[cfg(feature = "dev-auth")]
+            {
+                crate::auth::dev::dev_apply_zone_access(
+                    admin_sig,
+                    flags_sig,
+                    loaded_sig,
+                    cohorts_set,
+                    &pk,
+                );
+                resolved_key.set(Some(pk));
+            }
+
+            #[cfg(not(feature = "dev-auth"))]
+            leptos::task::spawn_local(async move {
+                let response = fetch_user_access(&pk).await;
+                // An older request may finish after refresh, logout or a key switch.
+                if request_id.try_get_untracked() != Some(request)
+                    || is_authed.try_get_untracked() != Some(true)
+                    || pubkey.try_get_untracked().flatten().as_ref() != Some(&pk)
                 {
-                    crate::auth::dev::dev_apply_zone_access(
-                        admin_sig,
-                        flags_sig,
-                        loaded_sig,
-                        cohorts_set,
-                        &pk,
-                    );
+                    return;
                 }
-
-                #[cfg(not(feature = "dev-auth"))]
-                leptos::task::spawn_local(async move {
-                    match fetch_user_access(&pk).await {
-                        Ok((h, d, m, admin, cohorts)) => {
-                            web_sys::console::log_1(
+                match response {
+                    Ok((h, d, m, admin, cohorts)) => {
+                        web_sys::console::log_1(
                                 &format!(
                                     "[zone_access] flags for {}: home={}, members={}, private={}, admin={}, cohorts={:?}",
                                     crate::utils::Abbrev::Name.apply(&pk), h, d, m, admin, cohorts
                                 )
                                 .into(),
                             );
-                            flags_sig.set((h, d, m));
-                            admin_sig.set(admin);
-                            cohorts_set.set(cohorts);
-                        }
-                        Err(e) => {
-                            web_sys::console::error_1(
-                                &format!("[zone_access] failed to fetch access: {e}").into(),
-                            );
-                        }
+                        flags_sig.set((h, d, m));
+                        admin_sig.set(admin);
+                        cohorts_set.set(cohorts);
+                        resolved_key.set(Some(pk));
                     }
-                    loaded_sig.set(true);
-                });
-            }
+                    Err(e) => {
+                        web_sys::console::error_1(
+                            &format!("[zone_access] failed to fetch access: {e}").into(),
+                        );
+                    }
+                }
+                loaded_sig.set(true);
+            });
         } else {
             flags.set((false, false, false));
             is_admin_sig.set(false);
@@ -458,6 +544,14 @@ pub fn use_zone_access() -> ZoneAccess {
 mod tests {
     use super::*;
     use crate::stores::zones::ZoneVisibility;
+
+    #[test]
+    fn mesh_requires_successful_lookup_for_current_identity() {
+        assert!(has_current_lookup(true, Some("a"), "a"));
+        assert!(!has_current_lookup(false, Some("a"), "a"));
+        assert!(!has_current_lookup(true, Some("a"), "b"));
+        assert!(!has_current_lookup(true, None, "a"));
+    }
 
     fn locked_zone(id: &str, cohort: &str) -> Zone {
         Zone {

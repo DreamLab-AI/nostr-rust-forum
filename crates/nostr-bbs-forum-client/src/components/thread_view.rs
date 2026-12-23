@@ -78,7 +78,7 @@ pub fn ThreadView(
     // Submit a kind-1111 reply
     let on_send_reply = move |_: leptos::ev::MouseEvent| {
         let content = reply_text.get_untracked();
-        if content.trim().is_empty() {
+        if content.trim().is_empty() || sending.get_untracked() {
             return;
         }
 
@@ -120,18 +120,21 @@ pub fn ThreadView(
         let sending_sig = sending;
         wasm_bindgen_futures::spawn_local(async move {
             match auth.sign_event_async(unsigned).await {
-                Ok(signed) => {
-                    relay.publish(&signed);
-                    reply_text_sig.set(String::new());
-                    show_composer_sig.set(false);
-                    toasts.show("Reply sent", ToastVariant::Success);
-                }
+                // The text stays in the box until the relay has it.
+                Ok(signed) => match relay.publish_and_wait(&signed).await {
+                    Ok(()) => {
+                        let _ = reply_text_sig.try_set(String::new());
+                        let _ = show_composer_sig.try_set(false);
+                        toasts.show("Reply sent", ToastVariant::Success);
+                    }
+                    Err(why) => toasts.show(format!("Reply not sent: {why}"), ToastVariant::Error),
+                },
                 Err(e) => {
                     web_sys::console::error_1(&format!("[ThreadView] Sign failed: {}", e).into());
                     toasts.show("Failed to send reply", ToastVariant::Error);
                 }
             }
-            sending_sig.set(false);
+            let _ = sending_sig.try_set(false);
         });
     };
 

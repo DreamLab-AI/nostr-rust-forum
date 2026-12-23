@@ -33,6 +33,26 @@ cargo test -p nostr-bbs-core governance
 cargo check --target wasm32-unknown-unknown -p nostr-bbs-forum-client
 ```
 
+### Building for wasm32 on a Nix host (`secp256k1-sys`)
+
+CI's wasm job runs `cargo check --workspace --exclude nostr-bbs-preview-fetcher --target wasm32-unknown-unknown`.
+`secp256k1-sys` compiles C for that target with the `cc` crate, which calls `clang`. On a Nix host the `clang` on
+`PATH` is usually the cc-wrapper (its store name is `clang-wrapper-<version>`), which adds the host's glibc headers
+and flags and cannot target wasm32; the build then fails inside `secp256k1-sys`. Point `cc` at the unwrapped
+compiler for that one target, and at any `ar`:
+
+```bash
+# The unwrapped clang: nixpkgs `llvmPackages_<N>.clang-unwrapped` (store name `clang-<version>`, no `-wrapper`).
+CLANG_UNWRAPPED="$(nix build --no-link --print-out-paths nixpkgs#llvmPackages_21.clang-unwrapped)/bin/clang"
+CC_wasm32_unknown_unknown="$CLANG_UNWRAPPED" AR_wasm32_unknown_unknown="$(command -v ar)" \
+  cargo check --workspace --exclude nostr-bbs-preview-fetcher --target wasm32-unknown-unknown
+```
+
+The variables apply only to the wasm32 target, so native builds keep the wrapper. Any LLVM `clang` with the
+WebAssembly backend works the same way; a non-Nix `clang` usually needs nothing set. This checks and builds the
+crates; it is not the shipped workers' pipeline, which uses `worker-build` with a pinned Rust (see
+`docs/runbooks/applying-pending-relay-schema-changes.md`, section 5).
+
 ### A stale `target/` can fake a total build failure
 
 If `cargo test --workspace --exclude nostr-bbs-forum-client` suddenly fails on a

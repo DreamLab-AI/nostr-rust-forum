@@ -1,0 +1,558 @@
+{
+  "request": {
+    "content": "{\"fields\":{\"proposal_urn\":\"urn:agentbox:thing:golden:proposal-0123456789ab\",\"propose_iri\":\"urn:ngm:class:golden-example\",\"score\":0.92,\"term\":\"Golden example\"},\"reasoning\":\"Three independent notes define the term identically.\",\"context_url\":\"urn:ngm:class:golden-example\",\"risk_tier\":\"high\",\"confidence\":0.75,\"task_properties\":{\"verifiability\":\"partial\",\"reversibility\":\"compensable\",\"stakes\":\"significant\"},\"probe\":null}",
+    "created_at": 1790078402,
+    "id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+    "kind": 31402,
+    "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "sig": "54a43d9fbc195f538d086c11870e223f7aa833c94a5ee9ae18736d5bbbb4bbcf87a94fa05d84b9573573fb32cfb77b32b12e41d2c41cbc00bf2d1a032ae5d129",
+    "tags": [
+      [
+        "d",
+        "urn:agentbox:thing:golden:proposal-0123456789ab"
+      ],
+      [
+        "a",
+        "31400:4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa:ontology-governance"
+      ],
+      [
+        "priority",
+        "high"
+      ],
+      [
+        "category",
+        "knowledge_enrichment"
+      ],
+      [
+        "subject-kind",
+        "opaque"
+      ],
+      [
+        "subject-id",
+        "urn:ngm:class:golden-example"
+      ],
+      [
+        "title",
+        "Promote Golden example"
+      ],
+      [
+        "risk-tier",
+        "high"
+      ],
+      [
+        "context_url",
+        "urn:ngm:class:golden-example"
+      ],
+      [
+        "tp-verifiability",
+        "partial"
+      ],
+      [
+        "tp-reversibility",
+        "compensable"
+      ],
+      [
+        "tp-stakes",
+        "significant"
+      ]
+    ]
+  },
+  "rule": "A first-order 31403 (no e tag marked supersedes) that cites the request its case holds is admitted only if the case is open to a decision (open, under_review or reopened), its content is a recognised outcome with the detail that outcome needs, a system: decider does not decide a high or critical case, and its signer is not the case's requester; a repeat of the decision the relay already projected is admitted whatever the state. The relay checks this, and every check its projection makes, before storing the event, and projects the decision before storing it in the same step that finds the case open, so of two first-order decisions on one open case, sequential or concurrent, exactly one is stored and broadcast. Anything else is answered OK false with the reason given here and is not stored, so it never replaces the signer's earlier 31403 on the case (the decision in force). The loser of two concurrent decisions gets blocked: case_already_decided. A decided case's outcome changes only through a supersession, or a fresh decision once an appeal has reopened the case. OK true means the decision is stored and projected.",
+  "vectors": [
+    {
+      "admitted": true,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": "high",
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "c2c3899d27cc5a52703b0847ba789ffae3b1179e678d7ddc731dcefc94e397ed",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "16822caf79a4ce83a441b4ef309420077d6c6faeda83d33dc17f960feacf993b365fd561fd63eee5286d6d66d171377c15c653e485c9eb3a5d7ac79091b8374c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "decision-on-an-open-case",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "under_review",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "c2c3899d27cc5a52703b0847ba789ffae3b1179e678d7ddc731dcefc94e397ed",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "16822caf79a4ce83a441b4ef309420077d6c6faeda83d33dc17f960feacf993b365fd561fd63eee5286d6d66d171377c15c653e485c9eb3a5d7ac79091b8374c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "decision-on-a-case-under-review",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "reopened",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "c2c3899d27cc5a52703b0847ba789ffae3b1179e678d7ddc731dcefc94e397ed",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "16822caf79a4ce83a441b4ef309420077d6c6faeda83d33dc17f960feacf993b365fd561fd63eee5286d6d66d171377c15c653e485c9eb3a5d7ac79091b8374c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "decision-on-a-reopened-case",
+      "refusal": null
+    },
+    {
+      "admitted": true,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": true,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "decided",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "c2c3899d27cc5a52703b0847ba789ffae3b1179e678d7ddc731dcefc94e397ed",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "16822caf79a4ce83a441b4ef309420077d6c6faeda83d33dc17f960feacf993b365fd561fd63eee5286d6d66d171377c15c653e485c9eb3a5d7ac79091b8374c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "repeat-of-the-projected-decision",
+      "refusal": null
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "decided",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078520,
+        "id": "c448fda5a80338c8413a1eb0973dbb7aa1a96cf400328167c8e86ae59a84f4e5",
+        "kind": 31403,
+        "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+        "sig": "4999ae7574c7a9fb4a97283ccc7a8017585053966aa64d55ba798df67de3b07f21a33ba2b758b88110bf2161b19e99ade95fb581cb04099dcc2f2572bafa6d5c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "second-decision-on-a-decided-case",
+      "refusal": "blocked: case_already_decided"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "delegated",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078520,
+        "id": "c448fda5a80338c8413a1eb0973dbb7aa1a96cf400328167c8e86ae59a84f4e5",
+        "kind": 31403,
+        "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+        "sig": "4999ae7574c7a9fb4a97283ccc7a8017585053966aa64d55ba798df67de3b07f21a33ba2b758b88110bf2161b19e99ade95fb581cb04099dcc2f2572bafa6d5c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "decision-on-a-delegated-case",
+      "refusal": "blocked: case_already_decided"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "superseded",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078520,
+        "id": "c448fda5a80338c8413a1eb0973dbb7aa1a96cf400328167c8e86ae59a84f4e5",
+        "kind": 31403,
+        "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+        "sig": "4999ae7574c7a9fb4a97283ccc7a8017585053966aa64d55ba798df67de3b07f21a33ba2b758b88110bf2161b19e99ade95fb581cb04099dcc2f2572bafa6d5c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "decision-on-a-superseded-case",
+      "refusal": "blocked: case_already_decided"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "closed",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"reject\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078520,
+        "id": "c448fda5a80338c8413a1eb0973dbb7aa1a96cf400328167c8e86ae59a84f4e5",
+        "kind": 31403,
+        "pubkey": "9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b",
+        "sig": "4999ae7574c7a9fb4a97283ccc7a8017585053966aa64d55ba798df67de3b07f21a33ba2b758b88110bf2161b19e99ade95fb581cb04099dcc2f2572bafa6d5c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "decision-on-a-closed-case",
+      "refusal": "blocked: case_already_decided"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "approved",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078460,
+        "id": "c2c3899d27cc5a52703b0847ba789ffae3b1179e678d7ddc731dcefc94e397ed",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "16822caf79a4ce83a441b4ef309420077d6c6faeda83d33dc17f960feacf993b365fd561fd63eee5286d6d66d171377c15c653e485c9eb3a5d7ac79091b8374c",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "decision-on-a-case-in-an-unknown-state",
+      "refusal": "blocked: case_state_unknown"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"bless\"}",
+        "created_at": 1790078580,
+        "id": "46a27e78df9507953e6d372ee9b3449c34a25e950710f07d941f2956674542a3",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "0c4fb647e1ec2bf95dee8fa641fc2573ab33b0a3858a075f903aa344438c509bcf03a45c6065787959ba1cc7e8f4623703b41524d4b526a093fcb923d3c3eaf7",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "unrecognised-outcome",
+      "refusal": "blocked: decision_outcome_malformed"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": "high",
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"decided_by\":\"system:whelk-gate\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078640,
+        "id": "88fd4441f4f27e62c784636f3393677dc51ce06bf835de6220d977105218ff44",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "9a54d2261c6f29642430cb3874cab580dca987e8bf7e1a349a968c2dd670209990cf36c82703afedd3d285f4f090074e74f7cb938de2a1de77e47f66f5c3b35d",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "machine-decider-on-a-high-case",
+      "refusal": "blocked: decision_human_required"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078700,
+        "id": "0df1b0427d8cef2e00679104b4f6b793c5b9cc13e776956c1af7e0ba1d98f853",
+        "kind": 31403,
+        "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "sig": "9236bdedfc02fbe31af36de3e7ff477b804fb164717f3a50d459ce8d21f6b584004429adbb5c67135bde20559ab2b9b195ab4b09bf2b074fbebf986e2af5c76b",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "requester-decides-their-own-case",
+      "refusal": "blocked: self_review"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"amend\",\"diff\":\"\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078760,
+        "id": "a875bb9e011089ecac95d14f04d352251f5a95fde75b130708eef6257a72f446",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "0ae3e291de813124bc83e96d2857ca7bdfb4cf994386eac53ce198e41b05cfba50f0e09db577c631ec549988ee1a22822c261e5e2075046d2931212378eba1f3",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "amend-without-a-diff",
+      "refusal": "blocked: decision_outcome_incomplete"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "manual_submission",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": null,
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open",
+        "to_share_state": null
+      },
+      "decision": {
+        "content": "{\"action\":\"delegate\",\"delegate_to\":\"\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078820,
+        "id": "3c20f5cdbb4399d423a27d6c9c410699894c076c8ea67d78447717d5be192c46",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "23fb8752813660814afaa5c9f05f4a0c348dd28ffa787061744fb2de300c6004ba95332de8256b2cbbad4d791232c58d0d2281e7e0359ddeb4141503d8302110",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "delegate-without-a-delegatee",
+      "refusal": "blocked: decision_outcome_incomplete"
+    },
+    {
+      "admitted": false,
+      "case": {
+        "category": "contributor_mesh_share",
+        "created_by": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+        "decided_by_this": false,
+        "effective_tier": null,
+        "from_share_state": "mesh",
+        "request_id": "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4",
+        "state": "open",
+        "to_share_state": "team"
+      },
+      "decision": {
+        "content": "{\"action\":\"approve\",\"reasoning\":\"The definition matches the cited sources and the diff is limited to the stated page.\"}",
+        "created_at": 1790078880,
+        "id": "9755a9956753cef754159daa02c3663feb485ac26bd545ffa93a8ed18c0a0754",
+        "kind": 31403,
+        "pubkey": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+        "sig": "5031b57f7f63f74e7ba32ccaf2877a22f61ec04d901ec91dc2c6843f8bd8e0f258ffec62fb8cbe289dd71567af3510598129d7ec42475a57cd971faf4734dab0",
+        "tags": [
+          [
+            "d",
+            "urn:agentbox:thing:golden:proposal-0123456789ab"
+          ],
+          [
+            "e",
+            "ef6ec8ae957aab07c2b6af4ccd69bdae182d0bac32a0ae072d55399d7db0d2f4"
+          ]
+        ]
+      },
+      "name": "share-move-that-is-not-forward",
+      "refusal": "blocked: decision_share_transition_rejected"
+    }
+  ]
+}

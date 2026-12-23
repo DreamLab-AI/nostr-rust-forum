@@ -1,6 +1,6 @@
 # ADR-093 — Native pod mesh: hybrid CF Workers + agentbox two-tier architecture
 
-- **Status:** Accepted
+- **Status:** Accepted; native tier superseded by [ADR-2045](../../adr/ADR-2045-stratum-node-replaces-native-pod-tier.md) (2026-12-09, proposed); the Cloudflare R2 pod tier is retained.
 - **Date:** 2026-05-17
 - **Owners:** Cross-stack — `nostr-bbs-pod-worker` (CF tier), `nostr-bbs-forum-client`
   (pod browser), `nostr-bbs-auth-worker` (admin provisioning). Authored by
@@ -9,6 +9,12 @@
   ADR resolves); ADR-087 (CF-Workers-portable cores — same wasm32/Tokio gap);
   ADR-032 (embed solid-pod-rs library); JSS #464 (apps as first-class pod
   repositories, `/.well-known/apps`); JSS #471 (solid-pod-rs git-auto-init).
+
+**Amendment (2026-12-09).** The native tier described here, a bare solid-pod-rs server behind a Cloudflare
+Tunnel provisioned through `POST /api/native-pod/provision` with a shared `X-Pod-Admin-Key`, is withdrawn. The
+`[native_pod]` config, the provision route and its secrets are removed from the kit. Private member storage is
+now a Stratum node that the forum client reaches directly with member-signed NIP-98 requests, and members are
+admitted by Stratum invitations; see ADR-2045. The CF Workers pod tier of this ADR is unchanged.
 
 ---
 

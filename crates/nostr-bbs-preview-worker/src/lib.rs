@@ -16,6 +16,7 @@
 //!   GET /stats            -- cache statistics (CF Cache API)
 //!   OPTIONS               -- CORS preflight
 
+mod federated;
 mod oembed;
 mod parse;
 mod ssrf;
@@ -53,14 +54,26 @@ struct OgPreviewResponse {
 }
 
 #[derive(Serialize)]
-struct TwitterEmbedResponse {
-    r#type: &'static str,
-    url: String,
-    html: String,
-    author_name: String,
-    author_url: String,
-    provider_name: String,
+struct TwitterEmbedResponse<'a> {
+    #[serde(flatten)]
+    embed: &'a TwitterCachePayload,
+    title: &'a str,
+    #[serde(rename = "siteName")]
+    site_name: &'a str,
+    description: Option<String>,
     cached: bool,
+}
+
+impl TwitterCachePayload {
+    fn card(&self, cached: bool) -> TwitterEmbedResponse<'_> {
+        TwitterEmbedResponse {
+            embed: self,
+            title: &self.author_name,
+            site_name: &self.provider_name,
+            description: oembed::post_text(&self.html),
+            cached,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -271,21 +284,35 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
     }
 
     // SSRF check: say which rule refused (allow-list or internal address).
-    if let Some(refusal) = ssrf::refusal(&target_url) {
-        return json_response(
-            &ErrorResponse {
-                error: refusal.message().to_string(),
-            },
-            400,
-            env,
-        );
-    }
+    let via_peer = match ssrf::refusal(&target_url) {
+        Some(ssrf::Refusal::NotOnAllowList) if env.var("PREVIEW_FETCHER_PUBKEY").is_ok() => true,
+        Some(refusal) => {
+            return json_response(
+                &ErrorResponse {
+                    error: refusal.message().into(),
+                },
+                400,
+                env,
+            )
+        }
+        None => false,
+    };
 
     let is_twitter = oembed::is_twitter_url(&target_url);
 
     // Check CF Cache API
     if let Some(mut cached) = get_from_cache(&target_url).await {
         if let Ok(text) = cached.text().await {
+            if is_twitter {
+                if let Ok(embed) = serde_json::from_str::<TwitterCachePayload>(&text) {
+                    return json_response_extra(
+                        &embed.card(true),
+                        200,
+                        env,
+                        Some(("X-Cache", "HIT")),
+                    );
+                }
+            }
             if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&text) {
                 data["cached"] = serde_json::Value::Bool(true);
                 return json_response_extra(&data, 200, env, Some(("X-Cache", "HIT")));
@@ -293,22 +320,13 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
         }
     }
 
-    if is_twitter {
+    if is_twitter && !via_peer {
         match oembed::fetch_twitter_embed(&target_url).await {
             Ok(data) => {
                 let cache_payload = CachePayload::Twitter(data.clone());
                 put_to_cache(&target_url, &cache_payload, CACHE_TTL_TWITTER, env).await;
 
-                let response = TwitterEmbedResponse {
-                    r#type: "twitter",
-                    url: data.url,
-                    html: data.html,
-                    author_name: data.author_name,
-                    author_url: data.author_url,
-                    provider_name: data.provider_name,
-                    cached: false,
-                };
-                json_response_extra(&response, 200, env, Some(("X-Cache", "MISS")))
+                json_response_extra(&data.card(false), 200, env, Some(("X-Cache", "MISS")))
             }
             Err(e) => json_response(
                 &ErrorResponse {
@@ -319,7 +337,16 @@ async fn handle_preview(req: &Request, env: &Env) -> Result<Response> {
             ),
         }
     } else {
-        match parse::fetch_open_graph_data(&target_url).await {
+        // A YouTube video's page sits behind a consent / bot check the SSRF
+        // guard refuses; its oEmbed answer gives the same card.
+        let og = if via_peer {
+            federated::fetch(env, &target_url).await
+        } else if oembed::is_youtube_video_url(&target_url) {
+            oembed::fetch_youtube_card(&target_url).await
+        } else {
+            parse::fetch_open_graph_data(&target_url).await
+        };
+        match og {
             Ok(data) => {
                 let cache_payload = CachePayload::Og(data.clone());
                 put_to_cache(&target_url, &cache_payload, CACHE_TTL_OG, env).await;
@@ -690,6 +717,24 @@ async fn scheduled(_event: ScheduledEvent, _env: Env, _ctx: ScheduleContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_cached_tweets_and_fresh_tweets_have_the_same_card_fields() {
+        let embed: TwitterCachePayload = serde_json::from_value(serde_json::json!({
+            "type":"twitter", "html":"<blockquote><p>A post</p></blockquote>",
+            "author_name":"Alice", "provider_name":"X", "url":"https://x.com/alice/status/1",
+            "author_url":"https://x.com/alice"
+        }))
+        .unwrap();
+        for cached in [false, true] {
+            let card = serde_json::to_value(embed.card(cached)).unwrap();
+            assert_eq!(card["title"], "Alice");
+            assert_eq!(card["description"], "A post");
+            assert_eq!(card["siteName"], "X");
+            assert_eq!(card["cached"], cached);
+            assert_eq!(card["html"], embed.html);
+        }
+    }
 
     #[test]
     fn upstream_errors_are_named_before_decoding() {

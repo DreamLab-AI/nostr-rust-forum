@@ -7,25 +7,15 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-Kit tags `v1.0.0-beta.21-rc.1` (da08b53, #89) and `v1.0.0-beta.21-rc.2` (3c48e26, #90 to #94). Only the relay worker and
-the forum client changed; the four published library crates are unchanged since 1.0.0-beta.20. None of this has been
-exercised in a browser or against a live relay at the time of writing: the PR threads record that the live test follows
-the repin. Operator procedure for the upgrade: [`docs/runbooks/relay-deletion-and-tombstones.md`](docs/runbooks/relay-deletion-and-tombstones.md).
-Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-and-deleter-scoped-sync.md),
-[ADR-2034](docs/adr/ADR-2034-absence-is-reported-only-after-an-authenticated-answer.md), and the 2026-11-22 section of
-[ADR-2016](docs/adr/ADR-2016-end-to-end-encrypted-zones.md).
-
-> Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
-> encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
-
-### Thread pages: a topic opens on numbered pages of 25 posts (on main, 2026-11-29)
+### Thread pages: a topic opens on numbered pages of 25 posts (record published; built 2026-11-29)
 
 Decided and recorded in [ADR-2039](docs/adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md) (with its
 Departures from the design); requirements and test pointers in [`docs/prd/prd-thread-pages.md`](docs/prd/prd-thread-pages.md);
 merged PRs, commits and test counts in [`docs/gap-close-evidence/adr-2039/README.md`](docs/gap-close-evidence/adr-2039/README.md).
-Merged as #144, #145, #146, #148, #150 and #151, with #147 (below) as a dependency. Not deployed. The unit tests pass as
-the PR bodies report; nothing has been run in a real browser, on a phone or against a deployed relay, and the reactive
-open, settle and scroll wiring of both views has no automated test. Deploy the relay before the clients.
+Merged as #144, #145, #146, #148, #150 and #151, with #147 as a dependency, and #153; the code has been in the kit since
+1.0.0-beta.21. The entries below describe it as built on 2026-11-29. The unit tests passed as the PR bodies report (not
+re-run since); no live verification is recorded. Later changes (merged topics, synchronised read progress, forum fixes) are
+listed in ADR-2039, "Changes since the build". Deploy the relay before the clients.
 
 - **Relay: `TOPIC-PAGE` verb (#146).** One request, `["TOPIC-PAGE", <id>, {"channel", "root", and one of "page",
   "at":"last", "focus", "after"}]`, is answered once with one page of a topic: up to 25 post ids in order, the topic's
@@ -64,9 +54,1226 @@ open, settle and scroll wiring of both views has no automated test. Deploy the r
   `history_settled`, `landing_target`), `thread_events`, `thread_replies`, `ChannelStore::register_topic` and the old-way
   `route_to_list` branch, and moved `post_anchor_id` into `topics::pages`; no behaviour change (client-core is not
   published). `THREAD_WINDOW` and its `window.__ENV__` setting are still in `stores/channels.rs`.
-- **Known limit.** A whitelisted writer can make one topic `too-large`, and so unopenable through `TOPIC-PAGE` (readers
-  fall back to the newest 25 posts), by posting very many large referencing posts. A chunked walk would remove the lever;
-  it is not built.
+- **Known limit.** A topic past the walk bounds is `too-large` to number, and readers get the newest 25 posts. A chunked
+  walk is not built.
+
+- **The admin message count leaves out expired posts before its row limit**, `nostr-bbs-relay-worker`. No schema change.
+  - On a relay with more than 10,000 expiring posts, those already expired could take the place of ones that count, and
+    the figure came out too low. Below that the count is as before.
+  - When more than 10,000 unexpired ones remain, the answer carries NIP-45's optional `approximate` key; the count is
+    then a lower bound, and the same each time.
+  - For operators: until the join order of the single encrypted-post lookup is pinned, do not run `ANALYZE` or
+    `PRAGMA optimize` on an empty or nearly empty relay database. The schema runbook says why.
+- **With a signing extension, the zone-key sync asks for nothing by itself**, `nostr-bbs-client-core` (both clients). No relay
+  or schema change; members whose key the page holds see no change.
+  - A message is opened once for the message list, the key sync and the check at sign-out (`dm::opening`). Before, the sync
+    asked twice for every new message, and once more on every reload while the extension was locked.
+  - A new browser therefore shows encrypted posts closed until the member presses "Check my keys" once. Each closed post says
+    why and has the button. "Open new messages automatically on this device" covers key grants too.
+  - A live poker table opens messages under the same button and switch, which it now shows. Before, it opened every recent
+    message by itself. It says hello to the house once, not every eight seconds, and says when a message is waiting or the
+    house has not answered; the member can ask again. An older offer does not replace a newer one, whatever order the
+    messages are opened in. Of two sent in the same second the later to arrive counts.
+  - When the relay refuses a post because the zone has a newer key, "Check my keys" appears and both clients say what to do.
+    The BBS showed the relay's own words.
+  - A topic, reply, comment, edit, report or calendar event the relay refuses, or does not answer within 20 seconds,
+    is not lost, and the reason is shown, in both clients (`RelayConnection::publish_and_wait`). The forum's composer is
+    empty while it waits and then has the text again, above anything written since. A second press while a form waits
+    sends nothing, and leaving the page meanwhile is safe. Before, the BBS dropped a refused reply and reported an edit as
+    published without waiting for the relay, and both clients cleared a refused calendar event.
+  - A message that could not be opened is set aside for the key sync too. Before, the sync asked about each one on every load.
+  - Grants of keys removed at sign-out are fetched by id at the next sign-in, and stay noted until each is dealt with, for
+    at most 30 days. Notes from earlier versions, which have no date, are read too.
+  - No message is opened once a sign-out has begun, so the number in its dialog holds.
+  - Signing out checks the keys with what was opened on the page, and asks only for the rest.
+- **The encrypted-post lookups and the admin message count use the intended indexes**, `nostr-bbs-relay-worker`. Results
+  are unchanged. No schema change.
+  - Finding the stored post behind an original id, for a reaction, a reply or a moderator's deletion, now checks that
+    post's own tags; it could walk every encrypted post's. The count opens only the posts that expire.
+  - A test names the index each statement must use, with and without planner statistics, and compares the answers with
+    the earlier wording's over generated databases.
+- **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
+  `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
+  - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
+    twice, blank or missing, a claim to another case or panel, or a board that is none. The builders' requests, and an
+    agent's with its result, are stored as before. Whether the card exists and what it says is still the approver's check.
+  - While the gate is `warn`, the default, such a request is logged and stored: clients from before the `card_text` tag
+    still send them. The runbook gives the order of deployment.
+  - The relay refuses a board or card whose zone tag names no zone (`kanban_zone_empty`), admins included. A zone with an
+    empty id fails config validation, and the relay leaves it out. `scripts/sql/kanban-empty-zones.sql` counts what was
+    stored before; nothing is deleted.
+  - Whoever approves a card move is also shown the board's title, in a box of its own.
+  - When the relay refuses or ends the subscription for changes, the governance pages say that cards have stopped
+    updating, with a button that loads them again.
+  - Asking for a card to be moved into an approval column marks it as pending only once the relay has stored the request.
+    The BBS client's board waits for the relay's answer before it says that something was done.
+  - After a break in the connection the governance pages load every card again.
+  - Behaviour change, in force since the approver was first shown the card (KF-80, below): a kanban request has no Amend
+    or Delegate button. It is approved as shown, or rejected.
+- **The kanban approval gate's log gives reasons only**, `nostr-bbs-relay-worker` (the owner's ruling of 23 December). What
+  the gate admits or refuses is unchanged.
+  - In both modes its lines name no event, author, board, card or content. A move is now logged as
+    `kanban approval gate (warn): would refuse: <reason>`; a log filter that expects an event id before the reason needs
+    changing.
+  - Two read-only queries find what the lines are about: `scripts/sql/kanban-requests-without-card-text.sql` and
+    `scripts/sql/kanban-moves-without-approval.sql`. The runbook says how to read them.
+- **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
+  - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
+  - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its
+    page exchange plain JavaScript objects, and the worker does not depend on `gloo`.
+  - Only the parts in use are built (`events`, `net`, `storage`, `timers`, `utils`), so `gloo-worker` and its `postcard`
+    leave the lock file too.
+- **The stated minimum Rust version is 1.89**, was 1.85. Locked dependencies already declare up to 1.89. It stays 1.85
+  for `nostr-bbs-ascii`, `nostr-bbs-poker` and `nostr-bbs-emoji-gen`, whose own dependencies declare no more than that.
+  A new CI job checks the locked tree with both; everything else in CI uses the current stable Rust.
+  With 1.89 stated, clippy asks for a few newer standard methods; the code uses them, with no change in behaviour.
+  - For users of the published crates: from the next release each crate declares 1.89 (the three above 1.85), so an older
+    `cargo` refuses to build it. Update Rust before updating the crates.
+- **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
+  clients). No relay or schema change.
+  - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox
+    key goes only when its backup opens to the same key. Everything else stays, still bound to its account
+    (`zone_crypto::log_out`, ADR-2016).
+  - When a key could not be confirmed, or was made here and is not delivered yet, a dialog says so before signing out: stay
+    signed in, or sign out and keep those keys on the device. It says that such keys are not encrypted.
+  - A signing extension is asked only after a dialog has said how many keys there are and how many requests checking may cost.
+  - Removal relies on a current admin's grant still being served at the next sign-in. If the granter loses that role, or the
+    grant is deleted, after the sign-out, an admin has to send the key again. The dialog says so.
+  - When the browser's database does not answer within five seconds, the member is signed out, nothing is removed, and the
+    next page says that the keys are still on the device.
+  - A session that ends by itself removes nothing.
+- **A signing extension is no longer asked to open private messages on every page load**, `nostr-bbs-client-core` (both
+  clients). No relay or schema change; members whose key the page holds see no change.
+  - Messages wait, and the message pages and the coach panel show how many and what opening them may cost. The button opens
+    them one at a time and stops at the first one refused or not answered within a minute (`dm::opening`).
+  - "Open new messages automatically on this device" is off by default and kept per account and device. The first refused or
+    unanswered message turns it off and says why.
+  - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
+    to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
+    for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
+  - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
+  - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
+- **A forum agent can post without its key being given to the agents that draft**, new crate
+  `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
+  (proposed). No worker, client or schema change.
+  - A NIP-46 remote signer holds the key in a NIP-49 file and signs only what a policy file names. By default that is
+    kind-42 replies in named sections, and each waits for the owner.
+  - Governance decisions (31403) are never signed. Decryption, key export and unknown methods are refused.
+  - The owner approves one event by its id, on a screen that writes out every character that cannot be seen. Text
+    stands behind a margin, long text comes in pages with the question after the last, and a terminal under 76 columns
+    is refused. An approval lapses after 15 minutes; a denial is remembered for a day.
+  - The signer refuses to run as root, or on files or directories that other users can change.
+  - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
+  - Every request is logged, and a signature leaves only after its log line is on disk.
+  - The signer never posts: it gives the signed event to the client, which does. `deny` also withdraws an event signed
+    before a kill that no client has yet, and refuses once a client may have it.
+  - A relay that floods the signer can neither fill its log or memory nor keep it from another relay. One tag holds 16 values at
+    most by default (`max_tag_values`).
+  - `approve_with_passphrase`, off by default, asks for the passphrase at each approval.
+  - Beside the question, `approve` repeats which card a kanban request (31402) moves where, and warns of a repeated or
+    empty tag. `refuse_unclear_requests`, off by default, refuses such a request.
+  - A hardened systemd unit, `crates/nostr-bbs-agent-signer/agent-signer.service`, is installed and run in CI.
+  - Operator steps are in `docs/runbooks/agent-signer.md`, with a checklist to go through before installing a real key and
+    an example policy for an agent that asks for decisions on kanban cards.
+- **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
+  `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
+  - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored
+    key names that account as its granter (`zone_crypto::key_owner::{claimable, granted_by_owner}`). Before, the next
+    account to sign in on a shared browser could read encrypted posts with it.
+  - To find those grants, a device that still has such keys looks at every grant once more. With a signing extension this is
+    offered ("Check my keys"), with an estimate of the requests it may cost, and stops at the first message the extension does
+    not open. Until then the posts stay closed (`zone_crypto::key_check`).
+  - A grant from someone who is no longer an admin is refused when it is looked at again. Such a key stays on the device, and
+    the posts it opened stay closed until a current admin sends the key again.
+  - With an extension, a post whose key is missing no longer starts a run of decryption requests by itself; the same offer
+    is shown instead.
+  - Each stored key records the gift wrap that delivered it.
+- **Board cards: a version's zone must match its board's**, relay, both clients and `nostr-bbs-core` (KF-76, ADR-2035). No
+  schema change.
+  - The relay checks write access to a card against its stored board's zone and refuses a version tagged otherwise
+    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it is stored with
+    (`blocked: kanban_board_zone_fixed`); an admin may still change their own.
+  - Versions stored earlier with another zone are served only to their author and admins, and neither client shows them.
+    They need no migration; `docs/runbooks/kanban-card-zones.md` lists them.
+- **An approved card move is for the text that was asked about** (KF-77). An approval request names the card's title and
+  description, and a move with other text is refused (`kanban_approval_text_changed`). `KANBAN_APPROVAL_GATE` still ships
+  as `warn`; ask again for moves already pending before setting `enforce`.
+- **Kanban requests, decisions and intents carry and follow their board's zone** (KF-79). No schema change;
+  `docs/runbooks/kanban-card-zones.md` has the relay's answers and what agents and bridges need.
+  - The retro client sends intents and approval requests through the shared builders: "Agent" asks for the agent's key,
+    and a move keeps the card's due date.
+- **An approver is shown the card itself** (KF-80), both clients and `nostr-bbs-core`. The governance pages and the forum
+  board show the card as its board has it and accept Approve only when the request names that text (`card_to_approve`). The
+  requester's words are shown apart. However many requests are listed, their cards are loaded over at most three relay
+  subscriptions, and one that cannot be loaded says so and can be tried again. Each text is in a box of limited height under
+  its own label and length, with invisible and direction characters written out. A kanban request is only approved or
+  rejected, whatever panel it names. An approval request quotes the card's title and column, and is refused for a title or
+  id over 200 characters or with control, separator, text-direction or invisible characters.
+- **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
+- The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
+- **Deleting a member, `nostr-bbs-forum-client`.** When the pod or the auth record
+  could not be cleared, the admin page says which and offers to try again; it used to report success (KF-75).
+- **The relay names the governance contract revision it implements, `nostr-bbs-relay-worker`.** Its NIP-11 document has
+  `contract_version` and `contract_revision` under `nostr_bbs.agent_control_surface`.
+- **The relay's, pod's and search worker's handlers are tested in local workers, in CI:**
+  `scripts/tests/relay-handlers-local-relay.sh` and `scripts/tests/worker-gates-local.sh`, with `worker-build` 0.8.4 (0.8.5
+  does not build these workers).
+- **The upper-case key fold (KF-62). Operator SQL, not run.** A run folds one row per key, and a stopped run is finished only if the
+  row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
+  messages stored under an upper-case author, and nothing can restore them without their authors: count them before
+  deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **The pod worker blocks scripts in every file it serves, and shows only a short list of types in the browser**,
+  `nostr-bbs-pod-worker`. No migration, and no stored file is changed.
+  - Every answer, errors included, carries `Content-Security-Policy: default-src 'none'; media-src 'self'; sandbox` and
+    `X-Content-Type-Options: nosniff`.
+  - A video that anyone with its link gets without signing in is answered with `Access-Control-Allow-Origin: null`, and
+    no `Access-Control-Allow-Credentials`, when it is asked for with `Origin: null`: the browser's own page around a video
+    does that in newer Chromium.
+  - JPEG, PNG, WebP, GIF, AVIF and BMP pictures, MP4 and WebM videos, plain text and JSON are shown when opened by their
+    link. MOV is on the list too, but Chromium saves it and plays it only inside a page. **Everything else is a download**:
+    HTML, SVG, XML and PDF files too. The WebID profile page still opens. Pictures inside other pages, SVG included, still
+    show, and apps that fetch files see no difference.
+  - An upload whose `Content-Type` is not one media type is refused (415 `bad_content_type`). The others are stored in one
+    spelling; a parameter such as `codecs=vp8,opus` is kept, in quotes. A stored type that is not one media type is
+    served as `application/octet-stream`.
+- **The pod worker lists a folder for its owner and for a key its access rules name with Read**, `nostr-bbs-pod-worker`. No
+  migration, and no stored access rule changes.
+  - Other requests for a folder are answered 401, or 403 when signed in. Links to files follow the folder's rules.
+  - Name a key as `did:nostr:<key>`. The worker does not look up groups or WebID addresses.
+  - Listings carry `Cache-Control: private, no-store`.
+- **Where the web client speaks of private messages being encrypted, it says that this covers their text and not their
+  pictures**, `nostr-bbs-forum-client`, `nostr-bbs-client-core`: the panel for adding a picture, the message pages, the
+  confirmation for another person's relays, the glossary, the home page and the footer. Wording only: how pictures are
+  sent has not changed.
+
+### Added
+
+- **Kanban contract amendment 1.2 (`contracts/kanban/v1/`, proposed, ADR-2035)**, `nostr-bbs-core`: agent columns
+  (`agent_col`), pinned references, agent intents with a prompt (carrying instructions, not the card's text), and approval requests that carry an agent's result,
+  matched to a card by its `card_text` and listed with a standing that takes the decision into account. No relay or client writes them yet.
+
+### Changed
+
+- `create_agent_intent_signer` gives each intent its own `d`, the card version and a seven-day `expiration`, so each
+  dispatch is kept under its own address. `KanbanError` gains `NotALiveCard`, `EncryptedCard`,
+  `IntentReadableBeyondCard` and `ResultReferenceTooLong`.
+- `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
+- A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
+  (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
+- An agent column is refused when the agent's key is a forum admin's or the caller cannot tell
+  (`agent_col_agent_is_admin`).
+
+## [1.0.0-beta.26] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed
+below; `-mesh` and `-rate-limit` are re-released without change, to keep one version across the four.
+
+None of this is in 1.0.0-beta.25: that release speaks revision 1.0 of the governance contract, without amendment 1.1.
+
+- **A locked signing extension is asked once, not at every reconnect, and members-only pages fill once it is unlocked**,
+  `nostr-bbs-client-core` (both clients). No relay or schema change.
+  - Each new relay connection brings a new NIP-42 challenge, and each was put to the extension at once. A tab left open
+    with the extension locked therefore opened one approval or unlock window for every reconnect. After a refusal, or
+    while a request is unanswered, a reconnect now adds none.
+  - The extension is asked again when the member presses "Ask again" or "Try again", when it signs or decrypts something
+    else (once), and when the page comes back into view a minute or more after the last request. No timer asks. The
+    subscriptions are sent again once the relay accepts, so the page fills without a reload
+    (`relay::sign_in::{Cue, SignInLedger}`).
+  - The notice says that the extension may be locked. A key held by the page itself is still tried on every connection.
+- **Reloading one window no longer signs another account out, and a member signed out at load is told why**,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.
+  - Since 1.0.0-beta.25 a saved sign-in whose key is another account's is cleared at page load. The saved account is shared
+    by every window of the browser, but with "Stay signed in" unticked the key is kept by one window only. So a window
+    still holding an earlier account's key cleared the sign-in of the account that had since replaced it. Such a window
+    now drops only its own key.
+  - When the key saved for every window is another account's, the sign-in is still cleared. Both clients now say so, with
+    what to do and a link to sign in, instead of opening signed out without a word.
+- **A relay sign-in that is waiting for a signing extension says so, and can be asked for again**,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`. No relay or schema change.
+  - Until the relay accepts the NIP-42 sign-in it answers as it would a signed-out visitor. When a NIP-07 extension left
+    the request unanswered (locked, or an approval window nobody had noticed), every members-only page ended in "did not
+    finish loading. Check your connection". The forum now shows what it is waiting for after four seconds, with an "Ask
+    again" button that signs the same challenge on the same socket, and the timed-out page gives the same reason. The page
+    still fills in by itself when a late answer arrives (`relay::sign_in`, `RelayConnection::{sign_in, retry_sign_in}`).
+  - The BBS shows the same notice and button. A board whose topics never arrive stops at the same fifteen-second limit as
+    the forum, says why and offers "Try again", instead of reading "Loading topics…" for ever. The notice's logic is
+    shared (`relay::sign_in_line`).
+  - The notice says which of these happened: the extension has not answered, did not sign, or signed with a different
+    account; the relay refused the sign-in, or has not answered it. A new sign-in starts without an earlier one's
+    failure. While a request is open, "Ask again" adds no other for a minute, and says it is waiting. Keyboard focus
+    stays with the notice when its button goes. A page's fifteen seconds start again once a late sign-in is accepted.
+  - A signer set for one kind of session no longer stays in use after signing in with another kind.
+  - Behaviour change: in a session that signs with an extension the encrypted-zone search indexes load at the first
+    message search, not at sign-in, in both clients. Each index read is a signature request, two or more per zone. The
+    first search says it is preparing. Other sessions sign without asking, so they still load at sign-in and their first
+    search is ready. An index that fails to load, or loads for some zones only, is now
+    reported as that with "Try again", not as "no results". A request the pod does not accept (401, say one approved
+    after more than a minute) counts as a failure to try again, not as a missing index. All zones are asked for at once,
+    and a signature is waited for no longer than the minute it would be valid (`sealed_search::Failure`).
+    A zone key that arrives during a session now makes its zone searchable without a reload.
+  - Behaviour change: the relay list (kind 10002) is signed after the relay sign-in, for every session.
+  - The forum index says "Posts not loaded yet" until the relay has answered for a section, instead of "No posts yet";
+    for a members-only section only an authenticated answer counts. A section's topic count is hidden until its list is
+    known, instead of reading "0 topics".
+- **The relay refuses a verb opposite to the proposal (ADR-2013, KF-74), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
+  Behaviour change, governance contract amendment 1.1: a `promote` of a demotion proposal, or a `demote` of any other,
+  first-order or superseding, answers `blocked: decision_level_mismatch` and is not stored. It used to close the case.
+- **A board, card or other named event is read under the `d` tag it is stored under (KF-72), `nostr-bbs-core`,
+  `nostr-bbs-relay-worker` and the clients.** A card move with an empty `d` tag before the real one was hidden from the
+  approval gate. Behaviour change: application data, boards, cards, moderation, governance and calendar events whose first
+  `d` tag is empty are refused with `invalid: event_unnamed`.
+- **Event verification is tighter (KF-73), `nostr-bbs-core`: the key and signature must be lower-case hex,** as NIP-01
+  spells them, for every user of `verify_event` and `verify_event_strict`. A relay login under an upper-case key used to
+  open a session for a second identity. An event already stored under an upper-case author no longer verifies.
+- **Every expiry the relay would ignore is refused (ADR-2013, KF-71), `nostr-bbs-core`.** Behaviour change: also one given
+  only inside `fields` with no `level` tag, one spelled `staleAfter`, a time with no UTC offset, and a kind-31402 with a
+  `level` tag whose content is not a JSON object.
+- **An ontology proposal with a missing or unknown level offers Reject alone (ADR-2013), `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`.** It offered Promote, which nothing may apply.
+- **Deleting a member again finishes a deletion that stopped half way, `nostr-bbs-forum-client`.** The relay's `404` for a
+  member it no longer has no longer keeps the pod and the auth record from being cleared.
+- **The search index builder reads only the pinned model file, `nostr-bbs-search-build`.** It checks the SHA-256 of
+  `pytorch_model.bin` before parsing it.
+- **The relay's handlers are tested in a local worker:** `scripts/tests/relay-handlers-local-relay.sh`. Not part of CI.
+- **The upper-case key fold covers the relay's bans, and folds only reviewed rows (KF-62). Operator SQL, not run.**
+  Folding a row left behind by a removal makes that person a member again, and folding a ban or its lifting changes who may
+  post. So every member row, ban and unban needs a recorded review of the row as it was read, a read-only plan prints them,
+  and each change is logged. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+- **Attachments in end-to-end encrypted zones are encrypted**, `nostr-bbs-core`, `nostr-bbs-client-core`,
+  `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`, `nostr-bbs-pod-worker` (ADR-2052, proposed). No schema change.
+  **Deploy in the order of
+  [the rollout runbook](docs/runbooks/encrypted-attachments-rollout.md)**: the index builder of this change, the
+  website without it, wait, this pod worker with `ENCRYPTION_ENABLED = "false"` on that worker only, this website, a short
+  wait, then `"true"`.
+  Going back to an earlier pod worker needs a step first: see the runbook.
+  - Pictures, videos and EPUB files attached there are encrypted on the author's device as standard age files, each
+    under its own key. The key travels in the link inside the encrypted message, so whoever can read the message can
+    open the file and the server cannot. The reader's client checks the digest, every age tag and the type before it
+    shows or saves anything.
+  - The pod worker stores an opaque `.age` object. It still decides membership, quota, size and the 14-day expiry; it
+    learns the uploader, zone, time, size and whether the file expires, not its name or type.
+    `ZONE_MEDIA_VIDEO_EPUB=off` stops all encrypted uploads, pictures included, and does not let unencrypted ones back in.
+  - Without the zone's key every attachment is refused, with the reason; nothing falls back to an unencrypted upload.
+    A message carrying an attachment's key cannot be sent to an unencrypted section.
+  - In a zone flagged `encrypted` the pod worker refuses every new file that does not have the form of an age file,
+    pictures included (415 `encryption_required`). It holds no key, so it cannot prove that one is encrypted. **In the
+    end give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on. Members on an older client
+    cannot attach pictures in those zones from then on until they reload.
+  - Outside the encrypted message a file's key is replaced by its name: search index, link cards, notifications, quotes,
+    titles, pins, drafts, exports and rendered text. No event that shows a key is sent to a relay. The
+    guard finds a key in any spelling the client can open.
+  - Files stored unencrypted in an encrypted zone before this stay, marked "Not end-to-end encrypted".
+  - The BBS client names an encrypted attachment and links to the forum to open it.
+  - Videos and EPUB files, refused in those zones until now, are taken there too. Removing an encrypted file is as
+    thorough as removing a stored video: nothing is left behind, and the refund is what its row records.
+  - **After deploying the pod worker**, upload a small EPUB on a zone board and check that it still downloads two hours
+    later. An EPUB is due for removal until the worker has confirmed it as stored; if that failed, the hourly sweep would
+    remove every new one.
+
+- **The pod worker's on/off variables are read strictly, by one parser**, `nostr-bbs-pod-worker`. On is `on`, `true` or
+  `1`; off is `off`, `false`, `0`, `no`, `disabled` or empty. A Worker cannot refuse to start, so any other value logs
+  `unclear_setting` with the variable's name and takes the safer reading, the one that stores, publishes or admits less.
+  - `ENCRYPTION_ENABLED`: `on` and `1` turned the rule **off**, as did any misspelling. They are on now, and an unclear
+    value counts as on.
+  - `ZONE_MEDIA_VIDEO_EPUB`: `false`, `0`, `no`, `disabled` and empty left uploads on. They are off now, and an
+    unclear value counts as off.
+  - `MEDIA_PUBLIC_REQUIRE_FOR`: `0`, `no` and `disabled` turned the rule on. They are off now; an unclear
+    value still counts as on.
+  - `PAY_ENABLED`: `on` works; unclear is off. `DEVICE_KEYS_ENABLED` stays on only for exactly `true` (ADR-2004).
+  - No value set in the shipped `wrangler.toml` changes meaning.
+
+**Known in this release**
+
+- The BBS shows an encrypted attachment as a link to the forum, and cannot attach files in end-to-end encrypted zones.
+- "Switch to this account" keeps the earlier account's relay socket until the next connection.
+- A signing extension that answers in upper-case hex is refused, with a message that does not give that reason.
+- The passkey buttons in the BBS do not sign in.
+
+## [1.0.0-beta.25] — 2026-12-22
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. The library changes are additive;
+`-mesh` and `-rate-limit` are re-released without change, to keep one version across the four. Deploying the workers from
+this release applies relay migrations `0019` to `0021` through the relay's own schema pass, unless 1.0.0-beta.24 already
+did: read `docs/runbooks/applying-pending-relay-schema-changes.md` first.
+
+- **The BBS no longer puts pictures from members' boards in public media**, `nostr-bbs-bbs-client`,
+  `nostr-bbs-client-core`. No worker change.
+  - The BBS stored every picture under the author's world-readable `media/public/`, whatever board it was attached on,
+    encrypted ones included, and checked neither type nor size. It now uses the forum client's rules: a picture goes to
+    `media/zones/<zone>/`, readable by that zone's members, a board whose section names no zone refuses it, and types
+    and limits come from `nostr_bbs_core::attachment`.
+  - In an end-to-end encrypted zone the BBS refuses pictures, and says why, until attachments can be encrypted.
+  - Its private copies of the image compression, pod upload and NIP-98 code are gone; it uses client-core's.
+  - Pictures already uploaded are not moved by this change.
+
+- **Videos and EPUB books can be attached to messages, and a refused file says why**, `nostr-bbs-core`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-pod-worker`. Client half of the pod worker's zone
+  media. No schema change.
+  - In a zone channel or topic the composer takes MP4, WebM and QuickTime video (40 MB, removed after 14 days) and
+    EPUB (20 MB, kept), with progress, cancel and retry. A video plays in place through a short-lived ticket; an EPUB
+    is only ever a download. The file is hashed 2 MiB at a time and streamed, so it is never in memory whole.
+  - The accepted types, limits, name grammar and content checks are one table, `nostr_bbs_core::attachment`, read by
+    the pod worker and the client. The kind is decided by the extension and then by the file's first bytes, never by
+    the browser's MIME type, which is often empty for EPUB.
+  - Picking, pasting and dropping share one check, and every refusal names its rule: type not accepted here, too
+    large (with the limit), contents that do not match the name, several files at once, an upload in progress, a file
+    that cannot be read. A pasted file that is not a picture was ignored, and a dropped file replaced the page.
+  - Videos and EPUB files are refused, with the reason, in end-to-end encrypted zones: an attachment is stored as it
+    is, readable by whoever runs the server. Pictures are still accepted there, now with a note that says so.
+    The pod worker enforces this for videos and EPUB files (415 `encryption_required`), so a hand-made upload is refused
+    too. **Give it the same `ENCRYPTION_ENABLED` as the relay worker**: unset counts as on.
+  - An upload that does not complete does not use up the member's storage. The worker owns this: an EPUB is recorded as
+    pending and swept after an hour unless it was stored, as videos already were. The client also asks for the file's
+    removal, more than once, because it may still be landing.
+  - Deleting an EPUB twice at the same moment returns its bytes once.
+  - An upload is posted only to the topic or section it was started in. Opening another one cancels it and says so.
+  - Text can no longer be lost by typing while a file uploads. A file that changes during the upload is reported as such,
+    not as an expired sign-in, and pasting or dropping several files into a direct message says why none was taken.
+
+- **The pod worker refuses a public upload that does not say what it is for**, `nostr-bbs-pod-worker`,
+  `nostr-bbs-client-core`. With zones configured, a write to `media/public/` needs `?for=profile`, `?for=dm` or
+  `?for=zone:<public zone>` in the signed URL (else 400 `public_purpose_required`), so a client that sends pictures from
+  members' boards there can no longer do so. The clients send it for profile pictures and direct messages. Other tools
+  that write there must add the parameter.
+  - The rule is off until `MEDIA_PUBLIC_REQUIRE_FOR = "on"` is set in the pod worker. While it is off, a write that
+    does not say what it is for is stored as before and logs `public_media_without_purpose` (no key, name or path), so
+    the operator can see when pages loaded before this release have gone. A purpose that is stated but does not hold
+    is refused either way. Nothing makes an open page reload, so allow some days.
+  - While it is off, a BBS page loaded before this release still puts pictures from members' boards in public media.
+    Once it is on, a page that has not been reloaded can no longer change a profile picture, attach pictures to direct
+    messages, or attach pictures in the BBS; reloading restores all three.
+
+- **Removing a stored video or EPUB leaves nothing behind**, `nostr-bbs-pod-worker`. An upload landing while a delete, the
+  sweep or a failed upload's clean-up was removing the same name could leave the file stored, without a row and
+  unbilled: all of them now delete it once more after the refund. The refund is what the file's row records, not a size
+  read earlier.
+
+- **Zone ids that extend one another are told apart**, `nostr-bbs-client-core`, `nostr-bbs-bbs-client`,
+  `nostr-bbs-bulk-import`. With zones `members` and `members-inner`, a section of the second could be taken for one of
+  the first, depending on their order: its pictures went to the wrong zone's folder. The longest matching id now wins.
+
+- **Reactions load without one database query each**, `nostr-bbs-relay-worker`. No schema change, no new index, no
+  change to who can read what. A REQ or COUNT resolves the targets of all its reactions, comments and reports in at
+  most four statements per 1000 targets, before the per-event read gate; it used to run one or two for each, in
+  series, whenever the 60-second memo was cold (new `relay_do::reference_lookup`).
+
+- **The upper-case key fold covers the relay's bans, and folds only reviewed member rows (KF-62). Operator SQL, not run.**
+  Folding a row left behind by a removal makes that person a member again, so each member row now needs a recorded review.
+  Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **Admin routes match a member in any spelling (KF-62), `nostr-bbs-relay-worker`, `nostr-bbs-forum-client`.**
+  - Behaviour change: delete, suspend, silence and notes answer `404` when no member has the key. They answered success and
+    changed nothing. The delete reply gains `member_removed`.
+  - Fix: a ban or mute naming an upper-case key clears the cached state of the member it applies to.
+  - Fix: the notes window shows a failed load or save, and cannot overwrite notes it did not load.
+- **A proposal whose expiry would be ignored is refused (ADR-2013, KF-71), `nostr-bbs-core`, `nostr-bbs-relay-worker`.**
+  Behaviour change: a kind-31402 with an unreadable `stale_after`, or a `stale_after` and no `level` tag, is refused before
+  storage. It was taken as never expiring.
+- **An ontology case offers the one verb that applies it (ADR-2013), `nostr-bbs-client-core`, `nostr-bbs-forum-client`,
+  `nostr-bbs-bbs-client`.** Demote on a demotion proposal, Promote on any other, each with Reject. New contract vectors
+  `proposal-decision-vectors.json`.
+- **A panel action cannot replace a decision (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`.** It is refused when its
+  signer holds a decision-like response at the same `d`, and `"approve "` is no longer read as a panel action.
+- **"Acknowledge all alerts" is accepted again (KF-70), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`.** The case binding of 1.0.0-beta.24 refused a panel's own button, which names
+  no case. The relay now stores an admin's action that the stored panel declares, and it decides nothing.
+  New `nostr_bbs_core::governance::panel_action`.
+- **Two-origin test of the client's Stratum requests (ADR-2045), `nostr-bbs-client-core`.** The requests the forum builds,
+  checked against a real `stratum-gate` on another origin when `STRATUM_GATE_BIN` names one, and always against a copy of
+  its CORS rules. Tests only.
+- **The search worker's admin rule is one tested table (ADR-2047), `nostr-bbs-search-worker`.** No behaviour change: every
+  route but the status one needed an admin already. Its unused `JEV_*` variables are removed from `wrangler.toml`.
+- **An automatic promotion never overwrites a concurrent admin change (ADR-2006, KF-66), `nostr-bbs-relay-worker`.** The
+  promotion applies only to the row it read, and its audit row is written only with it, as for demotions. Both are now
+  tested with the production SQL.
+- **A `.meta` file is decided by the ACL of the resource it describes (ADR-2009, KF-65), `nostr-bbs-pod-worker`.**
+  - Behaviour change: `Control` of a folder no longer gives access to `x.meta` when `x` has its own ACL that does not
+    give it. Without an ACL of its own, `x.meta` still follows the folder's.
+- **Zone groups: two prerequisites of `ZONE_GROUPS_ENABLED` (ADR-2028), `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. The flags stay off. No schema change.**
+  - New admin route `POST /api/admin/zone-rotation/record` records the keys of epochs that predate the registry. It
+    exists only with `ZONE_ROTATION_ENABLED` on and writes only with `"apply": true`. Steps in
+    `docs/runbooks/deploy-phase-0-4.md`; not run anywhere.
+  - The client keeps a zone-key ticket that arrives before its signer's binding, still encrypted, and judges it again at
+    the next sign-in (KF-34).
+- **Pubkeys are stored and matched in lower case (ADR-2014), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: the relay refuses an event whose author is not lower-case hex (NIP-01).
+  - Fix: admin, web-of-trust and moderation routes store the key they are given in lower case, and removals match a row
+    stored in any case. Removing an admin by another spelling used to answer `ok` and change nothing.
+  - New operator steps, not run by any deploy, to fold rows already stored:
+    `docs/runbooks/normalising-mixed-case-pubkeys.md`. New `nostr_bbs_core::nip98::normalise_pubkey`.
+- **NIP-17 overlay: the adoption tests and restore drill ADR-2027 asks for, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. `RECIPIENT_KEYS_ENABLED` stays off and nothing changes with it off.**
+  - The recipient gate's decision is now `recipient_keys::admit_recipient`, run by the relay and by the tests.
+  - Fix, seen only with the flag on: the client recognises the relay's "not registered" refusal as the expected answer
+    for a non-member, as it does "not whitelisted".
+- **A decision signed after its proposal expired is refused (ADR-2013), `nostr-bbs-core`, `nostr-bbs-relay-worker`,
+  `nostr-bbs-auth-worker`. No schema change.**
+  - Behaviour change: a kind-31403 or an appeal signed after the case's `stale_after` is refused before storage with
+    `blocked: proposal_expired`. The relay used to take it until the five-minute sweep closed the case. The signed
+    `created_at` is compared; the expiry second is in time. A supersession that rejects is still taken.
+  - `GET /api/governance/decisions` entries gain `proposal_stale_after` and `signed_after_expiry`, which mark decisions
+    taken before this rule. They stay in force; `scripts/sql/decisions-signed-after-expiry.sql` lists them (read-only).
+  - New `nostr_bbs_core::governance::{expired_proposal_refusal, PROPOSAL_EXPIRED}` and vectors
+    `contracts/governance/v1/expired-proposal-vectors.json`.
+- **Content a moderator removed cannot come back or get stuck (KF-67, KF-69), `nostr-bbs-relay-worker`,
+  `nostr-bbs-forum-client`. No schema change.**
+  - Fix: a kind-31403 whose decision row records a removal is refused by the store itself, so a delivery or an envelope
+    repair already under way cannot store it again. A second "delete" of a removed decision deletes a copy that was stored.
+  - Fix: a decision removed between its projection and its store is not undone; it stands, with its removal record.
+  - Behaviour change: a report "delete" whose DELETE failed answers `503` with `deleteError` and leaves the report pending;
+    it answered `200` and closed the report. For a kanban approval with no decision row, the attestation is written with the
+    DELETE or neither is.
+  - The admin reports page no longer says "No pending reports" when the list could not be loaded, loads 200 reports rather
+    than 50, and says when there may be more.
+
+## [1.0.0-beta.24] — 2026-12-21
+
+Published to crates.io: `nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`, in lockstep.
+Core and config changed since `1.0.0-beta.23`. Mesh corrects its description, README and rustdoc, and rate-limit gains a
+README; neither has a code change, and both move because a consumer pins the four at one version. `nostr-bbs-ascii` (1.0.0-beta.12) is unchanged and
+`nostr-bbs-setup-skill` (1.0.0-beta.10) differs from its published source by one lint attribute, so neither is
+re-released. The workers and the forum and BBS clients are not published; deployments build them from source. Core's own
+changes are itemised in `crates/nostr-bbs-core/CHANGELOG.md`.
+
+**Breaking changes for library users.** Pre-release semver allows them, and a `^1.0.0-beta.23` requirement admits this
+release, so read these first:
+
+1. **`nostr_bbs_core::boot_profile` is removed**, with its re-exports at the crate root (`BootProfile`,
+   `WrappedKeyEnvelope`, `is_pwa_boot`, `parse_boot_profile`, `resolve_pinned_zone_index`, and the `AES_*`, `BAKED_*`,
+   `BOOTPROFILE_*` and `PWA_QUERY_*` constants). It describes how the installed BBS app stores its wrapped key, which is
+   a project-specific construction and not a reusable format. It now lives in the private workspace crate
+   `nostr-bbs-client-core`; stored bytes and behaviour are unchanged.
+2. **`nostr_bbs_core::sealed` is removed** (`OriginalSealer`, `SealedRef`, `SealError`, `seal_original`, `open_sealed`,
+   `open_sealed_with_conversation_key`, `parse_sealed`, `channel_of`, `reply_root_of`, `is_topic_root`,
+   `has_sealed_tag`, `SEALED_TAG`, `SEALED_VERSION`, `TOPIC_MARKER`, and the re-exports at the crate root). The
+   sealed-original envelope (ADR-2017) is a project-specific construction and now lives in the private workspace crate
+   `nostr-bbs-sealed-original` (`publish = false`). Its wire format and behaviour are unchanged. There is no published
+   replacement.
+3. **`nostr_bbs_core::KanbanError` is `#[non_exhaustive]`** and gains `RequestWithoutCase` and
+   `RequestOutsideKanbanNamespace`. A `match` on it needs a `_ =>` arm; later variants will then not break callers.
+4. **`nostr_bbs_core::create_card_approval_response_signer` refuses requests it used to accept**: a request with no `d`,
+   or one that is not a kanban approval request with a `d` of the form `kanban-approval:<id>`. The decision it builds
+   carries the request's `d` instead of a random one. Raise an older request again.
+5. **`nostr_bbs_config::Stratum::validate` is stricter.** `[[stratum.mesh_nodes]]` entries that share an alias (after
+   trimming and lowercasing) or an origin without being identical, or that name another DID at the storage origin, are
+   refused with the new `StratumError::MeshConflict` (the numeric `as` value of the variants after it moves up by one).
+   The private storage pair alone no longer offers an interactive
+   session: list the node in `[[stratum.mesh_nodes]]` to keep it (see the migration section of
+   `crates/nostr-bbs-config/README.md`).
+6. **Gift-wrap plaintext bytes change.** The sealed rumor is serialised in one fixed key order. The rumor id does not
+   change, and readers of earlier wraps are unaffected.
+
+**Changes a deployment will notice** when it rebuilds from this commit:
+
+- Clients: a stored local-key session whose secret does not derive its stored pubkey is refused and cleared, so that
+  member signs in again. An event a NIP-07 extension returns is checked before use.
+- Clients: the native Stratum panel for delegated members at `/stratum`, with private window switching on nodes that
+  support it, and opt-in session speech in the panel and the BBS (off until the member starts it).
+- Relay and auth workers: the governance refusals, evidence rules and two additive D1 columns described below. They take
+  effect only when those workers are deployed; follow `docs/runbooks/applying-pending-relay-schema-changes.md`.
+
+### Detail
+
+- **A moderator's removal stays removed, and the report route says what it did, `nostr-bbs-relay-worker`, `nostr-bbs-core`, `nostr-bbs-forum-client`. No schema change.**
+  - Behaviour change: a 31403 whose decision row records a moderator's removal is refused at ingest, before storage,
+    with `blocked: decision_removed_by_moderation` (new `nostr_bbs_core::moderation_events::{DECISION_REMOVED_BY_MODERATION,
+    removed_decision_refusal}`), whatever the tombstones hold, so neither a resend by anyone who kept the original nor
+    a database reset brings a removed decision back. The removal batch now writes its tombstones from the row's removal
+    record, so a removed orphan (a decision in force whose envelope was not stored) is tombstoned too. Vectors
+    `contracts/governance/v1/removed-decision-vectors.json`.
+  - Behaviour change: a report "delete" that removed nothing (the redaction matched no row, or the relay holds no copy)
+    answers `409 {"error": "nothing_removed", ...}` and leaves the report pending; it used to answer `200
+    success: true` and close the report. A second removal of a decision already removed answers `200` with
+    `alreadyRemoved: true`, changes nothing, and resolves the report: the first removal's record and attestation
+    stand (they used to be overwritten).
+  - Behaviour change: a kanban approval from before kanban approvals joined their case (a 31403 with a random `d`, no
+    decision row) that admitted a card move can be removed by a report "delete" again: it needs the same signed
+    kind-30914 attestation, is tombstoned under its author and deleted, `kanban_move_approvals` keeps the move's
+    record, and the attestation is kept in the audit log (`admin_log.new_value`).
+  - The envelope repair ignores an id tombstone written no later than the relay accepted the decision (a signer's
+    kind-5 that ran between the ingest's check and the projection), so it restores such a decision once its envelope
+    is lost.
+  - Behaviour change: the forum client's calendar RSVP, badge and profile
+    readers read addressable coordinates with `nostr_bbs_core::coordinate` and ignore a non-canonical one; they used
+    to take everything after the last colon.
+  - The forum client's admin reports page can list and resolve reports again (it read the list with the wrong field
+    types and sent `action` where the route reads `resolution`), and its "delete" builds
+    and signs the removal attestation with the moderator's session signer. Its "Warn" button is gone (the route has
+    no such resolution).
+  - The private `nostr-bbs-sealed-original` workspace dependency carries its version, so `cargo deny check` passes
+    (`wildcards = "deny"`).
+
+- **A deliberate removal is a fact, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`,
+  `nostr-bbs-client-core`, `nostr-bbs-forum-client`. No schema change** (one new `settings` key,
+  `governance_envelope_repair_cursor`). Nothing automatic may bring back what a moderator removed or what a signer
+  replaced; see the notes in ADR-2010.
+  - A moderator's report "delete" of a decision is one D1 batch (redaction, tombstones, DELETE) and removes nothing when
+    the target cannot be read (`503`, report left pending); the envelope repair honours tombstones, removal records and
+    cleared content.
+  - The repair restores a decision only if the decision rows say it is its signer's decision in force on the case; a
+    removed newer decision no longer resurrects the superseded one.
+  - Every kind-5 deleter statement and tombstone carries the "taken effect" predicate itself.
+  - Behaviour change: a supersession or appeal must name its target by its full lower-case id
+    (`invalid: supersession_target_malformed`, `invalid: appeal_target_malformed`) and is matched on the whole id; the
+    clients read every coordinate with `nostr_bbs_core::coordinate`, so a non-canonical panel `a` tag is skipped as the
+    relay skips it. Vectors `contracts/governance/v1/target-id-vectors.json`.
+  - Behaviour change: removing a decision's content needs the moderator's signed kind-30914 removal attestation
+    (`moderation_action`), kept in the record; `GET /api/governance/decisions` adds `link_status` and `removal`.
+    New `nostr_bbs_core::moderation_events::{build_removal_attestation, removal_attestation_refusal}`. Vectors
+    `contracts/governance/v1/removal-vectors.json`.
+  - A request a projected decision cites, and a kanban approval that admitted a card move, are evidence.
+  - The repair pages with a durable cursor and restores decisions older than an hour without broadcasting them; the
+    `signed_event` backfill is keyed, batched and resumes after a rollback; a missing `signed_event` column no longer
+    refuses every kind-5 by `e`.
+
+- **Governance evidence, `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`. No schema
+  change in this group.** A governance event that has taken effect (a request a case holds, a decision or supersession
+  with a decision row, an admitted appeal) is now kept, verifiable, for as long as its effect stands; every exit from the
+  store is tabled in ADR-2010.
+  - One parser for an addressable coordinate (`nostr_bbs_core::coordinate`). Behaviour change: a kind-5 naming an `e` id
+    that is not 64 lower-case hex, or an `a` coordinate not in canonical form (`31403.0`, `+31403`, `031403`, an
+    upper-case pubkey...), is refused for every signer with `invalid: deletion_target_malformed`.
+  - NIP-40 expiry no longer deletes or hides a governance event that has taken effect, whatever its case's state.
+    VisionClaw's 14-day `vault propose` requests are kept while their cases hold them.
+  - Every undo and withdraw is conditional, in its own statement, on what it undoes not having taken effect.
+  - A decision in force with no stored envelope is restored from its decision row by a cron-driven repair inside the
+    relay's Durable Object and broadcast once (within one cron interval after its first minute); it is protected from
+    deletion meanwhile; a resend records a lost delegation. Pre-`0021` decision rows are backfilled, verified,
+    from stored envelopes.
+  - A 31402 store never prunes a request a case holds or an admitted appeal; an appeal whose `d` is a case id is refused
+    with `blocked: appeal_d_names_a_case`.
+  - Operator routes: the user purge keeps governance evidence and reports `governance_events_kept`; the database reset
+    reports what it removed; a moderator's report "delete" of a decision leaves a redacted record (no content) that the
+    decisions API serves as `envelope_removed` with `signed_event: null`.
+  - `POST /api/governance/agents/case-prefix` answers `409` with `foreign_cases` for a prefix covering another key's
+    cases unless `acknowledge_existing_cases` is sent; the pre-storage probe needs `case_prefix` only for a 31402 under
+    `enforce` and `signed_event` only for a 31403.
+  - Vectors `contracts/governance/v1/evidence-vectors.json`.
+
+- **Schema (relay D1), two additive nullable columns, applied by the next relay deploy's schema pass:**
+  `agent_registry.case_prefix TEXT` (migration `0020`) and `broker_decisions.signed_event TEXT` (migration `0021`). See
+  `docs/runbooks/applying-pending-relay-schema-changes.md`.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-core`:** a per-agent case-id namespace (ADR-2024
+  option 2). An admin assigns each registered agent a unique
+  prefix (`POST /api/governance/agents/case-prefix`); a non-kanban, non-appeal 31402 must have a `d` inside its author's
+  prefix. Relay var `GOVERNANCE_CASE_NAMESPACE` (NIP-11 `nostr_bbs.case_namespace`): `warn` (default) admits and logs;
+  `enforce` refuses with `blocked: case_id_outside_agent_namespace` or `blocked: agent_case_prefix_unassigned`. The
+  unregistered-cases admin route lists cases outside their creator's prefix and squatted prefixes. No behaviour changes
+  under `warn`. Vectors `contracts/governance/v1/request-agent-namespace-vectors.json`.
+- **`nostr-bbs-relay-worker`:** a kind-5 naming a governance event the relay has projected (held request, decision,
+  supersession, admitted appeal) is refused for every signer with `blocked: governance_event_protected` (KF-44). Behaviour
+  change: a signer, moderator or admin can no longer delete those envelopes.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** decision rows keep the full signed 31403 and
+  `GET /api/governance/decisions` serves it as `signed_event` (`null` for rows written earlier), so every link of a
+  decision chain is verifiable from the API alone.
+
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** a first-order kind-31403 (no `supersedes` tag) is now checked before
+  storage by everything its projection checks and projected before it is stored, so a decision on an already-decided
+  case is refused with `OK false` and `blocked: case_already_decided` and never replaces its signer's decision in force,
+  and of two decisions racing on one open case exactly one is stored (the loser gets the same reason). Other new
+  refusals, all before storage: `blocked: case_state_unknown`, `decision_outcome_malformed`, `decision_human_required`,
+  `self_review`, `decision_outcome_incomplete`, `decision_share_transition_rejected`. A failed store undoes the
+  projection; a repeat of a projected decision is `OK true`. No schema change: the existing projection batch is the claim
+  (KF-42). Behaviour a publisher will notice: a second decision on a decided case, including a kanban approval flipped to
+  a rejection, is now refused; change a decided outcome with a supersession. A delegated reviewer's decision on a
+  `delegated` case is refused too (it never projected; KF-45). New core rule
+  `nostr_bbs_core::governance::first_order_decision_refusal` and vectors
+  `contracts/governance/v1/first-order-decision-vectors.json`.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** an appeal (a 31402 with an `appeal` tag) is now checked before storage
+  for standing, the cited decision and the case state, and reopens the case before it is stored: a refused appeal is
+  `OK false` (`blocked: appeal_no_standing`, `appeal_target_missing`, `appeal_target_mismatch`,
+  `case_not_appealable:<state>`, `case_missing`) and is neither stored nor broadcast; of two appeals of one case one is
+  stored (KF-43). New core rule `nostr_bbs_core::governance::appeal_refusal` and vectors
+  `contracts/governance/v1/appeal-vectors.json`; no existing golden file changed.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** a decision is superseded at most once, and the relay stores at most one
+  successor per decision. A superseding kind-31403 is now checked before storage by everything its projection checks
+  (target, case, chain head, authority, stated reason, supersedable state, human decider on a high case, self-review) and
+  refused with `OK false` and `blocked: <token>`; the relay then takes the target's successor slot with one conditional
+  update before storing the event, projects it before the `OK`, and withdraws it (giving the slot back) if the projection
+  does not commit. Before, the only pre-storage check read a mark that the projection wrote after the `OK`, so a
+  supersession whose projection was refused, or two arriving together, left two stored and broadcast successors of one
+  decision with at most one projected (KF-41, reported from VisionClaw). The loser of two concurrent supersessions gets
+  `blocked: supersession_target_already_superseded`; a repeat of a stored supersession is now `OK true` instead of
+  `error: failed to save event`. New contract vectors `contracts/governance/v1/supersession-vectors.json` and the core
+  rule `nostr_bbs_core::governance::supersession_refusal`; no existing golden file changed.
+- **`nostr-bbs-forum-client`, `nostr-bbs-core`:** a board card whose pending move rests on a kanban request made before the
+  `kanban-approval:` namespace now shows an "ask again" badge, the notice "This request predates the current format: ask
+  again." and an "Ask again" button that raises a new request, instead of Approve and Reject buttons that only failed
+  (the decision builder refuses such a request). Decided legacy requests can still be finalised.
+  `nostr_bbs_core::kanban_request_predates_namespace` is the shared test. Nothing changes for data the relay holds; the
+  runbook `docs/runbooks/governance-case-ownership.md` gives the count query.
+- **`nostr-bbs-relay-worker`:** an event whose projection needs a table the schema pass has not completed is refused
+  before storage with `error: relay schema incomplete (<table>); retry later`, instead of being stored and acknowledged
+  without its projection. Applies to 31402, 31403, 1984, the moderation kinds, kind 0 and kind 40; each
+  table is probed once per isolate with every column the pass gives it. A 31402 whose case upsert fails after storage is
+  now withdrawn and refused (`error: the relay could not record the request's case; retry`). Tests take every column the
+  pass adds away in turn, and whole projection and flag-gated tables.
+- **`nostr-bbs-relay-worker`:** an isolate runs one schema pass at a time. Requests that arrive while a pass is awaiting
+  skip the gate (served with the schema the database has) instead of each starting another pass, so the five-attempt cap
+  and the backoff now hold under concurrent requests. A request dropped mid-pass releases the claim
+  without counting an attempt.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay answers `OK false` with `blocked: case_held_by_another_request`,
+  and does not store the request, when a kind-31402's case would not take it: the case named by its `d` belongs to another
+  author, is decided, or holds a request at least as new. Before, the request was stored and acknowledged while the case
+  kept the other author's request (the result of the case upsert was discarded), so a publisher whose predictable case id
+  another registered agent had taken could not tell, and every decision bound to the other request.
+  The request is now projected before the `OK` and the case read back; a request that lost a race to another first
+  request is withdrawn and refused the same way. New contract vectors
+  `contracts/governance/v1/request-case-holding-vectors.json`, no existing golden file changed. New read-only admin route
+  `GET /api/admin/governance/unregistered-cases` lists cases outside the kanban namespace whose creator is not an active
+  registered agent; runbook `docs/runbooks/governance-case-ownership.md`. Nothing is cleaned up; the per-agent case-id
+  namespace that would stop the squat is written up as options for the owner (ADR-2024 note).
+- **`nostr-bbs-relay-worker`:** a schema pass that fails no longer reruns on every request. After an `ALTER TABLE ... ADD
+  COLUMN` error other than `duplicate column name`, the pass probes for the column and counts it done when present, whatever
+  the error said (as the auth worker's bootstrap does); a pass that still fails is retried by each isolate at most five times,
+  30 s, 1, 2 and 4 minutes apart, and each failed attempt logs one `schema_gate:` line naming the failing statements. Before,
+  an unrecognised error wording, or a transient D1 "overloaded", reran the whole pass (triggers, the probe-blinding `DELETE`,
+  indexes) on every request in every isolate. Runbook notes and its "if something goes wrong" table
+  updated.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay refuses a kind-31402 at ingest when it breaks the kanban
+  namespace, whoever signs it: a kanban approval request (`k=30302`) whose `d` is not `kanban-approval:<id>`
+  (`blocked: kanban_request_outside_namespace`), and any other 31402 whose `d` starts with `kanban-approval:`
+  (`blocked: kanban_namespace_reserved`). Before, any member could publish a kanban request with a governance case's `d`
+  before the agent asked; the case then belonged to the member, the agent's request never took it over, and every human
+  decision on the agent's request was refused before storage (KF-39). The rule is
+  `nostr_bbs_core::kanban_namespace_refusal`; new contract vectors `contracts/governance/v1/request-namespace-vectors.json`,
+  no existing golden file changed. A case already opened by a member's request under a governance id stays as it is.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** the relay's schema pass ignores only `duplicate column name` from an
+  `ALTER TABLE ... ADD COLUMN`; any other `ALTER` failure fails the pass, so the stamp is not recorded and the next request
+  runs it again. Before, every `ALTER` error was ignored, so a transient failure of the `recipient_keys.proof` `ALTER` (which
+  `0012` no longer creates) would have recorded the stamp without the column. A missing `event_tags` is still tolerated for
+  its one `ALTER` (the pass never creates that table). The auth worker's column step already re-probed after a failed
+  `ALTER`; it now reports the `ALTER`'s own error. The migration contract tests inject a non-duplicate failure into every
+  `ADD COLUMN` of both workers.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-core`:** the relay refuses, before storing it, a kind-31403 decision whose `e` does
+  not cite the request its case (its `d`) holds (`blocked: decision_case_missing`, `decision_cites_no_request`,
+  `decision_request_not_case_request`). Before, such a decision was stored and only its projection refused, and storing it
+  replaced the signer's earlier decision on that case: since the KF-37 fix a member could make a kanban request reuse a
+  live case's `d`, so an admin's approval of it evicted their own decision on that case (KF-38). Kanban requests now carry
+  `d` = `kanban-approval:<random>` (`KANBAN_APPROVAL_D_PREFIX`), and the kanban decision builders refuse any other request
+  (`KanbanError::RequestOutsideKanbanNamespace`); a kanban request made before this change must be raised again. New
+  contract vectors: `contracts/governance/v1/response-binding-vectors.json`.
+- **`nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`:** tests now pin the migration contract (the numbered files are
+  apply-once; `ensure_schema` and the auth bootstrap are the idempotent path; no repeated number beyond the two `0015`
+  files; no unlisted destructive statement from `0012` on). Three fixes found by them: `0012` no longer creates
+  `recipient_keys.proof` (so `0013` applies after it), `ensure_schema` adds `agent_registry.panel_address` after it creates
+  `agent_registry`, and creates `idx_broker_cases_stale_after`. Operator procedure:
+  [`docs/runbooks/applying-pending-relay-schema-changes.md`](docs/runbooks/applying-pending-relay-schema-changes.md).
+- **`nostr-bbs-core`:** `contracts/nip59/v1/` is a vendorable NIP-59 unwrap conformance corpus (13 gift wraps, one per
+  link of the trust chain: wrap kind and signature, wrap decrypt, seal kind, signature and decrypt, rumor kind, and the
+  rumor's author bound to the seal's signer), generated deterministically and checked against `unwrap_gift_kind` by
+  `tests/nip59_conformance.rs`. Test and data only; no code change.
+- **Docs:** the relay runbook's deploy step (`docs/runbooks/applying-pending-relay-schema-changes.md` section 5) now uses the
+  DreamLab website's dispatch-only relay job (`workers-deploy.yml`, `target` = `relay`) and keeps the hand procedure as the
+  fallback; the cited "RUNBOOK §9" is gone from the website. Still never run against a live account.
+- **Docs:** the kit publishing section of `docs/BASELINE-architecture.md` gains a release checklist: a change to a published
+  crate bumps its version in the same pull request, because `nostr-bbs-config` `1.0.0-beta.23` now names two different
+  sources (the published crate and the source from `5dcdc6fd`).
+- **`nostr-bbs-relay-worker`, `nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-core`:** the relay publishes its
+  ADR-2024 rollout mode in NIP-11 (`nostr_bbs.panel_binding`: `mode`, and the tiers at which a decision needs a rationale).
+  The client's tier preview follows it (the bound rule under `enforce`) and takes the default tier from the relay's
+  document; the kanban card asks for a rationale, and sends it as the 31403's `reasoning`, only when the relay will require
+  one. With `GOVERNANCE_PANEL_BINDING=warn` (the default) nothing a member or admin sees changes.
+- **`nostr-bbs-poker-citizen`:** a payment claim whose transaction id is 64 characters but not hex is ignored, so it no
+  longer starts the grace that lets a debtor sit before the chain shows the payment (DW-POKER-CLAIM-NONHEX-TXID).
+- **`nostr-bbs-relay-worker`, `nostr-bbs-client-core`, `nostr-bbs-forum-client`:** ADR-2014 phase 1 items: the admin member
+  list returns each member's trust level, suspension and silence, and the member table shows them instead of a fixed `TL0`
+  and an always-off silence switch; the relay's whitelist writers store pubkeys in lower case. No schema change.
+
+- **`nostr-bbs-core`:** gift-wrap rumor serialised in a fixed key order (plaintext bytes change, rumor id does not);
+  kanban 31403 decisions carry the request's `d` and so join its case (KF-37); ADR-2024 `effective_tier_bound` and
+  panel addresses; `contracts/nip98/v1/` conformance corpus; the ontology deadline parser no longer panics on
+  multibyte input.
+- **`nostr-bbs-relay-worker`:** the schema gate's stored stamp now includes `PUSH_ENABLED`, `RECIPIENT_KEYS_ENABLED`
+  and `ZONE_GROUPS_ENABLED`, so switching a flag on at deploy time creates its tables; the wrangler template declares
+  `RECIPIENT_KEYS_ENABLED` and `ZONE_GROUPS_ENABLED` (`"false"`). Panel binding behind `GOVERNANCE_PANEL_BINDING`
+  (`warn`); zone epoch claims checked against the owner's epoch registry.
+- **`nostr-bbs-client-core`:** a restored local-key session whose stored secret does not derive its stored pubkey is
+  refused and cleared; an event returned by a NIP-07 extension is verified (id, signature, session key, and the kind,
+  tags and content asked for) before use.
+- **`nostr-bbs-bbs-client`:** the app rebind shows a failed bake as a failure instead of "Rebind complete!".
+
+- The delegated Stratum terminal, voice and telemetry now live only in the retro BBS at `#/stratum`. The terminal opens first, follows the BBS palette and displays live output. Switching accounts or nodes clears the session. The main forum retains administration, invitations and private storage.
+
+## [1.0.0-beta.23] — 2026-12-19
+
+`nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` move together from `1.0.0-beta.22` to
+`1.0.0-beta.23` in lockstep.
+
+- **`nostr-bbs-config`:** extends `[stratum]` with `[[stratum.mesh_nodes]]` (federated Stratum nodes with alias,
+  canonical origin, `did:nostr`, BBS phosphor theme, and tmux session name) and `default_delegated_pubkeys` (operator
+  pubkeys enabled by default for the cross-federation Stratum interface), projected by `forum-env` into
+  `STRATUM_MESH_NODES` and `STRATUM_DELEGATED_PUBKEYS` (ADR-2046). Adds `STRATUM_MESH_COHORT` (`"stratum-mesh"`).
+- **`nostr-bbs-client-core`, `nostr-bbs-forum-client`, `nostr-bbs-bbs-client`:** adds the gated cross-federation
+  Stratum Mesh workspace (`/stratum` and `#/stratum`) with three BBS-styled tabs — `[1] BBS TEXT` (pure-Rust VT100/ANSI
+  emulator with geometric 2×4 Braille `<canvas>` rendering, mobile accessory keybar, and tmux window switchers),
+  `[2] CAPYBARA VOICE` (`stratum-animation` `0.1.0-alpha.30` animated capybara with client-side Web Speech STT/TTS,
+  explicit browser vendor privacy consent, editable sanitised draft confirmation, and Layer 1 server speech fallback
+  hook), and `[3] TELEMETRY` (`stratum-animation` federation globe & terrain with live CORS node reachability probes).
+  Upgrades `stratum-node-core` to `=0.1.0-alpha.30` and adds `stratum-animation = "=0.1.0-alpha.30"`.
+- **Admin delegation controls:** adds the global **Cross-Federation Stratum Interface (Delegated Users)** checkbox in
+  Admin → Settings (`stratum_federation_enabled`, default `true`) and per-user **Stratum Mesh** delegation checkboxes in
+  Admin → Users (backed by the existing whitelist cohorts API with zero D1 migration), enabled by default for
+  configured `default_delegated_pubkeys`.
+- **Previously unreleased on `main`:**
+  - Merged topics show every post in date order, regardless of the chosen main topic.
+  - Forum admins can [merge topics](docs/forum-access.md#merge-topics), review similar titles and undo a merge within a section.
+  - Added recent visitors with per-account browser opt-out below the forum section description. See [section privacy](docs/forum-access.md#recent-section-visitors).
+  - The forum and BBS sync encrypted read positions and recent post acknowledgements across sessions using the same key. Opening a section no longer clears its replies. See [read progress](docs/forum-access.md#read-progress-across-sessions).
+  - Admins can tick multiple accounts and group them in one reversible operation. The whitelist uses indexed profiles, retries transient reads and distinguishes failed loads from empty lists.
+  - [Member access](docs/forum-access.md) now includes private sign-in links, expandable admin groups, retryable zone invites and issuer-side encrypted grants. Auth setup runs once per warm isolate.
+
+## [1.0.0-beta.22] — 2026-12-10
+
+`nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` are published together at
+1.0.0-beta.22, in lockstep. Only `nostr-bbs-core` changed in source since 1.0.0-beta.21: a behaviour change in the
+NIP-98 verifier, a new public `is_canonical_pubkey`, and a new `pod_layout` module behind the `did` feature (details in
+`crates/nostr-bbs-core/CHANGELOG.md`). Config and mesh have no source change, and rate-limit's source is unchanged (its
+packaged manifest now requires `solid-pod-rs` 0.5.0-alpha.27, and it verifies tokens through core), so the four stay one
+version. No public item is removed or changed in signature, so the release is not breaking for the Rust API.
+
+- **`nostr-bbs-core` (behaviour change):** `nip98::verify_token_full`, and so every verifier built on it
+  (`verify_token`, `verify_nip98_with_replay`, and the `nostr-bbs-rate-limit` entry points), refuses a token whose
+  `pubkey` is not exactly 64 **lower-case** hex characters (`Nip98Error::InvalidPubkey`, whose message now says so). It
+  used to accept upper case, which verifies because the event id covers the pubkey as written, so one key could present
+  as two identities that string comparisons (pod names, ACL agents, quota rows) treat as different. A client that signs
+  with an upper-case pubkey field must lower-case it; every client of this kit already does. New helper
+  `nip98::is_canonical_pubkey`; new `pod_layout` module (feature `did`) with the recorded WebID layout of a pod.
+- **`solid-pod-rs` 0.5.0-alpha.27** (was alpha.24; still a caret requirement) for core's `did` feature and for
+  rate-limit.
+- Config and mesh: no change; they move with the others.
+- Unpublished application crates (workers, forum and BBS clients, bulk import, preview fetcher) keep their own
+  versions and build from source. `nostr-bbs-setup-skill` (1.0.0-beta.10) is unchanged since the last release and its
+  `^1.0.0-beta.10` dependencies accept beta.22; `nostr-bbs-ascii` was released on its own as 1.0.0-beta.11 and
+  1.0.0-beta.12 (sections below) and is not part of this release.
+
+### Changed
+
+- **New member pods get a JSON-LD WebID card at `profile/card.jsonld`; existing pods keep `profile/card` and their
+  `…/profile/card#me` WebID for ever.** `solid-pod-rs` moves to `0.5.0-alpha.27` (its `Layout` helpers and
+  `generate_webid_jsonld`; the unsuffixed `webid_url` and `generate_webid_html` are byte-identical, and a golden test
+  captured from the previous release pins every Legacy output: DID document, WebFinger answer, card HTML, WebID URLs).
+  Each pod's layout is **recorded**, in the new nullable `quota_usage.profile_layout` column of the shared auth D1
+  database (`NULL` = Legacy, `jsonld` = JSON-LD, anything else an error; every existing row stays `NULL`), and is never
+  inferred from which files exist. The column is added at worker start-up like `limit_explicit`, and
+  `crates/nostr-bbs-auth-worker/migrations/0006_quota_usage_profile_layout.sql` mirrors it. Provisioning records the
+  layout first, writes every object create-only, and writes the root marker last, so an interrupted creation resumes
+  under the same layout; re-provisioning an existing pod, or a key that already has a `quota_usage` row, never rewrites
+  it, adds a card in the other layout or changes its WebID. The DID document, WebFinger `self` link, `.provision` and
+  `/.pods` answers, `/api/profile` and the BBS client's WebID all follow the recorded layout; a failed or unknown
+  recorded layout answers 503, never Legacy. `profile/card.jsonld` is served as `application/ld+json`, validated on PUT
+  and PATCH (422) for a JSON-LD pod, and 404 when absent (never generated); on a Legacy pod it is an ordinary document.
+  The pod browser lists both card paths and signup shows the WebID the pod worker reports.
+- **The D1 row is the only decider of a pod's layout.** Provisioning inserts a proposal (`NULL` when anything is stored
+  under the pod's prefix, `jsonld` when nothing is) with `ON CONFLICT DO NOTHING`, reads the row back and follows it, so
+  two concurrent first provisions can no longer leave one pod with both cards. Any authorised write or delete on a pod
+  ensures the key's row exists first, by the same rule provisioning uses (objects stored: `NULL`; nothing stored: `jsonld`), so a new member's first write does not fix them as Legacy. On a pod recorded as JSON-LD, creating or changing `profile/card` is refused
+  (409). Rollout needs a one-off backfill of `NULL` rows for existing pods, **before** this version is deployed:
+  [`docs/runbooks/profile-layout-rollout.md`](docs/runbooks/profile-layout-rollout.md), with
+  `nostr-bbs-import pod-layout-backfill --pod-quota-mb <POD_QUOTA_MB>` to generate the SQL from an R2 listing. A bulk-import `quota.sql` now records
+  every imported member with a `NULL` layout.
+- **Behaviour change for existing members: `/api/profile` answers with the stored card's real content type.** It used
+  to label the legacy HTML card `application/ld+json`; it now says `text/html`, with a sandboxing
+  `Content-Security-Policy` and `X-Content-Type-Options: nosniff` (the HTML is member-editable). The body bytes are
+  unchanged. A JSON-LD card is `application/ld+json`.
+- **Behaviour change for existing members: the DID document and the WebFinger answer now read D1.** For a Legacy member
+  they are byte-identical to the previous release, but during a D1 outage they answer 503 (`layout_unavailable`) where
+  the previous release answered from the key alone. A failed or unknown layout read is never answered as Legacy.
+- **Behaviour change for existing members: writes, deletes and ACL edits ensure the pod's row first.** Every
+  authorised write, `DELETE` or owner ACL change on a pod now begins with a D1 `INSERT … ON CONFLICT DO NOTHING` of the
+  key's `quota_usage` row (never changing an existing one). During a D1 outage these requests answer 503
+  (`layout_unavailable`) where they used to work for a member whose row already exists. And an authorised write that
+  then fails (404, 413, 422) on a key that never had a row still leaves that row behind, which records the key as
+  Legacy.
+- **Known limit.** A key that is given a `quota_usage` row by another route before it has a pod (the admin `/.quota`
+  call, a bulk-import `quota.sql`, a zone-media write, the owner's own first upload) is recorded as Legacy and
+  provisions as Legacy. A Legacy pod deprovisioned before this release has no row and looks new.
+- **Fixed: a pod key has one spelling.** The NIP-98 verifier (`nostr-bbs-core`) refuses a token whose pubkey is not 64
+  lower-case hex characters (it used to accept upper case, so one identity could sign for a second pod name), and the
+  pod worker lower-cases every pod key from a path or body, including `POST /.pods`, `…/.provision`, and the public DID
+  document and WebFinger lookups (an upper-case lookup now answers with the lower-case DID and WebID), so a second R2
+  namespace, quota row and `did:nostr:` identity cannot be created for the same member.
+- `POST /pods/<key>/.deprovision` keeps a `quota_usage` row for the pod (creating it, with no layout, if the pod never
+  took a write) so a Legacy pod that is torn down and provisioned again stays Legacy and keeps its WebID.
+- A pod's objects are written create-only during provisioning (an existing object is never replaced), and the root
+  container marker is written last.
+- **Stratum client: `stratum-node-core` `=0.1.0-alpha.16` (profile card is JSON-LD).** `nostr-bbs-client-core` moves
+  its exact pin from alpha.14 and reads and writes the member's Stratum card at `profile/card.jsonld`
+  (`application/ld+json`, WebID `…/profile/card.jsonld#me`) with the ACL at `profile/card.jsonld.acl`, through the
+  crate's own `profile_card`, `profile_acl` and `profile_card_path`. The join flow now passes the card's absolute URL to
+  `card_names_owner`, and treats a card reply as published only when its `Content-Type` is exactly
+  `application/ld+json`: a `charset` parameter, `text/turtle` or no type leaves the card as "not ours", which the flow
+  never overwrites. A node still on alpha.14 or alpha.15 does not publish the new path, and an alpha.16 node does not
+  publish the old one, so deploy the client after the nodes upgrade; a member whose card is unpublished repairs it
+  with `stratum profile init`. Nothing changes in the forum's own pod worker, auth worker or their WebIDs. Crate
+  versions are not bumped.
+
+## nostr-bbs-ascii 1.0.0-beta.12 — 2026-12-09
+
+`nostr-bbs-ascii` moves from 1.0.0-beta.11 to 1.0.0-beta.12 on its own; no other crate is re-released. **Not breaking:**
+the public API is unchanged, and the output is identical for every input that rendered correctly before. `render_luma`
+computed its sampling positions as `cy * src_h` and `cx * src_w` in `u32`, which passes `u32::MAX` for a very long image
+within `MAX_PIXELS` (a 10.8 M × 1 PNG at 400 columns, or 1 × 15 M at 300 rows): debug builds panicked and release builds
+sampled the wrong pixels. The sampling, the area guard and the source index are now computed in `u64`; the area guard
+used to wrap for declared dimensions such as 65 536 × 65 536 and accept an empty slice. `to_plain`, `to_html` and
+`to_ansi` no longer panic on an empty render, and `to_plain` sizes its buffer from the cells rather than the public
+`cols`/`rows` fields. Details are in `crates/nostr-bbs-ascii/CHANGELOG.md`.
+
+## nostr-bbs-ascii 1.0.0-beta.11 — 2026-12-09
+
+`nostr-bbs-ascii` moves from 1.0.0-beta.10 to 1.0.0-beta.11 on its own. It was last released in lockstep with the kit at
+1.0.0-beta.10 and has not followed the kit line since. This heading is not the kit's `[1.0.0-beta.11]` of 2026-09-14,
+further down. The changes since 1.0.0-beta.10 come from #127 and are itemised in `crates/nostr-bbs-ascii/CHANGELOG.md`.
+**Breaking:** `AsciiError` is `#[non_exhaustive]` and gains `NotAnImage`, which is now returned for non-image bytes
+that used to return `Decode`. Also, `render_bytes` checks the header against `MAX_PIXELS` before decoding, bounds
+decodes with the new `MAX_DECODE_BYTES`, and downscales a JPEG during decode. The crate now has a README, a CHANGELOG
+and docs on every public item. No other crate is re-released: `nostr-bbs-setup-skill` 1.0.0-beta.10 differs from its
+published source by one `clippy::double_must_use` allow attribute only.
+
+## [1.0.0-beta.21] — 2026-12-09
+
+`nostr-bbs-core`, `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit` are published together at
+1.0.0-beta.21, in lockstep. Core, config and rate-limit changed since 1.0.0-beta.20; mesh has no source change and moves
+with them so the four stay one version (it depends on config, whose public schema changed). Core's own changes are
+itemised in `crates/nostr-bbs-core/CHANGELOG.md`. The application crates (workers, forum and BBS clients, preview
+fetcher) are not published; deployments build them from source. `nostr-bbs-setup-skill` (1.0.0-beta.10: no change
+since 1.0.0-beta.20, no use of the removed native-pod items, and its `^1.0.0-beta.10` dependencies accept beta.21) is
+not re-released. `nostr-bbs-ascii` (1.0.0-beta.10) changed in #127 but does not depend on the four and is not part of
+this release.
+
+- **`nostr-bbs-config` (breaking):** the `[stratum]` section replaces `[native_pod]` (ADR-2045, entries below);
+  `ForumConfig::native_pod` and `schema::NativePod` are removed, while a leftover `[native_pod]` table is still accepted
+  and ignored. Also new since 1.0.0-beta.20: `[[zones]] channels` pins and the `validate-zone-config` command,
+  `[preview].allowed_hosts`, per-zone search mode, the `history_from_epoch` floor, the key-rotation-on-removal setting
+  (ADR-2040, off by default), poker group no-limit settings (ADR-2041, ADR-2042), and `forum-env` projection of
+  `[stratum]` into `window.__ENV__`.
+- **`nostr-bbs-core`:** precomputed-conversation-key NIP-44 and sealed-envelope helpers, `sealed::OriginalSealer`,
+  outer topic and reply tags on sealed envelopes with a stricter outer-shape check on open, kanban approval-column
+  checks, `BootProfile` bound to the baked identity's pubkey, and the zone-rotation SQL used by ADR-2040.
+- **`nostr-bbs-rate-limit`:** `verify_nip98_at` and `verify_nip98_at_with_store` check a NIP-98 token against the
+  request-arrival time for workers that read a large body first, capped at `MAX_TRANSFER_SECS`, with replay rows kept
+  for `ARRIVAL_REPLAY_TTL_SECS` (pod worker attachment uploads, #162).
+
+### Kit tags `v1.0.0-beta.21-rc.1` to `-rc.3` (2026-11-22)
+
+Kit tags `v1.0.0-beta.21-rc.1` (da08b53, #89) and `v1.0.0-beta.21-rc.2` (3c48e26, #90 to #94). Only the relay worker and
+the forum client changed; the four published library crates are unchanged since 1.0.0-beta.20. None of this has been
+exercised in a browser or against a live relay at the time of writing: the PR threads record that the live test follows
+the repin. Operator procedure for the upgrade: [`docs/runbooks/relay-deletion-and-tombstones.md`](docs/runbooks/relay-deletion-and-tombstones.md).
+Decisions: [ADR-2033](docs/adr/ADR-2033-nip09-tombstones-member-deletion-gate-and-deleter-scoped-sync.md),
+[ADR-2034](docs/adr/ADR-2034-absence-is-reported-only-after-an-authenticated-answer.md), and the 2026-11-22 section of
+[ADR-2016](docs/adr/ADR-2016-end-to-end-encrypted-zones.md).
+
+> Note 2026-11-23: kit tag `v1.0.0-beta.21-rc.3` (`fd31193`, #98) followed, and the operator has since run the
+> encrypted-zone cold link live on a deployment of `fd31193` (entry below). The rest of this section is not re-verified live.
+
+### Native pod tier removed (ADR-2045)
+
+The self-hosted native pod tier of ADR-093 is gone. It was dead or broken in the kit: the `[native_pod]` section was
+parsed and never read, the client's native card appeared only when the build-time `NATIVE_POD_URL` was set, and the
+admin "Provision" button called an auth-worker route that forwarded a shared admin key to an external pod server and
+relayed its answer verbatim (CLOSEOUT-SECURITY-AUDIT findings on the provision forwarder and the unvalidated section).
+
+- **Auth worker:** `POST /api/native-pod/provision` and its handler are deleted; the route now falls through to 404. The
+  `NATIVE_POD_URL` var and the `NATIVE_POD_ADMIN_KEY` secret are no longer read. Operators can delete both after
+  deploying this worker.
+- **Forum client:** the native pod probe and card on `/pod` and the admin "Provision Native Pod" panel are deleted, as is
+  the `?tab=nativepods` alias. The Workers pod tier, its git probe and `GitPanel` are unchanged.
+- **`nostr-bbs-config` (breaking):** `ForumConfig::native_pod` and `schema::NativePod` are removed. A leftover
+  `[native_pod]` table in `forum.toml` is still accepted and ignored, pinned by a test, so a deployment can repin before
+  deleting it.
+- `scripts/anti-drift-lint.sh` rule 4 refuses `NATIVE_POD`, `NativePod` and the provision route in `crates/`.
+- **Operator action required** if you ran the native tier: `wrangler secret delete NATIVE_POD_ADMIN_KEY` (and
+  `NATIVE_POD_URL`, if set as a secret) on the auth worker; revoke or rotate that admin key on, or decommission, every
+  native pod server that accepted it; remove the `NATIVE_POD_URL` variable from CI. Removing the binding from
+  `wrangler.toml` deletes neither.
+
+### Stratum steward invitations from the admin Users tab (ADR-2045, proposed)
+
+A forum administrator whose key the Stratum node lists in `membership.stewards` sees "Invite to private storage" in the
+admin Users tab. Everyone else sees nothing: the panel appears only after a signed probe the node answers as a
+steward's. The steward picks a member; the node issues an invitation bound to that member's key, within its free
+capacity; the forum shows the link `<site>/pod#stratum-join=<invitation>` to copy, or sends it by encrypted direct
+message. Not a steward, the steward's own key, a key the node's administrator removed (only the administrator can
+re-admit it), a key that is already a member, no free slots, invitations off, an earlier workspace present and other
+refusals each have their own message. The steward route is new in Stratum 0.1.0-alpha.14, now released; no published
+crate exposes its request and answer types, so they stay local copies. A test compares them with a hand-written mirror
+of the alpha.14 controller's shapes, checked against the source by review; it would not detect a change on the node. A
+401 to the steward check is not read as "not a steward": the gate gives it both to a signature it did not accept and,
+while its gate-wide signature budget is spent, to a validly signed non-steward. The panel stays hidden, the console
+says both, and the check is not retried; it runs when the admin members list is opened from another view, and a click
+on the view already showing sends none. After a 429 the next attempt is newly signed with the same operation id, never
+resent. The operation id is also kept after a lost answer, 500, 502, 504 and any 503 but `runner_unavailable`, when the
+node may have issued, so trying again returns the same invitation instead of a second one holding another slot. The
+node's answer is read ignoring fields a newer node adds. Requests to the admission and steward routes send only
+`Accept`, `Authorization` and `Content-Type`, the node's narrower preflight list there.
+
+The membership probe now asks `GET /api/v1/admission/operation` after a 403 on the member's pod root, because a
+redeemed but still reserved key gets the same 403 as a key with no membership. Join polling follows the node's own
+client (250 ms doubling to 2 s) and honours `Retry-After`.
+
+### Private storage card and in-app join on a Stratum node (ADR-2045, proposed)
+
+When `window.__ENV__` names a node (`STRATUM_ORIGIN`, `STRATUM_NODE`), signed-in members see a "Private storage" card
+on `/pod`. Without the pair nothing is shown. Requests go from the browser straight to the node, signed by the member's
+own key; the node must list the forum's origin in its browser origins before any of this works.
+
+- **Membership:** a signed `GET` of the member's own pod root. Unreachable, origin not allowed, timed out, clock and
+  rate refusals are each a stated state with "Try again". The node-wide admission operation read is used only during a
+  join or on "Check membership".
+- **Files:** list folders, preview text and raster images, download, upload (create-only, with an offered replace on a
+  conflict) and delete files. `GET`, `HEAD`, `PUT` and `DELETE` only; no git on this tier.
+- **Join:** an invitation from `#stratum-join=<id>` (removed from the address bar at once) or pasted; the node's notice,
+  pinned to the configured node and origin, shown verbatim and accepted explicitly; then the node's own sequence
+  (redeem only if no membership, poll, profile card and access rules, confirm). A lost redemption is never resent.
+- `client-core` now depends on `stratum-node-core` `=0.1.0-alpha.14` at runtime (it is `publish = false`); no new
+  `getrandom` entry is needed for wasm32.
+
+### Stratum node for private member storage: config and request primitives (ADR-2045, proposed)
+
+The first half of the replacement. Nothing is shown to members yet: the private storage card and the in-app join
+follow, and need the Stratum gate's cross-origin support.
+
+- **`nostr-bbs-config`:** an optional `[stratum]` section with `origin` and `node`, both or neither. `origin` must be a
+  canonical `https` origin under the node's own rules (lowercase host, optional non-default port, no path, query,
+  fragment or trailing slash), because the node compares signed URLs byte for byte; `node` must be `did:nostr:` plus
+  64 lowercase hex. Unknown keys are refused. New `stratum` module (`StratumNode`) and `client_env` module, and a
+  `forum-env` command that prints the `STRATUM_ORIGIN` / `STRATUM_NODE` pair from the validated `forum.toml` (JSON, or
+  with `--script` a `<script>` merging into `window.__ENV__`) for the deploy step to inject.
+- **`client-core`:** `auth::nip98::nip98_unsigned_event` and `sign_nip98_token` factor the signer-path builder out of
+  `create_nip98_token_with_signer` (tags and their order unchanged). A new `stratum` module reads the node from
+  `window.__ENV__` with the config rules, builds pod URLs that need no percent-encoding, models requests so that a body
+  travels exactly with PUT and POST, and signs immediately before `fetch` with a nonce.
+- A native test proves the forum's tokens verify under Stratum's own `verify_request` (`stratum-node-core`
+  `=0.1.0-alpha.14`, the same exact pin client-core depends on).
+
+### Unread: a dot per topic, unread-topic counts per section, and a floor
+
+A member reported that unread state could not be trusted: the index chips missed sections not opened for days, and in a
+section the only signal was title weight, which marked nearly every topic. Four changes, all in the clients:
+
+- **A floor per account.** Everything at or before it counts as read in every topic. It is set once per browser to 14
+  days before the account's marks first load there, so a topic never opened in this browser is unread only for recent
+  activity, not for its whole history. "Mark all read" on the forum index moves it to the present.
+- **A dot on unread topic rows**, as well as the bold title, in the forum; the retro board's NEW follows the same rule.
+  Both now also honour a followed topic's read marker, so a followed topic read on another device no longer shows unread.
+- **Section chips count unread topics from the relay.** The forum index and a zone's section cards ask the relay's section
+  stats ([ADR-2038](docs/adr/ADR-2038-one-request-returns-a-section-s-topic-stats.md)) for each section, one request at a
+  time, and show "N unread": topics whose latest activity is newer than the reader's mark and floor. A section not loaded
+  this session is counted, a glance at a section no longer clears its chip, and reading a topic lowers the count. Where
+  the stats are unavailable (signed out, an older relay, a refusal) the chips fall back to posts since the last section visit.
+- The relay's section stats list only posts carrying the topic marker, so a reply to an older, unmarked thread is not in
+  the count. A section card therefore still shows "N since last visit" (or "New since last visit") when no listed topic is
+  unread but posts have arrived since the reader's last visit; "Mark all read" clears that too. A stats request that times
+  out or is refused as busy or rate-limited is asked again, up to three times.
+- Read state is still kept per browser. Carrying it between devices is the next change.
+
+The model is described in [`docs/audit/2026-12-06-unseen-posts.md`](docs/audit/2026-12-06-unseen-posts.md).
+
+### Emoji picker: the full set, searchable, fetched on demand
+
+The composer and the reaction bar share one emoji picker: their quick row first, then recently used, the member's own
+emoji (add and remove as before), and "More" with every emoji up to Emoji 15.0 by category, a skin-tone choice and a
+search box ("happy" finds 😀, `:tada:` finds 🎉). The catalogue is a separate file fetched the first time "More" or
+search is used, not part of the app bundle (which grows by about 21 KB gzip); if it cannot load, the quick, recent and
+own tiers still work and a Retry appears. Source data: emojibase-data 18.0.0, MIT ([ADR-2044](docs/adr/ADR-2044-emoji-catalogue-is-fetched-on-demand-not-compiled-in.md)).
+
+### Topic rows: no bell
+
+The subscribe bell is gone from topic rows, and so is the row padding reserved for it. On touch and pen, swiping left
+still subscribes or unsubscribes, and swiping right still copies the topic's link. With a mouse or keyboard, open the
+topic and use its Subscribe button (`aria-pressed`, focus ring), which is unchanged. The subscribed-topics panel's empty
+state now says this.
+
+### Poker: group no-limit tables for the chain asset
+
+`[poker.group] money = true` with a house seat started with `--group-max-seats N` (3 to 9) adds group tables to the chain
+tables: open one or join one listed, it deals when full or 45 s after its third member, no-limit, the house dealing with
+no seat of its own. Seats go in pubkey order and the button is drawn from the shuffle, so the house chooses neither. When
+the hand ends your browser replays it and checks the house's account of who pays whom (`group::bind_group`) before paying;
+each loser pays each winner it owes with its own transfer, memos `hand:<root>` and `from:<payer>`, and the house clears a
+debt only from that debtor's own payment. A slow member is checked or folded after 90 s. The protocol stays version 1:
+every new field is additive. The forum shows group tables only where its house seat deals them, so a deployment that opts
+in before restarting its house seat stays heads-up. Decision: [ADR-2042](docs/adr/ADR-2042-group-money-tables-settle-one-transfer-per-debt.md).
+
+### Poker: group no-limit at the practice table, opted in per deployment
+
+`[poker.group] practice = true` (with `max_seats`, 3 to 9, default 6) adds "No-limit, N seats" to the practice tab: you
+and a house bot in every other seat, the bet sized with a slider, a number field and quick sizes (min, half pot, pot, all
+in), and positions shown as BTN, SB and BB. It is for practice chips only, shown flat (the 3D table seats two), and not
+coached. This is the forum client only: the BBS poker door stays heads-up. Omit the section and nothing changes: `POKER_CONFIG` stays byte-for-byte as before. Money tables stay heads-up
+limit. `tests/multiway.rs` holds the Rust engine to the JavaScript on 120 recorded 3 to 9 seat no-limit hands with side
+pots. Decision: [ADR-2041](docs/adr/ADR-2041-group-no-limit-tables-opted-into-per-deployment.md).
+
+### Relay: `WRITES_CLOSED` retires a relay without losing its history
+
+Set the relay worker var `WRITES_CLOSED` to a short message (for example where the new relay is) and every `EVENT` is
+refused with `["OK", id, false, "blocked: this relay is closed to writes: <message>"]` before any other check: nothing is
+stored, admitted or broadcast. `REQ`, `COUNT` and NIP-42 `AUTH` keep working, so the old relay stays readable for
+switch-back and as a record. Unset or blank leaves writes open. HTTP admin endpoints are not affected. Why: a relay kept
+after a move kept answering `accepted` to writes nobody read, so forgotten clients and agents looked healthy.
+The deployment-specific `e2e-smoke-test.mjs` and `e2e-forum-test.mjs` (unreferenced since May, hard-coded to one
+deployment's retired workers) are removed.
+
+### Encrypted zones: removal owes a key rotation (ADR-2040), shipped switched off
+
+Removing someone from an encrypted zone used to leave the zone key as it was until an admin remembered to press
+"Rotate key". With `ZONE_ROTATION_ENABLED = "true"` on the relay worker, the auth worker and the client's
+`window.__ENV__`, a removal (whitelist delete, cohort change, admin demotion, zone reset) records a rotation debt on
+the relay; the relay assigns and registers epoch numbers on an admin's NIP-98 claim; an admin's browser mints the new
+key, grants it to everyone still entitled and excludes the removed pubkeys by name; and a zone set to
+`rotate_on_removal = "freeze"` goes read-only after `rotate_freeze_grace_secs` if nobody rotates. Members of a zone
+with a rotation pending see a notice.
+
+**Off by default.** With the switch absent (any value but the exact string `"true"`), the relay's new routes answer
+404, no gate reads D1, the removal handlers run their old statements, the client makes no extra request and asks for
+no extra signature, and an existing `ZONE_CONFIG` loads and projects byte for byte as before. The one thing that runs
+regardless is six `CREATE TABLE IF NOT EXISTS` statements in the relay's once-per-deploy schema pass (also in
+migration `0018_zone_rotation.sql`). Enable all three switches together, workers first: relay on with the client off
+records debts that nothing clears. New optional zone keys: `rotate_on_removal` (`owed` | `freeze`),
+`rotate_freeze_grace_secs`. Not exercised against a live D1 database or in a browser; see the ADR's Verification and
+its list of known limits.
+Decision: [ADR-2040](docs/adr/ADR-2040-removal-from-an-encrypted-zone-owes-a-key-rotation.md).
+### Forum client: the page links of a topic no longer take the app down (the reported "disposed" panic)
+
+The panic a member reported (`Tried to access a reactive value that has already been disposed`, three times in a row)
+was located by disassembling the deployed build at the reported addresses: the frame that reads the signal builds a
+`?page=N` link. It is the `href` of each link in the topic pager (`components/pager.rs`), which read the topic address
+with `get`. When the topic page is torn down while those effects are queued, the address signal is already disposed and
+`get` panics. The read is now `try_get`, as the "new replies" link beside it already was. The earlier hardening (#159)
+was aimed at the post cards and did not touch this read. A source test pins it. Not reproduced in a browser.
+
+### Forum client: a topic you have read opens at its newest post
+
+A topic with nothing unread opened at the top of its last page, so a reader who had read everything scrolled down to
+reach the reply box. With a read mark, no unread post and no linked post, the page now opens on its newest post
+(`caught_up_target` in client-core `topics/pages.rs`). Unchanged: a topic with unread posts opens at the first unread
+one, a topic never opened opens at its top, and a page the reader turns to opens at its heading.
+
+### Forum client: a pinned section leads the zone page too
+
+A zone's `section_order` put a pinned section first on the Forums index tile and in the retro BBS, but the zone's own
+page (`pages/category.rs`) sorted its sections by name only, so a pin such as `section_order = ["zone2-rants"]` had no
+effect there. The zone page now uses the same rule (`section_cmp`, then name). Ordering only: no config, relay or key
+change. Two unit tests cover a pinned zone (reached by slug and by id) and an unpinned one.
+
+### Forum client: post cards and the reaction bar read their own state with `try_*` (hardening; root cause not confirmed)
+
+Follow-up to the entry below, for the same three-panic report. That change covered values the thread page owns; this
+one covers values a post card owns. Cards are keyed by content, so an edit, a decrypt or a new child reply disposes
+and rebuilds a card while the page stays up, and the card's nested closures stay subscribed to app-level stores (the
+reaction aggregate, thread subscriptions, the profile cache) for a task hop longer. A store write in that window
+re-ran them against the disposed card. With an extension signer each decrypt lands as its own store write, which is
+the likely reason the report came from a NIP-07 user; that is an inference from the code, not something observed.
+Changed to `try_*`: `ReactionBar` (`reactions`, `reactors`, the "who reacted" and picker flags, the emoji draft), the
+thread cards' `is_author`, `can_delete`, `is_editing`, `engaged`, `is_own` and the Subscribe button's `pressed`, and
+the display-name reads in `KeyName`, mentions, the tip button and message bubbles. A source test
+(`a_post_card_never_reads_its_own_values_with_a_panicking_read`) keeps the card and reaction-bar reads on `try_*`. The
+panic was not reproduced before or after, so this is not confirmed as the fix.
+### Link cards in encrypted zones for allow-listed sites; YouTube cards via oEmbed
+
+Operator decision, recorded in [ADR-2016](docs/adr/ADR-2016-end-to-end-encrypted-zones.md) (2026-11-30). A post in an
+end-to-end encrypted zone now gets a link card when its site is on the preview allow-list. The client checks
+`window.__ENV__.PREVIEW_ALLOWED_HOSTS` before any request, using the worker's matching rules, so a link to an unlisted
+site never reaches the preview worker. A URL with credentials, a port or an IP literal never passes. Without the list
+there are no cards in encrypted zones. Both render paths, `pages/thread.rs` and `components/message_bubble.rs`, go through
+`link_preview::card_link`. The gate now goes by the zone as well as the post. Until now a plaintext post in an encrypted zone
+(one imported before the zone was sealed, for instance) sent its link to the worker whatever the site. With encryption on, an
+unknown zone counts as encrypted.
+
+A card's image still loads from the third-party site in the viewer's browser. Deployments must add
+`PREVIEW_ALLOWED_HOSTS` to the forum client's `window.__ENV__`, or encrypted zones stay without cards.
+
+Preview worker: YouTube video links (`watch`, `shorts`, `live`, `youtu.be`, on `www.`, `m.` or `music.`) now get their card
+from YouTube's oEmbed answer. A plain fetch of the page failed with "too many redirects" at YouTube's consent or bot check.
+
+### Forum client: thread page view reads page state with `try_*` (hardening; root cause not confirmed)
+
+A member's browser hit three fatal WASM panics (`reactive_graph-0.1.8/src/traits.rs:388`, "Tried to access a reactive
+value that has already been disposed") straight after posting a reply in an end-to-end encrypted thread on build
+`c52d95f3` (kit 4502bf7). That line is the tracked `Get::get`, so the panicking read was a plain `.get()`. The client
+was left frozen until a reload. Two staged reproductions with a symbol-carrying build did not trigger it, so the
+panicking call site is **not** confirmed. This change removes the remaining candidates of that kind in
+`pages/thread.rs`: the painted page's pager, fallback note, root-post and "new replies" closures (`position`,
+`root_view`, `shown`, `topic_path`), the composer's quote chip (`reply_target`), the page gate (`has_zone_access`)
+and the cards' Reply buttons (`can_reply`). They sit several render levels below the page and read page-owned values
+that the channel store drives, the same class #120 fixed elsewhere in this file. A source test
+(`the_page_view_never_reads_a_page_owned_value_with_a_panicking_read`) keeps them on `try_*`. Other components with the
+same pattern (`ReactionBar`, `KeyName`, per-card signals) are unchanged.
+
+### Forum client: the iOS install card no longer pretends to install
+
+A member reported that on iPhone, Settings → Install the app offered a "Continue to the app" button. It saved the key in
+Safari, reloaded the page, and left them in Safari with no Home Screen app and a status line saying "Saved on this device".
+On iOS the Home Screen app has its own storage, so a key saved in Safari can never sign it in. All the step did was leave
+the private key stored in Safari. On iOS Safari the card now shows the Add to Home Screen steps, and nothing is saved and
+nothing reloads. The steps start with how to bring back a hidden Safari toolbar, say that Share may sit under the "···"
+menu, and end with leaving Safari for the new icon. A line says the forum works fine in Safari for anyone who would
+rather not install. The installed app still saves the key after its own first sign-in (`app.rs` standalone re-bake).
+
+The status line now reports only what the page can see. Outside the installed app it never says "installed". On iOS, if
+the old flow saved a key in Safari, the status line says so and offers Forget this device. Inside the installed app the
+card says so and hides the install controls. Android and desktop behave as before: save the key, then show the browser
+prompt or manual steps. The busy state is now cleared after a successful save. `pages/settings.rs` gains the pure
+functions `install_section` and `install_status`, with unit tests. `client-core`'s `ios_instructions` gains the toolbar
+and "···" steps, which onboarding shares. The unused `open_installed_app` (the `?pwa=1` navigation) is removed.
+
+### Forum client: Enter inserts a new line in the post composer
+
+In the post and reply composer (`components/message_input.rs`), Enter and Shift+Enter now insert a new line; Ctrl+Enter, or
+Cmd+Enter on macOS, sends, as does the Send button (tooltip "Send (Ctrl+Enter)"). This matches the BBS client's
+"Ctrl+Enter to send". A key pressed while an input method is composing never sends. Enter still picks a candidate in the
+@-mention list. The DM composer is a single-line input and keeps Enter to send. Requested by a member.
+### Pod worker: video and EPUB attachments in zone containers (2026-11-29)
+
+Package P1 of the video and EPUB attachments design. Not deployed, and not run on a real worker at the time of writing:
+the tests are native unit tests, and the streaming, `Content-Length` and cron behaviour is unverified until staging.
+
+- **Uploads.** A zone object PUT (`media/zones/<zone>/<name>`) also accepts video (`video/mp4` for .mp4 and .m4v,
+  `video/webm`, `video/quicktime` for .mov; up to 40 MiB) and EPUB (`application/epub+zip`; up to 20 MiB). The
+  declared type must match the extension (415 `unsupported_type`), and the file must start with the matching magic
+  bytes (415 `content_mismatch`): an `ftyp` box, the EBML magic, or a stored `mimetype` entry first in the EPUB
+  (an extra field is accepted). Names must be `<13-digit ms>-<4 hex>-<stem ≤ 48>.<ext>`, and a video's time must
+  be within 10 minutes of the request's arrival (400 `bad_object_name`). These files are create-only (412 `exists`).
+  Images are unchanged. DMs and other public paths refuse video and EPUB (415 `zone_only`).
+- **Kill switch.** `ZONE_MEDIA_VIDEO_EPUB = "off"` refuses new video and EPUB uploads (415 `media_type_disabled`).
+  Existing files are still served.
+- **Slow uploads.** The NIP-98 clock is now checked against the request's arrival, not the end of its body, so an
+  upload that takes longer than 60 s to send is no longer refused for it (new additive
+  `nostr_bbs_rate_limit::verify_nip98_at`). A body may take up to 15 minutes. Replay rows written by this path
+  live 1,020 s instead of 120 s, so a slowly sent replay cannot outlast the first request's row.
+- **Streaming and Range.** Object GETs stream from R2 instead of loading the whole object; only the opt-in
+  image→ASCII view still buffers. A single `bytes=` range is served as 206 with `Content-Range`. An unsatisfiable one
+  gets 416 with `Content-Range: bytes */<size>` (previously a silent 200). Multi-range requests are served whole, and
+  `If-Range` with a stale tag gets the whole object. HEAD carries `Content-Length`.
+- **Video links.** `GET …/<video>?ticket` (NIP-98, membership checked like any read) returns a link
+  `?exp=&sig=` valid for at most 15 minutes and never past the video's expiry. The link carries an HMAC-SHA256 tag
+  (RustCrypto `hmac`, constant-time verify) under the new Worker secret `MEDIA_TICKET_KEY` (64 hex). It allows GET
+  and HEAD only (405 otherwise), and only its responses carry `Cross-Origin-Resource-Policy: cross-origin`. Without
+  the secret, ticket requests answer 503 `ticket_key_missing` and nothing else is affected.
+- **EPUB serving.** Served as `application/epub+zip` with `Content-Disposition: attachment; filename="<name>"`,
+  `nosniff` and the sandbox CSP.
+- **Expiry.** Videos are deleted 14 days after the time in their name. A new table `media_expiry` (additive,
+  `CREATE TABLE IF NOT EXISTS`, in `REPLAY_DB`) is written before the object. An hourly cron (`[triggers] crons =
+  ["17 * * * *"]`, `#[event(scheduled)]`) deletes due objects and refunds the owner's quota in one D1 batch that
+  refunds only while the row exists, so a sweep, a retry and a DELETE refund once between them. The ticket request
+  answers 410 `expired` from the name alone.
+- **Moderation.** A static admin or a whitelist admin (active row) may DELETE any zone object, refunding the owner.
+- **Library crate.** `nostr-bbs-rate-limit` gains public API (additive, unreleased, version not bumped):
+  `verify_nip98_at`, `verify_nip98_at_with_store`, `MAX_TRANSFER_SECS`, `ARRIVAL_REPLAY_TTL_SECS`. The relay and
+  auth workers keep `verify_nip98` unchanged. This supersedes the note above that the published library crates are
+  unchanged since 1.0.0-beta.20.
+
+- **Review fixes.** A DELETE that races the owner's own video PUT no longer leaves an unbilled, never-swept object: after the
+  put the row is re-read, and if it is gone the object is removed and the upload fails 409 `upload_cancelled`. A video or EPUB
+  PUT or POST without `Content-Length` is refused 411 `length_required` (other names are still accepted without one), and one over the largest cap for its name (40 MiB
+  video, 20 MiB EPUB, otherwise the general cap) 413 `too_large`, before the body is read. Deprovision deletes the pod's
+  expiry rows, so the sweep cannot refund the same bytes twice. A failed EPUB put verifies with a head before refunding, as
+  video does. The sweep reads up to two pages of 100 per run (stopping when a page makes no progress), and a video under
+  1 KiB is refused (415 `content_mismatch`). Accepted as designed: bearer-ticket format (F6), 1,020 s replay rows (F7), and
+  the 416, `zone_only`, admin-DELETE, ticket-query and HEAD/GET-streaming behaviour changes (R1 to R5).
 
 ### Relay: message and tag size limits are enforced (2026-11-29)
 
@@ -708,8 +1915,8 @@ review (two blocking seam bugs fixed), Codex gpt-6-astra cross-vendor audit, dee
 ### Upgrade Phase 0 and 1: backup discipline and interop hygiene (2026-10-20)
 
 Phase 0: `docs/runbooks/disaster-recovery.md` and `scripts/dr-export.sh`. One restore rehearsal
-was run into a scratch D1 and deleted; per-table counts matched production exactly (21 tables,
-7,987 rows). The runbook records that the live account names its D1 and R2 resources
+was run into a scratch D1 and deleted; per-table counts matched production exactly, in all
+21 tables. The runbook records that the live account names its D1 and R2 resources
 `dreamlab-*` while every config in this repo says `nostr-bbs-*`; D1 binds by UUID, R2 by name.
 
 Phase 1, all additive or correctness fixes, no wire change: core 1.0.0-beta.19 accepts NIP-17

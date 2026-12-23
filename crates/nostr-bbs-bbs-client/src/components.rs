@@ -56,6 +56,53 @@ pub fn BbsToastBar() -> impl IntoView {
     }
 }
 
+/// A member's WebID, resolved from their pod's DID document so it follows the
+/// layout recorded for that pod (never guessed from the public key). Shows
+/// `…` while loading and `unavailable` if the pod cannot say.
+#[component]
+pub fn WebIdRow(
+    /// Pod API base URL.
+    #[prop(into)]
+    pod_api: String,
+    /// Member's hex public key.
+    #[prop(into)]
+    pubkey: String,
+    /// Text before the WebID.
+    #[prop(into)]
+    prefix: String,
+) -> impl IntoView {
+    let webid = RwSignal::new(Option::<Result<String, String>>::None);
+    // The fetch is wasm-only; a native build (tests) never resolves one.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (pod_api, pubkey) = (pod_api.clone(), pubkey.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = crate::pod::fetch_webid(&pod_api, &pubkey).await;
+            let _ = webid.try_set(Some(r));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (&pod_api, &pubkey);
+        webid.set(Some(Err("no fetch outside the browser".into())));
+    }
+    view! {
+        <div class="tui-row-between">
+            <span>
+                <strong>{prefix}</strong>
+                {move || match webid.get() {
+                    None => "…".to_string(),
+                    Some(Ok(w)) => w,
+                    Some(Err(_)) => "unavailable".to_string(),
+                }}
+            </span>
+            {move || webid.get().and_then(|r| r.ok()).map(|w| view! {
+                <CopyKeyBtn full=w label="copy WebID" />
+            })}
+        </div>
+    }
+}
+
 /// Click-to-copy button for a public key / npub / address.
 #[component]
 pub fn CopyKeyBtn(
@@ -162,6 +209,82 @@ pub fn launch_sentry() {
     }
 }
 
+/// Why members-only boards are not loading while the relay sign-in waits for
+/// a signing extension or has failed, with a way to ask again. Its outer
+/// element is always there (a live region, and where keyboard focus goes when
+/// the button goes); it is empty while sign-in is going well.
+#[component]
+pub fn SignInNotice() -> impl IntoView {
+    use nostr_bbs_client_core::relay::sign_in_line::{use_sign_in_line, Shown};
+    let sign_in = use_sign_in_line();
+    let can_ask = move || sign_in.shown.get().is_some_and(|s| s.can_ask);
+    let signed_out = nostr_bbs_client_core::auth::use_auth().signed_out_notice();
+    let keys = nostr_bbs_client_core::zone_crypto::key_check::use_key_check_line();
+    let can_check = move || keys.shown.with(|s| s.as_ref().is_some_and(|s| s.can_ask));
+    view! {
+        <div node_ref=sign_in.root tabindex="-1" style="outline:none" role="status" aria-live="polite">
+            <Show when=move || sign_in.shown.with(Option::is_some)>
+                <div class="tui-card">
+                    <p class="tui-muted">{move || sign_in.shown.get().map(|s| s.text)}</p>
+                    // `aria-disabled`, not `disabled`: a disabled button would
+                    // drop keyboard focus.
+                    <button
+                        type="button"
+                        class="bbs-btn bbs-btn-sm"
+                        style:opacity=move || if can_ask() { "1" } else { "0.6" }
+                        aria-disabled=move || (!can_ask()).then_some("true")
+                        on:focus=move |_| sign_in.focus_taken()
+                        on:click=move |_| sign_in.ask_again()
+                    >"[ "{move || sign_in.shown.get().map(Shown::button)}" ]"</button>
+                </div>
+            </Show>
+            // A missing zone key may be in messages the extension has to open.
+            <Show when=move || keys.shown.with(Option::is_some)>
+                <div class="tui-card" data-testid="key-check">
+                    <p class="tui-muted">{move || keys.shown.get().map(|s| s.text)}</p>
+                    <button
+                        type="button"
+                        class="bbs-btn bbs-btn-sm"
+                        style:opacity=move || if can_check() { "1" } else { "0.6" }
+                        aria-disabled=move || (!can_check()).then_some("true")
+                        on:click=move |_| keys.check()
+                    >"[ "{move || keys.shown.get().map(|s| s.button)}" ]"</button>
+                </div>
+            </Show>
+            <Show when=move || signed_out.with(Option::is_some)>
+                <div class="tui-card" data-testid="signed-out-notice">
+                    <p class="tui-muted">{move || signed_out.get()}</p>
+                    <a class="bbs-btn bbs-btn-sm" href="#/settings">"[ Sign in ]"</a>
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+/// The way to a missing key, in the post that needs it: with a signing
+/// extension the key may be in a message the extension has not opened yet.
+/// Nothing when there is nothing to open.
+#[component]
+pub fn KeyOffer() -> impl IntoView {
+    use nostr_bbs_client_core::zone_crypto::key_check::{use_key_check_line, IN_POST};
+    let keys = use_key_check_line();
+    let can_check = move || keys.shown.with(|s| s.as_ref().is_some_and(|s| s.can_ask));
+    view! {
+        <Show when=move || keys.shown.with(Option::is_some)>
+            <div class="tui-stack" data-testid="key-offer">
+                <span class="tui-muted">{IN_POST}</span>
+                <button
+                    type="button"
+                    class="bbs-btn bbs-btn-sm"
+                    style:opacity=move || if can_check() { "1" } else { "0.6" }
+                    aria-disabled=move || (!can_check()).then_some("true")
+                    on:click=move |_| keys.check()
+                >"[ "{move || keys.shown.get().map(|s| s.button)}" ]"</button>
+            </div>
+        </Show>
+    }
+}
+
 /// Shared empty-state card with optional action hint.
 #[component]
 pub fn EmptyCard(#[prop(into)] title: String, #[prop(into)] body: String) -> impl IntoView {
@@ -170,5 +293,100 @@ pub fn EmptyCard(#[prop(into)] title: String, #[prop(into)] body: String) -> imp
             <div class="tui-empty-title">{title}</div>
             <p class="tui-muted">{body}</p>
         </div>
+    }
+}
+
+/// The dialog signing out may need: what stays on this device, and what
+/// checking would ask of a signing extension. Mounted once.
+#[component]
+pub fn SignOutDialog() -> impl IntoView {
+    use nostr_bbs_client_core::zone_crypto::sign_out::{show_what_stayed, use_sign_out, Choice};
+    let sign_out = use_sign_out();
+    show_what_stayed();
+    // Focus goes in with each step, so that Escape and Tab work and the
+    // page's own shortcuts do not act behind the dialog.
+    let frame = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        if sign_out.dialog.with(Option::is_some) {
+            if let Some(el) = frame.get() {
+                let _ = el.focus();
+            }
+        }
+    });
+    view! {
+        <Show when=move || sign_out.dialog.with(Option::is_some)>
+            <div
+                node_ref=frame
+                tabindex="-1"
+                class="bbs-overlay"
+                role="dialog"
+                aria-modal="true"
+                aria-label=move || sign_out.dialog.get().map(|d| d.title)
+                data-testid="sign-out-dialog"
+                on:keydown=move |ev| {
+                    ev.stop_propagation();
+                    if ev.key() == "Escape" {
+                        sign_out.choose(Choice::Stay);
+                    }
+                }
+            >
+                <div class="bbs-modal">
+                    <div class="bbs-modal-body tui-stack" style="padding:1rem" aria-live="polite">
+                        {move || sign_out.dialog.get().map(|d| view! {
+                            <strong>{d.title}</strong>
+                            {d.text.into_iter().map(|t| view! { <p class="tui-muted">{t}</p> }).collect_view()}
+                            {d.buttons.into_iter().map(|(choice, label)| view! {
+                                <button
+                                    type="button"
+                                    class="bbs-btn bbs-btn-sm"
+                                    on:click=move |_| sign_out.choose(choice)
+                                >"[ "{label}" ]"</button>
+                            }).collect_view()}
+                        })}
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+/// Private messages waiting for a signing extension to open them: how many,
+/// the button that opens them, and the choice to open new ones as they arrive.
+/// Renders nothing when the page holds the member's key.
+#[component]
+pub fn OpenMessages(
+    /// Said above the line, while there is one.
+    #[prop(optional)]
+    note: Option<&'static str>,
+) -> impl IntoView {
+    let mail = nostr_bbs_client_core::dm::opening::use_open_messages_line();
+    let button = Memo::new(move |_| mail.shown.get().and_then(|s| s.button));
+    let can_ask = move || button.get().is_some_and(|b| b.can_ask);
+    view! {
+        <Show when=move || mail.shown.with(Option::is_some)>
+            <div class="tui-card tui-stack" data-testid="open-messages">
+                {note.map(|n| view! { <p class="tui-muted">{n}</p> })}
+                <p class="tui-muted" role="status">
+                    {move || mail.shown.get().map(|s| s.text)}
+                </p>
+                <Show when=move || button.with(Option::is_some)>
+                    <button
+                        type="button"
+                        class="bbs-btn bbs-btn-sm"
+                        style:opacity=move || if can_ask() { "1" } else { "0.6" }
+                        aria-disabled=move || (!can_ask()).then_some("true")
+                        on:click=move |_| mail.open()
+                    >"[ "{move || button.get().map(|b| b.label)}" ]"</button>
+                </Show>
+                <label class="tui-row tui-muted">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || mail.shown.get().is_some_and(|s| s.auto)
+                        on:change=move |ev| mail.set_auto(event_target_checked(&ev))
+                    />
+                    {nostr_bbs_client_core::dm::opening::AUTO_LABEL}
+                </label>
+            </div>
+        </Show>
     }
 }

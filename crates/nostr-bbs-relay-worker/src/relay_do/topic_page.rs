@@ -104,7 +104,7 @@ pub(crate) const VERB: &str = "TOPIC-PAGE";
 /// Wire contract version, advertised in NIP-11 (`nostr_bbs.topic_page`).
 pub(crate) const VERSION: u32 = 1;
 
-/// Posts on one page; the topic root is the first post of page 1. Clients
+/// Posts per page, including any opening posts on that page. Clients
 /// read it from NIP-11 and from each answer's `per_page`.
 pub(crate) const PER_PAGE: usize = 25;
 
@@ -510,7 +510,7 @@ impl Tagged {
     /// `e` tag) that has not expired at `now` (as the REQ path decides,
     /// `storage::query_events_checked`).
     fn from_event(ev: &NostrEvent, channel: &str, now: u64) -> Option<Self> {
-        if ev.kind != 42 || nostr_bbs_core::sealed::channel_of(ev) != Some(channel) {
+        if ev.kind != 42 || nostr_bbs_sealed_original::channel_of(ev) != Some(channel) {
             return None;
         }
         let expired = super::filter::tag_value(ev, "expiration")
@@ -526,7 +526,7 @@ impl Tagged {
                 .map(|t| t[1].clone())
         };
         let original =
-            nostr_bbs_core::sealed::parse_sealed(&ev.tags).and_then(|s| Id::parse(&s.inner_id));
+            nostr_bbs_sealed_original::parse_sealed(&ev.tags).and_then(|s| Id::parse(&s.inner_id));
         Some(Self {
             id: Id::parse(&ev.id)?,
             created_at: ev.created_at,
@@ -889,7 +889,9 @@ impl TopicIndex {
         if self.listed.is_empty() {
             return Vec::new();
         }
-        let root = self.posts.first().map(|p| p.id);
+        // A merged opening post can occur on any page. Its stored ID
+        // is among the primary keys even when the request used a sealed alias.
+        let root = self.key_ids().find(|id| self.listed.contains_key(id));
         let mut edits: Vec<Edit> = root
             .into_iter()
             .chain(page.iter().map(|p| p.id).filter(|id| Some(*id) != root))
@@ -1622,11 +1624,11 @@ impl TopicIndexMemo {
         if ev.kind != 42 {
             return;
         }
-        let Some(channel) = nostr_bbs_core::sealed::channel_of(ev) else {
+        let Some(channel) = nostr_bbs_sealed_original::channel_of(ev) else {
             return;
         };
         let mut inner = self.inner.borrow_mut();
-        let sealed_original = nostr_bbs_core::sealed::parse_sealed(&ev.tags).map(|s| s.inner_id);
+        let sealed_original = nostr_bbs_sealed_original::parse_sealed(&ev.tags).map(|s| s.inner_id);
         let names: Vec<&str> = ev
             .tags
             .iter()
@@ -1962,7 +1964,13 @@ impl super::NostrRelayDO {
         }
 
         let now = crate::auth::js_now_secs();
-        match self.serve_topic_page(&request, now).await {
+        let result = if body["groups"] == true {
+            self.grouped_page(&request, now, body["chronological"] == true)
+                .await
+        } else {
+            self.serve_topic_page(&request, now).await
+        };
+        match result {
             Ok(payload) => Self::send(ws, &serde_json::json!([VERB, id, payload])),
             Err(refusal) => {
                 if let Refusal::Unavailable(e) = &refusal {
@@ -1991,6 +1999,105 @@ impl super::NostrRelayDO {
     #[cfg(not(target_arch = "wasm32"))]
     async fn serve_topic_page(&self, request: &Request, now: u64) -> Reply {
         self.topic_pages.serve(&NoD1, request, now).await
+    }
+}
+
+/// Combine already authorised indices for one response. Never put the
+/// combination in the per-topic memo. Each member keeps its own edit chains.
+fn combined(mut indices: Vec<TopicIndex>, request: &Request, chronological: bool) -> Reply {
+    let mut all = indices.remove(0);
+    let mut owner: HashMap<Id, usize> = all.posts.iter().map(|p| (p.id, 0)).collect();
+    let mut marks = vec![(all.keys.clone(), None::<u64>)];
+    for mut index in indices {
+        if all.channel != index.channel {
+            return Err(Refusal::Missing);
+        }
+        let offset = all.authors.len() as u32;
+        all.authors.append(&mut index.authors);
+        for mut post in index.posts {
+            if owner.insert(post.id, marks.len()).is_none() {
+                post.author = post.author.map(|id| id + offset);
+                all.posts.push(post);
+            }
+        }
+        marks.push((index.keys, None));
+        all.as_of = all.as_of.min(index.as_of);
+        all.listed.extend(index.listed);
+        all.edit_posts.extend(index.edit_posts);
+    }
+    // Older clients render the primary separately at the top of page one.
+    let start = usize::from(!chronological);
+    all.posts[start..].sort_by_key(Entry::key);
+    all.edit_posts.sort_unstable();
+    let mut payload = all.answer(&request.root, &request.selector);
+    let page = payload["page"].as_u64().unwrap_or(1) as usize;
+    for post in all.posts.iter().skip((page - 1) * PER_PAGE).take(PER_PAGE) {
+        let mark = &mut marks[owner[&post.id]].1;
+        *mark = Some(mark.unwrap_or_default().max(post.created_at));
+    }
+    payload["merged"] = serde_json::json!(marks);
+    Ok(payload)
+}
+
+impl super::NostrRelayDO {
+    /// Resolve through the same section and root checks as TOPIC-PAGE.
+    pub(super) async fn merge_root(
+        &self,
+        channel: &str,
+        id: &str,
+    ) -> Result<Vec<String>, &'static str> {
+        let req = Request {
+            channel: channel.into(),
+            root: id.into(),
+            selector: Selector::Page(1),
+        };
+        let answer = self
+            .serve_topic_page(&req, crate::auth::js_now_secs())
+            .await
+            .map_err(|e| match e {
+                Refusal::Missing => "invalid: topic missing or outside this section",
+                Refusal::TooLarge => REFUSE_TOO_LARGE,
+                Refusal::Unavailable(_) => REFUSE_BUSY,
+            })?;
+        serde_json::from_value(answer["keys"].clone()).map_err(|_| REFUSE_BUSY)
+    }
+
+    async fn grouped_page(&self, request: &Request, now: u64, chronological: bool) -> Reply {
+        let groups = self
+            .groups_for(&request.channel)
+            .await
+            .map_err(|e| Refusal::Unavailable(e.into()))?;
+        let Some(group) = groups.primary(&request.root) else {
+            return self.serve_topic_page(request, now).await;
+        };
+        let mut indices = Vec::new();
+        let mut rows = 0;
+        for keys in &group.roots {
+            let root = &keys[0];
+            let req = Request {
+                channel: request.channel.clone(),
+                root: root.clone(),
+                selector: Selector::Page(1),
+            };
+            match self.serve_topic_page(&req, now).await {
+                Ok(_) => {}
+                Err(Refusal::Missing) if !indices.is_empty() => continue,
+                Err(e) => return Err(e),
+            }
+            let Some(Walked::Index(index)) =
+                self.topic_pages
+                    .memo
+                    .get(&request.channel, root, now, Clone::clone)
+            else {
+                return Err(Refusal::Unavailable(REFUSE_BUSY.into()));
+            };
+            rows += index.rows();
+            if rows > MEMO_MAX_ROWS {
+                return Err(Refusal::TooLarge);
+            }
+            indices.push(index);
+        }
+        combined(indices, request, chronological)
     }
 }
 

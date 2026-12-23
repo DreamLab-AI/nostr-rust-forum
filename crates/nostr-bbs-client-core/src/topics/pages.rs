@@ -1,9 +1,9 @@
 //! Numbered pages of one topic: the relay's `TOPIC-PAGE` answer, the page
 //! arithmetic, and how one page's events become the cards a reader sees.
 //!
-//! A topic reads as pages of [`POSTS_PER_PAGE`] posts. Post #1 (ordinal 0)
-//! is the topic root and counts toward page 1; after it come the replies to
-//! the root in the relay's order, creation time then id. An edit is never a
+//! A topic reads as pages of [`POSTS_PER_PAGE`] posts. Ordinary topics
+//! start with their opening post. Merged topics sort all posts, including
+//! every opening post, by creation time then stored ID. An edit is never a
 //! post. [`counts_as_post`] is the client's copy of that rule.
 //!
 //! The wire contract (see the relay's `relay_do/topic_page.rs`):
@@ -28,7 +28,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use nostr_bbs_core::{sealed, NostrEvent};
+use nostr_bbs_core::NostrEvent;
+use nostr_bbs_sealed_original as sealed;
 
 use super::jump::parent_of;
 use super::thread::{
@@ -42,7 +43,7 @@ pub const TOPIC_PAGE_VERB: &str = "TOPIC-PAGE";
 /// The wire version this client speaks.
 pub const TOPIC_PAGE_VERSION: u64 = 1;
 
-/// Posts on one page, the topic root included on page 1. The relay's
+/// Posts on one page, including opening posts. The relay's
 /// `PER_PAGE`; the two must change together, as every ordinal and page
 /// number is derived from it on both sides.
 pub const POSTS_PER_PAGE: u32 = 25;
@@ -129,6 +130,8 @@ pub fn advertised(nip11: &serde_json::Value) -> bool {
 pub fn topic_page_frame(id: &str, channel: &str, root: &str, sel: &PageSelector) -> String {
     let mut body = serde_json::Map::new();
     body.insert("channel".into(), channel.into());
+    body.insert("groups".into(), true.into());
+    body.insert("chronological".into(), true.into());
     body.insert("root".into(), root.into());
     let (key, value): (&str, serde_json::Value) = match sel {
         PageSelector::Number(number) => ("page", (*number).into()),
@@ -146,7 +149,7 @@ pub fn page_count(total: u32) -> u32 {
     total.div_ceil(POSTS_PER_PAGE).max(1)
 }
 
-/// The page holding the post at `ordinal` (the root is ordinal 0).
+/// The page holding the post at `ordinal`.
 pub fn page_of_ordinal(ordinal: u32) -> u32 {
     ordinal / POSTS_PER_PAGE + 1
 }
@@ -207,6 +210,9 @@ pub struct TopicPage {
     /// envelope or original). A reply names one of them. Always holds
     /// [`TopicPage::root`].
     pub keys: Vec<String>,
+    /// For merged pages only, each original topic's aliases and the newest
+    /// timestamp of its posts actually included in this page.
+    pub merged: Vec<(Vec<String>, Option<u64>)>,
     /// The relay's clock when it computed the answer.
     pub as_of: u64,
     /// Posts in the topic, the root included.
@@ -216,7 +222,7 @@ pub struct TopicPage {
     /// This page's number, from 1.
     pub page: u32,
     /// This page's posts in the relay's order, at most [`POSTS_PER_PAGE`].
-    /// On page 1 the first is the root.
+    /// Merged topics include the primary opening post at its chronological position.
     pub posts: Vec<PagePost>,
     /// Edits of this page's posts and of the root, as `(edit id, target id)`.
     pub edits: Vec<(String, String)>,
@@ -299,6 +305,7 @@ impl TopicPage {
             channel: lower(&payload["channel"])?,
             root,
             keys,
+            merged: serde_json::from_value(payload["merged"].clone()).unwrap_or_default(),
             as_of: payload["as_of"].as_u64().unwrap_or(0),
             total: count(&payload["total"])?,
             pages,
@@ -332,7 +339,10 @@ impl TopicPage {
 
     /// Whether `id` is one of the ids the topic root is known by.
     fn is_root_key(&self, id: &str) -> bool {
-        self.keys.iter().any(|k| k.eq_ignore_ascii_case(id))
+        self.keys
+            .iter()
+            .chain(self.merged.iter().flat_map(|(ids, _)| ids))
+            .any(|k| k.eq_ignore_ascii_case(id))
     }
 
     /// The filters of the one REQ that fetches this page's body, up to
@@ -343,7 +353,7 @@ impl TopicPage {
     /// 2. the deletions, reactions and answering posts and comments that
     ///    name a post on the page other than the root, at most 1,000 in
     ///    all;
-    /// 3. on a page that shows the root (page 1): the root's own deletions
+    /// 3. on a page that shows the root: the root's own deletions
     ///    and reactions, at most 200.
     ///
     /// Empty when the page lists no post. There is then no REQ to wait for,
@@ -412,7 +422,11 @@ impl TopicPage {
         if shows_root {
             filters.push(Filter {
                 kinds: Some(ROOT_TAG_KINDS.to_vec()),
-                e_tags: Some(unique(self.keys.iter())),
+                e_tags: Some(unique(
+                    self.keys
+                        .iter()
+                        .chain(self.merged.iter().flat_map(|(ids, _)| ids)),
+                )),
                 limit: Some(ROOT_TAG_LIMIT),
                 ..Filter::default()
             });
@@ -561,7 +575,12 @@ pub enum LivePlacement {
 /// tail (it arrived late but still after [`TopicPage::last`]); it is
 /// inserted at its place in that order, not at the end.
 pub fn place_live(ev: &NostrEvent, page: &TopicPage, appended: usize, now: u64) -> LivePlacement {
-    if !counts_as_post(ev, &page.channel, &page.keys, now) {
+    if !counts_as_post(ev, &page.channel, &page.keys, now)
+        && !page
+            .merged
+            .iter()
+            .any(|(ids, _)| counts_as_post(ev, &page.channel, ids, now))
+    {
         return LivePlacement::Ignore;
     }
     let id = ev.id.to_lowercase();
@@ -637,8 +656,8 @@ impl PageCard {
 /// re-sort by creation time: posts made in the same second stay as the
 /// relay lists them.
 ///
-/// The topic `root` is not a card. The page renders it itself, above the
-/// cards of page 1, so page 1 has one card fewer than it has posts.
+/// Ordinary topics render the opening post separately. Merged topics
+/// include it in the card list at its position in the relay answer.
 ///
 /// Each post shows its author's latest edit and, when it quotes a readable
 /// post other than the root, that post's author and first line. A post
@@ -755,7 +774,7 @@ pub fn page_cards(
             continue;
         }
         if let Some(parent) = parent_of(ev, &page.channel).map(|p| p.to_lowercase()) {
-            if listed.contains(&parent) && !is_root(&parent) {
+            if listed.contains(&parent) && !page.is_root_key(&parent) {
                 children_of.entry(parent).or_default().push(ev);
             }
         }
@@ -765,6 +784,12 @@ pub fn page_cards(
     for (stored, original) in &slots {
         let names = [Some(stored.as_str()), original.as_deref()];
         if names.iter().flatten().any(|id| is_root(id)) {
+            if !page.merged.is_empty() {
+                cards.push(PageCard::Post {
+                    reply: view(root),
+                    children: Vec::new(),
+                });
+            }
             continue;
         }
         let named = |set: &HashSet<String>| names.iter().flatten().any(|id| set.contains(*id));
@@ -818,7 +843,7 @@ pub fn page_cards(
 /// counts, so an undecided envelope of another topic, or a reply to this
 /// topic that sits on another page, never keeps the page from painting.
 /// The root is left out of that second rule because every reply in the
-/// topic names it; the root itself still counts as one of page 1's posts.
+/// topic names it; the root itself counts on whichever page lists it.
 ///
 /// When [`TopicPage::body_filters`] is empty there is no body REQ, and the
 /// caller passes `body_settled` as `true` at once.
@@ -903,6 +928,31 @@ pub fn scroll_target(
     let by_mark = || read_mark.and_then(|mark| page.posts.iter().position(|p| p.created_at > mark));
     let first_unread = by_ordinal.or_else(by_mark).filter(|index| *index > 0)?;
     page.posts[first_unread..].iter().find_map(card_for)
+}
+
+/// Where a page opens for a reader who has read all of it: the newest post
+/// on the topic's last page, so a caught-up reader lands where the
+/// conversation is (and next to the reply box) instead of at the top.
+///
+/// `None` unless every condition holds: no `focus` was asked for, the reader
+/// has a read mark (a topic never opened still opens at its top), this is
+/// the last page, and nothing on it is unread (no [`TopicPage::first_unread`]
+/// and no post newer than `read_mark`). `None` too when the page has a
+/// single card, which is already in view. Use it only where
+/// [`scroll_target`] gave `None`, and not for a page the reader turned to.
+pub fn caught_up_target(
+    page: &TopicPage,
+    cards: &[PageCard],
+    read_mark: Option<u64>,
+) -> Option<String> {
+    let mark = read_mark?;
+    if page.focus.is_some() || page.first_unread.is_some() || page.page != page.pages {
+        return None;
+    }
+    if page.posts.iter().any(|p| p.created_at > mark) || cards.len() < 2 {
+        return None;
+    }
+    cards.last().map(|card| card.id().to_string())
 }
 
 /// One element of the page navigation.
@@ -1022,6 +1072,7 @@ mod tests {
             channel: CHAN.to_string(),
             root: ROOT.to_string(),
             keys: vec![ROOT.to_string()],
+            merged: Vec::new(),
             as_of: 1_000,
             total: (pages - 1) * POSTS_PER_PAGE + posts.len() as u32,
             pages,
@@ -1151,7 +1202,13 @@ mod tests {
             assert_eq!(frame[0], "TOPIC-PAGE");
             assert_eq!(frame[1], "tp1");
             let body = frame[2].as_object().unwrap();
-            assert_eq!(body.len(), 3, "{sel:?}: channel, root and one selector");
+            assert_eq!(
+                body.len(),
+                5,
+                "{sel:?}: channel, root, grouping, ordering and one selector"
+            );
+            assert_eq!(body["groups"], true);
+            assert_eq!(body["chronological"], true);
             assert_eq!(body["channel"], "c1");
             assert_eq!(body["root"], "r1");
             assert_eq!(body[key], value, "{sel:?}");
@@ -1798,6 +1855,30 @@ mod tests {
     }
 
     #[test]
+    fn merged_root_appears_once_at_its_slot_even_on_a_later_page() {
+        let mut f = fixture();
+        f.page.merged = vec![(vec![ROOT.into()], None), (vec!["a".into()], Some(200))];
+        let mut opener = f.page.posts.remove(0);
+        let cards = |page: &TopicPage| {
+            page_cards(
+                &f.root,
+                page,
+                &f.events,
+                &[],
+                &HashSet::new(),
+                &HashSet::new(),
+            )
+        };
+        assert!(!cards(&f.page).iter().any(|c| c.id() == ROOT));
+        f.page.page = 2;
+        opener.created_at = 200;
+        f.page.posts.insert(1, opener);
+        let shown = cards(&f.page);
+        assert_eq!(card_ids(&shown)[..3], ["a", ROOT, "b"]);
+        assert_eq!(shown.iter().filter(|c| c.id() == ROOT).count(), 1);
+    }
+
+    #[test]
     fn cards_keep_the_relay_order_and_only_the_page() {
         let f = fixture();
         let cards = page_cards(
@@ -2188,6 +2269,48 @@ mod tests {
             ..page.clone()
         };
         assert_eq!(scroll_target(&second, &cards, None), Some("a".into()));
+    }
+
+    #[test]
+    fn a_caught_up_reader_lands_on_the_newest_post_of_the_last_page() {
+        let page = topic_page(
+            vec![row(ROOT, 100), row("a", 200), row("b", 300), row("c", 400)],
+            1,
+            1,
+        );
+        let cards = vec![
+            post_card("a", 200),
+            post_card("b", 300),
+            post_card("c", 400),
+        ];
+        assert_eq!(caught_up_target(&page, &cards, Some(400)), Some("c".into()));
+        assert_eq!(
+            caught_up_target(&page, &cards, Some(9_999)),
+            Some("c".into())
+        );
+        // Never opened: no read mark, so the page opens at its top.
+        assert_eq!(caught_up_target(&page, &cards, None), None);
+        // Something unread: the first unread post is the target, not this.
+        assert_eq!(caught_up_target(&page, &cards, Some(300)), None);
+        let unread = TopicPage {
+            first_unread: Some(3),
+            ..page.clone()
+        };
+        assert_eq!(caught_up_target(&unread, &cards, Some(400)), None);
+        // A linked post wins.
+        let focused = TopicPage {
+            focus: Some("a".into()),
+            ..page.clone()
+        };
+        assert_eq!(caught_up_target(&focused, &cards, Some(400)), None);
+        // Not the last page: a full page of read posts opens at its top.
+        let earlier = TopicPage {
+            pages: 2,
+            ..page.clone()
+        };
+        assert_eq!(caught_up_target(&earlier, &cards, Some(400)), None);
+        // One card is already in view.
+        assert_eq!(caught_up_target(&page, &cards[..1], Some(400)), None);
     }
 
     #[test]

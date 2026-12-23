@@ -5,18 +5,19 @@
 //! owner (the identity that received or created the key) in both its `owner`
 //! field and its id, `"<owner>/<store id>"`, so:
 //!
-//! - an identity sees only its own rows, plus the legacy rows below;
+//! - an identity sees only its own rows;
 //! - two identities' rows never share an id, so one cannot overwrite the
 //!   other's key, whatever slot either writes;
 //! - a key write cannot be expressed without an [`Owner`].
 //!
-//! **Legacy rows.** Rows written before this change have no owner, and nothing
-//! on the device records which account received them. They stay where they
-//! are, are never written again and never deleted, and every signed-in
-//! identity on the device sees them, exactly as before the change; no one sees
-//! them while signed out. An identity's own row for a slot hides the legacy
-//! row for that slot. Isolation therefore covers keys received or created
-//! from this change on; keys already on a shared profile stay shared.
+//! **Rows without an owner.** Rows written before owners were recorded have
+//! none. They used to be shown to every identity that signed in on the
+//! browser; now no one sees them. Such a row passes to an identity
+//! ([`claimable`]) when a grant addressed to that identity carries the same
+//! key, or when the row names that identity as its granter
+//! ([`granted_by_owner`]): either way the identity has the key already.
+//! Unclaimed rows stay where they are, since one can be the only copy, and
+//! still count against minting a second key for their epoch.
 //!
 //! **What this is not.** Same-origin storage is not a security boundary
 //! against anyone with the device: any script on the origin, the browser's
@@ -83,13 +84,124 @@ pub fn expected_row_id(row: &StoredZoneKey, zone_groups: bool) -> Option<String>
     }
 }
 
-/// What storage holds for one slot as `owner` sees it: their own row, else
-/// the legacy row.
-pub fn slot_view(owned: Option<ZoneKey>, legacy: Option<ZoneKey>) -> Option<ZoneKey> {
-    owned.or(legacy)
+/// Whether `row` has no owner and holds exactly `key`: same slot, secret and
+/// pubkey. Whoever was granted `key` may then take the row over. Who granted
+/// it, and when, can differ between two grants of one key.
+pub fn claimable(row: &StoredZoneKey, key: &ZoneKey) -> bool {
+    row.owner.is_none()
+        && row.zone == key.zone
+        && row.epoch == key.epoch
+        && row.group == key.group
+        && row.secret == key.secret
+        && row.pubkey == key.pubkey
 }
 
-/// Whether a guarded write of `key` may go ahead, given the slot's view.
+/// `key` as it is stored for an identity whose own row for the slot is `held`
+/// and which may take over `ownerless`: a key the row says is undelivered
+/// stays so, unless the identity's own row already knows better.
+pub fn claimed(
+    mut key: ZoneKey,
+    held: Option<&ZoneKey>,
+    ownerless: Option<&StoredZoneKey>,
+) -> ZoneKey {
+    if held.is_none() && ownerless.is_some_and(|r| r.pending_delivery && claimable(r, &key)) {
+        key.pending_delivery = true;
+    }
+    key
+}
+
+/// The rows without an owner whose slot `owner` holds no key for.
+fn unheld_ownerless<'a>(
+    rows: &'a [StoredZoneKey],
+    owner: &Owner,
+    zone_groups: bool,
+) -> impl Iterator<Item = &'a StoredZoneKey> {
+    let held = visible_keys(rows.iter().cloned(), owner, zone_groups);
+    rows.iter().filter(move |r| {
+        r.owner.is_none() && !held.contains_key(&r.to_zone_key().store_id_with(zone_groups))
+    })
+}
+
+/// Keys in rows without an owner that name `owner` as their granter, for
+/// slots `owner` holds no key for. An account that created or granted a key
+/// held it, so the row tells it nothing new. The field is local data: it is
+/// no proof against someone who can edit this browser's storage, who could
+/// read the key there anyway.
+pub fn granted_by_owner(rows: &[StoredZoneKey], owner: &Owner, zone_groups: bool) -> Vec<ZoneKey> {
+    unheld_ownerless(rows, owner, zone_groups)
+        .filter(|r| r.granted_by.eq_ignore_ascii_case(owner.as_str()))
+        .map(StoredZoneKey::to_zone_key)
+        .collect()
+}
+
+/// Whether some row without an owner might be `owner`'s: it holds a slot
+/// `owner` has no key for. Only `owner`'s grants on the relay can tell.
+pub fn needs_check(rows: &[StoredZoneKey], owner: &Owner, zone_groups: bool) -> bool {
+    unheld_ownerless(rows, owner, zone_groups).next().is_some()
+}
+
+/// `zone_kv` id of the note that every grant the relay holds for `owner` has
+/// been compared with the rows without an owner. Cleared with relay data.
+pub fn ownerless_checked_id(owner: &Owner) -> String {
+    format!("{KV_OWNERLESS_CHECKED}{owner}")
+}
+
+/// `zone_kv` id of the grants whose keys `owner`'s last sign-out removed. The
+/// next sign-in takes them off the list of wraps dealt with once more: a tab
+/// still open from before the sign-out writes that list whole, and may have
+/// put them back. A list of [`LookAgain`].
+pub fn look_again_id(owner: &Owner) -> String {
+    format!("{KV_LOOK_AGAIN}{owner}")
+}
+
+/// A grant to look at again, by its wrap id.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LookAgain {
+    /// The wrap.
+    pub id: String,
+    /// When it was noted, in Unix seconds.
+    pub at: u64,
+}
+
+impl LookAgain {
+    /// How long a grant stays noted. While one is, each sign-in reads the
+    /// whole backlog again, so one the relay no longer has must not stay.
+    pub const MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+    /// Whether to keep looking at `now`.
+    pub fn is_due(&self, now: u64) -> bool {
+        now.saturating_sub(self.at) < Self::MAX_AGE_SECS
+    }
+}
+
+/// One entry of the list as it may be stored: earlier versions wrote the wrap
+/// id alone.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum StoredLookAgain {
+    /// With the time.
+    Dated(LookAgain),
+    /// The wrap id alone.
+    Undated(String),
+}
+
+impl StoredLookAgain {
+    /// The entry. One without a time counts from `now`, when it is first read.
+    pub fn dated(self, now: u64) -> LookAgain {
+        match self {
+            Self::Dated(noted) => noted,
+            Self::Undated(id) => LookAgain { id, at: now },
+        }
+    }
+}
+
+/// Prefix of [`look_again_id`].
+pub const KV_LOOK_AGAIN: &str = "look_again:v1:";
+
+/// Prefix of [`ownerless_checked_id`].
+pub const KV_OWNERLESS_CHECKED: &str = "ownerless_checked:v1:";
+
+/// Whether a guarded write of `key` may go ahead, given the identity's own row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutDecision {
     /// No key or the same key is held: write.
@@ -98,10 +210,9 @@ pub enum PutDecision {
     Conflict(ZoneKey),
 }
 
-/// The guard on every key write: refuse when the slot's view (owned row, else
-/// legacy row) holds a different key. The legacy row counts, so a key the
-/// device already held before rows had owners is never shadowed by a
-/// conflicting one.
+/// The guard on every key write: refuse when the identity's own row for the
+/// slot holds a different key. A row without an owner does not count: it may
+/// be another account's, and would block a genuine grant.
 pub fn put_decision(view: Option<&ZoneKey>, key: &ZoneKey) -> PutDecision {
     match view {
         Some(held) if super::conflicts(held, key) => PutDecision::Conflict(held.clone()),
@@ -126,7 +237,7 @@ pub enum MintDecision {
 }
 
 /// The guard on storing a key this device just created: the slot guard, plus
-/// a device-wide check over every row (all owners, legacy included) so two
+/// a device-wide check over every row (all owners and none) so two
 /// accounts on one browser never mint different keys for one epoch.
 pub fn mint_decision(
     rows: &[StoredZoneKey],
@@ -141,8 +252,8 @@ pub fn mint_decision(
         return MintDecision::Conflict(held);
     }
     // A different key at this epoch or above that the identity itself holds
-    // (its rows and the legacy rows it sees) always refuses. Another
-    // account's counts only within MAX_EPOCH_SKIP of the mint, the bound
+    // always refuses. Another account's, or one without an owner, counts only
+    // within MAX_EPOCH_SKIP of the mint, the bound
     // `plan_mint` believes it to: one far-ahead grant to some other account
     // must not refuse every mint for good (rows are never deleted).
     let bound = key.epoch.saturating_add(MAX_EPOCH_SKIP);
@@ -164,8 +275,7 @@ pub fn mint_decision(
     }
 }
 
-/// The keys `owner` sees, by store id: their own rows, then legacy rows for
-/// slots they have no row for. Other owners' rows are never included. When
+/// The keys `owner` sees, by store id: their own rows and no others. When
 /// two rows of one kind map to one store id (a row left under an old id after
 /// the flag changed), the one already under its expected id wins, then the
 /// lowest id, so the choice is deterministic.
@@ -174,29 +284,24 @@ pub fn visible_keys(
     owner: &Owner,
     zone_groups: bool,
 ) -> HashMap<String, ZoneKey> {
-    // (store id) -> (is owned, is canonical, row id, key); higher wins on
-    // (owned, canonical), lower row id breaks ties.
-    let mut best: HashMap<String, (bool, bool, String, ZoneKey)> = HashMap::new();
+    // (store id) -> (is canonical, row id, key).
+    let mut best: HashMap<String, (bool, String, ZoneKey)> = HashMap::new();
     for row in rows {
-        let owned = match row.owner.as_deref() {
-            None => false,
-            Some(o) if o == owner.as_str() => true,
-            Some(_) => continue,
-        };
+        if row.owner.as_deref() != Some(owner.as_str()) {
+            continue;
+        }
         let canonical = expected_row_id(&row, zone_groups).as_deref() == Some(row.id.as_str());
         let key = row.to_zone_key();
         let store_id = key.store_id_with(zone_groups);
         let replace = match best.get(&store_id) {
             None => true,
-            Some((o, c, id, _)) => {
-                (owned, canonical) > (*o, *c) || ((owned, canonical) == (*o, *c) && row.id < *id)
-            }
+            Some((c, id, _)) => (!canonical, &row.id) < (!*c, id),
         };
         if replace {
-            best.insert(store_id, (owned, canonical, row.id, key));
+            best.insert(store_id, (canonical, row.id, key));
         }
     }
-    best.into_iter().map(|(id, (_, _, _, k))| (id, k)).collect()
+    best.into_iter().map(|(id, (_, _, k))| (id, k)).collect()
 }
 
 /// Merge a freshly loaded view into memory for the same lease. An entry
@@ -352,6 +457,10 @@ pub struct RefusedKey {
     /// may be the only copy); `false` for a refused grant.
     #[serde(default)]
     pub displaced: bool,
+    /// The gift wrap that delivered it (see
+    /// [`StoredZoneKey::grant_id`]), where known.
+    #[serde(default)]
+    pub grant_id: Option<String>,
 }
 
 impl RefusedKey {
@@ -431,11 +540,12 @@ pub fn swap_allowed(view: Option<&ZoneKey>, expected: &ZoneKey) -> bool {
 }
 
 /// The refused list after `new` replaced `displaced` for their slot: `new`
-/// removed, `displaced` kept as displaced.
+/// removed, `displaced` kept as displaced with the grant that delivered it.
 pub fn after_swap(
     mut list: Vec<RefusedKey>,
     new: &ZoneKey,
     displaced: &ZoneKey,
+    grant_id: Option<String>,
 ) -> Vec<RefusedKey> {
     drop_refused(&mut list, new);
     note_refused(
@@ -443,6 +553,7 @@ pub fn after_swap(
         RefusedKey {
             key: displaced.clone(),
             displaced: true,
+            grant_id,
         },
     );
     list
@@ -541,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn an_identity_sees_its_rows_and_legacy_rows_never_another_identitys() {
+    fn an_identity_sees_only_its_own_rows() {
         let (a, b) = (owner('a'), owner('b'));
         let rows = vec![
             owned(&a, &key("zone3", 1, '1')),
@@ -551,47 +662,90 @@ mod tests {
         let seen_by_a = visible_keys(rows.clone(), &a, false);
         let mut epochs: Vec<u32> = seen_by_a.values().map(|k| k.epoch).collect();
         epochs.sort();
-        assert_eq!(epochs, vec![1, 3]);
+        assert_eq!(epochs, vec![1], "not B's row, nor the one without an owner");
         let mut epochs_b: Vec<u32> = visible_keys(rows, &b, false)
             .values()
             .map(|k| k.epoch)
             .collect();
         epochs_b.sort();
-        assert_eq!(epochs_b, vec![2, 3]);
+        assert_eq!(epochs_b, vec![2]);
     }
 
     #[test]
-    fn an_owned_row_hides_the_legacy_row_for_its_slot() {
-        let a = owner('a');
-        let mut pending = key("zone3", 4, '4');
-        pending.pending_delivery = true;
-        let mut delivered = pending.clone();
-        delivered.pending_delivery = false;
-        // A legacy pending key later marked delivered: the delivered copy is
-        // the owner's row, and must win, or the key stays held back forever.
-        for flag in [false, true] {
-            let rows = vec![legacy(&pending, flag), owned(&a, &delivered)];
-            let v = visible_keys(rows, &a, flag);
-            assert_eq!(v.len(), 1);
-            assert!(
-                !v[&delivered.store_id_with(flag)].pending_delivery,
-                "flag {flag}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_guard_counts_the_legacy_row() {
+    fn a_row_without_an_owner_is_claimed_by_the_same_key_only() {
         let held = key("zone3", 2, '1');
-        let other = key("zone3", 2, '9');
-        // No owned row: the legacy row is the view and refuses a different key.
-        let view = slot_view(None, Some(held.clone()));
-        assert_eq!(
-            put_decision(view.as_ref(), &other),
-            PutDecision::Conflict(held.clone())
+        let row = legacy(&held, false);
+        assert!(claimable(&row, &held));
+        let mut regranted = held.clone();
+        regranted.granted_by = "cd".repeat(32);
+        regranted.received_at = 99;
+        assert!(
+            claimable(&row, &regranted),
+            "who granted it, and when, may differ"
         );
-        assert_eq!(put_decision(view.as_ref(), &held), PutDecision::Write);
-        assert_eq!(put_decision(None, &other), PutDecision::Write);
+        assert!(!claimable(&row, &key("zone3", 2, '9')), "another secret");
+        assert!(
+            !claimable(&row, &with_pk(held.clone(), 'e')),
+            "another pubkey"
+        );
+        assert!(!claimable(&row, &key("zone4", 2, '1')), "another zone");
+        assert!(
+            !claimable(&row, &with_pk(key("zone3", 3, '1'), '0')),
+            "another epoch"
+        );
+        assert!(
+            !claimable(&owned(&owner('a'), &held), &held),
+            "a row with an owner is never taken over"
+        );
+    }
+
+    #[test]
+    fn a_claimed_key_stays_undelivered_if_the_row_was() {
+        let mut undelivered = key("zone3", 2, '1');
+        undelivered.pending_delivery = true;
+        let row = legacy(&undelivered, false);
+        let grant = key("zone3", 2, '1');
+        assert!(claimed(grant.clone(), None, Some(&row)).pending_delivery);
+        // The account's own row knows better: it was delivered since.
+        assert!(!claimed(grant.clone(), Some(&grant), Some(&row)).pending_delivery);
+        assert!(!claimed(grant.clone(), None, None).pending_delivery);
+        let other = key("zone3", 2, '9');
+        assert!(!claimed(other, None, Some(&row)).pending_delivery);
+    }
+
+    #[test]
+    fn the_account_a_row_names_as_its_granter_may_claim_it() {
+        let me = Owner::parse(&"ad".repeat(32)).unwrap(); // `key`'s granter
+        let rows = vec![
+            legacy(&key("zone3", 1, '1'), false),
+            legacy(&key("zone3", 2, '2'), false),
+            owned(&me, &key("zone3", 2, '2')),
+            owned(&owner('b'), &key("zone3", 3, '3')),
+        ];
+        let mine: Vec<u32> = granted_by_owner(&rows, &me, false)
+            .iter()
+            .map(|k| k.epoch)
+            .collect();
+        assert_eq!(
+            mine,
+            vec![1],
+            "not a slot held already, nor another account's row"
+        );
+        assert!(granted_by_owner(&rows, &owner('b'), false).is_empty());
+    }
+
+    #[test]
+    fn a_check_is_needed_only_for_a_slot_the_account_does_not_hold() {
+        let (a, b) = (owner('a'), owner('b'));
+        let k = key("zone3", 2, '1');
+        let rows = vec![legacy(&k, false), owned(&a, &k)];
+        assert!(!needs_check(&rows, &a, false), "A holds that slot");
+        assert!(needs_check(&rows, &b, false));
+        assert!(
+            !needs_check(&[owned(&a, &k)], &b, false),
+            "A's row is not B's business"
+        );
+        assert!(!needs_check(&[], &b, false));
     }
 
     /// Finding 2 of the earlier attempt: a key hidden from B must not be
@@ -735,11 +889,11 @@ mod tests {
             mint_decision(&own, &b, &b4, false),
             MintDecision::Superseded(u32::MAX)
         );
-        // A legacy row the identity sees counts as its own.
-        let legacy_rows = vec![legacy(&poison, false), owned(&b, &key("zone3", 3, '3'))];
+        // A row without an owner counts like another account's.
+        let ownerless = vec![legacy(&poison, false), owned(&b, &key("zone3", 3, '3'))];
         assert_eq!(
-            mint_decision(&legacy_rows, &b, &b4, false),
-            MintDecision::Superseded(u32::MAX)
+            mint_decision(&ownerless, &b, &b4, false),
+            MintDecision::Write
         );
     }
 
@@ -747,11 +901,16 @@ mod tests {
     fn a_mint_conflicting_in_the_slot_reports_the_held_key() {
         let a = owner('a');
         let held = key("zone3", 2, '1');
-        let rows = vec![legacy(&held, false)];
-        let mint = key("zone3", 2, '9');
+        let mint = with_pk(key("zone3", 2, '9'), 'e');
         assert_eq!(
-            mint_decision(&rows, &a, &mint, false),
-            MintDecision::Conflict(held)
+            mint_decision(&[owned(&a, &held)], &a, &mint, false),
+            MintDecision::Conflict(held.clone())
+        );
+        // A row without an owner still stops a second key for its epoch, and
+        // its key is not handed out.
+        assert_eq!(
+            mint_decision(&[legacy(&held, false)], &a, &mint, false),
+            MintDecision::Superseded(2)
         );
     }
 
@@ -944,7 +1103,8 @@ mod tests {
         assert!(!session.is_current(&la));
 
         // B signs in without a reload: memory holds B's view only, which is
-        // the legacy row; never A's keys, and no Create before it loads.
+        // empty: not A's keys, not the row without an owner, and no Create
+        // before it loads.
         let lb = switch(&mut session, &mut memory, &mut ready_for, Some(b.clone())).unwrap();
         assert_eq!(can_mint(&ready_for, &b, &memory), MintPlan::Wait);
         load(&session, &mut memory, &mut ready_for, &la, &storage); // stale load
@@ -953,8 +1113,7 @@ mod tests {
             "a stale load is ignored"
         );
         load(&session, &mut memory, &mut ready_for, &lb, &storage);
-        let epochs: Vec<u32> = memory.values().map(|k| k.epoch).collect();
-        assert_eq!(epochs, vec![1], "B sees the legacy key only");
+        assert!(memory.is_empty(), "B sees no key");
         assert_eq!(
             can_mint(&ready_for, &a, &memory),
             MintPlan::Wait,
@@ -980,6 +1139,7 @@ mod tests {
         RefusedKey {
             key: k,
             displaced: false,
+            grant_id: None,
         }
     }
 
@@ -1017,21 +1177,28 @@ mod tests {
     fn a_swap_keeps_the_displaced_key_and_drops_the_used_one() {
         let held = with_pk(key("zone2", 1, 'a'), 'c');
         let grant = with_pk(key("zone2", 1, 'b'), 'd');
-        let list = after_swap(vec![refused(grant.clone())], &grant, &held);
+        let list = after_swap(
+            vec![refused(grant.clone())],
+            &grant,
+            &held,
+            Some("w1".into()),
+        );
         assert_eq!(
             list,
             vec![RefusedKey {
                 key: held.clone(),
-                displaced: true
+                displaced: true,
+                grant_id: Some("w1".into()),
             }]
         );
         // Swapping back restores the first state, the grant now displaced.
-        let back = after_swap(list, &held, &grant);
+        let back = after_swap(list, &held, &grant, None);
         assert_eq!(
             back,
             vec![RefusedKey {
                 key: grant,
-                displaced: true
+                displaced: true,
+                grant_id: None,
             }]
         );
     }
@@ -1042,6 +1209,7 @@ mod tests {
         let displaced = RefusedKey {
             key: with_pk(key("zone2", 1, 'a'), 'c'),
             displaced: true,
+            grant_id: Some("w1".into()),
         };
         let mut mint = with_pk(key("zone2", 2, 'f'), 'e');
         mint.pending_delivery = true;
@@ -1069,7 +1237,8 @@ mod tests {
             &mut w,
             RefusedKey {
                 key: k.clone(),
-                displaced: true
+                displaced: true,
+                grant_id: None,
             }
         ));
         assert!(w[0].displaced);

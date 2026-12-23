@@ -7,6 +7,10 @@ command = "worker-build --release"
 
 [vars]
 
+# Retired-relay mode: a non-empty message refuses every EVENT with a NIP-01
+# "blocked:" reason (reads keep working). Leave unset on a live relay.
+# WRITES_CLOSED = "moved to wss://new-relay.example"
+
 # System One advisory integration. Errors retain the existing result.
 JEV_TRIAGE = "1"
 JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
@@ -20,8 +24,13 @@ JEV_API_KEY_NAME = "TYPESAFE_API_KEY"
 #             unspent request is logged ("kanban approval gate (warn): would
 #             refuse ...") and stored as before.
 #   "enforce" — the same card version is refused with "blocked: kanban_approval_*".
-# Admins bypass the gate in both modes. Switch to "enforce" only after the warn
-# logs show no honest divergence.
+# Admins bypass the gate in both modes.
+# The switch also covers approval requests in a form no approver could sign for,
+# from everyone: "warn" logs them ("kanban request form (warn): would refuse:
+# ...", with no event id) and stores them; "enforce" refuses them with
+# "blocked: kanban_request_*".
+# Switch to "enforce" only after both clients are live and the warn logs show no
+# honest divergence (docs/runbooks/kanban-card-zones.md, "Deployment").
 KANBAN_APPROVAL_GATE = "warn"
 # How long an admin's approval stays usable, in seconds, counted from the
 # deciding 31403's created_at. Past it the entry is refused with
@@ -46,9 +55,30 @@ ALLOWED_ORIGINS = "https://example.com"
 # Zone access config (JSON array of zone definitions consumed at ingress).
 # Empty array = no extra zone gating; operators overlay via forum-config/.
 ZONE_CONFIG = "[]"
+# ADR-2040: removal from an encrypted zone owes a key rotation. Exact string
+# "true" enables; anything else (absent, empty, "false") is off. Off means no
+# debt is recorded, the cron pass does nothing, the freeze / superseded-epoch
+# event gates are skipped and the /api/admin/zone-rotation* and
+# /api/zone-rotation/pending routes answer 404. The tables are created either
+# way. Set the same value on the auth worker so an admin demotion is queued.
+# Enable all three together: the relay worker, the auth worker and the client
+# flag, in that order (workers first, then the client). A relay-on / client-off
+# mismatch records debts that nothing clears (only the client discharges a
+# rotation), so a `freeze` zone would freeze after its grace period with
+# Dismiss as the only way out.
+ZONE_ROTATION_ENABLED = "false"
 # Revocable device keys (ADR-099). Exact string "true" enables; default off.
 # Must match the auth-worker and the client window.__ENV__ to take effect.
 DEVICE_KEYS_ENABLED = "false"
+# NIP-17 inbox keys (ADR-2027, migration 0012). Exact string "true" enables;
+# default off. Set the same on the auth worker and the client window.__ENV__.
+# Switching it on re-runs the schema pass once, which creates `recipient_keys`.
+RECIPIENT_KEYS_ENABLED = "false"
+# NIP-171 zone key plane (ADR-2028, migration 0014). Exact string "true"
+# enables; default off. Pre-activation blockers remain (README, KF-35).
+# Switching it on re-runs the schema pass once, which creates `recipient_keys`
+# and `zone_epoch_keys`.
+ZONE_GROUPS_ENABLED = "false"
 
 # NIP-42 AUTH enforcement mode (PRD-010 G4). The escape hatch:
 #   "nip42"     (default) — NIP-42 AUTH is the universal write gate: every EVENT
@@ -84,6 +114,33 @@ RELAY_URL_ALIASES = ""
 # owned by agentbox (REC-6); an unrecognised tier folds to the medium default.
 ESCALATION_DEFAULT_TIER    = "medium"
 ESCALATION_DEFAULT_POSTURE = "escalate_to_human"
+
+# Operator-bound escalation panels (ADR-2024). An agent's panel is the one an
+# admin binds at registration (agent_registry.panel_address, migration 0019),
+# never the one its 31402 cites, and with no operator declaration the
+# ESCALATION_DEFAULT_TIER above is a floor rather than a fallback.
+#   "warn"    (default; also for unset or unrecognised) — the relay computes
+#             both boundaries, stores the legacy one, and logs every case where
+#             the bound one differs ("ADR-2024 warn: case ...").
+#   "enforce" — the bound boundary is stored.
+# Switch to "enforce" only after the warn logs show no unexplained divergence
+# and the operator's panel is published and bound.
+GOVERNANCE_PANEL_BINDING = "warn"
+
+# Per-agent case-id namespace (ADR-2024 option 2). An admin assigns each
+# registered agent a unique case-id prefix (agent_registry.case_prefix,
+# migration 0020; auth worker POST /api/governance/agents/case-prefix), and a
+# non-kanban 31402 opens only a case id inside its author's prefix.
+#   "warn"    (default; also for unset or unrecognised) — a request outside its
+#             author's prefix, or from an agent with none, is admitted as
+#             before and logged ("case namespace (warn): would refuse ..."); the
+#             cases are listed by GET /api/admin/governance/unregistered-cases.
+#   "enforce" — such a request is refused before storage
+#             (blocked: case_id_outside_agent_namespace,
+#             blocked: agent_case_prefix_unassigned).
+# Assign every publishing agent's prefix (VisionClaw's panel key: "vc-") and
+# read the warn log and the admin route before switching to "enforce".
+GOVERNANCE_CASE_NAMESPACE = "warn"
 
 # Calibration sampling (FR6.3 / ADR-2011). CALIBRATION_SELECTION_KEY is
 # deliberately NOT declared here as a plaintext var: it is a SECRET, set with

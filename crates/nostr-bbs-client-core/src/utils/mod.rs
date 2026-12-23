@@ -1,5 +1,6 @@
 //! Shared utility functions used across forum-client components.
 
+pub mod attachment;
 pub mod back_nav;
 pub mod bake;
 pub mod bootstrap;
@@ -8,6 +9,7 @@ pub mod connect_link;
 pub mod devices;
 pub mod freshness;
 pub mod governance_view;
+pub mod host;
 pub mod image_compress;
 pub mod lookup;
 pub mod paths;
@@ -22,10 +24,12 @@ pub mod restricted_media;
 pub mod resume;
 pub mod sanitize;
 pub mod scroll_anchor;
+pub mod sealed_attachment;
 pub mod sealed_search;
 pub mod section_url;
 pub mod slug_hash;
 pub mod swipe;
+pub mod untrusted_text;
 // zone_theme.rs is owned elsewhere (do-not-touch) and contains one genuinely
 // unused fn (`zone_accent_style`, superseded by `zone_accent_style_cfg`).
 // Scoped here rather than touching that file.
@@ -34,12 +38,16 @@ pub mod zone_theme;
 
 use gloo::events::EventListener;
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
 use std::cell::Cell;
+#[cfg(target_arch = "wasm32")]
 use std::rc::Rc;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 /// Slot type for a one-shot WASM timer closure (used by `set_timeout_once`).
+#[cfg(target_arch = "wasm32")]
 type TimerSlot = Rc<Cell<Option<Closure<dyn FnMut()>>>>;
 
 /// Run `reload` whenever ANOTHER same-origin tab writes `key` in localStorage
@@ -259,6 +267,16 @@ pub fn capitalize(s: &str) -> String {
 ///
 /// This helper stores the `Closure` in an `Rc<Cell<Option<...>>>` and drops it
 /// from inside the callback itself, so the memory is reclaimed after execution.
+///
+/// Off the browser the timer runs on [`host::virtual_time`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_timeout_once<F: FnOnce() + 'static>(f: F, delay_ms: i32) {
+    host::virtual_time::after(delay_ms, Box::new(f));
+}
+
+/// Schedule a one-shot callback via `setTimeout`, dropping its closure once it
+/// has run.
+#[cfg(target_arch = "wasm32")]
 pub fn set_timeout_once<F: FnOnce() + 'static>(f: F, delay_ms: i32) {
     // Shared slot: the closure is stored here so it can drop itself.
     let slot: TimerSlot = Rc::new(Cell::new(None));

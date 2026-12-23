@@ -8,12 +8,30 @@
 // keeping chip identities, and nothing on screen can tell the difference.
 
 import * as THREE from './three.js';
-import { CHIP, LAYOUT, sideOf } from './layout.js';
-import { DENOMS, breakdown, hash01, pileLayout } from './stacks.js';
+import { CHIP, LAYOUT, MAX_SEATS, anchorsFor } from './layout.js';
+import { DENOMS, breakdown, chipCapacity, hash01, pileLayout } from './stacks.js';
 import { chipMaterial } from './materials.js';
+import { PILE_IDS } from './choreography.js';
 
-/** The most chips the mesh can show at once. */
-export const CHIP_CAPACITY = 420;
+/**
+ * The most flights in the air at once: every bet line swept in together,
+ * then (after they land) the pot pushed to up to every seat.
+ */
+export const MAX_FLIGHTS = 2 * MAX_SEATS;
+
+/** The most chips the mesh can show at once (`chipCapacity`). */
+export const CHIP_CAPACITY = chipCapacity(MAX_SEATS, MAX_FLIGHTS);
+
+/**
+ * Each pile's jitter seed. The heads-up piles keep the seeds they always had,
+ * so a heads-up table's stacks look exactly as before.
+ */
+const SEED = Object.fromEntries(
+  PILE_IDS.map((id, k) => [id, { stack0: 1, stack1: 2, bet0: 3, bet1: 4, pot: 5 }[id] ?? 6 + k]),
+);
+
+/** A pile's kind, for its chip breakdown. */
+const kindOf = (id) => (id === 'pot' ? 'pot' : id.startsWith('stack') ? 'stack' : 'bet');
 
 /**
  * A chip's geometry: a short cylinder whose rim and faces are told apart
@@ -33,11 +51,14 @@ export function chipGeometry() {
   return g;
 }
 
-/** The world anchor of a pile id (`stack0`, `bet1`, `pot`) for a hero seat. */
-export function pileAnchor(id, hero) {
+/**
+ * The world anchor of a pile id (`stack0`, `bet4`, `pot`) for a hero seat at
+ * a table of `seats`.
+ */
+export function pileAnchor(id, hero, seats = 2) {
   if (id === 'pot') return LAYOUT.pot;
-  const seat = Number(id.slice(-1));
-  const side = LAYOUT[sideOf(seat, hero)];
+  const seat = Number(id.replace(/^\D+/, ''));
+  const side = anchorsFor(seat, hero, seats);
   return id.startsWith('stack') ? side.stack : side.bet;
 }
 
@@ -58,10 +79,11 @@ export class ChipSet {
     this.mesh.count = 0;
     this.mesh.name = 'chips';
     /** pile id → amount shown */
-    this.amounts = { stack0: 0, stack1: 0, bet0: 0, bet1: 0, pot: 0 };
+    this.amounts = Object.fromEntries(PILE_IDS.map((id) => [id, 0]));
     /** in-flight stacks: {amount, from, to, k, arc} */
     this.flights = new Set();
     this.hero = 0;
+    this.seats = 2;
     this.smallBlind = 1;
     this.dirty = true;
     this.colours = DENOMS.map((d) => [new THREE.Color(d.colour), new THREE.Color(d.stripe)]);
@@ -72,10 +94,11 @@ export class ChipSet {
     this._y = new THREE.Vector3(0, 1, 0);
   }
 
-  /** Seat orientation and the table's smallest denomination. */
-  configure(hero, smallBlind) {
-    if (hero !== this.hero || smallBlind !== this.smallBlind) {
+  /** Seat orientation, the seat count and the table's smallest denomination. */
+  configure(hero, smallBlind, seats = 2) {
+    if (hero !== this.hero || smallBlind !== this.smallBlind || seats !== this.seats) {
       this.hero = hero;
+      this.seats = seats;
       this.smallBlind = smallBlind || 1;
       this.dirty = true;
     }
@@ -114,8 +137,8 @@ export class ChipSet {
 
   /** The current centre of a flight, for the blob shadow. */
   flightPosition(f) {
-    const a = pileAnchor(f.from, this.hero);
-    const b = pileAnchor(f.to, this.hero);
+    const a = pileAnchor(f.from, this.hero, this.seats);
+    const b = pileAnchor(f.to, this.hero, this.seats);
     const k = f.k;
     const y = f.arc ? Math.sin(Math.PI * k) * 0.05 : Math.sin(Math.PI * k) * 0.008;
     return { x: a.x + (b.x - a.x) * k, y, z: a.z + (b.z - a.z) * k };
@@ -145,11 +168,11 @@ export class ChipSet {
   commit() {
     if (!this.dirty) return false;
     let n = 0;
-    ['stack0', 'stack1', 'bet0', 'bet1', 'pot'].forEach((id, k) => {
-      const a = pileAnchor(id, this.hero);
-      const kind = id === 'pot' ? 'pot' : id.startsWith('stack') ? 'stack' : 'bet';
-      n = this.writePile(n, this.amounts[id], kind, a.x, 0, a.z, k + 1);
-    });
+    for (const id of PILE_IDS) {
+      if (!(this.amounts[id] > 0)) continue;
+      const a = pileAnchor(id, this.hero, this.seats);
+      n = this.writePile(n, this.amounts[id], kindOf(id), a.x, 0, a.z, SEED[id]);
+    }
     let f = 0;
     for (const fl of this.flights) {
       const p = this.flightPosition(fl);
@@ -166,10 +189,10 @@ export class ChipSet {
   /** The footprint of each pile for blob shadows: `[{x, z, r}]`. */
   footprints() {
     const out = [];
-    for (const id of ['stack0', 'stack1', 'bet0', 'bet1', 'pot']) {
+    for (const id of PILE_IDS) {
       if (this.amounts[id] > 0) {
-        const a = pileAnchor(id, this.hero);
-        const cols = pileLayout(breakdown(this.amounts[id], this.smallBlind, id === 'pot' ? 'pot' : id.startsWith('stack') ? 'stack' : 'bet'), CHIP.r);
+        const a = pileAnchor(id, this.hero, this.seats);
+        const cols = pileLayout(breakdown(this.amounts[id], this.smallBlind, kindOf(id)), CHIP.r);
         const spread = cols.reduce((m, c) => Math.max(m, Math.hypot(c.dx, c.dz)), 0);
         out.push({ x: a.x, z: a.z, r: spread + CHIP.r * 1.4 });
       }
