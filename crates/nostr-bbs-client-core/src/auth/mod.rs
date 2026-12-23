@@ -7,6 +7,7 @@ mod http;
 pub mod nip07;
 pub mod nip98;
 pub mod passkey;
+mod relay_identity;
 mod session;
 mod webauthn;
 
@@ -360,6 +361,7 @@ impl AuthStore {
     /// Register a new passkey and derive Nostr keypair from PRF.
     pub async fn register_with_passkey(&self, display_name: &str) -> Result<(), String> {
         self.refuse_while_signing_out()?;
+        self.refuse_over_another_account(None)?;
         self.state.update(|s| {
             s.error = None;
             s.state = AuthPhase::Authenticating;
@@ -378,10 +380,7 @@ impl AuthStore {
                     &format!("[register_with_passkey] Display: {msg}").into(),
                 );
                 web_sys::console::error_1(&format!("[register_with_passkey] Debug: {e:?}").into());
-                self.state.update(|s| {
-                    s.error = Some(msg.clone());
-                    s.state = AuthPhase::Unauthenticated;
-                });
+                self.sign_in_failed(&msg);
                 Err(msg)
             }
         }
@@ -390,6 +389,7 @@ impl AuthStore {
     /// Authenticate with an existing passkey, re-deriving the Nostr privkey.
     pub async fn login_with_passkey(&self, pubkey: Option<&str>) -> Result<(), String> {
         self.refuse_while_signing_out()?;
+        self.refuse_over_another_account(pubkey)?;
         self.state.update(|s| {
             s.error = None;
             s.state = AuthPhase::Authenticating;
@@ -402,10 +402,7 @@ impl AuthStore {
             }
             Err(e) => {
                 let msg = e.to_string();
-                self.state.update(|s| {
-                    s.error = Some(msg.clone());
-                    s.state = AuthPhase::Unauthenticated;
-                });
+                self.sign_in_failed(&msg);
                 Err(msg)
             }
         }
@@ -430,6 +427,7 @@ impl AuthStore {
         persistence: KeyPersistence,
     ) -> Result<String, String> {
         self.refuse_while_signing_out()?;
+        self.refuse_over_another_account(None)?;
         let keypair = nostr_bbs_core::generate_keypair()
             .map_err(|e| format!("Key generation failed: {e}"))?;
 
@@ -604,6 +602,7 @@ impl AuthStore {
         let sk = nostr_bbs_core::SecretKey::from_bytes(key_bytes)
             .map_err(|e| format!("Invalid secp256k1 key: {e}"))?;
         let pubkey = sk.public_key().to_hex();
+        self.refuse_over_another_account(Some(&pubkey))?;
         self.privkey.set_value(Some(key_bytes.to_vec()));
         save_privkey_session(privkey_hex, &pubkey, persistence);
 
@@ -762,7 +761,8 @@ impl AuthStore {
 
         let ext_name = nip07::get_extension_name();
 
-        match nip07::nip07_get_pubkey().await {
+        let asked = nip07::nip07_get_pubkey().await;
+        match asked.and_then(|pk| self.refuse_over_another_account(Some(&pk)).map(|()| pk)) {
             Ok(pubkey) => {
                 // Build a Nip07Signer and store it as the active signer
                 let ext_signer = nip07::Nip07Signer::from_pubkey(pubkey.clone());
@@ -805,10 +805,7 @@ impl AuthStore {
                 Ok(())
             }
             Err(e) => {
-                self.state.update(|s| {
-                    s.error = Some(e.clone());
-                    s.state = AuthPhase::Unauthenticated;
-                });
+                self.sign_in_failed(&e);
                 Err(e)
             }
         }
@@ -856,6 +853,44 @@ impl AuthStore {
     /// and a further sign-out call returns
     /// [`LogoutOutcome::AlreadyFinishing`] and does nothing.
     pub fn logout_to(&self, dest: &str) -> LogoutOutcome {
+        self.end_session(dest, || {})
+    }
+
+    /// Sign out whoever is signed in and open `dest` as the account of `key`,
+    /// in a fresh page: nothing the first account loaded, its relay socket
+    /// included, is there for the second. The first account is signed out as
+    /// by [`Self::logout_to`], so the stored zone keys are settled first:
+    /// callers go through [`crate::zone_crypto::sign_out::SignOut::switch_to`].
+    /// Changes nothing when `key` is not valid.
+    pub(crate) fn switch_to_local_key(&self, key: &str, dest: &str) -> Result<(), String> {
+        self.refuse_while_signing_out()?;
+        let invalid = || "That sign-in code isn't valid. Try scanning it again.".to_string();
+        let pubkey = crate::utils::connect_link::pubkey_for_key(key).ok_or_else(invalid)?;
+        let secret = zeroize::Zeroizing::new(if key.starts_with("nsec1") {
+            hex::encode(zeroize::Zeroizing::new(decode_nsec(key)?).as_slice())
+        } else {
+            key.to_string()
+        });
+        self.end_session(dest, || {
+            save_privkey_session(&secret, &pubkey, KeyPersistence::RememberFlag);
+            self.save_session(&StoredSession {
+                version: 2,
+                public_key: Some(pubkey.clone()),
+                is_passkey: false,
+                is_nip07: false,
+                is_local_key: true,
+                extension_name: None,
+                nickname: None,
+                avatar: None,
+                account_status: AccountStatus::Incomplete,
+                nsec_backed_up: true,
+            });
+        });
+        Ok(())
+    }
+
+    /// [`Self::logout_to`], with `store_next` run once storage is cleared.
+    fn end_session(&self, dest: &str, store_next: impl FnOnce()) -> LogoutOutcome {
         if self.signing_out.get_untracked() || signed_out_here() {
             return LogoutOutcome::AlreadyFinishing;
         }
@@ -879,6 +914,7 @@ impl AuthStore {
         SIGNED_OUT.with(|f| f.set(true));
         self.signing_out.set(true);
         let unbaked = self.clear_session();
+        store_next();
         let outcome = if job.is_some() {
             LogoutOutcome::Finishing
         } else {
@@ -912,6 +948,30 @@ impl AuthStore {
     fn refuse_while_signing_out(&self) -> Result<(), String> {
         if self.signing_out.get_untracked() || signed_out_here() {
             return Err("Signing out\u{2026} please wait a moment.".to_string());
+        }
+        Ok(())
+    }
+
+    /// A sign-in came to nothing. Whoever was signed in still is.
+    fn sign_in_failed(&self, why: &str) {
+        self.state.update(|s| {
+            s.error = Some(why.to_string());
+            s.state = if s.is_authenticated {
+                AuthPhase::Authenticated
+            } else {
+                AuthPhase::Unauthenticated
+            };
+        });
+    }
+
+    /// Refuse to sign `next` in (`None`: a new account) over another account
+    /// that is signed in: the page holds what that one loaded.
+    fn refuse_over_another_account(&self, next: Option<&str>) -> Result<(), String> {
+        let taken = self
+            .state
+            .with_untracked(|s| s.is_authenticated && s.pubkey.as_deref() != next);
+        if taken {
+            return Err("Another account is signed in here. Log out first.".to_string());
         }
         Ok(())
     }
@@ -1223,6 +1283,13 @@ fn full_load(dest: &str) {
     }
 }
 
+/// Load the current page again.
+fn reload() {
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().reload();
+    }
+}
+
 /// How long a sign-out waits for the installed-app key's delete before the
 /// page loads, milliseconds.
 pub const UNBAKE_WAIT_MS: u32 = 500;
@@ -1311,6 +1378,33 @@ mod tests {
     use super::*;
 
     // ── classify_prior (account-switch confirmation) ─────────────────────
+
+    #[test]
+    fn no_sign_in_replaces_another_account_on_the_page() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let auth = AuthStore::signed_in_for_tests(false);
+            let me = "ab".repeat(32);
+            assert!(auth.refuse_over_another_account(Some(&me)).is_ok());
+            // The real sign-ins, stopped before they store anything.
+            let refused = auth.login_with_local_key(&"11".repeat(32)).unwrap_err();
+            assert!(refused.contains("Another account is signed in here"));
+            assert!(auth.register_with_generated_key("New").is_err());
+            assert_eq!(auth.state.get_untracked().pubkey, Some(me));
+        });
+    }
+
+    #[test]
+    fn a_switch_to_an_invalid_key_signs_nobody_out() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let auth = AuthStore::signed_in_for_tests(false);
+            for invalid in ["nsec1nope", &"00".repeat(32)] {
+                assert!(auth.switch_to_local_key(invalid, "/connect").is_err());
+                assert!(auth.state.get_untracked().is_authenticated);
+            }
+        });
+    }
 
     #[test]
     fn prior_identity_matrix() {

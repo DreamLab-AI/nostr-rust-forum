@@ -106,6 +106,13 @@ fn signing_out_settles_the_stored_keys_first() {
 }
 
 #[test]
+fn the_relay_socket_is_kept_to_the_account_on_the_page() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("auth.keep_relay_signed_in(relay.clone(), true);"));
+    assert!(!app.contains("set_auth_signer") && !app.contains(".connect();"));
+}
+
+#[test]
 fn held_messages_are_offered_with_a_button_and_a_switch() {
     let view = code(include_str!("components.rs"));
     let view = view.split_once("fn OpenMessages(").unwrap().1;

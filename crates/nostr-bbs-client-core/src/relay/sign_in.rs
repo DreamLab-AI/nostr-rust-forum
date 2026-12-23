@@ -20,7 +20,12 @@
 //! signer is asked about the current challenge as soon as it signs. Once an
 //! extension has refused (a locked one refuses), it is asked again only when
 //! the member does so, when it signs something else, or when the page comes
-//! back into view: never by a timer or a reconnect.
+//! back into view a minute or more after the refusal: never by a timer or a
+//! reconnect, and never while a request is unanswered.
+//!
+//! A signature given long after it was asked for is too old for the relay. The
+//! signer is then asked once more, there and then; should that come to nothing
+//! too, only the member asks again.
 //!
 //! Pure, so it unit-tests natively.
 
@@ -34,6 +39,10 @@ pub const SIGNER_NOTICE_DELAY_MS: i32 = 4_000;
 /// then asking again adds nothing; after it the request may have been lost
 /// (a stopped extension worker), so another may be made.
 pub const ASK_AGAIN_AFTER_MS: i32 = AUTH_SIGN_TIMEOUT_MS;
+
+/// The oldest signature sent to the relay, seconds. The relay takes a sign-in
+/// that is up to 600 s old; ten are left for the way there.
+pub const SIGNATURE_LIFE_SECS: u64 = 590;
 
 /// Where the current socket's sign-in stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +62,10 @@ pub enum SignIn {
     SignerFailed,
     /// The signer signed, but as another account.
     WrongAccount,
+    /// The signer answered with something that is not a valid signature.
+    SignerInvalid,
+    /// The signer answered twice, both times too late for the relay.
+    SignerLate,
     /// The relay refused the sign-in.
     RelayRefused,
     /// The relay did not answer the sign-in.
@@ -83,7 +96,16 @@ impl SignIn {
             Self::WrongAccount if extension => Some(
                 "Your signing extension is using a different account from the one signed in here, so members-only sections cannot load. Switch the extension to this account, then ask again.",
             ),
-            Self::SignerFailed | Self::WrongAccount => Some(
+            Self::SignerInvalid if extension => Some(
+                "Your signing extension answered, but what it returned is not a valid signature, so members-only sections cannot load. Update the extension, or sign in another way.",
+            ),
+            Self::SignerLate if extension => Some(
+                "Your signing extension answered the sign-in request too late for the relay to accept, so members-only sections cannot load. Ask again, and approve it within ten minutes.",
+            ),
+            Self::SignerFailed
+            | Self::WrongAccount
+            | Self::SignerInvalid
+            | Self::SignerLate => Some(
                 "This session could not sign in to the relay, so members-only sections cannot load.",
             ),
             Self::RelayRefused => Some(
@@ -126,6 +148,8 @@ impl SignIn {
             self,
             Self::SignerFailed
                 | Self::WrongAccount
+                | Self::SignerInvalid
+                | Self::SignerLate
                 | Self::RelayRefused
                 | Self::RelaySilent
                 | Self::RenewalFailed
@@ -140,6 +164,10 @@ pub enum Unsigned {
     NoSigner,
     /// It is signed by another account's key.
     WrongAccount,
+    /// Not a valid signature of the event asked for.
+    Invalid,
+    /// Signed, but too long ago for the relay to accept it.
+    Late,
     /// Refused, failed, or not the event asked for.
     Failed,
 }
@@ -163,8 +191,8 @@ pub enum SignerAnswer {
     /// Changes nothing: it answers an earlier challenge, another request
     /// already signed in, or another request is still open.
     Ignore,
-    /// It signed an earlier challenge, and so is there: ask it to sign the
-    /// current one.
+    /// It signed an earlier challenge, or signed too late, and so is there:
+    /// ask it to sign the current challenge now.
     Ask,
 }
 
@@ -200,6 +228,8 @@ pub struct SignInLedger {
     open: u32,
     /// When the signer was last asked, epoch ms. Kept across epochs.
     asked_at: f64,
+    /// When the signer last answered, epoch ms. Kept across epochs.
+    answered_at: f64,
     /// The signer asks its owner: an extension can open a window for every
     /// request, so it is not asked again unprompted. Kept across epochs.
     prompts: bool,
@@ -207,6 +237,9 @@ pub struct SignInLedger {
     unwilling: Option<Unsigned>,
     /// A signature seen elsewhere has already led to one more request.
     cued: bool,
+    /// It has been asked again because it signed too late. Until that leads
+    /// to a sign-in, only the member asks. Kept across epochs.
+    asked_anew: bool,
     /// Requests for earlier challenges the signer has not answered.
     earlier: u32,
     /// The current challenge waits for one of those before it is asked about.
@@ -245,6 +278,8 @@ impl SignInLedger {
             prompts: self.prompts,
             unwilling: self.unwilling,
             cued: self.cued,
+            answered_at: self.answered_at,
+            asked_anew: self.asked_anew,
             ..Self::default()
         };
     }
@@ -261,6 +296,7 @@ impl SignInLedger {
         self.prompts = prompts;
         self.unwilling = None;
         self.cued = false;
+        self.asked_anew = false;
     }
 
     /// Whether the challenge that has just arrived must not be put to the
@@ -283,26 +319,25 @@ impl SignInLedger {
     }
 
     /// Whether to ask the signer again because of `cue`, at `now` (epoch ms).
-    /// Only when it is what the sign-in is waiting for.
+    /// Only when it has not signed and holds no request: what it has not
+    /// answered may still be waiting for its owner, however long ago it was
+    /// asked.
     pub fn on_cue(&mut self, cue: Cue, now: f64) -> bool {
-        let lost = now - self.asked_at >= f64::from(ASK_AGAIN_AFTER_MS);
         let due = match cue {
             // Once: a signer that signs other things and not this one is left
             // for the member to ask.
-            Cue::Signed => !self.cued && (self.unwilling.is_some() || lost),
-            // Its window may have been what hid the page.
-            Cue::Visible => lost,
+            Cue::Signed => !self.cued,
+            // Counted from the answer: its own window may have been what hid
+            // the page, for as long as it was open.
+            Cue::Visible => now - self.answered_at >= f64::from(ASK_AGAIN_AFTER_MS),
         };
-        let blocked = !matches!(self.state, SignIn::Accepted | SignIn::Confirming)
-            && (self.unwilling.is_some() || self.earlier > 0 || self.state.is_waiting());
-        if !self.prompts || !blocked || !due {
+        if self.unwilling.is_none() || self.asked_anew || !self.prompts || !due {
             return false;
         }
         self.cued |= cue == Cue::Signed;
-        if self.challenge.is_none() || self.spent {
+        if self.challenge.is_none() {
             // Between sockets: the next challenge is put to the signer.
             self.unwilling = None;
-            self.earlier = 0;
             return false;
         }
         true
@@ -311,6 +346,7 @@ impl SignInLedger {
     /// The member asked again.
     pub fn member_asked(&mut self) {
         self.cued = false;
+        self.asked_anew = false;
         self.unwilling = None;
         self.earlier = 0;
         self.held = false;
@@ -321,6 +357,8 @@ impl SignInLedger {
             Unsigned::NoSigner => SignIn::NoSigner,
             _ if self.renewal => SignIn::RenewalFailed,
             Unsigned::WrongAccount => SignIn::WrongAccount,
+            Unsigned::Invalid => SignIn::SignerInvalid,
+            Unsigned::Late => SignIn::SignerLate,
             Unsigned::Failed => SignIn::SignerFailed,
         }
     }
@@ -359,12 +397,14 @@ impl SignInLedger {
         self.epoch
     }
 
-    /// The signer answered a request made in `epoch`.
-    pub fn answered(&mut self, epoch: u64, signed: Result<(), Unsigned>) -> SignerAnswer {
+    /// The signer answered, at `now` (epoch ms), a request made in `epoch`.
+    pub fn answered(&mut self, epoch: u64, signed: Result<(), Unsigned>, now: f64) -> SignerAnswer {
+        let there = matches!(signed, Ok(()) | Err(Unsigned::Late));
         if epoch != self.epoch {
             if epoch < self.since || self.earlier == 0 {
                 return SignerAnswer::Ignore;
             }
+            self.answered_at = now;
             self.earlier -= 1;
             if self.earlier > 0 {
                 return SignerAnswer::Ignore;
@@ -372,16 +412,25 @@ impl SignInLedger {
             if !self.held {
                 // Refused between sockets: the next one does not ask either.
                 if let (Err(why), None) = (signed, &self.challenge) {
-                    self.unwilling = Some(why);
+                    if !there || self.asked_anew {
+                        self.unwilling = Some(why);
+                    }
                 }
                 return SignerAnswer::Ignore;
             }
             self.held = false;
-            if signed.is_ok() {
+            if there && !self.asked_anew {
+                self.asked_anew = signed.is_err();
                 return SignerAnswer::Ask;
+            }
+            if signed.is_ok() {
+                // In time, but for a challenge that is gone, and it has been
+                // asked anew already.
+                return self.give_up(Unsigned::Late);
             }
             // A refusal is the answer to this sign-in too.
         } else {
+            self.answered_at = now;
             self.open = self.open.saturating_sub(1);
         }
         if matches!(self.state, SignIn::Accepted | SignIn::Confirming) {
@@ -394,6 +443,14 @@ impl SignInLedger {
         if self.open > 0 {
             return SignerAnswer::Ignore;
         }
+        if there && !self.asked_anew {
+            self.asked_anew = true;
+            return SignerAnswer::Ask;
+        }
+        self.give_up(why)
+    }
+
+    fn give_up(&mut self, why: Unsigned) -> SignerAnswer {
         self.state = self.failed(why);
         self.unwilling = Some(why);
         SignerAnswer::GiveUp
@@ -406,6 +463,7 @@ impl SignInLedger {
         // The signer works. What it never answered was lost.
         self.unwilling = None;
         self.cued = false;
+        self.asked_anew = false;
         self.earlier = 0;
         self.open = 0;
     }
@@ -467,7 +525,7 @@ mod tests {
         let mut l = challenged();
         let e = l.asked(0.0);
         l.given_up(RelayFault::Silent);
-        assert_eq!(l.answered(e, OK), SignerAnswer::Send);
+        assert_eq!(l.answered(e, OK, 0.0), SignerAnswer::Send);
         l.accepted();
         assert_eq!(l.state().notice(true), None);
     }
@@ -476,13 +534,13 @@ mod tests {
     fn asking_again_after_a_refusal_can_sign_in() {
         let mut l = challenged();
         let e = l.asked(0.0);
-        assert_eq!(l.answered(e, NO), SignerAnswer::GiveUp);
+        assert_eq!(l.answered(e, NO, 0.0), SignerAnswer::GiveUp);
         assert!(l.state().notice(true).is_some());
         assert_eq!(l.challenge(), Some("c1"), "the challenge is kept");
         assert_eq!(l.ask_again(1.0), AskAgain::Sign, "at once: none is open");
         let e = l.asked(1.0);
         assert_eq!(l.state(), SignIn::AwaitingSigner);
-        assert_eq!(l.answered(e, OK), SignerAnswer::Send);
+        assert_eq!(l.answered(e, OK, 0.0), SignerAnswer::Send);
     }
 
     #[test]
@@ -502,7 +560,7 @@ mod tests {
         for fault in [RelayFault::Refused, RelayFault::Silent] {
             let mut l = challenged();
             let e = l.asked(0.0);
-            l.answered(e, OK);
+            l.answered(e, OK, 0.0);
             assert_eq!(l.ask_again(0.0), AskAgain::Wait, "its answer is due");
             l.given_up(fault);
             assert_eq!(l.ask_again(0.0), AskAgain::Reconnect);
@@ -518,13 +576,17 @@ mod tests {
     fn of_two_open_requests_the_first_signature_wins() {
         let mut l = challenged();
         let (a, b) = (l.asked(0.0), l.asked(0.0));
-        assert_eq!(l.answered(b, NO), SignerAnswer::Ignore, "a is still open");
-        assert_eq!(l.answered(a, OK), SignerAnswer::Send);
+        assert_eq!(
+            l.answered(b, NO, 0.0),
+            SignerAnswer::Ignore,
+            "a is still open"
+        );
+        assert_eq!(l.answered(a, OK, 0.0), SignerAnswer::Send);
 
         let mut l = challenged();
         let (a, b) = (l.asked(0.0), l.asked(0.0));
-        assert_eq!(l.answered(a, OK), SignerAnswer::Send);
-        assert_eq!(l.answered(b, OK), SignerAnswer::Ignore, "sent once");
+        assert_eq!(l.answered(a, OK, 0.0), SignerAnswer::Send);
+        assert_eq!(l.answered(b, OK, 0.0), SignerAnswer::Ignore, "sent once");
         l.accepted();
         assert_eq!(l.state(), SignIn::Accepted);
     }
@@ -537,10 +599,10 @@ mod tests {
         assert_eq!(l.challenge(), None);
         l.challenged("c2");
         let new = l.asked(0.0);
-        assert_eq!(l.answered(old, OK), SignerAnswer::Ignore);
-        assert_eq!(l.answered(old, NO), SignerAnswer::Ignore);
+        assert_eq!(l.answered(old, OK, 0.0), SignerAnswer::Ignore);
+        assert_eq!(l.answered(old, NO, 0.0), SignerAnswer::Ignore);
         assert_eq!(l.state(), SignIn::AwaitingSigner);
-        assert_eq!(l.answered(new, OK), SignerAnswer::Send);
+        assert_eq!(l.answered(new, OK, 0.0), SignerAnswer::Send);
     }
 
     #[test]
@@ -548,7 +610,7 @@ mod tests {
         let line = |why, fault: Option<RelayFault>| {
             let mut l = challenged();
             let e = l.asked(0.0);
-            l.answered(e, why);
+            l.answered(e, why, 0.0);
             if let Some(fault) = fault {
                 l.given_up(fault);
             }
@@ -557,6 +619,7 @@ mod tests {
         let has = |line: Option<&str>, words: &str| assert!(line.unwrap().contains(words));
         has(line(NO, None), "did not sign");
         has(line(Err(Unsigned::WrongAccount), None), "different account");
+        has(line(Err(Unsigned::Invalid), None), "not a valid signature");
         has(line(OK, Some(RelayFault::Refused)), "relay did not accept");
         has(line(OK, Some(RelayFault::Silent)), "relay has not answered");
         assert_eq!(line(Err(Unsigned::NoSigner), None), None, "signed out");
@@ -580,20 +643,20 @@ mod tests {
     fn a_new_challenge_once_signed_in_does_not_say_sections_cannot_load() {
         let mut l = challenged();
         let e = l.asked(0.0);
-        l.answered(e, OK);
+        l.answered(e, OK, 0.0);
         l.accepted();
         assert!(l.challenged("c2"));
         let e = l.asked(0.0);
         assert_eq!(l.state(), SignIn::Renewing);
         assert!(l.state().was_accepted());
         assert!(l.state().notice(true).unwrap().contains("stays"));
-        assert_eq!(l.answered(e, NO), SignerAnswer::GiveUp);
+        assert_eq!(l.answered(e, NO, 0.0), SignerAnswer::GiveUp);
         assert_eq!(l.state(), SignIn::RenewalFailed);
         assert!(l.state().notice(true).unwrap().contains("stays"));
         // The button works: the new challenge can be signed again.
         assert_eq!(l.ask_again(0.0), AskAgain::Sign);
         let e = l.asked(0.0);
-        assert_eq!(l.answered(e, OK), SignerAnswer::Send);
+        assert_eq!(l.answered(e, OK, 0.0), SignerAnswer::Send);
         l.accepted();
         assert_eq!(l.state(), SignIn::Accepted);
     }
@@ -603,7 +666,7 @@ mod tests {
         let mut l = challenged();
         let e = l.asked(0.0);
         assert!(!l.challenged("c1"), "already being answered");
-        assert_eq!(l.answered(e, OK), SignerAnswer::Send);
+        assert_eq!(l.answered(e, OK, 0.0), SignerAnswer::Send);
         assert!(!l.challenged("c1"), "the relay has the answer");
         l.accepted();
         assert!(l.challenged("c1"), "asked anew after accepting");

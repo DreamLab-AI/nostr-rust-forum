@@ -126,9 +126,11 @@ pub async fn nip07_get_pubkey() -> Result<String, String> {
         .await
         .map_err(|e| format!("getPublicKey() rejected: {:?}", e))?;
 
-    result
+    let mut pubkey = result
         .as_string()
-        .ok_or_else(|| "getPublicKey() did not return a string".to_string())
+        .ok_or_else(|| "getPublicKey() did not return a string".to_string())?;
+    pubkey.make_ascii_lowercase();
+    Ok(pubkey)
 }
 
 /// Sign an unsigned Nostr event using the NIP-07 extension.
@@ -178,7 +180,7 @@ pub async fn nip07_sign_event(
 
     let signed = serde_json::from_str::<NostrEvent>(&result_str)
         .map_err(|e| format!("Failed to parse signed event: {e}"))?;
-    check_extension_event(event, session_pubkey, &signed)?;
+    let signed = check_extension_event(event, session_pubkey, signed)?;
     if event.kind != 22242 {
         it_answered();
     }
@@ -187,6 +189,10 @@ pub async fn nip07_sign_event(
 
 /// The error when the extension signs as an account other than the session's.
 pub const WRONG_ACCOUNT: &str = "Extension signed with a different key than this session's";
+
+/// How the error starts when the extension's answer is not a valid signature
+/// of the event that was asked for.
+pub const INVALID_ANSWER: &str = "Extension returned an invalid signed event";
 
 /// Accept an event returned by `window.nostr.signEvent()` only if it is the
 /// event that was asked for, signed by the session's key.
@@ -198,13 +204,21 @@ pub const WRONG_ACCOUNT: &str = "Extension signed with a different key than this
 /// session's `session_pubkey` (and the asked pubkey, when one was set); and
 /// its kind, tags and content must be exactly those asked for. `created_at`
 /// is not compared: an extension may restamp it, and the id covers it.
+///
+/// The event is returned with its id, key and signature in lower case, as
+/// NIP-01 spells them. Their case is only how the bytes are written, so an
+/// extension that writes them in capitals is not refused for it. The id is
+/// recomputed after that: one hashed over a key in capitals does not match.
 pub(crate) fn check_extension_event(
     asked: &UnsignedEvent,
     session_pubkey: &str,
-    got: &NostrEvent,
-) -> Result<(), String> {
-    nostr_bbs_core::event::verify_event_strict(got)
-        .map_err(|e| format!("Extension returned an invalid signed event: {e}"))?;
+    mut got: NostrEvent,
+) -> Result<NostrEvent, String> {
+    for hex in [&mut got.id, &mut got.pubkey, &mut got.sig] {
+        hex.make_ascii_lowercase();
+    }
+    nostr_bbs_core::event::verify_event_strict(&got)
+        .map_err(|e| format!("{INVALID_ANSWER}: {e}"))?;
     if session_pubkey.is_empty() || !got.pubkey.eq_ignore_ascii_case(session_pubkey) {
         return Err(WRONG_ACCOUNT.to_string());
     }
@@ -212,9 +226,11 @@ pub(crate) fn check_extension_event(
         return Err("Extension signed with a different key than requested".to_string());
     }
     if got.kind != asked.kind || got.tags != asked.tags || got.content != asked.content {
-        return Err("Extension returned a different event than the one requested".to_string());
+        return Err(format!(
+            "{INVALID_ANSWER}: it is not the event that was asked for"
+        ));
     }
-    Ok(())
+    Ok(got)
 }
 
 // ── Nip07Signer ──────────────────────────────────────────────────────────────
@@ -485,6 +501,11 @@ mod tests {
         sign_event(event, &signing).expect("sign")
     }
 
+    /// Every field of `event`, to compare.
+    fn whole(event: &NostrEvent) -> serde_json::Value {
+        serde_json::to_value(event).expect("an event")
+    }
+
     #[test]
     fn the_sentence_for_no_nip44_is_the_one_given() {
         assert_eq!(no_namespace("nip44"), NO_NIP44);
@@ -532,11 +553,39 @@ mod tests {
         let pk = nostr_bbs_core::keys::pubkey_hex(&key(1)).unwrap();
         let ask = asked(&pk);
         let got = signed_by(&key(1), ask.clone());
-        assert_eq!(check_extension_event(&ask, &pk, &got), Ok(()));
-        assert_eq!(
-            check_extension_event(&ask, &pk.to_uppercase(), &got),
-            Ok(())
-        );
+        let fields = Ok(whole(&got));
+        for me in [pk.clone(), pk.to_uppercase()] {
+            let checked = check_extension_event(&ask, &me, got.clone());
+            assert_eq!(checked.map(|e| whole(&e)), fields);
+        }
+    }
+
+    #[test]
+    fn an_answer_in_capitals_is_accepted_and_spelt_in_lower_case() {
+        let pk = nostr_bbs_core::keys::pubkey_hex(&key(1)).unwrap();
+        let ask = asked(&pk);
+        let good = signed_by(&key(1), ask.clone());
+        let mut capitals = good.clone();
+        for hex in [&mut capitals.id, &mut capitals.pubkey, &mut capitals.sig] {
+            hex.make_ascii_uppercase();
+        }
+        let checked = check_extension_event(&ask, &pk, capitals);
+        assert_eq!(checked.map(|e| whole(&e)), Ok(whole(&good)));
+    }
+
+    #[test]
+    fn an_id_hashed_over_a_key_in_capitals_is_refused() {
+        // The key is hashed as text, so this is another event, properly signed.
+        let pk = nostr_bbs_core::keys::pubkey_hex(&key(1)).unwrap();
+        let ask = asked(&pk);
+        let mut got = signed_by(&key(1), ask.clone());
+        got.pubkey.make_ascii_uppercase();
+        let id = nostr_bbs_core::event::compute_event_id(&asked(&got.pubkey));
+        let signing = nostr_bbs_core::keys::signing_key_from_bytes(&key(1)).unwrap();
+        got.sig = hex::encode(signing.sign_raw(&id, &[0u8; 32]).unwrap().to_bytes());
+        got.id = hex::encode(id);
+        let refused = check_extension_event(&ask, &pk, got).unwrap_err();
+        assert!(refused.starts_with(INVALID_ANSWER), "{refused}");
     }
 
     #[test]
@@ -548,12 +597,12 @@ mod tests {
         // Content changed after signing: the id no longer matches.
         let mut edited = good.clone();
         edited.content = "goodbye".into();
-        assert!(check_extension_event(&ask, &pk, &edited).is_err());
+        assert!(check_extension_event(&ask, &pk, edited.clone()).is_err());
 
         // A forged signature over the right id.
         let mut forged = good.clone();
         forged.sig = "00".repeat(64);
-        assert!(check_extension_event(&ask, &pk, &forged).is_err());
+        assert!(check_extension_event(&ask, &pk, forged.clone()).is_err());
 
         // A validly signed event, but not the one asked for.
         for change in 0..3 {
@@ -565,7 +614,7 @@ mod tests {
             }
             let got = signed_by(&key(1), other);
             assert!(
-                check_extension_event(&ask, &pk, &got).is_err(),
+                check_extension_event(&ask, &pk, got.clone()).is_err(),
                 "change {change} accepted"
             );
         }
@@ -579,9 +628,9 @@ mod tests {
         // Valid signature, the same fields, but the extension's key is not
         // the session's.
         let got = signed_by(&key(2), asked(&other_pk));
-        assert!(check_extension_event(&ask, &pk, &got).is_err());
+        assert!(check_extension_event(&ask, &pk, got.clone()).is_err());
         // Asked with an empty pubkey: the session key still decides.
         let got = signed_by(&key(2), asked(&other_pk));
-        assert!(check_extension_event(&asked(""), &pk, &got).is_err());
+        assert!(check_extension_event(&asked(""), &pk, got.clone()).is_err());
     }
 }

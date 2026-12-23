@@ -5,6 +5,7 @@
 //! of the account's keys the relay would give back, removes those, and signs
 //! out. When some cannot be confirmed, or when confirming would ask a signing
 //! extension, it opens a dialog first; both clients render [`Dialog`].
+//! [`SignOut::switch_to`] does the same before it signs another account in.
 //!
 //! [`super::log_out`] decides what may go. This module asks the relay, runs
 //! the dialog, and hands the decision to storage. Whatever goes wrong on the
@@ -360,6 +361,23 @@ impl SignOut {
     /// Sign out and load `dest`. `done` hears how the sign-out itself went; it
     /// is not called when the member stays.
     pub fn request(self, dest: String, done: impl Fn(LogoutOutcome) + 'static) {
+        self.settled(move || done(self.auth.logout_to(&dest)));
+    }
+
+    /// Sign out and load `dest` signed in with `key`. `done` hears whether
+    /// that went ahead; it is not called when the member stays, and nothing
+    /// has changed then.
+    pub fn switch_to(
+        self,
+        key: zeroize::Zeroizing<String>,
+        dest: String,
+        done: impl Fn(Result<(), String>) + 'static,
+    ) {
+        self.settled(move || done(self.auth.switch_to_local_key(&key, &dest)));
+    }
+
+    /// Settle the stored keys, then `sign_out`, unless the member stays.
+    fn settled(self, sign_out: impl FnOnce() + 'static) {
         if STEP.with(|s| s.with_untracked(Option::is_some)) {
             return;
         }
@@ -375,8 +393,11 @@ impl SignOut {
             }
             show(None);
             if go {
-                done(self.auth.logout_to(&dest));
-            } else {
+                sign_out();
+            }
+            // Not when the account has gone: the member stayed, or the
+            // sign-out itself failed.
+            if !crate::auth::signed_out_here() {
                 set_begun(false);
             }
         });

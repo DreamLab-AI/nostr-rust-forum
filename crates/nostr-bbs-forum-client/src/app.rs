@@ -556,32 +556,7 @@ pub fn App() -> impl IntoView {
     let auth = use_auth();
     let is_authed = auth.is_authenticated();
 
-    let auth_conn = auth;
-    Effect::new(move |_| {
-        if is_authed.get() {
-            let r = expect_context::<RelayConnection>();
-            let a = auth_conn;
-            if a.state().get_untracked().is_nip07 {
-                let a2 = a;
-                let async_signer: crate::relay::AuthSignAsyncCallback =
-                    std::rc::Rc::new(move |event| {
-                        let auth = a2;
-                        Box::pin(async move { auth.sign_event_async(event).await })
-                    });
-                r.set_auth_signer_async(async_signer);
-            } else {
-                let sync_signer = std::rc::Rc::new(move |event: nostr_bbs_core::UnsignedEvent| {
-                    a.sign_event(event)
-                });
-                r.set_auth_signer(sync_signer);
-            }
-            r.connect();
-        } else {
-            let r = expect_context::<RelayConnection>();
-            r.clear_auth_signer();
-            r.disconnect();
-        }
-    });
+    auth.keep_relay_signed_in(relay.clone(), false);
 
     // Publish a member's FIRST profile (kind 0): the relay admits a new member
     // once it has seen one, and refuses their posts until then. A member who

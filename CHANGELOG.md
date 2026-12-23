@@ -7,6 +7,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The relay socket always belongs to the account on the page**, `nostr-bbs-client-core` (both clients) and the forum's
+  `/connect` page. No relay or schema change.
+  - Switching account signs the first account out, its stored zone keys settled as at any sign-out, and opens a fresh page
+    for the second (`zone_crypto::sign_out::SignOut::switch_to`). No other sign-in replaces an account within a page.
+  - The connection checks this itself: on a socket signed in as another account it sends and delivers nothing, closes it and
+    signs in again (`RelayConnection::belong_to`). A signature by another account is not sent.
+  - An extension is never asked to sign in unprompted while it still holds a request. After a refusal, a return to the page
+    asks again only when a minute has passed since the extension answered.
+  - A signature more than 590 seconds old is not sent, because the relay takes none over ten minutes old. The extension is
+    asked once more at that moment. If that does not sign in either, the page says so and only its button asks again.
+  - An extension that writes its key, ids or signatures in capitals can be used. An answer that is not a valid signature has
+    its own message (`relay::sign_in::SignIn::{SignerInvalid, SignerLate}`).
 - **A signing extension is asked for little that nobody pressed for**, `nostr-bbs-client-core`, the forum client and the BBS
   client. No relay or schema change.
   - Read marks and followed topics are read from the relay and written back at the end of a run the member starts ("Check

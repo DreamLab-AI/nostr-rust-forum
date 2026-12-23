@@ -374,6 +374,11 @@ fn every_way_to_sign_out_settles_the_stored_keys_first() {
             code(include_str!("components/welcome_onboarding.rs")),
             "leave.request(",
         ),
+        // A switch of account is a sign-out too.
+        (
+            code(include_str!("pages/connect.rs")),
+            "sign_out.switch_to(",
+        ),
     ] {
         assert!(page.contains(call));
         assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
@@ -383,6 +388,18 @@ fn every_way_to_sign_out_settles_the_stored_keys_first() {
     assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
     assert!(dialog.contains("show_what_stayed();"));
     assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+}
+
+#[test]
+fn the_relay_socket_is_kept_to_the_account_on_the_page() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("auth.keep_relay_signed_in(relay.clone(), false);"));
+    assert!(!app.contains("set_auth_signer") && !app.contains(".connect();"));
+    // The other account's key is asked for, never signed in over it.
+    let connect = code(include_str!("pages/connect.rs"));
+    assert!(connect.contains("PriorIdentity::None | PriorIdentity::Same => import(),"));
+    assert_eq!(connect.matches("import()").count(), 1);
+    assert_eq!(connect.matches("on:click=switch").count(), 1);
 }
 
 #[test]

@@ -181,34 +181,8 @@ pub fn App() -> impl IntoView {
         }
     }
 
-    // 5. Connect relay reactively with auth state (and set NIP-42 AUTH signer)
-    {
-        let is_authed = auth.is_authenticated();
-        Effect::new(move |_| {
-            let r = expect_context::<RelayConnection>();
-            if is_authed.get() {
-                if auth.state().get_untracked().is_nip07 {
-                    let a2 = auth;
-                    let async_signer: nostr_bbs_client_core::relay::AuthSignAsyncCallback =
-                        std::rc::Rc::new(move |event| {
-                            let a = a2;
-                            Box::pin(async move { a.sign_event_async(event).await })
-                        });
-                    r.set_auth_signer_async(async_signer);
-                } else {
-                    let a2 = auth;
-                    let sync_signer =
-                        std::rc::Rc::new(move |event: nostr_bbs_core::UnsignedEvent| {
-                            a2.sign_event(event)
-                        });
-                    r.set_auth_signer(sync_signer);
-                }
-            } else {
-                r.clear_auth_signer();
-            }
-            r.connect();
-        });
-    }
+    // 5. Keep the relay signed in as the account (visitors connect too)
+    auth.keep_relay_signed_in(relay.clone(), true);
 
     // 6. Subscribe to kind-0 profiles + governance (31400-31405) + channels + reactions
     {

@@ -373,6 +373,9 @@ counts only then. Both count only while recipient keys are switched on: with the
 missing, late or unreadable answer about who is an admin counts as no, so the key stays. Rows of other accounts, and rows
 without an owner, are not touched.
 
+A switch to another account on the `/connect` page signs the first account out, so the same rule and the same dialog apply
+before it. A member who stays signed in there has changed nothing.
+
 **What goes with a key.** In one transaction, each row is compared with the key that was confirmed and removed only if it
 still holds it. The grant is taken off the device's list of wraps already dealt with, and the account's notes on how far it
 has read its grants are removed. That list is shared by all accounts on the device, so without this the next sign-in would

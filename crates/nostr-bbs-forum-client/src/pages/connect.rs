@@ -76,6 +76,9 @@ fn hold_sw_reload() {
     }
 }
 
+/// Shown when there is no key left to sign in with.
+const CODE_EXPIRED: &str = "The sign-in code has expired. Scan it again.";
+
 #[component]
 pub fn ConnectPage() -> impl IntoView {
     let auth = use_auth();
@@ -89,39 +92,48 @@ pub fn ConnectPage() -> impl IntoView {
         navigate.with_value(|n| n(&path, NavigateOptions::default()));
     };
 
-    // Import the pending key (after an optional switch clean-up) and show the
-    // welcome screen.
-    let import = move |switching: bool| {
+    let welcome = move || {
+        // Leave the /connect URL (a reload must not land here again); the
+        // welcome screen stays mounted.
+        if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+            let _ =
+                h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&base_href("/")));
+        }
+        state.set(ConnectState::Welcome);
+    };
+
+    // Import the pending key and show the welcome screen.
+    let import = move || {
         let Some(key) = pending.try_update_value(Option::take).flatten() else {
-            state.set(ConnectState::Error(
-                "The sign-in code has expired. Scan it again.".into(),
-            ));
+            state.set(ConnectState::Error(CODE_EXPIRED.into()));
             return;
         };
         state.set(ConnectState::Working);
-        leptos::task::spawn_local(async move {
-            if switching {
-                // The other account's installed-app bake must not survive the
-                // switch, or the next launch would open it again.
-                let _ = crate::utils::bake::unbake().await;
-            }
-            auth.clear_error();
-            match auth.login_with_local_key(&key) {
+        auth.clear_error();
+        match auth.login_with_local_key(&key) {
+            Ok(()) => welcome(),
+            Err(e) => state.set(ConnectState::Error(e)),
+        }
+    };
+
+    // Sign the other account out, its stored keys settled as at any sign-out,
+    // and sign this one in on a fresh page (see `on mount`). A member who
+    // stays signed in is left with the question still open.
+    let sign_out = crate::zone_crypto::sign_out::use_sign_out();
+    let switch = move |_: web_sys::MouseEvent| {
+        let Some(key) = pending.get_value() else {
+            state.set(ConnectState::Error(CODE_EXPIRED.into()));
+            return;
+        };
+        sign_out.switch_to(key, base_href("/connect"), move |went| {
+            pending.set_value(None);
+            match went {
                 Ok(()) => {
-                    // Leave the /connect URL (a reload must not land here
-                    // again); the welcome screen stays mounted.
-                    if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
-                        let _ = h.replace_state_with_url(
-                            &wasm_bindgen::JsValue::NULL,
-                            "",
-                            Some(&base_href("/")),
-                        );
-                    }
-                    state.set(ConnectState::Welcome);
+                    connect_link::mark_switched();
+                    state.set(ConnectState::Working);
                 }
                 Err(e) => state.set(ConnectState::Error(e)),
             }
-            drop(key);
         });
     };
 
@@ -133,8 +145,11 @@ pub fn ConnectPage() -> impl IntoView {
         hold_sw_reload();
         let key =
             connect_link::take_stashed().or_else(|| connect_link::take_pending_key(&base_href("")));
+        let switched = connect_link::take_switched();
         let Some(key) = key else {
-            if auth.is_authenticated().get_untracked() {
+            if switched && auth.is_authenticated().get_untracked() {
+                welcome();
+            } else if auth.is_authenticated().get_untracked() {
                 go("/forums");
             } else {
                 state.set(ConnectState::Error(
@@ -153,7 +168,7 @@ pub fn ConnectPage() -> impl IntoView {
         pending.set_value(Some(key));
         leptos::task::spawn_local(async move {
             match auth.prior_identity(&incoming).await {
-                PriorIdentity::None | PriorIdentity::Same => import(false),
+                PriorIdentity::None | PriorIdentity::Same => import(),
                 PriorIdentity::Other(other) => state.set(ConnectState::Confirm {
                     other: other.as_deref().map(short_npub),
                     incoming: short_npub(&incoming),
@@ -196,7 +211,7 @@ pub fn ConnectPage() -> impl IntoView {
                             </p>
                             <div class="flex flex-col gap-3">
                                 <button
-                                    on:click=move |_| import(true)
+                                    on:click=switch
                                     class="w-full bg-amber-500 hover:bg-amber-400 text-gray-900 font-semibold py-3 rounded-xl text-sm"
                                     data-testid="connect-switch"
                                 >"Switch to this account"</button>

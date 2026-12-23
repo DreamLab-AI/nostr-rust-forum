@@ -290,6 +290,10 @@ struct PendingCount {
 /// the reason, for the console.
 pub type AuthSignCallback = Rc<dyn Fn(UnsignedEvent) -> Result<NostrEvent, String>>;
 
+/// Names the account signed in on the page, `None` while nobody is. See
+/// [`RelayConnection::belong_to`].
+pub type PageAccount = Rc<dyn Fn() -> Option<String>>;
+
 /// Async signer for NIP-42 AUTH (NIP-07 browser extension logins). An error
 /// that is [`WRONG_ACCOUNT`](crate::auth::nip07::WRONG_ACCOUNT) is told to the
 /// member as that; any other is a refusal or failure.
@@ -389,6 +393,12 @@ struct RelayInner {
     auth_note: Option<String>,
     /// The signer requests made for this socket's challenge.
     sign_in: SignInLedger,
+    /// Tells which account is signed in on the page (see
+    /// [`RelayConnection::belong_to`]).
+    page_account: Option<PageAccount>,
+    /// The account this socket was asked to sign in as: the author of the
+    /// last AUTH sent on it.
+    signed_as: Option<String>,
     /// Reactive sink for [`RelayConnection::sign_in`].
     sign_in_sink: Option<RwSignal<SignIn>>,
     /// When each wire subscription id's latest REQ actually left the paced
@@ -463,7 +473,13 @@ fn queue_paced(inner_rc: &Rc<RefCell<RelayInner>>, msg: String) {
 /// is exhausted, schedule a one-shot drain for when the oldest send ages out
 /// of the window. Frames are only dequeued while the socket is OPEN — on a
 /// closed socket they wait for the reconnect flush in `on_open`.
+///
+/// Nothing goes out on a socket signed in as another account than the page's;
+/// what is queued there goes when it is closed.
 fn drain_send_queue(inner_rc: Rc<RefCell<RelayInner>>) {
+    if anothers_socket(&inner_rc.borrow()) {
+        return;
+    }
     let (batch, ws, retry_in) = {
         let mut inner = inner_rc.borrow_mut();
         let now = host::now_ms();
@@ -575,6 +591,8 @@ impl RelayConnection {
             auth_challenge_at: None,
             auth_note: None,
             sign_in: SignInLedger::default(),
+            page_account: None,
+            signed_as: None,
             sign_in_sink: None,
             req_sent_at: HashMap::new(),
             conn_gen: 0,
@@ -726,6 +744,50 @@ impl RelayConnection {
         }
     }
 
+    /// Tie the connection to the account signed in on the page, which
+    /// `account` names (`None`: nobody). From here on it neither sends nor
+    /// delivers anything on a socket signed in as another account: it closes
+    /// such a socket and signs in again. Nor does it sign in with another
+    /// account's signature. While nobody is signed in the socket is left as it
+    /// is; a sign-out ends it.
+    pub fn belong_to(&self, account: PageAccount) {
+        self.with_inner(|rc| rc.borrow_mut().page_account = Some(account));
+    }
+
+    /// Whether this socket is signed in as an account other than the page's.
+    fn is_another_accounts(&self) -> bool {
+        self.with_inner(|rc| anothers_socket(&rc.borrow()))
+    }
+
+    /// Close the socket if it is another account's, with everything waiting
+    /// to go out on it, and open one for the page's account. The
+    /// subscriptions are asked for again there. Called before anything is
+    /// sent.
+    fn keep_to_page_account(&self) {
+        if !self.is_another_accounts() {
+            return;
+        }
+        host::warn("[Relay] the socket is not this account's: signing in again");
+        self.disconnect();
+        self.with_inner(|rc| {
+            let mut inner = rc.borrow_mut();
+            let prompts = inner.auth_signer_async.is_some();
+            inner.sign_in.signer_changed(prompts);
+        });
+        self.connect();
+    }
+
+    /// One frame arrived on the socket.
+    fn receive(&self, text: &str) {
+        if self.is_another_accounts() {
+            // Not from inside the socket's own handler, which this closes.
+            let conn = self.clone();
+            host::spawn_local(async move { conn.keep_to_page_account() });
+            return;
+        }
+        self.with_inner(|rc| handle_relay_message(rc, text));
+    }
+
     /// Nobody is signed in: a challenge from here on has no signer.
     pub fn clear_auth_signer(&self) {
         self.with_inner(|rc| {
@@ -762,6 +824,7 @@ impl RelayConnection {
             let mut inner = rc.borrow_mut();
             // A signature for the old socket's challenge is no use now.
             inner.sign_in.reset();
+            inner.signed_as = None;
             if let Some(ws) = inner.ws.take() {
                 ws.set_onopen(None);
                 ws.set_onmessage(None);
@@ -817,10 +880,10 @@ impl RelayConnection {
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
         // --- onmessage ---
-        let inner_rc_msg = (*self.inner).clone();
+        let conn = self.clone();
         let on_message = Closure::wrap(Box::new(move |e: web_sys::MessageEvent| {
             if let Some(text) = e.data().as_string() {
-                handle_relay_message(&inner_rc_msg, &text);
+                conn.receive(&text);
             }
         }) as Box<dyn FnMut(web_sys::MessageEvent)>);
         ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -882,6 +945,7 @@ impl RelayConnection {
             inner.auth_challenge_at = None;
             inner.auth_note = None;
             inner.sign_in.reset();
+            inner.signed_as = None;
             inner.conn_gen += 1;
             // NOTE: subscriptions are preserved so they can be replayed on reconnect.
             inner.pending_publishes.clear();
@@ -951,6 +1015,7 @@ impl RelayConnection {
         on_receipt: Option<ReceiptCallback>,
         on_closed: Option<ClosedCallback>,
     ) -> String {
+        self.keep_to_page_account();
         let (sub_id, watch) = self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
             inner.sub_counter += 1;
@@ -1001,6 +1066,7 @@ impl RelayConnection {
     /// callback may run more than once: the frame is replayed after NIP-42
     /// AUTH, and the authenticated answer is the complete one.
     pub fn count(&self, filters: Vec<Filter>, on_count: CountCallback) -> String {
+        self.keep_to_page_account();
         let id = self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
             inner.sub_counter += 1;
@@ -1124,6 +1190,7 @@ impl RelayConnection {
         on_answer: VerbCallback,
         frame: impl FnOnce(&str) -> String,
     ) -> String {
+        self.keep_to_page_account();
         let (id, send) = self.with_inner(|rc| {
             let mut inner = rc.borrow_mut();
             inner.sub_counter += 1;
@@ -1211,6 +1278,7 @@ impl RelayConnection {
     /// Publish a signed event to the relay. One that carries an attachment's
     /// key in clear is dropped.
     pub fn publish(&self, event: &NostrEvent) {
+        self.keep_to_page_account();
         match event_frame(event) {
             Ok(frame) => self.send_or_defer_write(&frame),
             Err(_why) => {
@@ -1272,6 +1340,7 @@ impl RelayConnection {
             Err(why) => return Err(why),
         };
         let event_id = event.id.clone();
+        self.keep_to_page_account();
         self.with_inner(|rc| {
             rc.borrow_mut()
                 .pending_publishes
@@ -1797,6 +1866,7 @@ fn socket_opened(inner_rc: &Rc<RefCell<RelayInner>>) {
         inner.auth_refused = false;
         inner.auth_note = None;
         inner.sign_in.reset();
+        inner.signed_as = None;
         // Send times belong to the old socket's frames.
         inner.req_sent_at.clear();
         // The handshake clock starts at connect, so a relay that never
@@ -1868,6 +1938,7 @@ fn socket_closed(inner_rc: &Rc<RefCell<RelayInner>>) {
         inner.conn_gen += 1;
         // Nor can a signature still being waited for sign it in.
         inner.sign_in.reset();
+        inner.signed_as = None;
         // A request in flight will not be answered on this socket.
         hold_one_shots(&mut inner);
     }
@@ -2109,10 +2180,39 @@ fn ask_auth_signature(inner_rc: &Rc<RefCell<RelayInner>>) {
     }
 }
 
+/// Whether `who` is not the account signed in on the page. False where the
+/// connection is not tied to a page, or nobody is signed in there.
+fn is_another_account(page: Option<&PageAccount>, who: &str) -> bool {
+    page.and_then(|account| account())
+        .is_some_and(|account| account != who)
+}
+
+/// Whether the socket is signed in as an account other than the page's.
+fn anothers_socket(inner: &RelayInner) -> bool {
+    let who = inner.signed_as.as_deref();
+    who.is_some_and(|who| is_another_account(inner.page_account.as_ref(), who))
+}
+
+/// Why a signed sign-in is not to be sent, if it is not: it is another
+/// account's, or was asked for too long ago for the relay to accept it.
+fn unusable(inner: &RelayInner, signed: &NostrEvent) -> Option<(Unsigned, String)> {
+    if is_another_account(inner.page_account.as_ref(), &signed.pubkey) {
+        let why = "the signature is another account's".to_string();
+        return Some((Unsigned::WrongAccount, why));
+    }
+    let now = (host::now_ms() / 1000.0) as u64;
+    (now.saturating_sub(signed.created_at) > sign_in::SIGNATURE_LIFE_SECS).then(|| {
+        let why = "the signer signed too late for the relay".to_string();
+        (Unsigned::Late, why)
+    })
+}
+
 /// What the signer's error means for the member, with the reason itself.
 fn unsigned_because(reason: String) -> (Unsigned, String) {
     let why = if reason == crate::auth::nip07::WRONG_ACCOUNT {
         Unsigned::WrongAccount
+    } else if reason.starts_with(crate::auth::nip07::INVALID_ANSWER) {
+        Unsigned::Invalid
     } else {
         Unsigned::Failed
     };
@@ -2130,17 +2230,26 @@ fn on_auth_signature(
     epoch: u64,
     signed: Result<NostrEvent, (Unsigned, String)>,
 ) {
+    let signed = signed.and_then(|event| match unusable(&inner_rc.borrow(), &event) {
+        Some(why) => Err(why),
+        None => Ok(event),
+    });
     let outcome = match &signed {
         Ok(_) => Ok(()),
         Err((why, _)) => Err(*why),
     };
-    let answer = inner_rc.borrow_mut().sign_in.answered(epoch, outcome);
+    let answer = {
+        let now = host::now_ms();
+        inner_rc.borrow_mut().sign_in.answered(epoch, outcome, now)
+    };
     match (answer, signed) {
         (SignerAnswer::Send, Ok(signed)) => {
             let frame = serde_json::json!(["AUTH", &signed]).to_string();
-            let event_id = signed.id;
+            let event_id = signed.id.clone();
+            let pubkey = signed.pubkey.clone();
             let ws = {
                 let mut inner = inner_rc.borrow_mut();
+                inner.signed_as = Some(pubkey);
                 inner.pending_auth = Some(PendingAuth {
                     event_id,
                     frame: frame.clone(),
@@ -2166,6 +2275,10 @@ fn on_auth_signature(
         // The fault is not the relay's: nothing was sent to it.
         (SignerAnswer::GiveUp, Err((_, reason))) => {
             refuse_auth(inner_rc, RelayFault::Silent, &reason);
+        }
+        (SignerAnswer::GiveUp, Ok(_)) => {
+            let why = "the signer signed an earlier challenge";
+            refuse_auth(inner_rc, RelayFault::Silent, why);
         }
         (SignerAnswer::Ask, _) => ask_auth_signature(inner_rc),
         _ => {}
@@ -2978,6 +3091,12 @@ impl RelayConnection {
         socket_opened(&self.inner);
     }
 
+    /// This socket is signed in as `account`.
+    pub(crate) fn test_signed_in_as(&self, account: &str) {
+        self.inner.borrow_mut().signed_as = Some(account.to_string());
+        replay_after_auth(&self.inner);
+    }
+
     /// How often a socket was asked for.
     pub(crate) fn test_connects(&self) -> u32 {
         self.inner.borrow().test_connects
@@ -3001,7 +3120,7 @@ impl RelayConnection {
 
     /// Deliver one relay frame.
     pub(crate) fn test_feed(&self, frame: &Value) {
-        handle_relay_message(&self.inner, &frame.to_string());
+        self.receive(&frame.to_string());
     }
 
     /// The relay accepted NIP-42 AUTH.
