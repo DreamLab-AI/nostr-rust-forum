@@ -141,3 +141,25 @@ fn the_key_check_is_offered_with_a_button_that_starts_it() {
     assert!(button.contains("keys.shown.get().map(|s| s.button)"));
     assert!(!button.contains(" disabled="), "it would drop the focus");
 }
+
+#[test]
+fn every_way_to_sign_out_settles_the_stored_keys_first() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("<crate::components::sign_out_dialog::SignOutDialog />"));
+    for (page, call) in [
+        (app, "sign_out.request("),
+        (code(include_str!("pages/settings.rs")), "sign_out.request("),
+        (
+            code(include_str!("components/welcome_onboarding.rs")),
+            "leave.request(",
+        ),
+    ] {
+        assert!(page.contains(call));
+        assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    }
+    let dialog = code(include_str!("components/sign_out_dialog.rs"));
+    assert!(dialog.contains("on_close=stay"), "closing it is staying");
+    assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
+    assert!(dialog.contains("show_what_stayed();"));
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+}

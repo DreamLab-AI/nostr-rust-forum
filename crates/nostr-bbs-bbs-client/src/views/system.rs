@@ -340,6 +340,7 @@ pub fn SettingsView() -> impl IntoView {
 
                 {move || match auth.pubkey().get() {
                     Some(pk) => {
+                        let sign_out = nostr_bbs_client_core::zone_crypto::sign_out::use_sign_out();
                         let st = auth.get();
                         let npub = nostr_bbs_core::encode_npub(&pk).unwrap_or_else(|_| pk.clone());
                         let mode = if st.is_nip07 {
@@ -423,7 +424,8 @@ pub fn SettingsView() -> impl IntoView {
                                             // topic subscriptions may delay the page.
                                             // A repeat click while that runs does nothing.
                                             use nostr_bbs_client_core::auth::LogoutOutcome;
-                                            match auth.logout() {
+                                            let home = nostr_bbs_client_core::base::base_href("/");
+                                            sign_out.request(home, move |outcome| match outcome {
                                                 LogoutOutcome::Finishing => toasts.show(
                                                     "Signing out\u{2026}",
                                                     ToastVariant::Info,
@@ -432,7 +434,7 @@ pub fn SettingsView() -> impl IntoView {
                                                     toasts.show("Signed out.", ToastVariant::Info)
                                                 }
                                                 LogoutOutcome::AlreadyFinishing => {}
-                                            }
+                                            });
                                         }
                                     >
                                         "SIGN OUT"

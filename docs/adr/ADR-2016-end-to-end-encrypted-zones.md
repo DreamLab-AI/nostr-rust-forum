@@ -316,11 +316,71 @@ automatic re-check for a post at an epoch not held follows the same rule: with a
 private-message list is separate: it still opens messages by itself, as before.
 
 **When the granter is no longer an admin.** A grant looked at again is checked like a new one, so it is refused unless its
-sender is an admin now. A key stored without an owner whose granter has since lost that role therefore cannot be confirmed: it
-stays on the device, unused, and the posts it opened stay closed until a current admin sends the member the key again.
+sender is an admin now. For most accounts a key stored without an owner whose granter has since lost that role therefore
+cannot be confirmed: it stays on the device, unused, and the posts it opened stay closed until a current admin sends the
+member the key again. Two accounts can still claim it: the granter's own, because the row names that account, and that of a
+member who also has a grant of the same key from someone who is an admin now.
 
 **Grant ids.** Each stored key now records the id of the gift wrap that delivered it, so that one grant can be asked for later.
 
 **What remains true.** Stored keys are not encrypted. While a member is signed in, or for any row still on the device after
-they sign out, someone with the device and its browser profile can copy the keys with the developer tools. Signing out does
-not yet remove stored keys. This is a browser, not a vault.
+they sign out, someone with the device and its browser profile can copy the keys with the developer tools. What signing out
+removes is in the next section. This is a browser, not a vault.
+
+### 2026-12-22 — Stored keys when signing out
+
+Status of this section: accepted by the owner on 2026-12-22. Until now signing out left the account's zone keys, refused keys and inbox key on the device,
+as plain values. They are bound to their owner, so another account is not shown them, but whoever has the device can read
+them.
+
+**Rule.** Signing out removes a key only when the relay has just served this account a grant that yields the same key: same
+zone, epoch, group, secret and public key, from a current admin. It is asked at that moment. A grant id or a note from an
+earlier sign-in proves nothing, because the grant may have been deleted since. A key made on this device and not yet delivered
+always stays. The inbox key goes only when its backup on the relay opens to the same key, and a grant sent to the inbox key
+counts only then. Both count only while recipient keys are switched on: with the switch off a sign-in restores neither. A
+missing, late or unreadable answer about who is an admin counts as no, so the key stays. Rows of other accounts, and rows
+without an owner, are not touched.
+
+**What goes with a key.** In one transaction, each row is compared with the key that was confirmed and removed only if it
+still holds it. The grant is taken off the device's list of wraps already dealt with, and the account's notes on how far it
+has read its grants are removed. That list is shared by all accounts on the device, so without this the next sign-in would
+skip the grant and the key would not come back. A tab still open from before the sign-out can write that list back whole, so
+the sign-out also leaves a note of the grants (message ids only), and the account's next sign-in takes them off the list
+once more. A record of refused keys that cannot be read is never taken for an empty one: nothing is removed then, and the
+member is told.
+
+**Storage never holds a sign-out up.** Another tab can keep the browser's database from opening. Reading and removing each
+have five seconds. When one fails or takes longer, the member is signed out at once, nothing is removed, and the next page
+says that the keys are still on the device. A removal given up half-way is undone.
+
+**What the member sees.**
+
+| Session | What happens |
+|---|---|
+| Key held by the page, everything confirmed | Checked without asking, removed, signed out |
+| Key held by the page, something not confirmed or the time limit reached | A dialog says how many keys may be the only copy. Choices: stay signed in, or sign out and keep those keys here |
+| Signing extension | The dialog comes first: "Checking N keys may ask your extension up to M times". Choices: check and remove, sign out and keep the keys on this device, stay signed in. The first refusal ends the check, and what was not confirmed stays |
+| The keys cannot be read or removed | Signed out at once; the next page says that the keys are still on this device |
+| Expired or cleared session | No signer is left to confirm with, so nothing is removed and there is no dialog |
+
+An admin with undelivered keys is told so separately, with the way to the page that delivers them.
+The dialog says that keys left on the device are not encrypted and that someone with the device could read them, and what
+brings removed keys back. Once keys are being removed the sign-out can no longer be stopped.
+
+**Asking the relay.** When every key has its grant id, only those wraps are asked for, by id, with two requests to the
+extension for each, or up to four while epoch tickets (ADR-2028) are on, because a ticket is opened twice. Keys stored before ids were recorded need every wrap addressed to the account; the dialog's count then
+includes the member's private messages.
+
+**Not encrypted, and why.** Encrypting the kept keys needs a secret that survives signing out and that the next person at the
+browser cannot use. A key kept on this device is removed at sign-out. A passkey or an extension could unlock such a secret
+for some members, but only by asking again, and not for the rest. So the kept rows rely on the binding to their owner, and
+the dialog says so.
+
+**A removed key is only as safe as its grant.** Removal relies on a current admin's grant still being served at the next
+sign-in. If the granter stops being an admin after the sign-out, or the grant is deleted, the key does not come back by
+itself, although the stored key would have gone on working: an admin then has to send it again. Checking at sign-out cannot
+rule this out, only keeping the key could. The dialog says so.
+
+**What remains true.** Someone who has the device and its browser profile while a member is signed in can copy the keys, and so
+can someone who reads rows kept by choice with the developer tools. Removing a row does not promise that the browser has
+erased it from disk. This is a browser, not a vault.

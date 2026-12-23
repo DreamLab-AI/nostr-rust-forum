@@ -33,7 +33,7 @@ use nostr_bbs_client_core::wallet::provide_wallet;
 use nostr_bbs_client_core::zone_crypto;
 use nostr_bbs_core::NostrEvent;
 
-use crate::components::SignInNotice;
+use crate::components::{SignInNotice, SignOutDialog};
 use crate::config::BbsConfig;
 use crate::prefs::{provide_bbs_prefs, BbsPrefs};
 use crate::pwa;
@@ -424,6 +424,7 @@ pub fn App() -> impl IntoView {
                 }}
             </TuiShell>
             <SearchOverlay/>
+            <SignOutDialog />
         </div>
     }
 }
