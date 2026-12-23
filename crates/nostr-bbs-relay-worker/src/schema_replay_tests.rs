@@ -251,7 +251,7 @@ fn fresh() -> Connection {
 }
 
 /// A database as a deployment has it: every migration file, then a boot.
-fn deployed() -> Connection {
+pub(crate) fn deployed() -> Connection {
     let db = fresh();
     apply_all(&db, &migrations());
     ensure(&db, all_on());

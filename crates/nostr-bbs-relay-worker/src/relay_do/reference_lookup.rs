@@ -39,7 +39,7 @@ pub(crate) const TARGETS_BY_IDS_SQL: &str =
 /// `SEALED_TARGET_SQL` for every original id in `?1` (a JSON array), with the
 /// same shape and trusted-sealer rules (`?2`), as [`TargetRow`]s. At most `?3`
 /// rows come back for each id: one more than `MAX_REFERENCE_TARGETS`, enough to
-/// tell that there are too many.
+/// tell that there are too many. `+z.name` as in `SEALED_TARGET_SQL`.
 pub(crate) const SEALED_TARGETS_SQL: &str =
     "SELECT original, id, kind, tags FROM (\
      SELECT t.value AS original, s.id AS id, s.kind AS kind, s.tags AS tags, \
@@ -52,7 +52,7 @@ pub(crate) const SEALED_TARGETS_SQL: &str =
                      AND json_type(st.value, '$[2]') = 'text' \
                      AND json_extract(st.value, '$[2]') <> '' \
                      AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*') \
-       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND z.name = 'zk') \
+       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND +z.name = 'zk') \
        AND (s.pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1) \
             OR s.pubkey IN (SELECT a.old_pubkey FROM pubkey_aliases a \
                             WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \

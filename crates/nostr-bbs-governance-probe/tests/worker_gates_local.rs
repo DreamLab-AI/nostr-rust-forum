@@ -1,4 +1,5 @@
-//! Who the pod, search and auth workers let in, asked of workers running locally.
+//! Who the pod, search and auth workers let in, and how the pod serves a file,
+//! asked of workers running locally.
 //!
 //! The rules have their own tests; the lines that call them run only inside the
 //! Workers runtime. `scripts/tests/worker-gates-local.sh` starts each worker
@@ -217,6 +218,478 @@ fn a_folder_is_listed_for_its_owner_and_whom_it_names() {
         let file = format!("/signed/{FILE}");
         assert_eq!(ask(None, "GET", &file, plain).await.0, 401);
         assert_eq!(ask(Some(&stranger), "GET", &file, plain).await.0, 200);
+    });
+}
+
+/// The policy on every answer of the pod worker: no script, no origin.
+const POD_POLICY: &str = "default-src 'none'; media-src 'self'; sandbox";
+
+/// What the pod says about a file, whatever type it was stored with: scripts are
+/// blocked, the type is never guessed, and only a short list of types is shown
+/// in the browser. The script put these files in the bucket itself, so that a
+/// stored type can be anything.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn a_pod_file_cannot_run_a_script_whatever_its_type() {
+    let base = local("GATES_POD");
+    let admin = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    let pod = format!("{base}/pods/{}", admin.pubkey());
+    on_one_thread(async {
+        let client = reqwest::Client::new();
+        // Name in the bucket, type it is served as, shown in the browser.
+        for (name, served, shown) in [
+            ("picture", "image/png", true),
+            ("clip", "video/mp4", true),
+            // The type decides, whatever the name or the contents.
+            ("fake.html", "video/webm; codecs=\"vp8,opus\"", true),
+            ("named.mp4", "text/html", false),
+            // A stored type that is a list.
+            ("listed", "application/octet-stream", false),
+            ("text", "text/plain; charset=utf-8", true),
+            ("page", "text/html", false),
+            ("drawing", "image/svg+xml", false),
+            ("feed", "application/xml", false),
+            ("odd", "application/x-odd", false),
+            ("shouted", "application/x-odd; charset=utf-8", false),
+            ("broken", "application/octet-stream", false),
+            ("untyped", "application/octet-stream", false),
+        ] {
+            let url = format!("{pod}/public/{name}");
+            for asked in [
+                client.get(&url),
+                client.get(&url).header("Range", "bytes=0-1"),
+                client.get(&url).header("Accept", "text/html"),
+                client.get(format!("{url}?format=html")),
+                client.head(&url),
+            ] {
+                let answer = asked.send().await.unwrap();
+                assert!(answer.status().is_success(), "{name}: {}", answer.status());
+                let header = |n: &str| {
+                    let value = answer.headers().get(n)?;
+                    Some(value.to_str().unwrap().to_string())
+                };
+                assert_eq!(header("content-type").as_deref(), Some(served), "{name}");
+                assert_eq!(
+                    header("content-security-policy").as_deref(),
+                    Some(POD_POLICY),
+                    "{name}"
+                );
+                assert_eq!(
+                    header("x-content-type-options").as_deref(),
+                    Some("nosniff"),
+                    "{name}"
+                );
+                let download = (!shown).then_some("attachment");
+                assert_eq!(header("content-disposition").as_deref(), download, "{name}");
+            }
+        }
+    });
+}
+
+/// An upload whose type is not one plain media type is refused, and any other
+/// is stored in one spelling.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn a_pod_stores_a_type_in_one_spelling_or_refuses_it() {
+    let base = local("GATES_POD");
+    let secret = std::env::var("GATES_ADMIN_SK").unwrap();
+    let secret: [u8; 32] = hex::decode(secret).unwrap().try_into().unwrap();
+    let admin = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    let folder = format!("{base}/pods/{}/public/", admin.pubkey());
+    on_one_thread(async {
+        let client = reqwest::Client::new();
+        for (n, (sent, stored)) in [
+            (
+                "Text/Plain ;charset=utf-8",
+                Some("text/plain; charset=utf-8"),
+            ),
+            ("image/PNG", Some("image/png")),
+            (
+                "audio/x-odd;codecs=a1,b2",
+                Some("audio/x-odd; codecs=\"a1,b2\""),
+            ),
+            ("image/png, image/png", None),
+            ("text/plain;charset=utf-8, image/png", None),
+            ("picture", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for method in ["PUT", "POST"] {
+                let url = match method {
+                    "PUT" => format!("{folder}sent-{n}"),
+                    _ => folder.clone(),
+                };
+                let body = format!("{method} {n}").into_bytes();
+                let auth =
+                    nostr_bbs_core::nip98::sign_request_header(&secret, &url, method, Some(&body));
+                let answer = client
+                    .request(method.parse().unwrap(), &url)
+                    .header("Authorization", auth.unwrap())
+                    .header("Content-Type", sent)
+                    .header("Slug", format!("posted-{n}"))
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = answer.status().as_u16();
+                let text = answer.text().await.unwrap();
+                let Some(stored) = stored else {
+                    assert_eq!(status, 415, "{method} {sent}: {text}");
+                    assert!(text.contains("bad_content_type"), "{method} {sent}: {text}");
+                    continue;
+                };
+                assert_eq!(status, 201, "{method} {sent}: {text}");
+                let name = if method == "PUT" { "sent" } else { "posted" };
+                let read = client.get(format!("{folder}{name}-{n}")).send().await;
+                let read = read.unwrap();
+                assert_eq!(read.headers()["content-type"], stored, "{method} {sent}");
+            }
+        }
+    });
+}
+
+fn key(var: &str) -> [u8; 32] {
+    let bytes = hex::decode(std::env::var(var).unwrap()).unwrap();
+    bytes.try_into().unwrap()
+}
+
+/// Every answer carries the script block and forbids guessing the type: each
+/// route and method, asked well and badly, by nobody, a stranger and the owner.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn every_answer_of_the_pod_worker_blocks_scripts() {
+    let base = local("GATES_POD");
+    let (owner, stranger) = (key("GATES_ADMIN_SK"), key("GATES_STRANGER_SK"));
+    let me = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    let me = me.pubkey();
+    let pod = format!("/pods/{me}");
+    let other = Identity::from_env("GATES_STRANGER_SK").unwrap();
+    let other = format!("/pods/{}", other.pubkey());
+    on_one_thread(async {
+        let client = reqwest::Client::new();
+        let sent = std::cell::Cell::new(0);
+        // The status and headers of one request; both rules are checked here.
+        let ask = async |by: Option<&[u8; 32]>,
+                         method: &str,
+                         path: &str,
+                         body: &str,
+                         extra: &[(&str, &str)]| {
+            sent.set(sent.get() + 1);
+            let mark = if path.contains('?') { '&' } else { '?' };
+            let url = format!("{base}{path}{mark}n={}", sent.get());
+            let mut request = client.request(method.parse().unwrap(), &url);
+            for (name, value) in extra {
+                request = request.header(*name, *value);
+            }
+            let has_body = matches!(method, "PUT" | "POST" | "PATCH");
+            if let Some(key) = by {
+                let signed = has_body.then_some(body.as_bytes());
+                // The worker reads a method it does not know as GET.
+                let name = if method == "PROPFIND" { "GET" } else { method };
+                let auth = nostr_bbs_core::nip98::sign_request_header(key, &url, name, signed);
+                request = request.header("Authorization", auth.unwrap());
+            }
+            if has_body {
+                request = request.body(body.to_string());
+            }
+            let answer = request.send().await.unwrap();
+            let status = answer.status().as_u16();
+            let said = |name: &str| {
+                answer
+                    .headers()
+                    .get(name)
+                    .map(|v| v.to_str().unwrap().to_string())
+            };
+            let what = format!("{method} {path} {extra:?} {body:?}: {status}");
+            assert_eq!(
+                said("content-security-policy").as_deref(),
+                Some(POD_POLICY),
+                "{what}"
+            );
+            assert_eq!(
+                said("x-content-type-options").as_deref(),
+                Some("nosniff"),
+                "{what}"
+            );
+            (status, said("content-disposition"))
+        };
+        let plain = [("Content-Type", "text/plain")];
+
+        // Every route by every method and every asker, with a body that is good
+        // for some of them and one that is good for none.
+        let zone = format!("{pod}/media/zones/none/1700000000000-abcd-a.png");
+        let routes = [
+            "/",
+            "/health",
+            "/nothing",
+            "/.well-known/solid",
+            "/.well-known/webfinger",
+            "/.well-known/webledgers/webledgers.json",
+            "/.well-known/nostr.json",
+            "/.well-known/nostr.json?name=x",
+            "/.well-known/did/nostr/x.json",
+            &format!("/.well-known/did/nostr/{me}.json"),
+            &format!("/.well-known/webfinger?resource=acct:{me}@example.com"),
+            "/.quota",
+            "/.pods",
+            "/pay/.info",
+            "/pay/nothing",
+            "/pods/short/x",
+            &pod,
+            &format!("{pod}/"),
+            &format!("{pod}/public/"),
+            &format!("{pod}/public/text"),
+            &format!("{pod}/public/broken"),
+            &format!("{pod}/public/nothing"),
+            &format!("{pod}/public/.acl"),
+            &format!("{pod}/public/%2e%2e/x"),
+            &format!("{pod}/profile/card"),
+            &format!("{pod}/profile/card.jsonld"),
+            &format!("{pod}/private/x"),
+            &format!("{pod}/.git/HEAD"),
+            &format!("{pod}/info/refs?service=git-upload-pack"),
+            &format!("{other}/.provision"),
+            &format!("{other}/.deprovision"),
+            &zone,
+            &format!("{zone}?ticket"),
+            &format!("{zone}?exp=1&sig=2"),
+        ];
+        for path in routes {
+            for method in [
+                "GET", "HEAD", "OPTIONS", "PROPFIND", "PUT", "POST", "PATCH", "DELETE",
+            ] {
+                // Kept for the tests that read it.
+                if method == "DELETE" && path.ends_with("/public/.acl") {
+                    continue;
+                }
+                for by in [None, Some(&stranger), Some(&owner)] {
+                    ask(by, method, path, "{", &plain).await;
+                    if matches!(method, "PUT" | "POST" | "PATCH") {
+                        ask(by, method, path, "[]", &[("Content-Type", "picture")]).await;
+                    }
+                }
+            }
+        }
+
+        // The ways a good request ends, and the ways the owner's own goes wrong.
+        let own = Some(&owner);
+        let file = format!("{pod}/public/walk.json");
+        let json = [("Content-Type", "application/json")];
+        assert_eq!(ask(own, "PUT", &file, "{\"a\":1}", &json).await.0, 201);
+        assert_eq!(
+            ask(None, "GET", &file, "", &[("If-None-Match", "*")])
+                .await
+                .0,
+            304
+        );
+        assert_eq!(
+            ask(None, "GET", &file, "", &[("Range", "bytes=0-1")])
+                .await
+                .0,
+            206
+        );
+        assert_eq!(
+            ask(None, "GET", &file, "", &[("Range", "bytes=999-")])
+                .await
+                .0,
+            416
+        );
+        assert_eq!(
+            ask(own, "PUT", &file, "{}", &[json[0], ("If-Match", "\"x\"")])
+                .await
+                .0,
+            412
+        );
+        let set = "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}]";
+        assert_eq!(ask(own, "PATCH", &file, set, &json).await.0, 200);
+        // A body that is no patch, a patch that does not fit, a file that is no JSON.
+        assert_eq!(ask(own, "PATCH", &file, "{", &json).await.0, 500);
+        let astray = set.replace("/a", "/b/c");
+        assert_eq!(ask(own, "PATCH", &file, &astray, &json).await.0, 500);
+        let note = format!("{pod}/public/note.txt");
+        assert_eq!(ask(own, "PUT", &note, "note", &plain).await.0, 201);
+        assert_eq!(ask(own, "PATCH", &note, set, &json).await.0, 500);
+        assert_eq!(ask(own, "DELETE", &file, "", &[]).await.0, 200);
+
+        // A page stored over a video is a page: `ask` checks the policy.
+        let over = format!("{pod}/public/replaced");
+        let page = [("Content-Type", "text/html")];
+        assert_eq!(ask(own, "PUT", &over, "<p>", &page).await.0, 201);
+        let shown = ask(None, "GET", &over, "", &[]).await;
+        assert_eq!(shown, (200, Some("attachment".into())));
+
+        // The type is judged only once the asker may write.
+        let bad = [("Content-Type", "picture")];
+        assert_eq!(ask(None, "PUT", &note, "x", &bad).await.0, 401);
+        assert_eq!(ask(Some(&stranger), "PUT", &note, "x", &bad).await.0, 403);
+        assert_eq!(ask(own, "PUT", &note, "x", &bad).await.0, 415);
+
+        // The worker's own page opens in the browser.
+        let (status, shown) = ask(None, "GET", &format!("{pod}/profile/card"), "", &[]).await;
+        assert_eq!((status, shown.as_deref()), (200, Some("inline")));
+    });
+}
+
+/// `Access-Control-Allow-Origin: null` is on a video that anyone with the link
+/// gets without signing in, when it is asked for with `Origin: null`, and on
+/// nothing else. The script put one video in `public/`, one in `closed/`,
+/// which only the owner may read, and one in a zone.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn a_page_without_an_origin_reads_only_videos_open_to_everyone() {
+    const ACAO: &str = "access-control-allow-origin";
+    let base = local("GATES_POD");
+    let me = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    let pod = format!("{base}/pods/{}", me.pubkey());
+    let zoned = std::env::var("GATES_ZONE_VIDEO").unwrap();
+    let zoned = format!("{pod}/media/zones/films/{zoned}");
+    let owner = key("GATES_ADMIN_SK");
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        let minted = http
+            .get_signed(&me, &format!("{zoned}?ticket"))
+            .await
+            .unwrap();
+        assert_eq!(minted.status, 200, "{}", minted.body);
+        let ticketed = minted.body["url"].as_str().unwrap().to_string();
+        let spoilt = format!("{}x", ticketed);
+        let client = reqwest::Client::new();
+        let ask = async |method: &str, url: &str, signed: bool, extra: &[(&str, &str)]| {
+            let mut request = client.request(method.parse().unwrap(), url);
+            if signed {
+                let auth = nostr_bbs_core::nip98::sign_request_header(&owner, url, method, None);
+                request = request.header("Authorization", auth.unwrap());
+            }
+            for (name, value) in extra {
+                request = request.header(*name, *value);
+            }
+            let answer = request.send().await.unwrap();
+            let status = answer.status().as_u16();
+            let mut headers = std::collections::BTreeMap::new();
+            for (name, value) in answer.headers() {
+                if !["date", "cf-ray"].contains(&name.as_str()) {
+                    let all: &mut String = headers.entry(name.to_string()).or_default();
+                    *all = format!("{all}{}, ", value.to_str().unwrap());
+                }
+            }
+            (status, headers, answer.bytes().await.unwrap())
+        };
+        let null = ("Origin", "null");
+
+        // The answers that carry it, and the same request without any header.
+        for url in [format!("{pod}/public/clip"), ticketed.clone()] {
+            let etag = ask("HEAD", &url, false, &[]).await.1["etag"].clone();
+            let etag = etag.trim_end_matches(", ");
+            for (method, extra, expected) in [
+                ("GET", None, 200),
+                ("GET", Some(("Range", "bytes=0-1")), 206),
+                ("GET", Some(("If-None-Match", etag)), 304),
+                ("HEAD", None, 200),
+            ] {
+                let extra: Vec<_> = extra.into_iter().collect();
+                let (status, mut plain, bytes) = ask(method, &url, false, &extra).await;
+                assert_eq!(status, expected, "{method} {url}");
+                let with_null = [&extra[..], &[null]].concat();
+                let (same, mut headers, got) = ask(method, &url, false, &with_null).await;
+                assert_eq!((same, got), (status, bytes), "{method} {url}");
+                assert_eq!(
+                    headers.remove(ACAO).as_deref(),
+                    Some("null, "),
+                    "{status} {url}"
+                );
+                assert!(headers["vary"].contains("Origin"), "{headers:?}");
+                assert!(!headers.contains_key("access-control-allow-credentials"));
+                // Nothing else differs.
+                plain.remove(ACAO);
+                plain.remove("access-control-allow-credentials");
+                assert_eq!(headers, plain, "{method} {url}");
+            }
+        }
+
+        // None of these does: signed, not a video, refused, missing, not a read,
+        // or from any other origin.
+        let private = format!("{pod}/closed/clip");
+        let [clip, picture, text, page, missing, folder] =
+            ["clip", "picture", "text", "named.mp4", "nothing", ""]
+                .map(|n| format!("{pod}/public/{n}"));
+        for (method, url, signed, status) in [
+            ("GET", &private, false, 401),
+            ("GET", &private, true, 200),
+            ("HEAD", &private, true, 200),
+            ("GET", &zoned, false, 401),
+            ("GET", &zoned, true, 200),
+            ("GET", &spoilt, false, 403),
+            ("GET", &format!("{zoned}?exp=1&sig=x"), false, 403),
+            ("POST", &ticketed, false, 405),
+            ("GET", &clip, true, 200),
+            ("GET", &picture, false, 200),
+            ("GET", &text, false, 200),
+            ("GET", &page, false, 200),
+            ("GET", &missing, false, 404),
+            ("GET", &format!("{base}/health"), false, 200),
+            ("OPTIONS", &clip, false, 204),
+            ("PUT", &clip, false, 401),
+        ] {
+            let (got, headers, _) = ask(method, url, signed, &[null]).await;
+            assert_eq!(got, status, "{method} {url} {signed}");
+            let acao = headers.get(ACAO).map(String::as_str);
+            assert_ne!(acao, Some("null, "), "{method} {url} {signed}");
+        }
+        assert_ne!(
+            ask("GET", &folder, false, &[null])
+                .await
+                .1
+                .get(ACAO)
+                .unwrap(),
+            "null, "
+        );
+        let (status, headers, _) = ask("GET", &clip, false, &[null, ("Range", "bytes=999-")]).await;
+        assert_eq!((status, headers[ACAO] == "null, "), (416, false));
+        for origin in ["https://other.example", "NULL", "null null"] {
+            let (status, headers, _) = ask("GET", &clip, false, &[("Origin", origin)]).await;
+            assert_eq!(
+                (status, headers[ACAO] == "null, "),
+                (200, false),
+                "{origin}"
+            );
+        }
+    });
+}
+
+/// Uploads the files that `pod-open-by-link.mjs` opens, each with its type, but
+/// for the videos: the pod takes those only in a zone.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn put_the_files_to_open_by_link() {
+    let base = local("GATES_POD");
+    let dir = std::env::var("GATES_FILES").unwrap();
+    let me = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    let list = std::fs::read_to_string(format!("{dir}/list")).unwrap();
+    on_one_thread(async {
+        for line in list.lines().filter(|line| !line.contains("|video/")) {
+            let (name, media) = line.split_once('|').unwrap();
+            let url = format!("{base}/pods/{}/public/open/{name}", me.pubkey());
+            let bytes = std::fs::read(format!("{dir}/{name}")).unwrap();
+            let auth = nostr_bbs_core::nip98::sign_request_header(
+                &key("GATES_ADMIN_SK"),
+                &url,
+                "PUT",
+                Some(&bytes),
+            );
+            let request = reqwest::Client::new().put(&url).body(bytes);
+            let request = request
+                .header("Authorization", auth.unwrap())
+                .header("Content-Type", media);
+            assert_eq!(request.send().await.unwrap().status(), 201, "{name}");
+        }
+        // The rendering as text is the worker's own page, and opens too.
+        let picture = format!("{base}/pods/{}/public/open/real-image-png", me.pubkey());
+        let page = reqwest::get(format!("{picture}?format=ascii"))
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()["content-disposition"], "inline");
     });
 }
 

@@ -345,6 +345,13 @@ pub(crate) fn sync_parent(path: &Path) -> Result<(), Error> {
         .map_err(|e| Error::io("sync", parent, e))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Told each time this thread has come to a lock that it waits for.
+    pub(crate) static ABOUT_TO_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// An exclusive lock, held until dropped.
 #[derive(Debug)]
 pub struct Lock(File);
@@ -376,6 +383,8 @@ impl Lock {
     /// If the lock file cannot be opened.
     pub fn wait(path: &Path) -> Result<Self, Error> {
         let file = Self::open(path)?;
+        #[cfg(test)]
+        ABOUT_TO_WAIT.with_borrow(|told| told.as_ref().map(|t| t.send(())));
         flock(&file, FlockOperation::LockExclusive)
             .map_err(|e| Error::io("lock", path, e.into()))?;
         Ok(Self(file))

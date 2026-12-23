@@ -29,6 +29,12 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     at most 30 days. Notes from earlier versions, which have no date, are read too.
   - No message is opened once a sign-out has begun, so the number in its dialog holds.
   - Signing out checks the keys with what was opened on the page, and asks only for the rest.
+- **The encrypted-post lookups and the admin message count use the intended indexes**, `nostr-bbs-relay-worker`. Results
+  are unchanged. No schema change.
+  - Finding the stored post behind an original id, for a reaction, a reply or a moderator's deletion, now checks that
+    post's own tags; it could walk every encrypted post's. The count opens only the posts that expire.
+  - A test names the index each statement must use, with and without planner statistics, and compares the answers with
+    the earlier wording's over generated databases.
 - **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
   `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
@@ -152,11 +158,29 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **The pod worker blocks scripts in every file it serves, and shows only a short list of types in the browser**,
+  `nostr-bbs-pod-worker`. No migration, and no stored file is changed.
+  - Every answer, errors included, carries `Content-Security-Policy: default-src 'none'; media-src 'self'; sandbox` and
+    `X-Content-Type-Options: nosniff`.
+  - A video that anyone with its link gets without signing in is answered with `Access-Control-Allow-Origin: null`, and
+    no `Access-Control-Allow-Credentials`, when it is asked for with `Origin: null`: the browser's own page around a video
+    does that in newer Chromium.
+  - JPEG, PNG, WebP, GIF, AVIF and BMP pictures, MP4 and WebM videos, plain text and JSON are shown when opened by their
+    link. MOV is on the list too, but Chromium saves it and plays it only inside a page. **Everything else is a download**:
+    HTML, SVG, XML and PDF files too. The WebID profile page still opens. Pictures inside other pages, SVG included, still
+    show, and apps that fetch files see no difference.
+  - An upload whose `Content-Type` is not one media type is refused (415 `bad_content_type`). The others are stored in one
+    spelling; a parameter such as `codecs=vp8,opus` is kept, in quotes. A stored type that is not one media type is
+    served as `application/octet-stream`.
 - **The pod worker lists a folder for its owner and for a key its access rules name with Read**, `nostr-bbs-pod-worker`. No
   migration, and no stored access rule changes.
   - Other requests for a folder are answered 401, or 403 when signed in. Links to files follow the folder's rules.
   - Name a key as `did:nostr:<key>`. The worker does not look up groups or WebID addresses.
   - Listings carry `Cache-Control: private, no-store`.
+- **Where the web client speaks of private messages being encrypted, it says that this covers their text and not their
+  pictures**, `nostr-bbs-forum-client`, `nostr-bbs-client-core`: the panel for adding a picture, the message pages, the
+  confirmation for another person's relays, the glossary, the home page and the footer. Wording only: how pictures are
+  sent has not changed.
 
 ### Added
 
