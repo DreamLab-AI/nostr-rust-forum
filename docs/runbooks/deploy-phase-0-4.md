@@ -35,10 +35,6 @@ it logs an error on each AUTH. This is deliberate
 request. So `RELAY_URL` must be set in production **before** the relay deploys,
 or the board stops accepting posts and DMs.
 
-This also closes a genuine pre-existing production exposure: the live relay today
-runs with the relay-tag check skipped, so it is worth setting `RELAY_URL` even
-ahead of this deploy.
-
 ```
 # Set the relay's own wss:// URL as a production var (exact, canonical).
 cd crates/nostr-bbs-relay-worker
@@ -65,29 +61,29 @@ encrypt.
 - No zone flagged `encrypted`: nothing to do.
 - A zone flagged `encrypted`: set `"true"` on the relay and in the clients. `"false"` on the relay turns the rule off.
 
-"Template" is `crates/*/wrangler.toml` in this repository. "Community" is the committed worker configuration of the
-community this kit runs, read on 2026-12-22. The settings of attachment encryption are in
+"Template" is `crates/*/wrangler.toml` in this repository. Compare it with the
+configuration your deployment uses. The settings of attachment encryption are in
 [its rollout runbook](encrypted-attachments-rollout.md). **Values changed by hand in the Cloudflare
 dashboard were not checked**: list what is really deployed, as below, before deploying.
 
-| Variable | Worker | Template | Community | Reads |
-|---|---|---|---|---|
-| `ENCRYPTION_ENABLED` | relay | unset | `"true"` | on, **also when unset** |
-| `ENCRYPTION_ENABLED` | pod | unset | unset | on |
-| `MESH_DELEGATION_REQUIRED` | relay | unset | unset | on |
-| `DEVICE_KEYS_ENABLED` | auth, pod, relay | `"false"`, pod unset | `"false"` | off |
-| `RECIPIENT_KEYS_ENABLED` | auth, relay | `"false"` | auth `"false"`, relay unset | off |
-| `ZONE_GROUPS_ENABLED` | relay | `"false"` | unset | off |
-| `ZONE_ROTATION_ENABLED` | auth, relay | `"false"` | unset | off |
-| `PUSH_ENABLED` | relay | `"false"` | `"true"` | template off, community on |
-| `JEV_TRIAGE` | relay | `"1"` | `"1"` | on |
-| `JEV_RATIONALE_CHECK` | auth | `"1"` | `"1"` | on |
-| `JEV_TRIAGE_LOCAL_ONLY`, `JEV_RATIONALE_CHECK_LOCAL_ONLY` | relay, auth | unset | unset | off |
-| `JEV_LOCAL`, `AGENTBOX_SYSTEM_ONE_PROXY`, `AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL` | auth, relay | unset | unset | off |
-| `SEARCH_DEBUG_OPS` | search | unset | unset | off |
-| `ZONE_MEDIA_VIDEO_EPUB` | pod | `"on"` | `"on"` | on |
-| `MEDIA_PUBLIC_REQUIRE_FOR` | pod | unset | unset | off |
-| `PAY_ENABLED` | pod | `"false"` | `"true"` | template off, community on |
+| Variable | Worker | Template | Reads |
+|---|---|---|---|
+| `ENCRYPTION_ENABLED` | relay | unset | on, **also when unset** |
+| `ENCRYPTION_ENABLED` | pod | unset | on |
+| `MESH_DELEGATION_REQUIRED` | relay | unset | on |
+| `DEVICE_KEYS_ENABLED` | auth, pod, relay | `"false"`, pod unset | off |
+| `RECIPIENT_KEYS_ENABLED` | auth, relay | `"false"` | off |
+| `ZONE_GROUPS_ENABLED` | relay | `"false"` | off |
+| `ZONE_ROTATION_ENABLED` | auth, relay | `"false"` | off |
+| `PUSH_ENABLED` | relay | `"false"` | off |
+| `JEV_TRIAGE` | relay | `"1"` | on |
+| `JEV_RATIONALE_CHECK` | auth | `"1"` | on |
+| `JEV_TRIAGE_LOCAL_ONLY`, `JEV_RATIONALE_CHECK_LOCAL_ONLY` | relay, auth | unset | off |
+| `JEV_LOCAL`, `AGENTBOX_SYSTEM_ONE_PROXY`, `AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL` | auth, relay | unset | off |
+| `SEARCH_DEBUG_OPS` | search | unset | off |
+| `ZONE_MEDIA_VIDEO_EPUB` | pod | `"on"` | on |
+| `MEDIA_PUBLIC_REQUIRE_FOR` | pod | unset | off |
+| `PAY_ENABLED` | pod | `"false"` | off |
 
 ### List what each worker really has
 
@@ -113,13 +109,13 @@ A variable that is not printed is unset. A value printed without quotes was writ
 or no `version` line, nothing was read, so do not take it as "all unset". Compare the values with the table: a deploy
 replaces them with those in the configuration file it uses.
 
-Values neither configuration uses, but another deployment might:
+Values the template does not use, but a deployment might:
 
 | Value | Reads |
 |---|---|
 | `"1"`, `"yes"`, `"on"`, `"enabled"`, `"TRUE"` | on, except `DEVICE_KEYS_ENABLED`, which is off and logs |
 | `"True"`, `"on"` or `"enabled"` in `MESH_DELEGATION_REQUIRED` | required |
-| a misspelling, or empty (`""`), in `ENCRYPTION_ENABLED` or `MESH_DELEGATION_REQUIRED` | on, and logs: write `"false"` to turn one off |
+| a misspelling, or empty (`""`), in `ENCRYPTION_ENABLED` or `MESH_DELEGATION_REQUIRED` | on, and `ENCRYPTION_ENABLED` logs: write `"false"` to turn one off. Nothing reads `MESH_DELEGATION_REQUIRED` yet, so it logs nothing |
 | a misspelling in a `_LOCAL_ONLY` variable or `AGENTBOX_SYSTEM_ONE_PROXY` | on, and logs |
 | `"true"` in `SEARCH_DEBUG_OPS` | on: answers carry a count of storage reads in `X-Search-R2-Ops` |
 | `true`, `false` or a number without quotes | the same as in quotes |
