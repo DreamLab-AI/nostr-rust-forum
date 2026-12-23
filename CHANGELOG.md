@@ -25,6 +25,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - After a break in the connection the governance pages load every card again.
   - Behaviour change, in force since the approver was first shown the card (KF-80, below): a kanban request has no Amend
     or Delegate button. It is approved as shown, or rejected.
+- **The kanban approval gate's log gives reasons only**, `nostr-bbs-relay-worker` (the owner's ruling of 23 December). What
+  the gate admits or refuses is unchanged.
+  - In both modes its lines name no event, author, board, card or content. A move is now logged as
+    `kanban approval gate (warn): would refuse: <reason>`; a log filter that expects an event id before the reason needs
+    changing.
+  - Two read-only queries find what the lines are about: `scripts/sql/kanban-requests-without-card-text.sql` and
+    `scripts/sql/kanban-moves-without-approval.sql`. The runbook says how to read them.
 - **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
   - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
   - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its

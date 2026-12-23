@@ -1637,4 +1637,91 @@ mod tests {
         let refusal = r#"warn!("{}", kanban_gate::would_refuse_line(reason)"#;
         assert_eq!(handler, [refusal; 3]);
     }
+
+    // -- The operator's queries --------------------------------------------------
+
+    fn ids(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut query = conn.prepare(sql).unwrap();
+        let found = query.query_map([], |r| r.get("id")).unwrap();
+        found.map(Result::unwrap).collect()
+    }
+
+    /// Finds the requests `kanban_request_missing_tag` is logged for when the
+    /// card's text is missing, blank or said twice; unanswered ones first.
+    #[test]
+    fn the_operators_query_finds_requests_without_the_cards_text() {
+        const QUERY: &str =
+            include_str!("../../../../scripts/sql/kanban-requests-without-card-text.sql");
+        let conn = db();
+        let request = |id: &str, k: &str, texts: &[&[&str]]| {
+            let mut tags = vec![tag(&["d", id]), tag(&["k", k])];
+            tags.extend(texts.iter().map(|t| tag(t)));
+            insert(&conn, &ev(id, "asker", 10, 31402, tags));
+        };
+        request("answered", "30302", &[]);
+        request("blank", "30302", &[&["card_text", " "]]);
+        request("good", "30302", &[&["card_text", "abc"]]);
+        request("none", "30302", &[]);
+        request("other", "1", &[]);
+        request(
+            "twice",
+            "30302",
+            &[&["card_text", "a"], &["card_text", "a"]],
+        );
+        request("valueless", "30302", &[&["card_text"]]);
+        let decision = vec![tag(&["d", "x"]), tag(&["e", "answered"])];
+        insert(&conn, &ev("decision", "admin", 11, 31403, decision));
+        assert_eq!(
+            ids(&conn, QUERY),
+            ["blank", "none", "twice", "valueless", "answered"]
+        );
+    }
+
+    /// Finds the cards the gate logged in `warn` and that still stand.
+    #[test]
+    fn the_operators_query_finds_moves_without_an_approval() {
+        const QUERY: &str =
+            include_str!("../../../../scripts/sql/kanban-moves-without-approval.sql");
+        let conn = db();
+        conn.execute_batch(include_str!("../../migrations/0008_whitelist.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO whitelist (pubkey, added_at, is_admin) VALUES ('admin', 0, 1), \
+             ('member', 0, 0)",
+            [],
+        )
+        .unwrap();
+        let board = vec![
+            tag(&["d", "board1"]),
+            tag(&["col", "todo", "To do"]),
+            tag(&["col", "done", "Done"]),
+            tag(&["approval_col", "done"]),
+        ];
+        insert(&conn, &ev("board", BOARD_PK, 1, 30301, board));
+        let card = |id: &str, author: &str, d: &str, column: &str| {
+            let tags = vec![
+                tag(&["d", d]),
+                tag(&["a", BOARD_COORD]),
+                tag(&["s", column]),
+            ];
+            insert(&conn, &ev(id, author, 10, 30302, tags));
+        };
+        card("unapproved", "member", "c1", "done");
+        card("by-admin", "admin", "c2", "done");
+        card("not-gated", "member", "c3", "todo");
+        card("approved-then-edited", "member", "c4", "done");
+        card("approved-elsewhere", "member", "c5", "done");
+        card("not-listed", "stranger", "c6", "done");
+        for (request, d, column) in [("r4", "c4", "done"), ("r5", "c5", "todo")] {
+            conn.execute(
+                INSERT_CLAIM_SQL,
+                params![request, BOARD_COORD, d, column, "dec", "earlier", "warn", 5],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            ids(&conn, QUERY),
+            ["unapproved", "approved-elsewhere", "not-listed"]
+        );
+    }
 }
