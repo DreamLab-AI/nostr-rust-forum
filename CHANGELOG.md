@@ -24,6 +24,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The buttons for these are off while the relay's answer is awaited.
   - A card is marked as pending on its newest version, so an edit made while the request was waiting is kept. If its text,
     or its pending move, was changed meanwhile, the card is left alone and the member is told.
+- **The kanban runbook counts boards and cards that name no zone before the relay is deployed**, and says how to settle one.
+  No code change.
 - **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
   `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said

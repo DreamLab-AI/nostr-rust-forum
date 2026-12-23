@@ -209,9 +209,7 @@ This follows `KANBAN_APPROVAL_GATE` and has no switch of its own. The variable n
 approvals, from the request on? With `enforce` such a request is refused, for every author; with `warn`, the default, it
 is logged by its reason alone and stored.
 
-The reason for one switch is that both halves wait for the same thing. Clients from before `card_text` send requests
-without it. While the gate is `warn`, such a client can still approve one and the move is stored, so refusing the request
-would stop something that works. Once the gate is `enforce` the move would be refused, and refusing the request tells the
-asker at once.
+Both halves wait for the same thing: clients from before `card_text` send requests without it, and those clients must be
+gone before `enforce`. While the gate is `warn`, a move without an approval is stored and logged, and so is such a request.
 
 The refusal of a zone tag that names no zone has no switch: no client sends one.
