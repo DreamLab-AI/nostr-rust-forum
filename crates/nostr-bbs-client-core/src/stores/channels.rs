@@ -2903,7 +2903,7 @@ pub const PAGE_TIMEOUT_MS: u32 = 20_000;
 /// Default size of a channel's history window: the most messages kept in
 /// the store (and so in the DOM) for one channel. Paging past it evicts the
 /// far end, which is reloaded on the way back. At ~13 KB of wasm heap per
-/// loaded message (measured on a 50k-message channel), 3,000 keeps a
+/// loaded message (measured), 3,000 keeps a
 /// channel's history around 40 MB however long it is.
 pub const HISTORY_WINDOW: usize = 3_000;
 

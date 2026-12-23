@@ -226,16 +226,16 @@ migrator = the house admin key, keys obtained with `--fetch-grants`:
 
 | Zone | Channels | Sealed | Verified | Purged | Failed |
 |---|---|---|---|---|---|
-| zone4 (dreamlab) | 4 | 236 | 236 | 236 | 0 |
-| zone2 + zone3 (minimoonoir, family) | 6 | 194 | 194 | 194 | 0 |
+| zone4 (dreamlab) | 4 | [figure recorded privately] | [figure recorded privately] | [figure recorded privately] | 0 |
+| zone2 + zone3 (minimoonoir, family) | 6 | [figure recorded privately] | [figure recorded privately] | [figure recorded privately] | 0 |
 
 Independent read-back, separate from the migrator: agentbox's
 `management-api/lib/zone-keys.js` reader, NIP-42 authenticated, opened
-236 / 236 zone4 envelopes with JunkieJarvis's own key store and 194 / 194
+[figure recorded privately] / [figure recorded privately] zone4 envelopes with JunkieJarvis's own key store and [figure recorded privately] / [figure recorded privately]
 zone2/3 envelopes with keys unwrapped from the migrator's grants. After the
 purge a logged-out reader received 0 events across all ten channels, D1 held
-430 `sealed` rows and 0 plaintext kind-42 in the private zones, and
-`admin_log` carried three `events.delete` rows (200 + 36 + 194 ids). A full
+[figure recorded privately] `sealed` rows and 0 plaintext kind-42 in the private zones, and
+`admin_log` carried three `events.delete` rows ([figure recorded privately] ids). A full
 backup containing every plaintext original was taken before the first purge.
 
 Observed: an admin migrator keeps read access to the sealed history for as

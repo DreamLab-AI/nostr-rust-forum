@@ -3,8 +3,8 @@
 //! A reference-kind event is readable when the message it references is, so
 //! the read gate resolves each target's channel from D1. Done one event at a
 //! time that is a D1 round trip per reaction (two for a sealed or unknown
-//! target), in series: a REQ for a section's reactions took about six seconds
-//! whenever the relay's 60-second memo was cold. [`resolve_batch`] resolves
+//! target), in series: a REQ for a section's reactions was slow whenever the
+//! relay's memo was cold. [`resolve_batch`] resolves
 //! the targets of a whole answer in at most four statements per
 //! [`BATCH_IDS`] ids: stored events and sealed originals, for the targets and
 //! then for the targets of those that are themselves references. The per-event
