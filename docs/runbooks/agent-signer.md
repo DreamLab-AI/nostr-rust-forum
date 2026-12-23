@@ -200,8 +200,17 @@ arrives while the terminal still shows what is typed, and it stands on your scre
   (`approval_valid_secs`) and the request waits for you again. So does an approval found when the signer starts.
 - **After a crash or a kill, expect to approve again.** An approval the signer had not acted on is dropped when it starts,
   and the request waits.
-- If the signer was killed just after signing, `pending` says `Already signed`, `approve` refuses, and the signer sends that
-  same event when it runs. You approve nothing, and there is no second post. This holds for a day (`duplicate_window_secs`).
+- **The signer posts nothing itself.** It gives the signed event to the client, and the client posts it. An approval is
+  therefore no proof of a post: if the client has stopped, nothing reaches the forum until it asks again. Check the forum.
+- If the signer was killed just after signing, `pending` says `Already signed` and `approve` refuses. When the signer runs
+  again it gives that same event to the client, and `audit` shows `recovered`. If the client has gone by then, nothing is
+  posted until it asks again. There is no second event. This holds for a day (`duplicate_window_secs`).
+- **Changed your mind about such a request? `deny` it.** The program says `Signed but not yet delivered: event … is now
+  withdrawn`. The only copy is destroyed and the client is told `denied`. If the client was given the event first, `deny`
+  changes nothing and says that it is already signed: check the forum, and if the post is there, a delete request is the
+  only way back. After a day the signer has forgotten the event, and `deny` says only that nothing is waiting.
+- If the signer does not start and names a file under `signed/`, that stored event was changed or damaged. Look on the
+  forum for the post, then remove the file.
 - If `audit` shows a request as `signed` and yet `pending` offers it as usual, the kill came before the event was stored.
   The event never left the signer, so approving again makes the only post. To be sure, look on the forum for the post first.
 - A denial holds for a day: the same post is refused under any date, from any client, and after a restart.

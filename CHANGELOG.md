@@ -54,6 +54,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The signer refuses to run as root, or on files or directories that other users can change.
   - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
   - Every request is logged, and a signature leaves only after its log line is on disk.
+  - The signer never posts: it gives the signed event to the client, which does. `deny` also withdraws an event signed
+    before a kill that no client has yet, and refuses once a client may have it.
   - A relay that floods the signer can neither fill its log or memory nor keep it from another relay. One tag holds 16 values at
     most by default (`max_tag_values`).
   - `approve_with_passphrase`, off by default, asks for the passphrase at each approval.

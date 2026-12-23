@@ -1056,6 +1056,20 @@ fn an_event_does_not_leave_while_its_request_cannot_be_cleared() {
     assert_eq!(engine.poll(now_secs()).len(), 1, "it leaves when it can");
 }
 
+/// `draft`, signed as it should be, but by somebody else.
+fn by_another_key(draft: &Draft) -> serde_json::Value {
+    let tags = draft
+        .tags
+        .iter()
+        .map(|t| nostr::Tag::parse(t).expect("tag"));
+    let event = nostr::EventBuilder::new(nostr::Kind::from(draft.kind as u16), &draft.content)
+        .tags(tags)
+        .custom_created_at(nostr::Timestamp::from(draft.created_at))
+        .sign_with_keys(&nostr::Keys::generate())
+        .expect("sign");
+    serde_json::to_value(event).expect("json")
+}
+
 /// The stored event is given to clients, so it has to be one this signer made
 /// for this draft.
 #[test]
@@ -1075,11 +1089,7 @@ fn a_stored_event_that_was_altered_is_not_trusted() {
         altered.push(one);
     }
     // A whole event, but another key's.
-    let sign = |keys: &nostr::Keys, content: &str| {
-        let event = nostr::EventBuilder::text_note(content).sign_with_keys(keys);
-        serde_json::to_value(event.expect("sign")).expect("json")
-    };
-    kept["event"] = sign(&nostr::Keys::generate(), "x");
+    kept["event"] = by_another_key(&draft);
     altered.push(kept);
     let mut engine = rig.start(now_secs());
     // And the agent's own, for another post.

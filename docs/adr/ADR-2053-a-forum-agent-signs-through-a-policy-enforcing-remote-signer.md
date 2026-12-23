@@ -85,8 +85,14 @@ connection secret, and it stops serving when a message is not valid JSON.
     relay has its own inbox, and they are read in turn. An inbox holds 256 messages of at most 136 KiB, so one relay can
     make the signer hold 34 MiB.
     **An event leaves only after its log line and the event itself are on disk.** If the signer is killed after that, it
-    sends the kept event when it runs again; `pending` and `approve` say it is already signed and offer no other. If it is
-    killed between the log line and keeping the event, that event never left, and the request waits for the owner again.
+    gives the kept event to the client when it runs again; `pending` and `approve` say it is already signed and offer no
+    other. If it is killed between the log line and keeping the event, that event never left, and the request waits for
+    the owner again. A kept event is used only if its id and signature are good and it is the agent's own.
+    **The signer never posts.** It answers the client, and the client posts. If the client is gone, nothing reaches the
+    forum until it asks again, so the owner looks there to know.
+    **A denial wins.** The waiting request is cleared before its event leaves, under a lock that `deny` also takes. So a
+    request that still waits has reached nobody: `deny` writes the denial, destroys the kept event and only then answers.
+    Once the request is cleared the client may have the event, and `deny` refuses and says so.
 13. **The operating system user is the boundary, and the program checks it.** It refuses to run as root, or if others can
     write the user's home, the policy, any state file or a directory above them. Links are refused.
 
