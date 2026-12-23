@@ -98,6 +98,8 @@ struct BoardCtx {
     versions: RwSignal<Vec<KanbanCard>>,
     /// The cards whose approval request waits for the relay ([`card_key`]).
     waiting: Waiting,
+    /// Where what came of an action is said.
+    toasts: ToastStore,
 }
 
 /// What the Move buttons of `card` wait for.
@@ -152,7 +154,6 @@ fn signs_as_admin(
 /// Shared by the card's Move buttons and column drag-and-drop.
 fn spawn_move(
     relay: RelayConnection,
-    toasts: ToastStore,
     signer: Rc<dyn nostr_bbs_core::signer::Signer>,
     ctx: BoardCtx,
     board: &KanbanBoard,
@@ -160,6 +161,7 @@ fn spawn_move(
     target_col: String,
     needs_approval: bool,
 ) {
+    let toasts = ctx.toasts;
     // A move asked for already is not asked for twice, nor overtaken.
     let Some(wait) = ctx.waiting.start(&card_key(&card)) else {
         return;
@@ -354,15 +356,16 @@ pub fn BoardPage() -> impl IntoView {
 
     let board_events: RwSignal<Vec<NostrEvent>> = RwSignal::new(Vec::new());
     let card_versions: RwSignal<Vec<KanbanCard>> = RwSignal::new(Vec::new());
+    let toasts = use_toasts();
     let ctx = BoardCtx {
         approval_requests: RwSignal::new(HashMap::new()),
         decisions: RwSignal::new(HashMap::new()),
         dragging: RwSignal::new(None),
         versions: card_versions,
         waiting: Waiting::default(),
+        toasts,
     };
     provide_context(ctx);
-    let toasts = use_toasts();
     let auth_for_drop = auth;
 
     let loading = RwSignal::new(true);
@@ -665,7 +668,6 @@ pub fn BoardPage() -> impl IntoView {
                                             let account_for_drop = auth_for_drop.pubkey().get_untracked();
                                             spawn_move(
                                                 relay,
-                                                toasts,
                                                 signer,
                                                 ctx,
                                                 &drop_board,
@@ -905,7 +907,6 @@ fn CardView(
                 && !signs_as_admin(is_admin, account.as_deref(), signer.public_key());
             spawn_move(
                 relay.clone(),
-                toasts,
                 signer,
                 ctx,
                 &board,
