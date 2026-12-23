@@ -6,6 +6,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.27] — 2026-12-23
+
+Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.
+
 - **New `check_request_form`**, `nostr-bbs-core`: whether a kanban approval request has the form an approver could sign
   for, judged from its tags alone. `card_to_approve` asks it first and accepts the same requests as before. A `board` that
   is no board's coordinate now reads `CardCheckRefusal::BadBoard`, where it read `NotForThisBoard`, and a request without

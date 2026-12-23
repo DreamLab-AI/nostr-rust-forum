@@ -7,6 +7,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.27] — 2026-12-23
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed
+below. The four move together, to keep one version.
+
+**Before deploying**
+
+- `ENCRYPTION_ENABLED` is now on in the relay when it is unset. Compare your switches with
+  `docs/runbooks/deploy-phase-0-4.md`.
+- Coming from beta.25 or earlier, set `ENCRYPTION_ENABLED = "false"` on the pod worker for the rollout
+  (`docs/runbooks/encrypted-attachments-rollout.md`).
+- Leave `KANBAN_APPROVAL_GATE` at `warn` until every step in `docs/runbooks/kanban-card-zones.md` is done.
+
 - **New `check_request_form`**, `nostr-bbs-core`: whether a kanban approval request has the form an approver could sign
   for, judged from its tags alone. `card_to_approve` asks it first and accepts the same requests as before. A `board` that
   is no board's coordinate now reads `CardCheckRefusal::BadBoard`, where it read `NotForThisBoard`, and a request without
