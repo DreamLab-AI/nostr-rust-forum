@@ -538,11 +538,9 @@ async fn changed_one(db: &D1Database, sql: &str, binds: &[wasm_bindgen::JsValue]
     }
 }
 
-/// Whether Web Push is switched on (`PUSH_ENABLED="true"`).
+/// Whether Web Push is switched on (`PUSH_ENABLED`).
 pub fn enabled(env: &Env) -> bool {
-    env.var("PUSH_ENABLED")
-        .map(|v| v.to_string() == "true")
-        .unwrap_or(false)
+    crate::switch_on(env, &nostr_bbs_core::switches::PUSH_ENABLED)
 }
 
 /// Load the VAPID identity from the environment, verifying that the configured

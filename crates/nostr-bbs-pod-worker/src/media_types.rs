@@ -469,13 +469,16 @@ mod tests {
         assert_eq!(put("sealed", None, None), refused, "an unset gate is on");
         assert_eq!(put("sealed", Some("true"), Some("on")), refused);
         assert_eq!(put("sealed", Some("false"), None), Ok(Upload::Epub));
-        for on in ["1", "on", "True", "enabled", "perhaps"] {
+        for on in ["1", "on", "True", "yes", "enabled", "perhaps", ""] {
             assert_eq!(put("sealed", Some(on), None), refused, "{on}");
         }
-        for off in ["", "off", "0", "no", "disabled", " False "] {
+        for off in ["off", "0", "no", "disabled", " False "] {
             assert_eq!(put("sealed", Some(off), None), Ok(Upload::Epub), "{off}");
         }
-        for off in [" OFF ", "false", "0", "", "disabled", "yes"] {
+        for on in ["yes", "enabled"] {
+            assert_eq!(put("plain", None, Some(on)), Ok(Upload::Epub), "{on}");
+        }
+        for off in [" OFF ", "false", "0", "", "disabled", "perhaps"] {
             assert_eq!(
                 put("plain", None, Some(off)),
                 Err(Refusal::Disabled),

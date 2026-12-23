@@ -161,6 +161,7 @@ type Sending = (
 
 /// Send `it` the way `route` says: the only place where the ways part, so that
 /// the choice cannot be passed over.
+/// `tests/composer_browser.mjs` checks the composer's own call.
 fn send_by<T>(
     route: Route,
     it: T,

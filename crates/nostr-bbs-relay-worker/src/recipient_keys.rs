@@ -7,7 +7,7 @@
 //! never a public event.
 //!
 //! The relay consults the table only when the `RECIPIENT_KEYS_ENABLED` worker
-//! var is exactly `"true"`; with it absent every path here is a no-op and the
+//! var is on; with it absent every path here is a no-op and the
 //! relay behaves as before. This module holds the pure rules (admission route,
 //! read set, wrap ownership), the SQL as constants, and the two D1 lookups.
 //!
@@ -15,9 +15,6 @@
 
 use wasm_bindgen::JsValue;
 use worker::D1Database;
-
-/// Name of the worker var that switches the feature on.
-pub(crate) const RECIPIENT_KEYS_ENABLED_VAR: &str = "RECIPIENT_KEYS_ENABLED";
 
 /// Refusal for a recipient with no registration that is not whitelisted itself.
 pub(crate) const REASON_NOT_REGISTERED: &str = "blocked: gift-wrap recipient not registered";
@@ -66,11 +63,6 @@ pub(crate) const EPOCH_ZONE_SQL: &str = "SELECT zone FROM recipient_keys \
 /// Every unrevoked epoch key with its zone.
 pub(crate) const EPOCH_ROWS_SQL: &str = "SELECT key, zone FROM recipient_keys \
     WHERE role = 'epoch' AND revoked = 0 AND zone IS NOT NULL";
-
-/// Whether the feature is on. Exact match on `"true"`, like the device-key gate.
-pub(crate) fn recipient_keys_enabled_var(raw: Option<&str>) -> bool {
-    raw == Some("true")
-}
 
 /// A registration as the relay sees it: `(owner_pubkey, revoked)`.
 pub(crate) type KeyRow = (String, bool);
@@ -359,21 +351,6 @@ mod tests {
             _ => p_member,
         };
         verdict(&r, member)
-    }
-
-    #[test]
-    fn flag_is_exact_true_only() {
-        assert!(recipient_keys_enabled_var(Some("true")));
-        for v in [
-            None,
-            Some(""),
-            Some("false"),
-            Some("TRUE"),
-            Some(" true"),
-            Some("1"),
-        ] {
-            assert!(!recipient_keys_enabled_var(v), "{v:?}");
-        }
     }
 
     #[test]

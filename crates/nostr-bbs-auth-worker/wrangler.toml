@@ -58,7 +58,7 @@ JEV_RATIONALE_CHECK = "1"
 # unreachable container/loopback URL.
 
 # ADR-2040: with "true", clearing an admin flag also queues a row the relay turns
-# into a key-rotation debt. Exact string "true" enables; off is the default.
+# into a key-rotation debt. Off is the default.
 # Keep it equal to the relay worker's ZONE_ROTATION_ENABLED. The relay worker,
 # this worker and the client flag must all be enabled together, workers first,
 # then the client: a relay-on / client-off mismatch records debts that nothing

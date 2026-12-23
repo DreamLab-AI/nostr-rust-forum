@@ -59,7 +59,6 @@ const VAR_PEER_RELAYS: &str = "MESH_PEER_RELAYS";
 const VAR_FEDERATED_KINDS: &str = "MESH_FEDERATED_KINDS";
 const VAR_FEDERATED_PUBKEYS: &str = "MESH_FEDERATED_PUBKEYS";
 const VAR_ALLOWED_REMOTE_DIDS: &str = "MESH_ALLOWED_REMOTE_DIDS";
-const VAR_DELEGATION_REQUIRED: &str = "MESH_DELEGATION_REQUIRED";
 
 fn split_csv(s: &str) -> Vec<String> {
     s.split(',')
@@ -76,8 +75,8 @@ fn split_csv_u64(s: &str) -> Vec<u64> {
 }
 
 /// Build a [`MeshConfig`] from the relay's `MESH_*` environment via a reader
-/// closure. In the Worker the closure is `|name| env.var(name).ok().map(|v|
-/// v.to_string())`; tests pass a map-backed closure.
+/// closure. In the Worker the closure is `|name|
+/// switches::worker_var(env.as_ref(), name)`; tests pass a map-backed closure.
 ///
 /// Absent vars fall back to the [`MeshConfig`] defaults (standalone, default
 /// federated-kind set, delegation required).
@@ -107,10 +106,7 @@ where
     if let Some(dids) = read(VAR_ALLOWED_REMOTE_DIDS) {
         cfg.allowed_remote_dids = split_csv(&dids);
     }
-    if let Some(req) = read(VAR_DELEGATION_REQUIRED) {
-        // Truthy set matches the rest of the kit's env-bool convention.
-        cfg.delegation_required = matches!(req.trim(), "1" | "true" | "TRUE" | "yes");
-    }
+    cfg.delegation_required = nostr_bbs_core::switches::MESH_DELEGATION_REQUIRED.is_on(&read);
     cfg
 }
 
@@ -237,6 +233,22 @@ mod tests {
         assert!(!cfg.is_federated_kind(30033)); // overridden set
         assert!(cfg.is_federated_pubkey("deadbeef"));
         assert!(!cfg.delegation_required);
+    }
+
+    #[test]
+    fn delegation_stays_required_unless_it_is_clearly_off() {
+        let required = |value: &'static str| {
+            mesh_config_from_reader(reader(&[("MESH_DELEGATION_REQUIRED", value)]))
+                .delegation_required
+        };
+        for value in [
+            "true", "1", "yes", "on", "enabled", "On", "ture", "required", "",
+        ] {
+            assert!(required(value), "{value:?}");
+        }
+        for value in ["off", "false", "0", "no", "disabled", "FALSE"] {
+            assert!(!required(value), "{value:?}");
+        }
     }
 
     #[test]

@@ -99,9 +99,7 @@ async fn read_text_capped(resp: &mut Response) -> Result<String, TransportError>
 /// which keeps them in a redacting [`crate::JevConfig`].
 pub fn env_lookup(env: &worker::Env) -> impl Fn(&str) -> Option<String> + '_ {
     move |name| {
-        env.var(name)
-            .ok()
-            .map(|v| v.to_string())
+        nostr_bbs_core::switches::worker_var(env.as_ref(), name)
             .or_else(|| env.secret(name).ok().map(|s| s.to_string()))
     }
 }

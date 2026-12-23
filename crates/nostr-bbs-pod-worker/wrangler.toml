@@ -35,8 +35,8 @@ database_id = "00000000-0000-0000-0000-000000000000"
 
 [vars]
 EXPECTED_ORIGIN = "https://example.com"
-# The on/off variables below take "on", "true" or "1", and "off", "false", "0",
-# "no", "disabled" or "". Any other value logs `unclear_setting` and takes the safer reading:
+# The on/off variables below take "true", "1", "yes", "on" or "enabled", and "false", "0", "no", "off",
+# "disabled" or "". Any other value logs `unclear_setting` and takes the safer reading:
 # ENCRYPTION_ENABLED and MEDIA_PUBLIC_REQUIRE_FOR on; ZONE_MEDIA_VIDEO_EPUB,
 # PAY_ENABLED and DEVICE_KEYS_ENABLED off. DEVICE_KEYS_ENABLED is on only for
 # exactly "true" (ADR-2004).

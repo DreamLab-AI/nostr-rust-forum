@@ -395,3 +395,21 @@ rule this out, only keeping the key could. The dialog says so.
 **What remains true.** Someone who has the device and its browser profile while a member is signed in can copy the keys, and so
 can someone who reads rows kept by choice with the developer tools. Removing a row does not promise that the browser has
 erased it from disk. This is a browser, not a vault.
+
+### Amendment 2026-12-22 — The relay's gate is given up only by saying so
+
+The Decision says only the exact string `"true"` turns `ENCRYPTION_ENABLED` on. For the relay worker this
+amendment replaces that rule: the ciphertext rule is given up only by saying so, because a readable post stored in an
+encrypted zone cannot be taken back.
+
+- The relay reads the variable with the parser every worker shares (`nostr_bbs_core::switches`). `true`, `1`, `yes`, `on`
+  and `enabled` are on; `false`, `0`, `no`, `off` and `disabled` are off, in any case.
+- Unset is **on**. Any other value, empty included, is on too, and logs `unclear_setting`. The pod worker does the same
+  (ADR-2052).
+- The gate does nothing for a zone that is not flagged `encrypted`.
+- The clients are unchanged: only exactly `"true"` in `window.__ENV__` is on, and unset is off. In a
+  deployment that flags a zone `encrypted` but sets the gate nowhere, the relay refuses readable posts there and the clients
+  do not encrypt, so nobody can post in that zone until the gate is set: `"true"` on both sides, or `"false"` on the relay.
+
+This changes what a missing or unusual value means, not the encryption.
+[The deploy runbook](../runbooks/deploy-phase-0-4.md#onoff-variables-check-before-deploying) lists every variable and how it reads.

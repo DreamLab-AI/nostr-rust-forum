@@ -32,9 +32,7 @@
 
 use nostr_bbs_core::admin_shared::PubkeyRow;
 use nostr_bbs_core::event::{verify_event_strict, NostrEvent};
-use nostr_bbs_core::feature_gate::{
-    device_keys_enabled as core_device_keys_enabled, DEVICE_KEYS_ENABLED_VAR,
-};
+use nostr_bbs_core::feature_gate::DEVICE_KEYS_ENABLED_VAR;
 use serde::Deserialize;
 use serde_json::json;
 use wasm_bindgen::JsValue;
@@ -99,10 +97,7 @@ fn relay_db(env: &Env) -> Result<worker::D1Database> {
 /// requirement thereby holds by construction rather than by review.
 fn device_keys_enabled(env: &Env) -> bool {
     device_keys_enabled_raw(
-        env.var(DEVICE_KEYS_ENABLED_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
+        nostr_bbs_core::switches::worker_var(env.as_ref(), DEVICE_KEYS_ENABLED_VAR).as_deref(),
     )
 }
 
@@ -110,7 +105,7 @@ fn device_keys_enabled(env: &Env) -> bool {
 /// var value instead of a `worker::Env`, so the gate is unit-testable natively.
 /// Delegates to the shared rule — this crate defines no parse of its own.
 fn device_keys_enabled_raw(raw: Option<&str>) -> bool {
-    core_device_keys_enabled(raw)
+    nostr_bbs_core::switches::DEVICE_KEYS_ENABLED.is_on(&|_| raw.map(str::to_string))
 }
 
 /// Create the `device_keys` table idempotently in `RELAY_DB` on first use.
@@ -567,7 +562,9 @@ pub async fn handle_revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_bbs_core::feature_gate::{DeviceGatePosture, DualWorkerGate};
+    use nostr_bbs_core::feature_gate::{
+        device_keys_enabled as core_device_keys_enabled, DeviceGatePosture, DualWorkerGate,
+    };
 
     fn good_pubkey() -> String {
         "a".repeat(64)

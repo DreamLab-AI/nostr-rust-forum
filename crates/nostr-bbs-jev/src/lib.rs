@@ -20,6 +20,9 @@
 //! annotate. Request content is never logged; log [`Fallback::tag`] only.
 #![forbid(unsafe_code)]
 
+use nostr_bbs_core::switches::{
+    Switch, AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL, AGENTBOX_SYSTEM_ONE_PROXY, JEV_LOCAL,
+};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -127,20 +130,10 @@ impl std::fmt::Debug for JevConfig {
     }
 }
 
-/// Whether a consumer is local-only: its own `<flag>` var (for example
-/// `JEV_RATIONALE_CHECK_LOCAL_ONLY`) must equal `1`/`true`. Default off, so
-/// the shared proxy and the TypeSafe step are allowed unless an operator
-/// opts a consumer into private routing.
-pub fn local_only(lookup: &dyn Fn(&str) -> Option<String>, name: &str) -> bool {
-    lookup(name)
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "True"))
-        .unwrap_or(false)
-}
-
 /// Resolve the endpoint (contract §2, first match wins).
 ///
-/// `lookup` reads a worker var or secret by name. `flag_var` is the
-/// consumer's flag (must equal `1`/`true`). `local_only` consumers refuse
+/// `lookup` reads a worker var or secret by name. `flag` is the
+/// consumer's switch. `local_only` consumers refuse
 /// steps 2 and 3 unless `JEV_LOCAL=1` (or the explicit endpoint is declared
 /// local the same way).
 ///
@@ -150,27 +143,22 @@ pub fn local_only(lookup: &dyn Fn(&str) -> Option<String>, name: &str) -> bool {
 /// `TYPESAFE_API_KEY`.
 pub fn resolve(
     lookup: &dyn Fn(&str) -> Option<String>,
-    flag_var: &str,
+    flag: &Switch,
     local_only: bool,
 ) -> Result<JevConfig, Fallback> {
-    let truthy = |name: &str| {
-        lookup(name)
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "True"))
-            .unwrap_or(false)
-    };
     let nonempty = |name: &str| {
         lookup(name)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    if !truthy(flag_var) {
+    if !flag.is_on(lookup) {
         return Err(Fallback::FlagOff);
     }
     let deadline_ms = nonempty("JEV_DEADLINE_MS")
         .and_then(|v| v.parse::<u32>().ok())
         .map(|v| v.clamp(100, DEFAULT_DEADLINE_MS))
         .unwrap_or(DEFAULT_DEADLINE_MS);
-    let local = truthy("JEV_LOCAL");
+    let local = JEV_LOCAL.is_on(lookup);
 
     // 1. explicit config
     if let Some(endpoint) = nonempty("JEV_ENDPOINT") {
@@ -186,12 +174,12 @@ pub fn resolve(
         });
     }
     // 2. agentbox loopback proxy (no Authorization header)
-    if truthy("AGENTBOX_SYSTEM_ONE_PROXY") {
+    if AGENTBOX_SYSTEM_ONE_PROXY.is_on(lookup) {
         if let (Some(endpoint), Some(model)) = (
             nonempty("AGENTBOX_SYSTEM_ONE_ENDPOINT"),
             nonempty("AGENTBOX_SYSTEM_ONE_MODEL"),
         ) {
-            if local_only && !truthy("AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL") {
+            if local_only && !AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL.is_on(lookup) {
                 return Err(Fallback::NoEndpoint);
             }
             return Ok(JevConfig {
@@ -447,6 +435,8 @@ mod tests {
     use super::testutil::*;
     use super::*;
 
+    static JEV_X: Switch = Switch::new("JEV_X", false, false);
+
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| {
             pairs
@@ -459,15 +449,15 @@ mod tests {
     #[test]
     fn flag_off_never_resolves() {
         let e = env(&[("TYPESAFE_API_KEY", "k"), ("JEV_ENDPOINT", "http://x")]);
-        assert_eq!(resolve(&e, "JEV_X", false), Err(Fallback::FlagOff));
+        assert_eq!(resolve(&e, &JEV_X, false), Err(Fallback::FlagOff));
         let e = env(&[("JEV_X", "0"), ("TYPESAFE_API_KEY", "k")]);
-        assert_eq!(resolve(&e, "JEV_X", false), Err(Fallback::FlagOff));
+        assert_eq!(resolve(&e, &JEV_X, false), Err(Fallback::FlagOff));
     }
 
     #[test]
     fn flag_on_without_endpoint_is_no_endpoint() {
         let e = env(&[("JEV_X", "1")]);
-        assert_eq!(resolve(&e, "JEV_X", false), Err(Fallback::NoEndpoint));
+        assert_eq!(resolve(&e, &JEV_X, false), Err(Fallback::NoEndpoint));
     }
 
     #[test]
@@ -482,7 +472,7 @@ mod tests {
             ("AGENTBOX_SYSTEM_ONE_MODEL", "m"),
             ("TYPESAFE_API_KEY", "v"),
         ]);
-        let c = resolve(&e, "JEV_X", false).unwrap();
+        let c = resolve(&e, &JEV_X, false).unwrap();
         assert_eq!(
             (c.endpoint.as_str(), c.bearer.as_deref()),
             ("http://explicit", Some("secret"))
@@ -495,14 +485,14 @@ mod tests {
             ("AGENTBOX_SYSTEM_ONE_MODEL", "m"),
             ("TYPESAFE_API_KEY", "v"),
         ]);
-        let c = resolve(&e, "JEV_X", false).unwrap();
+        let c = resolve(&e, &JEV_X, false).unwrap();
         assert_eq!(
             (c.endpoint.as_str(), c.bearer.as_deref(), c.model.as_str()),
             ("http://proxy", None, "m")
         );
 
         let e = env(&[("JEV_X", "1"), ("TYPESAFE_API_KEY", "v")]);
-        let c = resolve(&e, "JEV_X", false).unwrap();
+        let c = resolve(&e, &JEV_X, false).unwrap();
         assert_eq!(
             (c.endpoint.as_str(), c.bearer.as_deref(), c.model.as_str()),
             (VENDOR_ENDPOINT, Some("v"), VENDOR_MODEL)
@@ -512,15 +502,15 @@ mod tests {
     #[test]
     fn local_only_refuses_non_local() {
         let e = env(&[("JEV_X", "1"), ("TYPESAFE_API_KEY", "v")]);
-        assert_eq!(resolve(&e, "JEV_X", true), Err(Fallback::NoEndpoint));
+        assert_eq!(resolve(&e, &JEV_X, true), Err(Fallback::NoEndpoint));
         let e = env(&[("JEV_X", "1"), ("JEV_ENDPOINT", "http://h")]);
-        assert_eq!(resolve(&e, "JEV_X", true), Err(Fallback::NoEndpoint));
+        assert_eq!(resolve(&e, &JEV_X, true), Err(Fallback::NoEndpoint));
         let e = env(&[
             ("JEV_X", "1"),
             ("JEV_ENDPOINT", "http://h"),
             ("JEV_LOCAL", "1"),
         ]);
-        assert!(resolve(&e, "JEV_X", true).is_ok());
+        assert!(resolve(&e, &JEV_X, true).is_ok());
         let e = env(&[
             ("JEV_X", "1"),
             ("AGENTBOX_SYSTEM_ONE_PROXY", "1"),
@@ -528,7 +518,7 @@ mod tests {
             ("AGENTBOX_SYSTEM_ONE_MODEL", "m"),
             ("AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL", "1"),
         ]);
-        assert!(resolve(&e, "JEV_X", true).is_ok());
+        assert!(resolve(&e, &JEV_X, true).is_ok());
     }
 
     #[test]
@@ -540,23 +530,44 @@ mod tests {
             ("AGENTBOX_SYSTEM_ONE_MODEL", "m"),
             ("AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL", "0"),
         ]);
-        let c = resolve(&e, "JEV_X", false).unwrap();
+        let c = resolve(&e, &JEV_X, false).unwrap();
         assert_eq!((c.endpoint.as_str(), c.bearer), ("http://p", None));
-        assert_eq!(resolve(&e, "JEV_X", true), Err(Fallback::NoEndpoint));
+        assert_eq!(resolve(&e, &JEV_X, true), Err(Fallback::NoEndpoint));
         let e = env(&[("JEV_X", "1"), ("TYPESAFE_API_KEY", "v")]);
-        assert!(resolve(&e, "JEV_X", false).is_ok());
+        assert!(resolve(&e, &JEV_X, false).is_ok());
     }
 
+    /// Unclear values send less: the flag stays off, the operator's proxy is
+    /// kept, and nothing is declared local.
     #[test]
-    fn local_only_flag_is_env_driven_and_defaults_off() {
-        let e = env(&[]);
-        assert!(!local_only(&e, "JEV_X_LOCAL_ONLY"));
-        let e = env(&[("JEV_X_LOCAL_ONLY", "0")]);
-        assert!(!local_only(&e, "JEV_X_LOCAL_ONLY"));
-        let e = env(&[("JEV_X_LOCAL_ONLY", "1")]);
-        assert!(local_only(&e, "JEV_X_LOCAL_ONLY"));
-        let e = env(&[("JEV_X_LOCAL_ONLY", "true")]);
-        assert!(local_only(&e, "JEV_X_LOCAL_ONLY"));
+    fn unclear_values_send_less() {
+        let e = env(&[("JEV_X", "perhaps"), ("TYPESAFE_API_KEY", "v")]);
+        assert_eq!(resolve(&e, &JEV_X, false), Err(Fallback::FlagOff));
+
+        let proxy = [
+            ("JEV_X", "yes"),
+            ("TYPESAFE_API_KEY", "v"),
+            ("AGENTBOX_SYSTEM_ONE_PROXY", "perhaps"),
+            ("AGENTBOX_SYSTEM_ONE_ENDPOINT", "http://p"),
+            ("AGENTBOX_SYSTEM_ONE_MODEL", "m"),
+            ("AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL", "perhaps"),
+        ];
+        let c = resolve(&env(&proxy), &JEV_X, false).unwrap();
+        assert_eq!((c.endpoint.as_str(), c.bearer), ("http://p", None));
+        assert_eq!(
+            resolve(&env(&proxy), &JEV_X, true),
+            Err(Fallback::NoEndpoint)
+        );
+
+        for (local, usable) in [("perhaps", false), ("enabled", true)] {
+            let explicit = [
+                ("JEV_X", "on"),
+                ("JEV_ENDPOINT", "http://e"),
+                ("JEV_LOCAL", local),
+            ];
+            let answer = resolve(&env(&explicit), &JEV_X, true);
+            assert_eq!(answer.is_ok(), usable, "{local}");
+        }
     }
 
     #[test]

@@ -53,6 +53,82 @@ Note: production D1/R2 are named `dreamlab-*`, while the repo config says
 `disaster-recovery.md` §0). Set `RELAY_URL` in whichever config production
 actually deploys from.
 
+## On/off variables: check before deploying
+
+The auth, pod, relay and search workers read their on/off variables with one strict parser
+(`nostr_bbs_core::switches`, 2026-12-22). Compare each variable with this table **before** deploying a release that has it.
+
+**From this release on, `ENCRYPTION_ENABLED` is on in the relay when it is unset.** A zone flagged `encrypted` needs the
+variable set, or it stops taking posts: the relay refuses readable posts there, and clients without the variable do not
+encrypt.
+
+- No zone flagged `encrypted`: nothing to do.
+- A zone flagged `encrypted`: set `"true"` on the relay and in the clients. `"false"` on the relay turns the rule off.
+
+"Template" is `crates/*/wrangler.toml` in this repository. "Community" is the committed worker configuration of the
+community this kit runs, read on 2026-12-22. The settings of attachment encryption are in
+[its rollout runbook](encrypted-attachments-rollout.md). **Values changed by hand in the Cloudflare
+dashboard were not checked**: list what is really deployed, as below, before deploying.
+
+| Variable | Worker | Template | Community | Reads |
+|---|---|---|---|---|
+| `ENCRYPTION_ENABLED` | relay | unset | `"true"` | on, **also when unset** |
+| `ENCRYPTION_ENABLED` | pod | unset | unset | on |
+| `MESH_DELEGATION_REQUIRED` | relay | unset | unset | on |
+| `DEVICE_KEYS_ENABLED` | auth, pod, relay | `"false"`, pod unset | `"false"` | off |
+| `RECIPIENT_KEYS_ENABLED` | auth, relay | `"false"` | auth `"false"`, relay unset | off |
+| `ZONE_GROUPS_ENABLED` | relay | `"false"` | unset | off |
+| `ZONE_ROTATION_ENABLED` | auth, relay | `"false"` | unset | off |
+| `PUSH_ENABLED` | relay | `"false"` | `"true"` | template off, community on |
+| `JEV_TRIAGE` | relay | `"1"` | `"1"` | on |
+| `JEV_RATIONALE_CHECK` | auth | `"1"` | `"1"` | on |
+| `JEV_TRIAGE_LOCAL_ONLY`, `JEV_RATIONALE_CHECK_LOCAL_ONLY` | relay, auth | unset | unset | off |
+| `JEV_LOCAL`, `AGENTBOX_SYSTEM_ONE_PROXY`, `AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL` | auth, relay | unset | unset | off |
+| `SEARCH_DEBUG_OPS` | search | unset | unset | off |
+| `ZONE_MEDIA_VIDEO_EPUB` | pod | `"on"` | `"on"` | on |
+| `MEDIA_PUBLIC_REQUIRE_FOR` | pod | unset | unset | off |
+| `PAY_ENABLED` | pod | `"false"` | `"true"` | template off, community on |
+
+### List what each worker really has
+
+Read-only, for someone signed in to the account (`wrangler login`; needs `jq`). Set the four names to the deployed workers'.
+It asks which version is live and prints that version's on/off variables. It prints no secret and no other variable, and it
+changes nothing.
+
+```bash
+switches='^(ENCRYPTION_ENABLED|MESH_DELEGATION_REQUIRED|DEVICE_KEYS_ENABLED|RECIPIENT_KEYS_ENABLED|ZONE_GROUPS_ENABLED|ZONE_ROTATION_ENABLED|PUSH_ENABLED|JEV_TRIAGE|JEV_TRIAGE_LOCAL_ONLY|JEV_RATIONALE_CHECK|JEV_RATIONALE_CHECK_LOCAL_ONLY|JEV_LOCAL|AGENTBOX_SYSTEM_ONE_PROXY|AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL|SEARCH_DEBUG_OPS|ZONE_MEDIA_VIDEO_EPUB|MEDIA_PUBLIC_REQUIRE_FOR|PAY_ENABLED)$'
+
+for worker in nostr-bbs-auth-api nostr-bbs-pod-api nostr-bbs-relay nostr-bbs-search-api; do
+  echo "== $worker"
+  wrangler deployments status --name "$worker" --json | jq -r '.versions[].version_id' |
+    while read -r version; do
+      wrangler versions view "$version" --name "$worker" --json </dev/null |
+        jq -r --arg s "$switches" '"version \(.id)", (.resources.bindings[]
+          | select(.name | test($s)) | "  \(.name) = \(if .type == "plain_text" then .text elif .type == "json" then .json else "(\(.type))" end | tojson)")'
+    done
+done
+```
+
+A variable that is not printed is unset. A value printed without quotes was written without them; it reads as if it had them. Two versions mean a gradual deployment: check both. If a worker prints an error
+or no `version` line, nothing was read, so do not take it as "all unset". Compare the values with the table: a deploy
+replaces them with those in the configuration file it uses.
+
+Values neither configuration uses, but another deployment might:
+
+| Value | Reads |
+|---|---|
+| `"1"`, `"yes"`, `"on"`, `"enabled"`, `"TRUE"` | on, except `DEVICE_KEYS_ENABLED`, which is off and logs |
+| `"True"`, `"on"` or `"enabled"` in `MESH_DELEGATION_REQUIRED` | required |
+| a misspelling, or empty (`""`), in `ENCRYPTION_ENABLED` or `MESH_DELEGATION_REQUIRED` | on, and logs: write `"false"` to turn one off |
+| a misspelling in a `_LOCAL_ONLY` variable or `AGENTBOX_SYSTEM_ONE_PROXY` | on, and logs |
+| `"true"` in `SEARCH_DEBUG_OPS` | on: answers carry a count of storage reads in `X-Search-R2-Ops` |
+| `true`, `false` or a number without quotes | the same as in quotes |
+| anything else that is not text (a list or a table) | unclear: the safer reading, and logs |
+
+The clients take only exactly `"true"` for the switches they share with the workers, so write `"true"` and `"false"`
+everywhere. After each deploy, look for `unclear_setting` in that worker's log. It is written once per isolate, when the
+variable is first read.
+
 ## Order
 
 1. **Branch merged and CI green.** `feat/upgrade-phase-0-1` merged to `main`;

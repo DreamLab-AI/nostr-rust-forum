@@ -24,6 +24,10 @@ Shared adapter: `crates/nostr-bbs-jev` (pure request/response core, injectable t
    `[vars]`; it is held in a redacting config type and never logged.
 4. Otherwise Jev is unavailable and the Worker falls back.
 
+Where this page writes `=1`, any on-spelling does (`true`, `1`, `yes`, `on`, `enabled`). A value that is neither on nor off
+logs `unclear_setting` and takes the reading that sends less: the consumer flags, `JEV_LOCAL` and
+`AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL` off, the `_LOCAL_ONLY` variables and `AGENTBOX_SYSTEM_ONE_PROXY` on.
+
 `JEV_DEADLINE_MS` may shorten the 4000 ms default (clamped to 100..4000). A consumer is
 local-only only when its own `JEV_<CONSUMER>_LOCAL_ONLY=1` is set (`JEV_TRIAGE_LOCAL_ONLY`, `JEV_RATIONALE_CHECK_LOCAL_ONLY`; default off). A local-only consumer
 refuses steps 2 and 3 unless the backend is declared local (`JEV_LOCAL=1` with an explicit

@@ -23,6 +23,7 @@
 //! rubric's optional request-digest binding is not recorded here: this route
 //! reads a case row, not the unsigned event content/tags the digest is over.
 
+use nostr_bbs_core::switches::{JEV_RATIONALE_CHECK, JEV_RATIONALE_CHECK_LOCAL_ONLY};
 use nostr_bbs_jev::{ask, Answer, Fallback, JevConfig, JevTransport, Question};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -32,10 +33,6 @@ use worker::{console_log, Env, Response, Result};
 use crate::admin::{canonical_url, require_authed};
 use crate::http::{error_json, json_response};
 
-/// Flag variable (default off).
-pub const FLAG: &str = "JEV_RATIONALE_CHECK";
-/// Per-consumer privacy switch: when `1`/`true` the check refuses cloud endpoints.
-pub const LOCAL_ONLY_FLAG: &str = "JEV_RATIONALE_CHECK_LOCAL_ONLY";
 /// Shared rubric id/version (ES-05).
 pub const QUESTION_SET_VERSION: &str = "governance-evidence-quality/1";
 /// Vendored copy of the shared rubric.
@@ -51,9 +48,7 @@ pub const MIN_SCORE_CONFIDENCE: f64 = 0.5;
 
 /// Whether the flag is on (resolver is not consulted otherwise).
 pub fn flag_on(env: &Env) -> bool {
-    env.var(FLAG)
-        .map(|v| matches!(v.to_string().trim(), "1" | "true"))
-        .unwrap_or(false)
+    crate::switch_on(env, &JEV_RATIONALE_CHECK)
 }
 
 /// What the check looks at.
@@ -311,8 +306,8 @@ pub async fn handle_check(
     let lookup = nostr_bbs_jev::fetch::env_lookup(env);
     // Locality is the operator's choice (JEV_RATIONALE_CHECK_LOCAL_ONLY=1);
     // default off, so the proxy or TypeSafe may be used.
-    let local_only = nostr_bbs_jev::local_only(&lookup, LOCAL_ONLY_FLAG);
-    let out = match nostr_bbs_jev::resolve(&lookup, FLAG, local_only) {
+    let local_only = JEV_RATIONALE_CHECK_LOCAL_ONLY.is_on(&lookup);
+    let out = match nostr_bbs_jev::resolve(&lookup, &JEV_RATIONALE_CHECK, local_only) {
         Ok(cfg) => {
             let r = check(
                 &nostr_bbs_jev::fetch::WorkersFetch,
@@ -480,7 +475,7 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            nostr_bbs_jev::resolve(&env, FLAG, true),
+            nostr_bbs_jev::resolve(&env, &JEV_RATIONALE_CHECK, true),
             Err(Fallback::NoEndpoint)
         );
     }
@@ -492,17 +487,33 @@ mod tests {
             "TYPESAFE_API_KEY" => Some("k".to_string()),
             _ => None,
         };
-        let local = nostr_bbs_jev::local_only(&env, LOCAL_ONLY_FLAG);
+        let local = JEV_RATIONALE_CHECK_LOCAL_ONLY.is_on(&env);
         assert!(!local);
-        assert!(nostr_bbs_jev::resolve(&env, FLAG, local).is_ok());
+        assert!(nostr_bbs_jev::resolve(&env, &JEV_RATIONALE_CHECK, local).is_ok());
         let env = |k: &str| match k {
             "JEV_RATIONALE_CHECK" | "JEV_RATIONALE_CHECK_LOCAL_ONLY" => Some("1".to_string()),
             "TYPESAFE_API_KEY" => Some("k".to_string()),
             _ => None,
         };
-        let local = nostr_bbs_jev::local_only(&env, LOCAL_ONLY_FLAG);
+        let local = JEV_RATIONALE_CHECK_LOCAL_ONLY.is_on(&env);
         assert_eq!(
-            nostr_bbs_jev::resolve(&env, FLAG, local),
+            nostr_bbs_jev::resolve(&env, &JEV_RATIONALE_CHECK, local),
+            Err(Fallback::NoEndpoint)
+        );
+    }
+
+    /// A misspelt privacy switch must not send the rationale to the vendor.
+    #[test]
+    fn an_unclear_local_only_keeps_the_check_local() {
+        let env = |k: &str| match k {
+            "JEV_RATIONALE_CHECK" => Some("1".to_string()),
+            "JEV_RATIONALE_CHECK_LOCAL_ONLY" => Some("ture".to_string()),
+            "TYPESAFE_API_KEY" => Some("k".to_string()),
+            _ => None,
+        };
+        let local = JEV_RATIONALE_CHECK_LOCAL_ONLY.is_on(&env);
+        assert_eq!(
+            nostr_bbs_jev::resolve(&env, &JEV_RATIONALE_CHECK, local),
             Err(Fallback::NoEndpoint)
         );
     }

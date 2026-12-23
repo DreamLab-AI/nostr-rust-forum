@@ -143,3 +143,10 @@ Not verified: nothing has run against a live D1 database or in a real browser, a
 been on in any deployment. The lazy table repair assumes D1 reports a missing table as "no such table", which
 was not observed. Timing figures in Context come from a native harness over `nostr-bbs-core` (Intel Xeon Gold
 6154, release build) that is not committed.
+
+## Amendment 2026-12-22 — Which values switch it on
+
+Decision 12 says exactly `"true"`. In the relay and auth workers `ZONE_ROTATION_ENABLED` is read by the parser that the
+workers' on/off variables share (`nostr_bbs_core::switches`), so `1`, `yes`, `on` and `enabled` switch it on too, in any
+case. The clients take only exactly `"true"`. It is off when it is not set, and a value that is neither on nor off
+counts as off and logs `unclear_setting`.

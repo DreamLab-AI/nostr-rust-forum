@@ -28,6 +28,10 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 - New `is_kanban_case_d`: whether a case id is a kanban request's, in the namespace or in the retro client's earlier form.
 - New `approval_response_tags`: the tags of a decision on a kanban request, for a client that signs its own.
 - New `governance::{CONTRACT_VERSION, CONTRACT_REVISION}`: the governance contract this crate implements.
+- New module `switches`: the workers' on/off variables, read by one strict parser. `Switch::is_on` reads one; each switch
+  says what it means when it is unset or unclear.
+- `zone_rotation_sql::zone_rotation_enabled_var` is deprecated. It is on only for exactly `true`; use
+  `switches::ZONE_ROTATION_ENABLED`, which also takes the other on-spellings.
 
 ### Added
 

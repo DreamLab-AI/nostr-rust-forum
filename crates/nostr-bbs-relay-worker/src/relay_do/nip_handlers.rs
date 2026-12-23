@@ -10,11 +10,10 @@
 //! - F11 (PRD-010): Federated kind allowlist filtering for mesh peers.
 
 use nostr_bbs_core::event::NostrEvent;
-use nostr_bbs_core::feature_gate::{
-    device_keys_enabled as core_device_keys_enabled, DEVICE_KEYS_ENABLED_VAR,
-};
+use nostr_bbs_core::feature_gate::DEVICE_KEYS_ENABLED_VAR;
 use nostr_bbs_core::governance::{self, RiskTier, TaskProperties};
 use nostr_bbs_core::ontology_governance;
+use nostr_bbs_core::switches;
 use nostr_bbs_core::{KIND_BAN, KIND_MUTE, KIND_REPORT_NIP56, KIND_UNBAN, KIND_UNMUTE};
 use wasm_bindgen::JsValue;
 use worker::*;
@@ -1037,7 +1036,7 @@ pub(crate) fn plan_supersession(
 /// the relay's half of the ADR-2004 dual-worker gate is unit-testable natively.
 /// Delegates to the shared rule — this crate defines no parse of its own.
 pub fn device_keys_enabled_var(raw: Option<&str>) -> bool {
-    core_device_keys_enabled(raw)
+    switches::DEVICE_KEYS_ENABLED.is_on(&|_| raw.map(str::to_string))
 }
 
 pub fn effective_principal(pubkey: &str, device_owner: Option<&str>, enabled: bool) -> String {
@@ -3714,16 +3713,10 @@ impl NostrRelayDO {
         crate::recipient_keys::admit_recipient(self, flags, recipient.as_deref(), is_ingress).await
     }
 
-    /// Phase 2: whether registered recipient keys are honoured. Only the exact
-    /// string `"true"` in `RECIPIENT_KEYS_ENABLED` enables; absent ⇒ off.
+    /// Phase 2: whether registered recipient keys are honoured
+    /// (`RECIPIENT_KEYS_ENABLED`; absent ⇒ off).
     pub(crate) fn recipient_keys_enabled(&self) -> bool {
-        crate::recipient_keys::recipient_keys_enabled_var(
-            self.env
-                .var(crate::recipient_keys::RECIPIENT_KEYS_ENABLED_VAR)
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-        )
+        crate::switch_on(&self.env, &switches::RECIPIENT_KEYS_ENABLED)
     }
 
     /// `recipient_keys` registration for `key` through the 60s memo. Both
@@ -3787,16 +3780,10 @@ impl NostrRelayDO {
         Some(crate::recipient_keys::read_set(pk, &extra))
     }
 
-    /// ADR-2028: whether zone groups are on. Only the exact string `"true"` in
-    /// `ZONE_GROUPS_ENABLED` enables; absent means off.
+    /// ADR-2028: whether zone groups are on (`ZONE_GROUPS_ENABLED`; absent
+    /// means off).
     pub(crate) fn zone_groups_enabled(&self) -> bool {
-        crate::zone_groups::zone_groups_enabled_var(
-            self.env
-                .var(crate::zone_groups::ZONE_GROUPS_ENABLED_VAR)
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-        )
+        crate::switch_on(&self.env, &switches::ZONE_GROUPS_ENABLED)
     }
 
     /// Zone of an unrevoked epoch key through the 60s memo (positive only, so a
@@ -5228,11 +5215,7 @@ impl NostrRelayDO {
     /// "kept in lockstep" obligation the ADR records as the cost of duplication.
     pub(crate) fn device_keys_enabled(&self) -> bool {
         device_keys_enabled_var(
-            self.env
-                .var(DEVICE_KEYS_ENABLED_VAR)
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
+            switches::worker_var(self.env.as_ref(), DEVICE_KEYS_ENABLED_VAR).as_deref(),
         )
     }
 

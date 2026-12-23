@@ -39,9 +39,7 @@ use wasm_bindgen::JsValue;
 use worker::{console_warn, D1Database, D1PreparedStatement, D1Result, Env};
 
 use nostr_bbs_core::d1_helpers::{js_f64, js_str};
-use nostr_bbs_core::zone_rotation_sql::{
-    zone_rotation_enabled_var, DEMOTION_QUEUE_CREATE_SQL, ZONE_ROTATION_ENABLED_VAR,
-};
+use nostr_bbs_core::zone_rotation_sql::DEMOTION_QUEUE_CREATE_SQL;
 
 use crate::auth;
 use crate::zone_config::{RotateOnRemoval, Zone, ZoneConfig};
@@ -703,14 +701,9 @@ pub(crate) fn record_stmts(zone: &str, admin: &str, new: &[ExistingEpoch], now: 
 // Pure rules
 // ---------------------------------------------------------------------------
 
-/// Whether the feature is on (`ZONE_ROTATION_ENABLED` exactly `"true"`).
+/// Whether the feature is on (`ZONE_ROTATION_ENABLED`).
 pub(crate) fn enabled(env: &Env) -> bool {
-    zone_rotation_enabled_var(
-        env.var(ZONE_ROTATION_ENABLED_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    )
+    crate::switch_on(env, &nostr_bbs_core::switches::ZONE_ROTATION_ENABLED)
 }
 
 /// What a pubkey can read through the whitelist: cohorts and the admin flag.

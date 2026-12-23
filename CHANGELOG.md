@@ -137,6 +137,27 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **Every worker reads its on/off variables with one strict parser**, `nostr-bbs-core` (new `switches` module),
+  `nostr-bbs-relay-worker`, `nostr-bbs-auth-worker`, `nostr-bbs-search-worker`, `nostr-bbs-pod-worker`, `nostr-bbs-jev`. On is
+  `true`, `1`, `yes`, `on` or `enabled`; off is `false`, `0`, `no`, `off`, `disabled` or empty, in any case. Any other value
+  logs `unclear_setting` once per isolate and takes the reading that stores, publishes or admits less. An empty
+  `ENCRYPTION_ENABLED` or `MESH_DELEGATION_REQUIRED` is unclear, not off: both stay on.
+  - A value written without quotes (`NAME = false`) reads as if it were in quotes if it is `true`, `false` or a number.
+    Anything else that is not text is unclear and logged.
+  - **Check before deploying: from this release on, `ENCRYPTION_ENABLED` is on in the relay when it is unset or unclear.** A
+    zone flagged `encrypted` needs the variable set to `"true"` in the relay and the clients, or it stops taking posts.
+    `"false"` on the relay turns the rule off there.
+  - `MESH_DELEGATION_REQUIRED` is lifted only by a clear off-value.
+  - The clients take only exactly `"true"`, and so does `DEVICE_KEYS_ENABLED` everywhere (ADR-2004).
+  - An unclear `JEV_TRIAGE_LOCAL_ONLY` or `JEV_RATIONALE_CHECK_LOCAL_ONLY` keeps the check local.
+  - The deploy runbook lists every switch and how it reads.
+- **CI runs the pod worker's handler in a local workerd:** the new job `pod worker handler` runs
+  `crates/nostr-bbs-pod-worker/tests/zone_files_e2e.mjs`, which also covers the 400, 412 and 413 answers. Required.
+- **CI sends attachments from the composer in a real browser:** the new job `composer in a browser` runs
+  `crates/nostr-bbs-forum-client/tests/composer_browser.mjs`. Not required for merging yet.
+- **"Continue where you left off" names an attachment instead of showing the start of its link**, `nostr-bbs-forum-client`.
+- **The random part of an uploaded file's name comes from the browser's secure source**, `nostr-bbs-client-core`. It
+  only keeps names apart; the pod checks who may read a zone file.
 - **The pod worker blocks scripts in every file it serves, and shows only a short list of types in the browser**,
   `nostr-bbs-pod-worker`. No migration, and no stored file is changed.
   - Every answer, errors included, carries `Content-Security-Policy: default-src 'none'; media-src 'self'; sandbox` and

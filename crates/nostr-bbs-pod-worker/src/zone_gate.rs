@@ -8,7 +8,6 @@
 use worker::Method;
 
 use crate::media_types::{judge_zone_put, Upload, ZonePut};
-use crate::settings::Setting;
 use crate::sql::Sql;
 use crate::zone_files::Attachment;
 use crate::zone_media::{
@@ -106,7 +105,7 @@ pub async fn judge(
             Ok(r) => r,
             Err(_) => return unavailable(),
         };
-        if Setting::DeviceKeys.is_on(vars) {
+        if nostr_bbs_core::switches::DEVICE_KEYS_ENABLED.is_on(vars) {
             if let Some(owner) = device_owner_of(db, pk).await {
                 device_owner_row = match whitelist_row(db, &owner).await {
                     Ok(r) => Some(r),
@@ -427,6 +426,109 @@ mod tests {
                 ),
                 want
             );
+        }
+    }
+
+    #[test]
+    fn the_relays_rows_decide() {
+        const OTHER: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let put_as_member = (Method::Put, MEMBER);
+        let (ago, ahead) = (NOW - 1, NOW + 1);
+        let member = |set: &str| format!("UPDATE whitelist SET {set}");
+        let devices = [("DEVICE_KEYS_ENABLED", "true")];
+        let listed = [("ADMIN_PUBKEYS", OTHER)];
+        let owner_listed = [("ADMIN_PUBKEYS", MEMBER)];
+        type Row<'a> = (
+            String,
+            &'a [(&'a str, &'a str)],
+            (Method, &'a str),
+            &'a str,
+            u16,
+        );
+        // What the database holds, the variables, who asks, the zone, the answer (200: let through).
+        let rows: [Row<'_>; 16] = [
+            (String::new(), &[], put_as_member.clone(), "plain", 200),
+            (
+                member(&format!("suspended_until = {ahead}")),
+                &[],
+                put_as_member.clone(),
+                "plain",
+                403,
+            ),
+            (
+                member(&format!("suspended_until = {ago}")),
+                &[],
+                put_as_member.clone(),
+                "plain",
+                200,
+            ),
+            (
+                member(&format!("expires_at = {ago}")),
+                &[],
+                put_as_member.clone(),
+                "plain",
+                403,
+            ),
+            (
+                member(&format!("expires_at = {ahead}")),
+                &[],
+                put_as_member.clone(),
+                "plain",
+                200,
+            ),
+            (
+                member("cohorts = '[]'"),
+                &[],
+                put_as_member.clone(),
+                "plain",
+                403,
+            ),
+            (
+                member("cohorts = '[]', is_admin = 1"),
+                &[],
+                put_as_member.clone(),
+                "plain",
+                200,
+            ),
+            (String::new(), &devices, (Method::Get, DEVICE), "plain", 200),
+            (
+                "UPDATE device_keys SET revoked = 1".into(),
+                &devices,
+                (Method::Get, DEVICE),
+                "plain",
+                403,
+            ),
+            (
+                member(&format!("suspended_until = {ahead}")),
+                &devices,
+                (Method::Get, DEVICE),
+                "plain",
+                403,
+            ),
+            (String::new(), &[], (Method::Get, OTHER), "plain", 403),
+            (String::new(), &listed, (Method::Get, OTHER), "plain", 200),
+            // A file is written whole.
+            (String::new(), &[], (Method::Post, MEMBER), "plain", 405),
+            (String::new(), &[], (Method::Post, OTHER), "plain", 403),
+            // Nobody is a member of a zone that does not exist, and an admin cannot make one.
+            (String::new(), &[], put_as_member, "nowhere", 403),
+            (
+                String::new(),
+                &owner_listed,
+                (Method::Put, MEMBER),
+                "nowhere",
+                400,
+            ),
+        ];
+        for (change, vars, who, zone, want) in rows {
+            let db = db();
+            if !change.is_empty() {
+                db.script(&change);
+            }
+            let path = BOOK.replace("plain", zone);
+            let context = format!("{change} {vars:?} {who:?} {zone}");
+            let got = ask(&db, vars, who, &path, BOOK_TYPE, &epub());
+            assert_eq!(got.map_or_else(|no| no.status, |_| 200), want, "{context}");
         }
     }
 

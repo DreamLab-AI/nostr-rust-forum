@@ -140,9 +140,10 @@ impl Preview {
 /// Encryption is dormant unless the operator enables it: a zone is treated as
 /// encrypted only when `encryption.enabled && zone.encrypted`. Projected as the
 /// plain string env var `ENCRYPTION_ENABLED` (`"true"` / `"false"`) into the relay
-/// and pod workers' `[vars]` and the forum client's `window.__ENV__`; anything
-/// other than the exact string `"true"` means off (the pod worker takes an unset
-/// variable as on, so it never stores a clear file by omission, ADR-2052). Turning the gate off stops
+/// and pod workers' `[vars]` and the forum client's `window.__ENV__`. The client
+/// takes only exactly `"true"` as on; the workers take an unset or unclear
+/// variable as on too, so neither stores a readable post or file by omission
+/// (ADR-2016, ADR-2052). Turning the gate off stops
 /// new messages being encrypted but never makes history unreadable: clients
 /// still decrypt `zk`-tagged messages with any key they hold.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

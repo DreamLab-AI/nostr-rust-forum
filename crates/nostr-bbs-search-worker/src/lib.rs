@@ -930,14 +930,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let result = route(&req, &env, path).await;
     match result {
         Ok(mut resp) => {
-            // Measurement aid, off unless SEARCH_DEBUG_OPS=1: R2 calls made
+            // Measurement aid, off unless SEARCH_DEBUG_OPS is on: R2 calls made
             // through the v2 index during this request. The counter is per
             // isolate, so concurrent requests on one isolate blur it.
             let ops = index_v2::take_r2_ops();
-            if env
-                .var("SEARCH_DEBUG_OPS")
-                .map(|v| v.to_string() == "1")
-                .unwrap_or(false)
+            if nostr_bbs_core::switches::SEARCH_DEBUG_OPS
+                .is_on(&|name| nostr_bbs_core::switches::worker_var(env.as_ref(), name))
             {
                 let _ = resp.headers_mut().set("X-Search-R2-Ops", &ops.to_string());
             }

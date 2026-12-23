@@ -1072,6 +1072,30 @@ mod tests {
     }
 
     #[test]
+    fn a_results_title_never_shows_an_attachments_key() {
+        for content in crate::utils::sealed_attachment::test_links("a.epub") {
+            let hits = [
+                super::Hit::Message {
+                    event_id: String::new(),
+                    content: content.clone(),
+                    author: String::new(),
+                    channel_id: String::new(),
+                },
+                super::Hit::SemanticMessage {
+                    event_id: String::new(),
+                    id: String::new(),
+                    content,
+                    label: String::new(),
+                    score: 1.0,
+                },
+            ];
+            for hit in hits {
+                assert_eq!(hit.title(), "[a.epub]");
+            }
+        }
+    }
+
+    #[test]
     fn ellipsise_does_not_panic_on_a_multibyte_boundary() {
         // The regression: `&content[..77]` after `content.len() > 80`. `len()`
         // is bytes, so a codepoint straddling byte 77 panicked — and a panic in

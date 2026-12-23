@@ -13,13 +13,10 @@
 //! of the post it replies to in the same channel. Never DMs, gift wraps,
 //! encrypted-zone ciphertext, or anything in a non-public zone.
 
+use nostr_bbs_core::switches::{JEV_TRIAGE, JEV_TRIAGE_LOCAL_ONLY};
 use nostr_bbs_jev::{ask, Answer, Fallback, JevConfig, JevTransport, Question};
 use serde_json::json;
 
-/// Flag variable (default off).
-pub const FLAG: &str = "JEV_TRIAGE";
-/// Per-consumer privacy switch: when `1`/`true` triage refuses cloud endpoints.
-pub const LOCAL_ONLY_FLAG: &str = "JEV_TRIAGE_LOCAL_ONLY";
 /// Version of the question set; stored with every row and logged.
 pub const QUESTION_SET_VERSION: &str = "forum-moderation-triage/1";
 /// Posts examined per cron tick (each is one <=4 s call, sequential).
@@ -251,9 +248,7 @@ fn reply_target(tags: &[Vec<String>]) -> Option<&str> {
 /// Whether the triage flag is on. When off the sweep is a no-op, the list
 /// route is not matched, and the table is never created.
 pub fn flag_on(env: &Env) -> bool {
-    env.var(FLAG)
-        .map(|v| matches!(v.to_string().trim(), "1" | "true"))
-        .unwrap_or(false)
+    crate::switch_on(env, &JEV_TRIAGE)
 }
 
 /// The candidate query for `n_zones` eligible zones: `?1` the window start,
@@ -299,18 +294,15 @@ pub async fn run_sweep(env: &Env) {
     let lookup = nostr_bbs_jev::fetch::env_lookup(env);
     // Resolver is only consulted for the flag here; FlagOff is silent and
     // touches nothing.
-    let cfg = match nostr_bbs_jev::resolve(
-        &lookup,
-        FLAG,
-        nostr_bbs_jev::local_only(&lookup, LOCAL_ONLY_FLAG),
-    ) {
-        Ok(c) => c,
-        Err(Fallback::FlagOff) => return,
-        Err(why) => {
-            console_log!("jev triage fallback: {}", why.tag());
-            return;
-        }
-    };
+    let cfg =
+        match nostr_bbs_jev::resolve(&lookup, &JEV_TRIAGE, JEV_TRIAGE_LOCAL_ONLY.is_on(&lookup)) {
+            Ok(c) => c,
+            Err(Fallback::FlagOff) => return,
+            Err(why) => {
+                console_log!("jev triage fallback: {}", why.tag());
+                return;
+            }
+        };
     let threshold = lookup("JEV_TRIAGE_QUEUE_THRESHOLD")
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(DEFAULT_QUEUE_THRESHOLD);

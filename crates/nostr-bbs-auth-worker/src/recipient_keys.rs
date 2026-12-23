@@ -14,7 +14,7 @@
 //! | POST   | /api/recipient-keys/epoch     | admin               | Register an epoch key for a zone |
 //!
 //! Everything is NIP-98 authenticated and sits behind `RECIPIENT_KEYS_ENABLED`
-//! (exact string `"true"`, default off). When off, every route returns
+//! (default off). When off, every route returns
 //! `404 {error:"recipient keys disabled"}` and never touches the database.
 //!
 //! ## Data location
@@ -47,9 +47,6 @@ use worker::{Env, Response, Result};
 use crate::admin::{canonical_url, is_admin, now_secs, require_authed};
 use crate::http::{error_json, json_response};
 
-/// Worker var that gates the feature. Enabled only by the exact string `"true"`.
-pub const RECIPIENT_KEYS_ENABLED_VAR: &str = "RECIPIENT_KEYS_ENABLED";
-
 /// Event kind of the member-signed authorization of an inbox key (the proof
 /// that is stored and later re-verified by grant issuers).
 const RECIPIENT_KEY_PROOF_KIND: u64 = 27237;
@@ -68,18 +65,8 @@ const ROLE_INBOX: &str = "inbox";
 /// Role of an admin-maintained epoch key.
 const ROLE_EPOCH: &str = "epoch";
 
-/// Is the feature enabled for this raw var value? Exact `"true"` only.
-fn enabled_raw(raw: Option<&str>) -> bool {
-    raw == Some("true")
-}
-
 fn enabled(env: &Env) -> bool {
-    enabled_raw(
-        env.var(RECIPIENT_KEYS_ENABLED_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref(),
-    )
+    crate::switch_on(env, &nostr_bbs_core::switches::RECIPIENT_KEYS_ENABLED)
 }
 
 /// 64 ASCII hex characters (BIP-340 x-only public key).
@@ -1045,22 +1032,6 @@ mod tests {
             block_on(do_epoch(&s, &pk(ADMIN), true, &bad, NOW)).status,
             400
         );
-    }
-
-    #[test]
-    fn flag_is_off_unless_exactly_true() {
-        // Every handler's first statement is `if !enabled(env) { return 404 }`.
-        assert!(enabled_raw(Some("true")));
-        for off in [
-            None,
-            Some(""),
-            Some("false"),
-            Some("TRUE"),
-            Some("1"),
-            Some(" true "),
-        ] {
-            assert!(!enabled_raw(off), "{off:?} must be off");
-        }
     }
 
     #[test]

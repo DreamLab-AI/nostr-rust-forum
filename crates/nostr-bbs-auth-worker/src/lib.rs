@@ -41,6 +41,11 @@ use worker::*;
 // `EXPECTED_ORIGIN` is unset).
 use crate::http::cors_headers;
 
+/// Whether an on/off variable of this deployment is on.
+pub(crate) fn switch_on(env: &Env, switch: &nostr_bbs_core::switches::Switch) -> bool {
+    switch.is_on(&|name| nostr_bbs_core::switches::worker_var(env.as_ref(), name))
+}
+
 /// Create a JSON error response that NEVER masks failures with an empty 200.
 ///
 /// If the primary `Response::ok` builder fails (it never has in practice),
