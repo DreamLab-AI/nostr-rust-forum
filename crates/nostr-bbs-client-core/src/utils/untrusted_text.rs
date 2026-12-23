@@ -102,6 +102,27 @@ pub fn card_view(card: CaseCard, again: impl Fn() + 'static) -> impl IntoView {
     }
 }
 
+/// Says that the cards on the page are no longer kept up to date, with a button
+/// that asks for them again. Nothing while they are.
+pub fn updates_notice(cases: KanbanCases) -> impl IntoView {
+    move || {
+        cases.updates_stopped().then(|| {
+            view! {
+                <p role="alert" style="margin:0.5rem 0">
+                    "Cards have stopped updating: the relay no longer sends their changes. "
+                    <button
+                        type="button"
+                        style="text-decoration:underline"
+                        on:click=move |_| cases.try_again()
+                    >
+                        "Load them again"
+                    </button>
+                </p>
+            }
+        })
+    }
+}
+
 /// The body of a kanban request in a list, both clients: its card, as it stands,
 /// then the requester's own words, marked as such.
 pub fn case_body(cases: KanbanCases, asked: &ActionEntry) -> impl IntoView {

@@ -31,7 +31,7 @@ use nostr_bbs_client_core::utils::governance_view::{
     rationale_remaining, rationale_required, rationale_satisfied, safe_context_url,
     DecisionControls, REJECT_ONLY_NOTE,
 };
-use nostr_bbs_client_core::utils::untrusted_text::case_body;
+use nostr_bbs_client_core::utils::untrusted_text::{case_body, updates_notice};
 use nostr_bbs_core::event::UnsignedEvent;
 use nostr_bbs_core::governance::{
     broker::DecisionOutcome, canonical_json_string, RiskTier, KIND_ACTION_RESPONSE,
@@ -164,6 +164,8 @@ pub fn AgentsView() -> impl IntoView {
                     on:click=move |_| active_tab.set("panels")
                 >"Registered Panels"</button>
             </div>
+
+            {updates_notice(kanban)}
 
             {move || {
                 let st = registry.state.get();
@@ -591,6 +593,7 @@ mod tests {
             r"disabled=move || submitting.get() || !may_approve.get()",
             r"{request_view(&act, badges, signer, kanban_view).into_any()}",
             r"kanban.want(&relay, &listed);",
+            r"{updates_notice(kanban)}",
         ] {
             assert!(page.contains(lines), "{lines}");
         }

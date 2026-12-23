@@ -132,6 +132,14 @@ The check that a kanban request's `d` starts with `kanban-approval:` comes befor
 `d`. The board's zone is looked at after them. The relay does not judge whether the board, card or column exists, or the card's text: those can change
 after the request is made, and the approver is shown them.
 
+Limits of the governance pages:
+
+- They load the newest 200 governance events, so an older open request is not listed.
+- While a batch of cards is being answered, an older version of a card can show briefly. Approving it approves the text
+  the request names, and the relay holds the move to that text.
+- If the relay refuses to send changes, or stops, the page says that cards have stopped updating, with a button that
+  loads them all again.
+
 ## Deleting
 
 A member deletes their own versions. An administrator, and a member an administrator has raised to trust level 3, may

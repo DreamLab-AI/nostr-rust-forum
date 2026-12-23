@@ -16,6 +16,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     empty id fails config validation, and the relay leaves it out. `scripts/sql/kanban-empty-zones.sql` counts what was
     stored before; nothing is deleted.
   - Whoever approves a card move is also shown the board's title, in a box of its own.
+  - When the relay refuses or ends the subscription for changes, the governance pages say that cards have stopped
+    updating, with a button that loads them again.
+  - Behaviour change, in force since the approver was first shown the card (KF-80, below): a kanban request has no Amend
+    or Delegate button. It is approved as shown, or rejected.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox
