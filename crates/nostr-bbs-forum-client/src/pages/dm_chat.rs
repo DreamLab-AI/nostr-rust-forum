@@ -277,8 +277,8 @@ pub fn DmChatPage() -> impl IntoView {
                                 <span class="text-xs text-green-400/50 flex items-center gap-1">
                                     {lock_icon_tiny()}
                                     <InfoTerm
-                                        term="End-to-end encrypted"
-                                        explainer="Messages are scrambled on your device and only unscrambled on theirs — the server (and anyone watching it) only ever sees gibberish."
+                                        term="Text end-to-end encrypted"
+                                        explainer="This covers the text of your messages: it is scrambled on your device and only unscrambled on theirs, so the server only sees gibberish. Pictures are not encrypted."
                                         slug="encryption"
                                     />
                                 </span>
@@ -331,10 +331,10 @@ pub fn DmChatPage() -> impl IntoView {
                                         <p class="text-center text-gray-400">{move || if held.get() > 0 { "Nothing opened yet." } else { "No messages yet. Send the first one!" }}</p>
                                         <p class="text-xs text-green-400/40 mt-2 flex items-center gap-1">
                                             {lock_icon_tiny()}
-                                            "Messages are encrypted ("
+                                            "The text of messages is encrypted ("
                                             <InfoTerm
                                                 term="NIP-44"
-                                                explainer="The encryption standard that scrambles your messages so only you and the recipient can read them — not even the server."
+                                                explainer="The encryption standard that scrambles the text of your messages so only you and the recipient can read it, not even the server. Pictures are not encrypted."
                                                 slug="nip44"
                                             />
                                             ")"

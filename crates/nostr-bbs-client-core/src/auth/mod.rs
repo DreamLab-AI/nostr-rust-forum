@@ -143,6 +143,12 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
+    /// Nobody signed in, without a page.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new()
+    }
+
     fn new() -> Self {
         Self {
             state: RwSignal::new(AuthState::default()),
@@ -1230,6 +1236,12 @@ thread_local! {
 /// Whether this document has signed an account out (see [`SIGNED_OUT`]).
 pub(crate) fn signed_out_here() -> bool {
     SIGNED_OUT.with(std::cell::Cell::get)
+}
+
+/// Set what [`signed_out_here`] says; a sign-out itself needs a browser.
+#[cfg(test)]
+pub(crate) fn set_signed_out_here_for_tests(on: bool) {
+    SIGNED_OUT.with(|f| f.set(on));
 }
 
 /// After a back/forward-cache restore: whether the page must reload because

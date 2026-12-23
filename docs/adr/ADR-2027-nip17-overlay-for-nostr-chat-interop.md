@@ -170,3 +170,8 @@ turning the overlay on is still the owner's decision.
   public key if they opted in. The client already withholds a grant when a reply lists keys and none is usable, so
   listing revoked keys in the reply would close it; the cost is that such a member receives no zone keys until they
   register a new inbox key, which no client does by itself today. Which of the two is wanted is the owner's choice.
+
+## Wording of the confirmation (2026-12-23)
+
+The one-time confirmation described in the Phase 3 notes now ends "The text of your message remains encrypted." instead
+of "Message contents remain encrypted." A picture added to a private message is not encrypted. The rest is unchanged.

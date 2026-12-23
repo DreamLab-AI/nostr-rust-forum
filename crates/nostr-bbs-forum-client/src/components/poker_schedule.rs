@@ -94,6 +94,9 @@ pub fn ScheduleGameModal(
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if submitting.get_untracked() {
+            return;
+        }
         error_msg.set(None);
         let t = title.get_untracked().trim().to_string();
         if t.is_empty() {
@@ -167,29 +170,25 @@ pub fn ScheduleGameModal(
                 {
                     Ok(e) => e,
                     Err(e) => {
-                        error_msg.set(Some(format!("Could not create the event: {e}")));
-                        submitting.set(false);
+                        let _ = error_msg.try_set(Some(format!("Could not create the event: {e}")));
+                        let _ = submitting.try_set(false);
                         return;
                     }
                 };
-            let toasts_ok = toasts;
-            let on_ok = std::rc::Rc::new(move |accepted: bool, msg: String| {
-                if accepted {
-                    toasts_ok.show("Game scheduled", ToastVariant::Success);
-                } else if msg.contains("whitelist") || msg.contains("admin") {
-                    toasts_ok.show(
-                        "The relay only takes calendar events from admins and moderators.",
-                        ToastVariant::Error,
-                    );
+            // Nobody is invited to a game the relay has not taken.
+            if let Err(why) = relay.publish_and_wait(&event).await {
+                let msg = if why.contains("whitelist") || why.contains("admin") {
+                    "The relay only takes calendar events from admins and moderators.".to_string()
                 } else {
-                    toasts_ok.show(format!("Event rejected: {msg}"), ToastVariant::Error);
-                }
-            });
-            if let Err(e) = relay.publish_with_ack(&event, Some(on_ok)) {
-                error_msg.set(Some(format!("Could not send the event: {e}")));
-                submitting.set(false);
+                    format!("Event not published: {why}")
+                };
+                // Said where the member is by then.
+                toasts.show(msg.clone(), ToastVariant::Error);
+                let _ = error_msg.try_set(Some(msg));
+                let _ = submitting.try_set(false);
                 return;
             }
+            toasts.show("Game scheduled", ToastVariant::Success);
             // the invitations: one DM each
             let mut sent = 0usize;
             for p in &players {
@@ -209,8 +208,12 @@ pub fn ScheduleGameModal(
                     ToastVariant::Success,
                 );
             }
-            submitting.set(false);
-            on_close.run(());
+            // The page may have gone since, and its callbacks with it: running
+            // one would panic.
+            if !submitting.is_disposed() {
+                submitting.set(false);
+                on_close.run(());
+            }
         });
     };
 

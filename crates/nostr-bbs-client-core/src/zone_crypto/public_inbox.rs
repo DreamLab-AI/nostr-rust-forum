@@ -839,7 +839,7 @@ pub async fn live_fetch(url: &str, author: &str) -> Option<Vec<NostrEvent>> {
 }
 
 fn now_secs() -> u64 {
-    (js_sys::Date::now() / 1000.0) as u64
+    (crate::utils::host::now_ms() / 1000.0) as u64
 }
 
 /// `zone_kv` id of the "a publication is still owed" flag.

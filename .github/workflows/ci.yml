@@ -43,6 +43,7 @@ on:
       - 'scripts/identity-vector-parity.mjs'
       - 'scripts/sql/**'
       - 'scripts/tests/*-local*.sh'
+      - 'scripts/tests/pod-open-by-link.mjs'
       - 'scripts/tests/agent-signer-unit.sh'
       - 'crates/nostr-bbs-agent-signer/agent-signer.service'
       - 'docs/runbooks/agent-signer.md'
@@ -73,6 +74,7 @@ on:
       - 'scripts/identity-vector-parity.mjs'
       - 'scripts/sql/**'
       - 'scripts/tests/*-local*.sh'
+      - 'scripts/tests/pod-open-by-link.mjs'
       - 'scripts/tests/agent-signer-unit.sh'
       - 'crates/nostr-bbs-agent-signer/agent-signer.service'
       - 'docs/runbooks/agent-signer.md'
@@ -283,7 +285,14 @@ jobs:
           version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p}' Cargo.lock)
           cargo install wasm-bindgen-cli --version "$version" --locked
 
+      - name: Build the tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo test --locked --no-run -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held
+
+      # They take seconds; one that waits for ever must not hold the job.
       - name: Test in Chrome
+        timeout-minutes: 5
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -428,16 +437,25 @@ jobs:
       - name: Install 32-bit libc headers (for secp256k1-sys cross-compile)
         run: sudo apt-get update && sudo apt-get install -y libc6-dev-i386
 
-      - name: Install worker-build 0.8.4 and wrangler
+      - name: Install worker-build 0.8.4, wrangler and two versions of Chromium
         run: |
           worker-build --version 2>/dev/null | grep -qF 0.8.4 ||
             cargo install worker-build --version 0.8.4 --locked --force
           npm install --global wrangler@4.176.2
+          npm install --prefix "$RUNNER_TEMP/browser" playwright-core@1.66.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright-core" install --with-deps chromium-headless-shell
+          cd "$RUNNER_TEMP/browser"
+          curl -fsSLO https://storage.googleapis.com/chrome-for-testing-public/148.0.7778.96/linux64/chrome-headless-shell-linux64.zip
+          echo "88817c574c1838a39f88fda0bbd043b4481fd385fb10e92c323e230844d636ce  chrome-headless-shell-linux64.zip" | sha256sum -c
+          unzip -q chrome-headless-shell-linux64.zip
 
       - name: Relay handlers
         run: scripts/tests/relay-handlers-local-relay.sh
 
       - name: Pod, search and auth gates
+        env:
+          PLAYWRIGHT: ${{ runner.temp }}/browser/node_modules/playwright-core
+          CHROME_OLDER: ${{ runner.temp }}/browser/chrome-headless-shell-linux64/chrome-headless-shell
         run: scripts/tests/worker-gates-local.sh
 
   # ---------------------------------------------------------------------------

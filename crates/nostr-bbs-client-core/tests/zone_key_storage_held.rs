@@ -4,6 +4,8 @@
 //! rest of the page. Run it the same way.
 #![cfg(target_arch = "wasm32")]
 
+use std::future::Future;
+
 use nostr_bbs_client_core::stores::indexed_db::{ForumDb, StoredZoneKey};
 use nostr_bbs_client_core::zone_crypto::key_owner::Owner;
 use nostr_bbs_client_core::zone_crypto::log_out::Plan;
@@ -34,6 +36,26 @@ async fn hold_back() {
     wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
 }
 
+/// `work`, or a failure after ten seconds: a wait without an end must fail
+/// this test, not keep it running.
+async fn ends<T>(work: impl Future<Output = T>) -> T {
+    let timer: js_sys::Promise =
+        js_sys::Function::new_no_args("return new Promise((ok) => setTimeout(ok, 10000))")
+            .call0(&JsValue::NULL)
+            .unwrap()
+            .unchecked_into();
+    let mut late = std::pin::pin!(wasm_bindgen_futures::JsFuture::from(timer));
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(done) = work.as_mut().poll(cx) {
+            return std::task::Poll::Ready(done);
+        }
+        assert!(late.as_mut().poll(cx).is_pending(), "no end to the wait");
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 #[wasm_bindgen_test]
 async fn a_database_that_does_not_open_ends_the_wait_and_keeps_the_keys() {
     let a = Owner::parse(&"a".repeat(64)).unwrap();
@@ -54,12 +76,12 @@ async fn a_database_that_does_not_open_ends_the_wait_and_keeps_the_keys() {
         .unwrap();
     assert_eq!(Held::read_within(&a, 5_000).await.unwrap().keys(), 1);
     hold_back().await;
-    assert!(Held::read_within(&a, 300).await.is_none());
+    assert!(ends(Held::read_within(&a, 300)).await.is_none());
     let plan = Plan {
         rows: db.zone_key_rows().await.unwrap(),
         ..Plan::default()
     };
-    assert!(!remove_within(&a, &plan, 300).await);
+    assert!(!ends(remove_within(&a, &plan, 300)).await);
     let rows: Vec<StoredZoneKey> = db.zone_key_rows().await.unwrap();
     assert_eq!(rows.len(), 1);
 }

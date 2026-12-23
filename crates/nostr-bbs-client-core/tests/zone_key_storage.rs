@@ -13,7 +13,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use nostr_bbs_client_core::stores::indexed_db::{ForumDb, StoredZoneKey, ZoneKeyPut};
-use nostr_bbs_client_core::zone_crypto::key_owner::{self, Owner, RefusedKey};
+use nostr_bbs_client_core::zone_crypto::key_owner::{self, LookAgain, Owner, RefusedKey};
 use nostr_bbs_client_core::zone_crypto::log_out::Plan;
 use nostr_bbs_client_core::zone_crypto::sign_out::says_yes_within;
 use nostr_bbs_client_core::zone_crypto::ZoneKey;
@@ -217,8 +217,56 @@ async fn a_tab_left_open_cannot_hide_the_grants_of_removed_keys() {
     db.look_again_at_removed(&a).await.unwrap();
     let mail = Some(vec!["mail".to_string()]);
     assert_eq!(list(&db, "processed_wraps:r").await, mail);
-    // Once: later sign-ins do not open the grant again.
+    // Noted until it is dealt with, and then no longer.
+    let again = db.look_again_at_removed(&a).await.unwrap();
+    assert_eq!(again, ["g1"]);
+    db.looked_at_again(&a, "g1").await.unwrap();
     let note = key_owner::look_again_id(&a);
+    assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
+    assert!(db.look_again_at_removed(&a).await.unwrap().is_empty());
+}
+
+#[wasm_bindgen_test]
+async fn a_grant_the_relay_never_sends_is_not_looked_for_for_ever() {
+    let a = owner('a');
+    let db = device(&[]).await;
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    let noted = |id: &str, ago: u64| LookAgain {
+        id: id.into(),
+        at: now - ago,
+    };
+    let note = key_owner::look_again_id(&a);
+    let (old, new) = (noted("old", LookAgain::MAX_AGE_SECS), noted("new", 60));
+    let both = serde_json::to_string(&[&old, &new]).unwrap();
+    db.put_zone_kv(&note, &both).await.unwrap();
+    assert_eq!(db.look_again_at_removed(&a).await.unwrap(), ["new"]);
+    let left = db.get_zone_kv(&note).await.unwrap().unwrap();
+    assert_eq!(left, serde_json::to_string(&[&new]).unwrap());
+    db.put_zone_kv(&note, &serde_json::to_string(&[&old]).unwrap())
+        .await
+        .unwrap();
+    assert!(db.look_again_at_removed(&a).await.unwrap().is_empty());
+    assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
+}
+
+/// Earlier versions noted the wrap ids alone.
+#[wasm_bindgen_test]
+async fn a_note_without_times_is_read_and_dated() {
+    let a = owner('a');
+    let db = device(&[]).await;
+    let note = key_owner::look_again_id(&a);
+    let marked = r#"["g1","mail"]"#;
+    db.put_zone_kv("processed_wraps:r", marked).await.unwrap();
+    db.put_zone_kv(&note, r#"["g1"]"#).await.unwrap();
+    assert_eq!(db.look_again_at_removed(&a).await.unwrap(), ["g1"]);
+    let mail = Some(vec!["mail".to_string()]);
+    assert_eq!(list(&db, "processed_wraps:r").await, mail);
+    let left = db.get_zone_kv(&note).await.unwrap().unwrap();
+    let left: Vec<LookAgain> = serde_json::from_str(&left).unwrap();
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    assert!(left.len() == 1 && left[0].id == "g1");
+    assert!(now - left[0].at < 60, "it can grow old from now on");
+    db.looked_at_again(&a, "g1").await.unwrap();
     assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
 }
 

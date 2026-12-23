@@ -33,6 +33,7 @@ mod payments;
 mod provision;
 mod quota;
 mod remote_storage;
+mod serving;
 mod settings;
 mod sql;
 mod ticket;
@@ -353,43 +354,6 @@ fn cors_headers(env: &Env) -> Headers {
     // shared builder.
     headers.set("X-Content-Type-Options", "nosniff").ok();
     headers
-}
-
-/// Neutralize active content for resources served as HTML.
-///
-/// Pod resources are *data*, not applications. A party who can store HTML in a
-/// world-readable container (e.g. `public/`, or a poisoned `/profile/card`)
-/// could otherwise execute script on the pod's web origin — a stored-XSS that,
-/// on a shared app/pod origin, can read another user's persisted key material.
-/// `Content-Security-Policy: sandbox` (without `allow-scripts`) runs the
-/// document with scripting disabled; `default-src 'none'` blocks subresource
-/// loads. JSON-LD (`application/ld+json`) WebID data is unaffected — browsers
-/// and RDF consumers parse it rather than execute it.
-fn add_html_safety_headers(headers: &Headers, content_type: &str) {
-    if is_active_document_type(content_type) {
-        headers
-            .set("Content-Security-Policy", "default-src 'none'; sandbox")
-            .ok();
-    }
-}
-
-/// Whether a stored `Content-Type` is one a browser executes script from
-/// when the resource is opened directly: HTML, XHTML, SVG, and XML (which can
-/// carry an XSLT or an embedded SVG/XHTML island). The media type is compared
-/// case-insensitively and without parameters, since the uploader chose the
-/// spelling: `Text/HTML` is parsed as HTML all the same. An SVG shown through
-/// `<img>` is unaffected by the sandbox; only direct navigation is.
-fn is_active_document_type(content_type: &str) -> bool {
-    let media = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        media.as_str(),
-        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml"
-    ) || media.ends_with("+xml")
 }
 
 /// Recover an image `Content-Type` from a resource path extension when the
@@ -740,6 +704,53 @@ fn schema_check_due(last_ms: f64, now_ms: f64) -> bool {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let header = |name| req.headers().get(name).ok().flatten();
+    let read = serving::VideoRead::new(
+        method_str(&req.method()),
+        header("Authorization").as_deref(),
+        header("Origin").as_deref(),
+    );
+    let answer = match route(req, env.clone()).await {
+        Ok(answer) => answer,
+        // Answered here, so that a failure carries the same headers.
+        Err(e) => {
+            console_error!("[pod] {e}");
+            json_error(&env, "Internal error", 500)?
+        }
+    };
+    Ok(finalise_response(answer, read))
+}
+
+/// Apply [`serving::rules`] to a response, and [`serving::VideoRead::cors`] to a
+/// read. A disposition the handler chose stays: only the worker's own pages set
+/// one. This comes after the zone rules, which leave out the CORS header.
+fn finalise_response(resp: Response, read: Option<serving::VideoRead>) -> Response {
+    let headers = resp.headers();
+    let get = |name| headers.get(name).ok().flatten();
+    let chosen = get("Content-Disposition").is_some();
+    for (name, value) in serving::rules(get("Content-Type").as_deref()) {
+        if !(chosen && name == "Content-Disposition") {
+            headers.set(name, value).ok();
+        }
+    }
+    let (varies, open) = read.map_or((false, false), |r| {
+        r.cors(resp.status_code(), get("Content-Type").as_deref())
+    });
+    if varies {
+        let vary = get("Vary").unwrap_or_default();
+        if !vary.split(',').any(|v| v.trim() == "Origin") {
+            headers.append("Vary", "Origin").ok();
+        }
+    }
+    if open {
+        headers.set("Access-Control-Allow-Origin", "null").ok();
+        headers.delete("Access-Control-Allow-Credentials").ok();
+    }
+    resp
+}
+
+/// Answer a request, with the zone serving rules where they apply.
+async fn route(req: Request, env: Env) -> Result<Response> {
     // The request-arrival clock, read before any D1 call or body read: the
     // NIP-98 tolerance, the video-name time check and ticket expiry use it.
     let arrival_secs = sql::secs(js_sys::Date::now());
@@ -930,10 +941,7 @@ fn zone_header_plan(
         HeaderOp::Set("Cache-Control", zone_media::ZONE_CACHE_CONTROL.into()),
         HeaderOp::Set("Vary", zone_media::ZONE_VARY.into()),
         HeaderOp::Set("X-Content-Type-Options", "nosniff".into()),
-        HeaderOp::Set(
-            "Content-Security-Policy",
-            "default-src 'none'; sandbox".into(),
-        ),
+        HeaderOp::Set("Content-Security-Policy", serving::SCRIPT_BLOCK.into()),
         HeaderOp::Set(
             "Cross-Origin-Resource-Policy",
             if ticketed {
@@ -1468,11 +1476,13 @@ async fn fetch_inner(
     let auth_header = req_headers.get("Authorization").ok().flatten();
     let slug_header = req_headers.get("Slug").ok().flatten();
     let accept_header = req_headers.get("Accept").ok().flatten();
-    let content_type = req_headers
-        .get("Content-Type")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "application/octet-stream".to_string());
+    // `None`: not one plain media type. A write is refused below, once the
+    // requester is known to be allowed to make it.
+    let sent_type = req_headers.get("Content-Type").ok().flatten();
+    let stored_type = serving::stored_type(sent_type.as_deref());
+    let content_type = stored_type
+        .clone()
+        .unwrap_or_else(|| serving::UNKNOWN.to_string());
     let content_length: u64 = req_headers
         .get("Content-Length")
         .ok()
@@ -1903,6 +1913,16 @@ async fn fetch_inner(
     // R2 operations
     let r2_key = zone_files::r2_key(&owner_pubkey, &resource_path);
 
+    // Allowed to write, but the type is not one a file can be stored with.
+    if matches!(method, Method::Put | Method::Post) && stored_type.is_none() {
+        return json_error_with_reason(
+            &env,
+            "Content-Type must be one media type, such as image/png",
+            415,
+            Some("bad_content_type"),
+        );
+    }
+
     match method {
         Method::Get | Method::Head => {
             // Container listing
@@ -1997,11 +2017,10 @@ async fn fetch_inner(
                 let cors = cors_headers(&env);
                 let resp = Response::ok(html)?.with_headers(cors);
                 resp.headers().set("Content-Type", "text/html").ok();
-                // WebID cards are world-readable; sandbox them so a poisoned
-                // card cannot run script on the pod origin (validate_webid_html
-                // checks for a JSON-LD block but does not sanitize surrounding
-                // markup).
-                add_html_safety_headers(resp.headers(), "text/html");
+                // The profile page opens in the browser. Scripts in it are
+                // blocked, as in every answer (validate_webid_html checks for a
+                // JSON-LD block but does not sanitize surrounding markup).
+                resp.headers().set("Content-Disposition", "inline").ok();
                 add_ldp_headers(resp.headers(), false, &resource_path);
                 add_wac_allow(
                     resp.headers(),
@@ -2032,10 +2051,9 @@ async fn fetch_inner(
                 None => return json_error(&env, "Not found", 404),
             };
 
-            let stored_content_type = meta
-                .http_metadata()
-                .content_type
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+            // The serving rule is applied to every answer, whatever the stored type.
+            let stored_content_type =
+                serving::served_type(meta.http_metadata().content_type.as_deref());
             // Recover a real image type for legacy octet-stream uploads so they
             // render in `<img>` (nosniff) and reach the image→ASCII transform.
             let stored_content_type = match &zone_path {
@@ -2070,6 +2088,10 @@ async fn fetch_inner(
             // Conditional request check
             if let Some(status) = conditional::check_preconditions(&req_headers, &etag) {
                 let resp = Response::empty()?.with_status(status).with_headers(cors);
+                // For `serving::VideoRead::cors`, which goes by the type.
+                if status == 304 && obj_content_type.starts_with("video/") {
+                    resp.headers().set("Content-Type", &obj_content_type).ok();
+                }
                 resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
                 add_ldp_headers(resp.headers(), false, &resource_path);
                 add_wac_allow(
@@ -2144,17 +2166,15 @@ async fn fetch_inner(
                         None => return json_error(&env, "Not found", 404),
                     };
                     if let Ok(art) = nostr_bbs_ascii::render_bytes(&bytes, &opts) {
-                        // We are now emitting HTML built from pod bytes, so apply
-                        // the same active-content neutralization the worker uses
-                        // for any served HTML (`add_html_safety_headers`); the
-                        // shared `cors` builder already sets `nosniff`.
+                        // A page the worker made from pod bytes: shown, with
+                        // scripts blocked as in every answer.
                         let resp = Response::ok(art.to_html())?.with_headers(cors);
                         resp.headers()
                             .set("Content-Type", "text/html; charset=utf-8")
                             .ok();
                         resp.headers().set("ETag", &format!("\"{etag}\"")).ok();
                         resp.headers().set("Vary", "Accept").ok();
-                        add_html_safety_headers(resp.headers(), "text/html; charset=utf-8");
+                        resp.headers().set("Content-Disposition", "inline").ok();
                         add_ldp_headers(resp.headers(), false, &resource_path);
                         add_wac_allow(
                             resp.headers(),
@@ -2234,7 +2254,6 @@ async fn fetch_inner(
                     .set("Content-Range", &format!("bytes {start}-{end}/{size}"))
                     .ok();
             }
-            add_html_safety_headers(resp.headers(), &obj_content_type);
             add_ldp_headers(resp.headers(), false, &resource_path);
             add_wac_allow(
                 resp.headers(),
@@ -3526,7 +3545,7 @@ mod tests {
         assert_eq!(header(&ops, "X-Content-Type-Options"), Some("nosniff"));
         assert_eq!(
             header(&ops, "Content-Security-Policy"),
-            Some("default-src 'none'; sandbox")
+            Some(serving::SCRIPT_BLOCK)
         );
         assert_eq!(
             header(&ops, "Content-Disposition"),
@@ -3575,7 +3594,7 @@ mod tests {
         assert_eq!(header(&ops, "X-Content-Type-Options"), Some("nosniff"));
         assert_eq!(
             header(&ops, "Content-Security-Policy"),
-            Some("default-src 'none'; sandbox")
+            Some(serving::SCRIPT_BLOCK)
         );
         assert_eq!(
             header(&ops, "Cross-Origin-Resource-Policy"),
@@ -3622,32 +3641,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn active_document_types_are_sandboxed_whatever_their_spelling() {
-        for t in [
-            "text/html",
-            "Text/HTML; charset=utf-8",
-            "TEXT/HTML",
-            "application/xhtml+xml",
-            "image/svg+xml",
-            "text/xml",
-            "application/xml",
-            "application/rss+xml",
-        ] {
-            assert!(super::is_active_document_type(t), "{t}");
-        }
-        for t in [
-            "image/png",
-            "image/jpeg",
-            "text/plain",
-            "application/ld+json",
-            "application/octet-stream",
-            "",
-        ] {
-            assert!(!super::is_active_document_type(t), "{t}");
-        }
     }
 
     #[test]

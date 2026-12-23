@@ -300,8 +300,7 @@ pub fn App() -> impl IntoView {
             if !store.ready_for(Some(&me)) {
                 return;
             }
-            let can_refuse = auth.state().with_untracked(|s| s.is_nip07);
-            store.start_grant_sync(&relay_for_keys, signer, me, can_refuse);
+            store.start_grant_sync(&relay_for_keys, signer, me);
         });
     }
 

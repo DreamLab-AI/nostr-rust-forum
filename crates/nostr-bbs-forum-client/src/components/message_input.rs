@@ -549,14 +549,12 @@ pub(crate) fn MessageInput(
     let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
 
     // Restore-on-failure: when the send path reports a rejected publish, it
-    // pushes the failed text here. Re-fill the textarea (only if the user has
-    // not already typed a replacement) so nothing is silently lost.
+    // pushes the failed text here, so nothing is silently lost.
     if let Some(restore) = restore_failed {
+        let untouched = initial_content.clone().unwrap_or_default();
         Effect::new(move |_| {
             if let Some(failed) = restore.get() {
-                if content.get_untracked().trim().is_empty() {
-                    content.set(failed);
-                }
+                content.update(|now| *now = with_unsent(now, &untouched, failed));
                 restore.set(None);
             }
         });
@@ -1607,6 +1605,19 @@ pub(crate) fn MessageInput(
 
 // -- Tests --------------------------------------------------------------------
 
+/// The composer's text once `unsent`, which could not be sent, is back in it.
+/// `now` is what it holds, and `untouched` what it opened with: anything
+/// written since stays, below.
+fn with_unsent(now: &str, untouched: &str, unsent: String) -> String {
+    if now.trim().is_empty() || now == untouched {
+        unsent
+    } else if now.contains(&unsent) {
+        now.to_string()
+    } else {
+        format!("{unsent}\n\n{now}")
+    }
+}
+
 /// The name a picture goes out under once it has been resized to a JPEG.
 fn jpeg_name(name: &str) -> String {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
@@ -1642,6 +1653,16 @@ pub(crate) fn is_send_shortcut(key: &str, ctrl: bool, meta: bool, composing: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsent_text_comes_back_without_costing_what_was_written_since() {
+        let back = |now: &str, untouched: &str| with_unsent(now, untouched, "mine".into());
+        assert_eq!(back("", ""), "mine");
+        assert_eq!(back(" \n", ""), "mine");
+        assert_eq!(back("the post", "the post"), "mine", "an edit opened again");
+        assert_eq!(back("more", ""), "mine\n\nmore");
+        assert_eq!(back("mine, again", ""), "mine, again");
+    }
 
     #[test]
     fn an_upload_is_posted_only_where_it_was_started() {
