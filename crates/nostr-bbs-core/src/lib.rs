@@ -104,19 +104,21 @@ pub use calendar::{
 };
 
 pub use kanban::{
-    board_coord, card_coord, card_text_digest, check_approved_entry, create_agent_intent_signer,
-    create_board, create_board_signer, create_card, create_card_approval_request_signer,
-    create_card_approval_response_signer, create_card_approval_response_with_reasoning_signer,
-    create_card_due_event_signer, create_card_signer, decision_request_link,
-    deletion_reveals_approval_entry, entry_requires_approval, entry_requires_approval_at,
-    evaluate_pending_move, fold_board_cards, fold_cards, is_kanban_approval_d,
-    is_kanban_approval_request, is_kanban_kind, kanban_namespace_refusal,
-    kanban_request_predates_namespace, parse_approval_decision, parse_coord, ApprovalDecision,
-    ApprovalFacts, ApprovalRefusal, ApprovedEntry, BoardColumn, CardInput, DecisionFacts,
-    KanbanBoard, KanbanCard, KanbanError, PendingMoveState, APPROVAL_COL_TAG, CARD_TEXT_TAG,
+    approval_response_tags, board_coord, card_coord, card_text_digest, card_to_approve,
+    check_approved_entry, create_agent_intent_signer, create_board, create_board_signer,
+    create_card, create_card_approval_request_signer, create_card_approval_response_signer,
+    create_card_approval_response_with_reasoning_signer, create_card_due_event_signer,
+    create_card_signer, decision_request_link, deletion_reveals_approval_entry,
+    entry_requires_approval, entry_requires_approval_at, evaluate_pending_move, fold_board_cards,
+    fold_cards, has_visible_text, is_kanban_approval_d, is_kanban_approval_request,
+    is_kanban_case_d, is_kanban_case_tags, is_kanban_kind, is_refused_request_char,
+    kanban_namespace_refusal, kanban_request_predates_namespace, parse_approval_decision,
+    parse_coord, quoted_request_text, ApprovalDecision, ApprovalFacts, ApprovalRefusal,
+    ApprovedEntry, BoardColumn, CardCheckRefusal, CardInput, DecisionFacts, KanbanBoard,
+    KanbanCard, KanbanError, MoveToApprove, PendingMoveState, APPROVAL_COL_TAG, CARD_TEXT_TAG,
     COL_TAG, DUE_TAG, FUTURE_SKEW_SECS, KANBAN_APPROVAL_D_PREFIX, KANBAN_NAMESPACE_RESERVED,
     KANBAN_REQUEST_OUTSIDE_NAMESPACE, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
-    PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
+    MAX_REQUEST_TEXT_CHARS, PENDING_MOVE_TAG, RANK_TAG, STATUS_TAG,
 };
 
 pub use moderation_events::{

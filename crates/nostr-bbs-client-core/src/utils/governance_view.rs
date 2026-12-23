@@ -568,12 +568,17 @@ pub fn ontology_subject_iri(
 /// none does. With no recoverable IRI that verb is Approve: a subjectless
 /// `promote` is refused by the relay, and inventing a subject would write to
 /// the wrong page.
+///
+/// A kanban request is decided as a card move, whichever panel it names: never
+/// by a verb that signs something its card does not show.
 pub fn decision_controls(
     request_tags: &[Vec<String>],
     fields: &serde_json::Value,
     resolved_panel_d_tag: Option<&str>,
 ) -> DecisionControls {
-    if !is_ontology_case(request_tags, resolved_panel_d_tag) {
+    if nostr_bbs_core::is_kanban_case_tags(request_tags)
+        || !is_ontology_case(request_tags, resolved_panel_d_tag)
+    {
         return DecisionControls::ApproveReject;
     }
     let level = governance::extract_tag(request_tags, TAG_LEVEL).unwrap_or_default();

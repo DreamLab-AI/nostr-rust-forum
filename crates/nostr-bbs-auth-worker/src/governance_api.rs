@@ -329,16 +329,10 @@ pub(crate) fn redact_probe<'a>(state: &str, probe_digest: Option<&'a str>) -> Op
     probe_digest.filter(|_| case_is_decided(state))
 }
 
-/// Whether a case id is a kanban approval's: in the kanban namespace, or as the
-/// retro client named its requests before it used the shared builder.
-fn is_kanban_case_id(id: &str) -> bool {
-    nostr_bbs_core::is_kanban_approval_d(id) || id.starts_with("kanban-move-")
-}
-
 /// Whether a case is a kanban approval's: by its id, or (one made before the
 /// namespace) because its request's content names a card.
 fn is_kanban_case(id: &str, summary: &str) -> bool {
-    is_kanban_case_id(id)
+    nostr_bbs_core::is_kanban_case_d(id)
         || serde_json::from_str::<serde_json::Value>(summary)
             .is_ok_and(|v| v["fields"]["card_d"].is_string() && v["fields"]["board"].is_string())
 }
@@ -366,7 +360,7 @@ fn decision_is_served(case_id: &str, signed_event: Option<&str>, is_admin: bool)
             .and_then(|event| event["tags"].as_array().cloned())
             .is_some_and(|tags| tags.contains(&json!(["k", "30302"])))
     };
-    is_admin || !(is_kanban_case_id(case_id) || is_about_a_card())
+    is_admin || !(nostr_bbs_core::is_kanban_case_d(case_id) || is_about_a_card())
 }
 
 /// The wire shape of a case, with the probe redacted where it must be.
@@ -1093,14 +1087,34 @@ mod tests {
             let len = src[from..].find("\n}\n").unwrap();
             &src[from..from + len]
         };
+        // Word for word: whether the caller is an admin is asked of the caller, and
+        // that answer, never another, is what the rule is given.
         let here = include_str!("governance_api.rs");
-        assert!(body(here, "handle_list_cases").contains(".filter(|row| case_is_served("));
-        assert!(body(here, "handle_get_case").contains(".filter(|row| case_is_served("));
-        assert!(
-            body(here, "handle_list_decisions").contains("rows.retain(|row| decision_is_served(")
-        );
-        let check = body(include_str!("rationale_check.rs"), "handle_check");
-        assert!(check.contains("if !crate::governance_api::case_is_served("));
+        let check = include_str!("rationale_check.rs");
+        let case = ".filter(|row| case_is_served(&row.id, &row.summary, &row.created_by, &caller, is_admin))";
+        for (src, name, rule) in [
+            (here, "handle_list_cases", case),
+            (here, "handle_get_case", case),
+            (
+                here,
+                "handle_list_decisions",
+                "rows.retain(|row| decision_is_served(&row.case_id, row.signed_event.as_deref(), is_admin));",
+            ),
+            (
+                check,
+                "handle_check",
+                "if !crate::governance_api::case_is_served( case_id, &row.summary, \
+                 &row.created_by, &caller, is_admin, ) { \
+                 return error_json(env, \"case not found\", 404); }",
+            ),
+        ] {
+            let body = body(src, name).split_whitespace().collect::<Vec<_>>().join(" ");
+            let asks = "let is_admin = crate::admin::is_admin(&caller, env).await;";
+            assert!(body.contains(asks), "{name}");
+            assert!(body.contains(rule), "{name}");
+            assert_eq!(body.matches(" is_admin").count(), 2, "{name}");
+            assert!(body.contains("let caller = match require_authed("), "{name}");
+        }
     }
 
     #[test]

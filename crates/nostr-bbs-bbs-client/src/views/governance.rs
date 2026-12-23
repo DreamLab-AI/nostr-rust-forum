@@ -17,8 +17,11 @@ use nostr_bbs_client_core::relay::RelayConnection;
 use nostr_bbs_client_core::stores::case_projection::{
     effective_tier_in, is_calibration_sample_in, use_case_projection_store,
 };
+use nostr_bbs_client_core::stores::kanban_cases::{
+    decision_tags, is_kanban_case, may_sign, KanbanCases, KANBAN_CASE_TITLE,
+};
 use nostr_bbs_client_core::stores::panel_registry::{
-    chain_steps, resolve_panel_for, use_panel_registry,
+    chain_steps, resolve_panel_for, use_panel_registry, ActionEntry,
 };
 use nostr_bbs_client_core::stores::receipts::use_receipt_store;
 use nostr_bbs_client_core::stores::zone_access::use_zone_access;
@@ -28,6 +31,7 @@ use nostr_bbs_client_core::utils::governance_view::{
     rationale_remaining, rationale_required, rationale_satisfied, safe_context_url,
     DecisionControls, REJECT_ONLY_NOTE,
 };
+use nostr_bbs_client_core::utils::untrusted_text::case_body;
 use nostr_bbs_core::event::UnsignedEvent;
 use nostr_bbs_core::governance::{
     broker::DecisionOutcome, canonical_json_string, RiskTier, KIND_ACTION_RESPONSE,
@@ -44,6 +48,52 @@ fn tier_badge_class(tier: RiskTier) -> &'static str {
     }
 }
 
+/// What a listed request says: its title, between it and `signer` the page's
+/// `badges`, then a kanban request's body or any other's fields and link. The
+/// words of a kanban request are in its body only.
+fn request_view(
+    act: &ActionEntry,
+    badges: impl IntoView,
+    signer: impl IntoView,
+    kanban: Option<impl IntoView>,
+) -> impl IntoView {
+    let is_kanban = is_kanban_case(act);
+    let title = if is_kanban {
+        KANBAN_CASE_TITLE.to_string()
+    } else {
+        act.reasoning
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| act.d_tag.clone())
+    };
+    let fields = (!is_kanban)
+        .then(|| pretty_fields(&act.fields))
+        .filter(|f| !f.is_empty());
+    let link = act
+        .context_url
+        .as_deref()
+        .filter(|_| !is_kanban)
+        .and_then(safe_context_url);
+    view! {
+        <div class="tui-row-between">
+            <div class="tui-row">
+                <strong>{title}</strong>
+                {badges}
+            </div>
+            {signer}
+        </div>
+        {kanban}
+        {fields.map(|fields| view! {
+            <pre style="margin:0;padding:0.5rem;background:var(--bg-input);border:1px solid var(--border);overflow-x:auto;font-size:0.8rem">
+                {fields}
+            </pre>
+        })}
+        {link.map(|u| view! {
+            <a href=u target="_blank" rel="noopener" style="font-size:0.82rem">"Open context ↗"</a>
+        })}
+    }
+}
+
 /// Governance Control Plane view (`#/agents`).
 #[component]
 pub fn AgentsView() -> impl IntoView {
@@ -54,6 +104,9 @@ pub fn AgentsView() -> impl IntoView {
     let auth = use_auth();
     let relay = expect_context::<RelayConnection>();
     let toasts = use_toasts();
+
+    // The cards behind kanban requests, for this page's life.
+    let kanban = KanbanCases::for_page(&relay);
 
     let active_tab = RwSignal::new("pending"); // "pending" | "archive" | "panels"
     let show_low_tier = RwSignal::new(false);
@@ -121,6 +174,7 @@ pub fn AgentsView() -> impl IntoView {
                 let low_ok = show_low_tier.get();
 
                 if tab == "panels" {
+                    kanban.want(&relay, &[]);
                     if st.panels.is_empty() {
                         return view! {
                             <EmptyCard
@@ -196,6 +250,10 @@ pub fn AgentsView() -> impl IntoView {
                     })
                     .collect();
 
+                // Only the open tab's cards are held.
+                let listed: Vec<ActionEntry> = cases.iter().map(|c| c.0.clone()).collect();
+                kanban.want(&relay, &listed);
+
                 if cases.is_empty() {
                     let msg = if tab == "pending" {
                         "No pending agent action requests match the current filter."
@@ -209,7 +267,6 @@ pub fn AgentsView() -> impl IntoView {
                     <div class="tui-stack">
                         {cases.into_iter().map(|(act, boundary, chain, controls, decidable)| {
                             let d_tag = act.d_tag.clone();
-                            let ev_id = act.event_id.clone();
                             let agent_pk = act.agent_pubkey.clone();
                             let effective = boundary.effective;
                             let rationale = RwSignal::new(String::new());
@@ -229,11 +286,14 @@ pub fn AgentsView() -> impl IntoView {
                             let case_receipts = receipts.case(&d_tag);
 
                             let submit_decision = {
-                                let d_tag = d_tag.clone();
-                                let ev_id = ev_id.clone();
                                 let agent_pk = agent_pk.clone();
                                 let relay = relay.clone();
+                                let asked = act.clone();
                                 move |outcome: DecisionOutcome| {
+                                    if !may_sign(&asked, &untrack(|| kanban.card(&asked)), &outcome) {
+                                        toasts.show("This request cannot be approved as it stands", ToastVariant::Error);
+                                        return;
+                                    }
                                     let why = rationale.get_untracked();
                                     if !rationale_satisfied(effective, &why) {
                                         let rem = rationale_remaining(effective, &why);
@@ -253,15 +313,13 @@ pub fn AgentsView() -> impl IntoView {
                                         )
                                         .unwrap_or_else(|_| serde_json::json!({ "reasoning": why })),
                                     );
+                                    let mut tags = decision_tags(&asked);
+                                    tags.push(vec!["p".into(), agent_pk.clone()]);
                                     let unsigned = UnsignedEvent {
                                         pubkey: signer.public_key().to_string(),
                                         created_at: (js_sys::Date::now() / 1000.0) as u64,
                                         kind: KIND_ACTION_RESPONSE,
-                                        tags: vec![
-                                            vec!["d".into(), d_tag.clone()],
-                                            vec!["e".into(), ev_id.clone()],
-                                            vec!["p".into(), agent_pk.clone()],
-                                        ],
+                                        tags,
                                         content,
                                     };
                                     submitting.set(true);
@@ -285,38 +343,27 @@ pub fn AgentsView() -> impl IntoView {
                                 }
                             };
 
-                            let ctx_url = act.context_url.as_deref().and_then(safe_context_url);
-                            let pretty = pretty_fields(&act.fields);
-                            let title_str = act
-                                .reasoning
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| act.d_tag.clone());
+                            // A kanban request is shown by its card; its own
+                            // words come after, marked as the requester's.
+                            let is_kanban = is_kanban_case(&act);
+                            let asked = act.clone();
+                            let may_approve = Memo::new(move |_| {
+                                may_sign(&asked, &kanban.card(&asked), &DecisionOutcome::Approve)
+                            });
+                            let kanban_view = is_kanban.then(|| case_body(kanban, &act).into_any());
+                            let badges = view! {
+                                <span class=tier_badge_class(effective)>
+                                    {format!("{effective:?}")}
+                                </span>
+                                {boundary.calibration_sample.then(|| view! {
+                                    <span class="bbs-badge bbs-badge-info">"CALIBRATION"</span>
+                                })}
+                            };
+                            let signer = view! { <AuthorChip pubkey=act.agent_pubkey.clone() /> };
 
                             view! {
                                 <div class="tui-card tui-card-accent tui-stack">
-                                    <div class="tui-row-between">
-                                        <div class="tui-row">
-                                            <strong>{title_str}</strong>
-                                            <span class=tier_badge_class(effective)>
-                                                {format!("{effective:?}")}
-                                            </span>
-                                            {boundary.calibration_sample.then(|| view! {
-                                                <span class="bbs-badge bbs-badge-info">"CALIBRATION"</span>
-                                            })}
-                                        </div>
-                                        <AuthorChip pubkey=act.agent_pubkey.clone() />
-                                    </div>
-
-                                    {(!pretty.is_empty()).then(|| view! {
-                                        <pre style="margin:0;padding:0.5rem;background:var(--bg-input);border:1px solid var(--border);overflow-x:auto;font-size:0.8rem">
-                                            {pretty}
-                                        </pre>
-                                    })}
-
-                                    {ctx_url.map(|u| view! {
-                                        <a href=u target="_blank" rel="noopener" style="font-size:0.82rem">"Open context ↗"</a>
-                                    })}
+                                    {request_view(&act, badges, signer, kanban_view).into_any()}
 
                                     // Decision chain history
                                     {(!chain.is_empty()).then(|| view! {
@@ -407,7 +454,7 @@ pub fn AgentsView() -> impl IntoView {
                                                             <button
                                                                 type="button"
                                                                 class="bbs-btn bbs-btn-primary bbs-btn-sm"
-                                                                disabled=move || submitting.get()
+                                                                disabled=move || submitting.get() || !may_approve.get()
                                                                 on:click=move |_| submit_approve(DecisionOutcome::Approve)
                                                             >"▶ Approve"</button>
                                                             <button
@@ -416,11 +463,13 @@ pub fn AgentsView() -> impl IntoView {
                                                                 disabled=move || submitting.get()
                                                                 on:click=move |_| submit_reject(DecisionOutcome::Reject)
                                                             >"✗ Reject"</button>
+                                                            {(!is_kanban).then(|| view! {
                                                             <button
                                                                 type="button"
                                                                 class="bbs-btn bbs-btn-sm"
                                                                 on:click=move |_| show_delegate.update(|v| *v = !*v)
                                                             >"↳ Delegate"</button>
+                                                            })}
                                                         }.into_any(),
                                                     }}
                                                 </div>
@@ -461,5 +510,89 @@ pub fn AgentsView() -> impl IntoView {
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_bbs_client_core::stores::kanban_cases::REQUESTER_TEXT_LABEL;
+
+    /// A request that says something of its own in every place a request can.
+    fn wordy(d: &str) -> ActionEntry {
+        ActionEntry {
+            d_tag: d.into(),
+            agent_pubkey: "bb".into(),
+            fields: serde_json::json!({ "title": "Field words" }),
+            reasoning: Some("Own words".into()),
+            priority: String::new(),
+            created_at: 1,
+            event_id: "r1".into(),
+            confidence: None,
+            risk_tier: None,
+            context_url: Some("https://example.org/own-link".into()),
+            tags: vec![
+                vec!["d".into(), d.into()],
+                vec!["title".into(), "Tag words".into()],
+            ],
+        }
+    }
+
+    fn rendered(act: &ActionEntry) -> String {
+        let kanban = is_kanban_case(act).then(|| case_body(KanbanCases::new(), act));
+        request_view(act, "[badges]", "[signer]", kanban).to_html()
+    }
+
+    /// A kanban request's card says nothing in the request's words but what is
+    /// under their label; the title, the link and the fields are left out.
+    #[test]
+    fn a_kanban_requests_words_are_only_under_their_label() {
+        Owner::new().with(|| {
+            let html = rendered(&wordy("kanban-approval:1"));
+            let at = |text: &str| {
+                assert_eq!(html.matches(text).count(), 1, "{text}: {html}");
+                html.find(text).unwrap()
+            };
+            let title = format!("<strong>{KANBAN_CASE_TITLE}</strong>");
+            let order = [
+                at(&title),
+                at("[badges]"),
+                at("[signer]"),
+                at("not about a card on this board"),
+                at(&format!("<strong>{REQUESTER_TEXT_LABEL}</strong>")),
+                at("Own words"),
+            ];
+            assert!(order.is_sorted(), "{order:?}: {html}");
+            for other in ["Tag words", "Field words", "own-link", "<a "] {
+                assert!(!html.contains(other), "{other}: {html}");
+            }
+
+            // Any other request is shown as it is written.
+            let html = rendered(&wordy("vc-elev-1"));
+            for own in ["Own words", "Field words", "own-link"] {
+                assert!(html.contains(own), "{own}: {html}");
+            }
+            assert!(!html.contains(REQUESTER_TEXT_LABEL), "{html}");
+        });
+    }
+
+    /// The page needs a browser: hold that a kanban request is shown by its card,
+    /// and approved only when that may be.
+    #[test]
+    fn a_kanban_request_is_approved_only_as_shown() {
+        let page = include_str!("governance.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        for lines in [
+            r"let mut tags = decision_tags(&asked);",
+            r"may_sign(&asked, &kanban.card(&asked), &DecisionOutcome::Approve)",
+            r"move |outcome: DecisionOutcome| { if !may_sign(&asked, &untrack(|| kanban.card(&asked)), &outcome) {",
+            r#"{(!is_kanban).then(|| view! { <button type="button" class="bbs-btn bbs-btn-sm" on:click=move |_| show_delegate"#,
+            r"disabled=move || submitting.get() || !may_approve.get()",
+            r"{request_view(&act, badges, signer, kanban_view).into_any()}",
+            r"kanban.want(&relay, &listed);",
+        ] {
+            assert!(page.contains(lines), "{lines}");
+        }
     }
 }
