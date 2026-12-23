@@ -12,8 +12,6 @@ under "Review of 2026-12-23"; it was due by 2026-11-20.
 | RUSTSEC-2024-0384 | `instant 0.1.13` is target-specific legacy browser timing code, through `nostr 0.44.8` for `wasm32` only; unmaintained, with no known vulnerability. | Remove when the workspace moves to a `nostr` release without `instant`. |
 | RUSTSEC-2024-0436 | `paste 1.0.15` is a compile-time macro dependency of Leptos, of the number libraries under `candle-core` (`gemm`, `pulp`) and of `tokenizers` (tests of `nostr-bbs-sealed-search` only); unmaintained and absent at runtime. | Remove when Leptos, `candle-core`'s tree and `tokenizers` have all dropped it. |
 | RUSTSEC-2026-0173 | `proc-macro-error2 2.0.1` is a compile-time dependency of the Leptos macros and of `age`'s i18n macro (`i18n-embed-fl`); unmaintained and absent at runtime. | Remove when both Leptos and `age` have dropped it. |
-| RUSTSEC-2026-0097 | **Ended on review, 2026-12-23: the locked versions have the fix.** Before that: `rand 0.8/0.9` is affected only with a custom logger invoking RNG recursively; this workspace defines no such logger. | Reached. The ignore entry is to be removed. |
-| RUSTSEC-2026-0221 | **Ended on review, 2026-12-23: the locked version has the fix.** Before that: `event-listener 5.4.1` entered through Leptos reactive state. The reported cross-thread `!Send` issue was not reachable in the single-threaded browser WASM client. | Reached. The ignore entry is to be removed. |
 | RUSTSEC-2026-0543 | `chrono 0.4.45` enters through two crates: `solid-pod-rs` (date handling in its WAC/JSON-LD and provisioning code), and `worker 0.8.5`, on which the relay, auth, pod, preview and search workers are built. Informational "unmaintained" advisory with no known vulnerability and no patched release. Not a direct dependency of this workspace. | Remove when both `solid-pod-rs` and `worker` have dropped `chrono`. One of them alone does not end the exception. |
 | RUSTSEC-2026-0367, -0368, -0369, -0429, -0545, -0546, -0547, -0548 | `zip 7.4.0` enters only through `candle-core 0.9.2`, which reads the sealed-search model file. No affected function is called and no affected feature is enabled: see "The archive library (`zip`)" below. | Move to `candle-core` 0.11.1 or later together with the next rebuild of the search index, not before: `docs/runbooks/sealed-search-incremental.md`, "Planned with the next index rebuild". |
 | RUSTSEC-2026-0374 | `basic-toml 0.1.10` is a build-time dependency of `i18n-config` (via `age`'s i18n macros); unmaintained, no known vulnerability. | Remove when `age`/`i18n-embed` drop it. |
@@ -77,12 +75,13 @@ not read those files and stay open.
 
 Every row was compared with `Cargo.lock` on `main` and with the advisory
 database, and every dependency path with `cargo tree -i` over all workspace
-members, features and targets. No exception was added.
+members, features and targets. No exception was added and
+two ended.
 
 | Advisory | Result |
 |---|---|
-| RUSTSEC-2026-0097 (`rand`) | **No longer applies.** The locked versions, 0.8.8, 0.9.5 and 0.10.3, have the fix. The entry in `scripts/security-audit.sh` can be removed. |
-| RUSTSEC-2026-0221 (`event-listener`) | **No longer applies.** The locked version, 5.4.2, has the fix. The entry in `scripts/security-audit.sh` can be removed. |
+| RUSTSEC-2026-0097 (`rand`) | **No longer applies.** The locked versions, 0.8.8, 0.9.5 and 0.10.3, have the fix. Row and ignore entry removed. |
+| RUSTSEC-2026-0221 (`event-listener`) | **No longer applies.** The locked version, 5.4.2, has the fix. Row and ignore entry removed. |
 | RUSTSEC-2025-0141 (`bincode`) | Stays. Only through `gloo-worker`, from `gloo`. `gloo-worker` 0.7.0 no longer depends on `bincode`; 0.5.0 is locked. |
 | RUSTSEC-2024-0384 (`instant`) | Stays. Only through `nostr` 0.44.8, for `wasm32` only. `nostr` 0.45.11 no longer depends on it. |
 | RUSTSEC-2024-0436 (`paste`) | Stays. Path corrected: also through `candle-core`'s tree and `tokenizers`. `leptos` 0.8.23 still depends on it. |
