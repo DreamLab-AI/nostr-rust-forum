@@ -962,7 +962,12 @@ pub fn StratumMeshWorkspace(theme: Signal<String>) -> impl IntoView {
                                     class="px-2 py-1 rounded border opacity-80"
                                     title="Switch tmux window"
                                     disabled=move || !connected.get()
-                                    on:click=move |_| { send_pty_bytes(&[0x02, b'0' + win]); }
+                                    on:click=move |_| {
+                                        // A line belongs to the window it was written for.
+                                        if send_pty_bytes(&[0x02, b'0' + win]) {
+                                            cmd_input.set(String::new());
+                                        }
+                                    }
                                 >
                                     {format!("T{win}")}
                                 </button>
