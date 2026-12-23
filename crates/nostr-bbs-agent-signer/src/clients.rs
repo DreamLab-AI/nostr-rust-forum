@@ -17,7 +17,7 @@ use crate::files::{self, Lock};
 use crate::policy::{is_hex32, is_plain_name, Grant, Policy, KIND_RELAY_AUTH};
 use crate::{approvals, Error};
 
-const CLIENTS_FILE: &str = "clients.json";
+pub(crate) const CLIENTS_FILE: &str = "clients.json";
 const CLIENTS_LOCK: &str = "clients.lock";
 /// How long a connection address works if nobody uses it.
 pub const SECRET_VALID_SECS: u64 = 3_600;

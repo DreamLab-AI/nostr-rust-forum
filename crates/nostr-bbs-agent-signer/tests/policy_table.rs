@@ -554,3 +554,106 @@ fn unsafe_policies_do_not_load() {
         assert!(Policy::parse(&text).is_err(), "{name} must not load");
     }
 }
+
+#[test]
+fn the_number_of_values_in_one_tag_is_limited() {
+    let agent = "aa".repeat(32);
+    let policy = |tables: &str| {
+        Policy::parse(&format!(
+            "version = 1\nagent_pubkey = \"{agent}\"\n\
+             transport_relays = [\"ws://127.0.0.1:1\"]\nextra_kinds = [31402]\n{tables}"
+        ))
+    };
+    let grant = Grant {
+        zones: None,
+        kinds: Some(vec![31402, 22242]),
+    };
+    let ask = |policy: &Policy, values: usize| {
+        let draft = Draft {
+            kind: 31402,
+            created_at: NOW,
+            tags: vec![vec!["d".into(); values]],
+            content: "{}".into(),
+        };
+        policy.evaluate(&draft, &grant, NOW).map_err(|r| r.code)
+    };
+    let default = policy("").expect("loads");
+    assert!(ask(&default, 16).is_ok());
+    assert_eq!(ask(&default, 17).unwrap_err(), "too_many_tag_values");
+    let raised = policy("[limits]\nmax_tag_values = 100\n").expect("the ceiling");
+    assert!(ask(&raised, 100).is_ok());
+    assert_eq!(ask(&raised, 3_000).unwrap_err(), "too_many_tag_values");
+    for wrong in [0, 101] {
+        assert!(policy(&format!("[limits]\nmax_tag_values = {wrong}\n")).is_err());
+    }
+}
+
+/// A kanban request can leave open what it asks: the forum reads the first of
+/// two tags, and the owner may have read the other. The signer can refuse it
+/// before it troubles the owner.
+#[test]
+fn an_unclear_kanban_request_can_be_refused() {
+    let policy = |top: &str| {
+        let text = policy_text().replace("extra_kinds", &format!("{top}\nextra_kinds"));
+        Policy::parse(&text.replace("[limits]", "[limits]\nmax_tags = 20")).expect("loads")
+    };
+    let grant = Grant {
+        zones: None,
+        kinds: Some(vec![31402]),
+    };
+    let ask = |policy: &Policy, tags: Vec<Vec<String>>| {
+        let draft = Draft {
+            kind: 31402,
+            created_at: NOW,
+            tags,
+            content: "{}".into(),
+        };
+        policy.evaluate(&draft, &grant, NOW).map_err(|r| r.code)
+    };
+    let names = [
+        "k",
+        "a",
+        "board",
+        "card_d",
+        "target_col",
+        "card_text",
+        "zone",
+        "d",
+        "e",
+    ];
+    let clear: Vec<Vec<String>> = names.iter().map(|n| t(&[n, "x"])).collect();
+    let strict = policy("refuse_unclear_requests = true");
+    assert!(ask(&strict, clear.clone()).is_ok());
+    let mut unclear = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        for more in [t(&[name, "y"]), t(&[name])] {
+            unclear.push([clear.clone(), vec![more]].concat());
+        }
+        for instead in [t(&[name]), t(&[name, ""]), t(&[name, " "])] {
+            let mut tags = clear.clone();
+            tags[i] = instead;
+            unclear.push(tags);
+        }
+    }
+    for missing in ["board", "card_d", "target_col"] {
+        let mut tags = clear.clone();
+        tags.retain(|t| t[0] != missing);
+        unclear.push(tags);
+    }
+    for tags in unclear {
+        assert!(ask(&policy(""), tags.clone()).is_ok(), "off by default");
+        assert_eq!(
+            ask(&strict, tags.clone()).unwrap_err(),
+            "unclear_request",
+            "{tags:?}"
+        );
+    }
+    // Two people named, or a kind 31402 that is not about a card.
+    let named = [clear, vec![t(&["p", "x"]), t(&["p", "y"])]].concat();
+    assert!(ask(&strict, named).is_ok());
+    assert!(ask(
+        &strict,
+        vec![t(&["d", "x"]), t(&["e", "x"]), t(&["e", "y"])]
+    )
+    .is_ok());
+}

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use nostr_bbs_core::NostrEvent;
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
@@ -204,5 +204,75 @@ impl Wire {
         };
         let wait = Duration::from_secs(30);
         tokio::time::timeout(wait, next).await.expect("in time")
+    }
+}
+
+/// A relay that means harm: once a client has subscribed, it sends `messages`
+/// over and over, as fast as they are taken, and reads nothing more.
+pub struct Flood {
+    pub url: String,
+    pub sent: Arc<std::sync::atomic::AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Flood {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Flood {
+    pub async fn run(messages: Vec<Value>) -> Self {
+        Self::start(messages, None).await
+    }
+
+    /// One that reads as well, and refuses every event for this reason.
+    pub async fn refusing(messages: Vec<Value>, why: &str) -> Self {
+        Self::start(messages, Some(why.to_owned())).await
+    }
+
+    async fn start(messages: Vec<Value>, refusal: Option<String>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("listen");
+        let port = listener.local_addr().expect("address").port();
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&sent);
+        let frames: Vec<String> = messages.iter().map(Value::to_string).collect();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (frames, count) = (frames.clone(), Arc::clone(&count));
+                let refusal = refusal.clone();
+                connections.spawn(async move {
+                    let Ok(mut ws) = accept_async(stream).await else {
+                        return;
+                    };
+                    let _ = ws.next().await;
+                    for frame in frames.iter().cycle() {
+                        while let Some(why) = &refusal {
+                            let Some(Some(Ok(got))) = ws.next().now_or_never() else {
+                                break;
+                            };
+                            let Message::Text(text) = got else { continue };
+                            let got: Value = serde_json::from_str(&text).expect("json");
+                            if got[0] == "EVENT" {
+                                let no = json!(["OK", got[1]["id"], false, why]);
+                                if ws.send(Message::Text(no.to_string())).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        if ws.send(Message::Text(frame.clone())).await.is_err() {
+                            return;
+                        }
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        Self {
+            url: format!("ws://127.0.0.1:{port}"),
+            sent,
+            task,
+        }
     }
 }

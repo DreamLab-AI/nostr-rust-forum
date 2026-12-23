@@ -19,7 +19,7 @@ use nostr_bbs_agent_signer::engine::{Engine, RUNNING_LOCK};
 use nostr_bbs_agent_signer::files::{self, Lock};
 use nostr_bbs_agent_signer::keys::{self, AgentKeys, TransportKey};
 use nostr_bbs_agent_signer::policy::{
-    Approval, Draft, Grant, Limits, Permit, Policy, Rate, Zone, POLICY_VERSION,
+    self, Approval, Draft, Grant, Limits, Permit, Policy, Rate, Zone, POLICY_VERSION,
 };
 use nostr_bbs_agent_signer::server::{self, now_secs};
 use nostr_bbs_agent_signer::{audit, clients, show, Error};
@@ -227,7 +227,12 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Approve(args) => approve(&args),
         Command::Deny(args) => {
             let item = find_waiting(&args.state.state, &args.id)?;
-            approvals::deny(&args.state.state, &item.id)?;
+            let withdrawn = approvals::deny(&args.state.state, &item.id, now_secs())?;
+            if let Some(id) = withdrawn {
+                show::say(&format!(
+                    "Signed but not yet delivered: event {id} is now withdrawn."
+                ));
+            }
             show::say(&format!("Turned down {}.", item.id));
             Ok(())
         }
@@ -256,6 +261,39 @@ fn require_terminal(what: &str) -> Result<(), Error> {
             "{what} must be run by a person on a terminal"
         )))
     }
+}
+
+/// Put the terminal into the mode the approval screen needs. It is put back
+/// when the first value is dropped, or by a signal that ends the program, for
+/// as long as the second is kept.
+fn line_mode() -> Result<(Arc<show::LineMode>, tokio::runtime::Runtime), Error> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let runtime = runtime()?;
+    // Listening starts before the change, so no signal falls between.
+    let mut listening = Vec::new();
+    {
+        let _inside = runtime.enter();
+        for kind in [
+            SignalKind::interrupt(),
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+            SignalKind::quit(),
+        ] {
+            let signals = signal(kind).map_err(|e| Error::Io(format!("signals: {e}")))?;
+            listening.push((kind.as_raw_value(), signals));
+        }
+    }
+    let mode = Arc::new(show::LineMode::set()?);
+    for (number, mut signals) in listening {
+        let mode = Arc::clone(&mode);
+        runtime.spawn(async move {
+            if signals.recv().await.is_some() {
+                mode.restore();
+                std::process::exit(128 + number);
+            }
+        });
+    }
+    Ok((mode, runtime))
 }
 
 /// Ask on the terminal, without echo.
@@ -377,7 +415,9 @@ fn new_policy(args: &Init) -> Result<Policy, Error> {
         },
         approval_timeout_secs: 86_400,
         approval_valid_secs: 900,
+        approve_with_passphrase: false,
         allow_hidden_characters: false,
+        refuse_unclear_requests: false,
         extra_kinds: Vec::new(),
         limits: Limits::default(),
         rate: Rate::default(),
@@ -464,10 +504,15 @@ fn status(args: &Operator) -> Result<(), Error> {
         or_none(&policy.auth_relays.join(", "))
     ));
     show::say(&format!(
-        "Approval:  {}",
+        "Approval:  {}{}",
         match policy.approval {
             Approval::Manual => "manual: every post waits for you",
             Approval::Automatic => "automatic: allowed posts are signed at once",
+        },
+        if policy.approve_with_passphrase {
+            ", with the passphrase"
+        } else {
+            ""
         }
     ));
     for zone in &policy.zones {
@@ -610,32 +655,82 @@ fn request_rows(state: &Path, item: &Waiting) -> Result<Vec<String>, Error> {
     Ok(rows)
 }
 
-/// Rows of [`say_identity`].
-const IDENTITY_ROWS: usize = 2;
+/// The values the summary of a kanban request shows, in the order of
+/// [`policy::CARD_TAGS`]: the label and the most rows. A board's address is
+/// `30301:<64 characters>:<name>`, which one row cannot hold. With these,
+/// three warnings, two rows of [`identity_rows`] and the question, the last
+/// page has at most [`show::MIN_ROWS`] rows.
+const SUMMARY: [(&str, usize); 3] = [("card", 2), ("board", 2), ("to", 1)];
 
-/// The event a request becomes if it is dated `created_at`.
-fn say_identity(item: &Waiting, created_at: u64) {
-    show::say(&format!(
+/// Which card a kanban request moves where, from the tags that are signed, and
+/// what is unclear about it. [`request_rows`] shows the same tags whole; this
+/// stands beside the question, because there they may lie pages back.
+fn card_rows(draft: &Draft) -> Vec<String> {
+    let Some(unclear) = policy::unclear_tags(draft) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let mut cut = Vec::new();
+    for (name, (label, most)) in policy::CARD_TAGS.into_iter().zip(SUMMARY) {
+        // Nothing here says which of two is meant, so neither is shown.
+        if unclear.repeated.contains(&name) || unclear.without_value.contains(&name) {
+            continue;
+        }
+        let tag = draft.tags.iter().find(|t| t[0] == name);
+        let value = tag.and_then(|t| t.get(1)).map_or("", String::as_str);
+        let (shown, whole) = show::first_rows(label, value, most);
+        rows.extend(shown);
+        if !whole {
+            cut.push(name);
+        }
+    }
+    for (what, names) in [
+        ("repeated", unclear.repeated),
+        ("no value", unclear.without_value),
+        ("cut here", cut),
+    ] {
+        if !names.is_empty() {
+            rows.push(format!("  WARNING: {what}: {}", names.join(", ")));
+        }
+    }
+    rows
+}
+
+/// What stands beside the question, on one page with it: for a kanban request
+/// [`card_rows`], and the event a request becomes if it is dated `created_at`.
+fn identity_rows(item: &Waiting, created_at: u64) -> Vec<String> {
+    let mut rows = card_rows(&item.draft);
+    rows.push(format!(
         "  {} tags, dated {created_at}",
         item.draft.tags.len()
     ));
-    show::say(&format!("  event id {}", item.event_id(created_at)));
+    rows.push(format!("  event id {}", item.event_id(created_at)));
+    rows
 }
 
 fn pending(state: &Path) -> Result<(), Error> {
     check_operator(state)?;
     show::check_columns()?;
     let items = approvals::list(state)?;
+    let mut rows = Vec::new();
     for item in &items {
-        show::say_rows(&request_rows(state, item)?);
-        say_identity(item, item.draft.created_at);
-        show::say("");
+        rows.extend(request_rows(state, item)?);
+        if let Some(id) = approvals::signed_for(state, item)? {
+            rows.push("  Already signed, and not yet given to the client, which posts it.".into());
+            rows.push(
+                "  The client gets it when both run. Then check the forum. Or deny it.".into(),
+            );
+            rows.push(format!("  event id {}", show::escape(&id)));
+        } else {
+            rows.extend(identity_rows(item, item.draft.created_at));
+        }
+        rows.push(String::new());
     }
-    show::say(&format!(
+    rows.push(format!(
         "{} waiting. The approve command dates the event, so its id changes.",
         items.len()
     ));
-    Ok(())
+    show::list(&rows)
 }
 
 fn find_waiting(state: &Path, prefix: &str) -> Result<Waiting, Error> {
@@ -650,7 +745,15 @@ fn find_waiting(state: &Path, prefix: &str) -> Result<Waiting, Error> {
         .filter(|w| w.id.starts_with(prefix));
     match (found.next(), found.next()) {
         (Some(item), None) => Ok(item),
-        (None, _) => Err(Error::Invalid(format!("nothing is waiting under {prefix}"))),
+        (None, _) => Err(Error::Invalid(
+            match approvals::handed_over(state, prefix)? {
+                Some(id) => format!(
+                    "already signed, as event {id}, and given to the client, which may have posted \
+                     it. Check the forum. If it is there, a delete request is the only way back"
+                ),
+                None => format!("nothing is waiting under {prefix}"),
+            },
+        )),
         _ => Err(Error::Invalid("more than one request matches".into())),
     }
 }
@@ -660,6 +763,7 @@ const TYPED_ID_CHARS: usize = 8;
 
 fn approve(args: &Decide) -> Result<(), Error> {
     require_terminal("approve")?;
+    let (_mode, _signals) = line_mode()?;
     show::check_size()?;
     let state = &args.state.state;
     let item = find_waiting(state, &args.id)?;
@@ -668,17 +772,25 @@ fn approve(args: &Decide) -> Result<(), Error> {
             "no signer is running, so nothing was approved; start it, then approve".into(),
         ));
     }
+    if let Some(id) = approvals::signed_for(state, &item)? {
+        return Err(Error::Invalid(format!(
+            "already signed, as event {id}, so nothing is left to approve. The signer gives it to \
+             the client, and only the client posts it: if the client is gone, nothing reaches the \
+             forum until it asks again. Check the forum. To withdraw the event, deny this request"
+        )));
+    }
     let refused = || {
         show::say("Not approved. It is still waiting.");
         Ok(())
     };
-    if !show::page(&request_rows(state, &item)?, IDENTITY_ROWS)? {
+    let after = identity_rows(&item, now_secs()).len();
+    if !show::page(&request_rows(state, &item)?, after)? {
         return refused();
     }
     // Dated after the reading, which may take longer than the policy lets a
     // date lie in the past.
     let created_at = now_secs();
-    say_identity(&item, created_at);
+    show::say_rows(&identity_rows(&item, created_at));
     let typed = show::answer(&format!(
         "To sign exactly this, type the first {TYPED_ID_CHARS} characters of the event id: "
     ))?
@@ -688,7 +800,13 @@ fn approve(args: &Decide) -> Result<(), Error> {
     if typed.len() < TYPED_ID_CHARS || !item.event_id(created_at).starts_with(&typed) {
         return refused();
     }
-    let id = approvals::approve(state, &item, created_at, now_secs())?;
+    let key = if approvals::wants_passphrase(state) {
+        let passphrase = ask_secret("Passphrase for the key file (not shown): ")?;
+        Some(TransportKey::unlock(state, &passphrase)?)
+    } else {
+        None
+    };
+    let id = approvals::approve(state, &item, created_at, now_secs(), key.as_ref())?;
     if is_running(state)? {
         show::say(&format!(
             "Approved. The running signer signs {id} within a few seconds."

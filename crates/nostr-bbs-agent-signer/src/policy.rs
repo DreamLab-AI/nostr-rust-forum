@@ -26,6 +26,24 @@ pub const KIND_REMOTE_SIGNING: u64 = 24133;
 /// A governance decision. Never signed, whatever the policy says.
 pub const KIND_GOVERNANCE_DECISION: u64 = 31403;
 
+/// A request for a decision, on a kanban card among other things.
+pub const KIND_DECISION_REQUEST: u64 = 31402;
+/// The tags that say which card such a request moves where.
+pub const CARD_TAGS: [&str; 3] = ["card_d", "board", "target_col"];
+/// Tags a kanban request may have once, and then with a value. Of two, the
+/// forum reads one, and the owner may have read the other.
+const SINGLE_TAGS: [&str; 9] = [
+    "k",
+    "a",
+    "board",
+    "card_d",
+    "target_col",
+    "card_text",
+    "zone",
+    "d",
+    "e",
+];
+
 /// The policy file version this crate reads.
 pub const POLICY_VERSION: u32 = 1;
 
@@ -61,6 +79,8 @@ pub struct Limits {
     pub max_mentions: usize,
     /// Longest single tag value, in bytes.
     pub max_tag_value_bytes: usize,
+    /// Most values in one tag, its name included.
+    pub max_tag_values: usize,
     /// How far in the past `created_at` may lie, in seconds.
     pub past_secs: u64,
     /// How far in the future `created_at` may lie, in seconds.
@@ -76,6 +96,7 @@ impl Default for Limits {
             max_tags: 8,
             max_mentions: 2,
             max_tag_value_bytes: 256,
+            max_tag_values: 16,
             past_secs: 300,
             future_secs: 60,
             duplicate_window_secs: 86_400,
@@ -170,10 +191,18 @@ pub struct Policy {
     /// at once, in seconds.
     #[serde(default = "default_approval_valid")]
     pub approval_valid_secs: u64,
+    /// Ask for the key file's passphrase at each approval, and honour no
+    /// approval made without it.
+    #[serde(default)]
+    pub approve_with_passphrase: bool,
     /// Allow invisible and text-direction characters in content. The approval
     /// screen writes each one out. Control characters stay refused.
     #[serde(default)]
     pub allow_hidden_characters: bool,
+    /// Refuse a kanban request (kind 31402) that leaves open what it asks, as
+    /// [`unclear_tags`] finds it. Without this the approval screen warns.
+    #[serde(default)]
+    pub refuse_unclear_requests: bool,
     /// Any further kinds. Each always waits for the owner, and a client may
     /// ask for one only if its own grant names it.
     #[serde(default)]
@@ -266,6 +295,65 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// What leaves open which card a kanban request moves where: names of tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unclear {
+    /// Given more than once.
+    pub repeated: Vec<&'static str>,
+    /// Given without a value that can be seen, or, for one of [`CARD_TAGS`],
+    /// not given.
+    pub without_value: Vec<&'static str>,
+}
+
+/// What is unclear in a kanban request, or `None` if `draft` is not one. Any
+/// event of kind 31402 with a `k` tag or one of [`CARD_TAGS`] counts.
+///
+/// ```
+/// use nostr_bbs_agent_signer::policy::{unclear_tags, Draft};
+/// let tag = |name: &str, value: &str| vec![name.to_owned(), value.to_owned()];
+/// let draft = Draft {
+///     kind: 31402,
+///     created_at: 0,
+///     tags: vec![
+///         tag("board", "b"),
+///         tag("card_d", ""),
+///         tag("target_col", "review"),
+///         tag("target_col", "done"),
+///     ],
+///     content: String::new(),
+/// };
+/// let unclear = unclear_tags(&draft).expect("a kanban request");
+/// assert_eq!(unclear.repeated, ["target_col"]);
+/// assert_eq!(unclear.without_value, ["card_d"]);
+/// ```
+pub fn unclear_tags(draft: &Draft) -> Option<Unclear> {
+    let values = |name: &str| {
+        let named = draft
+            .tags
+            .iter()
+            .filter(|t| t.first().is_some_and(|n| n == name));
+        named.map(|t| t.get(1)).collect::<Vec<_>>()
+    };
+    let about_a_card = std::iter::once("k")
+        .chain(CARD_TAGS)
+        .any(|name| !values(name).is_empty());
+    if draft.kind != KIND_DECISION_REQUEST || !about_a_card {
+        return None;
+    }
+    let mut unclear = Unclear::default();
+    for name in SINGLE_TAGS {
+        let values = values(name);
+        if values.len() > 1 {
+            unclear.repeated.push(name);
+        }
+        let blank = values.iter().any(|v| v.is_none_or(|v| show::is_blank(v)));
+        if blank || (values.is_empty() && CARD_TAGS.contains(&name)) {
+            unclear.without_value.push(name);
+        }
+    }
+    Some(unclear)
+}
+
 /// Whether `s` is a 32-byte value in canonical lower-case hex.
 ///
 /// ```
@@ -315,6 +403,7 @@ impl Policy {
             ("max_tags", l.max_tags as u64, 100),
             ("max_mentions", l.max_mentions as u64, 100),
             ("max_tag_value_bytes", l.max_tag_value_bytes as u64, 1_024),
+            ("max_tag_values", l.max_tag_values as u64, 100),
             ("past_secs", l.past_secs, 3_600),
             ("future_secs", l.future_secs, 900),
             ("duplicate_window_secs", l.duplicate_window_secs, 2_592_000),
@@ -416,6 +505,13 @@ impl Policy {
         }
         self.check_content(draft, extra)?;
         if extra {
+            let clear = unclear_tags(draft).is_none_or(|u| u == Unclear::default());
+            if self.refuse_unclear_requests && !clear {
+                return Err(Refusal::new(
+                    "unclear_request",
+                    "a tag of this kanban request is missing, repeated or has no value",
+                ));
+            }
             return Ok(Permit::Extra);
         }
         self.evaluate_post(draft, grant)
@@ -432,6 +528,12 @@ impl Policy {
         for tag in &draft.tags {
             if tag.is_empty() {
                 return Err(Refusal::new("bad_tags", "a tag is empty"));
+            }
+            if tag.len() > limits.max_tag_values {
+                return Err(Refusal::new(
+                    "too_many_tag_values",
+                    format!("a tag holds more than {} values", limits.max_tag_values),
+                ));
             }
             for value in tag {
                 if value.len() > limits.max_tag_value_bytes && draft.kind != KIND_RELAY_AUTH {

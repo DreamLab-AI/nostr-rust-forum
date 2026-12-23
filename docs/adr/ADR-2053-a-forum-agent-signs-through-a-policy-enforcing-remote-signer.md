@@ -7,7 +7,7 @@ implementation_status: complete
 activation_status: inactive
 supersedes: []
 superseded_by: []
-verified_commit: "8ebfcb411be852f88203c978d7f05f27e84adf90"
+verified_commit: "e41b1f6f401e4ccb5d86890ee088c0203fb5ab1c"
 owner: jjohare
 review_trigger: a request to sign a kind the default policy leaves out; a request for encryption or decryption with an agent's key; approval switched to automatic on a live forum; a change to NIP-46 or NIP-49; a second agent on one signer
 repo: nostr-rust-forum
@@ -59,7 +59,9 @@ connection secret, and it stops serving when a message is not valid JSON.
 11. **What the owner approves is what is signed.** `approve` shows the event with its final date and id, and the owner types
     the start of that id. The approval file, which must not exist before, holds the request id, the event id, the date and
     the time. The signer computes the event id again from its own stored copy and signs only on a match. An approval
-    lapses after 15 minutes, and one found at start is discarded. A denial wins, and is remembered for a day.
+    lapses after 15 minutes, and one found at start is discarded. A denial wins, and is remembered for a day. With
+    `approve_with_passphrase` the approval also carries an event signed with the transport key, which only the passphrase
+    unlocks. That is an extra step, off by default, and not a boundary.
 12. **Text a person cannot see is refused**: control characters except line feed and tab always, and invisible, direction
     and private-use characters unless `allow_hidden_characters` is set. Whatever the program prints passes through one
     escaping module, so nothing in a post, tag, name or relay message can send a terminal a control sequence.
@@ -69,6 +71,28 @@ connection secret, and it stops serving when a message is not valid JSON.
     anything there or where the size is unknown. `approve` shows a page at a time, checks the size again for each page and
     before it accepts the answer, and asks its question only after the last page. The number of rows stands before and
     after the text. The program believes the size the terminal reports.
+    **Only `approve` changes the terminal's mode**, and puts it back. It asks questions, and runs only with input, output
+    and errors all on a terminal. `pending` asks nothing and never changes a mode, whatever its input or the controlling
+    terminal are: with its output in a pager or a file, the terminal is another program's. On a terminal it ends each row
+    with a carriage return instead.
+    **A kanban request (kind 31402) is summed up beside the question**: card, board and target column, from the same tags
+    that are hashed into the event id, with a warning for a tag that is repeated, has no value or is cut in the summary.
+    The card and the board have two rows each, because a board's address does not fit one, so an ordinary request carries
+    no warning. That sets the smallest window to 11 rows.
+    `refuse_unclear_requests` refuses the first two. It is off by default and on in the runbook's example.
+    **Relays cannot flood the owner's log or each other.** What one relay can make the signer print is cut to 300
+    characters a line and ten lines a minute. That an answer was not delivered has ten lines of its own. Each
+    relay has its own inbox, and they are read in turn. An inbox holds 256 messages of at most 136 KiB, so one relay can
+    make the signer hold 34 MiB.
+    **An event leaves only after its log line and the event itself are on disk.** If the signer is killed after that, it
+    gives the kept event to the client when it runs again; `pending` and `approve` say it is already signed and offer no
+    other. If it is killed between the log line and keeping the event, that event never left, and the request waits for
+    the owner again. A kept event is used only if its id and signature are good and it is the agent's own.
+    **The signer never posts.** It answers the client, and the client posts. If the client is gone, nothing reaches the
+    forum until it asks again, so the owner looks there to know.
+    **A denial wins.** The waiting request is cleared before its event leaves, under a lock that `deny` also takes. So a
+    request that still waits has reached nobody: `deny` writes the denial, destroys the kept event and only then answers.
+    Once the request is cleared the client may have the event, and `deny` refuses and says so.
 13. **The operating system user is the boundary, and the program checks it.** It refuses to run as root, or if others can
     write the user's home, the policy, any state file or a directory above them. Links are refused.
 

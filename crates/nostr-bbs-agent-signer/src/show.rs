@@ -8,7 +8,14 @@
 //! other way to print; the compiler refuses `println!` in this crate.
 
 use std::io::IsTerminal;
+use std::os::fd::AsFd;
 
+use rustix::termios::{
+    tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, OutputModes, Termios,
+};
+
+use crate::engine::Budget;
+use crate::server::now_secs;
 use crate::Error;
 use unicode_general_category::{get_general_category, GeneralCategory as Category};
 
@@ -44,7 +51,10 @@ const MARGIN: usize = 8;
 /// program.
 pub const MIN_COLUMNS: usize = MARGIN + WIDTH;
 /// Rows a terminal must have to page through a request.
-pub const MIN_ROWS: usize = 10;
+///
+/// The most that stands beside the question for a kanban request is ten rows,
+/// and the question is one more.
+pub const MIN_ROWS: usize = 11;
 
 /// Whether a terminal shows nothing useful for `c`, or obeys it: a control, a
 /// format or ignorable character, a line or paragraph separator, a private-use
@@ -140,14 +150,19 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// Add `text`, escaped, to `out` as one row or more behind a margin that
+/// Add `text`, escaped, to `out` as [`wrap_escaped`] does.
+fn wrap(label: &str, text: &str, out: &mut Vec<String>) {
+    wrap_escaped(label, &escape(text), out);
+}
+
+/// Add text that was escaped to `out` as one row or more behind a margin that
 /// starts with `label`. Wrapped here and not by the terminal, so that no text
 /// can start at the left edge and pass for the program's own.
-fn wrap(label: &str, text: &str, out: &mut Vec<String>) {
+fn wrap_escaped(label: &str, escaped: &str, out: &mut Vec<String>) {
     let mut margin = format!("{label:>5} | ");
     let mut row = String::new();
     let mut columns = 0;
-    for c in escape(text).chars() {
+    for c in escaped.chars() {
         // Two columns for anything that might be wide.
         let width = if c.is_ascii() { 1 } else { 2 };
         if columns + width > WIDTH {
@@ -175,6 +190,26 @@ pub fn tag(tag: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     wrap("tag", &serde_json::json!(tag).to_string(), &mut out);
     out
+}
+
+/// `text` in at most `most` rows behind a margin that starts with `label`, and
+/// whether that is all of it. Nothing stands around the value to show where it
+/// ends, so a space at either end is written out.
+pub fn first_rows(label: &str, text: &str, most: usize) -> (Vec<String>, bool) {
+    let inner = text.trim_matches(' ');
+    let before = text.len() - text.trim_start_matches(' ').len();
+    let space = |n: usize| "\\u{20}".repeat(n);
+    let escaped = format!(
+        "{}{}{}",
+        space(before),
+        escape(inner),
+        space(text.len() - inner.len() - before)
+    );
+    let mut out = Vec::new();
+    wrap_escaped(label, &escaped, &mut out);
+    let whole = out.len() <= most;
+    out.truncate(most);
+    (out, whole)
 }
 
 /// A post's content for the approval screen: numbered lines, each wrapped behind
@@ -239,6 +274,57 @@ pub fn note(line: &str) {
     eprintln!("{}", escape(line));
 }
 
+/// Characters of one line that a relay had a part in.
+const NOTE_CHARS: usize = 300;
+/// Such lines printed in a minute, for one source.
+const NOTES_PER_MINUTE: usize = 10;
+
+/// The start of `text`, and how much was left out.
+pub(crate) fn clip(text: &str) -> String {
+    match text.char_indices().nth(NOTE_CHARS) {
+        None => text.to_owned(),
+        Some((at, _)) => {
+            let more = text[at..].chars().count();
+            format!("{} ... ({more} more characters)", &text[..at])
+        }
+    }
+}
+
+/// Lines on standard error that somebody outside can cause: each is short, and
+/// there are few in a minute, so nobody can fill a disk with them.
+pub(crate) struct Notes {
+    budget: Budget,
+    held: usize,
+}
+
+impl Notes {
+    pub(crate) fn new() -> Self {
+        Self {
+            budget: Budget::new(NOTES_PER_MINUTE, 60),
+            held: 0,
+        }
+    }
+
+    /// What to print for `line` at `now`, if anything.
+    fn admit(&mut self, line: &str, now: u64) -> Option<String> {
+        if !self.budget.take(now) {
+            self.held += 1;
+            return None;
+        }
+        let line = clip(line);
+        Some(match std::mem::take(&mut self.held) {
+            0 => line,
+            held => format!("({held} lines not shown) {line}"),
+        })
+    }
+
+    pub(crate) fn note(&mut self, line: &str) {
+        if let Some(line) = self.admit(line, now_secs()) {
+            note(&line);
+        }
+    }
+}
+
 /// Ask on standard error, escaped, without a line end.
 #[allow(clippy::print_stderr)]
 pub fn ask(prompt: &str) {
@@ -251,6 +337,36 @@ pub fn ask(prompt: &str) {
 /// Print rows that [`from`], [`tag`] or [`content`] laid out.
 pub fn say_rows(rows: &[String]) {
     rows.iter().for_each(|row| print(row));
+}
+
+/// Print a whole list of such rows, for a command that asks nothing.
+///
+/// It never changes a terminal's mode. If the output goes elsewhere, the
+/// terminal belongs to another program, such as a pager; and a job in the
+/// background that changes it is stopped. All a list needs from the mode is
+/// that each row starts at the left edge, so on a terminal each ends with a
+/// carriage return as well, which does no harm where the terminal adds one.
+pub fn list(rows: &[String]) -> Result<(), Error> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let end = if out.is_terminal() {
+        let mode = tcgetattr(&out).map_err(mode_error)?.output_modes;
+        // Such a terminal turns the carriage return into a line feed.
+        if mode.contains(OutputModes::OPOST | OutputModes::OCRNL)
+            && !mode.contains(OutputModes::ONLCR)
+        {
+            return Err(Error::Invalid(
+                "this terminal is in a mode that would misplace the rows; run stty sane".into(),
+            ));
+        }
+        "\r\n"
+    } else {
+        "\n"
+    };
+    // Whoever reads a pipe may leave early. That is an error, not a panic.
+    out.write_all((rows.join(end) + end).as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| Error::Io(format!("standard output: {e}")))
 }
 
 /// The columns and rows of the terminal on standard output. Zero is what a
@@ -290,8 +406,73 @@ pub fn check_size() -> Result<usize, Error> {
     Ok(size.1)
 }
 
+/// The terminal in the mode the approval screen needs, until this is dropped or
+/// [`LineMode::restore`] is called. Only for a command that asks its questions
+/// there, with standard input and output both on it.
+///
+/// Another program may have left it otherwise. Without line editing one read
+/// can hold many lines, and typed-ahead ones could no longer be dropped.
+/// Without output processing a row starts where the last one ended, not behind
+/// its margin.
+#[derive(Debug)]
+pub struct LineMode {
+    input: Termios,
+    output: Termios,
+}
+
+impl LineMode {
+    /// Set the mode on standard input and output.
+    ///
+    /// # Errors
+    ///
+    /// If either is not a terminal. Neither is changed then.
+    pub fn set() -> Result<Self, Error> {
+        let (input, output) = (std::io::stdin(), std::io::stdout());
+        // Both are noted before either is changed, so dropping `was` undoes it.
+        let was = Self {
+            input: tcgetattr(&input).map_err(mode_error)?,
+            output: tcgetattr(&output).map_err(mode_error)?,
+        };
+        use_lines(&input)?;
+        use_lines(&output)?;
+        Ok(was)
+    }
+
+    /// Put back what was there.
+    pub fn restore(&self) {
+        let _ = tcsetattr(std::io::stdout(), OptionalActions::Now, &self.output);
+        let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &self.input);
+    }
+}
+
+impl Drop for LineMode {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn mode_error(e: rustix::io::Errno) -> Error {
+    Error::Io(format!("terminal: {}", std::io::Error::from(e)))
+}
+
+fn use_lines(terminal: impl AsFd) -> Result<(), Error> {
+    let mut mode = tcgetattr(&terminal).map_err(mode_error)?;
+    mode.input_modes.insert(InputModes::ICRNL);
+    mode.input_modes
+        .remove(InputModes::IGNCR | InputModes::INLCR);
+    mode.output_modes
+        .insert(OutputModes::OPOST | OutputModes::ONLCR);
+    mode.output_modes
+        .remove(OutputModes::OCRNL | OutputModes::ONLRET);
+    let edit = LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK;
+    mode.local_modes
+        .insert(LocalModes::ICANON | LocalModes::ISIG | edit);
+    tcsetattr(&terminal, OptionalActions::Now, &mode).map_err(mode_error)
+}
+
 /// Ask on the terminal and read a line, or nothing at the end of input. What
-/// was typed before the question was shown is dropped.
+/// was typed before the question was shown is dropped, if the terminal is in
+/// [`LineMode`].
 pub fn answer(prompt: &str) -> Result<Option<String>, Error> {
     let failed = |e: std::io::Error| Error::Io(format!("terminal: {e}"));
     let stdin = std::io::stdin();
@@ -361,6 +542,20 @@ mod tests {
         for c in ['\u{301}', '\u{93f}', '\u{94d}', '\u{a0}', '本', '🙂'] {
             assert!(!is_unseen(c), "{:x}", u32::from(c));
         }
+    }
+
+    #[test]
+    fn notes_are_short_and_few() {
+        let mut notes = Notes::new();
+        let long = "\u{1b}é".repeat(100_000);
+        let first = notes.admit(&long, 100).expect("printed");
+        assert!(first.ends_with(" ... (199700 more characters)"), "{first}");
+        assert!(escape(&first).len() < 10 * NOTE_CHARS);
+        let printed = (0..1_000).filter_map(|_| notes.admit("x", 159)).count();
+        assert_eq!(printed, NOTES_PER_MINUTE - 1);
+        let next = notes.admit("x", 160).expect("a minute later");
+        assert_eq!(next, "(991 lines not shown) x");
+        assert_eq!(notes.admit("x", 219).expect("room"), "x");
     }
 
     #[test]
