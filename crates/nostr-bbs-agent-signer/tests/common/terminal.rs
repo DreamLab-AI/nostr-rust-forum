@@ -188,11 +188,36 @@ fn resize(screen: &std::fs::File, columns: u16, rows: u16) {
     rustix::termios::tcsetwinsize(screen, size).expect("size");
 }
 
+impl Terminal {
+    /// Whether the program ends within ten seconds, given an end of input, which
+    /// answers any question it asks.
+    fn ended(&mut self) -> bool {
+        const END_OF_INPUT: u8 = 4;
+        for _ in 0..1000 {
+            match self.child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => return true,
+                Err(_) => return false,
+            }
+            // Every time: what is typed before a question is asked is dropped.
+            let _ = self.screen.write_all(&[END_OF_INPUT]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+
+/// A program killed on its way out leaves half a coverage profile, which the
+/// coverage job cannot read. So a program that ends by itself is waited for. A
+/// running signer does not end by itself, and is killed at once: asked to stop,
+/// it may take ten seconds.
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // After a failed assertion it would wait for a line nobody types.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let serving = self.shown.contains("Signing for ");
+        if serving || !self.ended() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 

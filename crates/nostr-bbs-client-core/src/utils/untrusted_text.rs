@@ -64,6 +64,7 @@ fn text_box(label: &'static str, text: &str, lines: bool) -> impl IntoView {
 pub fn move_view(shown: &ShownMove) -> impl IntoView {
     view! {
         <div style="width:100%;min-width:0">
+            {text_box("Board", &shown.board, false)}
             {text_box("Card", &shown.title, false)}
             {text_box("Description", &shown.description, true)}
             {text_box("Move to column", &shown.target, false)}
@@ -101,6 +102,27 @@ pub fn card_view(card: CaseCard, again: impl Fn() + 'static) -> impl IntoView {
     }
 }
 
+/// Says that the cards on the page are no longer kept up to date, with a button
+/// that asks for them again. Nothing while they are.
+pub fn updates_notice(cases: KanbanCases) -> impl IntoView {
+    move || {
+        cases.updates_stopped().then(|| {
+            view! {
+                <p role="alert" style="margin:0.5rem 0">
+                    "Cards have stopped updating: the relay no longer sends their changes. "
+                    <button
+                        type="button"
+                        style="text-decoration:underline"
+                        on:click=move |_| cases.try_again()
+                    >
+                        "Load them again"
+                    </button>
+                </p>
+            }
+        })
+    }
+}
+
 /// The body of a kanban request in a list, both clients: its card, as it stands,
 /// then the requester's own words, marked as such.
 pub fn case_body(cases: KanbanCases, asked: &ActionEntry) -> impl IntoView {
@@ -121,7 +143,8 @@ mod tests {
 
     fn shown() -> ShownMove {
         ShownMove {
-            title: "Board title".into(),
+            board: "Family board".into(),
+            title: "Card title".into(),
             description: "Board text".into(),
             target: "Done (done)".into(),
         }
@@ -134,7 +157,7 @@ mod tests {
             ("Loading the card", CaseCard::Loading),
             ("could not be loaded", CaseCard::NotLoaded),
             ("The reason.", CaseCard::Refused("The reason.")),
-            ("Board title", CaseCard::Shown(shown())),
+            ("Card title", CaseCard::Shown(shown())),
         ];
         for (text, card) in &texts {
             let html = card_view(card.clone(), || {}).to_html();
@@ -146,7 +169,8 @@ mod tests {
         }
         let html = card_view(CaseCard::Shown(shown()), || {}).to_html();
         for (label, text) in [
-            ("Card</strong>", "<bdi>Board title</bdi>"),
+            ("Board</strong>", "<bdi>Family board</bdi>"),
+            ("Card</strong>", "<bdi>Card title</bdi>"),
             ("Description</strong>", "<bdi>Board text</bdi>"),
             ("Move to column</strong>", "<bdi>Done (done)</bdi>"),
         ] {
@@ -226,14 +250,20 @@ mod tests {
         assert!(!html.contains("<details"), "{html}");
 
         let shown = ShownMove {
+            board: format!("B\u{202e}{}", "b".repeat(5000)),
             title: "T\u{200b}".into(),
             description: "x\n".repeat(900),
             target: "Done\u{202e} (done)".into(),
         };
         let html = move_view(&shown).to_html();
-        assert_eq!(html.matches("overflow:auto").count(), 3, "{html}");
-        assert_eq!(html.matches("max-height:").count(), 3, "{html}");
-        for text in ["T\\u{200B}", "Done\\u{202E} (done)", "901 lines"] {
+        assert_eq!(html.matches("overflow:auto").count(), 4, "{html}");
+        assert_eq!(html.matches("max-height:").count(), 4, "{html}");
+        for text in [
+            "B\\u{202E}bbb",
+            "T\\u{200B}",
+            "Done\\u{202E} (done)",
+            "901 lines",
+        ] {
             assert!(html.contains(text), "{text}");
         }
     }

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The relay worker's handlers against a LOCAL relay worker: that they ask the
 # rules the unit tests cover (event shape, bans and their cache, the first
-# decision gate, a card's zone, the admin routes' 404s, epoch recording).
+# decision gate, a card's zone, the form of an approval request in both gate
+# modes, the admin routes' 404s, epoch recording).
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
 # under a throwaway directory, no remote binding, no credentials) and four
@@ -73,21 +74,25 @@ d1 nostr-bbs-relay "CREATE TABLE IF NOT EXISTS event_tags (event_id TEXT NOT NUL
   CREATE INDEX IF NOT EXISTS idx_event_tags_lookup ON event_tags(name, value, event_id); \
   CREATE INDEX IF NOT EXISTS idx_event_tags_event ON event_tags(event_id);"
 d1 nostr-bbs-auth "CREATE TABLE IF NOT EXISTS nip98_replay (event_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
-log "starting wrangler dev --local on $url"
 zones='[{"id":"sealed","required_cohorts":["a"],"visibility":"hidden","encrypted":true},{"id":"plain","required_cohorts":["a"],"visibility":"hidden"},{"id":"other","required_cohorts":["b"],"visibility":"hidden"}]'
-wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
-  --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
-  --var "ZONE_CONFIG:$zones" --var "ENCRYPTION_ENABLED:true" --var "ZONE_ROTATION_ENABLED:true" \
-  --var "JEV_TRIAGE:0" \
-  >"$state/wrangler.log" 2>&1 &
-wrangler_pid=$!
-for _ in $(seq 1 "$start_wait"); do
-  if curl -fsS "http://127.0.0.1:$port/api/check-whitelist?pubkey=$(printf '0%.0s' $(seq 1 64))" >/dev/null 2>&1; then
-    break
-  fi
-  kill -0 "$wrangler_pid" 2>/dev/null || { log "wrangler exited:"; tail -40 "$state/wrangler.log" >&2; exit 1; }
-  sleep 1
-done
+# start_worker <approval gate mode>
+start_worker() {
+  log "starting wrangler dev --local on $url, approval gate $1"
+  wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
+    --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
+    --var "ZONE_CONFIG:$zones" --var "ENCRYPTION_ENABLED:true" --var "ZONE_ROTATION_ENABLED:true" \
+    --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" \
+    >"$state/wrangler.log" 2>&1 &
+  wrangler_pid=$!
+  for _ in $(seq 1 "$start_wait"); do
+    if curl -fsS "http://127.0.0.1:$port/api/check-whitelist?pubkey=$(printf '0%.0s' $(seq 1 64))" >/dev/null 2>&1; then
+      break
+    fi
+    kill -0 "$wrangler_pid" 2>/dev/null || { log "wrangler exited:"; tail -40 "$state/wrangler.log" >&2; exit 1; }
+    sleep 1
+  done
+}
+start_worker enforce
 
 now="$(date +%s)"
 d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', $now, 1, '[]'), \
@@ -97,4 +102,14 @@ d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) 
 
 log "running the test"
 run_test the_handlers_ask_the_rules
+
+kill "$wrangler_pid"
+wait "$wrangler_pid" 2>/dev/null || true
+start_worker warn
+run_test a_request_no_approver_could_sign_for_is_stored_while_the_gate_warns
+warned="$(grep -F 'kanban request form (warn)' "$state/wrangler.log" || true)"
+for why in unclear_tag missing_tag other_case bad_board; do
+  case "$warned" in *"would refuse: kanban_request_$why"*) ;; *) log "not logged: $why"; exit 1 ;; esac
+done
+if printf '%s\n' "$warned" | grep -Eq '[0-9a-f]{64}'; then log "a warning names an event or a key"; exit 1; fi
 log "passed against $url"
