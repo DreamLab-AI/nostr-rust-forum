@@ -182,8 +182,11 @@ wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
 Read each row of the second list before judging it. It also shows cards that an administrator moved and a member then
 edited, and cards moved before the relay had the gate. A version that was replaced or deleted since is in neither list.
 Nor does the second list show a card that was approved for the column once, left it, and was moved there again without
-an approval: the relay keeps only a member's newest version of a card, so this leaves the same records as an edit of the
-approved card. Both lists hold event ids and members' keys: delete a saved copy afterwards.
+an approval. When one member made all of those moves, the relay keeps only their newest version of the card, so the
+records are the same as for an edit of the approved card. When another member moved the card out, that member's version
+is still stored and shows it, unless they changed or deleted it since.
+
+Both lists hold event ids and members' keys: delete a saved copy afterwards.
 
 ## Deleting
 
