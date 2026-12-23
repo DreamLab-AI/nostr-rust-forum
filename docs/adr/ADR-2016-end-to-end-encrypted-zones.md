@@ -313,7 +313,18 @@ page says that a key is missing and offers the check with an estimate of the req
 can be too low, because an epoch ticket (ADR-2028) is opened twice and costs four, and too high, because it can include
 messages opened moments earlier. It opens one message at a time and stops at the first one the extension does not open. The
 automatic re-check for a post at an epoch not held follows the same rule: with an extension it is offered, not run. The
-private-message list is separate: it still opens messages by itself, as before.
+private-message list follows the same rule, with a choice of its own to open new messages as they arrive, off by default.
+Two things still open messages without asking: the first look at a new message, to see whether it is a grant, and a live
+poker table, which opens the recent messages addressed to the member while it is on screen, because the house's moves arrive
+as messages.
+
+**A message that cannot be opened.** What an extension says when it fails does not tell a refusal from a message it cannot
+decrypt. After a failure the message list therefore asks for one short text encrypted to the member on the spot. If that
+opens, the message is set aside: it stops no run, leaves the choice to open new messages alone, and its id is remembered on
+the device so that it is not asked about again unless the member presses "Try it again". If it does not open, that is a
+refusal, so a locked extension is asked twice before the list stops. The text is sent through NIP-44 whatever the message
+was, because an extension may refuse only the older NIP-04. An extension without NIP-44 gets it through NIP-04; gift wraps,
+which it cannot open, are set aside until the page is reloaded and do not stop the rest.
 
 **When the granter is no longer an admin.** A grant looked at again is checked like a new one, so it is refused unless its
 sender is an admin now. For most accounts a key stored without an owner whose granter has since lost that role therefore

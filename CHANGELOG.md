@@ -24,6 +24,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - When the browser's database does not answer within five seconds, the member is signed out, nothing is removed, and the
     next page says that the keys are still on the device.
   - A session that ends by itself removes nothing.
+- **A signing extension is no longer asked to open private messages on every page load**, `nostr-bbs-client-core` (both
+  clients). No relay or schema change; members whose key the page holds see no change.
+  - Messages wait, and the message pages and the coach panel show how many and what opening them may cost. The button opens
+    them one at a time and stops at the first one refused or not answered within a minute (`dm::opening`).
+  - "Open new messages automatically on this device" is off by default and kept per account and device. The first refused or
+    unanswered message turns it off and says why.
+  - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
+    to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
+    for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
+  - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
+  - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
+  - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A forum agent can post without its key being given to the agents that draft**, new crate
   `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
   (proposed). No worker, client or schema change.

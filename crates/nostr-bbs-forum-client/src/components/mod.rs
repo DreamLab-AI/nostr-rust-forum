@@ -63,6 +63,7 @@ pub mod canonical_address;
 pub mod continue_link;
 pub mod mobile_bottom_nav;
 pub mod notification_bell;
+pub mod open_messages;
 pub mod pager;
 pub mod swipe_actions;
 

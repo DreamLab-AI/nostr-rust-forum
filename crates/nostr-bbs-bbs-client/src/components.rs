@@ -272,6 +272,42 @@ pub fn EmptyCard(#[prop(into)] title: String, #[prop(into)] body: String) -> imp
     }
 }
 
+/// Private messages waiting for a signing extension to open them: how many,
+/// the button that opens them, and the choice to open new ones as they arrive.
+/// Renders nothing when the page holds the member's key.
+#[component]
+pub fn OpenMessages() -> impl IntoView {
+    let mail = nostr_bbs_client_core::dm::opening::use_open_messages_line();
+    let button = Memo::new(move |_| mail.shown.get().and_then(|s| s.button));
+    let can_ask = move || button.get().is_some_and(|b| b.can_ask);
+    view! {
+        <Show when=move || mail.shown.with(Option::is_some)>
+            <div class="tui-card tui-stack" data-testid="open-messages">
+                <p class="tui-muted" role="status">
+                    {move || mail.shown.get().map(|s| s.text)}
+                </p>
+                <Show when=move || button.with(Option::is_some)>
+                    <button
+                        type="button"
+                        class="bbs-btn bbs-btn-sm"
+                        style:opacity=move || if can_ask() { "1" } else { "0.6" }
+                        aria-disabled=move || (!can_ask()).then_some("true")
+                        on:click=move |_| mail.open()
+                    >"[ "{move || button.get().map(|b| b.label)}" ]"</button>
+                </Show>
+                <label class="tui-row tui-muted">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || mail.shown.get().is_some_and(|s| s.auto)
+                        on:change=move |ev| mail.set_auto(event_target_checked(&ev))
+                    />
+                    {nostr_bbs_client_core::dm::opening::AUTO_LABEL}
+                </label>
+            </div>
+        </Show>
+    }
+}
+
 /// The dialog signing out may need: what stays on this device, and what
 /// checking would ask of a signing extension. Mounted once.
 #[component]
