@@ -1616,6 +1616,7 @@ mod tests {
 
     /// All the gate logs, in either mode. No statement is given the event, so a
     /// new one that names it, its author, board or card has to change this list.
+    /// What is logged once the event is being saved is not the gate's.
     #[test]
     fn the_gate_logs_these_lines_and_no_others() {
         let own = include_str!("kanban_gate.rs");
@@ -1630,12 +1631,87 @@ mod tests {
                 r#"warn!("{BOARD_READ_FAILED_LINE}""#,
             ]
         );
-        let handler: Vec<String> = log_statements(include_str!("nip_handlers.rs"))
-            .into_iter()
-            .filter(|s| s.contains("kanban"))
-            .collect();
+        let handler = include_str!("nip_handlers.rs");
         let refusal = r#"warn!("{}", kanban_gate::would_refuse_line(reason)"#;
-        assert_eq!(handler, [refusal; 3]);
+        let of_the_gate = |s: &String| s.contains("kanban");
+        let named: Vec<String> = log_statements(handler)
+            .into_iter()
+            .filter(of_the_gate)
+            .collect();
+        assert_eq!(named, [refusal; 3]);
+
+        // And whatever they say, those a judged event can come to: in the part
+        // of the handler from the gates to the save, where a claim is given
+        // back, and in the functions of that file called from there or from
+        // this one, directly or through each other.
+        let between = |from: &str, to: &str| {
+            let (_, rest) = handler.split_once(from).expect(from);
+            rest.split_once(to).expect(to).0
+        };
+        let gates = between(
+            "let gate_mode = self.kanban_approval_gate_mode();",
+            "let governed = if ",
+        );
+        let release = between("if !saved {", "if saved && ");
+        assert!(gates.contains(".claim_kanban_approval("));
+        assert!(release.contains(".release_kanban_approval("));
+        assert_eq!(log_statements(gates), [refusal; 3]);
+        assert_eq!(log_statements(release), [""; 0]);
+        let reached = reached_functions(handler, &[gates, release, own]);
+        for name in ["is_deleted", "rotation_memo", "effective_pubkey"] {
+            assert!(reached.iter().any(|(n, _)| *n == name), "{name}");
+        }
+        for (name, body) in reached {
+            assert_eq!(log_statements(body), [""; 0], "{name}");
+        }
+    }
+
+    /// The functions defined in `src`, by name, each up to its closing brace.
+    fn functions(src: &str) -> Vec<(&str, &str)> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        for line in src.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
+            let code = line.trim_start();
+            let Some((before, rest)) = code.split_once("fn ") else {
+                continue;
+            };
+            let mut words = before.split_whitespace();
+            if !words.all(|w| w == "async" || w == "const" || w.starts_with("pub")) {
+                continue;
+            }
+            let name = rest.split(['(', '<']).next().unwrap();
+            let end = format!("\n{}}}\n", &line[..line.len() - code.len()]);
+            let body = &src[start..];
+            found.push((name, &body[..body.find(&end).unwrap_or(body.len())]));
+        }
+        found
+    }
+
+    /// Those of [`functions`] that `roots` call, or that one of them calls. Goes
+    /// by name alone, so it may take in more, and does not follow a call through
+    /// another file.
+    fn reached_functions<'a>(src: &'a str, roots: &[&'a str]) -> Vec<(&'a str, &'a str)> {
+        let mut rest = functions(src);
+        let mut reached = Vec::new();
+        let mut texts = roots.to_vec();
+        while let Some(text) = texts.pop() {
+            let calls: std::collections::HashSet<&str> = text
+                .match_indices('(')
+                .filter_map(|(at, _)| {
+                    text[..at]
+                        .rsplit(|c: char| c != '_' && !c.is_alphanumeric())
+                        .next()
+                })
+                .collect();
+            let (called, others) = rest.into_iter().partition(|(n, _)| calls.contains(n));
+            rest = others;
+            let called: Vec<(&str, &str)> = called;
+            texts.extend(called.iter().map(|(_, body)| *body));
+            reached.extend(called);
+        }
+        reached
     }
 
     // -- The operator's queries --------------------------------------------------
