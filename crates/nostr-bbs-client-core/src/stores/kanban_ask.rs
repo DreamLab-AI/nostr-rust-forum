@@ -108,7 +108,7 @@ pub async fn ask_to_move(
         .publish_and_wait(&waiting)
         .await
         .map_err(|why| match why {
-            NotConfirmed::Refused(why) => unmarked(&why),
+            NotConfirmed::Refused(why) | NotConfirmed::RepeatRefused(why) => unmarked(&why),
             NotConfirmed::NoAnswer => "The move was asked for. The relay has not answered yet \
                                        whether the card shows it: check the board."
                 .into(),
@@ -279,10 +279,19 @@ mod tests {
             // Anything else is a request of its own.
             m.ask(card(), "other");
             assert_ne!(d(&m.sent_one()), d(&first));
-            let mut edited = card();
-            edited.description = "other text".into();
-            m.ask(edited, "done");
-            assert_ne!(d(&m.sent_one()), d(&first));
+            let others: [fn(&mut KanbanCard); 5] = [
+                |c| c.d_tag = "card2".into(),
+                |c| c.board = format!("30301:{}:board2", "aa".repeat(32)),
+                |c| c.title = "T2".into(),
+                |c| c.description = "other text".into(),
+                |c| c.zone = None,
+            ];
+            for change in others {
+                let mut other = card();
+                change(&mut other);
+                m.ask(other, "done");
+                assert_ne!(d(&m.sent_one()), d(&first));
+            }
             // The same, whoever wrote the version with that text.
             let mut same = card();
             (same.id, same.pubkey) = ("c2".into(), "dd".repeat(32));
@@ -296,6 +305,9 @@ mod tests {
                 again.created_at > first.created_at,
                 "or the relay keeps the first"
             );
+            // A late answer to the first is not one to this.
+            answer(&m.relay, &first, true, "");
+            assert!(sent(&m.relay).is_empty(), "no card waits yet");
             answer(&m.relay, &again, true, "");
             // Stored, but the card is not marked: still the same request.
             answer(&m.relay, &m.sent_one(), false, "error: x");
@@ -313,6 +325,26 @@ mod tests {
             // Asked for once more later: a new one.
             m.ask(card(), "done");
             assert_ne!(d(&m.sent_one()), d(&first));
+        });
+    }
+
+    /// The first may have been stored and decided on.
+    #[test]
+    fn a_refused_repeat_is_not_said_to_be_all_there_is() {
+        with_member(|m| {
+            m.ask(card(), "done");
+            let first = m.sent_one();
+            virtual_time::advance(60_000);
+            let outcome = m.ask(card(), "done");
+            let why = "blocked: case_held_by_another_request";
+            answer(&m.relay, &m.sent_one(), false, why);
+            assert!(sent(&m.relay).is_empty(), "no card waits");
+            let said = outcome.borrow().clone().unwrap().unwrap_err();
+            assert!(said.contains(why), "{said}");
+            assert!(said.contains("The first one may be stored"), "{said}");
+            assert!(!said.contains("not asked for"), "{said}");
+            m.ask(card(), "done");
+            assert_ne!(m.sent_one().tags[0], first.tags[0], "a request of its own");
         });
     }
 

@@ -96,6 +96,9 @@ pub fn drain_time_ms(frames: usize) -> u32 {
 pub enum NotConfirmed {
     /// It was refused, or not sent: the reason.
     Refused(String),
+    /// A repeat of an event that got no answer was refused: the reason. The
+    /// earlier one may be stored, and may be decided on.
+    RepeatRefused(String),
     /// The relay has not answered. The event may be stored or not.
     NoAnswer,
 }
@@ -106,6 +109,10 @@ impl NotConfirmed {
     pub fn message(&self, failed: &str) -> String {
         match self {
             Self::Refused(why) => format!("{failed}: {why}"),
+            Self::RepeatRefused(why) => format!(
+                "Sending it again was refused: {why}. The first one may be stored: check the \
+                 board before trying again."
+            ),
             Self::NoAnswer => "No answer from the relay yet. It may still have been stored: \
                                check the board before trying again."
                 .into(),

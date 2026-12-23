@@ -66,14 +66,22 @@ pub async fn send_once(
     build: impl Future<Output = Result<NostrEvent, String>>,
 ) -> Result<NostrEvent, NotConfirmed> {
     let kept = KEPT.with_borrow(|kept| kept.get(key).cloned());
+    let repeat = kept.is_some();
     let event = match kept {
         Some(event) => newer_version(signer, &event).await,
         None => build.await,
     }
     .map_err(NotConfirmed::Refused)?;
     KEPT.with_borrow_mut(|kept| kept.insert(key.to_string(), event.clone()));
-    let answer = relay.publish_and_wait(&event).await;
-    if matches!(&answer, Err(NotConfirmed::Refused(why)) if is_final(why)) {
+    let answer = relay
+        .publish_and_wait(&event)
+        .await
+        .map_err(|why| match why {
+            NotConfirmed::Refused(why) if repeat => NotConfirmed::RepeatRefused(why),
+            why => why,
+        });
+    if matches!(&answer, Err(NotConfirmed::Refused(why) | NotConfirmed::RepeatRefused(why)) if is_final(why))
+    {
         settled(key);
     }
     answer.map(|()| event)
