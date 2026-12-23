@@ -153,6 +153,37 @@ Limits of the governance pages:
 - If the relay refuses to send changes, or stops, the page says that cards have stopped updating, with a button that
   loads them all again.
 
+## Finding what the gate's log is about
+
+The log of the kanban gate gives the reason and nothing else: no event id, author, board, card or text, in either mode. A
+refusal while the gate is `enforce` is not logged; its sender gets the reason in the answer. The lines are:
+
+- `kanban approval gate (warn): would refuse: <reason>`, a card move or a deletion that `enforce` would refuse;
+- `kanban request form (warn): would refuse: <reason>`, an approval request that `enforce` would refuse;
+- `kanban approval gate: board read failed` and `kanban deletion gate: target read failed`, storage errors in either mode;
+- the mode in use, once for each start, or, if the value of `KANBAN_APPROVAL_GATE` is not recognised, a warning that
+  quotes it.
+
+To find the requests to cancel and ask again (`kanban_request_missing_tag` for the card's text), those with no decision
+first:
+
+```
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
+  --command "$(grep -v '^--' scripts/sql/kanban-requests-without-card-text.sql)"
+```
+
+To find cards that stand in an approval column with no recorded approval:
+
+```
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
+  --command "$(grep -v '^--' scripts/sql/kanban-moves-without-approval.sql)"
+```
+
+Read each row of the second list before judging it. It also shows cards that an administrator moved and a member then
+edited, and cards moved before the relay had the gate. A version that was replaced or deleted since is in neither list.
+Nor does the second list show a card that was approved for the column once, left it, and was moved there again without
+an approval. Both lists hold event ids and members' keys: delete a saved copy afterwards.
+
 ## Deleting
 
 A member deletes their own versions. An administrator, and a member an administrator has raised to trust level 3, may
