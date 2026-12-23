@@ -820,11 +820,7 @@ impl NostrRelayDO {
     ) -> Option<(u64, Vec<NostrEvent>, bool)> {
         let q = filter::build_admin_kind_count(kind, since, until, auth::js_now_secs());
         let groups = self.run_count_groups(&q.grouped).await?;
-        // One row more than is kept tells a full answer from a cut one.
-        let rows = self
-            .count_exception_rows(&q, MAX_ROWS_PER_FRAME + 1)
-            .await?;
-        let (rows, cut) = cut_rows(rows);
+        let (rows, cut) = cut_rows(self.count_rows(&q.exceptions).await?);
         Some((groups.iter().map(|(_, n)| *n).sum(), rows, cut))
     }
 
@@ -835,6 +831,15 @@ impl NostrRelayDO {
         q: &filter::ChannelCountQueries,
         limit: u32,
     ) -> Option<Vec<NostrEvent>> {
+        self.count_rows(&filter::FilterQuery {
+            sql: format!("{} LIMIT {limit}", q.exceptions.sql),
+            params: q.exceptions.params.clone(),
+        })
+        .await
+    }
+
+    /// The events a message count's statement returns.
+    async fn count_rows(&self, q: &filter::FilterQuery) -> Option<Vec<NostrEvent>> {
         let db = self.env.d1("DB").ok()?;
         let bind = |p: &[filter::SqlParam]| -> Vec<JsValue> {
             p.iter()
@@ -844,10 +849,9 @@ impl NostrRelayDO {
                 })
                 .collect()
         };
-        let sql = format!("{} LIMIT {}", q.exceptions.sql, limit);
         let rows: Vec<EventRow> = db
-            .prepare(&sql)
-            .bind(&bind(&q.exceptions.params))
+            .prepare(&q.sql)
+            .bind(&bind(&q.params))
             .ok()?
             .all()
             .await

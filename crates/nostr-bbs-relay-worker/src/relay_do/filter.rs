@@ -426,13 +426,15 @@ pub fn admin_global_count_target(
 /// Whether an event's NIP-40 `expiration` has passed at the bound time `{now}`,
 /// in SQL over `events.tags`: the rule of `storage::nip40_expired`. The first
 /// `expiration` tag with a value decides, read as Rust reads a `u64` (digits
-/// after at most one `+`); any other value never expires. A value beyond
-/// SQLite's integers is cast to the largest, which is still in the future.
+/// after at most one `+`); any other value never expires. The NUL is looked for
+/// in the value as stored, because `substr` and `GLOB` stop at one. A value
+/// beyond SQLite's integers is cast to the largest, which is still in the
+/// future.
 fn sql_expired(now: &str) -> String {
     format!(
-        "COALESCE((SELECT v <> '' AND v NOT GLOB '*[^0-9]*' AND instr(v, char(0)) = 0 \
+        "COALESCE((SELECT v <> '' AND v NOT GLOB '*[^0-9]*' AND instr(raw, char(0)) = 0 \
            AND CAST(v AS INTEGER) < {now} \
-         FROM (SELECT CASE WHEN raw GLOB '+*' THEN substr(raw, 2) ELSE raw END AS v \
+         FROM (SELECT raw, CASE WHEN raw GLOB '+*' THEN substr(raw, 2) ELSE raw END AS v \
          FROM (SELECT json_extract(j.value, '$[1]') AS raw FROM json_each(events.tags) j \
           WHERE j.type = 'array' AND json_array_length(j.value) >= 2 \
             AND json_extract(j.value, '$[0]') = 'expiration' \
@@ -453,9 +455,10 @@ fn sql_expired(now: &str) -> String {
 /// looked up by id. `CROSS JOIN` keeps that order; without it SQLite may open
 /// every event of the kind (`index_choice_tests`).
 ///
-/// The caller bounds `exceptions` with a `LIMIT`. The expired are left out
-/// before that cut, so they never take the place of one that counts, and the
-/// cut is in id order, so the same relay always gives the same answer.
+/// `exceptions` asks for one row more than `MAX_ROWS_PER_FRAME`, by which
+/// `storage::cut_rows` tells a full answer from a cut one. The expired are left
+/// out before that cut, so they never take the place of one that counts, and
+/// the cut is in id order, so the same relay always gives the same answer.
 pub fn build_admin_kind_count(
     kind: u64,
     since: Option<u64>,
@@ -486,7 +489,10 @@ pub fn build_admin_kind_count(
     ChannelCountQueries {
         grouped,
         exceptions: FilterQuery {
-            sql: format!("SELECT {EVENT_COLUMNS} {expiring} AND NOT {expired} ORDER BY events.id"),
+            sql: format!(
+                "SELECT {EVENT_COLUMNS} {expiring} AND NOT {expired} ORDER BY events.id LIMIT {}",
+                super::storage::MAX_ROWS_PER_FRAME + 1
+            ),
             params: b.params,
         },
     }

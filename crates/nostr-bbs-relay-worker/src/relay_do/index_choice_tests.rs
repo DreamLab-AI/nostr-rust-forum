@@ -566,7 +566,7 @@ fn originals() -> Vec<String> {
 
 /// `expiration` values, usual and odd: what `u64::from_str` makes of each is
 /// the rule (`NOW` is 1800000000).
-const EXPIRATIONS: [&str; 24] = [
+const EXPIRATIONS: [&str; 30] = [
     "1",
     "0",
     "1799999999",
@@ -589,6 +589,12 @@ const EXPIRATIONS: [&str; 24] = [
     "soon",
     "2020-01-01T00:00:00Z",
     "1\u{0}",
+    "+1\u{0}",
+    "\u{0}1",
+    "+\u{0}1",
+    "\u{0}+1",
+    "1\u{0}1",
+    "+1\u{0}1",
     "18446744073709551615",
     "99999999999999999999999999",
 ];
@@ -790,8 +796,8 @@ fn first_int(c: &Connection, sql: &str, binds: &[Value]) -> u64 {
 /// What an admin is told, `(count, cut)`, as `count_admin_kind` finds it.
 fn admin_answer(c: &Connection, kind: u64, since: Option<u64>, until: Option<u64>) -> (u64, bool) {
     let q = build_admin_kind_count(kind, since, until, NOW);
-    let sql = format!("{} LIMIT {}", q.exceptions.sql, MAX_ROWS_PER_FRAME + 1);
-    let (found, cut) = cut_rows(rows(c, &sql, &values(&q.exceptions.params)));
+    let found = rows(c, &q.exceptions.sql, &values(&q.exceptions.params));
+    let (found, cut) = cut_rows(found);
     let live = found.iter().filter(|r| event(r).is_some()).count() as u64;
     let never = first_int(c, &q.grouped.sql, &values(&q.grouped.params));
     (never + live, cut)
@@ -1209,10 +1215,7 @@ fn expired_posts_never_crowd_out_the_ones_that_count() {
     // One more than the cap: a lower bound, and it says so.
     fill(25_000, 25_001, "9999999999");
     let q = build_admin_kind_count(42, None, None, NOW);
-    let kept = || {
-        let sql = format!("{} LIMIT {cap}", q.exceptions.sql);
-        rows(&c, &sql, &values(&q.exceptions.params))
-    };
+    let kept = || cut_rows(rows(&c, &q.exceptions.sql, &values(&q.exceptions.params))).0;
     let first = kept();
     assert_eq!(admin_answer(&c, 42, None, None), (cap + 1, true), "cut");
     c.execute_batch("ANALYZE").unwrap();

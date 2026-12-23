@@ -12,6 +12,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     the figure came out too low. Below that the count is as before.
   - When more than 10,000 unexpired ones remain, the answer carries NIP-45's optional `approximate` key; the count is
     then a lower bound, and the same each time.
+  - For operators: until the join order of the single encrypted-post lookup is pinned, do not run `ANALYZE` or
+    `PRAGMA optimize` on an empty or nearly empty relay database. The schema runbook says why.
 - **The encrypted-post lookups and the admin message count use the intended indexes**, `nostr-bbs-relay-worker`. Results
   are unchanged. No schema change.
   - Finding the stored post behind an original id, for a reaction, a reply or a moderator's deletion, now checks that
