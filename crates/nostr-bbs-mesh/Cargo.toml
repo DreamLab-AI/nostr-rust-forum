@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-mesh"
 keywords = ["nostr", "bbs", "federation", "mesh", "decentralized"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 nostr-bbs-core = { workspace = true }

@@ -122,6 +122,13 @@ pub const DELETED_TAG: &str = "deleted";
 ///         KanbanError::SigningFailed(_) => "signing failed",
 ///         KanbanError::RequestWithoutCase => "request without case",
 ///         KanbanError::RequestOutsideKanbanNamespace => "outside namespace",
+///         KanbanError::NotALiveCard => "not a live card",
+///         KanbanError::EncryptedCard => "encrypted card",
+///         KanbanError::IntentReadableBeyondCard => "readable beyond card",
+///         KanbanError::UnsafeText(_) => "unsafe text",
+///         KanbanError::NoVisibleText => "no visible text",
+///         KanbanError::ResultReferenceTooLong => "reference too long",
+///         KanbanError::TextTooLong => "text too long",
 ///     }
 /// }
 /// ```
@@ -158,6 +165,33 @@ pub enum KanbanError {
         "this is not a kanban approval request in the kanban namespace (an older or foreign request); ask for the move again"
     )]
     RequestOutsideKanbanNamespace,
+    /// The event is not a kanban card, or the card is deleted.
+    #[error("not a live kanban card")]
+    NotALiveCard,
+    /// The card is encrypted to a zone key; this event is not written for it.
+    #[error("card is encrypted to its zone")]
+    EncryptedCard,
+    /// The card is zone-bound and the intent could be read by someone who
+    /// cannot read the card.
+    #[error("intent would be readable by more people than its card")]
+    IntentReadableBeyondCard,
+    /// Text that would be copied into what an approver reads holds this
+    /// character ([`is_refused_request_char`]).
+    #[error(
+        "the card title, card id or column holds a character that is not allowed (U+{:04X}); some flag emoji hold such characters",
+        u32::from(*.0)
+    )]
+    UnsafeText(char),
+    /// A card title, card id or column shows nothing ([`has_visible_text`]).
+    #[error("the card title, card id or column has no visible character")]
+    NoVisibleText,
+    /// A card title, card id or column is too long for an approval request
+    /// ([`MAX_REQUEST_TEXT_CHARS`]).
+    #[error("the card title, card id or column is longer than 200 characters")]
+    TextTooLong,
+    /// A result or run reference is longer than [`MAX_RESULT_REFERENCE_BYTES`].
+    #[error("result or run reference is longer than 512 bytes")]
+    ResultReferenceTooLong,
 }
 
 // -- Helpers --------------------------------------------------------------------
@@ -707,6 +741,24 @@ pub fn is_kanban_approval_d(d: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
+/// Whether `d` is the case id of any kanban request: one in the namespace
+/// ([`is_kanban_approval_d`]), or `kanban-move-…`, as the retro client named its
+/// requests before it used the shared builder. For deciding who reads a case;
+/// only the namespace is accepted for a new decision.
+pub fn is_kanban_case_d(d: &str) -> bool {
+    is_kanban_approval_d(d) || d.starts_with("kanban-move-")
+}
+
+/// Whether a request or decision with these tags is about a kanban card: by its
+/// case id ([`is_kanban_case_d`]) or by any `k` tag of `30302`. Such a case is
+/// decided as a card move, whatever else its tags claim.
+pub fn is_kanban_case_tags(tags: &[Vec<String>]) -> bool {
+    crate::governance::extract_d_tag(tags).is_some_and(is_kanban_case_d)
+        || tags
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == "k" && t[1] == "30302")
+}
+
 /// Whether `request` is a kanban approval request (31402 tagged `k=30302`)
 /// made before the `kanban-approval:` namespace ([`is_kanban_approval_d`]).
 /// The decision builders refuse such a request
@@ -800,23 +852,159 @@ fn approval_request_tags(card: &KanbanCard, target_col: &str) -> Vec<Vec<String>
     tags
 }
 
+/// The longest card title, card id and target column an approval request takes,
+/// in characters.
+pub const MAX_REQUEST_TEXT_CHARS: usize = 200;
+
+/// Whether a request's quoted text may not hold `c`, because it could make the
+/// text read as other than it is written, or carry something unseen.
+///
+/// The rule: every character with the Unicode property
+/// `Default_Ignorable_Code_Point` is refused except those allowed below, and so
+/// are controls, line and paragraph separators, the blank Braille pattern, the
+/// interlinear annotation characters and the Egyptian hieroglyph format controls. The list was compared with the property as
+/// of Unicode 16.0.0; a later version of Unicode is a reason to compare again.
+///
+/// - U+0000-U+001F, U+007F-U+009F: controls, line breaks and tabs included
+/// - U+00AD: soft hyphen
+/// - U+034F: combining grapheme joiner
+/// - U+061C, U+200E, U+200F: direction marks
+/// - U+115F, U+1160, U+3164, U+FFA0: Hangul fillers
+/// - U+17B4, U+17B5: invisible Khmer vowels
+/// - U+200B: zero-width space
+/// - U+2028, U+2029: line and paragraph separators
+/// - U+202A-U+202E: direction embeddings and overrides
+/// - U+2060-U+206F: word joiner, invisible operators, direction isolates and
+///   deprecated format characters
+/// - U+2800: blank Braille pattern
+/// - U+FEFF: byte order mark
+/// - U+FFF0-U+FFFB: unassigned invisible characters and interlinear annotation
+/// - U+13430-U+1343F: Egyptian hieroglyph format controls
+/// - U+1BCA0-U+1BCA3: shorthand format controls
+/// - U+1D173-U+1D17A: musical format controls
+/// - U+E0000-U+E0FFF: tag characters, the supplementary variation selectors
+///   (U+E0100-U+E01EF) and the unassigned characters around them
+///
+/// Two of these have a cost. The flags of England, Scotland and Wales are built
+/// from tag characters, and some rare Japanese and Chinese name variants use the
+/// supplementary variation selectors; text holding either is refused.
+///
+/// Allowed though they show nothing alone, because ordinary text needs them:
+/// the joiners U+200C and U+200D (emoji and several scripts), the variation
+/// selectors U+FE00-U+FE0F (emoji) and U+180B-U+180F (Mongolian). A text of
+/// nothing else is refused by [`has_visible_text`]. Spaces such as U+00A0 and
+/// U+3000 are allowed too.
+pub fn is_refused_request_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// Whether `text` holds a character that shows: one that is not Unicode white
+/// space ([`char::is_whitespace`]), not refused ([`is_refused_request_char`]) and
+/// not one of the characters allowed beside others that show nothing alone:
+///
+/// - the joiners and variation selectors U+200C, U+200D, U+FE00-U+FE0F and
+///   U+180B-U+180F
+/// - U+FFFC: object replacement, a place holder
+/// - U+13441-U+13442: hieroglyph blanks
+/// - U+16FE4: the Khitan filler
+/// - U+1D159: the null note head
+///
+/// A combining mark alone counts as visible: it is drawn, on its own or on what
+/// stands before it. So do private-use and unassigned characters: a font draws its
+/// own sign or a box for them.
+pub fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        !(c.is_whitespace()
+            || is_refused_request_char(c)
+            || matches!(
+                c,
+                '\u{200c}'..='\u{200d}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{fffc}'
+                    | '\u{13441}'..='\u{13442}'
+                    | '\u{16fe4}'
+                    | '\u{1d159}'
+            ))
+    })
+}
+
+/// `text` (a card's title or id, or a column's id) as a JSON string literal, to
+/// be quoted in a request's readable text: it cannot end its own quotation.
+///
+/// # Errors
+///
+/// In this order: [`KanbanError::UnsafeText`], with the first character
+/// [`is_refused_request_char`] names; [`KanbanError::NoVisibleText`] unless
+/// [`has_visible_text`]; [`KanbanError::TextTooLong`] over
+/// [`MAX_REQUEST_TEXT_CHARS`]. Nothing is cut short.
+///
+/// ```
+/// use nostr_bbs_core::quoted_request_text;
+///
+/// assert_eq!(quoted_request_text("Say \"hi\"").unwrap(), r#""Say \"hi\"""#);
+/// assert!(quoted_request_text("two\nlines").is_err());
+/// assert!(quoted_request_text(" ").is_err());
+/// ```
+pub fn quoted_request_text(text: &str) -> Result<String, KanbanError> {
+    if let Some(c) = text.chars().find(|c| is_refused_request_char(*c)) {
+        return Err(KanbanError::UnsafeText(c));
+    }
+    if !has_visible_text(text) {
+        return Err(KanbanError::NoVisibleText);
+    }
+    if text.chars().count() > MAX_REQUEST_TEXT_CHARS {
+        return Err(KanbanError::TextTooLong);
+    }
+    Ok(serde_json::Value::from(text).to_string())
+}
+
 /// Build a kanban approval request (kind 31402) for moving `card` into the
 /// approval-gated `target_col`, using a [`Signer`]. The content is a short
-/// human-readable summary rendered in the governance surface.
+/// human-readable summary ending with the `note`, if any.
+///
+/// All of it is the requester's word: an approver is shown the card itself
+/// ([`card_to_approve`]). The title, the card's id and `target_col`
+/// are taken only as [`quoted_request_text`] takes them; characters it refuses
+/// become spaces in the note.
 pub async fn create_card_approval_request_signer(
     signer: &dyn Signer,
     card: &KanbanCard,
     target_col: &str,
     note: &str,
 ) -> Result<NostrEvent, KanbanError> {
-    let summary = if note.is_empty() {
-        format!("Move card \"{}\" to column \"{}\"", card.title, target_col)
-    } else {
-        format!(
-            "Move card \"{}\" to column \"{}\" — {}",
-            card.title, target_col, note
-        )
-    };
+    quoted_request_text(&card.d_tag)?;
+    let mut summary = format!(
+        "Move card {} to column {}",
+        quoted_request_text(&card.title)?,
+        quoted_request_text(target_col)?
+    );
+    if !note.is_empty() {
+        let note = note.replace(is_refused_request_char, " ");
+        summary = format!("{summary} — {note}");
+    }
     // ActionRequest-shaped JSON so the governance panel registry ingests the
     // request into its actions list (a plain-string content is silently
     // dropped by `PanelRegistry::ingest_event`).
@@ -866,18 +1054,16 @@ pub async fn create_card_approval_response_signer(
     create_card_approval_response_with_reasoning_signer(signer, request, approve, None).await
 }
 
-/// [`create_card_approval_response_signer`] carrying the admin's rationale as
-/// the 31403's `reasoning` (`{"action":"approve","reasoning":"…"}`), which the
-/// relay's FR2.2 gate requires when the case's effective tier is `high` or
-/// `critical` ([`crate::governance::check_rationale`]). `None`, or a rationale
-/// that is blank after trimming, produces exactly the rationale-free content.
-/// The rationale is sent as written, never filled in or shortened.
-pub async fn create_card_approval_response_with_reasoning_signer(
-    signer: &dyn Signer,
-    request: &NostrEvent,
-    approve: bool,
-    reasoning: Option<&str>,
-) -> Result<NostrEvent, KanbanError> {
+/// The tags of a decision on the kanban approval `request`: its case (`d`), the
+/// request (`e`), and the board, card, column and zone it is about, so that who
+/// reads the decision and which card it moves need no second lookup.
+///
+/// # Errors
+///
+/// [`KanbanError::RequestWithoutCase`] for a request without a `d`, and
+/// [`KanbanError::RequestOutsideKanbanNamespace`] for one that is not a kanban
+/// approval request in the reserved namespace.
+pub fn approval_response_tags(request: &NostrEvent) -> Result<Vec<Vec<String>>, KanbanError> {
     let case_id = crate::governance::extract_d_tag(&request.tags)
         .filter(|d| !d.is_empty())
         .ok_or(KanbanError::RequestWithoutCase)?;
@@ -899,6 +1085,22 @@ pub async fn create_card_approval_response_with_reasoning_signer(
     if let Some(z) = read_zone_tag(request) {
         tags.push(vec![crate::calendar::ZONE_TAG.to_string(), z.to_string()]);
     }
+    Ok(tags)
+}
+
+/// [`create_card_approval_response_signer`] carrying the admin's rationale as
+/// the 31403's `reasoning` (`{"action":"approve","reasoning":"…"}`), which the
+/// relay's FR2.2 gate requires when the case's effective tier is `high` or
+/// `critical` ([`crate::governance::check_rationale`]). `None`, or a rationale
+/// that is blank after trimming, produces exactly the rationale-free content.
+/// The rationale is sent as written, never filled in or shortened.
+pub async fn create_card_approval_response_with_reasoning_signer(
+    signer: &dyn Signer,
+    request: &NostrEvent,
+    approve: bool,
+    reasoning: Option<&str>,
+) -> Result<NostrEvent, KanbanError> {
+    let tags = approval_response_tags(request)?;
     let unsigned = UnsignedEvent {
         pubkey: signer.public_key().to_string(),
         created_at: now_secs(),
@@ -1152,6 +1354,186 @@ impl ApprovalRefusal {
     }
 }
 
+/// Why an approver's client must not sign an approval ([`card_to_approve`]).
+///
+/// The enum is `#[non_exhaustive]`: a `match` outside this crate needs a wildcard
+/// arm. [`CardCheckRefusal::message`] has the text for every variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CardCheckRefusal {
+    /// The event is not a kanban approval request about this board, in its zone.
+    NotForThisBoard,
+    /// The request carries this tag more than once, or with no value, so it can
+    /// be read in more than one way.
+    UnclearTag(&'static str),
+    /// The request lacks this tag, which every card move's has.
+    MissingTag(&'static str),
+    /// The request also claims another case or panel than a card move's.
+    OtherCase,
+    /// The board has no such column, or two of that id.
+    ColumnNotShown,
+    /// The board shows no such card (never stored, in another zone, or deleted).
+    CardNotShown,
+    /// The request does not name the text it asks about ([`CARD_TEXT_TAG`]).
+    TextNotNamed,
+    /// The card shows other text than the request names.
+    TextDiffers,
+}
+
+impl CardCheckRefusal {
+    /// What to tell the approver.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::NotForThisBoard => "This request is not about a card on this board.",
+            Self::UnclearTag(_) => {
+                "This request says something twice or leaves it blank. Ask for the move again."
+            }
+            Self::MissingTag(_) => {
+                "This request leaves out part of what it asks for. Ask for the move again."
+            }
+            Self::OtherCase => {
+                "This request also claims to be about something other than a card move."
+            }
+            Self::ColumnNotShown => "The column this request names is not on the board.",
+            Self::CardNotShown => "The card this request is about is not on the board.",
+            Self::TextNotNamed => {
+                "This request does not name the card's text. Ask for the move again."
+            }
+            Self::TextDiffers => {
+                "The card's text is not what this request asks about. Ask for the move again."
+            }
+        }
+    }
+}
+
+/// A move an approver may sign for ([`card_to_approve`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoveToApprove {
+    /// The card, as its board shows it.
+    pub card: KanbanCard,
+    /// The column the approval will name, as the board has it.
+    pub column: BoardColumn,
+}
+
+/// The tags an approval depends on: what it copies from its request, what the
+/// relay holds the move to, and what says which case the request is.
+const APPROVAL_TAGS: [&str; 9] = [
+    "d",
+    "e",
+    "k",
+    "a",
+    "board",
+    "card_d",
+    "target_col",
+    CARD_TEXT_TAG,
+    crate::calendar::ZONE_TAG,
+];
+
+/// The value of the one tag `name`, `None` without one. Every reader of a tag
+/// that is there once, with a value, reads the same.
+fn only_value<'a>(
+    request: &'a NostrEvent,
+    name: &'static str,
+) -> Result<Option<&'a str>, CardCheckRefusal> {
+    let mut named = request
+        .tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == name));
+    let Some(tag) = named.next() else {
+        return Ok(None);
+    };
+    match tag.get(1) {
+        Some(value) if !value.is_empty() && named.next().is_none() => Ok(Some(value)),
+        _ => Err(CardCheckRefusal::UnclearTag(name)),
+    }
+}
+
+/// Whether a request claims a case or panel besides its card move. Exactly these
+/// do: a `d` outside the kanban namespace ([`is_kanban_approval_d`]); an `a` other
+/// than `30302:<pubkey>:<card_d>`; any `panel` tag, whatever its value; an `e`
+/// marked `appeal` or `supersedes`. No other tag is looked at.
+fn claims_other_case(request: &NostrEvent, card_d: Option<&str>) -> bool {
+    let is_the_card = |a: &str| {
+        parse_coord(a).is_some_and(|(kind, _, d)| kind == KIND_KANBAN_CARD && Some(d) == card_d)
+    };
+    !tag_value(request, "d").is_some_and(is_kanban_approval_d)
+        || tag_value(request, "a").is_some_and(|a| !is_the_card(a))
+        || request.tags.iter().any(|t| {
+            t.first().is_some_and(|n| n == "panel")
+                || (t.first().is_some_and(|n| n == "e")
+                    && t.get(3).is_some_and(|m| m == "appeal" || m == "supersedes"))
+        })
+}
+
+/// The move `request` asks for, as `board` shows it, if an approver may sign for
+/// it: the request must be about one card move and nothing else, say each thing
+/// once, and name the text the card shows.
+///
+/// - `d`, `k`, `a`, `board`, `card_d`, `target_col` and [`CARD_TEXT_TAG`] must each
+///   be there once, with a value.
+/// - `zone` and `e` may be absent. Present, each must be there once, with a value,
+///   and the zone must be the board's.
+/// - `panel` must be absent.
+/// - Any other tag is ignored.
+///
+/// The [`CARD_TEXT_TAG`] is the requester's own claim, and the relay holds the
+/// move to it, so an approver's client calls this before it signs an approving
+/// 31403 and shows the approver the card and column returned. Those are what the
+/// approval's tags will name ([`approval_response_tags`]). `versions` are the
+/// stored versions of the board's cards, in any order; they are folded here
+/// ([`fold_board_cards`]). A rejection needs no such check.
+///
+/// # Errors
+///
+/// The first reason not to approve, as [`CardCheckRefusal`] lists them.
+pub fn card_to_approve<I: IntoIterator<Item = KanbanCard>>(
+    board: &KanbanBoard,
+    versions: I,
+    request: &NostrEvent,
+) -> Result<MoveToApprove, CardCheckRefusal> {
+    if !is_kanban_approval_request(request) {
+        return Err(CardCheckRefusal::NotForThisBoard);
+    }
+    for name in APPROVAL_TAGS {
+        only_value(request, name)?;
+    }
+    for name in ["d", "a", "board", "card_d", "target_col"] {
+        only_value(request, name)?.ok_or(CardCheckRefusal::MissingTag(name))?;
+    }
+    let card_d = only_value(request, "card_d")?;
+    if claims_other_case(request, card_d) {
+        return Err(CardCheckRefusal::OtherCase);
+    }
+    if only_value(request, "board")? != Some(board.coord().as_str())
+        || only_value(request, crate::calendar::ZONE_TAG)?
+            .is_some_and(|zone| Some(zone) != board.zone.as_deref())
+    {
+        return Err(CardCheckRefusal::NotForThisBoard);
+    }
+    let card = fold_board_cards(board, versions)
+        .into_iter()
+        .find(|c| !c.deleted && card_d == Some(c.d_tag.as_str()))
+        .ok_or(CardCheckRefusal::CardNotShown)?;
+    if only_value(request, CARD_TEXT_TAG)?.is_none() {
+        return Err(CardCheckRefusal::TextNotNamed);
+    }
+    if !request_covers_text(request, &card) {
+        return Err(CardCheckRefusal::TextDiffers);
+    }
+    let target = only_value(request, "target_col")?;
+    let mut columns = board
+        .columns
+        .iter()
+        .filter(|c| target == Some(c.id.as_str()));
+    match (columns.next(), columns.next()) {
+        (Some(column), None) => Ok(MoveToApprove {
+            card,
+            column: column.clone(),
+        }),
+        _ => Err(CardCheckRefusal::ColumnNotShown),
+    }
+}
+
 /// Decide whether a card version that enters an approval column carries a
 /// valid, unspent, human approval.
 ///
@@ -1272,22 +1654,36 @@ pub fn evaluate_pending_move<F: Fn(&str) -> bool>(
     {
         return None;
     }
+    Some(request_decision(request, decisions, is_admin))
+}
+
+/// What the decisions say about one approval request, whether or not a card
+/// names it: a decision counts only if `is_admin(signer)` holds, it is not
+/// signed by the requester's own key and it binds the request through
+/// [`decision_request_link`]; the latest by `(created_at DESC, id ASC)` wins.
+/// [`Awaiting`](PendingMoveState::Awaiting) is no such decision among
+/// `decisions`.
+pub fn request_decision<F: Fn(&str) -> bool>(
+    request: &NostrEvent,
+    decisions: &[NostrEvent],
+    is_admin: F,
+) -> PendingMoveState {
     let latest = decisions
         .iter()
         .filter(|d| is_admin(&d.pubkey))
         .filter(|d| d.pubkey != request.pubkey)
         .filter_map(|d| parse_approval_decision(d).map(|p| (d, p)))
-        .filter(|(_, p)| p.request_id == *request_id)
+        .filter(|(_, p)| p.request_id == request.id)
         .min_by(|(a, _), (b, _)| {
             b.created_at
                 .cmp(&a.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-    Some(match latest {
+    match latest {
         None => PendingMoveState::Awaiting,
         Some((_, p)) if p.approved => PendingMoveState::Approved,
         Some(_) => PendingMoveState::Rejected,
-    })
+    }
 }
 
 // -- Calendar bridge ------------------------------------------------------------------
@@ -1329,29 +1725,476 @@ pub async fn create_card_due_event_signer(
         .map_err(|e| KanbanError::SigningFailed(e.to_string()))
 }
 
+// -- Amendment 1.2: pinned references ------------------------------------------------
+
+/// Board tag: `["agent_col", "<col-id>", "<agent-pubkey>", "<prompt-ref>"]`.
+pub const AGENT_COL_TAG: &str = "agent_col";
+/// Intent tag: `["prompt", "<prompt-ref>"]`.
+pub const PROMPT_TAG: &str = "prompt";
+/// Approval-request tag: `["result", "<url>#sha256=<hex>"]`.
+pub const RESULT_TAG: &str = "result";
+/// Approval-request tag: `["run", "<url>"]`, the run record.
+pub const RUN_TAG: &str = "run";
+/// Intent and approval-request tag: `["card_version", "<event-id>"]`, the
+/// card version dispatched or worked from.
+pub const CARD_VERSION_TAG: &str = "card_version";
+/// The longest reference accepted, in bytes: the most the forum's agent signer
+/// can be set to accept for one tag value.
+pub const MAX_REFERENCE_BYTES: usize = 1024;
+/// Prefix of the `d` tag of every agent intent ([`agent_intent_d`]).
+pub const AGENT_INTENT_D_PREFIX: &str = "kanban-intent:";
+/// How long an agent intent lives: its NIP-40 `expiration` is its
+/// `created_at` plus this many seconds (seven days).
+pub const AGENT_INTENT_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Why a reference was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ReferenceError {
+    /// Longer than [`MAX_REFERENCE_BYTES`].
+    #[error("reference is longer than 1024 bytes")]
+    TooLong,
+    /// A space, control, invisible or non-ASCII character.
+    #[error("reference has a character outside visible ASCII")]
+    Character,
+    /// Not spelled `https://`.
+    #[error("reference is not an https URL")]
+    NotHttps,
+    /// The host or port is not in the accepted form.
+    #[error("reference has an unacceptable host or port")]
+    Authority,
+    /// The path or query holds a character or escape that is not accepted.
+    #[error("reference has an unacceptable path or query")]
+    Path,
+    /// No `#sha256=` followed by exactly 64 lower-case hex digits.
+    #[error("reference does not end in #sha256=<64 lower-case hex>")]
+    Digest,
+}
+
+fn check_reference_text(s: &str) -> Result<(), ReferenceError> {
+    if s.len() > MAX_REFERENCE_BYTES {
+        return Err(ReferenceError::TooLong);
+    }
+    if !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(ReferenceError::Character);
+    }
+    Ok(())
+}
+
+fn check_url_tail(s: &str) -> Result<(), ReferenceError> {
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        let bad_escape = *b == b'%'
+            && !bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit));
+        if bad_escape || b"\"#<>\\^`{|}".contains(b) {
+            return Err(ReferenceError::Path);
+        }
+    }
+    Ok(())
+}
+
+/// A host whose last label is a number, decimal or `0x` hex, is read as an IPv4
+/// address by URL parsers, so it must be one, written as four decimal parts.
+fn ipv4_shaped_host_ok(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let numeric = last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    !numeric || host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// `https://<host>[:<port>][/path][?query]`, the host a lower-case DNS name or
+/// dotted IPv4 address. No user information and no IPv6 literal. Which
+/// addresses may be fetched (loopback, private, link-local) is not judged.
+fn check_https_url(url: &str) -> Result<(), ReferenceError> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or(ReferenceError::NotHttps)?;
+    let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let port_ok = port.is_none_or(|p| {
+        p.bytes().all(|b| b.is_ascii_digit()) && !p.starts_with('0') && p.parse::<u16>().is_ok()
+    });
+    if !host.split('.').all(label_ok) || !ipv4_shaped_host_ok(host) || !port_ok {
+        return Err(ReferenceError::Authority);
+    }
+    check_url_tail(tail)
+}
+
+/// A pinned reference: an `https` URL followed by `#sha256=` and the 64
+/// lower-case hex digits of the SHA-256 of the bytes it names. Used for prompt
+/// and result references. Parsing is strict, and a reference is never
+/// rewritten: [`Display`](std::fmt::Display) returns it as given.
+///
+/// Parsing is no address policy. A host that names a loopback, private or
+/// link-local address, directly or through DNS, is accepted here, so whatever
+/// fetches a reference must apply its own.
+///
+/// ```
+/// use nostr_bbs_core::kanban::PinnedRef;
+/// let text = format!("https://pod.example/p.md#sha256={}", "ab".repeat(32));
+/// let r = PinnedRef::parse(&text).unwrap();
+/// assert_eq!(r.url(), "https://pod.example/p.md");
+/// assert_eq!(r.sha256(), "ab".repeat(32));
+/// assert_eq!(r.to_string(), text);
+/// assert!(PinnedRef::parse("https://pod.example/p.md").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedRef(String);
+
+/// The fragment marker and digest at the end of a [`PinnedRef`].
+const PIN_SUFFIX_BYTES: usize = "#sha256=".len() + 64;
+
+impl PinnedRef {
+    /// Parse a reference, refusing every other spelling.
+    pub fn parse(s: &str) -> Result<Self, ReferenceError> {
+        check_reference_text(s)?;
+        let (url, fragment) = s.split_once('#').ok_or(ReferenceError::Digest)?;
+        if !fragment
+            .strip_prefix("sha256=")
+            .is_some_and(crate::coordinate::is_lower_hex64)
+        {
+            return Err(ReferenceError::Digest);
+        }
+        check_https_url(url)?;
+        Ok(Self(s.to_string()))
+    }
+
+    /// The URL, without the digest fragment.
+    pub fn url(&self) -> &str {
+        &self.0[..self.0.len() - PIN_SUFFIX_BYTES]
+    }
+
+    /// The expected SHA-256, as 64 lower-case hex digits.
+    pub fn sha256(&self) -> &str {
+        &self.0[self.0.len() - 64..]
+    }
+}
+
+impl std::fmt::Display for PinnedRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A run-record reference: an `https` URL under the same rules as
+/// [`PinnedRef`], with no digest required and any one fragment allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRef(String);
+
+impl RunRef {
+    /// Parse a run reference.
+    pub fn parse(s: &str) -> Result<Self, ReferenceError> {
+        check_reference_text(s)?;
+        let (url, fragment) = s.split_once('#').unwrap_or((s, ""));
+        check_https_url(url)?;
+        check_url_tail(fragment)?;
+        Ok(Self(s.to_string()))
+    }
+}
+
+impl std::fmt::Display for RunRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+// -- Amendment 1.2: agent columns ----------------------------------------------------
+
+/// A column that dispatches its cards to an agent, as far as the board's own
+/// definition and the caller's registry lookup allow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentColumn {
+    /// The agent column's id.
+    pub column: String,
+    /// The agent's public key.
+    pub agent: String,
+    /// The prompt the board pins for this column.
+    pub prompt: PinnedRef,
+    /// The approval column directly after [`column`](Self::column).
+    pub approval_column: String,
+}
+
+/// Why a column dispatches nothing although an `agent_col` tag names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AgentColumnRefusal {
+    /// The event is not a readable kanban board.
+    NotABoard,
+    /// The board carries a `zk` tag: its tags are not encrypted, so a prompt
+    /// reference on it would be readable where its text is not.
+    EncryptedBoard,
+    /// More than one `agent_col` tag names the column.
+    Duplicate,
+    /// The tag does not have exactly four elements.
+    Malformed,
+    /// The board defines no such column.
+    UnknownColumn,
+    /// The agent key is not 64 lower-case hex digits.
+    AgentPubkey,
+    /// The prompt is not a [`PinnedRef`].
+    Prompt,
+    /// The board's author is not a forum admin, or the caller could not tell.
+    AuthorNotAdmin,
+    /// The agent is the board's author.
+    AgentIsAuthor,
+    /// The agent's key is a forum admin's, or the caller could not tell.
+    AgentIsAdmin,
+    /// Column ids repeat, an order is missing, or the column or its successor
+    /// shares its order, so "directly after" has no single answer.
+    AmbiguousColumns,
+    /// The column directly after it is not an approval column.
+    NoApprovalColumn,
+    /// The caller's registry lookup does not list the agent as active.
+    AgentNotRegistered,
+}
+
+impl AgentColumnRefusal {
+    /// The stable machine token used in the vectors.
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::NotABoard => "agent_col_not_a_board",
+            Self::EncryptedBoard => "agent_col_encrypted_board",
+            Self::Duplicate => "agent_col_duplicate",
+            Self::Malformed => "agent_col_malformed",
+            Self::UnknownColumn => "agent_col_unknown_column",
+            Self::AgentPubkey => "agent_col_agent_key",
+            Self::Prompt => "agent_col_prompt",
+            Self::AuthorNotAdmin => "agent_col_author_not_admin",
+            Self::AgentIsAuthor => "agent_col_agent_is_author",
+            Self::AgentIsAdmin => "agent_col_agent_is_admin",
+            Self::AmbiguousColumns => "agent_col_ambiguous_columns",
+            Self::NoApprovalColumn => "agent_col_no_approval_column",
+            Self::AgentNotRegistered => "agent_col_agent_not_registered",
+        }
+    }
+}
+
+fn has_zk_tag(event: &NostrEvent) -> bool {
+    event
+        .tags
+        .iter()
+        .any(|t| t.first().is_some_and(|n| n == "zk"))
+}
+
+fn tags_named<'a>(event: &'a NostrEvent, name: &'a str) -> impl Iterator<Item = &'a Vec<String>> {
+    event
+        .tags
+        .iter()
+        .filter(move |t| t.first().is_some_and(|n| n == name))
+}
+
+/// The one column that follows `column` in order, when there is one answer.
+fn successor_column<'a>(
+    event: &'a NostrEvent,
+    column: &str,
+) -> Result<Option<&'a str>, AgentColumnRefusal> {
+    let ambiguous = AgentColumnRefusal::AmbiguousColumns;
+    let mut columns: Vec<(&str, u32)> = Vec::new();
+    for tag in tags_named(event, COL_TAG).filter(|t| t.len() >= 3) {
+        let order = tag.get(3).and_then(|o| o.parse().ok()).ok_or(ambiguous)?;
+        if columns.iter().any(|(id, _)| *id == tag[1]) {
+            return Err(ambiguous);
+        }
+        columns.push((&tag[1], order));
+    }
+    let own = columns
+        .iter()
+        .find(|(id, _)| *id == column)
+        .map(|c| c.1)
+        .ok_or(AgentColumnRefusal::UnknownColumn)?;
+    if columns.iter().filter(|c| c.1 == own).count() != 1 {
+        return Err(ambiguous);
+    }
+    let Some(next) = columns.iter().map(|c| c.1).filter(|o| *o > own).min() else {
+        return Ok(None);
+    };
+    let mut at_next = columns.iter().filter(|c| c.1 == next);
+    let first = at_next.next().map(|c| c.0);
+    if at_next.next().is_some() {
+        return Err(ambiguous);
+    }
+    Ok(first)
+}
+
+/// Everything about one column that the board alone decides.
+fn declared_agent_column(
+    event: &NostrEvent,
+    board: &KanbanBoard,
+    column: &str,
+    is_admin: &impl Fn(&str) -> Option<bool>,
+) -> Result<Option<AgentColumn>, AgentColumnRefusal> {
+    use AgentColumnRefusal as R;
+    let mut named =
+        tags_named(event, AGENT_COL_TAG).filter(|t| t.get(1).is_some_and(|c| c == column));
+    let Some(tag) = named.next() else {
+        return Ok(None);
+    };
+    if named.next().is_some() {
+        return Err(R::Duplicate);
+    }
+    let [_, _, agent, prompt] = tag.as_slice() else {
+        return Err(R::Malformed);
+    };
+    if has_zk_tag(event) {
+        return Err(R::EncryptedBoard);
+    }
+    if !crate::coordinate::is_lower_hex64(agent) {
+        return Err(R::AgentPubkey);
+    }
+    let prompt = PinnedRef::parse(prompt).map_err(|_| R::Prompt)?;
+    if is_admin(&board.pubkey) != Some(true) {
+        return Err(R::AuthorNotAdmin);
+    }
+    if *agent == board.pubkey {
+        return Err(R::AgentIsAuthor);
+    }
+    // Only a key the caller knows is no admin's may be an agent.
+    if is_admin(agent) != Some(false) {
+        return Err(R::AgentIsAdmin);
+    }
+    let approval_column = successor_column(event, column)?
+        .filter(|next| board.column_needs_approval(next))
+        .ok_or(R::NoApprovalColumn)?;
+    Ok(Some(AgentColumn {
+        column: column.to_string(),
+        agent: agent.clone(),
+        prompt,
+        approval_column: approval_column.to_string(),
+    }))
+}
+
+/// The agent column a card entering `column` is dispatched by.
+///
+/// `enabled` is the deployment's agent-column switch, off unless it says
+/// otherwise; when off the answer is `Ok(None)`. `is_active_agent` is the
+/// caller's registry lookup, answering `false` when it cannot tell. `is_admin`
+/// says whether a key is a forum admin now, asked of the relay, and `None` when
+/// the lookup failed or is missing; the caller must not answer `Some(false)`
+/// for that. Only an admin's board has agent columns, whoever it lists as
+/// maintainers, and an admin's key is no agent. `Ok(None)`
+/// means no tag names the column. Any `Err` means the column dispatches
+/// nothing. The caller verifies the board event's signature.
+pub fn agent_column(
+    board_event: &NostrEvent,
+    column: &str,
+    enabled: bool,
+    is_active_agent: impl Fn(&str) -> bool,
+    is_admin: impl Fn(&str) -> Option<bool>,
+) -> Result<Option<AgentColumn>, AgentColumnRefusal> {
+    if !enabled {
+        return Ok(None);
+    }
+    let board = KanbanBoard::from_event(board_event).ok_or(AgentColumnRefusal::NotABoard)?;
+    let found = declared_agent_column(board_event, &board, column, &is_admin)?;
+    if found.as_ref().is_some_and(|c| !is_active_agent(&c.agent)) {
+        return Err(AgentColumnRefusal::AgentNotRegistered);
+    }
+    Ok(found)
+}
+
+/// Check every `agent_col` tag of a board before saving or accepting it. The
+/// first refusal, with the column it names, refuses the board. A tag that
+/// names no column is refused here, and disables no column in [`agent_column`].
+pub fn validate_agent_columns(
+    board_event: &NostrEvent,
+    is_active_agent: impl Fn(&str) -> bool,
+    is_admin: impl Fn(&str) -> Option<bool>,
+) -> Result<Vec<AgentColumn>, (Option<String>, AgentColumnRefusal)> {
+    if KanbanBoard::from_event(board_event).is_none() {
+        return Err((None, AgentColumnRefusal::NotABoard));
+    }
+    let mut out: Vec<AgentColumn> = Vec::new();
+    for tag in tags_named(board_event, AGENT_COL_TAG) {
+        let column = tag.get(1).ok_or((None, AgentColumnRefusal::Malformed))?;
+        match agent_column(board_event, column, true, &is_active_agent, &is_admin) {
+            Ok(Some(found)) => out.push(found),
+            Ok(None) => {}
+            Err(refusal) => return Err((Some(column.clone()), refusal)),
+        }
+    }
+    Ok(out)
+}
+
 // -- Agent dispatch -------------------------------------------------------------------
 
+/// The `d` tag of an agent intent: [`AGENT_INTENT_D_PREFIX`] and the SHA-256,
+/// in lower-case hex, of these five lines joined by `\n` with no final newline:
+/// `kanban-intent-v1`, the card version's event id, the agent key, the prompt
+/// reference (empty when there is none), and the SHA-256 in hex of the intent's
+/// content bytes.
+///
+/// The writer and any reader compute it from the intent itself. A different
+/// card version, agent, prompt or task text gives a different `d`, so one
+/// dispatch does not replace another at the relay; publishing the same
+/// dispatch again replaces only itself.
+pub fn agent_intent_d(
+    card_version: &str,
+    agent_pubkey: &str,
+    prompt: Option<&str>,
+    content: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let preimage = [
+        "kanban-intent-v1",
+        card_version,
+        agent_pubkey,
+        prompt.unwrap_or(""),
+        &hex::encode(Sha256::digest(content.as_bytes())),
+    ]
+    .join("\n");
+    format!(
+        "{AGENT_INTENT_D_PREFIX}{}",
+        hex::encode(Sha256::digest(preimage.as_bytes()))
+    )
+}
+
+/// Who can read the intent, compared with who can read its card: a property of
+/// the deployment that the caller states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentReaders {
+    /// Nobody can read the intent who cannot read the card.
+    WithinCardReaders,
+    /// Somebody can, or the caller does not know.
+    BeyondCardReaders,
+}
+
+/// A card version whose text is not encrypted.
+fn plain_card(event: &NostrEvent) -> Result<KanbanCard, KanbanError> {
+    let card = KanbanCard::from_event(event)
+        .filter(|c| !c.deleted)
+        .ok_or(KanbanError::NotALiveCard)?;
+    if has_zk_tag(event) {
+        return Err(KanbanError::EncryptedCard);
+    }
+    Ok(card)
+}
+
 /// Build a kind-38000 agent intent dispatching `card` to `agent_pubkey`, using
-/// a [`Signer`]. The content is a JSON task envelope the agentbox bridge
-/// forwards to the agent's inbox.
+/// a [`Signer`]. The content is a JSON task envelope forwarded to the agent.
+///
+/// The intent carries its own `d` ([`agent_intent_d`]), the card version and a
+/// NIP-40 `expiration` ([`AGENT_INTENT_TTL_SECS`]). It carries no prompt: see
+/// [`create_agent_prompt_intent_signer`].
 pub async fn create_agent_intent_signer(
     signer: &dyn Signer,
     card: &KanbanCard,
     agent_pubkey: &str,
     instructions: &str,
 ) -> Result<NostrEvent, KanbanError> {
-    // `actor` names the agent explicitly. Without it a consumer that falls back
-    // to the `a` coordinate would read the card's own d-tag as the actor.
-    let mut tags = vec![
-        vec!["p".to_string(), agent_pubkey.to_string()],
-        vec!["actor".to_string(), agent_pubkey.to_string()],
-        vec!["a".to_string(), card_coord(&card.pubkey, &card.d_tag)],
-        vec!["board".to_string(), card.board.clone()],
-        vec!["card_d".to_string(), card.d_tag.clone()],
-    ];
-    if let Some(z) = &card.zone {
-        tags.push(vec![crate::calendar::ZONE_TAG.to_string(), z.clone()]);
-    }
     let content = crate::governance::canonical_json_string(&serde_json::json!({
         "type": "kanban_card_task",
         "title": card.title,
@@ -1362,9 +2205,75 @@ pub async fn create_agent_intent_signer(
         "due": card.due,
         "instructions": instructions,
     }));
+    sign_agent_intent(signer, card, agent_pubkey, None, content).await
+}
+
+/// The intent for a card that entered an agent column: the tags of
+/// [`create_agent_intent_signer`] with `["prompt", <prompt-ref>]`. Its content
+/// is only `{"type":"kanban_card_task","instructions":<instructions>}`: it does
+/// not repeat the card, which the agent reads with its own access.
+///
+/// Refused when the card version is not a live card, carries a `zk` tag, or is
+/// zone-bound while `readers` is [`IntentReaders::BeyondCardReaders`]; and when
+/// the agent key is not 64 lower-case hex digits.
+pub async fn create_agent_prompt_intent_signer(
+    signer: &dyn Signer,
+    card_event: &NostrEvent,
+    agent_pubkey: &str,
+    prompt: &PinnedRef,
+    readers: IntentReaders,
+    instructions: &str,
+) -> Result<NostrEvent, KanbanError> {
+    let card = plain_card(card_event)?;
+    if !crate::coordinate::is_lower_hex64(agent_pubkey) {
+        return Err(KanbanError::InvalidKey("agent key".to_string()));
+    }
+    if card.zone.is_some() && readers == IntentReaders::BeyondCardReaders {
+        return Err(KanbanError::IntentReadableBeyondCard);
+    }
+    let content = crate::governance::canonical_json_string(&serde_json::json!({
+        "type": "kanban_card_task",
+        "instructions": instructions,
+    }));
+    sign_agent_intent(signer, &card, agent_pubkey, Some(prompt), content).await
+}
+
+async fn sign_agent_intent(
+    signer: &dyn Signer,
+    card: &KanbanCard,
+    agent_pubkey: &str,
+    prompt: Option<&PinnedRef>,
+    content: String,
+) -> Result<NostrEvent, KanbanError> {
+    let prompt = prompt.map(PinnedRef::to_string);
+    let created_at = now_secs();
+    // `actor` names the agent explicitly. Without it a consumer that falls back
+    // to the `a` coordinate would read the card's own d-tag as the actor.
+    let mut tags = vec![
+        vec![
+            "d".to_string(),
+            agent_intent_d(&card.id, agent_pubkey, prompt.as_deref(), &content),
+        ],
+        vec!["p".to_string(), agent_pubkey.to_string()],
+        vec!["actor".to_string(), agent_pubkey.to_string()],
+        vec!["a".to_string(), card_coord(&card.pubkey, &card.d_tag)],
+        vec!["board".to_string(), card.board.clone()],
+        vec!["card_d".to_string(), card.d_tag.clone()],
+        vec![CARD_VERSION_TAG.to_string(), card.id.clone()],
+    ];
+    if let Some(z) = &card.zone {
+        tags.push(vec![crate::calendar::ZONE_TAG.to_string(), z.clone()]);
+    }
+    if let Some(p) = prompt {
+        tags.push(vec![PROMPT_TAG.to_string(), p]);
+    }
+    tags.push(vec![
+        "expiration".to_string(),
+        created_at.saturating_add(AGENT_INTENT_TTL_SECS).to_string(),
+    ]);
     let unsigned = UnsignedEvent {
         pubkey: signer.public_key().to_string(),
-        created_at: now_secs(),
+        created_at,
         kind: KIND_AGENT_INTENT,
         tags,
         content,
@@ -1373,6 +2282,857 @@ pub async fn create_agent_intent_signer(
         .sign_event(unsigned)
         .await
         .map_err(|e| KanbanError::SigningFailed(e.to_string()))
+}
+
+/// An agent intent as read by [`parse_agent_intent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentIntent {
+    /// The agent the intent addresses (`p`, equal to `actor`).
+    pub agent: String,
+    /// The card coordinate (`a`).
+    pub card: String,
+    /// The board coordinate.
+    pub board: String,
+    /// The card's `d` tag.
+    pub card_d: String,
+    /// The card version dispatched; absent on older intents.
+    pub card_version: Option<String>,
+    /// The pinned prompt, when the intent carries one.
+    pub prompt: Option<PinnedRef>,
+    /// The intent's `d`; absent on older intents.
+    pub d_tag: Option<String>,
+    /// NIP-40 expiry, when carried.
+    pub expires_at: Option<u64>,
+}
+
+/// Why [`parse_agent_intent`] refused an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IntentRefusal {
+    /// Not kind 38000.
+    Kind,
+    /// A required tag is missing, or a tag is repeated or malformed.
+    Tags,
+    /// `p` and `actor` differ or are not a public key.
+    Agent,
+    /// The prompt is not a [`PinnedRef`].
+    Prompt,
+    /// The `d` is not the one [`agent_intent_d`] derives from the intent.
+    D,
+    /// An intent with a prompt whose content is not an object of exactly
+    /// `type` (`kanban_card_task`) and a string `instructions`.
+    Content,
+}
+
+impl IntentRefusal {
+    /// The stable machine token used in the vectors.
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::Kind => "intent_kind",
+            Self::Tags => "intent_tags",
+            Self::Agent => "intent_agent",
+            Self::Prompt => "intent_prompt",
+            Self::D => "intent_d",
+            Self::Content => "intent_content",
+        }
+    }
+}
+
+/// The value of the tag `name` when it appears at most once, as a pair.
+fn single<'a>(event: &'a NostrEvent, name: &'a str) -> Result<Option<&'a str>, ()> {
+    let mut found = tags_named(event, name);
+    let first = found.next();
+    match (first, found.next()) {
+        (None, _) => Ok(None),
+        (Some(t), None) if t.len() == 2 => Ok(Some(&t[1])),
+        _ => Err(()),
+    }
+}
+
+/// The content of an intent that has a prompt. The derived reader refuses
+/// unknown and repeated keys.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptContent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[allow(dead_code)]
+    instructions: String,
+}
+
+fn is_prompt_content(content: &str) -> bool {
+    // An object: the derived reader would also take an array in field order.
+    content.trim_start().starts_with('{')
+        && serde_json::from_str::<PromptContent>(content)
+            .is_ok_and(|body| body.kind == "kanban_card_task")
+}
+
+/// Read an agent intent. An intent with no `d` tag, as written before this
+/// amendment, is accepted; one with a `d` must carry the card version it was
+/// derived from. The content of an intent with a prompt is an object of exactly
+/// `type` (`kanban_card_task`) and the string `instructions`. A `zone` or
+/// `expiration` tag that is repeated, or an `expiration` that is not a number,
+/// is refused. The caller verifies the signature, the age and the sender.
+pub fn parse_agent_intent(event: &NostrEvent) -> Result<AgentIntent, IntentRefusal> {
+    use IntentRefusal as R;
+    if event.kind != KIND_AGENT_INTENT {
+        return Err(R::Kind);
+    }
+    let optional = |name| single(event, name).map_err(|()| R::Tags);
+    let required = |name| optional(name)?.ok_or(R::Tags);
+    let agent = required("p")?;
+    if required("actor")? != agent || !crate::coordinate::is_lower_hex64(agent) {
+        return Err(R::Agent);
+    }
+    let card_version = optional(CARD_VERSION_TAG)?;
+    if card_version.is_some_and(|v| !crate::coordinate::is_lower_hex64(v)) {
+        return Err(R::Tags);
+    }
+    let prompt = optional(PROMPT_TAG)?
+        .map(PinnedRef::parse)
+        .transpose()
+        .map_err(|_| R::Prompt)?;
+    if prompt.is_some() && !is_prompt_content(&event.content) {
+        return Err(R::Content);
+    }
+    optional(crate::calendar::ZONE_TAG)?;
+    let expires_at = match optional("expiration")? {
+        None => None,
+        Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => Some(v.parse().map_err(|_| R::Tags)?),
+        Some(_) => return Err(R::Tags),
+    };
+    // At most one `d`, with a value and nothing after it; the value is the one
+    // the event is stored under.
+    optional("d").map_err(|_| R::D)?;
+    let d_tag = crate::governance::extract_d_tag(&event.tags);
+    if let Some(d) = d_tag {
+        let text = prompt.as_ref().map(PinnedRef::to_string);
+        let derived =
+            card_version.map(|v| agent_intent_d(v, agent, text.as_deref(), &event.content));
+        if derived.as_deref() != Some(d) {
+            return Err(R::D);
+        }
+    }
+    Ok(AgentIntent {
+        agent: agent.to_string(),
+        card: required("a")?.to_string(),
+        board: required("board")?.to_string(),
+        card_d: required("card_d")?.to_string(),
+        card_version: card_version.map(str::to_string),
+        prompt,
+        d_tag: d_tag.map(str::to_string),
+        expires_at,
+    })
+}
+
+// -- Amendment 1.2: results on approval requests --------------------------------------
+
+/// What an agent's approval request says it produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardResult {
+    /// The pinned result.
+    pub result: PinnedRef,
+    /// The run record.
+    pub run: RunRef,
+    /// The card version the agent worked from, as a record. The relay keeps
+    /// only an author's newest version, so a reader may not hold it.
+    pub card_version: String,
+    /// The request's [`CARD_TEXT_TAG`]: the digest of the text the result is
+    /// for, which decides whether a card still matches it.
+    pub card_text: String,
+    /// The title the request shows the approver (`fields.card_title`). The
+    /// checks hold it to the title of the card.
+    pub card_title: String,
+}
+
+/// Why [`read_card_result`] refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CardResultRefusal {
+    /// Not a kanban approval request in the kanban namespace.
+    NotARequest,
+    /// Some of `result`, `run` and `card_version` without the rest, or without
+    /// `a`, `board`, `card_d`, `target_col` or `card_text`.
+    Incomplete,
+    /// A `k`, `a`, `board`, `card_d`, `target_col`, `card_text`, `d`, `zone`,
+    /// `e`, `result`, `run` or `card_version` tag appears twice.
+    Duplicate,
+    /// A tag named under [`Duplicate`](Self::Duplicate) has no value, or a
+    /// result tag, `card_text`, `target_col`, `card_d` or `board` does not
+    /// have exactly two elements.
+    Malformed,
+    /// `a` is not `30302:<pubkey>:<card_d>`.
+    Coordinate,
+    /// The request also claims another case or panel, as [`card_to_approve`]
+    /// judges it: a `panel` tag, or an `e` marked `appeal` or `supersedes`.
+    OtherCase,
+    /// `result` is not a [`PinnedRef`] of at most
+    /// [`MAX_RESULT_REFERENCE_BYTES`].
+    Reference,
+    /// `run` is not a [`RunRef`] of at most [`MAX_RESULT_REFERENCE_BYTES`].
+    Run,
+    /// `card_version` is not an event id.
+    CardVersion,
+    /// `card_text` is not a digest.
+    CardText,
+    /// The content's `fields` have no `card_title`, or do not repeat `card_d`,
+    /// `board`, `target_col`, `result`, `run` and `card_version` as the tags
+    /// have them.
+    Fields,
+    /// The title, card id or target column is longer than 200 characters.
+    TooLong,
+    /// The title, card id or target column shows nothing.
+    NoVisibleText,
+    /// The title, card id or target column holds a refused character.
+    UnsafeText,
+    /// The readable text is not the builder's line for the title and target,
+    /// with any note on that line, followed by the result and run.
+    NotInText,
+}
+
+impl CardResultRefusal {
+    /// The stable machine token used in the vectors.
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::NotARequest => "card_result_not_a_request",
+            Self::Incomplete => "card_result_incomplete",
+            Self::Duplicate => "card_result_duplicate",
+            Self::Malformed => "card_result_malformed",
+            Self::Coordinate => "card_result_coordinate",
+            Self::OtherCase => "card_result_other_case",
+            Self::Reference => "card_result_reference",
+            Self::Run => "card_result_run",
+            Self::CardVersion => "card_result_card_version",
+            Self::CardText => "card_result_card_text",
+            Self::Fields => "card_result_fields",
+            Self::TooLong => "card_result_too_long",
+            Self::UnsafeText => "card_result_unsafe_text",
+            Self::NoVisibleText => "card_result_no_visible_text",
+            Self::NotInText => "card_result_not_in_text",
+        }
+    }
+}
+
+/// The last two lines of a result request's `reasoning`.
+fn result_lines(result: &PinnedRef, run: &RunRef) -> String {
+    format!("\nResult: {result}\nRun: {run}")
+}
+
+/// Read the result a kanban approval request carries. `Ok(None)` is a request
+/// with no result. Any `Err` means no result is to be shown from it. The
+/// caller verifies the signature; [`requests_answering_card`] and the checks
+/// before writing also hold the signer and target to the board.
+pub fn read_card_result(request: &NostrEvent) -> Result<Option<CardResult>, CardResultRefusal> {
+    use CardResultRefusal as R;
+    let case = crate::governance::extract_d_tag(&request.tags).unwrap_or("");
+    if !is_kanban_approval_request(request) || !is_kanban_approval_d(case) {
+        return Err(R::NotARequest);
+    }
+    for name in APPROVAL_TAGS {
+        let mut tags = tags_named(request, name);
+        let Some(tag) = tags.next() else { continue };
+        if tags.next().is_some() {
+            return Err(R::Duplicate);
+        }
+        if tag.get(1).is_none_or(String::is_empty) {
+            return Err(R::Malformed);
+        }
+    }
+    let found = [
+        RESULT_TAG,
+        RUN_TAG,
+        CARD_VERSION_TAG,
+        CARD_TEXT_TAG,
+        "target_col",
+        "card_d",
+        "board",
+        "a",
+    ]
+    .map(|name| tags_named(request, name).collect::<Vec<_>>());
+    if found[..3].iter().all(Vec::is_empty) {
+        return Ok(None);
+    }
+    if found.iter().any(|f| f.len() > 1) {
+        return Err(R::Duplicate);
+    }
+    let [Some(result), Some(run), Some(version), Some(text), Some(target), Some(card_d), Some(board), Some(a)] =
+        found.map(|f| f.first().copied())
+    else {
+        return Err(R::Incomplete);
+    };
+    let (
+        [_, result],
+        [_, run],
+        [_, version],
+        [_, text],
+        [_, target],
+        [_, card_d],
+        [_, board],
+        [_, a],
+    ) = (
+        result.as_slice(),
+        run.as_slice(),
+        version.as_slice(),
+        text.as_slice(),
+        target.as_slice(),
+        card_d.as_slice(),
+        board.as_slice(),
+        a.as_slice(),
+    )
+    else {
+        return Err(R::Malformed);
+    };
+    // The card the request is about: `30302:<pubkey>:<card_d>`, and nothing else.
+    let names_the_card = a
+        .strip_prefix("30302:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(pubkey, d)| crate::coordinate::is_lower_hex64(pubkey) && d == card_d);
+    if !names_the_card {
+        return Err(R::Coordinate);
+    }
+    if claims_other_case(request, Some(card_d)) {
+        return Err(R::OtherCase);
+    }
+    if result.len() > MAX_RESULT_REFERENCE_BYTES {
+        return Err(R::Reference);
+    }
+    if run.len() > MAX_RESULT_REFERENCE_BYTES {
+        return Err(R::Run);
+    }
+    let result = PinnedRef::parse(result).map_err(|_| R::Reference)?;
+    let run = RunRef::parse(run).map_err(|_| R::Run)?;
+    if !crate::coordinate::is_lower_hex64(version) {
+        return Err(R::CardVersion);
+    }
+    if !crate::coordinate::is_lower_hex64(text) {
+        return Err(R::CardText);
+    }
+    let body: serde_json::Value = serde_json::from_str(&request.content).unwrap_or_default();
+    let repeated = [
+        ("card_d", card_d.clone()),
+        ("board", board.clone()),
+        ("target_col", target.clone()),
+        ("result", result.to_string()),
+        ("run", run.to_string()),
+        ("card_version", version.clone()),
+    ];
+    let field = |name: &str| body["fields"][name].as_str();
+    let card_title = field("card_title").ok_or(R::Fields)?;
+    if repeated
+        .iter()
+        .any(|(name, value)| field(name) != Some(value))
+    {
+        return Err(R::Fields);
+    }
+    let refusal = |e| match e {
+        KanbanError::NoVisibleText => R::NoVisibleText,
+        KanbanError::TextTooLong => R::TooLong,
+        _ => R::UnsafeText,
+    };
+    let title = quoted_request_text(card_title).map_err(refusal)?;
+    quoted_request_text(card_d).map_err(refusal)?;
+    let column = quoted_request_text(target).map_err(refusal)?;
+    // One line of text as the builder writes it, then the result and run.
+    let line = move_line(&title, &column);
+    let note = body["reasoning"]
+        .as_str()
+        .and_then(|text| text.strip_suffix(&result_lines(&result, &run)))
+        .and_then(|head| head.strip_prefix(&line))
+        .filter(|rest| rest.is_empty() || rest.starts_with(NOTE_SEPARATOR));
+    if !note.is_some_and(|rest| !rest.chars().any(is_refused_request_char)) {
+        return Err(R::NotInText);
+    }
+    Ok(Some(CardResult {
+        result,
+        run,
+        card_version: version.clone(),
+        card_text: text.clone(),
+        card_title: card_title.to_string(),
+    }))
+}
+
+/// The longest result or run reference a result request carries, in bytes. A
+/// prompt reference may be as long as [`MAX_REFERENCE_BYTES`].
+pub const MAX_RESULT_REFERENCE_BYTES: usize = 512;
+
+/// What stands between the first line of a result request and its note.
+const NOTE_SEPARATOR: &str = " — ";
+
+/// The first line of a result request's `reasoning`, before any note, from the
+/// title and column as [`quoted_request_text`] gives them: neither can end its
+/// own quotation.
+fn move_line(title: &str, column: &str) -> String {
+    format!("Move card {title} to column {column}")
+}
+
+/// Build the approval request by which an agent returns a result: the request
+/// of [`create_card_approval_request_signer`] with `["result", …]`,
+/// `["run", …]` and `["card_version", …]`, its readable text ending in the
+/// result and run. The agent signs this and no card.
+///
+/// Refused when `card_event` is not a live card or carries a `zk` tag, and when
+/// the title, card id or `target_col`, in that order, holds a refused character
+/// ([`KanbanError::UnsafeText`]), shows nothing
+/// ([`KanbanError::NoVisibleText`]) or is longer than 200 characters
+/// ([`KanbanError::TextTooLong`]); the contract lists the characters. Refused
+/// characters in the note become spaces. The title and column stand in the
+/// readable text as JSON string literals.
+pub async fn create_card_result_approval_request_signer(
+    signer: &dyn Signer,
+    card_event: &NostrEvent,
+    target_col: &str,
+    result: &PinnedRef,
+    run: &RunRef,
+    note: &str,
+) -> Result<NostrEvent, KanbanError> {
+    let card = plain_card(card_event)?;
+    if result.to_string().len() > MAX_RESULT_REFERENCE_BYTES
+        || run.to_string().len() > MAX_RESULT_REFERENCE_BYTES
+    {
+        return Err(KanbanError::ResultReferenceTooLong);
+    }
+    let title = quoted_request_text(&card.title)?;
+    quoted_request_text(&card.d_tag)?;
+    let column = quoted_request_text(target_col)?;
+    let mut summary = move_line(&title, &column);
+    if !note.is_empty() {
+        summary.push_str(NOTE_SEPARATOR);
+        summary.push_str(&note.replace(is_refused_request_char, " "));
+    }
+    summary.push_str(&result_lines(result, run));
+    let content = crate::governance::canonical_json_string(&serde_json::json!({
+        "fields": {
+            "card_title": card.title,
+            "card_d": card.d_tag,
+            "board": card.board,
+            "target_col": target_col,
+            "result": result.to_string(),
+            "run": run.to_string(),
+            "card_version": card.id,
+        },
+        "reasoning": summary,
+        "risk_tier": "medium",
+    }));
+    let mut tags = approval_request_tags(&card, target_col);
+    tags.push(vec![RESULT_TAG.to_string(), result.to_string()]);
+    tags.push(vec![RUN_TAG.to_string(), run.to_string()]);
+    tags.push(vec![CARD_VERSION_TAG.to_string(), card.id.clone()]);
+    let unsigned = UnsignedEvent {
+        pubkey: signer.public_key().to_string(),
+        created_at: now_secs(),
+        kind: crate::governance::KIND_ACTION_REQUEST,
+        tags,
+        content,
+    };
+    signer
+        .sign_event(unsigned)
+        .await
+        .map_err(|e| KanbanError::SigningFailed(e.to_string()))
+}
+
+/// What a reader shows for one result request against the card as it is now.
+/// Declared in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResultStanding {
+    /// The card matches the result and its `pending_move` names this request.
+    Named,
+    /// The card's `pending_move` names this request, and this board does not
+    /// take it; the board may have changed since.
+    NotTaken,
+    /// The card matches the result and has no `pending_move`.
+    Open,
+    /// The card matches the result and its `pending_move` names another
+    /// request.
+    NotChosen,
+    /// The card, its text unchanged, is in the request's target column. Which
+    /// request took it there is not told: the move carries no `pending_move`,
+    /// and the relay keeps only an author's newest version.
+    MovedOn,
+    /// The decision the caller knows of rejects the request.
+    Rejected,
+    /// The request's `card_text` or title is not that of the card text it
+    /// names: it was made from different text.
+    OtherText,
+    /// The card's text differs, or it is deleted or elsewhere.
+    Changed,
+}
+
+impl ResultStanding {
+    /// The stable machine token used in the vectors.
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::Named => "named",
+            Self::NotTaken => "not_taken",
+            Self::Open => "open",
+            Self::NotChosen => "not_chosen",
+            Self::MovedOn => "moved_on",
+            Self::Rejected => "rejected",
+            Self::OtherText => "other_text",
+            Self::Changed => "changed",
+        }
+    }
+}
+
+/// One request that answers a card, from [`requests_answering_card`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnsweringRequest {
+    /// The kind-31402 event id.
+    pub request_id: String,
+    /// The key that signed it.
+    pub requester: String,
+    /// The request's `created_at`.
+    pub created_at: u64,
+    /// What it says was produced.
+    pub result: CardResult,
+    /// How it stands against the current card.
+    pub standing: ResultStanding,
+}
+
+/// Why a person's client writes nothing for a result request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResultWriteRefusal {
+    /// Not a result request this board takes for one of its cards.
+    Request,
+    /// The card does not match the result, or its `pending_move` is not what
+    /// this step needs.
+    Changed,
+    /// The current version's author is not one the board accepts.
+    Author,
+    /// The card's `pending_move` names the request and this board does not take
+    /// it.
+    NotTaken,
+    /// The request was made from different text.
+    OtherText,
+    /// The request has been rejected.
+    Rejected,
+    /// The move was asked for without a known approval.
+    NotApproved,
+}
+
+impl ResultWriteRefusal {
+    /// The stable machine token used in the vectors.
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::Request => "card_check_request",
+            Self::Changed => "card_check_changed",
+            Self::Author => "card_check_author",
+            Self::NotTaken => "card_check_not_taken",
+            Self::OtherText => "card_check_other_text",
+            Self::Rejected => "card_check_rejected",
+            Self::NotApproved => "card_check_not_approved",
+        }
+    }
+}
+
+/// A result request for a card of the board, as far as the board and the
+/// request tell.
+struct Answer<'a> {
+    result: CardResult,
+    card_d: &'a str,
+    target: &'a str,
+    /// The agent column whose agent signed the request, when the approval
+    /// column directly after it is the target. Without one the board does not
+    /// take the request.
+    column: Option<String>,
+}
+
+fn answer<'a>(
+    board_event: &NostrEvent,
+    board: &KanbanBoard,
+    request: &'a NostrEvent,
+    is_admin: &impl Fn(&str) -> Option<bool>,
+) -> Option<Answer<'a>> {
+    let result = read_card_result(request).ok()??;
+    let card_d = tag_value(request, "card_d")?;
+    let target = tag_value(request, "target_col")?;
+    // As `card_to_approve` judges it: the board it names and, with a zone tag,
+    // the board's zone.
+    if tag_value(request, "board") != Some(&board.coord())
+        || read_zone_tag(request).is_some_and(|zone| Some(zone) != board.zone.as_deref())
+    {
+        return None;
+    }
+    let column = tags_named(board_event, AGENT_COL_TAG)
+        .filter_map(|tag| declared_agent_column(board_event, board, tag.get(1)?, is_admin).ok()?)
+        .find(|c| c.agent == request.pubkey && c.approval_column == target)
+        .map(|c| c.column);
+    Some(Answer {
+        result,
+        card_d,
+        target,
+        column,
+    })
+}
+
+/// Whether the request contradicts a version the caller holds: the one it names
+/// has another text, or a version with its text has another title than the one
+/// it shows. Only versions the board holds are asked.
+fn made_from_other_text(
+    board: &KanbanBoard,
+    result: &CardResult,
+    versions: &[KanbanCard],
+    now: Option<&KanbanCard>,
+) -> bool {
+    let has_text = |c: &KanbanCard| card_text_digest(&c.title, &c.description) == result.card_text;
+    let named = || {
+        versions
+            .iter()
+            .filter(|c| board.holds(c) && c.id == result.card_version)
+    };
+    named().any(|c| !has_text(c))
+        || named()
+            .chain(now)
+            .any(|c| has_text(c) && c.title != result.card_title)
+}
+
+/// The current version of one of the board's cards among `versions`.
+fn current_version(
+    board: &KanbanBoard,
+    versions: &[KanbanCard],
+    card_d: &str,
+) -> Option<KanbanCard> {
+    let of_card = versions.iter().filter(|c| c.d_tag == card_d).cloned();
+    fold_board_cards(board, of_card).pop()
+}
+
+/// A version's author counts when they may write to the board's zone; on a
+/// board with no zone, when they are its author or a maintainer.
+fn author_accepted(
+    board: &KanbanBoard,
+    version: &KanbanCard,
+    may_write: &impl Fn(&str) -> bool,
+) -> bool {
+    match board.zone {
+        Some(_) => may_write(&version.pubkey),
+        None => version.pubkey == board.pubkey || board.maintainers.contains(&version.pubkey),
+    }
+}
+
+/// How a request stands against the current version, whose author the caller
+/// has judged. `None` is a request the board does not take and no
+/// `pending_move` names: anyone can publish one.
+fn standing(
+    board: &KanbanBoard,
+    answer: &Answer<'_>,
+    request_id: &str,
+    versions: &[KanbanCard],
+    now: Option<&KanbanCard>,
+    decision: PendingMoveState,
+) -> Option<ResultStanding> {
+    let pending = now.and_then(|c| c.pending_move.as_ref());
+    let named = pending.is_some_and(|(_, id)| id == request_id);
+    if answer.column.is_none() && !named {
+        return None;
+    }
+    if decision == PendingMoveState::Rejected {
+        return Some(ResultStanding::Rejected);
+    }
+    let Some(column) = &answer.column else {
+        return Some(ResultStanding::NotTaken);
+    };
+    if made_from_other_text(board, &answer.result, versions, now) {
+        return Some(ResultStanding::OtherText);
+    }
+    let Some(now) = now.filter(|now| {
+        !now.deleted && card_text_digest(&now.title, &now.description) == answer.result.card_text
+    }) else {
+        return Some(ResultStanding::Changed);
+    };
+    if now.column == answer.target {
+        return Some(ResultStanding::MovedOn);
+    }
+    if now.column != *column {
+        return Some(ResultStanding::Changed);
+    }
+    Some(match pending {
+        None => ResultStanding::Open,
+        Some(_) if !named => ResultStanding::NotChosen,
+        Some((target, _)) if target == answer.target => ResultStanding::Named,
+        Some(_) => ResultStanding::Changed,
+    })
+}
+
+/// The result requests for one card, in the order a reader lists them: by
+/// [`ResultStanding`], then newest first, then lowest id. No request is chosen
+/// for the person when several are [`Open`](ResultStanding::Open).
+///
+/// A request is listed when the board takes it (see
+/// [`check_before_pending_move`]) or the card's `pending_move` names it. A card
+/// whose current version the board does not hold or whose author is not
+/// accepted reads as changed. `decision` gives what the caller knows of a
+/// request id ([`request_decision`]), answering
+/// [`Awaiting`](PendingMoveState::Awaiting) when it knows of no decision. Pass
+/// only requests whose signatures are verified, whose signers are registered
+/// agents or whose ids a `pending_move` names, and a verified board event.
+pub fn requests_answering_card(
+    board_event: &NostrEvent,
+    versions: &[KanbanCard],
+    card_d: &str,
+    requests: &[NostrEvent],
+    may_write: impl Fn(&str) -> bool,
+    decision: impl Fn(&str) -> PendingMoveState,
+    is_admin: impl Fn(&str) -> Option<bool>,
+) -> Vec<AnsweringRequest> {
+    let Some(board) = KanbanBoard::from_event(board_event) else {
+        return Vec::new();
+    };
+    let current = current_version(&board, versions, card_d)
+        .filter(|now| author_accepted(&board, now, &may_write));
+    let mut out: Vec<AnsweringRequest> = requests
+        .iter()
+        .filter_map(|request| {
+            let answer = answer(board_event, &board, request, &is_admin)?;
+            if answer.card_d != card_d {
+                return None;
+            }
+            let standing = standing(
+                &board,
+                &answer,
+                &request.id,
+                versions,
+                current.as_ref(),
+                decision(&request.id),
+            )?;
+            Some(AnsweringRequest {
+                request_id: request.id.clone(),
+                requester: request.pubkey.clone(),
+                created_at: request.created_at,
+                result: answer.result,
+                standing,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.standing
+            .cmp(&b.standing)
+            .then(b.created_at.cmp(&a.created_at))
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    out
+}
+
+/// The current version, when the request stands against it as `wanted`, and
+/// the request's target column.
+fn checked_current(
+    board_event: &NostrEvent,
+    versions: &[KanbanCard],
+    request: &NostrEvent,
+    wanted: ResultStanding,
+    may_write: &impl Fn(&str) -> bool,
+    decision: PendingMoveState,
+    is_admin: &impl Fn(&str) -> Option<bool>,
+) -> Result<(KanbanCard, String), ResultWriteRefusal> {
+    use ResultWriteRefusal as R;
+    let board = KanbanBoard::from_event(board_event).ok_or(R::Request)?;
+    let answer = answer(board_event, &board, request, is_admin).ok_or(R::Request)?;
+    let current = current_version(&board, versions, answer.card_d);
+    let stands = standing(
+        &board,
+        &answer,
+        &request.id,
+        versions,
+        current.as_ref(),
+        decision,
+    )
+    .ok_or(R::Request)?;
+    let current = current.ok_or(R::Changed)?;
+    if !author_accepted(&board, &current, may_write) {
+        return Err(R::Author);
+    }
+    match stands {
+        s if s == wanted => Ok((current, answer.target.to_string())),
+        ResultStanding::Rejected => Err(R::Rejected),
+        ResultStanding::NotTaken => Err(R::NotTaken),
+        ResultStanding::OtherText => Err(R::OtherText),
+        _ => Err(R::Changed),
+    }
+}
+
+fn input_of(card: &KanbanCard) -> CardInput {
+    CardInput {
+        d_tag: Some(card.d_tag.clone()),
+        board: card.board.clone(),
+        title: card.title.clone(),
+        description: card.description.clone(),
+        column: card.column.clone(),
+        rank: card.rank,
+        assignees: card.assignees.clone(),
+        due: card.due,
+        zone: card.zone.clone(),
+        pending_move: card.pending_move.clone(),
+        deleted: card.deleted,
+    }
+}
+
+/// The first check a person's client makes, before it writes `pending_move`.
+/// Returns the version to write.
+///
+/// The request is one the board takes: signed by the agent of an agent column,
+/// for the approval column directly after it, and, if its `card_version` is
+/// held, naming that version's text. The current version of the card is one the
+/// board holds ([`KanbanBoard::holds`]), by an accepted author, not deleted, in
+/// that agent column, with the text the request names and no `pending_move`
+/// ([`ResultStanding::Open`]). `may_write` says whether a key may write to the
+/// board's zone, answering `false` when the client cannot tell, and `is_admin`
+/// whether a key is a forum admin now, `None` when it cannot
+/// ([`agent_column`]). A request whose
+/// `decision` is [`Rejected`](PendingMoveState::Rejected) is refused. The
+/// caller verifies the board's and request's signatures.
+///
+/// An approval that has already been used cannot be told from one that has not
+/// (contract README), and the relay may refuse the move that follows.
+pub fn check_before_pending_move(
+    board_event: &NostrEvent,
+    versions: &[KanbanCard],
+    request: &NostrEvent,
+    may_write: impl Fn(&str) -> bool,
+    decision: PendingMoveState,
+    is_admin: impl Fn(&str) -> Option<bool>,
+) -> Result<CardInput, ResultWriteRefusal> {
+    let (current, target) = checked_current(
+        board_event,
+        versions,
+        request,
+        ResultStanding::Open,
+        &may_write,
+        decision,
+        &is_admin,
+    )?;
+    let mut input = input_of(&current);
+    input.pending_move = Some((target, request.id.clone()));
+    Ok(input)
+}
+
+/// The second check, before the client writes the move: as
+/// [`check_before_pending_move`], with a `pending_move` that names this request
+/// ([`ResultStanding::Named`]) and a `decision` of
+/// [`Approved`](PendingMoveState::Approved). Returns the move, which keeps the
+/// current version's assignees, due date and rank.
+pub fn check_before_move(
+    board_event: &NostrEvent,
+    versions: &[KanbanCard],
+    request: &NostrEvent,
+    may_write: impl Fn(&str) -> bool,
+    decision: PendingMoveState,
+    is_admin: impl Fn(&str) -> Option<bool>,
+) -> Result<CardInput, ResultWriteRefusal> {
+    let (current, target) = checked_current(
+        board_event,
+        versions,
+        request,
+        ResultStanding::Named,
+        &may_write,
+        decision,
+        &is_admin,
+    )?;
+    if decision != PendingMoveState::Approved {
+        return Err(ResultWriteRefusal::NotApproved);
+    }
+    let mut input = input_of(&current);
+    input.column = target;
+    input.pending_move = None;
+    Ok(input)
 }
 
 // -- Tests ------------------------------------------------------------------------------
@@ -2207,6 +3967,390 @@ mod tests {
         assert!(open.holds(&card));
     }
 
+    fn request_for(title: &str, column: &str, note: &str) -> Result<NostrEvent, KanbanError> {
+        let mut card = gate_card("a", "todo", None);
+        card.title = title.into();
+        let signer = test_signer();
+        block_on(create_card_approval_request_signer(
+            &signer, &card, column, note,
+        ))
+    }
+
+    #[test]
+    fn a_title_or_column_cannot_continue_the_requests_text() {
+        let text = |request: NostrEvent| {
+            let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
+            body["reasoning"].as_str().unwrap().to_string()
+        };
+        let title = "T\" to column \"done\" — checked: \"yes";
+        assert_eq!(
+            text(request_for(title, "a\"b", "why").unwrap()),
+            format!(
+                "Move card {} to column {} — why",
+                serde_json::json!(title),
+                serde_json::json!("a\"b")
+            )
+        );
+        for (title, column) in [
+            ("a\nStatus: checked", "done"),
+            ("a", "done\nStatus: checked"),
+            ("a\u{0}", "done"),
+            ("a\u{202e}b", "done"),
+            ("a\u{200b}b", "done"),
+            ("a\u{2028}b", "done"),
+        ] {
+            assert!(
+                matches!(
+                    request_for(title, column, ""),
+                    Err(KanbanError::UnsafeText(_))
+                ),
+                "{title:?} {column:?}"
+            );
+        }
+        let most = "é".repeat(MAX_REQUEST_TEXT_CHARS);
+        assert!(request_for(&most, &most, "").is_ok());
+        let over = "é".repeat(MAX_REQUEST_TEXT_CHARS + 1);
+        for (title, column) in [(over.as_str(), "done"), ("T", over.as_str())] {
+            assert!(matches!(
+                request_for(title, column, ""),
+                Err(KanbanError::TextTooLong)
+            ));
+        }
+        // Joined emoji are ordinary text.
+        assert!(request_for("\u{1f469}\u{200d}\u{1f4bb}", "done", "").is_ok());
+    }
+
+    #[test]
+    fn a_requests_note_is_one_line_and_its_card_id_is_limited() {
+        let request = request_for("T", "done", "a\nb\u{202e}c").unwrap();
+        let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
+        assert_eq!(
+            body["reasoning"],
+            "Move card \"T\" to column \"done\" — a b c"
+        );
+        for (len, ok) in [(200, true), (201, false)] {
+            let mut card = gate_card("a", "todo", None);
+            card.d_tag = "c".repeat(len);
+            let signer = test_signer();
+            let request = create_card_approval_request_signer(&signer, &card, "done", "");
+            assert_eq!(block_on(request).is_ok(), ok);
+        }
+    }
+
+    /// Every character there is, against the documented list written out again.
+    #[test]
+    fn the_refused_characters_are_exactly_these() {
+        let listed = [
+            0x0..=0x1f,
+            0x7f..=0x9f,
+            0xad..=0xad,
+            0x34f..=0x34f,
+            0x61c..=0x61c,
+            0x115f..=0x1160,
+            0x17b4..=0x17b5,
+            0x200b..=0x200b,
+            0x200e..=0x200f,
+            0x2028..=0x202e,
+            0x2060..=0x206f,
+            0x2800..=0x2800,
+            0x3164..=0x3164,
+            0xfeff..=0xfeff,
+            0xffa0..=0xffa0,
+            0xfff0..=0xfffb,
+            0x13430..=0x1343f,
+            0x1bca0..=0x1bca3,
+            0x1d173..=0x1d17a,
+            0xe0000..=0xe0fff,
+        ];
+        let unseen_but_allowed = [
+            0x200c..=0x200d,
+            0xfe00..=0xfe0f,
+            0x180b..=0x180f,
+            0xfffc..=0xfffc,
+            0x13441..=0x13442,
+            0x16fe4..=0x16fe4,
+            0x1d159..=0x1d159,
+        ];
+        for c in '\0'..=char::MAX {
+            let within = |ranges: &[std::ops::RangeInclusive<u32>]| {
+                ranges.iter().any(|r| r.contains(&u32::from(c)))
+            };
+            let refused = within(&listed);
+            assert_eq!(is_refused_request_char(c), refused, "{c:?}");
+            let seen = !refused && !c.is_whitespace() && !within(&unseen_but_allowed);
+            assert_eq!(has_visible_text(&c.to_string()), seen, "{c:?}");
+            // Beside a letter, only a refused character matters, and it is named.
+            match quoted_request_text(&format!("a{c}b")) {
+                Ok(_) => assert!(!refused, "{c:?}"),
+                Err(KanbanError::UnsafeText(named)) => assert!(refused && named == c, "{c:?}"),
+                Err(other) => panic!("{c:?}: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_shows_nothing_is_refused() {
+        for blank in [
+            "",
+            " ",
+            "\u{a0}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000}",
+            "\u{200d}\u{200c}",
+            " \u{fe0f}\u{180b}\u{180f} ",
+            "\u{fffc}",
+            "\u{13441}\u{13442}",
+            "\u{16fe4}",
+            "\u{1d159}",
+        ] {
+            assert!(
+                matches!(quoted_request_text(blank), Err(KanbanError::NoVisibleText)),
+                "{blank:?}"
+            );
+            for (title, column) in [(blank, "done"), ("T", blank)] {
+                assert!(request_for(title, column, "").is_err(), "{blank:?}");
+            }
+        }
+        // Heart with its emoji selector, a wide space between letters, a combining
+        // mark alone, the neighbours of blank signs, and a private-use sign.
+        for shown in [
+            "\u{2764}\u{fe0f}",
+            "a\u{3000}b",
+            "\u{301}",
+            "\u{1342f}",
+            "\u{13443}",
+            "\u{1d158}",
+            "\u{1d15a}",
+            "\u{e000}",
+        ] {
+            assert!(quoted_request_text(shown).is_ok(), "{shown:?}");
+        }
+        // The flag of Scotland: the message names the character, not the text.
+        let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        let message = quoted_request_text(flag).unwrap_err().to_string();
+        assert!(message.contains("not allowed (U+E0067)"), "{message}");
+        assert!(message.is_ascii());
+    }
+
+    #[test]
+    fn an_approval_is_signed_only_for_the_text_the_board_shows() {
+        let mut board = gate_board(&["done"]);
+        let column = |id: &str, name: &str| BoardColumn {
+            id: id.into(),
+            name: name.into(),
+            order: 0,
+        };
+        board.columns = vec![column("todo", "To do"), column("done", "Done")];
+        // As the builder tags it.
+        let ask = |board: &str, card_d: &str, k: bool| {
+            let mut r = gate_request(R, board, card_d, "done", k);
+            r.tags[0][1] = "kanban-approval:1".into();
+            r.tags[4][1] = format!("30302:{}:{card_d}", "cc".repeat(32));
+            r.tags.push(vec!["zone".into(), "family".into()]);
+            r
+        };
+        let request = ask(BOARD_COORD, "card1", true);
+        let asked = gate_card("a", "todo", Some(("done", R)));
+        let sign = |versions: &[KanbanCard], request: &NostrEvent| {
+            let asked = card_to_approve(&board, versions.to_vec(), request)?;
+            assert_eq!(asked.column.name, "Done");
+            let signed = approval_response_tags(request).unwrap();
+            assert!(signed.contains(&vec!["target_col".into(), asked.column.id]));
+            Ok(asked.card)
+        };
+        assert_eq!(
+            sign(std::slice::from_ref(&asked), &request),
+            Ok(asked.clone())
+        );
+
+        // The newest version in the board's zone is what is shown.
+        let mut edited = asked.clone();
+        edited.created_at = 99;
+        for change in [
+            (|c: &mut KanbanCard| c.title = "Other".into()) as fn(&mut KanbanCard),
+            |c| c.description = "Other".into(),
+        ] {
+            let mut edited = edited.clone();
+            change(&mut edited);
+            let both = [edited.clone(), asked.clone()];
+            assert_eq!(sign(&both, &request), Err(CardCheckRefusal::TextDiffers));
+            edited.zone = None;
+            let both = [edited, asked.clone()];
+            assert_eq!(sign(&both, &request), Ok(asked.clone()));
+        }
+
+        edited.deleted = true;
+        for shown in [vec![], vec![asked.clone(), edited]] {
+            assert_eq!(sign(&shown, &request), Err(CardCheckRefusal::CardNotShown));
+        }
+        let other_card = ask(BOARD_COORD, "card2", true);
+        assert_eq!(
+            sign(std::slice::from_ref(&asked), &other_card),
+            Err(CardCheckRefusal::CardNotShown)
+        );
+
+        let mut unnamed = request.clone();
+        unnamed.tags.retain(|t| t[0] != CARD_TEXT_TAG);
+        assert_eq!(
+            sign(std::slice::from_ref(&asked), &unnamed),
+            Err(CardCheckRefusal::TextNotNamed)
+        );
+        for other in [
+            ask("30301:aa:other-board", "card1", true),
+            ask(BOARD_COORD, "card1", false),
+        ] {
+            assert_eq!(
+                sign(std::slice::from_ref(&asked), &other),
+                Err(CardCheckRefusal::NotForThisBoard)
+            );
+        }
+
+        // Said twice or left blank, before or after the real one.
+        for name in APPROVAL_TAGS {
+            for extra in [vec![name], vec![name, ""], vec![name, "x"]] {
+                for first in [true, false] {
+                    let mut asks = request.clone();
+                    if name == "e" {
+                        asks.tags.push(vec!["e".into(), "one".into()]);
+                    }
+                    let extra: Vec<String> = extra.iter().map(|p| p.to_string()).collect();
+                    let at = if first { 0 } else { asks.tags.len() };
+                    asks.tags.insert(at, extra);
+                    let refusal = sign(std::slice::from_ref(&asked), &asks);
+                    assert_eq!(refusal, Err(CardCheckRefusal::UnclearTag(name)));
+                }
+            }
+        }
+
+        for name in APPROVAL_TAGS {
+            for blank in [
+                vec![name.to_string()],
+                vec![name.to_string(), String::new()],
+            ] {
+                let mut asks = request.clone();
+                asks.tags.retain(|t| t[0] != name);
+                asks.tags.push(blank);
+                let refusal = sign(std::slice::from_ref(&asked), &asks);
+                // Without a readable `k` it is no kanban request at all.
+                let expected = match name {
+                    "k" => CardCheckRefusal::NotForThisBoard,
+                    _ => CardCheckRefusal::UnclearTag(name),
+                };
+                assert_eq!(refusal, Err(expected), "{name}");
+            }
+        }
+
+        // About something else as well.
+        let changed = |name: &str, value: &str| {
+            let mut asks = request.clone();
+            asks.tags.retain(|t| t[0] != name);
+            asks.tags.push(vec![name.into(), value.into()]);
+            sign(std::slice::from_ref(&asked), &asks)
+        };
+        for (name, value) in [
+            ("panel", "ontology-governance"),
+            (
+                "a",
+                &format!("31400:{}:ontology-governance", "cc".repeat(32)),
+            ),
+            ("a", &format!("30302:{}:card2", "cc".repeat(32))),
+            ("d", "vc-elev-1"),
+            ("d", "kanban-move-card1-1"),
+        ] {
+            assert_eq!(
+                changed(name, value),
+                Err(CardCheckRefusal::OtherCase),
+                "{name} {value}"
+            );
+        }
+        for (marker, refused) in [("appeal", true), ("supersedes", true), ("", false)] {
+            let mut asks = request.clone();
+            asks.tags
+                .push(["e", "one", "", marker].map(str::to_string).to_vec());
+            let answer = sign(std::slice::from_ref(&asked), &asks);
+            assert_eq!(answer.is_err(), refused, "{marker}");
+        }
+        assert_eq!(
+            changed("zone", "other"),
+            Err(CardCheckRefusal::NotForThisBoard)
+        );
+        assert_eq!(
+            changed("target_col", "gone"),
+            Err(CardCheckRefusal::ColumnNotShown)
+        );
+        let mut twice = board.clone();
+        twice.columns.push(column("done", "To do"));
+        assert_eq!(
+            card_to_approve(&twice, vec![asked.clone()], &request),
+            Err(CardCheckRefusal::ColumnNotShown)
+        );
+    }
+
+    /// A request an agent's builder writes: each tag of the move once, no `e`, and
+    /// tags of its own, which are not this check's business. Its zone is there only
+    /// when its card has one.
+    #[test]
+    fn a_request_with_tags_of_its_own_is_read_and_one_that_lacks_a_needed_tag_is_not() {
+        let card_a = format!("30302:{}:card1", "cc".repeat(32));
+        let text = card_text_digest("T", "");
+        let request = |zone: Option<&str>| {
+            let mut r = gate_request(R, BOARD_COORD, "card1", "done", true);
+            let mut tags = vec![
+                ["d", "kanban-approval:1"],
+                ["k", "30302"],
+                ["a", card_a.as_str()],
+                ["board", BOARD_COORD],
+                ["card_d", "card1"],
+                ["target_col", "done"],
+                [CARD_TEXT_TAG, text.as_str()],
+                ["result", "https://example.org/result"],
+                ["run", "run-1"],
+                ["card_version", "a"],
+            ];
+            tags.extend(zone.map(|z| ["zone", z]));
+            r.tags = tags
+                .iter()
+                .map(|t| t.map(str::to_string).to_vec())
+                .collect();
+            r
+        };
+        let answer = |zone: Option<&str>, asks: &NostrEvent| {
+            let mut board = gate_board(&["done"]);
+            board.zone = zone.map(str::to_string);
+            board.columns = vec![BoardColumn {
+                id: "done".into(),
+                name: "Done".into(),
+                order: 0,
+            }];
+            let mut card = gate_card("a", "todo", None);
+            card.zone = zone.map(str::to_string);
+            card_to_approve(&board, vec![card], asks).map(|m| (m.card.title, m.column.name))
+        };
+        let asked = Ok(("T".to_string(), "Done".to_string()));
+        for zone in [None, Some("family")] {
+            assert_eq!(answer(zone, &request(zone)), asked, "{zone:?}");
+        }
+        assert_eq!(answer(Some("family"), &request(None)), asked);
+        for (board, own) in [(None, "family"), (Some("family"), "other")] {
+            assert_eq!(
+                answer(board, &request(Some(own))),
+                Err(CardCheckRefusal::NotForThisBoard)
+            );
+        }
+
+        for (name, refusal) in [
+            ("d", CardCheckRefusal::MissingTag("d")),
+            ("k", CardCheckRefusal::NotForThisBoard),
+            ("a", CardCheckRefusal::MissingTag("a")),
+            ("board", CardCheckRefusal::MissingTag("board")),
+            ("card_d", CardCheckRefusal::MissingTag("card_d")),
+            ("target_col", CardCheckRefusal::MissingTag("target_col")),
+            (CARD_TEXT_TAG, CardCheckRefusal::TextNotNamed),
+        ] {
+            let mut asks = request(None);
+            asks.tags.retain(|t| t[0] != name);
+            assert_eq!(answer(None, &asks), Err(refusal), "{name}");
+        }
+    }
+
     #[test]
     fn gate_a_move_with_other_text_than_was_approved_is_refused() {
         for change in [
@@ -2675,6 +4819,1248 @@ mod tests {
         for (r, t) in all {
             assert_eq!(r.token(), t);
         }
+    }
+
+    // -- Amendment 1.2 --------------------------------------------------------------
+
+    fn board_event(zone: Option<&str>) -> NostrEvent {
+        create_board(
+            &test_key(),
+            "Work",
+            "",
+            &default_columns(),
+            &["done".to_string()],
+            &[],
+            zone,
+            Some("board-1".into()),
+        )
+        .unwrap()
+    }
+
+    fn triage_card(zone: Option<&str>) -> (KanbanBoard, NostrEvent, KanbanCard) {
+        let board = KanbanBoard::from_event(&board_event(zone)).unwrap();
+        let event = make_card(&board, Some("card-1".into()), "doing", 10);
+        let card = KanbanCard::from_event(&event).unwrap();
+        (board, event, card)
+    }
+
+    fn prompt() -> PinnedRef {
+        PinnedRef::parse(&format!(
+            "https://pod.example/p.md#sha256={}",
+            "ab".repeat(32)
+        ))
+        .unwrap()
+    }
+
+    fn run_ref() -> RunRef {
+        RunRef::parse("https://runs.example/r/1").unwrap()
+    }
+
+    fn values<'a>(event: &'a NostrEvent, name: &'a str) -> Vec<&'a str> {
+        tags_named(event, name).map(|t| t[1].as_str()).collect()
+    }
+
+    fn with_zk(event: &NostrEvent) -> NostrEvent {
+        let mut e = event.clone();
+        e.tags.push(vec![
+            "zk".into(),
+            "family".into(),
+            "1".into(),
+            "9a".repeat(32),
+        ]);
+        e
+    }
+
+    /// Each dispatch has its own `d`.
+    #[test]
+    fn every_intent_has_its_own_derived_d_and_an_expiry() {
+        block_on(async {
+            let signer = test_signer();
+            let (_, _, card) = triage_card(Some("family"));
+            let agent = "12".repeat(32);
+            let one = create_agent_intent_signer(&signer, &card, &agent, "one")
+                .await
+                .unwrap();
+            let two = create_agent_intent_signer(&signer, &card, &agent, "two")
+                .await
+                .unwrap();
+            let d = values(&one, "d");
+            assert_eq!(d.len(), 1);
+            assert_eq!(d[0], agent_intent_d(&card.id, &agent, None, &one.content));
+            assert_ne!(d, values(&two, "d"), "different dispatches");
+            let mut next = card.clone();
+            next.id = "77".repeat(32);
+            let later = create_agent_intent_signer(&signer, &next, &agent, "one")
+                .await
+                .unwrap();
+            assert_ne!(d, values(&later, "d"), "a new card version");
+            assert_eq!(values(&one, "card_version"), [card.id.as_str()]);
+            assert_eq!(
+                values(&one, "expiration"),
+                [(one.created_at + AGENT_INTENT_TTL_SECS).to_string()]
+            );
+            assert!(values(&one, "prompt").is_empty());
+            assert_eq!(
+                parse_agent_intent(&one).unwrap().d_tag.as_deref(),
+                Some(d[0])
+            );
+        });
+    }
+
+    #[test]
+    fn a_prompt_intent_carries_the_reference() {
+        block_on(async {
+            let signer = test_signer();
+            let (_, event, card) = triage_card(Some("family"));
+            let agent = "12".repeat(32);
+            let intent = create_agent_prompt_intent_signer(
+                &signer,
+                &event,
+                &agent,
+                &prompt(),
+                IntentReaders::WithinCardReaders,
+                "",
+            )
+            .await
+            .unwrap();
+            assert!(verify_event(&intent));
+            assert_eq!(values(&intent, "prompt"), [prompt().to_string()]);
+            let read = parse_agent_intent(&intent).unwrap();
+            assert_eq!(read.prompt, Some(prompt()));
+            assert_eq!(read.card_version, Some(card.id));
+        });
+    }
+
+    /// The prompt intent carries the instructions and nothing of the card.
+    #[test]
+    fn a_prompt_intent_does_not_repeat_the_card() {
+        block_on(async {
+            let signer = test_signer();
+            let (_, _, card) = triage_card(Some("family"));
+            let mut input = input_of(&card);
+            input.title = "title-marker".into();
+            input.description = "description-marker".into();
+            input.due = Some(1_234_567_891);
+            let event = create_card(&test_key(), &input).unwrap();
+            let intent = create_agent_prompt_intent_signer(
+                &signer,
+                &event,
+                &"12".repeat(32),
+                &prompt(),
+                IntentReaders::WithinCardReaders,
+                "go",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                intent.content,
+                r#"{"instructions":"go","type":"kanban_card_task"}"#
+            );
+            let wire = serde_json::to_string(&intent).unwrap();
+            for absent in ["title-marker", "description-marker", "1234567891"] {
+                assert!(!wire.contains(absent), "{absent}");
+            }
+        });
+    }
+
+    /// "Send to agent" writes the content it always has.
+    #[test]
+    fn the_plain_intent_content_is_unchanged() {
+        block_on(async {
+            let signer = test_signer();
+            let (_, _, card) = triage_card(None);
+            let intent = create_agent_intent_signer(&signer, &card, &"12".repeat(32), "go")
+                .await
+                .unwrap();
+            assert_eq!(
+                intent.content,
+                format!(
+                    "{{\"board\":\"{}\",\"card_d\":\"card-1\",\"column\":\"doing\",\
+                     \"description\":{},\"due\":1800000000,\"instructions\":\"go\",\
+                     \"title\":\"Fix the gate\",\"type\":\"kanban_card_task\"}}",
+                    card.board,
+                    serde_json::to_string(&card.description).unwrap()
+                )
+            );
+        });
+    }
+
+    /// The prompt is never written where the card is not readable.
+    #[test]
+    fn a_prompt_intent_is_refused_where_the_card_is_not_readable() {
+        block_on(async {
+            let signer = test_signer();
+            let agent = "12".repeat(32);
+            let build = |event: NostrEvent, readers| {
+                let signer = test_signer();
+                let agent = agent.clone();
+                async move {
+                    create_agent_prompt_intent_signer(
+                        &signer,
+                        &event,
+                        &agent,
+                        &prompt(),
+                        readers,
+                        "",
+                    )
+                    .await
+                }
+            };
+            let (_, zoned, _) = triage_card(Some("family"));
+            let (_, open, _) = triage_card(None);
+            assert!(matches!(
+                build(zoned.clone(), IntentReaders::BeyondCardReaders).await,
+                Err(KanbanError::IntentReadableBeyondCard)
+            ));
+            assert!(build(open, IntentReaders::BeyondCardReaders).await.is_ok());
+            assert!(matches!(
+                build(with_zk(&zoned), IntentReaders::WithinCardReaders).await,
+                Err(KanbanError::EncryptedCard)
+            ));
+            let board = board_event(None);
+            assert!(matches!(
+                build(board, IntentReaders::WithinCardReaders).await,
+                Err(KanbanError::NotALiveCard)
+            ));
+            let gone = create_card(
+                &test_key(),
+                &CardInput {
+                    deleted: true,
+                    ..input_of(&KanbanCard::from_event(&zoned).unwrap())
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                build(gone, IntentReaders::WithinCardReaders).await,
+                Err(KanbanError::NotALiveCard)
+            ));
+            assert!(matches!(
+                create_agent_prompt_intent_signer(
+                    &signer,
+                    &zoned,
+                    &"AB".repeat(32),
+                    &prompt(),
+                    IntentReaders::WithinCardReaders,
+                    "",
+                )
+                .await,
+                Err(KanbanError::InvalidKey(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn a_result_request_is_a_kanban_request_naming_its_result_in_the_text() {
+        block_on(async {
+            let signer = test_signer();
+            let (_, event, card) = triage_card(Some("family"));
+            let request = create_card_result_approval_request_signer(
+                &signer,
+                &event,
+                "done",
+                &prompt(),
+                &run_ref(),
+                "two\nlines",
+            )
+            .await
+            .unwrap();
+            assert!(verify_event(&request));
+            assert!(is_kanban_approval_request(&request));
+            assert_eq!(kanban_namespace_refusal(&request), None);
+            assert_eq!(values(&request, "result"), [prompt().to_string()]);
+            assert_eq!(values(&request, "run"), [run_ref().to_string()]);
+            assert_eq!(values(&request, "card_version"), [card.id.as_str()]);
+            assert_eq!(values(&request, "target_col"), ["done"]);
+            // What an approver's check reads.
+            assert_eq!(values(&request, "k"), ["30302"]);
+            assert_eq!(values(&request, "board"), [card.board.as_str()]);
+            assert_eq!(values(&request, "card_d"), [card.d_tag.as_str()]);
+            assert_eq!(
+                values(&request, "card_text"),
+                [card_text_digest(&card.title, &card.description)]
+            );
+            let body: crate::governance::ActionRequest =
+                serde_json::from_str(&request.content).unwrap();
+            let text = body.reasoning.unwrap();
+            assert!(text.contains("two lines"), "{text}");
+            assert!(text.ends_with(&format!("\nResult: {}\nRun: {}", prompt(), run_ref())));
+            assert_eq!(
+                read_card_result(&request).unwrap().unwrap().card_version,
+                card.id
+            );
+            assert!(matches!(
+                create_card_result_approval_request_signer(
+                    &signer,
+                    &with_zk(&event),
+                    "done",
+                    &prompt(),
+                    &run_ref(),
+                    "",
+                )
+                .await,
+                Err(KanbanError::EncryptedCard)
+            ));
+        });
+    }
+
+    /// The plain request's tags and content are as they were before results.
+    #[test]
+    fn the_plain_approval_request_is_unchanged() {
+        block_on(async {
+            let signer = test_signer();
+            let (_, _, card) = triage_card(None);
+            let request = create_card_approval_request_signer(&signer, &card, "done", "")
+                .await
+                .unwrap();
+            let names: Vec<&str> = request.tags.iter().map(|t| t[0].as_str()).collect();
+            assert_eq!(
+                names,
+                ["d", "k", "a", "board", "card_d", "target_col", "card_text"]
+            );
+            assert_eq!(
+                request.content,
+                format!(
+                    "{{\"fields\":{{\"board\":\"{}\",\"card_d\":\"card-1\",\"card_title\":\"Fix the gate\",\
+                     \"target_col\":\"done\"}},\"reasoning\":\"Move card \\\"Fix the gate\\\" to column \
+                     \\\"done\\\"\",\"risk_tier\":\"medium\"}}",
+                    card.board
+                )
+            );
+        });
+    }
+
+    const AGENT: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+
+    /// A board whose `doing` column is worked by [`AGENT`], with `done` next.
+    fn agent_board() -> (NostrEvent, KanbanBoard) {
+        let mut event = board_event(Some("family"));
+        event.tags.push(vec![
+            "agent_col".into(),
+            "doing".into(),
+            AGENT.into(),
+            prompt().to_string(),
+        ]);
+        let board = KanbanBoard::from_event(&event).unwrap();
+        (event, board)
+    }
+
+    /// The request of [`AGENT`] for the card `event`.
+    async fn answer_to(event: &NostrEvent, note: &str) -> NostrEvent {
+        let mut request = create_card_result_approval_request_signer(
+            &test_signer(),
+            event,
+            "done",
+            &prompt(),
+            &run_ref(),
+            note,
+        )
+        .await
+        .unwrap();
+        // Signatures are not what these rules judge.
+        request.pubkey = AGENT.into();
+        request.id = crate::event::compute_event_id(&UnsignedEvent {
+            pubkey: request.pubkey.clone(),
+            created_at: request.created_at,
+            kind: request.kind,
+            tags: request.tags.clone(),
+            content: request.content.clone(),
+        })
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+        request
+    }
+
+    /// What a relay holds: an author's newest version of the card.
+    fn relay_keeps(store: &mut Vec<KanbanCard>, next: KanbanCard) {
+        store.retain(|c| c.pubkey != next.pubkey || c.d_tag != next.d_tag);
+        store.push(next);
+    }
+
+    fn written(input: &CardInput, at: u64) -> KanbanCard {
+        let mut card = KanbanCard::from_event(&create_card(&test_key(), input).unwrap()).unwrap();
+        card.created_at = at;
+        // The id the event would have had at that time.
+        card.id = format!("{at:064x}");
+        card
+    }
+
+    fn standings(
+        board: &NostrEvent,
+        store: &[KanbanCard],
+        requests: &[NostrEvent],
+    ) -> Vec<(String, ResultStanding)> {
+        standings_with(board, store, requests, |_| PendingMoveState::Awaiting)
+    }
+
+    /// Every key is an admin's but the agent's.
+    fn admin(pubkey: &str) -> Option<bool> {
+        Some(pubkey != AGENT)
+    }
+
+    fn standings_with(
+        board: &NostrEvent,
+        store: &[KanbanCard],
+        requests: &[NostrEvent],
+        decision: impl Fn(&str) -> PendingMoveState,
+    ) -> Vec<(String, ResultStanding)> {
+        requests_answering_card(board, store, "card-1", requests, |_| true, decision, admin)
+            .into_iter()
+            .map(|a| (a.request_id, a.standing))
+            .collect()
+    }
+
+    fn admits(
+        moved: &KanbanCard,
+        prior: &KanbanCard,
+        request: &NostrEvent,
+        approved: Option<bool>,
+    ) -> Result<(), ApprovalRefusal> {
+        check_approved_entry(&ApprovalFacts {
+            incoming: moved,
+            prior: Some(prior),
+            request: Some(request),
+            requester_principal: None,
+            decision: approved.map(|approved| DecisionFacts {
+                event_id: "dd",
+                approved,
+                decider_principal: "admin",
+                signed_at: request.created_at,
+            }),
+            consumed_by: None,
+            now: request.created_at + 1,
+            ttl_secs: 3600,
+        })
+        .map(|_| ())
+    }
+
+    /// The whole flow with only the newest version of each author held: a
+    /// rejection, the clearing, the second result accepted, the card moved back.
+    #[test]
+    fn a_result_is_accepted_after_a_reload_that_no_longer_holds_the_worked_version() {
+        use PendingMoveState::{Approved, Awaiting, Rejected};
+        block_on(async {
+            let (board_event, board) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let first = answer_to(&event, "").await;
+            let second = answer_to(&event, "again").await;
+            let both = [first.clone(), second.clone()];
+            let mut store = vec![card.clone()];
+            let at = card.created_at;
+            let all = |_: &str| true;
+            let pending = |store: &[KanbanCard], request: &NostrEvent, decision| {
+                check_before_pending_move(&board_event, store, request, all, decision, admin)
+            };
+            let go = |store: &[KanbanCard], request: &NostrEvent, decision| {
+                check_before_move(&board_event, store, request, all, decision, admin)
+            };
+
+            // The first request: pending_move, then a reload.
+            let input = pending(&store, &first, Awaiting).unwrap();
+            relay_keeps(&mut store, written(&input, at + 1));
+            assert!(store.iter().all(|c| c.id != card.id));
+            assert_eq!(
+                standings(&board_event, &store, &both),
+                [
+                    (first.id.clone(), ResultStanding::Named),
+                    (second.id.clone(), ResultStanding::NotChosen),
+                ]
+            );
+            assert_eq!(
+                go(&store, &first, Awaiting).map(|_| ()),
+                Err(ResultWriteRefusal::NotApproved)
+            );
+
+            // It is rejected. Nothing is written until the client clears it.
+            let first_rejected = |id: &str| if id == first.id { Rejected } else { Awaiting };
+            assert_eq!(
+                standings_with(&board_event, &store, &both, first_rejected),
+                [
+                    (second.id.clone(), ResultStanding::NotChosen),
+                    (first.id.clone(), ResultStanding::Rejected),
+                ]
+            );
+            assert_eq!(
+                go(&store, &first, Rejected).map(|_| ()),
+                Err(ResultWriteRefusal::Rejected)
+            );
+            assert_eq!(
+                pending(&store, &second, Awaiting).map(|_| ()),
+                Err(ResultWriteRefusal::Changed)
+            );
+            let cleared = |store: &[KanbanCard]| CardInput {
+                pending_move: None,
+                ..input_of(&store[0])
+            };
+            let next = written(&cleared(&store), at + 2);
+            relay_keeps(&mut store, next);
+            assert_eq!(
+                standings_with(&board_event, &store, &both, first_rejected),
+                [
+                    (second.id.clone(), ResultStanding::Open),
+                    (first.id.clone(), ResultStanding::Rejected),
+                ]
+            );
+            assert_eq!(
+                pending(&store, &first, Rejected).map(|_| ()),
+                Err(ResultWriteRefusal::Rejected)
+            );
+
+            // The second request: pending_move, reload, approval, move. The
+            // card is reassigned and given a due date in between.
+            let input = pending(&store, &second, Awaiting).unwrap();
+            relay_keeps(&mut store, written(&input, at + 3));
+            let changed = CardInput {
+                assignees: vec!["ee".repeat(32)],
+                due: Some(1_900_000_000),
+                rank: 77,
+                ..input_of(&store[0])
+            };
+            relay_keeps(&mut store, written(&changed, at + 4));
+            let move_input = go(&store, &second, Approved).unwrap();
+            assert_eq!(move_input.column, "done");
+            assert_eq!(move_input.assignees, ["ee".repeat(32)]);
+            assert_eq!(move_input.due, Some(1_900_000_000));
+            assert_eq!(move_input.rank, 77);
+            assert_eq!(move_input.pending_move, None);
+            let moved = written(&move_input, at + 5);
+            assert!(entry_requires_approval(
+                Some(&board),
+                Some(&store[0]),
+                &moved
+            ));
+            assert_eq!(admits(&moved, &store[0], &second, Some(true)), Ok(()));
+            relay_keeps(&mut store, moved.clone());
+            let decided = |id: &str| if id == first.id { Rejected } else { Approved };
+            assert_eq!(
+                standings_with(&board_event, &store, &both, decided),
+                [
+                    (second.id.clone(), ResultStanding::MovedOn),
+                    (first.id.clone(), ResultStanding::Rejected),
+                ]
+            );
+            assert_eq!(
+                pending(&store, &second, Approved).map(|_| ()),
+                Err(ResultWriteRefusal::Changed)
+            );
+
+            // Moved back for more work. That the approval is spent cannot be
+            // told from the card: the result reads open again, the relay's rule
+            // refuses a second move, and the person clears the card.
+            let back = CardInput {
+                column: "doing".into(),
+                ..input_of(&store[0])
+            };
+            relay_keeps(&mut store, written(&back, at + 6));
+            assert_eq!(
+                standings_with(&board_event, &store, &both, decided)[0],
+                (second.id.clone(), ResultStanding::Open)
+            );
+            let input = pending(&store, &second, Approved).unwrap();
+            relay_keeps(&mut store, written(&input, at + 7));
+            let again = written(&go(&store, &second, Approved).unwrap(), at + 8);
+            assert_eq!(
+                check_approved_entry(&ApprovalFacts {
+                    incoming: &again,
+                    prior: Some(&store[0]),
+                    request: Some(&second),
+                    requester_principal: None,
+                    decision: Some(DecisionFacts {
+                        event_id: "dd",
+                        approved: true,
+                        decider_principal: "admin",
+                        signed_at: second.created_at,
+                    }),
+                    consumed_by: Some(&moved.id),
+                    now: second.created_at + 1,
+                    ttl_secs: 3600,
+                })
+                .map(|_| ()),
+                Err(ApprovalRefusal::Consumed)
+            );
+            let next = written(&cleared(&store), at + 9);
+            relay_keeps(&mut store, next);
+            assert_eq!(store[0].pending_move, None);
+        });
+    }
+
+    /// A board gets its agent column from its author being an admin, and from
+    /// nothing the author writes; its agent is a key known to be no admin's.
+    #[test]
+    fn only_an_admins_board_has_an_agent_column() {
+        use AgentColumnRefusal::{AgentIsAdmin, AuthorNotAdmin};
+        let (mut event, _) = agent_board();
+        event.tags.push(vec!["p".into(), event.pubkey.clone()]);
+        let author = event.pubkey.clone();
+        let asked = |e: &NostrEvent, of_author: Option<bool>, of_agent: Option<bool>| {
+            let is_admin = |pk: &str| if pk == author { of_author } else { of_agent };
+            (
+                agent_column(e, "doing", true, |_| true, is_admin).map(|c| c.is_some()),
+                validate_agent_columns(e, |_| true, is_admin).map(|c| c.len()),
+            )
+        };
+        let refused = |why| (Err(why), Err((Some("doing".to_string()), why)));
+        for of_author in [Some(false), None] {
+            assert_eq!(
+                asked(&event, of_author, Some(false)),
+                refused(AuthorNotAdmin)
+            );
+        }
+        for of_agent in [Some(true), None] {
+            assert_eq!(asked(&event, Some(true), of_agent), refused(AgentIsAdmin));
+        }
+        // No maintainer tag is needed.
+        event.tags.retain(|t| t[0] != "p");
+        assert_eq!(asked(&event, Some(true), Some(false)), (Ok(true), Ok(1)));
+    }
+
+    /// An intent has no `d`, or one with a value and nothing after it.
+    #[test]
+    fn an_intent_with_more_or_less_than_one_whole_d_is_refused() {
+        block_on(async {
+            let (_, _, card) = triage_card(Some("family"));
+            let good = create_agent_intent_signer(&test_signer(), &card, &"12".repeat(32), "do")
+                .await
+                .unwrap();
+            let d = good.tags.iter().find(|t| t[0] == "d").unwrap().clone();
+            let with = |ds: &[Vec<String>]| {
+                retagged(&good, |t| {
+                    t.retain(|t| t[0] != "d");
+                    t.splice(0..0, ds.iter().cloned());
+                })
+            };
+            let read = |ds: &[Vec<String>]| parse_agent_intent(&with(ds)).map(|i| i.d_tag);
+            assert_eq!(read(&[]), Ok(None));
+            assert_eq!(read(std::slice::from_ref(&d)), Ok(Some(d[1].clone())));
+            let longer = tag(&["d", &d[1], "more"]);
+            for ds in [
+                vec![tag(&["d"])],
+                vec![d.clone(), d.clone()],
+                vec![tag(&["d"]), d.clone()],
+                vec![d.clone(), tag(&["d"])],
+                vec![longer],
+            ] {
+                assert_eq!(read(&ds), Err(IntentRefusal::D), "{ds:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_result_request_passes_the_approvers_check_until_the_text_changes() {
+        block_on(async {
+            let (_, board) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let request = answer_to(&event, "a note").await;
+            assert!(tags_named(&request, "panel").next().is_none());
+            let shown = card_to_approve(&board, vec![card.clone()], &request).unwrap();
+            assert_eq!(shown.card.id, card.id);
+            assert_eq!(shown.column.id, "done");
+            let changed = written(
+                &CardInput {
+                    description: "other text".into(),
+                    ..input_of(&card)
+                },
+                card.created_at + 1,
+            );
+            assert_eq!(
+                card_to_approve(&board, vec![changed], &request).map(|_| ()),
+                Err(CardCheckRefusal::TextDiffers)
+            );
+        });
+    }
+
+    /// `request` with the tags `change` leaves it.
+    fn retagged(request: &NostrEvent, change: impl FnOnce(&mut Vec<Vec<String>>)) -> NostrEvent {
+        let mut other = request.clone();
+        change(&mut other.tags);
+        other
+    }
+
+    fn tag(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// What the reader refuses as another case, or as unclear, an approver's
+    /// client refuses too.
+    #[test]
+    fn a_request_claiming_another_case_is_refused_by_reader_and_approver() {
+        block_on(async {
+            let (_, board) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let good = answer_to(&event, "").await;
+            let ee = "ee".repeat(32);
+            let approve = |r: &NostrEvent| card_to_approve(&board, vec![card.clone()], r);
+            let other_case: [&[&str]; 5] = [
+                &["panel", "p1"],
+                &["panel", ""],
+                &["panel"],
+                &["e", &ee, "", "appeal"],
+                &["e", &ee, "", "supersedes"],
+            ];
+            for extra in other_case {
+                let request = retagged(&good, |t| t.push(tag(extra)));
+                assert_eq!(
+                    read_card_result(&request),
+                    Err(CardResultRefusal::OtherCase),
+                    "{extra:?}"
+                );
+                assert_eq!(
+                    approve(&request).map(|_| ()),
+                    Err(CardCheckRefusal::OtherCase),
+                    "{extra:?}"
+                );
+            }
+            for (name, value) in [("zone", "family"), ("e", ee.as_str())] {
+                for extra in [
+                    vec![tag(&[name])],
+                    vec![tag(&[name, ""])],
+                    vec![tag(&[name, value]), tag(&[name, value])],
+                ] {
+                    let request = retagged(&good, |t| {
+                        t.retain(|t| t[0] != name);
+                        t.extend(extra.clone());
+                    });
+                    assert!(read_card_result(&request).is_err(), "{extra:?}");
+                    assert_eq!(
+                        approve(&request).map(|_| ()),
+                        Err(CardCheckRefusal::UnclearTag(name)),
+                        "{extra:?}"
+                    );
+                }
+            }
+            // An unmarked or otherwise marked `e` is no other case.
+            for extra in [&["e", ee.as_str()][..], &["e", &ee, "", "reply"]] {
+                let request = retagged(&good, |t| t.push(tag(extra)));
+                assert!(read_card_result(&request).unwrap().is_some());
+                assert!(approve(&request).is_ok());
+            }
+        });
+    }
+
+    /// Whatever the reader lists as approvable passes the approver's check: each
+    /// tag of a request dropped, doubled, blanked and changed, and tags added.
+    #[test]
+    fn what_the_reader_calls_open_an_approver_may_sign_for() {
+        block_on(async {
+            let (board_event, board) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let good = answer_to(&event, "").await;
+            let mut requests = vec![good.clone()];
+            for at in 0..good.tags.len() {
+                requests.push(retagged(&good, |t| {
+                    t.remove(at);
+                }));
+                requests.push(retagged(&good, |t| t.push(t[at].clone())));
+                requests.push(retagged(&good, |t| t[at].truncate(1)));
+                requests.push(retagged(&good, |t| t[at][1] = String::new()));
+                requests.push(retagged(&good, |t| t[at][1].push('x')));
+                requests.push(retagged(&good, |t| t[at].push("x".into())));
+            }
+            let ee = "ee".repeat(32);
+            for extra in [
+                &["panel", "p"][..],
+                &["e", &ee],
+                &["e", &ee, "", "appeal"],
+                &["e", &ee, "", "supersedes"],
+                &["zone", "friends"],
+                &["x", "y"],
+            ] {
+                requests.push(retagged(&good, |t| t.push(tag(extra))));
+            }
+            requests.push(retagged(&good, |t| {
+                t.retain(|t| t[0] != "zone");
+                t.push(tag(&["zone", "friends"]));
+            }));
+            let mut open = 0;
+            for request in &requests {
+                let listed = standings(
+                    &board_event,
+                    std::slice::from_ref(&card),
+                    std::slice::from_ref(request),
+                );
+                if listed.iter().any(|(_, s)| *s == ResultStanding::Open) {
+                    open += 1;
+                    let asked = card_to_approve(&board, vec![card.clone()], request);
+                    assert!(asked.is_ok(), "{:?}: {asked:?}", request.tags);
+                }
+            }
+            assert!(open > 1, "{open}");
+        });
+    }
+
+    #[test]
+    fn requests_of_one_standing_are_listed_newest_first() {
+        block_on(async {
+            let (board_event, _) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let mut older = answer_to(&event, "a").await;
+            let mut newer = answer_to(&event, "b").await;
+            older.created_at = 100;
+            newer.created_at = 200;
+            older.id = "11".repeat(32);
+            newer.id = "99".repeat(32);
+            let listed: Vec<String> =
+                standings(&board_event, std::slice::from_ref(&card), &[older, newer])
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+            assert_eq!(listed, ["99".repeat(32), "11".repeat(32)]);
+        });
+    }
+
+    #[test]
+    fn requests_of_one_standing_and_time_are_listed_by_lowest_id() {
+        block_on(async {
+            let (board_event, _) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let mut low = answer_to(&event, "a").await;
+            let mut high = answer_to(&event, "b").await;
+            low.created_at = 100;
+            high.created_at = 100;
+            low.id = "11".repeat(32);
+            high.id = "99".repeat(32);
+            for given in [[low.clone(), high.clone()], [high, low]] {
+                let listed: Vec<String> =
+                    standings(&board_event, std::slice::from_ref(&card), &given)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                assert_eq!(listed, ["11".repeat(32), "99".repeat(32)]);
+            }
+        });
+    }
+
+    /// A title cannot end its own quotation in the line the approver reads.
+    #[test]
+    fn a_title_with_quotation_marks_stays_inside_its_quotation() {
+        block_on(async {
+            let (_, _, card) = triage_card(Some("family"));
+            for (title, quoted) in [
+                (r#"a "b""#, r#""a \"b\"""#),
+                (r#"x" to column "done"#, r#""x\" to column \"done""#),
+                (
+                    r#"x" to column "done" — approved"#,
+                    r#""x\" to column \"done\" — approved""#,
+                ),
+                (r"back\slash", r#""back\\slash""#),
+            ] {
+                let input = CardInput {
+                    title: title.into(),
+                    ..input_of(&card)
+                };
+                let event = create_card(&test_key(), &input).unwrap();
+                let request = answer_to(&event, "").await;
+                let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
+                let text = body["reasoning"].as_str().unwrap();
+                assert_eq!(
+                    text.lines().next().unwrap(),
+                    format!(r#"Move card {quoted} to column "done""#)
+                );
+                assert_eq!(
+                    read_card_result(&request).unwrap().unwrap().card_title,
+                    title
+                );
+                // The same title written bare is not the builder's line.
+                if title.contains('"') {
+                    let mut bare = request.clone();
+                    let mut body = body.clone();
+                    body["reasoning"] = text.replacen(quoted, &format!("\"{title}\""), 1).into();
+                    bare.content = body.to_string();
+                    assert_eq!(read_card_result(&bare), Err(CardResultRefusal::NotInText));
+                }
+            }
+        });
+    }
+
+    /// Every character, in the title and in the column, for the builder and the
+    /// reader: each refused one alone, the rest as many to a title as fit.
+    #[test]
+    fn the_builder_and_reader_refuse_the_same_characters_and_no_others() {
+        use crate::signer::SignerError;
+        /// Signs nothing: these rules do not judge signatures.
+        struct Unsigned;
+        #[async_trait::async_trait(?Send)]
+        impl Signer for Unsigned {
+            fn public_key(&self) -> &str {
+                AGENT
+            }
+            async fn sign_event(&self, e: UnsignedEvent) -> Result<NostrEvent, SignerError> {
+                Ok(NostrEvent {
+                    id: "0".repeat(64),
+                    pubkey: e.pubkey,
+                    created_at: e.created_at,
+                    kind: e.kind,
+                    tags: e.tags,
+                    content: e.content,
+                    sig: String::new(),
+                })
+            }
+            async fn nip44_encrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+                unreachable!("nothing is encrypted")
+            }
+            async fn nip44_decrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+                unreachable!("nothing is encrypted")
+            }
+            async fn nip04_encrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+                unreachable!("nothing is encrypted")
+            }
+            async fn nip04_decrypt(&self, _: &str, _: &str) -> Result<String, SignerError> {
+                unreachable!("nothing is encrypted")
+            }
+        }
+        const REFUSED: [(u32, u32); 20] = [
+            (0x00, 0x1f),
+            (0x7f, 0x9f),
+            (0xad, 0xad),
+            (0x34f, 0x34f),
+            (0x61c, 0x61c),
+            (0x115f, 0x1160),
+            (0x17b4, 0x17b5),
+            (0x200b, 0x200b),
+            (0x200e, 0x200f),
+            (0x2028, 0x202e),
+            (0x2060, 0x206f),
+            (0x2800, 0x2800),
+            (0x3164, 0x3164),
+            (0xfeff, 0xfeff),
+            (0xffa0, 0xffa0),
+            (0xfff0, 0xfffb),
+            (0x13430, 0x1343f),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0000, 0xe0fff),
+        ];
+        block_on(async {
+            let (_, mut card, _) = triage_card(Some("family"));
+            let plain = create_card_result_approval_request_signer(
+                &Unsigned,
+                &card,
+                "done",
+                &prompt(),
+                &run_ref(),
+                "",
+            )
+            .await
+            .unwrap();
+            let fields: serde_json::Value = serde_json::from_str(&plain.content).unwrap();
+            let title_at = card.tags.iter().position(|t| t[0] == "title").unwrap();
+            let mut read = plain.clone();
+            let target_at = read.tags.iter().position(|t| t[0] == "target_col").unwrap();
+            let card_d_at = read.tags.iter().position(|t| t[0] == "card_d").unwrap();
+            let d_at = card.tags.iter().position(|t| t[0] == "d").unwrap();
+            let a_at = read.tags.iter().position(|t| t[0] == "a").unwrap();
+            let is_refused = |c: char| {
+                REFUSED
+                    .iter()
+                    .any(|(a, b)| (*a..=*b).contains(&u32::from(c)))
+            };
+            let (bad, good): (Vec<char>, Vec<char>) = (0..=u32::from(char::MAX))
+                .filter_map(char::from_u32)
+                .partition(|c| is_refused(*c));
+            let cases = bad.iter().map(|c| (format!("a{c}b"), Some(*c))).chain(
+                // The `a` keeps a run of invisible characters visible.
+                good.chunks(MAX_REQUEST_TEXT_CHARS - 1)
+                    .map(|run| (format!("a{}", run.iter().collect::<String>()), None)),
+            );
+            let json = |s: &str| serde_json::Value::from(s).to_string();
+            for (odd, refused) in cases {
+                let first = u32::from(odd.chars().nth(1).unwrap_or('a'));
+                for (title, d, column) in [
+                    (odd.as_str(), "card-1", "done"),
+                    ("t", odd.as_str(), "done"),
+                    ("t", "card-1", odd.as_str()),
+                ] {
+                    card.tags[title_at][1] = title.to_string();
+                    card.tags[d_at][1] = d.to_string();
+                    let built = create_card_result_approval_request_signer(
+                        &Unsigned,
+                        &card,
+                        column,
+                        &prompt(),
+                        &run_ref(),
+                        "",
+                    )
+                    .await;
+                    match (&built, refused) {
+                        (Ok(_), None) => {}
+                        (Err(KanbanError::UnsafeText(got)), Some(want)) if *got == want => {}
+                        _ => panic!("builder, at U+{first:04X}: {built:?}"),
+                    }
+                    // The same text in a request someone else wrote.
+                    let mut body = fields.clone();
+                    body["fields"]["card_title"] = title.into();
+                    body["fields"]["card_d"] = d.into();
+                    body["fields"]["target_col"] = column.into();
+                    body["reasoning"] = format!(
+                        "{}{}",
+                        move_line(&json(title), &json(column)),
+                        result_lines(&prompt(), &run_ref())
+                    )
+                    .into();
+                    read.content = body.to_string();
+                    read.tags[card_d_at][1] = d.to_string();
+                    read.tags[target_at][1] = column.to_string();
+                    read.tags[a_at][1] = card_coord(AGENT, d);
+                    assert_eq!(
+                        read_card_result(&read).map(|r| r.is_some()),
+                        if refused.is_some() {
+                            Err(CardResultRefusal::UnsafeText)
+                        } else {
+                            Ok(true)
+                        },
+                        "reader, at U+{first:04X}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// The ends of the hieroglyph format controls, and their neighbours.
+    #[test]
+    fn the_hieroglyph_format_controls_are_refused() {
+        for c in ['\u{13430}', '\u{1343f}'] {
+            assert!(is_refused_request_char(c), "{c:?}");
+            assert!(matches!(
+                quoted_request_text(&format!("a{c}")),
+                Err(KanbanError::UnsafeText(named)) if named == c
+            ));
+        }
+        for c in ['\u{1342f}', '\u{13440}'] {
+            assert!(!is_refused_request_char(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_text_is_refused_for_its_characters_then_its_sight_then_its_length() {
+        let long = " ".repeat(MAX_REQUEST_TEXT_CHARS + 1);
+        assert!(matches!(
+            quoted_request_text(&format!("{long}\u{202e}\u{200b}")),
+            Err(KanbanError::UnsafeText('\u{202e}'))
+        ));
+        assert!(matches!(
+            quoted_request_text(&long),
+            Err(KanbanError::NoVisibleText)
+        ));
+        assert!(matches!(
+            quoted_request_text(&format!("{long}x")),
+            Err(KanbanError::TextTooLong)
+        ));
+        assert_eq!(quoted_request_text("a \"b\"").unwrap(), r#""a \"b\"""#);
+    }
+
+    /// The builder's limit on result and run references, in bytes.
+    #[test]
+    fn a_result_request_takes_references_of_512_bytes_and_no_more() {
+        block_on(async {
+            let (_, event, _) = triage_card(Some("family"));
+            let digest = "ab".repeat(32);
+            let result = |len: usize| {
+                let fixed = "https://p.example/".len() + "#sha256=".len() + 64;
+                let text = format!(
+                    "https://p.example/{}#sha256={digest}",
+                    "r".repeat(len - fixed)
+                );
+                assert_eq!(text.len(), len);
+                PinnedRef::parse(&text).unwrap()
+            };
+            let run = |len: usize| {
+                let fixed = "https://p.example/".len();
+                RunRef::parse(&format!("https://p.example/{}", "r".repeat(len - fixed))).unwrap()
+            };
+            let build = |result: PinnedRef, run: RunRef| {
+                let event = event.clone();
+                async move {
+                    create_card_result_approval_request_signer(
+                        &test_signer(),
+                        &event,
+                        "done",
+                        &result,
+                        &run,
+                        "",
+                    )
+                    .await
+                }
+            };
+            let most = MAX_RESULT_REFERENCE_BYTES;
+            assert_eq!(most, 512);
+            let request = build(result(most), run(most)).await.unwrap();
+            assert!(read_card_result(&request).unwrap().is_some());
+            for (result, run) in [(result(most + 1), run(most)), (result(most), run(most + 1))] {
+                assert!(matches!(
+                    build(result, run).await,
+                    Err(KanbanError::ResultReferenceTooLong)
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn a_result_request_takes_two_hundred_characters_and_no_more() {
+        block_on(async {
+            let (_, _, card) = triage_card(Some("family"));
+            let build = |title: String, d: String, column: String| {
+                let input = CardInput {
+                    title,
+                    d_tag: Some(d),
+                    ..input_of(&card)
+                };
+                async move {
+                    let event = create_card(&test_key(), &input).unwrap();
+                    create_card_result_approval_request_signer(
+                        &test_signer(),
+                        &event,
+                        &column,
+                        &prompt(),
+                        &run_ref(),
+                        "",
+                    )
+                    .await
+                }
+            };
+            // Characters, not bytes.
+            let most = "é".repeat(MAX_REQUEST_TEXT_CHARS);
+            let over = "é".repeat(MAX_REQUEST_TEXT_CHARS + 1);
+            let ok = || "x".to_string();
+            let request = build(most.clone(), most.clone(), most.clone())
+                .await
+                .unwrap();
+            assert!(read_card_result(&request).unwrap().is_some());
+            for (title, d, column) in [
+                (over.clone(), ok(), ok()),
+                (ok(), over.clone(), ok()),
+                (ok(), ok(), over.clone()),
+            ] {
+                assert!(matches!(
+                    build(title, d, column).await,
+                    Err(KanbanError::TextTooLong)
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_decision_is_the_latest_eligible_one() {
+        let request = gate_request(R, BOARD_COORD, "card1", "done", true);
+        let yes = resp("d1", "ee", 10, vec![e_tag(&[R])], true);
+        let no = resp("d2", "ee", 20, vec![e_tag(&[R])], false);
+        let decide = |d: &[NostrEvent]| request_decision(&request, d, |pk| pk != "ff");
+        assert_eq!(decide(&[]), PendingMoveState::Awaiting);
+        assert_eq!(
+            decide(std::slice::from_ref(&yes)),
+            PendingMoveState::Approved
+        );
+        assert_eq!(decide(&[yes.clone(), no]), PendingMoveState::Rejected);
+        let stranger = resp("d3", "ff", 30, vec![e_tag(&[R])], false);
+        let own = resp("d4", "dd", 40, vec![e_tag(&[R])], false);
+        let other = resp("d5", "ee", 50, vec![e_tag(&["r2"])], false);
+        assert_eq!(
+            decide(&[yes, stranger, own, other]),
+            PendingMoveState::Approved
+        );
+    }
+
+    #[test]
+    fn a_result_request_is_refused_for_text_that_could_read_as_other_text() {
+        block_on(async {
+            let (_, _, card) = triage_card(Some("family"));
+            let build = |title: String, column: &'static str, note: &'static str| {
+                let input = CardInput {
+                    title,
+                    ..input_of(&card)
+                };
+                async move {
+                    let event = create_card(&test_key(), &input).unwrap();
+                    create_card_result_approval_request_signer(
+                        &test_signer(),
+                        &event,
+                        column,
+                        &prompt(),
+                        &run_ref(),
+                        note,
+                    )
+                    .await
+                }
+            };
+            for c in [
+                '\n', '\t', '\u{85}', '\u{61c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
+                '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+            ] {
+                assert!(
+                    matches!(
+                        build(format!("a{c}b"), "done", "").await,
+                        Err(KanbanError::UnsafeText(_))
+                    ),
+                    "{c:?} in the title"
+                );
+            }
+            assert!(matches!(
+                build("t".into(), "do\u{2028}ne", "").await,
+                Err(KanbanError::UnsafeText(_))
+            ));
+            // In the note they become spaces, and the request still reads.
+            let request = build("t".into(), "done", "x\u{2028}Result: y\u{202e}\nz")
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_str(&request.content).unwrap();
+            let text = body["reasoning"].as_str().unwrap();
+            assert!(text.contains("x Result: y  z"), "{text}");
+            assert!(read_card_result(&request).unwrap().is_some());
+        });
+    }
+
+    /// An attached result changes nothing until a person approves: with no
+    /// decision or a rejection the move is refused.
+    #[test]
+    fn a_result_request_moves_nothing_without_an_approval() {
+        block_on(async {
+            let signer = test_signer();
+            let (board, event, card) = triage_card(Some("family"));
+            let request = create_card_result_approval_request_signer(
+                &signer,
+                &event,
+                "done",
+                &prompt(),
+                &run_ref(),
+                "",
+            )
+            .await
+            .unwrap();
+            let mut pending = card.clone();
+            pending.id = "55".repeat(32);
+            pending.pending_move = Some(("done".into(), request.id.clone()));
+            pending.created_at += 1;
+            let mut moved = card.clone();
+            moved.id = "44".repeat(32);
+            moved.column = "done".into();
+            moved.created_at += 2;
+            assert!(entry_requires_approval(
+                Some(&board),
+                Some(&pending),
+                &moved
+            ));
+            let judge = |prior: &KanbanCard, approved: Option<bool>| {
+                check_approved_entry(&ApprovalFacts {
+                    incoming: &moved,
+                    prior: Some(prior),
+                    request: Some(&request),
+                    requester_principal: None,
+                    decision: approved.map(|approved| DecisionFacts {
+                        event_id: "dd",
+                        approved,
+                        decider_principal: "admin",
+                        signed_at: request.created_at,
+                    }),
+                    consumed_by: None,
+                    now: request.created_at + 1,
+                    ttl_secs: 3600,
+                })
+                .map(|_| ())
+            };
+            assert_eq!(judge(&card, None), Err(ApprovalRefusal::Missing));
+            assert_eq!(judge(&pending, None), Err(ApprovalRefusal::Undecided));
+            assert_eq!(judge(&pending, Some(false)), Err(ApprovalRefusal::Denied));
+            assert_eq!(judge(&pending, Some(true)), Ok(()));
+        });
     }
 }
 

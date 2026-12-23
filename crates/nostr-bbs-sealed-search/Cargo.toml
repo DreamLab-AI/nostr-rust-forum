@@ -6,7 +6,7 @@ edition = "2021"
 description = "Sealed per-zone vector search for end-to-end-encrypted forum zones (browser + builder)"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [features]
 default = ["seal", "model"]

@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 keywords = ["nostr", "bbs", "leptos", "wasm"]
 categories = ["web-programming", "wasm"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [features]
 default = []
@@ -85,6 +85,7 @@ web-sys = { workspace = true, features = [
     "Request",
     "Response",
     "PageTransitionEvent",
+    "DomException",
     "DomRect",
     "MediaQueryList",
     "MouseEvent",
@@ -178,6 +179,10 @@ bitcoin = { version = "0.32", features = ["secp-lowmemory"] }
 
 [dev-dependencies]
 futures = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# Storage tests in a real browser (tests/zone_key_storage.rs).
+wasm-bindgen-test = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }

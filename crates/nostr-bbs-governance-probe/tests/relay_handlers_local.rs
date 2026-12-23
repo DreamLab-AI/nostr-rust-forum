@@ -3,7 +3,7 @@
 //! The rules have their own tests; the lines that call them run only inside the
 //! Workers runtime, and a mutation of one of those lines used to fail nothing.
 //! `scripts/tests/relay-handlers-local-relay.sh` starts the worker (`wrangler
-//! dev --local`), registers the two throwaway keys and runs this.
+//! dev --local`), registers the throwaway keys and runs this.
 
 #[allow(dead_code)]
 #[path = "../src/net.rs"]
@@ -32,6 +32,15 @@ fn signed(id: &Identity, kind: u64, at: u64, t: &[&[&str]], content: &str) -> No
     .unwrap()
 }
 
+/// [`signed`], with a zone tag when there is a zone.
+fn zoned(id: &Identity, kind: u64, at: u64, t: &[&[&str]], zone: Option<&str>) -> NostrEvent {
+    let content = r#"{"fields":{"card_title":"T"}}"#;
+    match zone {
+        Some(zone) => signed(id, kind, at, &[t, &[&["zone", zone]]].concat(), content),
+        None => signed(id, kind, at, t, content),
+    }
+}
+
 fn refused(ok: &Ok_, why: &str) {
     assert!(!ok.accepted, "accepted, expected {why}");
     assert!(
@@ -52,6 +61,8 @@ fn print_the_keys() {
     for (name, var) in [
         ("ADMIN_PK", "RELAY_ADMIN_SK"),
         ("MEMBER_PK", "RELAY_MEMBER_SK"),
+        ("WRITER_PK", "RELAY_WRITER_SK"),
+        ("READER_PK", "RELAY_READER_SK"),
     ] {
         println!("{name}={}", Identity::from_env(var).unwrap().pubkey());
     }
@@ -68,10 +79,13 @@ fn the_handlers_ask_the_rules() {
     );
     let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
     let member = Identity::from_env("RELAY_MEMBER_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    let reader = Identity::from_env("RELAY_READER_SK").unwrap();
     let run = async {
         let base = url.replacen("ws://", "http://", 1);
         document(&base).await;
         events(&url, &admin, &member).await;
+        cards(&url, [&admin, &member, &writer, &reader]).await;
         removals(&url, &base, &admin, &member).await;
         routes(&base, &admin, &member).await;
     };
@@ -146,6 +160,166 @@ async fn events(url: &str, admin: &Identity, member: &Identity) {
     let answer = m.publish(&decide(member, long), member).await.unwrap();
     refused(&answer, "blocked");
     accepted(&a.publish(&decide(admin, long), admin).await.unwrap());
+}
+
+/// A card is written by its board's zone, and what is about a card is read by
+/// it. The writer and the reader have the cohort of the zone `plain`; the member
+/// only that of `other`.
+async fn cards(url: &str, [admin, member, writer, reader]: [&Identity; 4]) {
+    let now = now_secs();
+    let mut a = RelaySession::connect(url, admin).await.unwrap();
+    let mut m = RelaySession::connect(url, member).await.unwrap();
+    let mut w = RelaySession::connect(url, writer).await.unwrap();
+
+    let d = format!("board-{now}");
+    let coord = format!("30301:{}:{d}", writer.pubkey());
+    let board = |at: u64, zone: Option<&str>| {
+        let t: &[&[&str]] = &[&["d", &d], &["title", "B"], &["col", "todo", "To do", "0"]];
+        zoned(writer, 30301, at, t, zone)
+    };
+    accepted(&w.publish(&board(now, Some("plain")), writer).await.unwrap());
+
+    let card = |id: &Identity, at: u64, zone: Option<&str>| {
+        let t: &[&[&str]] = &[
+            &["d", "card1"],
+            &["a", &coord],
+            &["title", "T"],
+            &["s", "todo"],
+        ];
+        zoned(id, 30302, at, t, zone)
+    };
+    let first = card(writer, now, Some("plain"));
+    accepted(&w.publish(&first, writer).await.unwrap());
+
+    // The zone of the tag is the board's, for everyone.
+    for zone in [None, Some("other")] {
+        let later = card(member, now + 1, zone);
+        let answer = m.publish(&later, member).await.unwrap();
+        refused(&answer, "kanban_card_zone_mismatch");
+        let later = card(admin, now + 1, zone);
+        let answer = a.publish(&later, admin).await.unwrap();
+        refused(&answer, "kanban_card_zone_mismatch");
+        let answer = w.publish(&board(now + 1, zone), writer).await.unwrap();
+        refused(&answer, "kanban_board_zone_fixed");
+    }
+    // The right tag takes write access to that zone.
+    let later = card(member, now + 1, Some("plain"));
+    let answer = m.publish(&later, member).await.unwrap();
+    refused(&answer, "zone access denied");
+    accepted(
+        &a.publish(&card(admin, now + 1, Some("plain")), admin)
+            .await
+            .unwrap(),
+    );
+    accepted(
+        &w.publish(&card(writer, now + 2, Some("plain")), writer)
+            .await
+            .unwrap(),
+    );
+
+    // Intents and requests carry the board's zone, and are read by it.
+    let about = |id: &Identity, kind: u64, d: &str, p: &str, zone: Option<&str>| {
+        let t: &[&[&str]] = &[
+            &["d", d],
+            &["k", "30302"],
+            &["board", &coord],
+            &["card_d", "card1"],
+            &["target_col", "todo"],
+            &["p", p],
+        ];
+        zoned(id, kind, now, t, zone)
+    };
+    let request_d = format!("kanban-approval:{now}");
+    for (kind, d) in [(38000, "intent"), (31402, request_d.as_str())] {
+        let untagged = about(writer, kind, d, admin.pubkey(), None);
+        let answer = w.publish(&untagged, writer).await.unwrap();
+        refused(&answer, "kanban_reference_zone_mismatch");
+        let outside = about(member, kind, d, admin.pubkey(), Some("plain"));
+        let answer = m.publish(&outside, member).await.unwrap();
+        refused(&answer, "zone access denied");
+    }
+    let to_admin = about(writer, 38000, "a", admin.pubkey(), Some("plain"));
+    let to_member = about(writer, 38000, "m", member.pubkey(), Some("plain"));
+    let request = about(writer, 31402, &request_d, member.pubkey(), Some("plain"));
+    for event in [&to_admin, &to_member, &request] {
+        accepted(&w.publish(event, writer).await.unwrap());
+    }
+    // The same three are asked for by everyone below, stored, counted and live.
+    let everything = json!({
+        "authors": [writer.pubkey()],
+        "kinds": [30301, 30302, 31402, 38000],
+    });
+    let mut r = RelaySession::connect(url, reader).await.unwrap();
+    let mut outside = RelaySession::open(url).await.unwrap();
+    for (session, who, reads) in [
+        (&mut a, "admin", 5),
+        (&mut w, "writer", 5),
+        (&mut r, "reader", 5),
+        // The intent addressed to it, and nothing else of the board.
+        (&mut m, "member", 1),
+        (&mut outside, "not signed in", 0),
+    ] {
+        let read = session.query(everything.clone()).await.unwrap();
+        assert_eq!(read.len(), reads, "{who}");
+        for event in [&to_admin, &to_member, &request] {
+            let expected = reads == 5 || (reads == 1 && event.id == to_member.id);
+            assert_eq!(read.iter().any(|e| e.id == event.id), expected, "{who}");
+        }
+        session
+            .send(json!(["COUNT", "n", everything]))
+            .await
+            .unwrap();
+        let answer = until(session, |m| m[0] == "COUNT" && m[1] == "n").await;
+        assert_eq!(answer.unwrap()[2]["count"], reads, "{who}");
+        let live =
+            json!({ "authors": [writer.pubkey(), admin.pubkey()], "since": now, "limit": 0 });
+        session.send(json!(["REQ", "live", live])).await.unwrap();
+        until(session, |m| m[0] == "EOSE" && m[1] == "live")
+            .await
+            .unwrap();
+    }
+    // An intent about the board, and a decision signed with its case and request
+    // alone, which is read as the request is: live, then stored.
+    let later = about(writer, 38000, "later", admin.pubkey(), Some("plain"));
+    accepted(&w.publish(&later, writer).await.unwrap());
+    let bare: &[&[&str]] = &[&["d", &request_d], &["e", &request.id]];
+    let body = json!({ "action": "reject", "reasoning": "not this one, and here is why" });
+    let decision = signed(admin, 31403, now + 1, bare, &body.to_string());
+    accepted(&a.publish(&decision, admin).await.unwrap());
+    let note = signed(writer, 1, now, &[], "to everyone");
+    accepted(&w.publish(&note, writer).await.unwrap());
+    // Each hears them in this order, so the note first means neither was sent.
+    for (session, who, hears) in [
+        (&mut r, "reader", vec![&later, &decision, &note]),
+        (&mut m, "member", vec![&note]),
+        (&mut outside, "not signed in", vec![&note]),
+    ] {
+        for event in hears {
+            let next = until(session, |m| m[0] == "EVENT" && m[1] == "live").await;
+            assert_eq!(next.unwrap()[2]["id"], event.id.as_str(), "{who}");
+        }
+        let ask = json!({ "ids": [decision.id] });
+        let read = session.query(ask).await.unwrap().len();
+        assert_eq!(read, usize::from(who == "reader"), "{who}");
+    }
+}
+
+/// The next message `wanted`, passing over the others.
+async fn until(
+    session: &mut RelaySession,
+    wanted: impl Fn(&[Value]) -> bool,
+) -> Option<Vec<Value>> {
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, async {
+        loop {
+            let message = session.recv().await.unwrap()?;
+            if wanted(&message) {
+                return Some(message);
+            }
+        }
+    })
+    .await
+    .expect("no such message")
 }
 
 /// The information document names the revision of the governance contract.

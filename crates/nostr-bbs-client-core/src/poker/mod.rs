@@ -703,7 +703,7 @@ pub fn bb_count(stack: u64, bb: u64) -> String {
         return String::new();
     }
     let tenths = stack * 10 / bb;
-    if tenths % 10 == 0 {
+    if tenths.is_multiple_of(10) {
         format!("{} BB", tenths / 10)
     } else {
         format!("{}.{} BB", tenths / 10, tenths % 10)

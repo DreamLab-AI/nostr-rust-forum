@@ -6,12 +6,46 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- The stated minimum Rust version is 1.89, was 1.85: `sha2` needs 1.88, and `solid-pod-rs` (feature `did`) 1.89.
 - New `KanbanBoard::holds` and `fold_board_cards`: a board's cards, from the versions in its own zone. Use them instead of
   filtering by board before `fold_cards`, which is unchanged.
 - **Behaviour change: `check_approved_entry` refuses a move whose title or description is not what the request asked
   about** (new `ApprovalRefusal::TextChanged`; a `match` on the enum needs the new arm). Requests built by this crate name
   the text in a `card_text` tag (`CARD_TEXT_TAG`, `card_text_digest`); one without it approves no move.
+- New `card_to_approve` and `CardCheckRefusal`: the card an approval request is about, as its board shows it, if an approver
+  may sign for it. A client calls it before signing an approval and shows the card and column it returns (`MoveToApprove`).
+  It refuses a request that says something twice, blank or not at all, that also claims another case or panel, or that names
+  a column the board does not have. `CardCheckRefusal` is `#[non_exhaustive]`: a `match` on it needs a wildcard arm.
+- New `is_kanban_case_tags`: whether a request or decision is about a kanban card, by its tags.
+- New `event::MAX_SUBSCRIPTIONS_PER_CONNECTION`: the relay's limit, for the relay and for clients.
+- **Behaviour change: `create_card_approval_request_signer` refuses a title, card id or column** over 200 characters
+  (`MAX_REQUEST_TEXT_CHARS`, `KanbanError::TextTooLong`), with no visible character (`has_visible_text`,
+  `KanbanError::NoVisibleText`), or holding a control, separator, text-direction or invisible character
+  (`is_refused_request_char` lists them, `KanbanError::UnsafeText` names the one found). The list includes tag characters,
+  so the flags of England, Scotland and Wales are refused. Title and column are written as JSON strings
+  (`quoted_request_text`). `KanbanError` gains these three variants; it was already `#[non_exhaustive]`.
+- New `is_kanban_case_d`: whether a case id is a kanban request's, in the namespace or in the retro client's earlier form.
+- New `approval_response_tags`: the tags of a decision on a kanban request, for a client that signs its own.
 - New `governance::{CONTRACT_VERSION, CONTRACT_REVISION}`: the governance contract this crate implements.
+
+### Added
+
+- **Kanban contract amendment 1.2 (`contracts/kanban/v1/`, proposed, ADR-2035)**, `nostr-bbs-core`: agent columns
+  (`agent_col`), pinned references, agent intents with a prompt (carrying instructions, not the card's text), approval requests that carry an agent's result, the
+  standing of each result against its card, a person's client's checks before it writes, and `request_decision`, the
+  decision on one request by the rule `evaluate_pending_move` uses. No relay or client writes
+  them yet.
+
+### Changed
+
+- `create_agent_intent_signer` gives each intent its own `d`, the card version and a seven-day `expiration`, so each
+  dispatch is kept under its own address. `KanbanError` gains `NotALiveCard`, `EncryptedCard`,
+  `IntentReadableBeyondCard` and `ResultReferenceTooLong`.
+- `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
+- A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
+  (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
+- An agent column is refused when the agent's key is a forum admin's or the caller cannot tell
+  (`agent_col_agent_is_admin`).
 
 ## [1.0.0-beta.26] — 2026-12-22
 

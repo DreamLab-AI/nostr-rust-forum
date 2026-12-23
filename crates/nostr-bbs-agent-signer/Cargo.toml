@@ -7,7 +7,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 # Laid out as a reusable library plus binary, but not released.
 publish = false
 

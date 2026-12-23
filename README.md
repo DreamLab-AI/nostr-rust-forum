@@ -33,7 +33,7 @@ cd crates/nostr-bbs-forum-client
 trunk serve
 ```
 
-A local client still needs configured worker/relay endpoints for account and messaging operations. [SETUP.md](SETUP.md) covers Cloudflare resources, secrets, bindings, migrations, client builds and DNS. The workspace declares Rust 1.85, while individual dependencies/build tools may impose later requirements; use the lockfile and CI toolchain when reproducing a release.
+A local client still needs configured worker/relay endpoints for account and messaging operations. [SETUP.md](SETUP.md) covers Cloudflare resources, secrets, bindings, migrations, client builds and DNS. The workspace declares Rust 1.89, the highest minimum that a locked dependency declares; `nostr-bbs-ascii`, `nostr-bbs-poker` and `nostr-bbs-emoji-gen` need 1.85. CI checks that the locked tree builds with those versions, and does everything else with the current stable Rust (`rust-toolchain.toml`), so use that and the lock file when reproducing a release.
 
 ```sh
 # From the repository root, with the required native dependencies available:

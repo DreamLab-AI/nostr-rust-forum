@@ -224,6 +224,8 @@ pub fn PokerCoach(
         <section class="glass-card p-4 space-y-2" aria-live="polite" aria-label="Coach">
             <h2 class="text-sm font-semibold text-white">"Coach"</h2>
             {body}
+            // With an extension the coach's reply waits here to be opened.
+            <crate::components::open_messages::OpenMessages />
         </section>
     }
 }

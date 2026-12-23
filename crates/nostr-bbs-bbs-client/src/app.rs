@@ -9,7 +9,7 @@
 use leptos::prelude::*;
 use nostr_bbs_client_core::agent_disclosure::provide_agent_disclosure;
 use nostr_bbs_client_core::auth::{provide_auth, use_auth};
-use nostr_bbs_client_core::dm::{provide_dm_store, use_dm_store};
+use nostr_bbs_client_core::dm::{provide_dm_store, start_incoming_watcher, use_dm_store};
 use nostr_bbs_client_core::name_cache::provide_name_cache;
 use nostr_bbs_client_core::relay::{ConnectionState, EventCallback, Filter, RelayConnection};
 use nostr_bbs_client_core::stores::badges::{init_badge_sync, provide_badges};
@@ -33,7 +33,7 @@ use nostr_bbs_client_core::wallet::provide_wallet;
 use nostr_bbs_client_core::zone_crypto;
 use nostr_bbs_core::NostrEvent;
 
-use crate::components::SignInNotice;
+use crate::components::{SignInNotice, SignOutDialog};
 use crate::config::BbsConfig;
 use crate::prefs::{provide_bbs_prefs, BbsPrefs};
 use crate::pwa;
@@ -325,7 +325,14 @@ pub fn App() -> impl IntoView {
                 return;
             }
             let r = expect_context::<RelayConnection>();
-            dm.subscribe_incoming(&r, signer, &me);
+            if signer.raw_key_bytes().is_some() {
+                dm.subscribe_incoming(&r, signer, &me);
+            } else {
+                // Each message costs an extension's member two requests, so
+                // those already announced are left alone here. The message
+                // pages fetch them all themselves.
+                start_incoming_watcher(&r, signer, &me);
+            }
             dm_owner.set(Some(me));
         });
     }
@@ -424,6 +431,7 @@ pub fn App() -> impl IntoView {
                 }}
             </TuiShell>
             <SearchOverlay/>
+            <SignOutDialog />
         </div>
     }
 }

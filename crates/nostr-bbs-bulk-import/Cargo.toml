@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-bulk-import"
 keywords = ["nostr", "bbs", "import", "migration", "d1"]
 categories = ["command-line-utilities"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 # Project-specific operator tool: the keystore, ledger and plan files are
 # private formats of this kit, not a reusable library format.
 publish = false

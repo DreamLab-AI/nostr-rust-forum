@@ -1980,7 +1980,7 @@ impl Citizen {
         let n = self.ledger.pay_refused(root, why, now);
         self.dirty = true;
         let mut out = vec![Effect::Persist];
-        if n > 0 && n % REFUSALS_PER_ALERT == 0 {
+        if n > 0 && n.is_multiple_of(REFUSALS_PER_ALERT) {
             out.push(Effect::Alert(Alert::new(
                 root,
                 AlertCause::Refused,

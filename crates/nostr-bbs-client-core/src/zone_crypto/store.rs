@@ -80,7 +80,7 @@ const UNWRAP_SLOT_TIMEOUT_MS: i32 = 60_000;
 /// How long the sealer's admin check may take before it counts as
 /// unanswered (a grant then ends in [`WrapOutcome::Retry`]). The fetch has no
 /// timeout of its own. Ten seconds is half the stall window.
-const ADMIN_CHECK_TIMEOUT_MS: i32 = 10_000;
+pub(super) const ADMIN_CHECK_TIMEOUT_MS: i32 = 10_000;
 
 /// One wrap waiting in [`ZoneKeyStore::wrap_queue`].
 struct WrapJob {
@@ -112,7 +112,7 @@ struct ScopeCtx {
     pager: RefCell<ScopePager>,
 }
 
-fn now_secs() -> u64 {
+pub(super) fn now_secs() -> u64 {
     (js_sys::Date::now() / 1000.0) as u64
 }
 
@@ -427,6 +427,31 @@ impl ZoneKeyStore {
                 relay.unsubscribe(&id);
             }
         }
+    }
+
+    /// The relay and signer to confirm `owner`'s keys with at sign-out (see
+    /// [`super::sign_out`]), or `None` when no grant sync of theirs runs.
+    pub(super) fn sign_out_ground(
+        &self,
+        owner: &Owner,
+    ) -> Option<(RelayConnection, Rc<dyn Signer>)> {
+        self.current_lease().filter(|l| l.owner() == owner)?;
+        self.grant_relay
+            .get_value()
+            .zip(self.grant_signer.get_value())
+    }
+
+    /// End the grant sync before keys are removed, and drop `unmark` from the
+    /// wraps dealt with. Keys in memory stay until the page goes, so a
+    /// sign-out that fails after this leaves the posts readable.
+    pub(super) fn end_for_sign_out(&self, unmark: &[String]) {
+        self.stop_grant_sync();
+        self.wrap_queue.update_value(WrapQueue::reset);
+        self.processed.update_value(|s| {
+            for id in unmark {
+                s.remove(id);
+            }
+        });
     }
 
     // -- Reads ------------------------------------------------------------
@@ -1222,6 +1247,7 @@ impl ZoneKeyStore {
             }
             rows = db.zone_key_rows().await;
         }
+        let _ = db.look_again_at_removed(owner).await;
         let reconfirm = rows
             .as_ref()
             .is_ok_and(|r| key_owner::needs_check(r, owner, groups))
@@ -2476,7 +2502,7 @@ async fn yield_to_event_loop() {
 /// [`RELAY_FILTER_LIMIT`](crate::stores::channels::RELAY_FILTER_LIMIT) rows
 /// (an explicit limit: the relay's default is 500), at or before `until`
 /// when paging.
-fn wrap_filter(p: Vec<String>, until: Option<u64>) -> Filter {
+pub(super) fn wrap_filter(p: Vec<String>, until: Option<u64>) -> Filter {
     Filter {
         kinds: Some(vec![nostr_bbs_core::gift_wrap::KIND_GIFT_WRAP]),
         p_tags: Some(p),
@@ -2512,7 +2538,7 @@ pub(super) async fn sleep_ms(ms: i32) {
 
 /// `fut`'s output, or `None` if `ms` milliseconds pass first. The future is
 /// dropped on timeout; a fetch it started runs on and is ignored.
-pub(super) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
+pub(crate) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let mut timer = std::pin::pin!(sleep_ms(ms));
     std::future::poll_fn(|cx| {
@@ -2527,7 +2553,7 @@ pub(super) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output
     .await
 }
 
-async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
+pub(super) async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
     let url = format!(
         "{}/api/check-whitelist?pubkey={}",
         crate::utils::relay_url::relay_api_base(),
@@ -2543,8 +2569,34 @@ async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
         return None;
     }
     let text = JsFuture::from(resp.text().ok()?).await.ok()?.as_string()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("isAdmin").and_then(|b| b.as_bool())
+    admin_answer(&text)
+}
+
+/// What the relay's answer says, or `None` if it says nothing usable.
+fn admin_answer(text: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v.get("isAdmin")?.as_bool()
+}
+
+#[cfg(test)]
+mod admin_answer_tests {
+    use super::admin_answer;
+
+    #[test]
+    fn only_a_plain_yes_or_no_is_an_answer() {
+        assert_eq!(admin_answer(r#"{"isAdmin":true}"#), Some(true));
+        assert_eq!(admin_answer(r#"{"isAdmin":false}"#), Some(false));
+        for bad in [
+            "",
+            "<html>",
+            "true",
+            "{}",
+            r#"{"isAdmin":"yes"}"#,
+            r#"{"isAdmin":1}"#,
+        ] {
+            assert_eq!(admin_answer(bad), None, "{bad}");
+        }
+    }
 }
 
 // -- Context -----------------------------------------------------------------

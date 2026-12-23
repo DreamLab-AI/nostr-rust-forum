@@ -32,6 +32,7 @@ pub mod empty_state;
 pub mod info_term;
 pub mod modal;
 pub mod popover_coord;
+pub mod sign_out_dialog;
 pub mod toast;
 // Subscribed-topics panel and the topic-row subscribe controls.
 pub mod subscriptions_panel;
@@ -62,6 +63,7 @@ pub mod canonical_address;
 pub mod continue_link;
 pub mod mobile_bottom_nav;
 pub mod notification_bell;
+pub mod open_messages;
 pub mod pager;
 pub mod swipe_actions;
 

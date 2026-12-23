@@ -1345,6 +1345,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <A href=base_href("/dm") attr:class=nav_link_class("/dm")>
                                 {dm_icon()}
                                 <span class=NAV_LABEL_CLASS>"DMs"</span>
+                                <HeldCount />
                             </A>
                             <A href=base_href("/events") attr:class=nav_link_class("/events")>
                                 {events_icon()}
@@ -1479,6 +1480,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <A href=base_href("/dm") attr:class=mobile_link_class("/dm") on:click=close_mobile>
                                 {dm_icon()}
                                 "DMs"
+                                <HeldCount />
                             </A>
                             <A href=base_href("/events") attr:class=mobile_link_class("/events") on:click=close_mobile>
                                 {events_icon()}
@@ -1557,6 +1559,7 @@ fn Layout(children: Children) -> impl IntoView {
             </main>
 
             // Global overlays and layout components
+            <crate::components::sign_out_dialog::SignOutDialog />
             <ToastContainer />
             // Subscribed topics: a fixed column (desktop) or drawer (mobile),
             // overlaying the page so it never moves it; nothing signed out.
@@ -1607,19 +1610,43 @@ fn Layout(children: Children) -> impl IntoView {
     }
 }
 
+// -- Messages waiting for an extension ----------------------------------------
+
+/// How many private messages wait for the signing extension to open them.
+#[component]
+fn HeldCount() -> impl IntoView {
+    let held = crate::dm::opening::use_held_count();
+    move || {
+        let n = held.get();
+        (n > 0).then(|| {
+            view! {
+                <span
+                    class="ml-1 bg-amber-500 text-gray-900 text-xs font-bold rounded-full px-1.5"
+                    data-testid="held-messages"
+                    aria-label=format!("{n} to open")
+                >
+                    {n}
+                </span>
+            }
+        })
+    }
+}
+
 // -- Logout button ------------------------------------------------------------
 
 #[component]
 fn LogoutButton() -> impl IntoView {
-    let auth = use_auth();
+    let sign_out = crate::zone_crypto::sign_out::use_sign_out();
     let toasts = use_toasts();
 
     let on_logout = move |_| {
         // The page loads once a last subscriptions publish ends (≤ 3 s); a
         // repeat click meanwhile does nothing, so it shows nothing.
-        if auth.logout() == crate::auth::LogoutOutcome::Finishing {
-            toasts.show("Signing out\u{2026}", ToastVariant::Info);
-        }
+        sign_out.request(base_href("/"), move |outcome| {
+            if outcome == crate::auth::LogoutOutcome::Finishing {
+                toasts.show("Signing out\u{2026}", ToastVariant::Info);
+            }
+        });
     };
 
     view! {

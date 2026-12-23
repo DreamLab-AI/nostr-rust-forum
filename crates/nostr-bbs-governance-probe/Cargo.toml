@@ -6,7 +6,7 @@ description = "ADR-2011 / PRD-augmentation-conditions M4 probe suite: drives the
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
-rust-version = "1.85"
+rust-version = "1.89"
 # Project-specific verification tool for a kit deployment; not a reusable library.
 publish = false
 

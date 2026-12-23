@@ -69,6 +69,13 @@ impl<J> KeyCheck<J> {
         }
     }
 
+    /// Collect a wrap that is tried after all others.
+    pub fn hold_last(&mut self, id: &str, job: J) {
+        if !self.held.iter().any(|(held, _)| held == id) {
+            self.held.insert(0, (id.to_string(), job));
+        }
+    }
+
     /// The member asked for the check. Returns whether it starts now.
     pub fn start(&mut self) -> bool {
         if self.stage == Stage::Running || self.held.is_empty() {
@@ -90,6 +97,14 @@ impl<J> KeyCheck<J> {
             None => self.stage = Stage::Offered,
         }
         next
+    }
+
+    /// End a run between two wraps; the rest are offered again. A run that
+    /// stopped by itself stays stopped.
+    pub fn pause(&mut self) {
+        if self.stage == Stage::Running {
+            self.stage = Stage::Offered;
+        }
     }
 
     /// The wrap last handed out is dealt with.

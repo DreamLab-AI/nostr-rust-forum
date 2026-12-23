@@ -10,7 +10,7 @@ documentation = "https://docs.rs/nostr-bbs-zone-migrate"
 keywords = ["nostr", "bbs", "nip44", "migration", "encryption"]
 categories = ["command-line-utilities", "cryptography"]
 readme = "README.md"
-rust-version = "1.85"
+rust-version = "1.89"
 # Project-specific operator tool for a kit deployment; not a reusable library.
 publish = false
 

@@ -66,9 +66,9 @@ pub(crate) const SELECT_BOARD_SQL: &str =
     AND pubkey = ?1 AND d_tag = ?2 ORDER BY created_at DESC LIMIT 1";
 
 /// Stored versions of one card across authors, latest first, ties to the
-/// lowest id, newest 20 (the true latest is always inside the limit, since
-/// the order is the fold order). `?3` excludes the incoming event. Re-checked in Rust against the
-/// card's board, because `d_tag` alone is not unique across boards.
+/// lowest id, newest 20. `?3` excludes the incoming event. Re-checked in Rust
+/// against the card's board and zone, so the latest version is missed only when
+/// 20 later ones, each by another key, lie outside the board's zone.
 pub(crate) const SELECT_PRIOR_CARD_SQL: &str = "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig FROM events e \
     WHERE e.kind = 30302 AND e.d_tag = ?2 AND e.id <> ?3 \
     AND EXISTS (SELECT 1 FROM event_tags t WHERE t.event_id = e.id AND t.name = 'a' AND t.value = ?1) \

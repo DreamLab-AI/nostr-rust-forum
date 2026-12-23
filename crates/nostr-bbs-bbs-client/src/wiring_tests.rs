@@ -91,3 +91,43 @@ fn the_key_check_is_offered_with_a_button_that_starts_it() {
     assert!(button.contains("keys.shown.get().map(|s| s.button)"));
     assert!(!button.contains(" disabled="), "it would drop the focus");
 }
+
+#[test]
+fn held_messages_are_offered_with_a_button_and_a_switch() {
+    let view = code(include_str!("components.rs"));
+    let view = view.split_once("fn OpenMessages()").unwrap().1;
+    let button = between(view, "<button", "</button>");
+    assert!(button.contains("on:click=move |_| mail.open()"));
+    assert!(button.contains("button.get().map(|b| b.label)"));
+    let switch = between(view, "<label", "</label>");
+    assert!(switch.contains("prop:checked=move || mail.shown.get().is_some_and(|s| s.auto)"));
+    assert!(switch.contains("on:change=move |ev| mail.set_auto(event_target_checked(&ev))"));
+    assert!(switch.contains("AUTO_LABEL"));
+    let pages = code(include_str!("views/dm.rs"));
+    assert_eq!(pages.matches("<OpenMessages />").count(), 2);
+}
+
+#[test]
+fn an_extension_is_not_asked_at_start_for_messages_already_announced() {
+    let app = code(include_str!("app.rs"));
+    let start = app
+        .split_once("if signer.raw_key_bytes().is_some() {")
+        .unwrap()
+        .1;
+    let (key, extension) = start.split_once("} else {").unwrap();
+    assert!(key.contains("dm.subscribe_incoming(&r, signer, &me);"));
+    assert!(between(extension, "", "}").contains("start_incoming_watcher(&r, signer, &me);"));
+}
+
+#[test]
+fn signing_out_settles_the_stored_keys_first() {
+    assert!(code(include_str!("app.rs")).contains("<SignOutDialog />"));
+    let page = code(include_str!("views/system.rs"));
+    assert!(page.contains("sign_out.request("));
+    assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    let view = code(include_str!("components.rs"));
+    let dialog = view.split_once("fn SignOutDialog()").unwrap().1;
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+    assert!(dialog.contains("sign_out.choose(Choice::Stay)"));
+    assert!(dialog.contains("show_what_stayed();"));
+}

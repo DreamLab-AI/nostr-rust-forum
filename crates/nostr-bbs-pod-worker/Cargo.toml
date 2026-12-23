@@ -10,7 +10,7 @@ homepage = "https://github.com/DreamLab-AI/nostr-rust-forum"
 documentation = "https://docs.rs/nostr-bbs-pod-worker"
 keywords = ["nostr", "bbs", "solid-pod", "cloudflare-workers", "storage"]
 categories = ["web-programming", "data-structures"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

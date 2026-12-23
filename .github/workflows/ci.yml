@@ -7,11 +7,12 @@
 #   test-security — hard gate: security-critical crate suites (crypto, relay
 #               read-gating, WAC/ACL, NIP-98 replay, SSRF, config)
 #   wasm      — cargo check --target wasm32-unknown-unknown (portable crates, hard gate)
+#   browser-storage — stored zone keys against a real IndexedDB (reports only)
 #   doc       — cargo doc --no-deps (catch broken links)
 #   coverage  — measured workspace line/branch/function coverage (hard gate)
 #   deny      — cargo-deny licence/advisory/ban/source policy
 #   drift-gates — identity-vector parity (hard) + anti-drift lint (hard, ER-5b)
-#   worker-handlers — the relay, pod and search workers run locally (workerd,
+#   worker-handlers — the relay, pod, search and auth workers run locally (workerd,
 #               no credentials) and are asked what their handlers answer (hard gate)
 #   ci-pass   — single required status check aggregator
 #
@@ -34,6 +35,7 @@ on:
       - 'deny.toml'
       - 'rust-toolchain.toml'
       - 'forum.toml'
+      - 'contracts/kanban/**'
       - 'scripts/validate-forum-config.sh'
       - 'scripts/anti-drift-lint.sh'
       - 'scripts/tests/test_stratum_surfaces.py'
@@ -63,6 +65,7 @@ on:
       - 'deny.toml'
       - 'rust-toolchain.toml'
       - 'forum.toml'
+      - 'contracts/kanban/**'
       - 'scripts/validate-forum-config.sh'
       - 'scripts/anti-drift-lint.sh'
       - 'scripts/tests/test_stratum_surfaces.py'
@@ -227,6 +230,68 @@ jobs:
         run: scripts/check-worker-serde-order.sh
 
   # ---------------------------------------------------------------------------
+  # Minimum Rust — the versions the crates state (`rust-version`) build the
+  # locked tree. `+<version>` because rust-toolchain.toml selects stable.
+  # ---------------------------------------------------------------------------
+  minimum-rust:
+    name: minimum Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install the stated versions
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --target wasm32-unknown-unknown
+          rustup toolchain install 1.85.0 --profile minimal
+          sudo apt-get update && sudo apt-get install -y libc6-dev-i386
+
+      - name: Rust 1.89, the workspace
+        run: cargo +1.89.0 check --workspace --all-features --locked
+
+      - name: Rust 1.89, WebAssembly targets
+        run: cargo +1.89.0 check --workspace --exclude nostr-bbs-preview-fetcher --target wasm32-unknown-unknown --locked
+
+      - name: Rust 1.85, the crates that state it
+        run: cargo +1.85.0 check -p nostr-bbs-ascii -p nostr-bbs-poker -p nostr-bbs-emoji-gen --all-features --locked
+
+  # ---------------------------------------------------------------------------
+  # Browser storage tests — stored zone keys against a real IndexedDB
+  #
+  # What a storage transaction leaves behind cannot be tested on the host.
+  # Reports only: not in the list of required jobs below.
+  # ---------------------------------------------------------------------------
+  browser-storage:
+    name: browser storage tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: browser-storage
+
+      - name: Install 32-bit libc headers (for secp256k1-sys cross-compile)
+        run: sudo apt-get update && sudo apt-get install -y libc6-dev-i386
+
+      - name: Install the test runner of the locked wasm-bindgen version
+        run: |
+          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p}' Cargo.lock)
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - name: Test in Chrome
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          cargo test --locked -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held
+
+  # ---------------------------------------------------------------------------
   # Doc — catch broken intra-doc links and missing docs
   # ---------------------------------------------------------------------------
   doc:
@@ -372,7 +437,7 @@ jobs:
       - name: Relay handlers
         run: scripts/tests/relay-handlers-local-relay.sh
 
-      - name: Pod and search gates
+      - name: Pod, search and auth gates
         run: scripts/tests/worker-gates-local.sh
 
   # ---------------------------------------------------------------------------
@@ -389,6 +454,7 @@ jobs:
       - test
       - test-security
       - wasm
+      - minimum-rust
       - doc
       - coverage
       - deny
@@ -401,6 +467,7 @@ jobs:
           echo "test:          ${{ needs.test.result }}"
           echo "test-security: ${{ needs.test-security.result }}"
           echo "wasm:          ${{ needs.wasm.result }}"
+          echo "minimum-rust:  ${{ needs.minimum-rust.result }}"
           echo "doc:           ${{ needs.doc.result }}"
           echo "coverage:      ${{ needs.coverage.result }}"
           echo "deny:          ${{ needs.deny.result }}"
@@ -412,6 +479,7 @@ jobs:
             "${{ needs.clippy.result }}" \
             "${{ needs.test.result }}" \
             "${{ needs.wasm.result }}" \
+            "${{ needs.minimum-rust.result }}" \
             "${{ needs.test-security.result }}" \
             "${{ needs.doc.result }}" \
             "${{ needs.coverage.result }}" \

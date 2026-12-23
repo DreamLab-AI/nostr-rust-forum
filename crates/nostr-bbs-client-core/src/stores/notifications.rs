@@ -481,6 +481,15 @@ impl NotificationStoreV2 {
         self.seen_messages.with_untracked(|s| s.contains(wrap_id))
     }
 
+    /// Remember a wrap that is no chat message, so the watcher does not open it
+    /// again ([`dm_settled`](Self::dm_settled)).
+    pub fn settle_wrap(&self, wrap_id: &str) {
+        self.seen_messages.update(|s| {
+            s.insert(wrap_id.to_string());
+        });
+        self.persist_sync_state();
+    }
+
     /// Notify about a received direct message (Tier 0, ADR-2023).
     ///
     /// Called by the DM store for every gift wrap it successfully opens. The

@@ -7,6 +7,41 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
+  - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
+  - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its
+    page exchange plain JavaScript objects, and the worker does not depend on `gloo`.
+  - Only the parts in use are built (`events`, `net`, `storage`, `timers`, `utils`), so `gloo-worker` and its `postcard`
+    leave the lock file too.
+- **The stated minimum Rust version is 1.89**, was 1.85. Locked dependencies already declare up to 1.89. It stays 1.85
+  for `nostr-bbs-ascii`, `nostr-bbs-poker` and `nostr-bbs-emoji-gen`, whose own dependencies declare no more than that.
+  A new CI job checks the locked tree with both; everything else in CI uses the current stable Rust.
+  With 1.89 stated, clippy asks for a few newer standard methods; the code uses them, with no change in behaviour.
+- **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
+  clients). No relay or schema change.
+  - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox
+    key goes only when its backup opens to the same key. Everything else stays, still bound to its account
+    (`zone_crypto::log_out`, ADR-2016).
+  - When a key could not be confirmed, or was made here and is not delivered yet, a dialog says so before signing out: stay
+    signed in, or sign out and keep those keys on the device. It says that such keys are not encrypted.
+  - A signing extension is asked only after a dialog has said how many keys there are and how many requests checking may cost.
+  - Removal relies on a current admin's grant still being served at the next sign-in. If the granter loses that role, or the
+    grant is deleted, after the sign-out, an admin has to send the key again. The dialog says so.
+  - When the browser's database does not answer within five seconds, the member is signed out, nothing is removed, and the
+    next page says that the keys are still on the device.
+  - A session that ends by itself removes nothing.
+- **A signing extension is no longer asked to open private messages on every page load**, `nostr-bbs-client-core` (both
+  clients). No relay or schema change; members whose key the page holds see no change.
+  - Messages wait, and the message pages and the coach panel show how many and what opening them may cost. The button opens
+    them one at a time and stops at the first one refused or not answered within a minute (`dm::opening`).
+  - "Open new messages automatically on this device" is off by default and kept per account and device. The first refused or
+    unanswered message turns it off and says why.
+  - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
+    to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
+    for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
+  - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
+  - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
+  - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A forum agent can post without its key being given to the agents that draft**, new crate
   `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
   (proposed). No worker, client or schema change.
@@ -43,7 +78,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **Board cards: a version's zone must match its board's**, relay, both clients and `nostr-bbs-core` (KF-76, ADR-2035). No
   schema change.
   - The relay checks write access to a card against its stored board's zone and refuses a version tagged otherwise
-    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it was first stored with
+    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it is stored with
     (`blocked: kanban_board_zone_fixed`); an admin may still change their own.
   - Versions stored earlier with another zone are served only to their author and admins, and neither client shows them.
     They need no migration; `docs/runbooks/kanban-card-zones.md` lists them.
@@ -54,6 +89,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   `docs/runbooks/kanban-card-zones.md` has the relay's answers and what agents and bridges need.
   - The retro client sends intents and approval requests through the shared builders: "Agent" asks for the agent's key,
     and a move keeps the card's due date.
+- **An approver is shown the card itself** (KF-80), both clients and `nostr-bbs-core`. The governance pages and the forum
+  board show the card as its board has it and accept Approve only when the request names that text (`card_to_approve`). The
+  requester's words are shown apart. However many requests are listed, their cards are loaded over at most three relay
+  subscriptions, and one that cannot be loaded says so and can be tried again. Each text is in a box of limited height under
+  its own label and length, with invisible and direction characters written out. A kanban request is only approved or
+  rejected, whatever panel it names. An approval request quotes the card's title and column, and is refused for a title or
+  id over 200 characters or with control, separator, text-direction or invisible characters.
 - **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
 - The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
 - **Deleting a member, `nostr-bbs-forum-client`.** When the pod or the auth record
@@ -67,6 +109,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+### Added
+
+- **Kanban contract amendment 1.2 (`contracts/kanban/v1/`, proposed, ADR-2035)**, `nostr-bbs-core`: agent columns
+  (`agent_col`), pinned references, agent intents with a prompt (carrying instructions, not the card's text), and approval requests that carry an agent's result,
+  matched to a card by its `card_text` and listed with a standing that takes the decision into account. No relay or client writes them yet.
+
+### Changed
+
+- `create_agent_intent_signer` gives each intent its own `d`, the card version and a seven-day `expiration`, so each
+  dispatch is kept under its own address. `KanbanError` gains `NotALiveCard`, `EncryptedCard`,
+  `IntentReadableBeyondCard` and `ResultReferenceTooLong`.
+- `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
+- A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
+  (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
+- An agent column is refused when the agent's key is a forum admin's or the caller cannot tell
+  (`agent_col_agent_is_admin`).
 
 ## [1.0.0-beta.26] — 2026-12-22
 
