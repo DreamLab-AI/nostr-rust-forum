@@ -5840,6 +5840,8 @@ mod tests {
 
     /// An approver's client may sign for a result request this crate builds,
     /// while the card has the text the agent worked from, and not after.
+    /// An approver's client may sign for a result request this crate builds,
+    /// while the card has the text the agent worked from, and not after.
     #[test]
     fn a_result_request_passes_the_approvers_check_until_the_text_changes() {
         block_on(async {
