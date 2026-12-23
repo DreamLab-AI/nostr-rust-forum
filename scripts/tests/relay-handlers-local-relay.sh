@@ -118,6 +118,14 @@ d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) 
   ('$reader_pk', $now, 0, '[\"a\"]'); \
   INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now);"
 
+# Boards from before the rule on empty zones: the relay would refuse them now.
+old_board() { # <id digit> <pubkey> <d>
+  printf "('%s', '%s', %s, 30301, '[[\"d\",\"%s\"],[\"title\",\"B\"],[\"col\",\"todo\",\"To do\",\"0\"],[\"zone\",\"\"]]', '', '%s', '%s', %s)" \
+    "$(printf "$1%.0s" $(seq 1 64))" "$2" "$((now - 1000))" "$3" "$(printf '0%.0s' $(seq 1 128))" "$3" "$((now - 1000))"
+}
+d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag, received_at) VALUES \
+  $(old_board 1 "$admin_pk" old-admin), $(old_board 2 "$member_pk" old-own), $(old_board 3 "$member_pk" old-gone);"
+
 log "running the test"
 run_test the_handlers_ask_the_rules
 # PUSH_ENABLED was read, and read as on: the worker made the table.

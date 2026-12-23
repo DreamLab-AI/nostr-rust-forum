@@ -24,18 +24,22 @@ match it.
 
 The whole order is here; other sections say what each step is about.
 
-1. Check that every service that reads intents signs in on the subscription that asks for them, with a key the intents
+1. Count the boards and cards that name no zone, and settle every row ("Boards and cards that name no zone"). Do this
+   before the relay is deployed: the relay's rule on them has no switch, and from then on a card on such a board cannot be
+   edited, by an administrator either, until the board is settled.
+2. Check that every service that reads intents signs in on the subscription that asks for them, with a key the intents
    name in `p` or one that may read the board's zone.
-2. Deploy the relay and the auth worker with `KANBAN_APPROVAL_GATE` at `warn`. Clients from before this change keep
-   working: their approval requests do not name the card's text, and in `warn` they are logged and stored.
-3. Deploy both clients, close behind.
-4. Look for boards and cards that name no zone, and settle each ("Boards and cards that name no zone").
+3. Deploy the relay and the auth worker with `KANBAN_APPROVAL_GATE` at `warn`. Earlier forum clients keep working: their
+   approval requests do not name the card's text, and in `warn` they are logged and stored. The retro client of
+   `1.0.0-beta.26` sends requests that the relay does not take for kanban requests, so this check does not log them. Then
+   run the count of step 1 once more, for what was stored in between.
+4. Deploy both clients, close behind.
 5. Cancel pending `kanban-move-` requests, and any that do not name the card's text (`card_text`), and ask again.
 6. Wait until members' installed apps have updated. The relay's log then has no new line
    `kanban request form (warn): would refuse: kanban_request_missing_tag`, and no unexpected `kanban approval gate (warn)`.
-7. Set `KANBAN_APPROVAL_GATE` to `enforce` and deploy the relay again (Decision 5 of ADR-2035). Old forum clients must be
-   gone first: they mark a card as pending without waiting for the answer to its request, so a refused request leaves a
-   card that waits for one that does not exist. Ask for the move again from an updated client to mend such a card.
+7. Set `KANBAN_APPROVAL_GATE` to `enforce` and deploy the relay again (Decision 5 of ADR-2035). Earlier clients must be
+   gone before `enforce`, and the relay must be one that judges requests with `check_request_form` (see `CHANGELOG.md`):
+   do not set `enforce` on an earlier build.
 
 To undo step 7, set it back to `warn`. Optional at any time: count the requests, decisions and intents by board zone
 ("What refers to a card"). The count is a lower bound.
@@ -74,16 +78,18 @@ wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
   --command "$(grep -v '^--' scripts/sql/kanban-empty-zones.sql)"
 ```
 
-Empty `results`: nothing to do. Otherwise no row should stay as it is, because its author may have meant a zone and the tag
-does not say which:
+Empty `results`: nothing to do. Otherwise settle every row, boards before their cards. The tag does not say which zone was
+meant, so ask the author. A `zone` that is a name comes from another tag on the same event: check that it is the right one.
 
-- `zone` is `null` (a tag with no value): take these first. Ask the author which zone was meant.
-- `zone` is empty text (an empty value): these are an administrator's own. Decide which zone was meant.
-- `zone` is a name: another tag on the same event names that zone. Check with the author that it is the right one.
-
-The author then deletes the board or card and publishes it again with the right zone, the board before its cards, or
-with no zone tag if none was meant. If the author cannot be reached, an administrator deletes it by id. Agree with the
-administrators what happens to a board before removing it.
+- **An administrator's own board**: the administrator publishes it again with the right zone, or with no zone tag if none
+  was meant.
+- **A member's board**: a new version with another zone is refused (`kanban_board_zone_fixed`). The author deletes the board
+  with a kind-5 that names its event id, then publishes it again with the right zone.
+- **An author who cannot be reached**: an administrator deletes the event with a kind-5 that names its id. Agree with the
+  administrators first what happens to a board.
+- **A card**: once its board is settled, anyone who may write to the zone publishes it again with the board's zone. To
+  remove one, use a kind-5. The Delete button on the board publishes a new version of the card, which the relay refuses
+  while the card's zone tag names no zone.
 
 ## What refers to a card
 

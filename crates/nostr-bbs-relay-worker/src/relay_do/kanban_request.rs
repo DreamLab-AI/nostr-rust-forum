@@ -1,9 +1,10 @@
 //! The form of a kanban approval request (kind 31402 tagged `k=30302`).
 //!
 //! A request that no approver could ever sign for is refused when it is written.
-//! The rule is the approver's own ([`card_to_approve`]), asked about a board and
-//! a card that agree with everything the request says of them, so what is left to
-//! refuse is the request's form. The two cannot drift apart.
+//! The relay asks the core's [`check_request_form`], which the approver's check
+//! ([`nostr_bbs_core::card_to_approve`]) asks first, so the two cannot drift
+//! apart. The `d` namespace rule ([`nostr_bbs_core::kanban_namespace_refusal`])
+//! is applied before this, to every 31402 and in both gate modes.
 //!
 //! Rollout: the refusal follows `KANBAN_APPROVAL_GATE` ([`super::kanban_gate`]).
 //! Clients from before the `card_text` tag send requests without it, and while the
@@ -16,10 +17,7 @@
 
 use super::kanban_gate::GateMode;
 use nostr_bbs_core::event::NostrEvent;
-use nostr_bbs_core::{
-    card_to_approve, is_kanban_approval_request, parse_coord, read_zone_tag, BoardColumn,
-    CardCheckRefusal, KanbanBoard, KanbanCard, CARD_TEXT_TAG, KIND_KANBAN_BOARD,
-};
+use nostr_bbs_core::{check_request_form, is_kanban_approval_request, CardCheckRefusal};
 
 /// Refusal: a tag is there twice, or without a value.
 pub(crate) const UNCLEAR_TAG_REFUSAL: &str = "blocked: kanban_request_unclear_tag";
@@ -38,34 +36,41 @@ pub(crate) const BAD_BOARD_REFUSAL: &str = "blocked: kanban_request_bad_board";
 ///
 /// When several reasons hold, the answer is the first in this order, wherever
 /// the tags stand: a tag said twice or blank, a missing tag, another case, no
-/// board.
+/// board ([`check_request_form`]).
 pub(crate) fn request_form_refusal(event: &NostrEvent) -> Option<&'static str> {
     if !is_kanban_approval_request(event) {
         return None;
     }
-    let (board, card) = as_described(event);
-    let refusal = match card_to_approve(&board, [card], event) {
-        Err(CardCheckRefusal::UnclearTag(_)) => UNCLEAR_TAG_REFUSAL,
-        Err(CardCheckRefusal::MissingTag(_) | CardCheckRefusal::TextNotNamed) => {
-            MISSING_TAG_REFUSAL
+    let refusal = check_request_form(event).err()?;
+    Some(reason_for(refusal, warn))
+}
+
+/// The line logged for a refusal this relay has no reason of its own for.
+const UNKNOWN_REFUSAL_LINE: &str = "kanban request form: unknown form refusal met";
+
+/// The reason given for `refusal`. Every refusal has one; one not named here is
+/// given as another case, and `log` is told.
+fn reason_for(refusal: CardCheckRefusal, log: impl FnOnce(&str)) -> &'static str {
+    match refusal {
+        CardCheckRefusal::UnclearTag(_) => UNCLEAR_TAG_REFUSAL,
+        CardCheckRefusal::MissingTag(_) | CardCheckRefusal::TextNotNamed => MISSING_TAG_REFUSAL,
+        CardCheckRefusal::OtherCase => OTHER_CASE_REFUSAL,
+        CardCheckRefusal::BadBoard => BAD_BOARD_REFUSAL,
+        // Not met: the event has been found to be a kanban request.
+        CardCheckRefusal::NotForThisBoard => OTHER_CASE_REFUSAL,
+        _ => {
+            log(UNKNOWN_REFUSAL_LINE);
+            OTHER_CASE_REFUSAL
         }
-        // The approver's rule asks for the card's text last; a missing tag comes
-        // before these two here.
-        Err(CardCheckRefusal::OtherCase | CardCheckRefusal::NotForThisBoard)
-            if !event
-                .tags
-                .iter()
-                .any(|t| t.first().is_some_and(|n| n == CARD_TEXT_TAG)) =>
-        {
-            MISSING_TAG_REFUSAL
-        }
-        Err(CardCheckRefusal::OtherCase) => OTHER_CASE_REFUSAL,
-        // The board is the one the request names, unless that is no board.
-        Err(CardCheckRefusal::NotForThisBoard) => BAD_BOARD_REFUSAL,
-        // The rest is about the board and the card, which the approver looks at.
-        _ => return None,
-    };
-    Some(refusal)
+    }
+}
+
+/// To the worker's log; a native test build has none.
+fn warn(line: &str) {
+    #[cfg(target_arch = "wasm32")]
+    worker::console_warn!("{line}");
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = line;
 }
 
 /// What to do with `event` while the approval gate is `gate`: refuse it (`Err`)
@@ -83,61 +88,12 @@ pub(crate) fn on_write(event: &NostrEvent, gate: GateMode) -> Result<Option<Stri
     }
 }
 
-/// The board and card as `request` describes them. Only their coordinates, zone
-/// and column are filled in.
-fn as_described(request: &NostrEvent) -> (KanbanBoard, KanbanCard) {
-    let value = |name: &str| {
-        let tag = request.tags.iter().find(|t| t.len() >= 2 && t[0] == name);
-        tag.map_or_else(String::new, |t| t[1].clone())
-    };
-    let coord = value("board");
-    let (pubkey, d_tag) = match parse_coord(&coord) {
-        Some((KIND_KANBAN_BOARD, pubkey, d)) => (pubkey.to_string(), d.to_string()),
-        _ => Default::default(),
-    };
-    let zone = read_zone_tag(request).map(str::to_string);
-    let column = value("target_col");
-    let board = KanbanBoard {
-        id: String::new(),
-        pubkey,
-        d_tag,
-        title: String::new(),
-        description: String::new(),
-        columns: vec![BoardColumn {
-            id: column.clone(),
-            name: String::new(),
-            order: 0,
-        }],
-        approval_columns: Vec::new(),
-        maintainers: Vec::new(),
-        zone: zone.clone(),
-        created_at: 0,
-    };
-    let card = KanbanCard {
-        id: String::new(),
-        pubkey: request.pubkey.clone(),
-        d_tag: value("card_d"),
-        board: board.coord(),
-        title: String::new(),
-        description: String::new(),
-        column,
-        rank: 0,
-        assignees: Vec::new(),
-        due: None,
-        zone,
-        pending_move: None,
-        deleted: false,
-        created_at: 0,
-    };
-    (board, card)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use nostr_bbs_core::signer::{PrfSigner, Signer};
     use nostr_bbs_core::{
-        create_card_result_approval_request_signer, PinnedRef, RunRef, UnsignedEvent,
+        create_card_result_approval_request_signer, PinnedRef, RunRef, UnsignedEvent, CARD_TEXT_TAG,
     };
 
     const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -359,5 +315,167 @@ mod tests {
         let mut intent = with("board", "b1");
         intent.kind = 38000;
         assert_eq!(request_form_refusal(&intent), None);
+    }
+
+    #[test]
+    fn a_board_that_is_no_boards_coordinate_is_refused_or_logged() {
+        for board in [
+            "30301::".to_string(),
+            format!("30301:{OWNER}:"),
+            "30301::x".to_string(),
+        ] {
+            let e = with("board", &board);
+            assert_eq!(
+                on_write(&e, GateMode::Enforce),
+                Err(BAD_BOARD_REFUSAL),
+                "{board}"
+            );
+            let line = "kanban request form (warn): would refuse: kanban_request_bad_board";
+            assert_eq!(
+                on_write(&e, GateMode::Warn),
+                Ok(Some(line.to_string())),
+                "{board}"
+            );
+        }
+    }
+
+    /// Whoever wrote the card, another may ask to move it: an agent always does.
+    #[test]
+    fn anyone_may_ask_to_move_anothers_card() {
+        for e in [request(None), result_request(Some("family"))] {
+            let mut e = e;
+            for key in ["dd", "ee"] {
+                e.pubkey = key.repeat(32);
+                assert!(!e.tags.iter().any(|t| t[1].contains(&e.pubkey)));
+                assert_eq!(on_write(&e, GateMode::Enforce), Ok(None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_e_tag_is_unclear() {
+        let mut e = request(None);
+        e.tags.push(tag(&["e", "x"]));
+        assert_eq!(on_write(&e, GateMode::Enforce), Ok(None));
+        e.tags.push(tag(&["e", "y"]));
+        assert_eq!(on_write(&e, GateMode::Enforce), Err(UNCLEAR_TAG_REFUSAL));
+    }
+
+    #[test]
+    fn a_boards_key_is_in_lower_case() {
+        let e = with("board", &format!("30301:{}:b1", "AA".repeat(32)));
+        assert_eq!(on_write(&e, GateMode::Enforce), Err(BAD_BOARD_REFUSAL));
+    }
+
+    /// The relay judges the events the core calls kanban requests, and no others.
+    #[test]
+    fn the_relay_judges_what_core_calls_a_kanban_request() {
+        let ks: [&[&str]; 6] = [
+            &["k", "30302"],
+            &["k", "1"],
+            &["k"],
+            &["k", ""],
+            &["k", "30302", "x"],
+            &["K", "30302"],
+        ];
+        let mut lists: Vec<Vec<Vec<String>>> = vec![vec![]];
+        for _ in 0..3 {
+            let longer: Vec<_> = lists
+                .iter()
+                .flat_map(|list| ks.iter().map(|k| [list.clone(), vec![tag(k)]].concat()))
+                .collect();
+            lists.extend(longer);
+        }
+        let (mut judged, mut passed_over) = (0, 0);
+        for kind in [31402, 31403, 38000] {
+            for tags in &lists {
+                let mut e = request(None);
+                e.kind = kind;
+                // Nothing else is there, so a request that is judged is refused.
+                e.tags = tags.clone();
+                let kanban = is_kanban_approval_request(&e);
+                assert_eq!(
+                    request_form_refusal(&e).is_some(),
+                    kanban,
+                    "{kind} {tags:?}"
+                );
+                assert_eq!(
+                    check_request_form(&e) == Err(CardCheckRefusal::NotForThisBoard),
+                    !kanban,
+                    "{kind} {tags:?}"
+                );
+                judged += usize::from(kanban);
+                passed_over += usize::from(!kanban);
+            }
+        }
+        assert!(judged > 100 && passed_over > 100, "{judged} {passed_over}");
+    }
+
+    /// The form check judges tags alone: it gives no refusal about a board's
+    /// cards or columns.
+    #[test]
+    fn the_form_check_never_answers_about_a_card_or_a_column() {
+        let good = request(Some("family"));
+        let mut altered = vec![good.clone()];
+        for at in 0..good.tags.len() {
+            for change in [0, 1, 2, 3, 4] {
+                let mut e = good.clone();
+                match change {
+                    0 => drop(e.tags.remove(at)),
+                    1 => e.tags.push(e.tags[at].clone()),
+                    2 => e.tags[at].truncate(1),
+                    3 => e.tags[at][1].clear(),
+                    _ => e.tags[at][1].push('x'),
+                }
+                altered.push(e);
+            }
+        }
+        for first in altered.clone() {
+            for extra in [
+                &["panel"][..],
+                &["e", "x", "", "appeal"],
+                &["zone", "other"],
+            ] {
+                let mut e = first.clone();
+                e.tags.push(tag(extra));
+                altered.push(e);
+            }
+        }
+        for e in &altered {
+            let answer = check_request_form(e);
+            assert!(
+                !matches!(
+                    answer,
+                    Err(CardCheckRefusal::CardNotShown
+                        | CardCheckRefusal::TextDiffers
+                        | CardCheckRefusal::ColumnNotShown)
+                ),
+                "{answer:?} {:?}",
+                e.tags
+            );
+        }
+    }
+
+    #[test]
+    fn every_refusal_has_a_reason_and_one_not_named_is_logged() {
+        use CardCheckRefusal as R;
+        let named = [
+            (R::UnclearTag("d"), UNCLEAR_TAG_REFUSAL),
+            (R::MissingTag("d"), MISSING_TAG_REFUSAL),
+            (R::TextNotNamed, MISSING_TAG_REFUSAL),
+            (R::OtherCase, OTHER_CASE_REFUSAL),
+            (R::BadBoard, BAD_BOARD_REFUSAL),
+            (R::NotForThisBoard, OTHER_CASE_REFUSAL),
+        ];
+        for (refusal, reason) in named {
+            let got = reason_for(refusal, |line| panic!("{refusal:?} logged {line}"));
+            assert_eq!(got, reason, "{refusal:?}");
+        }
+        for refusal in [R::CardNotShown, R::TextDiffers, R::ColumnNotShown] {
+            let mut logged = Vec::new();
+            let got = reason_for(refusal, |line| logged.push(line.to_string()));
+            assert_eq!(got, OTHER_CASE_REFUSAL, "{refusal:?}");
+            assert_eq!(logged, [UNKNOWN_REFUSAL_LINE], "{refusal:?}");
+        }
     }
 }

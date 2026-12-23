@@ -87,6 +87,46 @@ pub fn drain_time_ms(frames: usize) -> u32 {
     windows.saturating_mul(SEND_WINDOW_MS as u32)
 }
 
+/// Why an event is not known to be stored, after
+/// [`RelayConnection::publish_and_wait`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotConfirmed {
+    /// It was refused, or not sent: the reason.
+    Refused(String),
+    /// A repeat of an event that got no answer was refused: the reason. The
+    /// earlier one may be stored, and may be decided on.
+    RepeatRefused(String),
+    /// The relay has not answered. The event may be stored or not.
+    NoAnswer,
+}
+
+impl NotConfirmed {
+    /// What to tell the member: `failed` with the reason when it was refused.
+    /// Silence is not a failure, so it is never said to be one.
+    pub fn message(&self, failed: &str) -> String {
+        match self {
+            Self::Refused(why) => format!("{failed}: {why}"),
+            Self::RepeatRefused(why) => format!(
+                "Sending it again was refused: {why}. The first one may be stored: check the \
+                 board before trying again."
+            ),
+            Self::NoAnswer => NO_ANSWER.into(),
+        }
+    }
+}
+
+/// The error of [`RelayConnection::publish_and_wait`], with silence told from a
+/// refusal.
+impl From<String> for NotConfirmed {
+    fn from(why: String) -> Self {
+        if why == NO_ANSWER {
+            Self::NoAnswer
+        } else {
+            Self::Refused(why)
+        }
+    }
+}
+
 /// Connection state for the relay WebSocket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
