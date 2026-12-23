@@ -35,6 +35,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   for `nostr-bbs-ascii`, `nostr-bbs-poker` and `nostr-bbs-emoji-gen`, whose own dependencies declare no more than that.
   A new CI job checks the locked tree with both; everything else in CI uses the current stable Rust.
   With 1.89 stated, clippy asks for a few newer standard methods; the code uses them, with no change in behaviour.
+  - For users of the published crates: from the next release each crate declares 1.89 (the three above 1.85), so an older
+    `cargo` refuses to build it. Update Rust before updating the crates.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox
