@@ -86,8 +86,8 @@ fn row(i: u64) -> DocRow {
     id[31] = 0xee;
     DocRow {
         id,
-        epoch: if i % 4 == 0 { 2 } else { 1 },
-        zone_pk: if i % 4 == 0 { PK_E2 } else { PK_E1 },
+        epoch: if i.is_multiple_of(4) { 2 } else { 1 },
+        zone_pk: if i.is_multiple_of(4) { PK_E2 } else { PK_E1 },
         vec: unit(i),
     }
 }

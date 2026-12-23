@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
 keywords = ["nostr", "bbs", "ascii", "tui", "leptos", "wasm"]
 categories = ["web-programming", "wasm"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 # Pure logic (config/theme/router/prefs/pod/pwa/ascii) lives in the lib so it is
 # unit-testable on the native target; `main.rs` mounts the Leptos app for wasm.

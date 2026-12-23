@@ -6,7 +6,7 @@ edition = "2021"
 description = "Builder for sealed per-zone search indexes: full, incremental and compacting runs (local bge-small embeddings, age-sealed shards)"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [lib]
 # The relay harvest, pod access, state file and update/compact pipeline:

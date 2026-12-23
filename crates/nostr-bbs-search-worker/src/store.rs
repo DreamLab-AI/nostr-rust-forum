@@ -201,11 +201,11 @@ fn vec_payloads(data: &[u8]) -> Vec<&[u8]> {
 /// migration).
 pub fn rvf_entries(data: &[u8]) -> impl Iterator<Item = (u64, [f32; DIM])> + '_ {
     vec_payloads(data).into_iter().flat_map(|p| {
-        p.chunks_exact(ENTRY_SIZE).map(|e| {
+        p.as_chunks::<ENTRY_SIZE>().0.iter().map(|e| {
             let mut lb = [0u8; 8];
             lb.copy_from_slice(&e[..8]);
             let mut v = [0f32; DIM];
-            for (i, c) in e[8..].chunks_exact(4).enumerate() {
+            for (i, c) in e[8..].as_chunks::<4>().0.iter().enumerate() {
                 v[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
             (u64::from_le_bytes(lb), v)
@@ -240,8 +240,8 @@ pub(crate) fn cosine_le_bytes(query: &[f32], body: &[u8]) -> f32 {
     let mut dot = 0.0f32;
     let mut norm_a = 0.0f32;
     let mut norm_b = 0.0f32;
-    for (a, chunk) in query.iter().zip(body.chunks_exact(4)) {
-        let b = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (a, chunk) in query.iter().zip(body.as_chunks::<4>().0) {
+        let b = f32::from_le_bytes(*chunk);
         dot += a * b;
         norm_a += a * a;
         norm_b += b * b;
@@ -267,7 +267,7 @@ pub fn search_rvf(data: &[u8], query: &[f32], k: usize, min_score: f32) -> Vec<(
     let mut pos = 0usize;
     let mut candidates = Vec::new();
     for payload in vec_payloads(data) {
-        for entry in payload.chunks_exact(ENTRY_SIZE) {
+        for entry in payload.as_chunks::<ENTRY_SIZE>().0 {
             let mut lb = [0u8; 8];
             lb.copy_from_slice(&entry[..8]);
             let score = cosine_le_bytes(query, &entry[8..]);

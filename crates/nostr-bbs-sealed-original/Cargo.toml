@@ -9,7 +9,7 @@ edition = "2021"
 description = "Sealed originals (ADR-2017): zone-encrypted envelopes carrying a complete signed kind-42 event. Private to this workspace."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 nostr-bbs-core = { workspace = true }

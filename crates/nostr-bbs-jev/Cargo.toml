@@ -6,7 +6,7 @@ edition = "2021"
 description = "Opt-in Jev (TypeSafe System One) typed-decision adapter for the forum Workers: pure request/response core, injectable transport, fetch transport behind a feature"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DreamLab-AI/nostr-rust-forum"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [features]
 default = []
