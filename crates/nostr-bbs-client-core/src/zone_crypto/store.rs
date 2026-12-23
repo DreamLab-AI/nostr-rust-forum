@@ -17,13 +17,12 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Poll;
 
 use leptos::prelude::*;
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::NostrEvent;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::{spawn_local, JsFuture};
+use wasm_bindgen_futures::JsFuture;
 
 use super::grant_backlog::{
     unwrap_failure_outcome, Attempt, GrantBacklog, KeyPhase, SignerKind, WrapOutcome,
@@ -43,6 +42,7 @@ use super::{is_zone_message, read_outcome, resolve_event, validate_grant, ZoneKe
 use crate::dm::opening;
 use crate::relay::{EventCallback, Filter, RelayConnection};
 use crate::stores::indexed_db::{ForumDb, MintPut, ZoneKeyPut};
+use crate::utils::host::{self, spawn_local};
 
 /// `zone_kv` id holding the ids of gift wraps already unwrapped here, for the
 /// current relay scope ([`crate::stores::relay_scope`]). Shared by every
@@ -56,7 +56,7 @@ use crate::stores::indexed_db::{ForumDb, MintPut, ZoneKeyPut};
 const OPEN_EVIDENCE_CAP: usize = 8;
 
 /// Wait before an automatic re-check, so the normal grant sync lands first.
-const RECHECK_DELAY_MS: u32 = 8_000;
+const RECHECK_DELAY_MS: i32 = 8_000;
 
 fn kv_processed() -> String {
     format!("processed_wraps:{}", crate::stores::relay_scope::current())
@@ -111,7 +111,7 @@ struct ScopeCtx {
 }
 
 pub(super) fn now_secs() -> u64 {
-    (js_sys::Date::now() / 1000.0) as u64
+    (host::now_ms() / 1000.0) as u64
 }
 
 /// Zone keys and the per-message decryption state.
@@ -236,6 +236,9 @@ pub struct ZoneKeyStore {
     /// across sign-ins: it records posts, not keys, and only ever raises the
     /// epoch a mint picks.
     pub epochs_seen: RwSignal<HashMap<(String, String), std::collections::BTreeMap<u32, String>>>,
+    /// By zone, the newest epoch the relay refused a post for because the
+    /// zone has a newer key.
+    outdated: RwSignal<HashMap<String, u32>>,
     /// Captured at construction: relay callbacks and spawned tasks run
     /// without a reactive owner, so `use_context` is not available there.
     channels: crate::stores::channels::ChannelStore,
@@ -279,6 +282,7 @@ impl ZoneKeyStore {
             recheck_total: StoredValue::new(0),
             grant_signer: StoredValue::new_local(None),
             epochs_seen: RwSignal::new(HashMap::new()),
+            outdated: RwSignal::new(HashMap::new()),
         }
     }
 
@@ -329,7 +333,7 @@ impl ZoneKeyStore {
         if !self.is_current(lease) {
             return;
         }
-        let now = js_sys::Date::now();
+        let now = host::now_ms();
         let _ = self.grant_backlog.try_update(|b| match b {
             Some((owner, backlog)) if owner == lease.owner() => f(backlog, now),
             _ => {}
@@ -385,6 +389,7 @@ impl ZoneKeyStore {
         self.reconfirmed.set_value(HashSet::new());
         let _ = self.keys.try_set(HashMap::new());
         let _ = self.conflicts.try_set(Vec::new());
+        let _ = self.outdated.try_set(HashMap::new());
         self.opened.set_value(HashMap::new());
         self.inbox_granted.set_value(HashSet::new());
         self.inbox_sk.set_value(None);
@@ -542,13 +547,10 @@ impl ZoneKeyStore {
     /// Note a refused key: logged, and listed for the Encryption card while
     /// its identity is signed in.
     fn record_conflict(&self, lease: &Lease, key: &ZoneKey, grant_id: &str) {
-        web_sys::console::warn_1(
-            &format!(
+        host::warn(&format!(
                 "[zone-key] refused a second key for {} epoch {} (from {}): this device already holds a different one",
                 key.zone, key.epoch, key.granted_by
-            )
-            .into(),
-        );
+            ));
         if !self.is_current(lease) {
             return;
         }
@@ -581,7 +583,7 @@ impl ZoneKeyStore {
                 let _ = self.conflicts.try_set(list);
             }
             Ok(_) => {}
-            Err(_) => web_sys::console::warn_1(&"[zone-key] refused key not saved".into()),
+            Err(_) => host::warn("[zone-key] refused key not saved"),
         }
     }
 
@@ -703,16 +705,11 @@ impl ZoneKeyStore {
             };
             let k = &entry.key;
             match result {
-                Ok(()) => web_sys::console::log_1(
-                    &format!(
+                Ok(()) => host::log(&format!(
                         "[zone-key] {} epoch {}: replaced a held key that opened no post with the key an admin granted, which opened {} or more",
                         k.zone, k.epoch, key_owner::MIN_SWAP_EVIDENCE
-                    )
-                    .into(),
-                ),
-                Err(e) => web_sys::console::warn_1(
-                    &format!("[zone-key] {} epoch {}: not replaced: {e}", k.zone, k.epoch).into(),
-                ),
+                    )),
+                Err(e) => host::warn(&format!("[zone-key] {} epoch {}: not replaced: {e}", k.zone, k.epoch)),
             }
         });
     }
@@ -842,9 +839,7 @@ impl ZoneKeyStore {
                         db.put_zone_key_unless_conflicting(&owner, &key, None).await,
                         Ok(ZoneKeyPut::Stored(_))
                     ) {
-                        web_sys::console::warn_1(
-                            &"[zone-key] could not mark a key delivered in storage".into(),
-                        );
+                        host::warn("[zone-key] could not mark a key delivered in storage");
                     }
                 }
             });
@@ -865,10 +860,8 @@ impl ZoneKeyStore {
             if let Ok(db) = ForumDb::open().await {
                 match db.put_zone_key_unless_conflicting(lease.owner(), &key, None).await {
                     Ok(ZoneKeyPut::Stored(_)) => {}
-                    Ok(ZoneKeyPut::Conflict(_)) => web_sys::console::warn_1(
-                        &"[zone-key] not marked delivered in storage: it holds a different key for this epoch".into(),
-                    ),
-                    Err(_) => web_sys::console::warn_1(&"[zone-key] persist failed (IndexedDB write)".into()),
+                    Ok(ZoneKeyPut::Conflict(_)) => host::warn("[zone-key] not marked delivered in storage: it holds a different key for this epoch"),
+                    Err(_) => host::warn("[zone-key] persist failed (IndexedDB write)"),
                 }
             }
         });
@@ -943,8 +936,7 @@ impl ZoneKeyStore {
     /// the grants if any post names an epoch not held and a re-check is due.
     fn schedule_recheck(&self) {
         let store = *self;
-        gloo::timers::callback::Timeout::new(RECHECK_DELAY_MS, move || store.recheck_unheld())
-            .forget();
+        crate::utils::set_timeout_once(move || store.recheck_unheld(), RECHECK_DELAY_MS);
     }
 
     fn recheck_unheld(&self) {
@@ -956,7 +948,7 @@ impl ZoneKeyStore {
                 held,
             )
         });
-        let now = js_sys::Date::now();
+        let now = host::now_ms();
         let due = self.rechecks.with_value(|r| {
             slots
                 .iter()
@@ -1220,7 +1212,7 @@ impl ZoneKeyStore {
         };
         // Moves rows left under an id from before the last flag change.
         if db.migrate_zone_keys().await.is_err() {
-            web_sys::console::warn_1(&"[zone-key] store migration failed".into());
+            host::warn("[zone-key] store migration failed");
         }
         let owner = lease.owner();
         let groups = super::tickets::zone_groups_enabled();
@@ -1236,7 +1228,7 @@ impl ZoneKeyStore {
                     .await
                     .is_err()
                 {
-                    web_sys::console::warn_1(&"[zone-key] persist failed (IndexedDB write)".into());
+                    host::warn("[zone-key] persist failed (IndexedDB write)");
                 }
             }
             rows = db.zone_key_rows().await;
@@ -1340,7 +1332,7 @@ impl ZoneKeyStore {
         self.schedule_recheck();
         let _ = self.grant_backlog.try_set(Some((
             lease.owner().clone(),
-            GrantBacklog::new(recipient_keys_enabled(), js_sys::Date::now()),
+            GrantBacklog::new(recipient_keys_enabled(), host::now_ms()),
         )));
         let me = lease.owner().as_str().to_string();
         let store = *self;
@@ -1404,7 +1396,7 @@ impl ZoneKeyStore {
                 Ok(_) => {}
                 Err(e) => {
                     store.note_backlog(&lease, GrantBacklog::inbox_failed);
-                    web_sys::console::warn_1(&format!("[zone-key] inbox key: {e}").into());
+                    host::warn(&format!("[zone-key] inbox key: {e}"));
                 }
             }
             replay.await;
@@ -1541,13 +1533,10 @@ impl ZoneKeyStore {
                 self.try_write_markers(lease);
             }
             PagerAction::GiveUp => {
-                web_sys::console::warn_1(
-                    &format!(
-                        "[zone-key] {:?} grant paging stopped at page {page}",
-                        ctx.scope
-                    )
-                    .into(),
-                );
+                host::warn(&format!(
+                    "[zone-key] {:?} grant paging stopped at page {page}",
+                    ctx.scope
+                ));
                 self.note_backlog(lease, GrantBacklog::paging_gave_up);
             }
         }
@@ -1637,19 +1626,39 @@ impl ZoneKeyStore {
 
     // -- Key check --------------------------------------------------------
 
-    /// Whether some post seen names a key this identity does not hold.
-    /// Reactive.
+    /// Whether some post seen names a key this identity does not hold, or the
+    /// relay refused a post for want of a zone's newer key. Reactive.
     pub fn misses_a_key(&self) -> bool {
         self.keys.with(|held| {
-            self.epochs_seen.with(|m| {
-                !keyset::unheld_slots(
-                    m.iter()
-                        .flat_map(|((z, _), eps)| eps.keys().map(move |e| (z.as_str(), *e))),
-                    |z, e| held.values().any(|k| k.zone == z && k.epoch == e),
-                )
-                .is_empty()
-            })
+            let behind = self.outdated.with(|m| {
+                m.iter()
+                    .any(|(z, e)| !held.values().any(|k| k.zone == *z && k.epoch > *e))
+            });
+            behind
+                || self.epochs_seen.with(|m| {
+                    !keyset::unheld_slots(
+                        m.iter()
+                            .flat_map(|((z, _), eps)| eps.keys().map(move |e| (z.as_str(), *e))),
+                        |z, e| held.values().any(|k| k.zone == z && k.epoch == e),
+                    )
+                    .is_empty()
+                })
         })
+    }
+
+    /// The relay takes no more posts at `epoch` of `zone`: there is a newer key.
+    fn note_outdated(&self, zone: String, epoch: u32) {
+        let _ = self.outdated.try_update(|m| {
+            let e = m.entry(zone).or_insert(epoch);
+            *e = (*e).max(epoch);
+        });
+    }
+
+    /// Whether grants are opened by a signing extension.
+    fn signer_asks(&self) -> bool {
+        self.grant_signer
+            .try_with_value(|s| s.as_ref().is_some_and(|s| s.raw_key_bytes().is_none()))
+            .unwrap_or(false)
     }
 
     /// The callback for one grant subscription. `inbox` marks the inbox-key
@@ -1930,7 +1939,7 @@ impl ZoneKeyStore {
                     )
                 }
                 Err(e) => {
-                    web_sys::console::warn_1(&format!("[zone-key] grant refused: {e}").into());
+                    host::warn(&format!("[zone-key] grant refused: {e}"));
                     (false, false, false, None)
                 }
             },
@@ -2001,7 +2010,7 @@ impl ZoneKeyStore {
             ensure_bindings_loaded, loaded_bindings, ticket_verdict, TicketVerdict,
         };
         if let Err(e) = ensure_bindings_loaded().await {
-            web_sys::console::warn_1(&format!("[zone-key] bindings: {e}").into());
+            host::warn(&format!("[zone-key] bindings: {e}"));
         }
         let opened = super::tickets::open_ticket(wrap, inbox, identity).await;
         let me = lease.owner().as_str();
@@ -2022,7 +2031,7 @@ impl ZoneKeyStore {
             // NIP-07 refusal is held and retried, never a final refusal.
             TicketVerdict::SignerFailed(e) => unwrap_failure_outcome(&e, failure.0, failure.1),
             TicketVerdict::Refuse(why) => {
-                web_sys::console::warn_1(&format!("[zone-key] ticket refused: {why}").into());
+                host::warn(&format!("[zone-key] ticket refused: {why}"));
                 self.mark_processed(&wrap.id).await;
                 self.update_unbound(lease, |list| unbound_tickets::release(list, &wrap.id))
                     .await;
@@ -2064,7 +2073,7 @@ impl ZoneKeyStore {
             Err(_) => false,
         };
         if !saved {
-            web_sys::console::warn_1(&"[zone-key] held tickets not saved".into());
+            host::warn("[zone-key] held tickets not saved");
         }
     }
 
@@ -2119,7 +2128,7 @@ impl ZoneKeyStore {
                     return Persisted::Refused;
                 }
                 Err(_) => {
-                    web_sys::console::warn_1(&"[zone-key] persist failed (IndexedDB write)".into());
+                    host::warn("[zone-key] persist failed (IndexedDB write)");
                     return Persisted::Failed;
                 }
             },
@@ -2171,9 +2180,7 @@ impl ZoneKeyStore {
                         .await
                         .is_err()
                     {
-                        web_sys::console::warn_1(
-                            &"[zone-key] persist failed (IndexedDB write)".into(),
-                        );
+                        host::warn("[zone-key] persist failed (IndexedDB write)");
                     }
                 }
             });
@@ -2265,10 +2272,7 @@ impl ZoneKeyStore {
             }
         }
         // An extension was asked for this one: a reload must not ask again.
-        let asked = self
-            .grant_signer
-            .try_with_value(|s| s.as_ref().is_some_and(|s| s.raw_key_bytes().is_none()));
-        if asked == Some(true) {
+        if self.signer_asks() {
             self.flush_processed().await;
             return;
         }
@@ -2502,18 +2506,7 @@ pub(super) async fn sleep_ms(ms: i32) {
 /// `fut`'s output, or `None` if `ms` milliseconds pass first. The future is
 /// dropped on timeout; a fetch it started runs on and is ignored.
 pub(crate) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output> {
-    let mut fut = std::pin::pin!(fut);
-    let mut timer = std::pin::pin!(sleep_ms(ms));
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Some(v));
-        }
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
-    })
-    .await
+    host::within(ms, fut).await
 }
 
 pub(super) async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
@@ -2735,16 +2728,39 @@ impl ZoneWriter {
         }
     }
 
-    /// After the relay refused a post (`message` is its reason): when it says
-    /// the zone's key was superseded (ADR-2040), ask the relay again for this
-    /// member's grants so the new key is adopted. Any other message, a missing
-    /// store, or no running grant sync does nothing.
-    pub fn on_refusal(&self, message: &str) {
+    /// After the relay refused `post` (`message` is its reason): what to tell
+    /// the member, or `None` when the refusal is not about the zone's key.
+    /// When the zone has a newer key (ADR-2040), the member's grants are asked
+    /// for again; with a signing extension the member is offered the check
+    /// that opens them (see [`super::key_check`]).
+    pub fn refused(&self, post: &NostrEvent, message: &str) -> Option<String> {
+        let asks = self.keys.is_some_and(|k| k.signer_asks());
         if super::rotation::is_superseded_refusal(message) {
             if let Some(keys) = self.keys {
+                if let Some((zone, epoch)) = super::zk_zone_epoch(&post.tags) {
+                    keys.note_outdated(zone, epoch);
+                }
                 let _ = keys.recheck_grants();
             }
         }
+        super::explain_relay_rejection(message, asks)
+    }
+
+    /// Publish `post` and wait until the relay has taken it. The error is what
+    /// to tell the member: [`refused`](Self::refused), or the relay's reason.
+    pub async fn publish(&self, relay: &RelayConnection, post: &NostrEvent) -> Result<(), String> {
+        let Err(why) = relay.publish_and_wait(post).await else {
+            return Ok(());
+        };
+        Err(match self.refused(post, &why) {
+            Some(words) => words,
+            None if why.contains("whitelist") => {
+                "Your account isn't active yet. Try refreshing the page.".to_string()
+            }
+            None if why.trim().is_empty() => "The relay refused it.".to_string(),
+            None if why == crate::relay::NO_ANSWER => why,
+            None => format!("The relay refused it: {why}"),
+        })
     }
 
     /// [`prepare_outgoing`] for `channel_id`. Without a channel store the
@@ -2762,6 +2778,128 @@ impl ZoneWriter {
             }
             None => Ok(unsigned),
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod sync_tests;
+
+#[cfg(test)]
+mod refused_tests {
+    use super::*;
+
+    const SUPERSEDED: &str = "blocked: zone key epoch superseded";
+
+    fn post(zone: &str, epoch: u32) -> NostrEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": "", "pubkey": "", "created_at": 1, "kind": 42, "content": "", "sig": "",
+            "tags": [["zk", zone, epoch.to_string()]],
+        }))
+        .unwrap()
+    }
+
+    fn key(zone: &str, epoch: u32) -> ZoneKey {
+        ZoneKey {
+            zone: zone.into(),
+            epoch,
+            secret: String::new(),
+            pubkey: String::new(),
+            granted_by: String::new(),
+            received_at: 1,
+            group: None,
+            pending_delivery: false,
+        }
+    }
+
+    #[test]
+    fn a_post_refused_for_a_newer_key_says_the_member_misses_it_until_it_is_held() {
+        leptos::prelude::Owner::new().with(|| {
+            let store = ZoneKeyStore::for_tests();
+            let writer = ZoneWriter {
+                keys: Some(store),
+                channels: None,
+            };
+            let misses = || untrack(|| store.misses_a_key());
+            store.hold_for_tests(key("z", 2));
+            assert_eq!(writer.refused(&post("z", 2), "rate limited"), None);
+            assert!(!misses());
+            assert!(writer.refused(&post("z", 2), SUPERSEDED).is_some());
+            assert!(misses());
+            // A late answer about an older key changes nothing.
+            writer.refused(&post("z", 1), SUPERSEDED);
+            store.hold_for_tests(key("y", 3));
+            assert!(misses(), "another zone's key");
+            store.hold_for_tests(key("z", 3));
+            assert!(!misses());
+        });
+    }
+
+    #[test]
+    fn a_form_hears_what_the_relay_said_before_it_clears() {
+        use crate::utils::host::virtual_time as clock;
+        leptos::prelude::Owner::new().with(|| {
+            let writer = ZoneWriter {
+                keys: Some(ZoneKeyStore::for_tests()),
+                channels: None,
+            };
+            let relay = RelayConnection::for_tests();
+            let heard: Rc<RefCell<Vec<Result<(), String>>>> = Rc::default();
+            let send = |id: &str| {
+                let (relay, heard, mut post) = (relay.clone(), heard.clone(), post("z", 2));
+                post.id = id.to_string();
+                spawn_local(async move {
+                    let said = writer.publish(&relay, &post).await;
+                    heard.borrow_mut().push(said);
+                });
+                clock::settle();
+            };
+            let answer = |id: &str, ok: bool, why: &str| {
+                relay.test_feed(&serde_json::json!(["OK", id, ok, why]));
+                clock::settle();
+            };
+            send("a");
+            assert!(heard.borrow().is_empty(), "nothing said before the answer");
+            answer("a", false, SUPERSEDED);
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert!(words.starts_with("Your message was not sent"), "{words}");
+            send("b");
+            answer("b", false, "rate limited");
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert_eq!(words, "The relay refused it: rate limited");
+            send("c");
+            answer("c", true, "");
+            assert_eq!(heard.borrow_mut().remove(0), Ok(()));
+            send("d");
+            clock::advance(crate::relay::ANSWER_WAIT_MS as u64);
+            let words = heard.borrow_mut().remove(0).unwrap_err();
+            assert_eq!(words, crate::relay::NO_ANSWER);
+        });
+    }
+
+    #[test]
+    fn the_words_fit_how_the_new_key_is_opened() {
+        use crate::counting_signer::Counting;
+        use nostr_bbs_core::{keys::generate_keypair, signer::PrfSigner};
+        leptos::prelude::Owner::new().with(|| {
+            let store = ZoneKeyStore::for_tests();
+            let writer = ZoneWriter {
+                keys: Some(store),
+                channels: None,
+            };
+            let signer = |held| {
+                store.grant_signer.set_value(Some(Rc::new(Counting {
+                    key: PrfSigner::new(generate_keypair().unwrap()),
+                    held,
+                    asked: Rc::default(),
+                })));
+            };
+            let words = || writer.refused(&post("z", 2), SUPERSEDED).unwrap();
+            signer(true);
+            assert!(words().contains("this page is now looking for"));
+            signer(false);
+            assert!(words().contains("Check my keys"));
+        });
     }
 }
 

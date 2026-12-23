@@ -14,9 +14,19 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A new browser therefore shows encrypted posts closed until the member presses "Check my keys" once. Each closed post says
     why and has the button. "Open new messages automatically on this device" covers key grants too.
   - A live poker table opens messages under the same button and switch, which it now shows. Before, it opened every recent
-    message by itself.
+    message by itself. It says hello to the house once, not every eight seconds, and says when a message is waiting or the
+    house has not answered; the member can ask again. An older offer never replaces a newer one, whatever order the
+    messages are opened in.
+  - When the relay refuses a post because the zone has a newer key, "Check my keys" appears and both clients say what to do.
+    The BBS showed the relay's own words.
+  - A topic, reply, comment, edit, report or calendar event the relay refuses, or does not answer within 20 seconds,
+    stays in its box, in both clients (`RelayConnection::publish_and_wait`). Before, the BBS dropped a refused reply and reported an edit as
+    published without waiting for the relay, and both clients cleared a refused calendar event.
   - A message that could not be opened is set aside for the key sync too. Before, the sync asked about each one on every load.
-  - Grants of keys removed at sign-out are fetched by id at the next sign-in, and stay noted until each is dealt with.
+  - Grants of keys removed at sign-out are fetched by id at the next sign-in, and stay noted until each is dealt with, for
+    at most 30 days.
+  - No message is opened once a sign-out has begun, so the number in its dialog holds.
+  - Signing out checks the keys with what was opened on the page, and asks only for the rest.
 - **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
   - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
   - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its

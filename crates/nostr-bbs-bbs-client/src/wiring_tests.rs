@@ -148,3 +148,36 @@ fn a_live_table_shows_the_button_its_messages_wait_for() {
     let table = code(include_str!("views/games.rs"));
     assert!(table.contains("OpenMessages note="));
 }
+
+/// What was typed goes only once the relay has taken it: every line that
+/// clears a form comes after the relay's yes.
+#[test]
+fn a_refused_post_edit_or_event_keeps_its_text() {
+    let thread = code(include_str!("views/thread.rs"));
+    let edit = between(&thread, "let save_edit = {", "let delete_post = {");
+    let (before, after) = edit
+        .split_once("match writer.publish(&relay, &signed).await { Ok(()) => {")
+        .expect("waits for the relay");
+    assert!(!before.contains("editing") && !before.contains("published"));
+    let yes = after.split_once("Err(why) =>").unwrap().0;
+    assert!(yes.contains("editing.try_set(false)") && yes.contains("\"Edit published\""));
+    let post = between(&thread, "let submit = {", "let on_pick_file = {");
+    let (before, after) = post
+        .split_once("match writer.publish(&relay, &signed).await { Ok(()) => {")
+        .expect("waits for the relay");
+    assert!(!before.contains("text.set(") && !before.contains("text.try_set("));
+    let (yes, no) = after.split_once("Err(why) =>").unwrap();
+    assert!(yes.contains("text.try_set(String::new())"));
+    assert!(!no.contains("text.") && no.contains("toasts.show(why, ToastVariant::Error)"));
+    let events = code(include_str!("views/events.rs"));
+    let event = between(&events, "let create_event = {", "view! {");
+    let (before, after) = event
+        .split_once("if let Err(why) = relay.publish_and_wait(&signed).await {")
+        .expect("waits for the relay");
+    assert!(!before.contains("new_title.set("));
+    assert!(after
+        .split_once("return; }")
+        .unwrap()
+        .1
+        .contains("new_title.set("));
+}

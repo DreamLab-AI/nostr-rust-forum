@@ -243,7 +243,23 @@ thread_local! {
     static STEP: ArcRwSignal<Option<Step>> = ArcRwSignal::new(None);
     /// Counts sign-outs asked for: one the member left does nothing more.
     static RUN: Cell<u32> = const { Cell::new(0) };
+    /// A sign-out was asked for, and the member has not stayed.
+    static BEGUN: Cell<bool> = const { Cell::new(false) };
     static ANSWER: RefCell<Option<Rc<OneShot<Choice>>>> = const { RefCell::new(None) };
+}
+
+/// Whether a sign-out has begun. Its dialog says what the extension may be
+/// asked, so nothing else opens messages then, nor once the account is gone.
+pub(crate) fn has_begun() -> bool {
+    BEGUN.with(Cell::get) || crate::auth::signed_out_here()
+}
+
+/// Note whether a sign-out has begun. When the member stays, messages that
+/// open by themselves do so again.
+pub(crate) fn set_begun(begun: bool) {
+    if BEGUN.with(|b| b.replace(begun)) && !begun {
+        opening::run_soon();
+    }
 }
 
 fn show(step: Option<Step>) {
@@ -305,6 +321,7 @@ fn leave() -> bool {
     // Whatever is still being asked, its result is not used.
     RUN.with(|r| r.set(r.get().wrapping_add(1)));
     show(None);
+    set_begun(false);
     true
 }
 
@@ -346,6 +363,7 @@ impl SignOut {
             r.set(r.get().wrapping_add(1));
             r.get()
         });
+        set_begun(true);
         spawn_local(async move {
             let go = self.settle_keys(run).await;
             if RUN.with(Cell::get) != run {
@@ -354,6 +372,8 @@ impl SignOut {
             show(None);
             if go {
                 done(self.auth.logout_to(&dest));
+            } else {
+                set_begun(false);
             }
         });
     }
@@ -403,49 +423,28 @@ impl SignOut {
             inbox: Rc::new(Cell::new(held.inbox_copy())),
         };
         if let Some((relay, signer)) = ground {
-            let mut wraps = fetch_wraps(&relay, &owner, &held).await;
-            // One the extension could not open would only end the check.
-            wraps.retain(|w| !opening::set_aside_before(owner.as_str(), &w.id));
+            let wraps = fetch_wraps(&relay, &owner, &held).await;
             let backup = fetch_backup(&relay, &owner, &held).await;
             let is_admin = |pubkey: String| async move { fetch_is_admin(&pubkey).await };
             if !live() {
                 return false;
             }
-            if signer.raw_key_bytes().is_none() {
-                let requests = requests_for(&wraps, &held, &owner, backup.is_some());
-                if requests > 0 {
-                    let offer = Step::Offer {
-                        keys: held.keys(),
-                        requests,
-                    };
-                    match answer(offer).await {
-                        Choice::Stay | Choice::Close => return false,
-                        // Asked for as it is: nothing is confirmed, nothing goes.
-                        Choice::Keep => return true,
-                        Choice::Check => show(Some(Step::Checking)),
-                    }
-                    confirm(
-                        &signer,
-                        &owner,
-                        &held,
-                        &wraps,
-                        backup.as_ref(),
-                        is_admin,
-                        &found,
-                    )
-                    .await;
-                }
-            } else {
-                let work = confirm(
-                    &signer,
-                    &owner,
-                    &held,
-                    &wraps,
-                    backup.as_ref(),
-                    is_admin,
-                    &found,
-                );
-                let _ = with_timeout(work, CONFIRM_LIMIT_MS).await;
+            let offer = |requests| {
+                answer(Step::Offer {
+                    keys: held.keys(),
+                    requests,
+                })
+            };
+            let backup = backup.as_ref();
+            match check(
+                &signer, &owner, &held, &wraps, backup, is_admin, &found, offer,
+            )
+            .await
+            {
+                Choice::Stay | Choice::Close => return false,
+                // Asked for as it is: nothing is confirmed, nothing goes.
+                Choice::Keep => return true,
+                Choice::Check => {}
             }
         }
         if !live() {
@@ -538,7 +537,8 @@ async fn fetch_backup(relay: &RelayConnection, owner: &Owner, held: &Held) -> Op
 }
 
 /// The wraps that could confirm the keys. What the relay did not deliver is
-/// simply missing, and its keys stay.
+/// simply missing, and its keys stay; so is one the extension could not open
+/// before, which would only end the check.
 async fn fetch_wraps(relay: &RelayConnection, owner: &Owner, held: &Held) -> Vec<NostrEvent> {
     let inbox = inbox_signer(held);
     let to =
@@ -578,7 +578,44 @@ async fn fetch_wraps(relay: &RelayConnection, owner: &Owner, held: &Held) -> Vec
             }
         }
     }
+    out.retain(|w| !opening::set_aside_before(owner.as_str(), &w.id));
     out
+}
+
+/// Confirm the keys, after `offer` has told an extension member how many
+/// requests that takes. Without any, because everything was opened on this
+/// page before, there is nothing to ask the member. Returns their choice.
+#[allow(clippy::too_many_arguments)]
+async fn check<A, O>(
+    signer: &Rc<dyn Signer>,
+    owner: &Owner,
+    held: &Held,
+    wraps: &[NostrEvent],
+    backup: Option<&NostrEvent>,
+    is_admin: impl Fn(String) -> A,
+    found: &Found,
+    offer: impl FnOnce(usize) -> O,
+) -> Choice
+where
+    A: Future<Output = Option<bool>>,
+    O: Future<Output = Choice>,
+{
+    let extension = signer.raw_key_bytes().is_none();
+    let requests = requests_for(wraps, held, owner, backup.is_some());
+    if extension && requests > 0 {
+        let choice = offer(requests).await;
+        if choice != Choice::Check {
+            return choice;
+        }
+        show(Some(Step::Checking));
+    }
+    let work = confirm(signer, owner, held, wraps, backup, is_admin, found);
+    if extension {
+        work.await;
+    } else {
+        let _ = with_timeout(work, CONFIRM_LIMIT_MS).await;
+    }
+    Choice::Check
 }
 
 /// Open the wraps one at a time and note what they yield, until every key is
@@ -686,6 +723,48 @@ async fn confirm<A>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_out_does_not_ask_about_a_message_set_aside() {
+        use crate::utils::host::{spawn_local, virtual_time as clock};
+        leptos::prelude::Owner::new().with(|| {
+            let owner = Owner::parse(&"ab".repeat(32)).unwrap();
+            let row = |grant: &str| -> StoredZoneKey {
+                serde_json::from_value(serde_json::json!({
+                    "id": grant, "zone": "z", "epoch": 1, "secret": "", "pubkey": "",
+                    "granted_by": "", "received_at": 1, "owner": owner.as_str(),
+                    "grant_id": grant,
+                }))
+                .unwrap()
+            };
+            let held = Held {
+                rows: vec![row("opens"), row("aside")],
+                refused: Vec::new(),
+                inbox: None,
+                recipient_keys: false,
+            };
+            opening::set_aside_for_tests(owner.as_str(), "aside");
+            let relay = RelayConnection::for_tests();
+            let found: Rc<RefCell<Option<Vec<String>>>> = Rc::default();
+            let (out, r) = (found.clone(), relay.clone());
+            spawn_local(async move {
+                let wraps = fetch_wraps(&r, &owner, &held).await;
+                *out.borrow_mut() = Some(wraps.iter().map(|w| w.id.clone()).collect());
+            });
+            clock::settle();
+            let (sub, _) = relay.test_subscriptions().remove(0);
+            for id in ["opens", "aside"] {
+                let wrap = serde_json::json!({
+                    "id": id, "pubkey": "", "created_at": 1, "kind": 1059, "tags": [],
+                    "content": "", "sig": "",
+                });
+                relay.test_deliver(&sub, serde_json::from_value(wrap).unwrap());
+            }
+            relay.test_receipt(&sub, true);
+            clock::settle();
+            assert_eq!(*found.borrow(), Some(vec!["opens".to_string()]));
+        });
+    }
 
     fn choices(step: Step) -> Vec<Choice> {
         dialog(&step).buttons.iter().map(|(c, _)| *c).collect()
@@ -872,6 +951,52 @@ mod tests {
     }
 
     #[test]
+    fn keys_whose_grants_are_all_open_already_are_confirmed_without_asking() {
+        let me = PrfSigner::new(generate_keypair().unwrap());
+        let ext = Rc::new(Ext::new(me, |_, _| false));
+        let m = member(ext.clone(), 2);
+        let held = m.held();
+        let run = |choice: Choice| {
+            let found = Found {
+                served: Rc::default(),
+                inbox: Rc::new(Cell::new(held.inbox_copy())),
+            };
+            let offered = Cell::new(None);
+            let made = block_on(check(
+                &m.me,
+                &m.owner,
+                &held,
+                &m.wraps,
+                None,
+                |_| async { Some(true) },
+                &found,
+                |requests| {
+                    offered.set(Some(requests));
+                    async move { choice }
+                },
+            ));
+            let kept = plan(
+                &m.owner,
+                &held.rows,
+                &[],
+                found.inbox.get(),
+                &found.served.borrow(),
+            );
+            (offered.get(), made, kept.rows.len(), kept.kept())
+        };
+        assert_eq!(run(Choice::Keep), (Some(4), Choice::Keep, 0, 2));
+        assert_eq!(ext.calls.get(), 0);
+        for wrap in &m.wraps {
+            let _ = opening::open_for_reader(wrap, &m.me, || {});
+        }
+        block_on(opening::open_for_tests());
+        assert_eq!(ext.calls.get(), 4);
+        assert_eq!(run(Choice::Stay), (None, Choice::Check, 2, 0));
+        assert_eq!(ext.calls.get(), 4, "not asked again");
+        show(None);
+    }
+
+    #[test]
     fn an_extension_that_refuses_is_not_asked_again() {
         let me = PrfSigner::new(generate_keypair().unwrap());
         let ext = Rc::new(Ext::new(me, |n, _| n >= 2));
@@ -974,8 +1099,7 @@ mod tests {
         // The sync ends first, and an extension is asked only after the offer.
         let last = before.rfind("show(Some(Step::Removing))").unwrap();
         assert!(before[last..].contains("store.end_for_sign_out(&plan.unmark)"));
-        let offer = before.find("answer(offer)").unwrap();
-        let asked = before.find("confirm( &signer").unwrap();
-        assert!(offer < asked);
+        assert!(before.contains("match check( &signer, &owner, &held, &wraps, backup,"));
+        assert!(!before.contains("confirm("));
     }
 }

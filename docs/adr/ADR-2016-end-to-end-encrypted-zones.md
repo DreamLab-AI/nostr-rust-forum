@@ -320,7 +320,12 @@ with it on, a new message is opened as it arrives, for whoever wants it. It does
 looked at once more; those need the button. With it off, a member with an extension on a new browser reads encrypted zones
 only after pressing the button once, and again after a key was replaced. A message that waits keeps the device's note of how
 far it has read its grants from passing it, so it is offered again after a reload. A live poker table follows the same rule:
-the house's moves arrive as messages, so it shows the same button and switch.
+the house's moves arrive as messages, so it shows the same button and switch, and it says hello to the house once, since
+each hello is two requests to the extension.
+
+**When a zone has a newer key.** The client learns of it from a post that names the key, or from the relay refusing a post
+under the old one (ADR-2040). Either way "Check my keys" appears until a newer key is held. Before that nothing on the page
+can tell: the grant looks like any other waiting message, and the relay tells members no key numbers.
 
 **A message that cannot be opened.** What an extension says when it fails does not tell a refusal from a message it cannot
 decrypt. After a failure it is therefore asked for one short text encrypted to the member on the spot. If that opens, the
@@ -362,7 +367,7 @@ has read its grants are removed. That list is shared by all accounts on the devi
 skip the grant and the key would not come back. A tab still open from before the sign-out can write that list back whole, so
 the sign-out also leaves a note of the grants (message ids only). The account's next sign-in takes them off the list once
 more and asks for them by id, however old they are. Each stays noted until it is dealt with, so a locked extension does not
-lose it. A record of refused keys that cannot be read is never taken for an empty one: nothing is removed then, and the
+lose it, but for at most 30 days: while one is noted, each sign-in reads the whole backlog again. A record of refused keys that cannot be read is never taken for an empty one: nothing is removed then, and the
 member is told.
 
 **Storage never holds a sign-out up.** Another tab can keep the browser's database from opening. Reading and removing each

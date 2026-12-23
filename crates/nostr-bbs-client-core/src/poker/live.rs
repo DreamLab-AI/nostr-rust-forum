@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use leptos::prelude::*;
+use nostr_bbs_core::event::compute_event_id;
 use nostr_bbs_core::gift_wrap::{gift_wrap_with_signer_kind, unwrap_gift_with_signer_kind};
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::NostrEvent;
@@ -34,6 +35,7 @@ use super::{
 };
 use crate::auth::AuthStore;
 use crate::relay::{EventCallback, Filter, RelayConnection};
+use crate::utils::host;
 use crate::wallet::{chain, WalletStore};
 
 /// How far back the inbox subscription looks, covering NIP-59's timestamp
@@ -49,8 +51,54 @@ const QUEUE_POLL_MS: i32 = 5_000;
 const QUEUE_POLLS: u32 = 120;
 /// How long the table waits for the house's offer before saying hello again.
 /// A hello can land while the house is between connections; asking again is
-/// harmless (the house answers each with the same offer).
+/// harmless (the house answers each with the same offer). With a signing
+/// extension the member asks again: each hello is two requests to it.
 const HELLO_RETRY_MS: i32 = 8_000;
+
+/// What the table waits for while it has no offer from the house.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwaitedOffer {
+    /// The first hello has just gone out.
+    Reaching,
+    /// Unanswered; the page asks again by itself.
+    Asking,
+    /// Unanswered; the member can ask again.
+    Silent,
+    /// A message has come since, which the member's extension has to open.
+    Unopened,
+}
+
+impl AwaitedOffer {
+    /// What to tell the member.
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::Reaching => "Reaching the house…",
+            Self::Asking => "The house is not answering yet. Still asking…",
+            Self::Silent => "The house has not answered yet. You can ask it again. Your signing extension is asked twice each time.",
+            Self::Unopened => "A private message has arrived since you came to the table. It is probably the house's answer. Open it with the button above to play.",
+        }
+    }
+
+    /// Whether to offer a button that asks the house again.
+    pub fn can_ask(self) -> bool {
+        self == Self::Silent
+    }
+}
+
+/// When the house sent a message, and the message's id. Messages are read in
+/// no useful order; this tells which is newer. Without an id, of two sent in
+/// one second the last read counts.
+type Stamp = (u64, String);
+
+/// Whether nothing newer than `stamp` has been read about `about`; if so it
+/// is noted in `newest`.
+fn is_newest(newest: &mut HashMap<String, Stamp>, about: String, stamp: &Stamp) -> bool {
+    let newer = newest.get(&about).is_none_or(|last| stamp >= last);
+    if newer {
+        newest.insert(about, stamp.clone());
+    }
+    newer
+}
 
 /// What the house offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,8 +310,14 @@ pub struct LiveStore {
     pub notice: RwSignal<Option<String>>,
     /// Waiting for the house to answer.
     pub busy: RwSignal<bool>,
-    /// A hello has gone unanswered; the table keeps asking.
-    pub house_quiet: RwSignal<bool>,
+    /// A hello has gone unanswered.
+    house_quiet: RwSignal<bool>,
+    /// Messages that came after the stored ones and wait to be opened.
+    unopened: RwSignal<HashSet<String>>,
+    /// The stored messages have all been read.
+    caught_up: StoredValue<bool>,
+    /// The newest message of each kind the house sent, by what it is about.
+    newest: StoredValue<HashMap<String, Stamp>>,
     /// Hands finished this session.
     pub history: RwSignal<Vec<HistoryRow>>,
     /// Net over the session.
@@ -585,6 +639,9 @@ impl LiveStore {
             notice: RwSignal::new(None),
             busy: RwSignal::new(false),
             house_quiet: RwSignal::new(false),
+            unopened: RwSignal::new(HashSet::new()),
+            caught_up: StoredValue::new(false),
+            newest: StoredValue::new(HashMap::new()),
             history: RwSignal::new(Vec::new()),
             session_net: RwSignal::new(0),
             hands_played: RwSignal::new(0),
@@ -664,7 +721,7 @@ impl LiveStore {
     }
 
     fn now() -> u64 {
-        (js_sys::Date::now() / 1000.0) as u64
+        (host::now_ms() / 1000.0) as u64
     }
 
     /// Open the inbox and say hello.
@@ -674,9 +731,14 @@ impl LiveStore {
         }
         let store = *self;
         let on_event: EventCallback = Rc::new(move |event: NostrEvent| {
-            wasm_bindgen_futures::spawn_local(async move {
+            host::spawn_local(async move {
                 store.process(event).await;
             });
+        });
+        let on_stored = Rc::new(move |signed_in: bool| {
+            if signed_in {
+                store.caught_up.try_set_value(true);
+            }
         });
         let filter = Filter {
             kinds: Some(vec![1059]),
@@ -686,15 +748,45 @@ impl LiveStore {
         };
         let id = self
             .relay
-            .with_value(|r| r.subscribe(vec![filter], on_event, None));
+            .with_value(|r| r.subscribe_with_receipt(vec![filter], on_event, on_stored));
         self.sub.set_value(Some(id));
         self.hello();
         self.await_offer();
     }
 
-    /// Say hello again every [`HELLO_RETRY_MS`] until the house offers,
-    /// marking the house quiet meanwhile. Stops when the table is left or
-    /// gone.
+    /// What the table waits for, while there is no offer. Reactive.
+    pub fn awaited_offer(&self) -> AwaitedOffer {
+        if self.unopened.with(|u| !u.is_empty()) {
+            AwaitedOffer::Unopened
+        } else if !self.house_quiet.get() {
+            AwaitedOffer::Reaching
+        } else if self.signer_asks() {
+            AwaitedOffer::Silent
+        } else {
+            AwaitedOffer::Asking
+        }
+    }
+
+    /// Whether each message costs the member requests to an extension.
+    fn signer_asks(&self) -> bool {
+        self.signer
+            .try_with_value(|s| s.raw_key_bytes().is_none())
+            .unwrap_or(false)
+    }
+
+    /// Say hello because the member asks the house again.
+    pub fn ask_house(&self) {
+        self.hello();
+        // with a key held by the page the first wait is still running
+        if self.signer_asks() {
+            self.house_quiet.set(false);
+            self.await_offer();
+        }
+    }
+
+    /// Mark the house quiet when no offer comes within [`HELLO_RETRY_MS`],
+    /// and with a key held by the page say hello again, until the house
+    /// offers. Stops when the table is left or gone.
     fn await_offer(&self) {
         let store = *self;
         crate::utils::set_timeout_once(
@@ -705,6 +797,9 @@ impl LiveStore {
                     return;
                 }
                 store.house_quiet.try_set(true);
+                if store.signer_asks() {
+                    return;
+                }
                 store.hello();
                 store.await_offer();
             },
@@ -712,10 +807,17 @@ impl LiveStore {
         );
     }
 
-    /// Close the inbox and leave the table.
+    /// Close the inbox and leave the table. An extension is not asked to sign
+    /// a goodbye that changes nothing: the house forgets a member who has not
+    /// written for three minutes.
     pub fn stop(&self) {
         let commit = self.hand.get_untracked().map(|h| h.commit);
-        self.send(ToCitizen::Leave { commit });
+        let awaited = commit.is_some()
+            || self.waiting.get_untracked().is_some()
+            || self.group.get_untracked().is_some();
+        if awaited || !self.signer_asks() {
+            self.send(ToCitizen::Leave { commit });
+        }
         if let Some(id) = self.sub.get_value() {
             self.relay.with_value(|r| r.unsubscribe(&id));
             self.sub.set_value(None);
@@ -736,7 +838,7 @@ impl LiveStore {
             return;
         };
         let error = self.error;
-        wasm_bindgen_futures::spawn_local(async move {
+        host::spawn_local(async move {
             let json = msg.to_json();
             match gift_wrap_with_signer_kind(out.signer.as_ref(), &out.citizen, RUMOR_KIND, &json)
                 .await
@@ -750,7 +852,7 @@ impl LiveStore {
     }
 
     /// Ask for an offer (also resumes a hand in play after a reload).
-    pub fn hello(&self) {
+    fn hello(&self) {
         self.busy.set(true);
         self.send(ToCitizen::Hello { v: VERSION });
     }
@@ -1018,7 +1120,7 @@ impl LiveStore {
             return;
         };
         let store = *self;
-        wasm_bindgen_futures::spawn_local(async move {
+        host::spawn_local(async move {
             let unsigned = nostr_bbs_core::event::UnsignedEvent {
                 pubkey: me,
                 created_at: Self::now(),
@@ -1089,7 +1191,7 @@ impl LiveStore {
         };
         if let Pay::Group(_) = f.pay {
             let store = *self;
-            wasm_bindgen_futures::spawn_local(async move {
+            host::spawn_local(async move {
                 store.pay_group(&f.root).await;
             });
             return;
@@ -1101,7 +1203,7 @@ impl LiveStore {
             return;
         };
         let store = *self;
-        wasm_bindgen_futures::spawn_local(async move {
+        host::spawn_local(async move {
             store.pay(&f.root, &to_script, amount).await;
         });
     }
@@ -1342,7 +1444,7 @@ impl LiveStore {
                 match funds {
                     Some((free, _)) if free >= amount => {
                         store.set_leg(&root, i, LegStatus::Owed(None));
-                        wasm_bindgen_futures::spawn_local(async move {
+                        host::spawn_local(async move {
                             store.pay_group(&root).await;
                         });
                     }
@@ -1438,7 +1540,7 @@ impl LiveStore {
                     .and_then(|(w, m)| w.asset_now_and_incoming(&m));
                 match funds {
                     Some((free, _)) if free >= amount => {
-                        wasm_bindgen_futures::spawn_local(async move {
+                        host::spawn_local(async move {
                             store.pay(&root, &to_script, amount).await;
                         });
                     }
@@ -1484,11 +1586,17 @@ impl LiveStore {
         let (store, again) = (*self, event.clone());
         let retry = move || {
             let event = again.clone();
-            wasm_bindgen_futures::spawn_local(async move { store.process(event).await });
+            host::spawn_local(async move { store.process(event).await });
         };
         let Some(signer) = crate::dm::opening::open_for_reader(&event, &signer, retry) else {
+            if self.caught_up.try_get_value() == Some(true) {
+                self.unopened.try_update(|u| u.insert(event.id.clone()));
+            }
             return;
         };
+        if self.unopened.try_with_untracked(|u| u.contains(&event.id)) == Some(true) {
+            self.unopened.try_update(|u| u.remove(&event.id));
+        }
         let fresh = self.seen.try_update_value(|s| s.insert(event.id.clone()));
         if fresh != Some(true) {
             return;
@@ -1511,14 +1619,29 @@ impl LiveStore {
         let msg = match ToHero::parse(&unwrapped.rumor.content) {
             Ok(m) => m,
             Err(e) => {
-                web_sys::console::warn_1(&format!("[table] {e}").into());
+                host::warn(&format!("[table] {e}"));
                 return;
             }
         };
-        self.on_message(msg, unwrapped.rumor.created_at);
+        self.on_message(
+            msg,
+            (
+                unwrapped.rumor.created_at,
+                hex::encode(compute_event_id(&unwrapped.rumor)),
+            ),
+        );
     }
 
-    fn on_message(&self, msg: ToHero, at: u64) {
+    /// Whether a message sent at `stamp` is the newest about `about`.
+    fn newest(&self, about: String, stamp: &Stamp) -> bool {
+        self.newest
+            .try_update_value(|n| is_newest(n, about, stamp))
+            .unwrap_or(false)
+    }
+
+    fn on_message(&self, msg: ToHero, sent: Stamp) {
+        let at = sent.0;
+        let stamp: Stamp = (at, String::new());
         match msg {
             ToHero::Offer {
                 v,
@@ -1540,6 +1663,10 @@ impl LiveStore {
                     self.error.set(Some(format!(
                         "The house speaks protocol {v}; this page speaks {VERSION}. Reload."
                     )));
+                    return;
+                }
+                // the house keeps only its last commitment
+                if !self.newest("offer".into(), &sent) {
                     return;
                 }
                 if self.stake_bb.get_untracked() == 0 {
@@ -1573,6 +1700,9 @@ impl LiveStore {
                 self.busy.set(false);
             }
             ToHero::Group { table } => {
+                if !self.newest(table.commit.clone(), &stamp) {
+                    return;
+                }
                 let me = self.me.try_get_value().unwrap_or_default();
                 if table.players.contains(&me) {
                     self.group.set(Some(table));
@@ -1591,6 +1721,9 @@ impl LiveStore {
                 buyin,
                 expires,
             } => {
+                if !self.newest(commit.clone(), &stamp) {
+                    return;
+                }
                 self.challenges.update(|c| {
                     c.retain(|i| i.commit != commit);
                     c.push(Incoming {
@@ -1619,6 +1752,9 @@ impl LiveStore {
                     }
                 });
                 self.remember_choices();
+                if !self.newest(commit.clone(), &stamp) || !self.newest("waiting".into(), &stamp) {
+                    return;
+                }
                 self.waiting.set(Some(Waiting {
                     commit,
                     opponent,
@@ -1626,6 +1762,9 @@ impl LiveStore {
                 }));
             }
             ToHero::Declined { commit, by } => {
+                if !self.newest(commit.clone(), &stamp) {
+                    return;
+                }
                 let citizen = self.citizen();
                 if self
                     .waiting
@@ -1664,6 +1803,7 @@ impl LiveStore {
                 log,
                 players,
             } => {
+                self.newest(commit.clone(), &stamp);
                 let current = self.done.with_value(|d| {
                     self.shown
                         .with_value(|s| state_is_current(d, s.as_ref(), &commit, at, log.len()))
@@ -1687,6 +1827,7 @@ impl LiveStore {
                         m.insert(commit.clone(), Vec::new());
                     }
                 });
+                self.newest("waiting".into(), &stamp);
                 self.waiting.set(None);
                 if self
                     .group
@@ -1726,6 +1867,7 @@ impl LiveStore {
                 transfers,
                 proofs,
             } => {
+                self.newest(commit.clone(), &stamp);
                 if !self
                     .done
                     .try_update_value(|d| d.insert(commit.clone()))
@@ -1761,6 +1903,7 @@ impl LiveStore {
                 });
             }
             ToHero::Voided { commit, why, .. } => {
+                self.newest(commit.clone(), &stamp);
                 // no funds move for a voided hand; the deal it reveals is
                 // not needed to know that, so the table just clears it
                 self.done.update_value(|d| {
@@ -1967,7 +2110,7 @@ impl LiveStore {
         // to pay (we played it), but say so beside the button
         if owed && verified.is_ok() {
             let store = *self;
-            wasm_bindgen_futures::spawn_local(async move {
+            host::spawn_local(async move {
                 store.pay(&root_c, &to_c, amount_c).await;
             });
         }
@@ -2129,12 +2272,16 @@ impl LiveStore {
         self.busy.set(false);
         if owes && verified.is_ok() {
             let store = *self;
-            wasm_bindgen_futures::spawn_local(async move {
+            host::spawn_local(async move {
                 store.pay_group(&root).await;
             });
         }
     }
 }
+
+#[cfg(test)]
+#[path = "live_tests.rs"]
+mod table_tests;
 
 #[cfg(test)]
 mod tests {

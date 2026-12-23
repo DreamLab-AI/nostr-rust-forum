@@ -13,7 +13,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use nostr_bbs_client_core::stores::indexed_db::{ForumDb, StoredZoneKey, ZoneKeyPut};
-use nostr_bbs_client_core::zone_crypto::key_owner::{self, Owner, RefusedKey};
+use nostr_bbs_client_core::zone_crypto::key_owner::{self, LookAgain, Owner, RefusedKey};
 use nostr_bbs_client_core::zone_crypto::log_out::Plan;
 use nostr_bbs_client_core::zone_crypto::sign_out::says_yes_within;
 use nostr_bbs_client_core::zone_crypto::ZoneKey;
@@ -224,6 +224,29 @@ async fn a_tab_left_open_cannot_hide_the_grants_of_removed_keys() {
     let note = key_owner::look_again_id(&a);
     assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
     assert!(db.look_again_at_removed(&a).await.unwrap().is_empty());
+}
+
+#[wasm_bindgen_test]
+async fn a_grant_the_relay_never_sends_is_not_looked_for_for_ever() {
+    let a = owner('a');
+    let db = device(&[]).await;
+    let now = (js_sys::Date::now() / 1000.0) as u64;
+    let noted = |id: &str, ago: u64| LookAgain {
+        id: id.into(),
+        at: now - ago,
+    };
+    let note = key_owner::look_again_id(&a);
+    let (old, new) = (noted("old", LookAgain::MAX_AGE_SECS), noted("new", 60));
+    let both = serde_json::to_string(&[&old, &new]).unwrap();
+    db.put_zone_kv(&note, &both).await.unwrap();
+    assert_eq!(db.look_again_at_removed(&a).await.unwrap(), ["new"]);
+    let left = db.get_zone_kv(&note).await.unwrap().unwrap();
+    assert_eq!(left, serde_json::to_string(&[&new]).unwrap());
+    db.put_zone_kv(&note, &serde_json::to_string(&[&old]).unwrap())
+        .await
+        .unwrap();
+    assert!(db.look_again_at_removed(&a).await.unwrap().is_empty());
+    assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
 }
 
 #[wasm_bindgen_test]

@@ -27,7 +27,6 @@
 use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
-use std::rc::Rc;
 
 use crate::app::base_href;
 use crate::auth::use_auth;
@@ -472,7 +471,6 @@ pub fn CategoryPage() -> impl IntoView {
                                                         &relay,
                                                         &section_cid,
                                                         &title,
-                                                        toasts,
                                                     ).await {
                                                         Ok(()) => {
                                                             topic_name.set(String::new());
@@ -723,7 +721,6 @@ async fn publish_topic_root(
     relay: &RelayConnection,
     section_channel_id: &str,
     title: &str,
-    toasts: crate::components::toast::ToastStore,
 ) -> Result<(), String> {
     if relay.connection_state().get_untracked() != ConnectionState::Connected {
         return Err("Relay not connected".to_string());
@@ -776,27 +773,8 @@ async fn publish_topic_root(
 
     let signed = auth.sign_event_async(unsigned).await?;
 
-    // Publish with ack so relay rejections (e.g. not-yet-whitelisted) surface.
-    let on_ok = Rc::new(move |accepted: bool, msg: String| {
-        if !accepted {
-            zone_writer.on_refusal(&msg);
-            let display = if let Some(why) = crate::zone_crypto::explain_relay_rejection(&msg) {
-                why
-            } else if msg.contains("whitelist") {
-                "Your account isn't active yet — try refreshing the page.".to_string()
-            } else if msg.trim().is_empty() {
-                "Topic rejected by relay".to_string()
-            } else {
-                format!("Topic rejected: {msg}")
-            };
-            toasts.show(display, ToastVariant::Error);
-        }
-    });
-    relay
-        .publish_with_ack(&signed, Some(on_ok))
-        .map_err(|e| format!("Send failed: {e}"))?;
-
-    Ok(())
+    // The form stays as it is until the relay has taken the topic.
+    zone_writer.publish(relay, &signed).await
 }
 
 #[cfg(test)]

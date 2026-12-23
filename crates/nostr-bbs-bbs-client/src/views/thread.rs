@@ -1954,7 +1954,6 @@ fn PostCard(
             let cid = cid.clone();
             let ev_id = ev_id.clone();
             let relay = relay.clone();
-            editing.set(false);
             // As the forum tags an edit: it stays in the topic's paged list
             // and keeps reaching the root author.
             let root = topic.get_untracked();
@@ -1980,8 +1979,14 @@ fn PostCard(
                 };
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show("Edit published", ToastVariant::Success);
+                        // The edit box stays open until the relay has it.
+                        match writer.publish(&relay, &signed).await {
+                            Ok(()) => {
+                                let _ = editing.try_set(false);
+                                toasts.show("Edit published", ToastVariant::Success);
+                            }
+                            Err(why) => toasts.show(why, ToastVariant::Error),
+                        }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
                 }
@@ -2368,6 +2373,7 @@ fn PostComposer(
             sending.set(true);
 
             wasm_bindgen_futures::spawn_local(async move {
+                let sent = body.clone();
                 // Resolve @handles against ProfileCache
                 if let Some(pc) = profiles {
                     let handles: Vec<String> = body
@@ -2425,29 +2431,21 @@ fn PostComposer(
                 };
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
-                        let toasts_ack = toasts;
-                        let own = signed.clone();
-                        let cb = Rc::new(move |ok: bool, msg: String| {
-                            if ok {
-                                // The view may have gone since: `try_set`.
+                        // The text stays in the box until the relay has it.
+                        match writer.publish(&relay, &signed).await {
+                            Ok(()) => {
                                 if let Some(accepted) = accepted {
-                                    let _ = accepted.try_set(Some(own.clone()));
+                                    let _ = accepted.try_set(Some(signed));
                                 }
-                            } else {
-                                toasts_ack.show(
-                                    if msg.is_empty() {
-                                        "Relay rejected post".to_string()
-                                    } else {
-                                        format!("Relay rejected: {msg}")
-                                    },
-                                    ToastVariant::Error,
-                                );
+                                // The view may have gone since: `try_`.
+                                if text.try_with_untracked(|t| t.trim() == sent) == Some(true) {
+                                    let _ = text.try_set(String::new());
+                                }
+                                let _ = reply_to.try_set(None);
+                                on_sent.run(());
                             }
-                        });
-                        let _ = relay.publish_with_ack(&signed, Some(cb));
-                        text.set(String::new());
-                        reply_to.set(None);
-                        on_sent.run(());
+                            Err(why) => toasts.show(why, ToastVariant::Error),
+                        }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
                 }

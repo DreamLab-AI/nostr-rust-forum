@@ -941,7 +941,19 @@ pub fn ChannelPage() -> impl IntoView {
             };
             match auth.sign_event_async(unsigned).await {
                 Ok(signed) => {
-                    relay.publish(&signed);
+                    let post = signed.clone();
+                    let on_ok = Rc::new(move |accepted: bool, message: String| {
+                        if !accepted {
+                            let why = zone_writer
+                                .refused(&post, &message)
+                                .unwrap_or_else(|| format!("Message rejected: {message}"));
+                            let _ = error_msg.try_set(Some(why));
+                            let _ = restore_failed.try_set(Some(content_for_index.clone()));
+                        }
+                    });
+                    if let Err(e) = relay.publish_with_ack(&signed, Some(on_ok)) {
+                        error_msg.set(Some(format!("Send failed: {e}")));
+                    }
 
                     // No indexing from the client (sealed-search design):
                     // encrypted zones are indexed offline into sealed per-zone

@@ -37,7 +37,6 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
 use std::collections::HashMap;
-use std::rc::Rc;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::app::base_href;
@@ -1060,7 +1059,7 @@ pub fn SectionPage() -> impl IntoView {
                             let relay = composer_relay.get_value();
                             let body_for_restore = body.clone();
                             spawn_local(async move {
-                                match publish_topic_root(&auth, zone_writer, &relay, &cid, &body, mentions, toasts).await {
+                                match publish_topic_root(&auth, zone_writer, &relay, &cid, &body, mentions).await {
                                     Ok(()) => {
                                         show_new_topic.set(false);
                                         toasts.show("Topic created".to_string(), ToastVariant::Success);
@@ -1182,7 +1181,6 @@ async fn publish_topic_root(
     section_channel_id: &str,
     body: &str,
     mentions: Vec<String>,
-    toasts: crate::components::toast::ToastStore,
 ) -> Result<(), String> {
     if relay.connection_state().get_untracked() != ConnectionState::Connected {
         return Err("Relay not connected".to_string());
@@ -1230,25 +1228,8 @@ async fn publish_topic_root(
         .await?;
     let signed = auth.sign_event_async(unsigned).await?;
 
-    let on_ok = Rc::new(move |accepted: bool, msg: String| {
-        if !accepted {
-            zone_writer.on_refusal(&msg);
-            let display = if let Some(why) = crate::zone_crypto::explain_relay_rejection(&msg) {
-                why
-            } else if msg.contains("whitelist") {
-                "Your account isn't active yet — try refreshing the page.".to_string()
-            } else if msg.trim().is_empty() {
-                "Topic rejected by relay".to_string()
-            } else {
-                format!("Topic rejected: {msg}")
-            };
-            toasts.show(display, ToastVariant::Error);
-        }
-    });
-    relay
-        .publish_with_ack(&signed, Some(on_ok))
-        .map_err(|e| format!("Send failed: {e}"))?;
-    Ok(())
+    // The form stays as it is until the relay has taken the topic.
+    zone_writer.publish(relay, &signed).await
 }
 
 // The previous flat-chat helpers (`event_to_message`, message rendering, typing

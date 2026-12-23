@@ -215,7 +215,11 @@ pub fn EventsView() -> impl IntoView {
             wasm_bindgen_futures::spawn_local(async move {
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
-                        relay.publish(&signed);
+                        // The form keeps what was typed until the relay has it.
+                        if let Err(why) = relay.publish_and_wait(&signed).await {
+                            toasts.show(format!("Event not published: {why}"), ToastVariant::Error);
+                            return;
+                        }
                         new_title.set(String::new());
                         new_loc.set(String::new());
                         new_desc.set(String::new());

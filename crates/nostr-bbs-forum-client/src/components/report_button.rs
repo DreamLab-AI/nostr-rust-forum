@@ -57,6 +57,11 @@ pub fn ReportButton(
     let eid_stored = StoredValue::new(event_id);
     let rpk_stored = StoredValue::new(reported_pubkey);
 
+    // Looked up here: there is no reactive owner when the button is pressed.
+    let relay_stored = StoredValue::new(expect_context::<RelayConnection>());
+    let auth = use_auth();
+    let toasts = use_toasts();
+
     let on_submit = move |_: leptos::ev::MouseEvent| {
         let reason = selected_reason.get_untracked();
         if reason.is_empty() {
@@ -75,8 +80,7 @@ pub fn ReportButton(
 
         submitting.set(true);
 
-        let relay = expect_context::<RelayConnection>();
-        let auth = use_auth();
+        let relay = relay_stored.get_value();
         let pubkey = auth.pubkey().get_untracked().unwrap_or_default();
         if pubkey.is_empty() {
             submitting.set(false);
@@ -105,18 +109,23 @@ pub fn ReportButton(
         wasm_bindgen_futures::spawn_local(async move {
             match auth.sign_event_async(unsigned).await {
                 Ok(signed) => {
-                    relay.publish(&signed);
-                    let toasts = use_toasts();
-                    toasts.show("Report submitted", ToastVariant::Success);
-                    show.set(false);
+                    let sent = relay.publish_and_wait(&signed).await;
+                    match sent {
+                        Ok(()) => {
+                            toasts.show("Report submitted", ToastVariant::Success);
+                            let _ = show.try_set(false);
+                        }
+                        Err(why) => {
+                            toasts.show(format!("Report not sent: {why}"), ToastVariant::Error)
+                        }
+                    }
                 }
                 Err(e) => {
                     web_sys::console::error_1(&format!("[ReportButton] Sign failed: {}", e).into());
-                    let toasts = use_toasts();
                     toasts.show("Failed to submit report", ToastVariant::Error);
                 }
             }
-            sub.set(false);
+            let _ = sub.try_set(false);
         });
     };
 

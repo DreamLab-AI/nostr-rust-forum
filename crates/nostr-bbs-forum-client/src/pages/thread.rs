@@ -1391,16 +1391,14 @@ pub fn ThreadPage() -> impl IntoView {
                                 on_own_reply(accepted_event.clone(), reply_root.clone());
                                 return;
                             }
-                            zone_writer.on_refusal(&message);
-                            let reason = if let Some(why) =
-                                crate::zone_crypto::explain_relay_rejection(&message)
-                            {
-                                why
-                            } else if message.trim().is_empty() {
-                                "Reply rejected by relay".to_string()
-                            } else {
-                                format!("Reply rejected: {message}")
-                            };
+                            let reason =
+                                if let Some(why) = zone_writer.refused(&accepted_event, &message) {
+                                    why
+                                } else if message.trim().is_empty() {
+                                    "Reply rejected by relay".to_string()
+                                } else {
+                                    format!("Reply rejected: {message}")
+                                };
                             toasts.show(reason, ToastVariant::Error);
                             let _ = restore_failed.try_set(Some(original_for_ack.clone()));
                         });
@@ -1447,6 +1445,8 @@ pub fn ThreadPage() -> impl IntoView {
     // The id of the post currently being edited (original event id), or `None`.
     // Author-gated at the affordance level (only the post's author sees Edit).
     let editing_id = RwSignal::<Option<String>>::new(None);
+    // Back into the edit box when an edit was not published.
+    let edit_restore = RwSignal::<Option<String>>::new(None);
     let my_pubkey = Signal::derive(move || auth.pubkey().get().unwrap_or_default());
 
     // Publish an edit: a kind-42 replacing `target_id` with `new_content`. The
@@ -1492,6 +1492,7 @@ pub fn ThreadPage() -> impl IntoView {
                     tags.push(vec!["p".to_string(), hex]);
                 }
             }
+            let (edited, typed) = (target_id.clone(), new_content.clone());
             let unsigned = nostr_bbs_core::UnsignedEvent {
                 pubkey,
                 created_at: now,
@@ -1510,38 +1511,32 @@ pub fn ThreadPage() -> impl IntoView {
                     Ok(u) => u,
                     Err(e) => {
                         toasts.show(e, ToastVariant::Error);
+                        let _ = edit_restore.try_set(Some(typed));
                         return;
                     }
                 };
                 match auth.sign_event_async(unsigned).await {
                     Ok(signed) => {
-                        let on_ok = Rc::new(move |accepted: bool, message: String| {
-                            if !accepted {
-                                zone_writer.on_refusal(&message);
-                                let reason = if let Some(why) =
-                                    crate::zone_crypto::explain_relay_rejection(&message)
-                                {
-                                    why
-                                } else if message.trim().is_empty() {
-                                    "Edit rejected by relay".to_string()
-                                } else {
-                                    format!("Edit rejected: {message}")
-                                };
-                                toasts.show(reason, ToastVariant::Error);
-                            } else {
+                        match zone_writer.publish(&relay, &signed).await {
+                            Ok(()) => {
                                 toasts.show("Post edited".to_string(), ToastVariant::Success);
+                                // The member may have opened another one since.
+                                if editing_id.try_get_untracked().flatten() == Some(edited) {
+                                    let _ = editing_id.try_set(None);
+                                }
                             }
-                        });
-                        if let Err(e) = relay.publish_with_ack(&signed, Some(on_ok)) {
-                            toasts.show(format!("Edit failed: {e}"), ToastVariant::Error);
+                            Err(why) => {
+                                toasts.show(why, ToastVariant::Error);
+                                let _ = edit_restore.try_set(Some(typed));
+                            }
                         }
                     }
                     Err(e) => {
                         toasts.show(format!("Failed to sign edit: {e}"), ToastVariant::Error);
+                        let _ = edit_restore.try_set(Some(typed));
                     }
                 }
             });
-            editing_id.set(None);
         })
     };
 
@@ -1604,6 +1599,7 @@ pub fn ThreadPage() -> impl IntoView {
                 media_target=thread_media_target
                 my_pubkey=my_pubkey
                 editing_id=editing_id
+                edit_restore=edit_restore
                 on_save_edit=publish_edit
                 on_reply=on_reply
                 can_reply=is_authed.into()
@@ -1632,6 +1628,7 @@ pub fn ThreadPage() -> impl IntoView {
                                     media_target=thread_media_target
                                     my_pubkey=my_pubkey
                                     editing_id=editing_id
+                                    edit_restore=edit_restore
                                     on_save_edit=publish_edit
                                     on_reply=on_reply
                                     can_reply=is_authed.into()
@@ -1650,6 +1647,7 @@ pub fn ThreadPage() -> impl IntoView {
                         media_target=thread_media_target
                         my_pubkey=my_pubkey
                         editing_id=editing_id
+                        edit_restore=edit_restore
                         on_save_edit=publish_edit
                         on_reply=on_reply
                         can_reply=is_authed.into()
@@ -2338,6 +2336,8 @@ fn RootPost(
     post: ReplyView,
     my_pubkey: Signal<String>,
     editing_id: RwSignal<Option<String>>,
+    /// An edit that was not published, for the box it came from.
+    edit_restore: RwSignal<Option<String>>,
     on_save_edit: Callback<(String, String)>,
     on_reply: Callback<ReplyTarget>,
     can_reply: Signal<bool>,
@@ -2466,6 +2466,7 @@ fn RootPost(
                                 enable_image_upload=true
                                 media_target=media_target
                                 on_cancel_edit=cancel_edit
+                                restore_failed=edit_restore
                             />
                         </div>
                     </Show>
@@ -2484,6 +2485,8 @@ fn ReplyCard(
     reply: ReplyView,
     my_pubkey: Signal<String>,
     editing_id: RwSignal<Option<String>>,
+    /// An edit that was not published, for the box it came from.
+    edit_restore: RwSignal<Option<String>>,
     on_save_edit: Callback<(String, String)>,
     on_reply: Callback<ReplyTarget>,
     can_reply: Signal<bool>,
@@ -2649,6 +2652,7 @@ fn ReplyCard(
                                 enable_image_upload=true
                                 media_target=media_target
                                 on_cancel_edit=cancel_edit
+                                restore_failed=edit_restore
                             />
                         </div>
                     </Show>

@@ -1241,6 +1241,24 @@ impl RelayConnection {
         Ok(())
     }
 
+    /// Publish `event` and wait for the relay's answer: `Ok` once it is
+    /// accepted, otherwise the relay's reason, or [`NO_ANSWER`] when none came
+    /// within [`ANSWER_WAIT_MS`]. A form that clears itself waits for this, so
+    /// that a refusal does not cost the member what they wrote.
+    pub async fn publish_and_wait(&self, event: &NostrEvent) -> Result<(), String> {
+        let slot = OneShot::new();
+        let answer = slot.clone();
+        self.publish_with_ack(
+            event,
+            Some(Rc::new(move |accepted, why| {
+                answer.fill(if accepted { Ok(()) } else { Err(why) })
+            })),
+        )?;
+        host::within(ANSWER_WAIT_MS, slot.wait())
+            .await
+            .unwrap_or_else(|| Err(NO_ANSWER.to_string()))
+    }
+
     /// Frames this connection has accepted but not yet put on the wire: the
     /// paced send queue, writes held until NIP-42 AUTH completes, and frames
     /// waiting for a (re)connect.
@@ -1377,6 +1395,12 @@ impl<T> OneShot<T> {
         .await
     }
 }
+
+/// How long [`RelayConnection::publish_and_wait`] waits.
+pub const ANSWER_WAIT_MS: i32 = 20_000;
+
+/// Said when the relay did not answer a publish in that time.
+pub const NO_ANSWER: &str = "The relay has not answered. Your text is still here. Check whether it was published before you send it again.";
 
 /// Publish one event to a relay that is not ours and report what it said.
 ///

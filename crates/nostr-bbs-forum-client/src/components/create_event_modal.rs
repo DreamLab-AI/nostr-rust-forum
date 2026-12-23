@@ -3,8 +3,6 @@
 //! Collects title, description, dates, location, and max attendees, then signs
 //! and publishes via the relay connection.
 
-use std::rc::Rc;
-
 use leptos::prelude::*;
 
 use crate::auth::use_auth;
@@ -153,34 +151,23 @@ pub fn CreateEventModal(
             {
                 Ok(event) => {
                     let event_id = event.id.clone();
-                    // Publish with ack so a relay-side rejection (e.g. account
-                    // not yet whitelisted/active) surfaces as a toast instead of
-                    // silently appearing to succeed.
-                    let toasts_ok = toasts_spawn;
-                    let on_ok = Rc::new(move |accepted: bool, msg: String| {
-                        if accepted {
-                            toasts_ok.show("Event created", ToastVariant::Success);
-                        } else {
-                            let display = if msg.contains("whitelist") {
-                                "Your account isn't active yet — try refreshing the page."
-                                    .to_string()
-                            } else if msg.trim().is_empty() {
-                                "Event rejected by relay".to_string()
-                            } else {
-                                format!("Event rejected: {msg}")
-                            };
-                            toasts_ok.show(display, ToastVariant::Error);
-                        }
-                    });
-
-                    match relay.publish_with_ack(&event, Some(on_ok)) {
+                    // The form stays open until the relay has taken the event.
+                    match relay.publish_and_wait(&event).await {
                         Ok(()) => {
+                            toasts_spawn.show("Event created", ToastVariant::Success);
                             on_created.run(event_id);
                             on_close.run(());
                         }
-                        Err(e) => {
-                            let msg = format!("Failed to send event: {e}");
-                            error_msg.set(Some(msg.clone()));
+                        Err(why) => {
+                            let msg = if why.contains("whitelist") {
+                                "Your account isn't active yet — try refreshing the page."
+                                    .to_string()
+                            } else if why.trim().is_empty() {
+                                "Event rejected by relay".to_string()
+                            } else {
+                                format!("Event not published: {why}")
+                            };
+                            let _ = error_msg.try_set(Some(msg.clone()));
                             toasts_spawn.show(msg, ToastVariant::Error);
                         }
                     }

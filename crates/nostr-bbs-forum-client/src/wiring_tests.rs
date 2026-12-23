@@ -214,3 +214,45 @@ fn a_live_table_shows_the_button_its_messages_wait_for() {
     let table = code(include_str!("pages/table.rs"));
     assert!(table.contains("OpenMessages note="));
 }
+
+/// What was typed goes only once the relay has taken it.
+#[test]
+fn a_refused_topic_edit_or_event_keeps_its_text() {
+    for page in [
+        include_str!("pages/category.rs"),
+        include_str!("pages/section.rs"),
+    ] {
+        let page = code(page);
+        let publish = page.split_once("async fn publish_topic_root(").unwrap().1;
+        assert!(publish.contains("zone_writer.publish(relay, &signed).await }"));
+    }
+    let category = code(include_str!("pages/category.rs"));
+    assert_eq!(category.matches("topic_name.set(String::new())").count(), 1);
+    assert!(category.contains("Ok(()) => { topic_name.set(String::new());"));
+    let section = code(include_str!("pages/section.rs"));
+    assert!(section.contains(
+        "Err(e) => { create_error.set(Some(e)); topic_restore.set(Some(body_for_restore)); }"
+    ));
+    let thread = code(include_str!("pages/thread.rs"));
+    let edit = between(&thread, "let publish_edit = {", "let publish_delete = {");
+    // Not sealed, not signed, refused: each puts the text back.
+    assert_eq!(edit.matches("edit_restore.try_set(Some(typed))").count(), 3);
+    let (before, _) = edit
+        .split_once("match zone_writer.publish(&relay, &signed).await { Ok(()) => {")
+        .expect("waits for the relay");
+    assert!(!before.contains("editing_id"));
+    assert_eq!(thread.matches("restore_failed=edit_restore").count(), 2);
+    let event = code(include_str!("components/create_event_modal.rs"));
+    assert!(event.contains("match relay.publish_and_wait(&event).await { Ok(()) => {"));
+    let comment = code(include_str!("components/thread_view.rs"));
+    assert!(comment.contains(
+        "match relay.publish_and_wait(&signed).await { Ok(()) => { let _ = reply_text_sig"
+    ));
+    let report = code(include_str!("components/report_button.rs"));
+    assert!(report.contains("let sent = relay.publish_and_wait(&signed).await;"));
+    let game = code(include_str!("components/poker_schedule.rs"));
+    let (_, after) = game
+        .split_once("if let Err(why) = relay.publish_and_wait(&event).await {")
+        .expect("waits for the relay");
+    assert!(after.contains(".send_message(") && after.contains("on_close.run(())"));
+}

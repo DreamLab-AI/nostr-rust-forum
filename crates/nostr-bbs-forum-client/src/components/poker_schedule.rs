@@ -172,24 +172,18 @@ pub fn ScheduleGameModal(
                         return;
                     }
                 };
-            let toasts_ok = toasts;
-            let on_ok = std::rc::Rc::new(move |accepted: bool, msg: String| {
-                if accepted {
-                    toasts_ok.show("Game scheduled", ToastVariant::Success);
-                } else if msg.contains("whitelist") || msg.contains("admin") {
-                    toasts_ok.show(
-                        "The relay only takes calendar events from admins and moderators.",
-                        ToastVariant::Error,
-                    );
+            // Nobody is invited to a game the relay has not taken.
+            if let Err(why) = relay.publish_and_wait(&event).await {
+                let msg = if why.contains("whitelist") || why.contains("admin") {
+                    "The relay only takes calendar events from admins and moderators.".to_string()
                 } else {
-                    toasts_ok.show(format!("Event rejected: {msg}"), ToastVariant::Error);
-                }
-            });
-            if let Err(e) = relay.publish_with_ack(&event, Some(on_ok)) {
-                error_msg.set(Some(format!("Could not send the event: {e}")));
+                    format!("Event not published: {why}")
+                };
+                error_msg.set(Some(msg));
                 submitting.set(false);
                 return;
             }
+            toasts.show("Game scheduled", ToastVariant::Success);
             // the invitations: one DM each
             let mut sent = 0usize;
             for p in &players {

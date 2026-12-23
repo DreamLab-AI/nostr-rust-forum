@@ -16,7 +16,7 @@ use nostr_bbs_client_core::dm::use_dm_store;
 use nostr_bbs_client_core::poker::{
     self, action_for, asset_tables, bb_count, bot_decide, card_name, card_parts, choice_label,
     coach, fresh_seed, hand_name, legal, legal_of_view,
-    live::{LegStatus, LiveStore, Pay},
+    live::{AwaitedOffer, LegStatus, LiveStore, Pay},
     new_hand, pick_bot, roster, seat_view, seed_commit, signed, summarise, Choice, HandConfig,
     HandState, HistoryRow, PokerConfig, SeatConfig, SeatView, Stake,
 };
@@ -798,7 +798,7 @@ fn LivePokerTable(table: poker::AssetTable) -> impl IntoView {
                 <button
                     type="button"
                     class="bbs-btn bbs-btn-sm"
-                    on:click=move |_| live.hello()
+                    on:click=move |_| live.ask_house()
                 >
                     "↻ PING HOUSE"
                 </button>
@@ -978,15 +978,15 @@ fn LivePokerTable(table: poker::AssetTable) -> impl IntoView {
                         </div>
                     }.into_any()
                 } else {
-                    let quiet = live.house_quiet.get();
+                    let awaited = live.awaited_offer();
                     view! {
                         <EmptyCard
-                            title=if quiet { "HOUSE SEAT QUIET" } else { "CONNECTING TO HOUSE SEAT..." }
-                            body=if quiet {
-                                "The house seat has not answered yet. Keep this open or tap PING HOUSE."
-                            } else {
-                                "Sending NIP-59 hello to the forum poker citizen over the relay..."
+                            title=match awaited {
+                                AwaitedOffer::Reaching => "CONNECTING TO HOUSE SEAT...",
+                                AwaitedOffer::Unopened => "MESSAGE WAITING",
+                                AwaitedOffer::Asking | AwaitedOffer::Silent => "HOUSE SEAT QUIET",
                             }
+                            body=awaited.line()
                         />
                     }.into_any()
                 }

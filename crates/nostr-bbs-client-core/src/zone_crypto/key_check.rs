@@ -154,8 +154,8 @@ pub const IN_POST: &str = "Your key may be in a message your signing extension h
 /// Requests an extension gets for one wrap: the wrap, then the seal in it.
 const REQUESTS_PER_WRAP: usize = 2;
 
-/// What to show: nothing unless a post on this device needs a key the member
-/// does not hold (`wanted`) and there are wraps to look at.
+/// What to show: nothing unless the member lacks a key a post needs or the
+/// relay asks for (`wanted`) and there are wraps to look at.
 fn shown(status: Status, wanted: bool) -> Option<Shown> {
     if status.left == 0 || !(wanted || status.stage == Stage::Running) {
         return None;
@@ -166,7 +166,7 @@ fn shown(status: Status, wanted: bool) -> Option<Shown> {
     );
     Some(match status.stage {
         Stage::Offered => Shown {
-            text: "You don't have the key yet for some encrypted posts. It may be among the private messages sent to your account, which your signing extension has to open.",
+            text: "You don't have a key yet that this forum's encrypted posts need. It may be among the private messages sent to your account, which your signing extension has to open.",
             button: offer,
             can_ask: true,
         },
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn the_offer_says_how_often_the_extension_may_ask() {
         let line = shown(status(7, Stage::Offered), true).unwrap();
-        assert!(line.text.starts_with("You don't have the key yet"));
+        assert!(line.text.starts_with("You don't have a key yet"));
         assert_eq!(
             line.button,
             "Check my keys (may ask your extension up to 14 times)"
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_offered_without_a_post_that_needs_it() {
+    fn nothing_is_offered_while_no_key_is_missing() {
         assert_eq!(shown(status(7, Stage::Offered), false), None);
         assert_eq!(shown(status(0, Stage::Offered), true), None);
         assert!(

@@ -62,6 +62,7 @@ use nostr_bbs_core::{NostrEvent, UnsignedEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::zone_crypto::key_check::{self, KeyCheck, Stage};
+use crate::zone_crypto::sign_out;
 
 /// The kind of the seal inside a gift wrap (NIP-59).
 const KIND_SEAL: u64 = 13;
@@ -373,10 +374,10 @@ impl Book {
     }
 
     /// The next message, unless the member turned the choice off during a run
-    /// it started.
+    /// it started, or a sign-out has begun.
     fn take_next(&mut self, run: Run) -> Option<(String, Job)> {
         self.refresh_auto();
-        if run == Run::Auto && !self.auto {
+        if sign_out::has_begun() || (run == Run::Auto && !self.auto) {
             self.held.pause();
             return None;
         }
@@ -509,8 +510,19 @@ pub const ANSWER_TIMEOUT_MS: i32 = crate::relay::sign_in::ASK_AGAIN_AFTER_MS;
 mod choice {
     use gloo::storage::{LocalStorage, Storage};
 
+    const PREFIX: &str = "nostr_bbs_open_messages:v1:";
+
     fn id(account: &str) -> String {
-        format!("nostr_bbs_open_messages:v1:{account}")
+        format!("{PREFIX}{account}")
+    }
+    /// Show a change made in another tab, once per page.
+    pub fn follow_other_tabs() {
+        thread_local!(static FOLLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !FOLLOWED.replace(true) {
+            crate::utils::on_cross_tab_storage_prefix_write(PREFIX, || {
+                super::with_book(super::Book::refresh_auto)
+            });
+        }
     }
     pub fn load(account: &str) -> bool {
         LocalStorage::get::<bool>(id(account)).unwrap_or(false)
@@ -746,11 +758,23 @@ pub fn keys_wait() -> bool {
 
 /// The member asked for their keys: open the messages the key sync waits for.
 pub fn check_keys() {
-    wasm_bindgen_futures::spawn_local(open_held(Run::Keys));
+    crate::utils::host::spawn_local(open_held(Run::Keys));
+}
+
+/// The member pressed the button for messages.
+#[cfg(test)]
+pub(crate) async fn open_for_tests() {
+    open_held(Run::Mail).await;
+}
+
+/// Set the wrap `id` aside for `account`, as a failure does.
+#[cfg(test)]
+pub(crate) fn set_aside_for_tests(account: &str, id: &str) {
+    Marks::load(account).set(account, id, Some(true));
 }
 
 /// Start a run the member did not press the button for.
-fn run_soon() {
+pub(crate) fn run_soon() {
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(open_held(Run::Auto));
 }
@@ -875,7 +899,7 @@ pub struct Shown {
 }
 
 /// Said beside the line at a live poker table.
-pub const AT_THE_TABLE: &str = "The house's moves reach you as private messages. To play without pressing the button for each, let new messages open automatically.";
+pub const AT_THE_TABLE: &str = "The house's moves reach you as private messages. To play without pressing the button for each, let new messages open automatically. At a group table the house checks or folds for a member who takes longer than 90 seconds.";
 
 /// The label of the switch.
 pub const AUTO_LABEL: &str = "Open new messages automatically on this device";
@@ -983,6 +1007,8 @@ impl OpenMessagesLine {
 
 /// Follow the held messages for the current component.
 pub fn use_open_messages_line() -> OpenMessagesLine {
+    #[cfg(target_arch = "wasm32")]
+    choice::follow_other_tabs();
     let status = STATUS.with(Clone::clone);
     OpenMessagesLine {
         shown: Memo::new(move |_| shown(status.get())),
@@ -1893,6 +1919,67 @@ mod tests {
         let _ = me.open(&old);
         block_on(open_held(Run::Auto));
         assert_eq!(me.asked.get(), 6);
+    }
+
+    #[test]
+    fn nothing_is_opened_once_a_sign_out_has_begun() {
+        let me = extension();
+        me.choose(true);
+        let _ = me.open(&me.mail("first"));
+        sign_out::set_begun(true);
+        for run in [Run::Auto, Run::Mail, Run::Keys] {
+            block_on(open_held(run));
+        }
+        // The key sync looks at its grants again when the keys have gone.
+        assert!(me.sync(&me.grant(), false).is_none());
+        block_on(open_held(Run::Auto));
+        assert_eq!(me.asked.get(), 0);
+        // The member stayed.
+        sign_out::set_begun(false);
+        let _ = me.open(&me.mail("last"));
+        *me.during.borrow_mut() = Some(Box::new(|| sign_out::set_begun(true)));
+        block_on(open_held(Run::Auto));
+        assert_eq!(me.asked.get(), 2, "a run that was going ends");
+        sign_out::set_begun(false);
+        block_on(open_held(Run::Auto));
+        assert_eq!((me.asked.get(), me.status().0), (6, 0));
+    }
+
+    #[test]
+    fn a_key_grant_that_opens_leaves_the_nip44_line() {
+        let me = extension();
+        me.lacks.set(Lacks::Nip44);
+        let _ = me.open(&me.mail("a"));
+        block_on(open_held(Run::Mail));
+        let line = || BOOK.with(|b| b.borrow().status()).no_nip44;
+        assert!(line());
+        me.lacks.set(Lacks::Nothing);
+        // As the message list sees it: a wrap that opens and is no message.
+        let _ = me.open(&me.grant());
+        block_on(open_held(Run::Mail));
+        assert_eq!(me.asked.get(), 2);
+        assert!(line(), "only a private message shows that it is over");
+    }
+
+    #[test]
+    fn a_legacy_message_set_aside_counts_in_the_cost() {
+        let me = extension();
+        me.lacks.set(Lacks::Nip44);
+        let wrong = (
+            NostrEvent {
+                kind: 4,
+                ..me.unreadable()
+            },
+            me.mail("x").pubkey.clone(),
+        );
+        let _ = me.open_legacy(&wrong);
+        let _ = me.open(&me.mail("a"));
+        block_on(open_held(Run::Mail));
+        let status = BOOK.with(|b| b.borrow().status());
+        assert!(status.no_nip44);
+        assert_eq!((status.aside, status.aside_requests), (2, 1));
+        let label = shown(status).unwrap().button.unwrap().label;
+        assert!(label.contains("may ask your extension once"), "{label}");
     }
 
     #[test]

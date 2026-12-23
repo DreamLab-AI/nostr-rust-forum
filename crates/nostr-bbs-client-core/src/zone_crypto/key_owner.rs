@@ -149,9 +149,29 @@ pub fn ownerless_checked_id(owner: &Owner) -> String {
 /// `zone_kv` id of the grants whose keys `owner`'s last sign-out removed. The
 /// next sign-in takes them off the list of wraps dealt with once more: a tab
 /// still open from before the sign-out writes that list whole, and may have
-/// put them back. Wrap ids only.
+/// put them back. A list of [`LookAgain`].
 pub fn look_again_id(owner: &Owner) -> String {
     format!("{KV_LOOK_AGAIN}{owner}")
+}
+
+/// A grant to look at again, by its wrap id.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LookAgain {
+    /// The wrap.
+    pub id: String,
+    /// When it was noted, in Unix seconds.
+    pub at: u64,
+}
+
+impl LookAgain {
+    /// How long a grant stays noted. While one is, each sign-in reads the
+    /// whole backlog again, so one the relay no longer has must not stay.
+    pub const MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+    /// Whether to keep looking at `now`.
+    pub fn is_due(&self, now: u64) -> bool {
+        now.saturating_sub(self.at) < Self::MAX_AGE_SECS
+    }
 }
 
 /// Prefix of [`look_again_id`].
