@@ -151,6 +151,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **The pod worker lists a folder for its owner and for a key its access rules name with Read**, `nostr-bbs-pod-worker`. No
+  migration, and no stored access rule changes.
+  - Other requests for a folder are answered 401, or 403 when signed in. Links to files follow the folder's rules.
+  - Name a key as `did:nostr:<key>`. The worker does not look up groups or WebID addresses.
+  - Listings carry `Cache-Control: private, no-store`.
 
 ### Added
 

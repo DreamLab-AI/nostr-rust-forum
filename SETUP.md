@@ -196,6 +196,9 @@ After every deploy of the pod worker, upload a small EPUB on a zone board and
 check that it still downloads **two hours later**. If confirming an upload
 failed, the hourly sweep would remove every new EPUB.
 
+Cached responses: purge any cache in front of the pod worker after each deploy
+of it.
+
 ## 4. Configure DNS
 
 Add CNAME or Workers Routes for your subdomains:
