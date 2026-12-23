@@ -7,8 +7,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**, `nostr-bbs-relay-worker`,
-  `nostr-bbs-client-core`, both clients. No schema change.
+- **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
+  `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
     twice, blank or missing, a claim to another case or panel, or a board that is none. The builders' requests, and an
     agent's with its result, are stored as before. Whether the card exists and what it says is still the approver's check.

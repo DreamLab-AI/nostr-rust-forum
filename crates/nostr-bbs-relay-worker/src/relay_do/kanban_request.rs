@@ -135,6 +135,10 @@ fn as_described(request: &NostrEvent) -> (KanbanBoard, KanbanCard) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr_bbs_core::signer::{PrfSigner, Signer};
+    use nostr_bbs_core::{
+        create_card_result_approval_request_signer, PinnedRef, RunRef, UnsignedEvent,
+    };
 
     const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -285,15 +289,60 @@ mod tests {
         }
     }
 
+    /// The output of a future that waits for nothing, as a local signer's does.
+    fn at_once<F: std::future::Future>(f: F) -> F::Output {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(f).poll(&mut cx) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("it waits"),
+        }
+    }
+
+    /// The request an agent's own builder makes to return a result.
+    fn result_request(zone: Option<&str>) -> NostrEvent {
+        let mut tags = vec![
+            tag(&["d", "card1"]),
+            tag(&["a", &format!("30301:{OWNER}:b:1")]),
+            tag(&["title", "T"]),
+            tag(&["s", "todo"]),
+        ];
+        tags.extend(zone.map(|z| tag(&["zone", z])));
+        let signer = PrfSigner::new(nostr_bbs_core::generate_keypair().unwrap());
+        let card = UnsignedEvent {
+            pubkey: signer.public_key().to_string(),
+            created_at: 1,
+            kind: 30302,
+            tags,
+            content: "text".into(),
+        };
+        let card = at_once(signer.sign_event(card)).unwrap();
+        let result = format!("https://example.org/r.md#sha256={}", "ab".repeat(32));
+        at_once(create_card_result_approval_request_signer(
+            &signer,
+            &card,
+            "done",
+            &PinnedRef::parse(&result).unwrap(),
+            &RunRef::parse("https://example.org/runs/1").unwrap(),
+            "a note",
+        ))
+        .unwrap()
+    }
+
     /// Clients from before the tag send requests without the card's text.
     #[test]
     fn a_request_without_the_cards_text_is_refused_only_while_the_gate_enforces() {
-        for zone in [None, Some("family")] {
-            let good = request(zone);
+        for (make, zone) in [
+            (request as fn(Option<&str>) -> NostrEvent, None),
+            (request, Some("family")),
+            (result_request, None),
+            (result_request, Some("family")),
+        ] {
+            let good = make(zone);
+            assert_eq!(good.tags.iter().any(|t| t[0] == "zone"), zone.is_some());
             assert_eq!(on_write(&good, GateMode::Warn), Ok(None));
             assert_eq!(on_write(&good, GateMode::Enforce), Ok(None));
 
-            let mut old = request(zone);
+            let mut old = make(zone);
             old.tags.retain(|t| t[0] != CARD_TEXT_TAG);
             assert_eq!(on_write(&old, GateMode::Enforce), Err(MISSING_TAG_REFUSAL));
             // The script that runs the worker looks for this line.

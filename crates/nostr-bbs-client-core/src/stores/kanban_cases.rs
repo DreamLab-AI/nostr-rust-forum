@@ -207,7 +207,8 @@ impl KanbanCases {
     }
 
     /// A store for the current page: each time the reader is signed in, on a new
-    /// connection too, it asks for every card again, and it closes what it opened when the page goes.
+    /// connection too, it asks for every card again, and it closes what it opened
+    /// when the page goes.
     pub fn for_page(relay: &RelayConnection) -> Self {
         let relay = StoredValue::new_local(relay.clone());
         let store = Self {

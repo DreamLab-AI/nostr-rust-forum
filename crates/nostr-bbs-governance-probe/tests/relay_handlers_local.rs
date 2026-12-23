@@ -11,7 +11,10 @@ mod net;
 
 use net::{now_secs, Http, Identity, Ok_, RelaySession};
 use nostr_bbs_core::signer::{PrfSigner, Signer};
-use nostr_bbs_core::{create_card_approval_request_signer, KanbanCard, NostrEvent, UnsignedEvent};
+use nostr_bbs_core::{
+    create_card_approval_request_signer, create_card_result_approval_request_signer, KanbanCard,
+    NostrEvent, PinnedRef, RunRef, UnsignedEvent,
+};
 use serde_json::{json, Value};
 
 const URL_VAR: &str = "RELAY_HANDLERS_LOCAL";
@@ -354,25 +357,18 @@ async fn requests(url: &str, admin: &Identity, writer: &Identity, enforce: bool)
             .unwrap();
         accepted(&w.publish(&request, writer).await.unwrap());
 
-        // An agent's result: the same tags and three more.
-        let mut tags = request.tags.clone();
-        tags[0][1] = format!("kanban-approval:{d}");
+        // An agent's result, as an agent's own builder makes it.
         let result = format!("https://example.org/result.md#sha256={}", "ab".repeat(32));
-        for (name, value) in [
-            ("result", result.as_str()),
-            ("run", "https://example.org/runs/1"),
-            ("card_version", stored.id.as_str()),
-        ] {
-            tags.push(vec![name.to_string(), value.to_string()]);
-        }
-        let with_result = UnsignedEvent {
-            pubkey: writer.pubkey().to_string(),
-            created_at: now,
-            kind: 31402,
-            tags,
-            content: request.content.clone(),
-        };
-        let with_result = writer.sign(with_result).unwrap();
+        let with_result = create_card_result_approval_request_signer(
+            &by_writer,
+            &stored,
+            "done",
+            &PinnedRef::parse(&result).unwrap(),
+            &RunRef::parse("https://example.org/runs/1").unwrap(),
+            "a note",
+        )
+        .await
+        .unwrap();
         accepted(&w.publish(&with_result, writer).await.unwrap());
         good = Some(with_result);
     }

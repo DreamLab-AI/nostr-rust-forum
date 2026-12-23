@@ -133,7 +133,8 @@ character's code point: change the title. The flags of England, Scotland and Wal
 
 With `KANBAN_APPROVAL_GATE` at `enforce` the relay refuses to store a kanban request in a form that no approver could
 sign for, by the approver's own rule (`card_to_approve`), whoever sends it. At `warn` it logs the reason, without
-the event's id, its author or its board, and stores the request unless another rule refuses it. When several reasons hold, the answer is the first of these, whatever the order of the tags:
+the event's id, its author or its board, and stores the request unless another rule refuses it. When several reasons
+hold, the answer is the first of these, whatever the order of the tags:
 
 1. `kanban_request_unclear_tag`
 2. `kanban_request_missing_tag`
@@ -141,8 +142,8 @@ the event's id, its author or its board, and stores the request unless another r
 4. `kanban_request_bad_board`
 
 The check that a kanban request's `d` starts with `kanban-approval:` comes before all four, and so answers for a missing
-`d`. The board's zone is looked at after them. The relay does not judge whether the board, card or column exists, or the card's text: those can change
-after the request is made, and the approver is shown them.
+`d`. The board's zone is looked at after them. The relay does not judge whether the board, card or column exists, or the
+card's text: those can change after the request is made, and the approver is shown them.
 
 Limits of the governance pages:
 
