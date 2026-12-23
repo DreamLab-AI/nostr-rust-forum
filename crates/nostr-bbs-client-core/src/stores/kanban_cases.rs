@@ -800,6 +800,16 @@ mod tests {
         let mut other = entry(&[&["title", "Panel"]]);
         other.d_tag = "vc-elev-x".into();
         assert!(!is_kanban_case(&other));
+        // Any `k` of a card makes it one, not only the first.
+        other.tags.push(vec!["k".into(), "1".into()]);
+        assert!(!is_kanban_case(&other));
+        other.tags.push(vec!["k".into(), "30302".into()]);
+        assert!(is_kanban_case(&other));
+        assert!(!may_sign(
+            &other,
+            &CaseCard::Loading,
+            &DecisionOutcome::Approve
+        ));
     }
 
     #[test]
@@ -838,6 +848,7 @@ mod tests {
         assert_eq!(asked[1].kinds, Some(vec![KIND_KANBAN_CARD]));
         let cards = vec!["card1".to_string(), "card2".to_string()];
         assert_eq!(asked[1].d_tags, Some(cards));
+        assert_eq!(asked[1].limit, Some(1000));
         let long = "x".repeat(MAX_REQUEST_TEXT_CHARS + 1);
         for (board, card) in [("x", "card1"), (BOARD, long.as_str())] {
             assert!(case_key(&entry(&[&["board", board], &["card_d", card]])).is_none());
