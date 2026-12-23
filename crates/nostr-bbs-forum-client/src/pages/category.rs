@@ -27,7 +27,6 @@
 use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
-use std::rc::Rc;
 
 use crate::app::base_href;
 use crate::auth::use_auth;
@@ -449,6 +448,9 @@ pub fn CategoryPage() -> impl IntoView {
                                             type="button"
                                             disabled=move || creating.get() || topic_name.get().trim().len() < 3
                                             on:click=move |_| {
+                                                if creating.get_untracked() {
+                                                    return;
+                                                }
                                                 let title = topic_name.get_untracked();
                                                 let section_cid = selected_section.get_untracked();
                                                 if section_cid.is_empty() {
@@ -472,19 +474,24 @@ pub fn CategoryPage() -> impl IntoView {
                                                         &relay,
                                                         &section_cid,
                                                         &title,
-                                                        toasts,
                                                     ).await {
                                                         Ok(()) => {
-                                                            topic_name.set(String::new());
-                                                            show_new_topic.set(false);
+                                                            let _ = topic_name.try_set(String::new());
+                                                            let _ = show_new_topic.try_set(false);
                                                             toasts.show(
                                                                 "Topic created".to_string(),
                                                                 ToastVariant::Success,
                                                             );
                                                         }
-                                                        Err(e) => create_error.set(Some(e)),
+                                                        Err(e) => {
+                                                            toasts.show(
+                                                                format!("Topic not created: {e}"),
+                                                                ToastVariant::Error,
+                                                            );
+                                                            let _ = create_error.try_set(Some(e));
+                                                        }
                                                     }
-                                                    creating.set(false);
+                                                    let _ = creating.try_set(false);
                                                 });
                                             }
                                             class="za-solid disabled:bg-gray-600 disabled:cursor-not-allowed text-gray-900 font-semibold px-4 py-2 rounded-lg transition-colors text-sm"
@@ -723,7 +730,6 @@ async fn publish_topic_root(
     relay: &RelayConnection,
     section_channel_id: &str,
     title: &str,
-    toasts: crate::components::toast::ToastStore,
 ) -> Result<(), String> {
     if relay.connection_state().get_untracked() != ConnectionState::Connected {
         return Err("Relay not connected".to_string());
@@ -776,27 +782,8 @@ async fn publish_topic_root(
 
     let signed = auth.sign_event_async(unsigned).await?;
 
-    // Publish with ack so relay rejections (e.g. not-yet-whitelisted) surface.
-    let on_ok = Rc::new(move |accepted: bool, msg: String| {
-        if !accepted {
-            zone_writer.on_refusal(&msg);
-            let display = if let Some(why) = crate::zone_crypto::explain_relay_rejection(&msg) {
-                why
-            } else if msg.contains("whitelist") {
-                "Your account isn't active yet — try refreshing the page.".to_string()
-            } else if msg.trim().is_empty() {
-                "Topic rejected by relay".to_string()
-            } else {
-                format!("Topic rejected: {msg}")
-            };
-            toasts.show(display, ToastVariant::Error);
-        }
-    });
-    relay
-        .publish_with_ack(&signed, Some(on_ok))
-        .map_err(|e| format!("Send failed: {e}"))?;
-
-    Ok(())
+    // The form stays as it is until the relay has taken the topic.
+    zone_writer.publish(relay, &signed).await
 }
 
 #[cfg(test)]

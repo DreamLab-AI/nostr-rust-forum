@@ -1578,6 +1578,10 @@ pub fn ready() -> bool {
 /// objects that took minutes to download. It holds nothing decrypted, and
 /// with the worker stopped no derived key is left to open it.
 pub fn wipe() {
+    // Native builds (the unit tests) have neither a worker nor storage.
+    if cfg!(not(target_arch = "wasm32")) {
+        return;
+    }
     GEN.with(|g| g.set(g.get() + 1));
     if let Some(svc) = SVC.with(|s| s.borrow_mut().take()) {
         svc.worker.terminate();

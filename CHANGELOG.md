@@ -7,6 +7,35 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The admin message count leaves out expired posts before its row limit**, `nostr-bbs-relay-worker`. No schema change.
+  - On a relay with more than 10,000 expiring posts, those already expired could take the place of ones that count, and
+    the figure came out too low. Below that the count is as before.
+  - When more than 10,000 unexpired ones remain, the answer carries NIP-45's optional `approximate` key; the count is
+    then a lower bound, and the same each time.
+  - For operators: until the join order of the single encrypted-post lookup is pinned, do not run `ANALYZE` or
+    `PRAGMA optimize` on an empty or nearly empty relay database. The schema runbook says why.
+- **With a signing extension, the zone-key sync asks for nothing by itself**, `nostr-bbs-client-core` (both clients). No relay
+  or schema change; members whose key the page holds see no change.
+  - A message is opened once for the message list, the key sync and the check at sign-out (`dm::opening`). Before, the sync
+    asked twice for every new message, and once more on every reload while the extension was locked.
+  - A new browser therefore shows encrypted posts closed until the member presses "Check my keys" once. Each closed post says
+    why and has the button. "Open new messages automatically on this device" covers key grants too.
+  - A live poker table opens messages under the same button and switch, which it now shows. Before, it opened every recent
+    message by itself. It says hello to the house once, not every eight seconds, and says when a message is waiting or the
+    house has not answered; the member can ask again. An older offer does not replace a newer one, whatever order the
+    messages are opened in. Of two sent in the same second the later to arrive counts.
+  - When the relay refuses a post because the zone has a newer key, "Check my keys" appears and both clients say what to do.
+    The BBS showed the relay's own words.
+  - A topic, reply, comment, edit, report or calendar event the relay refuses, or does not answer within 20 seconds,
+    is not lost, and the reason is shown, in both clients (`RelayConnection::publish_and_wait`). The forum's composer is
+    empty while it waits and then has the text again, above anything written since. A second press while a form waits
+    sends nothing, and leaving the page meanwhile is safe. Before, the BBS dropped a refused reply and reported an edit as
+    published without waiting for the relay, and both clients cleared a refused calendar event.
+  - A message that could not be opened is set aside for the key sync too. Before, the sync asked about each one on every load.
+  - Grants of keys removed at sign-out are fetched by id at the next sign-in, and stay noted until each is dealt with, for
+    at most 30 days. Notes from earlier versions, which have no date, are read too.
+  - No message is opened once a sign-out has begun, so the number in its dialog holds.
+  - Signing out checks the keys with what was opened on the page, and asks only for the rest.
 - **The encrypted-post lookups and the admin message count use the intended indexes**, `nostr-bbs-relay-worker`. Results
   are unchanged. No schema change.
   - Finding the stored post behind an original id, for a reaction, a reply or a moderator's deletion, now checks that
@@ -31,6 +60,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - After a break in the connection the governance pages load every card again.
   - Behaviour change, in force since the approver was first shown the card (KF-80, below): a kanban request has no Amend
     or Delegate button. It is approved as shown, or rejected.
+- **The kanban approval gate's log gives reasons only**, `nostr-bbs-relay-worker` (the owner's ruling of 23 December). What
+  the gate admits or refuses is unchanged.
+  - In both modes its lines name no event, author, board, card or content. A move is now logged as
+    `kanban approval gate (warn): would refuse: <reason>`; a log filter that expects an event id before the reason needs
+    changing.
+  - Two read-only queries find what the lines are about: `scripts/sql/kanban-requests-without-card-text.sql` and
+    `scripts/sql/kanban-moves-without-approval.sql`. The runbook says how to read them.
 - **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
   - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
   - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its
@@ -65,7 +101,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
     to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
     for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
-  - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
   - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
   - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A forum agent can post without its key being given to the agents that draft**, new crate
@@ -1851,8 +1886,8 @@ review (two blocking seam bugs fixed), Codex gpt-6-astra cross-vendor audit, dee
 ### Upgrade Phase 0 and 1: backup discipline and interop hygiene (2026-10-20)
 
 Phase 0: `docs/runbooks/disaster-recovery.md` and `scripts/dr-export.sh`. One restore rehearsal
-was run into a scratch D1 and deleted; per-table counts matched production exactly (21 tables,
-7,987 rows). The runbook records that the live account names its D1 and R2 resources
+was run into a scratch D1 and deleted; per-table counts matched production exactly, in all
+21 tables. The runbook records that the live account names its D1 and R2 resources
 `dreamlab-*` while every config in this repo says `nostr-bbs-*`; D1 binds by UUID, R2 by name.
 
 Phase 1, all additive or correctness fixes, no wire change: core 1.0.0-beta.19 accepts NIP-17

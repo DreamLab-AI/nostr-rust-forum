@@ -23,7 +23,7 @@ use crate::moderation;
 use crate::trust::{self, TrustLevel};
 use crate::zone_config::ZoneConfig;
 
-use super::broadcast::{event_treatment, EventTreatment};
+use super::broadcast::{count_answer, event_treatment, EventTreatment};
 use super::calendar_projection;
 use super::filter::{self, NostrFilter};
 use super::nip42::{self, AuthMode};
@@ -1944,11 +1944,7 @@ impl NostrRelayDO {
                     );
                     return;
                 }
-                console_warn!(
-                    "kanban approval gate (warn): would refuse {}: {}",
-                    &event.id,
-                    reason.token()
-                );
+                console_warn!("{}", kanban_gate::would_refuse_line(reason));
             }
         }
         let mut approved_entry: Option<nostr_bbs_core::ApprovedEntry> = None;
@@ -1966,11 +1962,7 @@ impl NostrRelayDO {
                         );
                         return;
                     }
-                    console_warn!(
-                        "kanban approval gate (warn): would refuse {}: {}",
-                        &event.id,
-                        reason.token()
-                    );
+                    console_warn!("{}", kanban_gate::would_refuse_line(reason));
                 }
             }
         }
@@ -2073,11 +2065,7 @@ impl NostrRelayDO {
                     );
                     return;
                 }
-                console_warn!(
-                    "kanban approval gate (warn): would refuse {}: {}",
-                    &event.id,
-                    reason.token()
-                );
+                console_warn!("{}", kanban_gate::would_refuse_line(reason));
             }
         }
 
@@ -4188,7 +4176,7 @@ impl NostrRelayDO {
         // relay holds, no `#e`.
         // An administrator reads every zone, so no per-zone decision exists
         // to apply and one aggregate is exact (the generic path below stops
-        // at the filter's row limit and reported 500 for ~242k messages).
+        // at the filter's row limit and reported 500 for a large relay).
         // Strictly gated on a real whitelist admin (`ctx.is_admin`, not the
         // zone-scoped `viewer_is_admin`): a non-admin keeps the zone-gated,
         // row-capped generic path. One aggregate statement, so it is as
@@ -4196,11 +4184,11 @@ impl NostrRelayDO {
         // per-IP rate limit above.
         if ctx.is_admin {
             if let Some((kind, since, until)) = filter::admin_global_count_target(&filters) {
-                let q = filter::build_admin_kind_count(kind, since, until);
-                if let Some((groups, exceptions)) = self.count_channel_messages(&q).await {
-                    let mut count: u64 = groups.iter().map(|(_, n)| *n).sum();
-                    // Expiring events (rare): NIP-40-filtered in
-                    // `count_channel_messages`, then read-authorised per event.
+                if let Some((mut count, exceptions, cut)) =
+                    self.count_admin_kind(kind, since, until).await
+                {
+                    // Expiring events (rare) that have not expired are
+                    // read-authorised per event.
                     for event in &exceptions {
                         if matches!(
                             self.authorize_event(event, &ctx, &zones).await,
@@ -4209,7 +4197,7 @@ impl NostrRelayDO {
                             count += 1;
                         }
                     }
-                    Self::send_count(ws, sub_id, count);
+                    Self::send(ws, &count_answer(sub_id, count, cut));
                     return;
                 }
             }

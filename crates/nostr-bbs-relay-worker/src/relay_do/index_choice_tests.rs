@@ -5,7 +5,7 @@
 //! does use an index: only the index's name and the columns it seeks on tell it
 //! from a probe of one event's tags. So these tests name both, bound the work
 //! done on a seeded database, and run with and without `ANALYZE`, since a
-//! deployed database may hold no planner statistics.
+//! deployed database may hold no planner statistics, or old ones.
 //!
 //! The earlier SQL is kept here, frozen. It is what the answers are compared
 //! with, and it shows that the plan check notices the plan it exists for.
@@ -15,12 +15,14 @@ use std::collections::BTreeSet;
 use nostr_bbs_core::event::NostrEvent;
 use rusqlite::{params, params_from_iter, types::Value, Connection, StatementStatus};
 
+use super::broadcast::count_answer;
 use super::filter::{build_admin_kind_count, SqlParam};
 use super::nip_handlers::{
     reference_read_decision, ReadDecision, RefScope, ViewerContext, MAX_REFERENCE_TARGETS,
     SEALED_TARGET_SQL,
 };
 use super::reference_lookup::{target_shape, SEALED_TARGETS_SQL};
+use super::storage::{cut_rows, nip40_expired, MAX_ROWS_PER_FRAME};
 use crate::schema_replay_tests::deployed;
 use crate::zone_config::ZoneConfig;
 use crate::SEALED_ENVELOPES_FOR_SQL;
@@ -103,6 +105,9 @@ fn old_admin_count(kind: u64, since: bool, until: bool) -> (String, String) {
         ),
     )
 }
+
+/// The relay's clock in these tests.
+const NOW: u64 = 1_800_000_000;
 
 type Row = Vec<Value>;
 
@@ -199,12 +204,87 @@ fn original(i: usize) -> String {
     format!("{i:064x}")
 }
 
+/// What the planner knows of the database.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Statistics {
+    /// `ANALYZE` never ran.
+    None,
+    /// It ran on the database as it is.
+    Current,
+    /// It ran once, when half the posts were to expire.
+    ManyExpiring,
+    /// It ran once, before the first sealed post, when most tag names had been
+    /// used a single time.
+    NamesUsedOnce,
+    /// It ran once, when posts were few among the reactions and tags were flags:
+    /// names with one value each.
+    Flags,
+}
+
+/// Under these every statement in use keeps to its indexes.
+const STATISTICS: [Statistics; 4] = [
+    Statistics::None,
+    Statistics::Current,
+    Statistics::ManyExpiring,
+    Statistics::NamesUsedOnce,
+];
+
+/// Have `ANALYZE` see `posts` (their kinds and tags), then delete them: the
+/// statistics of an earlier time, met by the relay as it has become.
+fn analyse_earlier(c: &Connection, posts: Vec<(i64, serde_json::Value)>) {
+    c.execute_batch("BEGIN").unwrap();
+    for (i, (kind, tags)) in posts.iter().enumerate() {
+        put(c, &format!("early{i}"), "member", i as i64, *kind, tags);
+    }
+    c.execute_batch("COMMIT; ANALYZE; DELETE FROM events")
+        .unwrap();
+}
+
+fn earlier_posts(statistics: Statistics) -> Vec<(i64, serde_json::Value)> {
+    let expiring = serde_json::json!([["e", "channel0"], ["expiration", "9999999999"]]);
+    let sealed = |i: usize| {
+        let tags = serde_json::json!([
+            ["e", format!("channel{}", i % 5)],
+            ["zk", format!("zone{}", i % 3)],
+            ["sealed", format!("early{i}"), "1"]
+        ]);
+        (42, tags)
+    };
+    match statistics {
+        Statistics::None | Statistics::Current => vec![],
+        Statistics::ManyExpiring => {
+            let mut posts: Vec<_> = (0..1_000).map(sealed).collect();
+            posts.extend(vec![(42, expiring); 1_000]);
+            posts
+        }
+        Statistics::NamesUsedOnce => {
+            let mut posts = vec![(42, expiring); 40];
+            posts.extend((0..1_000).map(|i| {
+                let names = (0..20).map(|n| vec![format!("name{n}-{i}"), "v".into()]);
+                let tags: Vec<Vec<String>> = names.collect();
+                (1, serde_json::json!(tags))
+            }));
+            posts
+        }
+        Statistics::Flags => (0..2_100)
+            .map(|i| {
+                let names = (0..4).map(|n| vec![format!("flag{n}-{}", i % 10), "on".into()]);
+                let tags: Vec<Vec<String>> = names.collect();
+                (if i < 100 { 42 } else { 7 }, serde_json::json!(tags))
+            })
+            .collect(),
+    }
+}
+
 /// An encrypted forum: `ENVELOPES` sealed posts (one tag each of `e`, `zk` and
 /// `sealed`; some topics, the rest replies), a few open posts, two of them
 /// expiring, and reactions.
-fn seeded(analyse: bool) -> Connection {
+fn seeded(statistics: Statistics) -> Connection {
     let c = deployed();
     seed_people(&c);
+    if !matches!(statistics, Statistics::None | Statistics::Current) {
+        analyse_earlier(&c, earlier_posts(statistics));
+    }
     c.execute_batch("BEGIN").unwrap();
     for i in 0..ENVELOPES {
         let channel = format!("channel{}", i % 20);
@@ -240,7 +320,7 @@ fn seeded(analyse: bool) -> Connection {
         put(&c, &format!("reaction{i}"), "member", i, 7, &tags);
     }
     c.execute_batch("COMMIT").unwrap();
-    if analyse {
+    if statistics == Statistics::Current {
         c.execute_batch("ANALYZE").unwrap();
     }
     c
@@ -329,41 +409,52 @@ fn lookups() -> Vec<(&'static str, String, String, Vec<Value>, i32)> {
 
 #[test]
 fn the_encrypted_post_lookups_probe_only_the_posts_they_find() {
-    for analyse in [false, true] {
-        let c = seeded(analyse);
+    for statistics in STATISTICS {
+        let c = seeded(statistics);
         for (name, sql, old, binds, most) in lookups() {
             let fault = sealed_plan_fault(&plan(&c, &sql, &binds));
-            assert_eq!(fault, None, "{name}, ANALYZE {analyse}");
+            assert_eq!(fault, None, "{name}, statistics {statistics:?}");
             let (now, before) = (steps(&c, &sql, &binds), steps(&c, &old, &binds));
-            println!("{name}, ANALYZE {analyse}: {before} steps before, {now} now");
-            assert!(now <= most, "{name}, ANALYZE {analyse}: {now} steps");
+            println!("{name}, statistics {statistics:?}: {before} steps before, {now} now");
+            assert!(
+                now <= most,
+                "{name}, statistics {statistics:?}: {now} steps"
+            );
             let found = rows(&c, &sql, &binds);
             assert!(!found.is_empty(), "{name}: the seed has a match");
-            assert_eq!(found, rows(&c, &old, &binds), "{name}, ANALYZE {analyse}");
+            assert_eq!(
+                found,
+                rows(&c, &old, &binds),
+                "{name}, statistics {statistics:?}"
+            );
         }
     }
 }
 
 #[test]
 fn the_admin_count_opens_only_expiring_posts() {
-    for analyse in [false, true] {
-        let c = seeded(analyse);
+    for statistics in STATISTICS {
+        let c = seeded(statistics);
         for (since, until) in [(None, None), (Some(1), Some(ENVELOPES as u64))] {
-            let q = build_admin_kind_count(42, since, until);
+            let q = build_admin_kind_count(42, since, until, NOW);
             let old = old_admin_count(42, since.is_some(), until.is_some());
-            let binds = values(&q.grouped.params);
-            for (name, sql, old) in [
-                ("count", &q.grouped.sql, &old.0),
-                ("expiring", &q.exceptions.sql, &old.1),
+            let range = values(&q.grouped.params);
+            for (name, query, old) in [
+                ("count", &q.grouped, &old.0),
+                ("expiring", &q.exceptions, &old.1),
             ] {
+                let (sql, binds) = (&query.sql, values(&query.params));
                 let fault = count_plan_fault(&plan(&c, sql, &binds));
-                assert_eq!(fault, None, "{name}, ANALYZE {analyse}");
-                let (now, before) = (steps(&c, sql, &binds), steps(&c, old, &binds));
-                println!("{name}, ANALYZE {analyse}: {before} steps before, {now} now");
-                assert_eq!(rows(&c, sql, &binds), rows(&c, old, &binds), "{name}");
+                assert_eq!(fault, None, "{name}, statistics {statistics:?}");
+                let (now, before) = (steps(&c, sql, &binds), steps(&c, old, &range));
+                println!("{name}, statistics {statistics:?}: {before} steps before, {now} now");
+                assert_eq!(rows(&c, sql, &binds), rows(&c, old, &range), "{name}");
             }
-            let now = steps(&c, &q.exceptions.sql, &binds);
-            assert!(now <= 500, "expiring, ANALYZE {analyse}: {now} steps");
+            let now = steps(&c, &q.exceptions.sql, &values(&q.exceptions.params));
+            assert!(
+                now <= 500,
+                "expiring, statistics {statistics:?}: {now} steps"
+            );
         }
     }
 }
@@ -373,7 +464,7 @@ fn the_admin_count_opens_only_expiring_posts() {
 /// this is the test that says so; the others still hold.)
 #[test]
 fn the_earlier_wording_fails_the_plan_checks() {
-    let c = seeded(false);
+    let c = seeded(Statistics::None);
     for (name, sql, old, binds, most) in lookups() {
         assert!(
             sealed_plan_fault(&plan(&c, &old, &binds)).is_some(),
@@ -385,6 +476,60 @@ fn the_earlier_wording_fails_the_plan_checks() {
     let (count, expiring) = old_admin_count(42, false, false);
     for sql in [count, expiring] {
         assert!(count_plan_fault(&plan(&c, &sql, &[])).is_some());
+    }
+}
+
+/// Each `CROSS JOIN` of the moderator's lookup and of the admin count is
+/// needed: without it, some statistics bring a walk back that the whole
+/// statement avoids.
+#[test]
+fn every_cross_join_is_needed() {
+    let (_, moderator, _, ids, _) = lookups().pop().unwrap();
+    // Posts newer than any the statistics saw: SQLite expects next to none.
+    let q = build_admin_kind_count(42, Some(2_100), None, NOW);
+    type Fault = fn(&[String]) -> Option<String>;
+    let (sealed, count): (Fault, Fault) = (sealed_plan_fault, count_plan_fault);
+    for (statistics, fault, sql, binds, join) in [
+        (
+            Statistics::NamesUsedOnce,
+            sealed,
+            &moderator,
+            ids.clone(),
+            "CROSS JOIN event_tags t",
+        ),
+        (
+            Statistics::Flags,
+            sealed,
+            &moderator,
+            ids.clone(),
+            "CROSS JOIN events s",
+        ),
+        (
+            Statistics::ManyExpiring,
+            count,
+            &q.grouped.sql,
+            values(&q.grouped.params),
+            "CROSS JOIN events",
+        ),
+        (
+            Statistics::ManyExpiring,
+            count,
+            &q.exceptions.sql,
+            values(&q.exceptions.params),
+            "CROSS JOIN events",
+        ),
+    ] {
+        let c = seeded(statistics);
+        assert_eq!(fault(&plan(&c, sql, &binds)), None, "{statistics:?}: {sql}");
+        assert_eq!(sql.matches(join).count(), 1, "{join}: {sql}");
+        let without = sql.replace(join, &join["CROSS ".len()..]);
+        assert!(
+            fault(&plan(&c, &without, &binds)).is_some(),
+            "{join} is not needed: {sql}"
+        );
+        let (with, without) = (steps(&c, sql, &binds), steps(&c, &without, &binds));
+        println!("{join}, {statistics:?}: {with} steps with it, {without} without");
+        assert!(without > with, "{join}: {with} {without}");
     }
 }
 
@@ -419,6 +564,41 @@ fn originals() -> Vec<String> {
     ids
 }
 
+/// `expiration` values, usual and odd: what `u64::from_str` makes of each is
+/// the rule (`NOW` is 1800000000).
+const EXPIRATIONS: [&str; 30] = [
+    "1",
+    "0",
+    "1799999999",
+    "1800000000",
+    "1800000001",
+    "9999999999",
+    "0001",
+    "0009999999999",
+    "+1",
+    "+9999999999",
+    "+",
+    "++1",
+    "-1",
+    "",
+    " 1",
+    "1 ",
+    "1.5",
+    "1e3",
+    "0x1",
+    "soon",
+    "2020-01-01T00:00:00Z",
+    "1\u{0}",
+    "+1\u{0}",
+    "\u{0}1",
+    "+\u{0}1",
+    "\u{0}+1",
+    "1\u{0}1",
+    "+1\u{0}1",
+    "18446744073709551615",
+    "99999999999999999999999999",
+];
+
 fn random_tags(rng: &mut Rng) -> serde_json::Value {
     let ids = originals();
     let mut tags = Vec::new();
@@ -445,7 +625,7 @@ fn random_tags(rng: &mut Rng) -> serde_json::Value {
         });
     }
     for _ in 0..*rng.pick(&[0, 0, 0, 1, 2]) {
-        let when = *rng.pick(&["1", "9999999999", "", "soon"]);
+        let when = *rng.pick(&EXPIRATIONS);
         tags.push(serde_json::json!(["expiration", when]));
     }
     for i in (1..tags.len()).rev() {
@@ -586,6 +766,59 @@ struct Seen {
     refused: BTreeSet<&'static str>,
     signers: BTreeSet<String>,
     expiring: usize,
+    expired: usize,
+}
+
+/// The event a row of the companion holds; `None` when its tags are not the
+/// JSON the relay writes, as `EventRow::into_nostr_event`.
+fn event(row: &Row) -> Option<NostrEvent> {
+    let Value::Text(tags) = &row[4] else {
+        return None;
+    };
+    Some(NostrEvent {
+        id: String::new(),
+        pubkey: String::new(),
+        created_at: 0,
+        kind: 42,
+        tags: serde_json::from_str(tags).ok()?,
+        content: String::new(),
+        sig: String::new(),
+    })
+}
+
+fn first_int(c: &Connection, sql: &str, binds: &[Value]) -> u64 {
+    match rows(c, sql, binds)[0].last() {
+        Some(Value::Integer(n)) => *n as u64,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What an admin is told, `(count, cut)`, as `count_admin_kind` finds it.
+fn admin_answer(c: &Connection, kind: u64, since: Option<u64>, until: Option<u64>) -> (u64, bool) {
+    let q = build_admin_kind_count(kind, since, until, NOW);
+    let found = rows(c, &q.exceptions.sql, &values(&q.exceptions.params));
+    let (found, cut) = cut_rows(found);
+    let live = found.iter().filter(|r| event(r).is_some()).count() as u64;
+    let never = first_int(c, &q.grouped.sql, &values(&q.grouped.params));
+    (never + live, cut)
+}
+
+/// What an admin was told by the earlier wording, which cut before the expired
+/// were dropped.
+fn old_admin_answer(c: &Connection, kind: u64, since: Option<u64>, until: Option<u64>) -> u64 {
+    let (count, expiring) = old_admin_count(kind, since.is_some(), until.is_some());
+    let binds: Vec<Value> = [since, until]
+        .into_iter()
+        .flatten()
+        .map(|t| Value::Integer(t as i64))
+        .collect();
+    let sql = format!("{expiring} LIMIT {MAX_ROWS_PER_FRAME}");
+    let live = rows(c, &sql, &binds)
+        .iter()
+        .filter_map(event)
+        .filter(|e| !nip40_expired(e, NOW))
+        .count() as u64;
+    first_int(c, &count, &binds) + live
 }
 
 /// Every statement against its earlier wording, for the originals `ids`.
@@ -649,12 +882,32 @@ fn compare(c: &Connection, ids: &[String], rng: &mut Rng, seen: &mut Seen) {
             (None, Some(rng.below(9) as u64)),
             (Some(rng.below(5) as u64), Some(rng.below(9) as u64)),
         ] {
-            let q = build_admin_kind_count(kind, since, until);
-            assert_eq!(q.grouped.params, q.exceptions.params);
-            let binds = values(&q.grouped.params);
-            let (count, expiring) = old_admin_count(kind, since.is_some(), until.is_some());
-            same(&q.grouped.sql, &count, &binds, seen);
-            seen.expiring += same(&q.exceptions.sql, &expiring, &binds, seen).len();
+            let q = build_admin_kind_count(kind, since, until, NOW);
+            let range = values(&q.grouped.params);
+            let old = old_admin_count(kind, since.is_some(), until.is_some());
+            same(&q.grouped.sql, &old.0, &range, seen);
+
+            // The earlier companion returned the expired too, for Rust to drop.
+            let now = rows(c, &q.exceptions.sql, &values(&q.exceptions.params));
+            let (expired, live): (Vec<Row>, Vec<Row>) = rows(c, &old.1, &range)
+                .into_iter()
+                .partition(|r| event(r).is_some_and(|e| nip40_expired(&e, NOW)));
+            let readable = |rows: &[Row]| -> Vec<Row> {
+                let read = rows.iter().filter(|r| event(r).is_some());
+                read.cloned().collect()
+            };
+            assert_eq!(
+                readable(&now),
+                readable(&live),
+                "{kind} {since:?} {until:?}"
+            );
+            seen.comparisons += 1;
+            seen.expired += expired.len();
+            seen.expiring += now.len();
+            assert_eq!(
+                admin_answer(c, kind, since, until),
+                (old_admin_answer(c, kind, since, until), false)
+            );
         }
     }
 }
@@ -836,15 +1089,16 @@ fn every_edge_case_by_every_signer_is_answered_as_before() {
     assert_eq!(found("shared"), TRUSTED.len());
     assert_eq!(found("crowded"), MAX_REFERENCE_TARGETS + 1);
 
-    let count = |sql: &str, what: &str| -> i64 {
-        c.query_row(&format!("SELECT {what} FROM ({sql})"), [], |r| r.get(0))
-            .unwrap()
-    };
-    let q = build_admin_kind_count(42, None, None);
-    let expiring = 4 * SIGNERS.len() as i64;
-    let stored = count("SELECT id FROM events WHERE kind = 42", "COUNT(*)");
-    assert_eq!(count(&q.exceptions.sql, "COUNT(*)"), expiring);
-    assert_eq!(count(&q.grouped.sql, "n"), stored - expiring);
+    // Three cases have expired, one expires later.
+    let signers = SIGNERS.len() as u64;
+    let q = build_admin_kind_count(42, None, None, NOW);
+    let binds = values(&q.exceptions.params);
+    assert_eq!(rows(&c, &q.exceptions.sql, &binds).len() as u64, signers);
+    let stored = first_int(&c, "SELECT COUNT(*) FROM events WHERE kind = 42", &[]);
+    assert_eq!(
+        admin_answer(&c, 42, None, None),
+        (stored - 3 * signers, false)
+    );
 }
 
 /// `databases` generated ones of up to sixty events, compared with and without
@@ -870,6 +1124,7 @@ fn compare_random(databases: usize) {
         seen.matched_several,
         seen.refused_for_zk,
         seen.expiring,
+        seen.expired,
     ] {
         assert!(n > databases, "{seen:?}");
     }
@@ -892,4 +1147,92 @@ fn every_answer_is_the_one_the_earlier_wording_gave() {
 #[ignore = "the long run of the test above: some minutes"]
 fn every_answer_is_the_one_the_earlier_wording_gave_at_length() {
     compare_random(1_000);
+}
+
+/// Each way of writing an `expiration`, alone and before or after another: SQL
+/// leaves out exactly the events `nip40_expired` calls expired.
+#[test]
+fn sql_reads_an_expiration_as_rust_does() {
+    let c = deployed();
+    let mut stored = Vec::new();
+    let mut add = |tags: serde_json::Value| {
+        let id = format!("ev{:04}", stored.len());
+        put(&c, &id, "member", 1, 42, &tags);
+        stored.push(id);
+    };
+    for a in EXPIRATIONS {
+        add(serde_json::json!([["expiration", a]]));
+        // Only the first tag that has a value counts.
+        add(serde_json::json!([["expiration"], ["expiration", a]]));
+        for b in ["1", "9999999999"] {
+            add(serde_json::json!([["expiration", a], ["expiration", b]]));
+        }
+    }
+    add(serde_json::json!([["expiration"]]));
+    let q = build_admin_kind_count(42, None, None, NOW);
+    let found: Vec<Value> = rows(&c, &q.exceptions.sql, &values(&q.exceptions.params))
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    let (_, all) = old_admin_count(42, false, false);
+    let all = rows(&c, &all, &[]);
+    assert_eq!(all.len(), stored.len());
+    let live: Vec<Value> = all
+        .iter()
+        .filter(|r| !nip40_expired(&event(r).unwrap(), NOW))
+        .map(|r| r[0].clone())
+        .collect();
+    assert!(live.len() > 20 && live.len() + 10 < all.len());
+    assert_eq!(found, live);
+}
+
+/// Beyond the row cap: the expired take no place in it, the answer does not
+/// depend on the planner, and one that is cut says so.
+#[test]
+fn expired_posts_never_crowd_out_the_ones_that_count() {
+    let c = deployed();
+    let fill = |from: usize, to: usize, when: &str| {
+        c.execute_batch("BEGIN").unwrap();
+        for i in from..to {
+            let tags = serde_json::json!([["e", "channel", "", "root"], ["expiration", when]]);
+            // The unexpired are newer the smaller their id: no index has them
+            // in id order.
+            let at = if when == "1" { i } else { 100_000 - i };
+            put(&c, &original(i), "member", at as i64, 42, &tags);
+        }
+        c.execute_batch("COMMIT").unwrap();
+    };
+    put(&c, "never", "member", 1, 42, &serde_json::json!([]));
+    // The expired come first by age, by id, by value and as stored.
+    fill(0, 15_000, "1");
+    fill(15_000, 24_000, "9999999999");
+    assert_eq!(admin_answer(&c, 42, None, None), (9_001, false));
+    assert!(old_admin_answer(&c, 42, None, None) < 9_001);
+
+    let cap = u64::from(MAX_ROWS_PER_FRAME);
+    fill(24_000, 25_000, "9999999999");
+    assert_eq!(admin_answer(&c, 42, None, None), (cap + 1, false), "full");
+    // One more than the cap: a lower bound, and it says so.
+    fill(25_000, 25_001, "9999999999");
+    let q = build_admin_kind_count(42, None, None, NOW);
+    let kept = || cut_rows(rows(&c, &q.exceptions.sql, &values(&q.exceptions.params))).0;
+    let first = kept();
+    assert_eq!(admin_answer(&c, 42, None, None), (cap + 1, true), "cut");
+    c.execute_batch("ANALYZE").unwrap();
+    assert_eq!(admin_answer(&c, 42, None, None), (cap + 1, true), "cut");
+    assert!(kept() == first, "the same rows are kept");
+    let last = first.last().map(|r| r[0].clone());
+    assert_eq!(last, Some(text(original(24_999))), "the first by id");
+}
+
+#[test]
+fn only_a_cut_count_is_called_approximate() {
+    assert_eq!(
+        count_answer("s", 7, false),
+        serde_json::json!(["COUNT", "s", { "count": 7 }])
+    );
+    assert_eq!(
+        count_answer("s", 7, true),
+        serde_json::json!(["COUNT", "s", { "count": 7, "approximate": true }])
+    );
 }

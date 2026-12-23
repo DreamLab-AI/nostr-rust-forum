@@ -372,14 +372,14 @@ async fn nip07_decrypt_via(
             &JsValue::from_str(sender_pubkey_hex),
             &JsValue::from_str(ciphertext),
         )
-        .map_err(|e| format!("{namespace}.decrypt() call failed: {:?}", e))?;
+        .map_err(|e| not_opened(namespace, "call failed", &e))?;
     let promise: js_sys::Promise = promise
         .dyn_into()
         .map_err(|_| format!("{namespace}.decrypt() did not return a Promise"))?;
 
     let result = JsFuture::from(promise)
         .await
-        .map_err(|e| format!("{namespace}.decrypt() rejected: {:?}", e))?;
+        .map_err(|e| not_opened(namespace, "rejected", &e))?;
 
     result
         .as_string()
@@ -395,6 +395,27 @@ async fn nip07_nip44_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Resul
 /// for: other errors carry the extension's own words and the browser's stack
 /// trace, which can name `window.nostr.nip44` in any refusal.
 pub(crate) const NO_NIP44: &str = "window.nostr.nip44 not supported by this extension";
+
+/// What an extension threw, in our words. A `nip04` that is only a stub counts
+/// as missing, so that NIP-44 is tried.
+fn not_opened(namespace: &str, how: &str, e: &JsValue) -> String {
+    let message = e.as_string().or_else(|| {
+        let message = js_sys::Reflect::get(e, &"message".into()).ok()?;
+        message.as_string()
+    });
+    if namespace == "nip04" && message.is_some_and(|m| is_a_stub(&m)) {
+        return no_namespace(namespace);
+    }
+    format!("{namespace}.decrypt() {how}: {e:?}")
+}
+
+/// Whether an extension's own message says only that a method is not there.
+/// The whole message counts: one that says more may be a refusal, which must
+/// not be asked about a second time.
+fn is_a_stub(message: &str) -> bool {
+    let message = message.trim().trim_end_matches('.').to_lowercase();
+    ["not implemented", "not supported"].contains(&message.as_str())
+}
 
 fn no_namespace(namespace: &str) -> String {
     format!("window.nostr.{namespace} not supported by this extension")
@@ -467,6 +488,21 @@ mod tests {
     #[test]
     fn the_sentence_for_no_nip44_is_the_one_given() {
         assert_eq!(no_namespace("nip44"), NO_NIP44);
+    }
+
+    #[test]
+    fn only_a_message_that_says_nothing_else_is_a_stub() {
+        for stub in ["Not implemented", "not implemented.", "Not supported"] {
+            assert!(is_a_stub(stub), "{stub}");
+        }
+        for refusal in [
+            "denied",
+            "not supported while locked",
+            "nip04 not implemented, ask again",
+            "",
+        ] {
+            assert!(!is_a_stub(refusal), "{refusal}");
+        }
     }
 
     #[test]

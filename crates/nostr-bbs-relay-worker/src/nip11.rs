@@ -374,8 +374,8 @@ pub(crate) const MAX_CONTENT_LENGTH: usize = 64 * 1024;
 
 /// Largest tag set the relay stores, in bytes, serialised as the `tags`
 /// column holds it. With [`MAX_CONTENT_LENGTH`] this bounds a stored row,
-/// which is what every later read pays for. The largest tag set on the live
-/// relay when this was set was 484 bytes.
+/// which is what every later read pays for. An ordinary event's tag set is far
+/// smaller.
 pub(crate) const MAX_TAGS_SIZE: usize = 16 * 1024;
 
 // The largest acceptable event fits in one frame, with room for its envelope.

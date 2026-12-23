@@ -23,7 +23,7 @@ acceptance_boundary: Established by native tests on the branch - the relay's exa
 
 A section (kind-40 channel) lists its topics (kind-42 roots) newest activity first. The clients learn each topic's last
 activity and reply count per topic: a pump sends one REQ (`#e:[root]`, `limit:1`) and one COUNT per topic in batches of five.
-On the live relay a 168-topic section takes about 30 s. PR #130 (`topics::FrozenBoard`) freezes the list at first paint so
+The wait grows with the number of topics. PR #130 (`topics::FrozenBoard`) freezes the list at first paint so
 rows never move, but then only topics active in the newest-100-message window are in true order; every other row is ordered
 by root creation for the whole visit. Load testing at message scale needs the whole list in true order at first paint,
 without one request per topic, and without breaking the stored message database.

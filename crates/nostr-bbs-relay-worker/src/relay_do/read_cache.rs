@@ -7,12 +7,10 @@
 //! queries for every kind-40/42 event it let through (`channel_zones` for the
 //! channel, then the viewer's whitelist row again for zone access), and
 //! `resolve_viewer_context` re-read the viewer's device-owner and cohort rows on
-//! every frame. A forum tab opening a 50-message channel cost ~110 D1 queries;
-//! a client re-sending a subscription every 15 seconds cost seven queries and
-//! three writes a time. On a production instance that alone consumed ~70% of
-//! D1's free-tier daily row-read budget before a single human read anything,
-//! and one busy evening exhausted it — the relay then served nothing to anyone
-//! until midnight UTC.
+//! every frame. Opening a channel cost D1 queries for every message in it, and a
+//! client re-sending a subscription cost several queries and writes each time.
+//! An idle tab could so use up a daily row-read budget, after which the relay
+//! serves nothing to anyone until the budget is renewed.
 //!
 //! # What it does
 //!
@@ -77,11 +75,10 @@ pub(crate) const COUNT_SUBTRACT_MAX_GAP_SECS: u64 = 86_400;
 /// cheap to redo, and a random id (no messages) must never occupy storage.
 pub(crate) const COUNT_PERSIST_MIN: u64 = 200;
 
-/// Rows per window of a full count, and the pause between windows. D1's
-/// limit is total work per 10-second window, not per statement: with
-/// 10k-row windows and short pauses the 241k-message channel still spent
-/// ~5 s of D1 time in 10 s, hit "overloaded" midway and never finished
-/// (2026-11-26). 2k rows (~40 ms) then 400 ms keeps a count near 10% of D1.
+/// Rows per window of a full count, and the pause between windows: a bound on
+/// the rows read per count, so one request cannot exhaust the database's time.
+/// D1 limits the total work over a period, not per statement, so small windows
+/// need the pause as well.
 pub(crate) const COUNT_WINDOW_ROWS: u32 = 2_000;
 pub(crate) const COUNT_WINDOW_PAUSE_MS: u64 = 400;
 

@@ -781,8 +781,10 @@ pub async fn apply_write_plan(
     Ok(unsigned)
 }
 
-/// Turn a relay rejection into something a member can act on.
-pub fn explain_relay_rejection(message: &str) -> Option<String> {
+/// Turn a relay rejection into something a member can act on. `asks` as in
+/// [`rotation::explain_rotation_refusal`]. Clients go through
+/// [`store::ZoneWriter::refused`], which also acts on it.
+fn explain_relay_rejection(message: &str, asks: bool) -> Option<String> {
     if message.contains(RELAY_REJECT_PLAINTEXT) {
         return Some(
             "The relay refused this post because this zone is end-to-end encrypted and the \
@@ -792,7 +794,7 @@ pub fn explain_relay_rejection(message: &str) -> Option<String> {
     }
     // ADR-2040: the two refusals of the rotation registry. The relay sends
     // them only with the registry on.
-    rotation::explain_rotation_refusal(message)
+    rotation::explain_rotation_refusal(message, asks)
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,11 +1383,12 @@ mod tests {
 
     #[test]
     fn relay_rejection_is_explained() {
-        assert!(
-            explain_relay_rejection("blocked: encrypted zone requires zone-key ciphertext")
-                .is_some()
-        );
-        assert!(explain_relay_rejection("rate limited").is_none());
+        assert!(explain_relay_rejection(
+            "blocked: encrypted zone requires zone-key ciphertext",
+            false
+        )
+        .is_some());
+        assert!(explain_relay_rejection("rate limited", false).is_none());
     }
 
     /// Regression: a grant wrap was marked processed before its key was

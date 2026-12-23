@@ -151,14 +151,14 @@ Where things live, verified read-only against production on 2026-10-20:
 
 | Store | Holds | Export |
 |---|---|---|
-| D1 `nostr-bbs-relay` (23 tables) | every event plus `event_tags`, `whitelist`, `channel_zones`, `channel_creators`, `profiles`, `governance_receipts`, `broker_*`, `push_*`, `admin_log`, `pubkey_aliases` | `wrangler d1 export --remote`, 6.1 MB, 7,964 inserts, succeeded |
-| D1 `nostr-bbs-auth` (25 tables) | `members`, `invitations`, `instance_settings`, credentials | `wrangler d1 export --remote`, 33 KB, succeeded |
+| D1 `nostr-bbs-relay` (23 tables) | every event plus `event_tags`, `whitelist`, `channel_zones`, `channel_creators`, `profiles`, `governance_receipts`, `broker_*`, `push_*`, `admin_log`, `pubkey_aliases` | `wrangler d1 export --remote`, [figure recorded privately], [figure recorded privately] inserts, succeeded |
+| D1 `nostr-bbs-auth` (25 tables) | `members`, `invitations`, `instance_settings`, credentials | `wrangler d1 export --remote`, [figure recorded privately], succeeded |
 | Durable Object | AUTH challenges, subscriptions, session ids and the session-counter mark | nothing to export |
 | R2 `nostr-bbs-pods` | media and pod data | not enumerated |
 | Admin browsers (IndexedDB) | zone epoch secrets, admin nsec | manual; single point of failure |
 
-Event counts: 597 channel posts (kind 42), 12 channels, 1,286 DM wraps, 2 kanban boards and 24
-cards, 72 governance records, 353 deletions, 35 profiles.
+Event counts: [figure recorded privately] channel posts (kind 42), [figure recorded privately] channels, [figure recorded privately] DM wraps, [figure recorded privately] kanban boards and [figure recorded privately]
+cards, [figure recorded privately] governance records, [figure recorded privately] deletions, [figure recorded privately] profiles.
 
 Restore paths. Two exist. Direct D1 import (`wrangler d1 execute --remote --file`) restores
 signed events byte for byte with every table intact. Replay through the relay's EVENT path is the

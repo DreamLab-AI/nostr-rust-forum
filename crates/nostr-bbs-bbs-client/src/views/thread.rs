@@ -61,7 +61,7 @@ use nostr_bbs_client_core::zone_crypto::{encryption_enabled, has_zk_tag};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 
 use crate::ascii_img::{extract_image_urls, is_protected_media, AsciiImg};
-use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
+use crate::components::{AuthorChip, EmptyCard, KeyOffer, MarkdownBody};
 use crate::config::BbsConfig;
 use crate::router::{use_router, Route};
 use crate::subs::{read_marker_ids, row_key, RowKey, RowSubs, SubsAnnouncer, SubsRowFrame};
@@ -1611,6 +1611,7 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                     Some(PageCard::Locked { id }) => view! {
                         <div class="tui-card bbs-post-gone bbs-post-reply-indent" id=post_anchor_id(&id)>
                             <span class="tui-muted">"🔒 Encrypted post: no key on this device opens it"</span>
+                            <KeyOffer />
                         </div>
                     }.into_any(),
                     None => ().into_any(),
@@ -1851,6 +1852,7 @@ fn PostCard(
     // its link holds the file's key and is never shown or requested.
     let has_sealed_file = carries_key(&post.content);
     let shown_text = name_sealed_links(&post.content);
+    let closed = post.content == nostr_bbs_client_core::zone_crypto::PLACEHOLDER_MISSING_KEY;
     let imgs = extract_image_urls(&shown_text);
     // The post in the forum, for images the BBS cannot render: its
     // canonical topic URL, focused on this post.
@@ -1882,6 +1884,7 @@ fn PostCard(
 
     let show_picker = RwSignal::new(false);
     let editing = RwSignal::new(false);
+    let saving = RwSignal::new(false);
     let edit_text = RwSignal::new(post.content.clone());
     let bm_tick = RwSignal::new(0u32);
 
@@ -1942,7 +1945,7 @@ fn PostCard(
         let relay = relay.clone();
         move |_| {
             let body = edit_text.get_untracked().trim().to_string();
-            if body.is_empty() {
+            if body.is_empty() || saving.get_untracked() {
                 return;
             }
             let Some(signer) = auth.get_signer() else {
@@ -1952,7 +1955,6 @@ fn PostCard(
             let cid = cid.clone();
             let ev_id = ev_id.clone();
             let relay = relay.clone();
-            editing.set(false);
             // As the forum tags an edit: it stays in the topic's paged list
             // and keeps reaching the root author.
             let root = topic.get_untracked();
@@ -1961,6 +1963,7 @@ fn PostCard(
                 root.as_ref().map(|r| (r.id.as_str(), r.pubkey.as_str())),
                 &ev_id,
             );
+            saving.set(true);
             wasm_bindgen_futures::spawn_local(async move {
                 let unsigned = UnsignedEvent {
                     pubkey: me,
@@ -1972,17 +1975,25 @@ fn PostCard(
                 let unsigned = match writer.prepare(&cid, Some(signer.clone()), unsigned).await {
                     Ok(u) => u,
                     Err(e) => {
+                        let _ = saving.try_set(false);
                         toasts.show(e, ToastVariant::Error);
                         return;
                     }
                 };
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show("Edit published", ToastVariant::Success);
+                        // The edit box stays open until the relay has it.
+                        match writer.publish(&relay, &signed).await {
+                            Ok(()) => {
+                                let _ = editing.try_set(false);
+                                toasts.show("Edit published", ToastVariant::Success);
+                            }
+                            Err(why) => toasts.show(why, ToastVariant::Error),
+                        }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
                 }
+                let _ = saving.try_set(false);
             });
         }
     };
@@ -2095,8 +2106,13 @@ fn PostCard(
                             on:input=move |ev| edit_text.set(event_target_value(&ev))
                         ></textarea>
                         <div class="tui-row">
-                            <button type="button" class="bbs-btn bbs-btn-primary bbs-btn-sm" on:click=move |ev| save_edit_cb.run(ev)>
-                                "Save Edit"
+                            <button
+                                type="button"
+                                class="bbs-btn bbs-btn-primary bbs-btn-sm"
+                                prop:disabled=move || saving.try_get().unwrap_or(false)
+                                on:click=move |ev| save_edit_cb.run(ev)
+                            >
+                                {move || if saving.try_get().unwrap_or(false) { "Saving…" } else { "Save Edit" }}
                             </button>
                             <button type="button" class="bbs-btn bbs-btn-sm" on:click=move |_| editing.set(false)>
                                 "Cancel"
@@ -2105,7 +2121,10 @@ fn PostCard(
                     </div>
                 }.into_any()
             } else {
-                view! { <MarkdownBody content=shown_text.clone() /> }.into_any()
+                view! {
+                    <MarkdownBody content=shown_text.clone() />
+                    {closed.then(|| view! { <KeyOffer /> })}
+                }.into_any()
             }}
 
             {has_sealed_file.then(|| view! {
@@ -2325,7 +2344,9 @@ fn PostComposer(
     // Auto-save per-identity draft
     let cid_draft = channel_id.clone();
     Effect::new(move |_| {
-        let val = text.get();
+        let Some(val) = text.try_get() else {
+            return;
+        };
         let pk = auth.pubkey().get();
         save_draft(pk.as_deref(), &cid_draft, &val);
     });
@@ -2357,12 +2378,13 @@ fn PostComposer(
                     topic_reply_tags(&cid, &root.id, &root.pubkey, quote)
                 }
             };
-            let me = signer.public_key().to_string();
             let cid = cid.clone();
             let relay = relay.clone();
             sending.set(true);
 
             wasm_bindgen_futures::spawn_local(async move {
+                let sent = body.clone();
+                let me = signer.public_key().to_string();
                 // Resolve @handles against ProfileCache
                 if let Some(pc) = profiles {
                     let handles: Vec<String> = body
@@ -2404,7 +2426,7 @@ fn PostComposer(
                 }
 
                 let unsigned = UnsignedEvent {
-                    pubkey: me,
+                    pubkey: me.clone(),
                     created_at: (js_sys::Date::now() / 1000.0) as u64,
                     kind: 42,
                     tags,
@@ -2413,40 +2435,38 @@ fn PostComposer(
                 let unsigned = match writer.prepare(&cid, Some(signer.clone()), unsigned).await {
                     Ok(u) => u,
                     Err(e) => {
-                        sending.set(false);
+                        let _ = sending.try_set(false);
                         toasts.show(e, ToastVariant::Error);
                         return;
                     }
                 };
                 match signer.sign_event(unsigned).await {
                     Ok(signed) => {
-                        let toasts_ack = toasts;
-                        let own = signed.clone();
-                        let cb = Rc::new(move |ok: bool, msg: String| {
-                            if ok {
-                                // The view may have gone since: `try_set`.
+                        // The text stays in the box until the relay has it.
+                        match writer.publish(&relay, &signed).await {
+                            Ok(()) => {
                                 if let Some(accepted) = accepted {
-                                    let _ = accepted.try_set(Some(own.clone()));
+                                    let _ = accepted.try_set(Some(signed));
                                 }
-                            } else {
-                                toasts_ack.show(
-                                    if msg.is_empty() {
-                                        "Relay rejected post".to_string()
-                                    } else {
-                                        format!("Relay rejected: {msg}")
-                                    },
-                                    ToastVariant::Error,
-                                );
+                                // The view may have gone since: `try_`.
+                                if text.try_with_untracked(|t| t.trim() == sent) == Some(true) {
+                                    let _ = text.try_set(String::new());
+                                }
+                                let _ = reply_to.try_set(None);
+                                // Its callback goes with it, and would panic;
+                                // what stays is the draft, now sent.
+                                if !sending.is_disposed() {
+                                    on_sent.run(());
+                                } else if load_draft(Some(&me), &cid).trim() == sent {
+                                    save_draft(Some(&me), &cid, "");
+                                }
                             }
-                        });
-                        let _ = relay.publish_with_ack(&signed, Some(cb));
-                        text.set(String::new());
-                        reply_to.set(None);
-                        on_sent.run(());
+                            Err(why) => toasts.show(why, ToastVariant::Error),
+                        }
                     }
                     Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
                 }
-                sending.set(false);
+                let _ = sending.try_set(false);
             });
         }
     };
@@ -2548,7 +2568,7 @@ fn PostComposer(
             let op = on_pick_file.clone();
             view! {
                 <div class="bbs-composer" id="bbs-reply-composer">
-                    {move || reply_to.get().map(|(id, _)| view! {
+                    {move || reply_to.try_get().flatten().map(|(id, _)| view! {
                         <div class="tui-row-between" style="font-size:0.8rem">
                             <span class="tui-muted">"↳ Quoting " {shorten_pubkey(&id)} " · replies to the topic"</span>
                             <button
@@ -2561,7 +2581,7 @@ fn PostComposer(
                     <textarea
                         class="bbs-textarea"
                         placeholder=placeholder
-                        prop:value=move || text.get()
+                        prop:value=move || text.try_get().unwrap_or_default()
                         on:input=move |ev| text.set(event_target_value(&ev))
                         on:keydown=move |ev| {
                             if (ev.ctrl_key() || ev.meta_key()) && ev.key() == "Enter" {
@@ -2575,14 +2595,14 @@ fn PostComposer(
                             <button
                                 type="button"
                                 class="bbs-btn bbs-btn-sm"
-                                disabled=move || uploading.get()
+                                disabled=move || uploading.try_get().unwrap_or(false)
                                 on:click=move |_| {
                                     if let Some(el) = file_ref.get_untracked() {
                                         el.click();
                                     }
                                 }
                             >
-                                {move || if uploading.get() { "… Uploading" } else { "▞ Image" }}
+                                {move || if uploading.try_get().unwrap_or(false) { "… Uploading" } else { "▞ Image" }}
                             </button>
                             <input
                                 node_ref=file_ref
@@ -2596,10 +2616,13 @@ fn PostComposer(
                         <button
                             type="button"
                             class="bbs-btn bbs-btn-primary"
-                            disabled=move || sending.get() || text.get().trim().is_empty()
+                            disabled=move || {
+                                sending.try_get().unwrap_or(true)
+                                    || text.try_with(|t| t.trim().is_empty()).unwrap_or(true)
+                            }
                             on:click=move |_| sc()
                         >
-                            {move || if sending.get() { "Sending…" } else { "Send ▶" }}
+                            {move || if sending.try_get().unwrap_or(false) { "Sending…" } else { "Send ▶" }}
                         </button>
                     </div>
                 </div>
