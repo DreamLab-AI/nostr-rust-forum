@@ -7,6 +7,24 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
+  `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
+  - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
+    twice, blank or missing, a claim to another case or panel, or a board that is none. The builders' requests, and an
+    agent's with its result, are stored as before. Whether the card exists and what it says is still the approver's check.
+  - While the gate is `warn`, the default, such a request is logged and stored: clients from before the `card_text` tag
+    still send them. The runbook gives the order of deployment.
+  - The relay refuses a board or card whose zone tag names no zone (`kanban_zone_empty`), admins included. A zone with an
+    empty id fails config validation, and the relay leaves it out. `scripts/sql/kanban-empty-zones.sql` counts what was
+    stored before; nothing is deleted.
+  - Whoever approves a card move is also shown the board's title, in a box of its own.
+  - When the relay refuses or ends the subscription for changes, the governance pages say that cards have stopped
+    updating, with a button that loads them again.
+  - Asking for a card to be moved into an approval column marks it as pending only once the relay has stored the request.
+    The BBS client's board waits for the relay's answer before it says that something was done.
+  - After a break in the connection the governance pages load every card again.
+  - Behaviour change, in force since the approver was first shown the card (KF-80, below): a kanban request has no Amend
+    or Delegate button. It is approved as shown, or rejected.
 - **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
   - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
   - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its
@@ -17,6 +35,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   for `nostr-bbs-ascii`, `nostr-bbs-poker` and `nostr-bbs-emoji-gen`, whose own dependencies declare no more than that.
   A new CI job checks the locked tree with both; everything else in CI uses the current stable Rust.
   With 1.89 stated, clippy asks for a few newer standard methods; the code uses them, with no change in behaviour.
+  - For users of the published crates: from the next release each crate declares 1.89 (the three above 1.85), so an older
+    `cargo` refuses to build it. Update Rust before updating the crates.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox

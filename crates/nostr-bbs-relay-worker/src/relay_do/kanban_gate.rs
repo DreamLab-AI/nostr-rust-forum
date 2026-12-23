@@ -22,7 +22,9 @@
 //! Rollout: `KANBAN_APPROVAL_GATE` is `warn` (the default, also for an unset or
 //! unrecognised value) or `enforce`. In `warn` the gate evaluates and logs what
 //! it would refuse, stores the event as before, and still writes the claim row
-//! for admitted entries so the switch to `enforce` starts consistent.
+//! for admitted entries so the switch to `enforce` starts consistent. The same
+//! switch decides whether an approval request in a form no approver could sign
+//! for is refused or only logged (`kanban_request.rs`).
 
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::{

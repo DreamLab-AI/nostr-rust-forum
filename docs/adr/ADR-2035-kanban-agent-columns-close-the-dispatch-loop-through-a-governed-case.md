@@ -201,3 +201,17 @@ column and builds the `prompt` tag; there is still no registry picker, return pa
 
 The core refuses a prompt intent for a zone-bound card unless the caller states the intent is no more widely readable
 than the card. Also open: no client yet writes `agent_col`, shows a result or runs the checks before writing.
+
+## Note, 2026-12-23: the approval gate's switch also covers the form of a request
+
+A kanban approval request in a form no approver could sign for (`card_to_approve`) can be refused when it is written.
+This follows `KANBAN_APPROVAL_GATE` and has no switch of its own. The variable now means: are card moves held to their
+approvals, from the request on? With `enforce` such a request is refused, for every author; with `warn`, the default, it
+is logged by its reason alone and stored.
+
+The reason for one switch is that both halves wait for the same thing. Clients from before `card_text` send requests
+without it. While the gate is `warn`, such a client can still approve one and the move is stored, so refusing the request
+would stop something that works. Once the gate is `enforce` the move would be refused, and refusing the request tells the
+asker at once.
+
+The refusal of a zone tag that names no zone has no switch: no client sends one.
