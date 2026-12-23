@@ -218,3 +218,10 @@ the request the case holds, and the gate compares the card, board, column and te
 So an approval of a replaced request moves nothing. The clients replace a request only while no card can name it.
 
 The refusal of a zone tag that names no zone has no switch: no client sends one.
+
+## Note, 2026-12-23: the approval gate's log gives reasons only
+
+The owner's ruling of 23 December: every line the kanban approval gate writes, in `warn` and in `enforce`, gives the
+reason and nothing that identifies the event, its author, board, card or content. The request form check already did so.
+To find the cards and requests concerned, an operator asks the database: the runbook `docs/runbooks/kanban-card-zones.md`
+has a query for each.

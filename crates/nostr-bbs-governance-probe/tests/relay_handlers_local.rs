@@ -975,3 +975,63 @@ async fn routes(base: &str, admin: &Identity, member: &Identity) {
     assert_eq!(post(path, gone.clone()).await.status, 200);
     assert_eq!(post(path, gone).await.status, 404);
 }
+
+/// A member's card straight into an approval column, and a deletion that would
+/// show an older version there: refused while the approval gate is `enforce`,
+/// stored while it is `warn`. The script reads the log afterwards.
+fn moves_without_an_approval(enforce: bool) {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    on_one_thread(async {
+        let now = now_secs();
+        let mut a = RelaySession::connect(&url, &admin).await.unwrap();
+        let mut w = RelaySession::connect(&url, &writer).await.unwrap();
+        let d = format!("moves-{now}-{enforce}");
+        let coord = format!("30301:{}:{d}", admin.pubkey());
+        let board: &[&[&str]] = &[
+            &["d", &d],
+            &["title", "B"],
+            &["col", "todo", "To do", "0"],
+            &["col", "done", "Done", "1"],
+            &["approval_col", "done"],
+        ];
+        let board = zoned(&admin, 30301, now - 10, board, Some("plain"));
+        accepted(&a.publish(&board, &admin).await.unwrap());
+        let card = |who: &Identity, at: u64, d: &str, column: &str| {
+            let t: &[&[&str]] = &[&["d", d], &["a", &coord], &["title", "T"], &["s", column]];
+            zoned(who, 30302, at, t, Some("plain"))
+        };
+        let judged = |answer: &Ok_, why: &str| {
+            if enforce {
+                refused(answer, why);
+            } else {
+                accepted(answer);
+            }
+        };
+
+        let entry = card(&writer, now - 9, &format!("{d}-new"), "done");
+        let answer = w.publish(&entry, &writer).await.unwrap();
+        judged(&answer, "kanban_approval_missing");
+
+        let older = card(&admin, now - 8, &d, "done");
+        accepted(&a.publish(&older, &admin).await.unwrap());
+        let newer = card(&writer, now - 7, &d, "todo");
+        accepted(&w.publish(&newer, &writer).await.unwrap());
+        let deletion = signed(&writer, 5, now - 6, &[&["e", &newer.id]], "");
+        let answer = w.publish(&deletion, &writer).await.unwrap();
+        judged(&answer, "kanban_approval_deletion_entry");
+    });
+}
+
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_move_without_an_approval_is_refused_while_the_gate_enforces() {
+    moves_without_an_approval(true);
+}
+
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_move_without_an_approval_is_stored_while_the_gate_warns() {
+    moves_without_an_approval(false);
+}

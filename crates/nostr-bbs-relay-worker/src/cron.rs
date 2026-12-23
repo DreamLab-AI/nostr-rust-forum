@@ -411,7 +411,7 @@ pub async fn sweep_retention(env: &Env) -> Result<RetentionSweepResult, String> 
     // ---- Phase 2: NIP-40 expiration (any kind) ----
     // Probe the trigger-maintained event_tags side table (migration 0004)
     // instead of json_each over every events row: the old form full-scanned
-    // the table on every 5-minute cron tick (~10% of all D1 rows read).
+    // the table on every 5-minute cron tick.
     // name='expiration' is an index seek touching only events that actually
     // carry the tag — normally zero rows.
     let expiry_sql = EXPIRY_CANDIDATES_SQL;

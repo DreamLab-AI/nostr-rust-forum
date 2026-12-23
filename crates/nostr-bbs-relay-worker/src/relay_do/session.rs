@@ -563,7 +563,7 @@ mod session_id_tests {
 /// remove, and the REQ then stored it: an orphan that counted against the
 /// 20-subscription cap for the rest of the connection. A client whose page
 /// requests time out (and so CLOSE early) filled the cap this way, and every
-/// later REQ was refused (production stall seen on a 50k-reply thread).
+/// later REQ was refused; a long thread was enough.
 ///
 /// Now: `begin` before the first await; `cancel` on CLOSE (and on a newer
 /// REQ reusing the id, which supersedes the token); `finish` right before

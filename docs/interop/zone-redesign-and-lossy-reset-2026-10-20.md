@@ -14,21 +14,21 @@ method: build-with-quality; advisor consulted at plan checkpoint (ADR-2134) befo
 
 | Measure | Count | Source |
 |---|---|---|
-| Members | 17 | auth D1 `members` |
-| Channels | 12 | kind 40 |
-| Channel posts | 597 | kind 42 |
-| Posts that are zone-encrypted (`zk` tag) | 502 | `event_tags` |
-| Posts that are sealed re-issues from the ADR-2017 migration | 430 | `event_tags` |
-| Plaintext posts | about 95 | difference |
-| Encrypted zones | 3 | distinct `zk` zone values |
-| Kanban boards and cards | 2 and 24 | kinds 30301, 30302 |
-| Governance records | 72 | kinds 31400 to 31405 |
-| DM gift wraps | 1,286 | kind 1059 |
-| Of which older than 30 days | 205 | |
-| Of which in the last 30 days | 1,083 | mostly the per-turn agentbox session mirror |
+| Members | [figure recorded privately] | auth D1 `members` |
+| Channels | [figure recorded privately] | kind 40 |
+| Channel posts | [figure recorded privately] | kind 42 |
+| Posts that are zone-encrypted (`zk` tag) | [figure recorded privately] | `event_tags` |
+| Posts that are sealed re-issues from the ADR-2017 migration | [figure recorded privately] | `event_tags` |
+| Plaintext posts | [figure recorded privately] | difference |
+| Encrypted zones | [figure recorded privately] | distinct `zk` zone values |
+| Kanban boards and cards | [figure recorded privately] | kinds 30301, 30302 |
+| Governance records | [figure recorded privately] | kinds 31400 to 31405 |
+| DM gift wraps | [figure recorded privately] | kind 1059 |
+| Of which older than 30 days | [figure recorded privately] | |
+| Of which in the last 30 days | [figure recorded privately] | mostly the per-turn agentbox session mirror |
 
-Two facts dominate. Five posts in six are encrypted, so "the posts" are the zone keys. And
-nearly three posts in four have already been through one lossy transformation: the ADR-2017
+Two facts dominate. [figure recorded privately] of the posts are encrypted, so "the posts" are the zone keys. And
+[figure recorded privately] of the posts have already been through one lossy transformation: the ADR-2017
 migrator replaced them with admin-authored sealed envelopes carrying the original inside.
 
 ### Levels of loss, and whether each is acceptable
@@ -36,12 +36,12 @@ migrator replaced them with admin-authored sealed envelopes carrying the origina
 | Level | What is lost | Acceptable? | Why |
 |---|---|---|---|
 | L0, byte-exact restore | Nothing | Baseline | D1 export plus import, or D1 Time Travel. Available today. |
-| L1, operational metadata | Relay receipt times, admin log (301 rows), broker cases (254), push subscriptions | Yes, with the D1 export kept as an archive | None of it is member-visible. Governance receipts (60) must survive, and they are in the same export. |
-| L2, history re-authored as sealed envelopes | Original events replaced by admin-sealed copies. Original id, author, timestamp and reply tags survive inside and are substituted on read, so reactions, replies and deletions still attach. The relay-level author becomes the migrator. | Yes, for plaintext originals only | This is the ADR-2017 precedent, already applied to 430 posts in production. It cannot be applied to posts that were zone-encrypted from the start: their author signatures cover the ciphertext, so no sealed plaintext can be produced for them. |
-| L3, encrypted history unreadable | All 502 encrypted posts, if the epoch secrets are lost | No, unless the three zones' members agree in writing | Unrecoverable by construction. There is no key escrow today; the secrets live in admin IndexedDB only. This is the single largest risk on the board and it exists now, reset or no reset. |
-| L4, DMs lost | 1,286 wraps | Yes for the mirror traffic, with notice for the rest | About 1,083 wraps are the operator's own session mirror and are reproducible from the agentbox transcripts. The 205 older wraps are member DMs and would need notice. No other client holds them, because our relay is the only one they were ever published to. |
-| L5, identities reset | Members re-onboard under new keys. Authorship detaches from 35 profiles, trust levels and cohorts reset, every signed post becomes orphaned provenance | No | Nothing in either interop path requires it. Signatures bind author keys; content cannot be re-authored without forging. |
-| L6, full wipe | Everything | No | Survivable for a 17-member board in raw effort, but pointless when L0 costs one command. |
+| L1, operational metadata | Relay receipt times, admin log ([figure recorded privately] rows), broker cases ([figure recorded privately]), push subscriptions | Yes, with the D1 export kept as an archive | None of it is member-visible. Governance receipts ([figure recorded privately]) must survive, and they are in the same export. |
+| L2, history re-authored as sealed envelopes | Original events replaced by admin-sealed copies. Original id, author, timestamp and reply tags survive inside and are substituted on read, so reactions, replies and deletions still attach. The relay-level author becomes the migrator. | Yes, for plaintext originals only | This is the ADR-2017 precedent, already applied to [figure recorded privately] posts in production. It cannot be applied to posts that were zone-encrypted from the start: their author signatures cover the ciphertext, so no sealed plaintext can be produced for them. |
+| L3, encrypted history unreadable | All [figure recorded privately] encrypted posts, if the epoch secrets are lost | No, unless the three zones' members agree in writing | Unrecoverable by construction. There is no key escrow today; the secrets live in admin IndexedDB only. This is the single largest risk on the board and it exists now, reset or no reset. |
+| L4, DMs lost | [figure recorded privately] wraps | Yes for the mirror traffic, with notice for the rest | [figure recorded privately] wraps are the operator's own session mirror and are reproducible from the agentbox transcripts. The [figure recorded privately] older wraps are member DMs and would need notice. No other client holds them, because our relay is the only one they were ever published to. |
+| L5, identities reset | Members re-onboard under new keys. Authorship detaches from [figure recorded privately] profiles, trust levels and cohorts reset, every signed post becomes orphaned provenance | No | Nothing in either interop path requires it. Signatures bind author keys; content cannot be re-authored without forging. |
+| L6, full wipe | Everything | No | Survivable for a [figure recorded privately]-member board in raw effort, but pointless when L0 costs one command. |
 
 ### Verdict
 
@@ -126,7 +126,7 @@ revision that makes concurrent rotations safe, which was the reason ADR-2026 sto
    that is a recorded departure from NIP-59's unsigned-rumor rule. Off by default.
 7. **Iris sender-key groups are not adopted for the board.** Unsigned rumor transport removes
    relay moderation and signed provenance; pairwise sessions with every member and device are
-   heavy for 17 members; the kinds are in flux. Reconsider for the agent mesh only.
+   heavy for [figure recorded privately] members; the kinds are in flux. Reconsider for the agent mesh only.
 8. **One owner per zone.** The recovery master and group identity belong to a single owner, as the
    draft recommends. Auto-grant runs only in that owner's browser. Other admins keep moderation and
    the relay cohort, but do not issue tickets. This is chosen over "the admin cohort is the owner

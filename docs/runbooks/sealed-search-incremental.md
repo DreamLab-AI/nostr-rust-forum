@@ -328,7 +328,7 @@ Plaintext and embeddings exist only in the job's memory, while it runs.
    takedown can then remove it from the index. A full build from the relay
    seeds the book too.
 9. **Check the first run.** The first update has no high-water mark, so it reads
-   the whole zone (241,929 envelopes, paged). It finds them all indexed and
+   the whole zone (the relay's sealed envelopes, paged). It finds them all indexed and
    publishes nothing unless something is new. Later runs read about 8 days.
 10. **Retire the archivist (later).** Run `compact --all` once, then remove the
    archivist from `SEARCH_PUBLISHERS`.
@@ -363,9 +363,8 @@ never archive text.
 - Sealing takes under 0.1 s.
 - A nightly update uploads one pair per epoch: about 0.47 KB per row sealed.
 - A browser with the base cached downloads only that pair.
-- Reading the relay is the other cost. Paging is 1,000 events per REQ at
-  about 16 frames per second, so the first full read of 241,929 envelopes is
-  roughly 4 minutes.
+- Reading the relay is the other cost. Paging is 1,000 events per REQ, so
+  the first full read of the relay's sealed envelopes takes longest.
 
 ## Planned with the next index rebuild
 
