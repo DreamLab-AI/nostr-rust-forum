@@ -234,7 +234,10 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                 } else {
                     match create_card_signer(signer.as_ref(), &moved_card(&card, target_col)).await
                     {
-                        Ok(signed) => relay.publish_and_wait(&signed).await,
+                        Ok(signed) => {
+                            let sent = relay.publish_and_wait(&signed).await;
+                            sent.map_err(NotConfirmed::from)
+                        }
                         Err(e) => Err(NotConfirmed::Refused(e.to_string())),
                     }
                     .map_err(|why| why.message("Move failed"))

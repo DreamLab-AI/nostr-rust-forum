@@ -49,10 +49,6 @@ fn shows_attachment_key(event: &NostrEvent) -> bool {
 /// Default relay URL when VITE_RELAY_URL is not set.
 const DEFAULT_RELAY_URL: &str = "wss://relay.example.com";
 
-/// How long [`RelayConnection::publish_and_wait`] waits for an answer, in
-/// milliseconds.
-const WRITE_ANSWER_MS: i32 = 20_000;
-
 /// Maximum reconnect delay in milliseconds.
 const MAX_RECONNECT_DELAY_MS: u32 = 30_000;
 
@@ -91,7 +87,8 @@ pub fn drain_time_ms(frames: usize) -> u32 {
     windows.saturating_mul(SEND_WINDOW_MS as u32)
 }
 
-/// Why [`RelayConnection::publish_and_wait`] cannot say that an event is stored.
+/// Why an event is not known to be stored, after
+/// [`RelayConnection::publish_and_wait`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotConfirmed {
     /// It was refused, or not sent: the reason.
@@ -113,9 +110,19 @@ impl NotConfirmed {
                 "Sending it again was refused: {why}. The first one may be stored: check the \
                  board before trying again."
             ),
-            Self::NoAnswer => "No answer from the relay yet. It may still have been stored: \
-                               check the board before trying again."
-                .into(),
+            Self::NoAnswer => NO_ANSWER.into(),
+        }
+    }
+}
+
+/// The error of [`RelayConnection::publish_and_wait`], with silence told from a
+/// refusal.
+impl From<String> for NotConfirmed {
+    fn from(why: String) -> Self {
+        if why == NO_ANSWER {
+            Self::NoAnswer
+        } else {
+            Self::Refused(why)
         }
     }
 }
@@ -1274,25 +1281,26 @@ impl RelayConnection {
         Ok(())
     }
 
-    /// Publish a signed event and wait for the relay's answer.
-    ///
-    /// # Errors
-    ///
-    /// The relay refused it, or gave no answer in time; the event may then be
-    /// stored or not ([`NotConfirmed::NoAnswer`]).
-    pub async fn publish_and_wait(&self, event: &NostrEvent) -> Result<(), NotConfirmed> {
-        let slot: Rc<OneShot<(bool, String)>> = OneShot::new();
+    /// Publish `event` and wait for the relay's answer: `Ok` once it is
+    /// accepted, otherwise the relay's reason, or [`NO_ANSWER`] when none came
+    /// within [`ANSWER_WAIT_MS`]. A form that clears itself waits for this, so
+    /// that a refusal does not cost the member what they wrote.
+    pub async fn publish_and_wait(&self, event: &NostrEvent) -> Result<(), String> {
+        let slot = OneShot::new();
         let answer = slot.clone();
-        self.publish_with_ack(event, Some(Rc::new(move |ok, why| answer.fill((ok, why)))))
-            .map_err(NotConfirmed::Refused)?;
-        match host::within(WRITE_ANSWER_MS, slot.wait()).await {
-            Some((true, _)) => Ok(()),
-            Some((false, why)) if why.trim().is_empty() => {
-                Err(NotConfirmed::Refused("refused by the relay".into()))
-            }
-            Some((false, why)) => Err(NotConfirmed::Refused(why)),
-            None => Err(NotConfirmed::NoAnswer),
-        }
+        self.publish_with_ack(
+            event,
+            Some(Rc::new(move |accepted, why| {
+                answer.fill(match accepted {
+                    true => Ok(()),
+                    false if why.trim().is_empty() => Err("refused by the relay".into()),
+                    false => Err(why),
+                })
+            })),
+        )?;
+        host::within(ANSWER_WAIT_MS, slot.wait())
+            .await
+            .unwrap_or_else(|| Err(NO_ANSWER.to_string()))
     }
 
     /// Frames this connection has accepted but not yet put on the wire: the
@@ -1431,6 +1439,13 @@ impl<T> OneShot<T> {
         .await
     }
 }
+
+/// How long [`RelayConnection::publish_and_wait`] waits.
+pub const ANSWER_WAIT_MS: i32 = 20_000;
+
+/// Said when the relay did not answer a publish in that time.
+pub const NO_ANSWER: &str =
+    "There was no answer from the relay. Check whether this went through before you send it again.";
 
 /// Publish one event to a relay that is not ours and report what it said.
 ///

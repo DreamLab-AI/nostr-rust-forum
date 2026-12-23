@@ -22,6 +22,12 @@ enum State {
     Err(String),
 }
 
+/// Shown for as long as the panel is open: a private message is encrypted, a
+/// picture added to it is not.
+const PICTURE_NOTE: &str =
+    "Pictures are not encrypted, only the text of a message is. Do not send a picture \
+     that only the two of you should see.";
+
 /// Image upload with drag-and-drop, preview, and NIP-98 authenticated upload.
 #[allow(dead_code)]
 #[component]
@@ -211,6 +217,7 @@ pub(crate) fn ImageUpload(
 
     view! {
         <div class="glass-card rounded-2xl p-4">
+            <p class="text-xs text-amber-200/80 mb-3">{PICTURE_NOTE}</p>
             <input node_ref=input_ref type="file" accept=accept class="hidden" on:change=on_file_change />
             {move || match state.get() {
                 State::Idle => view! {

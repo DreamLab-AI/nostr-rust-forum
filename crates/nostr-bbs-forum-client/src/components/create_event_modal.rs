@@ -3,8 +3,6 @@
 //! Collects title, description, dates, location, and max attendees, then signs
 //! and publishes via the relay connection.
 
-use std::rc::Rc;
-
 use leptos::prelude::*;
 
 use crate::auth::use_auth;
@@ -47,6 +45,9 @@ pub fn CreateEventModal(
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if submitting.get_untracked() {
+            return;
+        }
         error_msg.set(None);
 
         let t = title.get_untracked();
@@ -153,45 +154,38 @@ pub fn CreateEventModal(
             {
                 Ok(event) => {
                     let event_id = event.id.clone();
-                    // Publish with ack so a relay-side rejection (e.g. account
-                    // not yet whitelisted/active) surfaces as a toast instead of
-                    // silently appearing to succeed.
-                    let toasts_ok = toasts_spawn;
-                    let on_ok = Rc::new(move |accepted: bool, msg: String| {
-                        if accepted {
-                            toasts_ok.show("Event created", ToastVariant::Success);
-                        } else {
-                            let display = if msg.contains("whitelist") {
+                    // The form stays open until the relay has taken the event.
+                    match relay.publish_and_wait(&event).await {
+                        Ok(()) => {
+                            toasts_spawn.show("Event created", ToastVariant::Success);
+                            // The page may have gone since, and its callbacks
+                            // with it: running one would panic.
+                            if !submitting.is_disposed() {
+                                on_created.run(event_id);
+                                on_close.run(());
+                            }
+                        }
+                        Err(why) => {
+                            let msg = if why.contains("whitelist") {
                                 "Your account isn't active yet — try refreshing the page."
                                     .to_string()
-                            } else if msg.trim().is_empty() {
+                            } else if why.trim().is_empty() {
                                 "Event rejected by relay".to_string()
                             } else {
-                                format!("Event rejected: {msg}")
+                                format!("Event not published: {why}")
                             };
-                            toasts_ok.show(display, ToastVariant::Error);
-                        }
-                    });
-
-                    match relay.publish_with_ack(&event, Some(on_ok)) {
-                        Ok(()) => {
-                            on_created.run(event_id);
-                            on_close.run(());
-                        }
-                        Err(e) => {
-                            let msg = format!("Failed to send event: {e}");
-                            error_msg.set(Some(msg.clone()));
+                            let _ = error_msg.try_set(Some(msg.clone()));
                             toasts_spawn.show(msg, ToastVariant::Error);
                         }
                     }
                 }
                 Err(e) => {
                     let msg = format!("Failed to create event: {e}");
-                    error_msg.set(Some(msg.clone()));
+                    let _ = error_msg.try_set(Some(msg.clone()));
                     toasts_spawn.show(msg, ToastVariant::Error);
                 }
             }
-            submitting.set(false);
+            let _ = submitting.try_set(false);
         });
     };
 

@@ -9,7 +9,11 @@ use crate::dm::opening::{use_open_messages_line, AUTO_LABEL};
 
 /// The line for the message pages and the coach panel.
 #[component]
-pub fn OpenMessages() -> impl IntoView {
+pub fn OpenMessages(
+    /// Said above the line, while there is one.
+    #[prop(optional)]
+    note: Option<&'static str>,
+) -> impl IntoView {
     let mail = use_open_messages_line();
     let text = move || mail.shown.get().map(|s| s.text).unwrap_or_default();
     let button = Memo::new(move |_| mail.shown.get().and_then(|s| s.button));
@@ -18,6 +22,7 @@ pub fn OpenMessages() -> impl IntoView {
         <Show when=move || mail.shown.with(Option::is_some)>
             <div class="max-w-2xl mx-auto my-3 w-full" data-testid="open-messages">
                 <div class="glass-card p-4 space-y-3">
+                    {note.map(|n| view! { <p class="text-sm text-gray-300">{n}</p> })}
                     <div class="flex flex-wrap items-center justify-between gap-3">
                         <p class="text-sm text-amber-200 flex-1 min-w-[14rem]" role="status">{text}</p>
                         <Show when=move || button.with(Option::is_some)>

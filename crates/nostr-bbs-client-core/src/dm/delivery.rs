@@ -198,7 +198,7 @@ pub fn own_copy_stored(own: &Attempt) -> bool {
 /// The text of the one-time confirmation before the first foreign publish.
 pub const CONSENT_TEXT: &str = "Replying connects directly to relays chosen by this person. \
 Their operators can see your IP address and connection time. \
-Message contents remain encrypted.";
+The text of your message remains encrypted.";
 
 /// Whether the member must confirm before foreign sockets open: the recipient
 /// is not a member (so the relays are a stranger's choice), there is at least
@@ -292,10 +292,11 @@ mod tests {
         assert!(!consent_needed(true, &r.foreign, false));
         assert!(!consent_needed(false, &[], false));
         assert_eq!(hosts(&r.foreign), ["a.example.com"]);
-        assert!(CONSENT_TEXT.starts_with(
-            "Replying connects directly to relays chosen by this person. Their operators"
-        ));
-        assert!(CONSENT_TEXT.ends_with("Message contents remain encrypted."));
+        assert_eq!(
+            CONSENT_TEXT,
+            "Replying connects directly to relays chosen by this person. Their operators can see \
+             your IP address and connection time. The text of your message remains encrypted."
+        );
     }
 
     #[test]

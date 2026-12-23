@@ -58,6 +58,7 @@ pub const KIND_POSSESSION: u64 = 27238;
 /// Seconds a registration proof stays valid.
 pub const PROOF_TTL_SECS: u64 = 300;
 
+#[cfg(target_arch = "wasm32")]
 fn env_flag(key: &str) -> bool {
     let raw = web_sys::window()
         .and_then(|w| js_sys::Reflect::get(&w, &"__ENV__".into()).ok())
@@ -65,6 +66,12 @@ fn env_flag(key: &str) -> bool {
         .and_then(|env| js_sys::Reflect::get(&env, &key.into()).ok())
         .and_then(|v| v.as_string());
     super::gate_value_enabled(raw.as_deref())
+}
+
+/// Native builds (the unit tests) have no `window`: every switch is off.
+#[cfg(not(target_arch = "wasm32"))]
+fn env_flag(_key: &str) -> bool {
+    false
 }
 
 /// Whether inbox keys are switched on. Absent means off.

@@ -1341,10 +1341,13 @@ pub const DELETION_TARGETS_CLASSIFY_SQL: &str = "SELECT j.value AS target, \
 /// moderator deleting that id would take such a post with it. The caller
 /// further keeps only rows whose author is an admin, as the ingest gate
 /// requires of every envelope.
+///
+/// The `+` and the `CROSS JOIN`s choose indexes, not rows (`index_choice_tests`):
+/// without them SQLite may walk every `zk` or `sealed` tag on the relay.
 pub const SEALED_ENVELOPES_FOR_SQL: &str = "SELECT DISTINCT s.id AS id, s.pubkey AS pubkey \
     FROM json_each(?1) j \
-    JOIN event_tags t ON t.name = 'sealed' AND t.value = j.value \
-    JOIN events s ON s.id = t.event_id AND s.kind = 42 \
+    CROSS JOIN event_tags t ON t.name = 'sealed' AND t.value = j.value \
+    CROSS JOIN events s ON s.id = t.event_id AND s.kind = 42 \
     WHERE EXISTS ( \
         SELECT 1 FROM json_each(s.tags) st \
         WHERE json_extract(st.value, '$[0]') = 'sealed' \
@@ -1353,7 +1356,7 @@ pub const SEALED_ENVELOPES_FOR_SQL: &str = "SELECT DISTINCT s.id AS id, s.pubkey
           AND json_extract(st.value, '$[2]') <> '' \
           AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*' \
     ) \
-    AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND z.name = 'zk')";
+    AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND +z.name = 'zk')";
 
 /// Delete one sealed envelope row (`?1`), and only while it is still kind 42.
 pub const SEALED_ENVELOPE_DELETE_SQL: &str = "DELETE FROM events WHERE id = ?1 AND kind = 42";

@@ -194,6 +194,7 @@ impl Engine {
         })?;
         approvals::prune(state_dir, policy.limits.duplicate_window_secs, now);
         approvals::check_signed(state_dir, keys.agent_pubkey())?;
+        approvals::finish_denials(state_dir, policy.limits.duplicate_window_secs, now)?;
         let mut audit = AuditLog::open(state_dir)?;
         audit.append(&Entry::new(now, Verdict::Started))?;
         // An approval is for the signer the owner saw running, not a later one.
@@ -630,14 +631,13 @@ impl Engine {
         let refusal = match approvals::answer(&self.state_dir, &item.id) {
             Some(Answer::Denied(withdrawn)) => {
                 // Remembered first: if that fails the request stays, denied.
-                if let Err(e) = approvals::keep_denied(&self.state_dir, item, now) {
+                let kept = approvals::keep_denied(&self.state_dir, item, withdrawn.clone(), now);
+                if let Err(e) = kept {
                     show::note(&format!("the denial was not kept: {e}"));
                     return None;
                 }
                 entry.verdict = Verdict::Denied;
-                if let Some(id) = withdrawn {
-                    entry.reason = Some(format!("event {id}, signed before, was withdrawn"));
-                }
+                entry.reason = withdrawn.map(|id| withdrawn_event(&id));
                 denied()
             }
             Some(Answer::Approved(_)) if !self.is_as_queued(item) => {
@@ -687,6 +687,11 @@ impl Engine {
             }
             None => return None,
         };
+        // `deny` recorded the denial and was killed before it wrote its answer.
+        if entry.reason.is_none() && refusal.code == denied().code {
+            let withdrawn = approvals::withdrawn_by_denial(&self.state_dir, item);
+            entry.reason = withdrawn.ok().flatten().map(|id| withdrawn_event(&id));
+        }
         entry.reason = Some(match entry.reason.take() {
             Some(more) => format!("{refusal}; {more}"),
             None => refusal.to_string(),
@@ -882,6 +887,10 @@ impl Engine {
             })?;
         Ok(Response::ok(request_id, text))
     }
+}
+
+fn withdrawn_event(id: &str) -> String {
+    format!("event {id}, signed before, was withdrawn")
 }
 
 fn active(client: &Client, now: u64) -> Result<(), Refusal> {

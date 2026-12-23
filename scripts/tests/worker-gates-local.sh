@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Who the pod, search and auth workers let in, against LOCAL workers: that a pod
 # is torn down only by its owner or an admin, that every search route but the
-# status asks for an admin, and whom the auth worker serves a kanban case.
-# Also for whom the pod lists a folder.
+# status asks for an admin, and whom the auth worker serves a kanban case. Also
+# for whom the pod lists a folder and what it says about a file it serves.
 #
 # Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
 # KV under a throwaway directory, no remote binding, no credentials) and
@@ -13,7 +13,10 @@
 # Needs: wrangler, worker-build 0.8.4 (as grant-paging-local-relay.sh), openssl,
 # curl. Env: PORT (default 8797), SKIP_BUILD=1 to reuse build/worker,
 # START_WAIT_SECS (default 600): how long a worker may take to answer, which
-# includes the build `wrangler dev` runs.
+# includes the build `wrangler dev` runs. PLAYWRIGHT and CHROME (see
+# pod-open-by-link.mjs): without PLAYWRIGHT the browser step is skipped, except
+# in CI. CHROME_OLDER: a second Chromium to open the files with. Versions differ
+# in how the page around a video asks for it.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -104,7 +107,7 @@ echo note >"$state/note.txt"
 for pk in "$owner_pk" "$other_pk"; do
   wrangle r2 object put "nostr-bbs-pods/pods/$pk/note.txt" --file "$state/note.txt"
 done
-# Five folders in the admin's pod, by who may read the files in them.
+# Folders in the admin's pod, by who may read the files in them.
 rule() { # <id> <who, as JSON members> <modes>
   printf '{"@id":"#%s","@type":"acl:Authorization",%s,"acl:accessTo":{"@id":"./"},"acl:default":{"@id":"./"},"acl:mode":[%s]}' "$@"
 }
@@ -124,11 +127,69 @@ folder media/public "$everyone,$owner"
 folder signed "$signed_in,$owner"
 folder shared "$everyone,$named,$owner"
 folder unnamed "$everyone"
+folder profile "$everyone,$owner"
+folder closed "$owner"
 wrangle r2 object put "nostr-bbs-pods/pods/$admin_pk/public/deep/kept-name.txt" --file "$state/note.txt"
-start /health
+# Files in the admin's pod: name, then stored type.
+while IFS='|' read -r name type; do
+  wrangle r2 object put "nostr-bbs-pods/pods/$admin_pk/public/$name" --file "$state/note.txt" \
+    ${type:+--content-type "$type"}
+done <<'FILES'
+picture|image/png
+clip|video/mp4
+fake.html|video/webm;codecs=vp8,opus
+named.mp4|text/html
+listed|video/mp4, video/mp4
+replaced|video/mp4
+text|text/plain; charset=utf-8
+page|text/html
+drawing|image/svg+xml
+feed|application/xml
+odd|application/x-odd
+shouted| Application/X-ODD ; charset=utf-8
+broken|image/png, image/png
+untyped|
+FILES
+# A video only the owner may read, and one in a zone, played by a ticket.
+GATES_ZONE_VIDEO="$(date +%s)000-0a1b-clip.mp4"
+export GATES_ZONE_VIDEO
+for name in closed/clip "media/zones/films/$GATES_ZONE_VIDEO"; do
+  wrangle r2 object put "nostr-bbs-pods/pods/$admin_pk/$name" --file "$state/note.txt" --content-type video/mp4
+done
+open_by_link="$root/scripts/tests/pod-open-by-link.mjs"
+if [ -n "${PLAYWRIGHT:-}" ]; then
+  # The pod takes a video only in a zone, so the videos go into the bucket.
+  node "$open_by_link" files "$state/open"
+  grep '|video/' "$state/open/list" >"$state/videos"
+  while IFS='|' read -r name type; do
+    wrangle r2 object put "nostr-bbs-pods/pods/$admin_pk/public/open/$name" --file "$state/open/$name" \
+      --content-type "$type" </dev/null
+  done <"$state/videos"
+elif [ "${CI:-}" = "true" ]; then
+  log "PLAYWRIGHT is not set, and CI must open the files in a browser"
+  exit 1
+fi
+# The forum's address, for a page that loads the files as the clients do.
+export FORUM_ORIGIN="http://127.0.0.1:$((port + 1))"
+start /health --var "EXPECTED_ORIGIN:$FORUM_ORIGIN" --var "MEDIA_TICKET_KEY:$(openssl rand -hex 32)" \
+  --var 'ZONE_CONFIG:[{"id":"films","required_cohorts":["a"],"visibility":"hidden"}]'
 log "running the pod tests"
 run_test a_pod_is_torn_down_by_its_owner_or_an_admin
 run_test a_folder_is_listed_for_its_owner_and_whom_it_names
+run_test a_pod_file_cannot_run_a_script_whatever_its_type
+run_test a_pod_stores_a_type_in_one_spelling_or_refuses_it
+run_test a_page_without_an_origin_reads_only_videos_open_to_everyone
+# Last: it also deletes.
+run_test every_answer_of_the_pod_worker_blocks_scripts
+if [ -n "${PLAYWRIGHT:-}" ]; then
+  log "opening the pod's files in a browser"
+  GATES_FILES="$state/open" run_test put_the_files_to_open_by_link
+  for chrome in "${CHROME:-}" ${CHROME_OLDER:+"$CHROME_OLDER"}; do
+    CHROME="$chrome" timeout -k 10 600 node "$open_by_link" open "$base/pods/$admin_pk/public/open"
+  done
+else
+  log "SKIPPED opening files in a browser: PLAYWRIGHT is not set"
+fi
 stop
 
 cd "$search"

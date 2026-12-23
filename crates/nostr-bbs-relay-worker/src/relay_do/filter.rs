@@ -433,8 +433,10 @@ pub fn admin_global_count_target(
 /// `expiration` tag, bounded by the caller, for NIP-40 filtering. Expiring
 /// events are told apart through `event_tags`: the total is a covering count on
 /// the kind index, minus the (rare) expiring ones, so no row's JSON tags are
-/// parsed and `events` is not scanned. Limit: the exceptions are read up to the
-/// frame row cap (10,000); beyond that expiring events are under-counted.
+/// parsed. The expiring ones are read from their tags: `CROSS JOIN` looks each
+/// up by id, where `id IN (…)` let SQLite open every event of the kind. Limit:
+/// the exceptions are read up to the frame row cap (10,000); beyond that
+/// expiring events are under-counted.
 pub fn build_admin_kind_count(
     kind: u64,
     since: Option<u64>,
@@ -448,23 +450,22 @@ pub fn build_admin_kind_count(
     if let Some(u) = until {
         range.push_str(&format!(" AND events.created_at <= {}", b.int(u as i64)));
     }
-    let expiring = "SELECT event_id FROM event_tags WHERE name = 'expiration'";
+    let expiring = format!(
+        "FROM (SELECT DISTINCT event_id FROM event_tags WHERE name = 'expiration') x \
+         CROSS JOIN events ON events.id = x.event_id WHERE events.kind = {kind}{range}"
+    );
     let params = b.params;
     ChannelCountQueries {
         grouped: FilterQuery {
             sql: format!(
                 "SELECT 'all' AS ch, \
                  (SELECT COUNT(*) FROM events WHERE events.kind = {kind}{range}) \
-                 - (SELECT COUNT(*) FROM events \
-                    WHERE events.kind = {kind}{range} AND events.id IN ({expiring})) AS n"
+                 - (SELECT COUNT(*) {expiring}) AS n"
             ),
             params: params.clone(),
         },
         exceptions: FilterQuery {
-            sql: format!(
-                "SELECT {EVENT_COLUMNS} FROM events \
-                 WHERE events.kind = {kind}{range} AND events.id IN ({expiring})"
-            ),
+            sql: format!("SELECT {EVENT_COLUMNS} {expiring}"),
             params,
         },
     }

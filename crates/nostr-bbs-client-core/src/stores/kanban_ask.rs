@@ -118,7 +118,7 @@ pub async fn ask_to_move(
     relay
         .publish_and_wait(&waiting)
         .await
-        .map_err(|why| match why {
+        .map_err(|why| match NotConfirmed::from(why) {
             NotConfirmed::Refused(why) | NotConfirmed::RepeatRefused(why) => unmarked(&why),
             NotConfirmed::NoAnswer => "The move was asked for. The relay has not answered yet \
                                        whether the card shows it: check the board."
@@ -272,8 +272,7 @@ mod tests {
             virtual_time::advance(60_000);
             assert!(sent(relay).is_empty(), "no card waits for it");
             let said = outcome.borrow().clone().unwrap().unwrap_err();
-            assert!(said.contains("may still have been stored"), "{said}");
-            assert!(said.contains("check the board"), "{said}");
+            assert_eq!(said, crate::relay::NO_ANSWER);
             assert!(!said.contains("not asked for"), "{said}");
         });
     }

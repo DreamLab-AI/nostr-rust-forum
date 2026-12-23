@@ -75,13 +75,14 @@ pub async fn send_once(
     }
     .map_err(NotConfirmed::Refused)?;
     KEPT.with_borrow_mut(|kept| kept.insert(key.to_string(), event.clone()));
-    let answer = relay
-        .publish_and_wait(&event)
-        .await
-        .map_err(|why| match why {
-            NotConfirmed::Refused(why) if repeat => NotConfirmed::RepeatRefused(why),
-            why => why,
-        });
+    let answer =
+        relay
+            .publish_and_wait(&event)
+            .await
+            .map_err(|why| match NotConfirmed::from(why) {
+                NotConfirmed::Refused(why) if repeat => NotConfirmed::RepeatRefused(why),
+                why => why,
+            });
     if matches!(&answer, Err(NotConfirmed::Refused(why) | NotConfirmed::RepeatRefused(why)) if is_final(why))
     {
         settled(key);
@@ -246,7 +247,8 @@ mod tests {
     #[test]
     fn silence_is_never_called_a_failure() {
         let said = NotConfirmed::NoAnswer.message("Card failed");
-        assert!(!said.contains("failed") && said.contains("may still have been stored"));
+        assert_eq!(said, crate::relay::NO_ANSWER);
+        assert!(!said.contains("failed"));
         let said = NotConfirmed::Refused("blocked: x".into()).message("Card failed");
         assert_eq!(said, "Card failed: blocked: x");
     }

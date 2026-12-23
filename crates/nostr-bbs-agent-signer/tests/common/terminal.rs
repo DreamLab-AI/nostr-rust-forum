@@ -214,7 +214,16 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let serving = self.shown.contains("Signing for ");
-        if serving || !self.ended() {
+        let hangs = !serving && !self.ended();
+        if hangs {
+            // Not with `eprintln!`, which the test harness hides if the test passes.
+            let id = self.child.id();
+            let _ = writeln!(
+                std::io::stderr(),
+                "killed a program that had not ended after ten seconds: process {id}"
+            );
+        }
+        if serving || hangs {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
