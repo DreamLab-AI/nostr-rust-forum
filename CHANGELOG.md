@@ -19,9 +19,12 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - After 20 seconds without an answer the message says that the write may still have been stored, and to check the board
     before trying again. A refusal still says that nothing was done, and why.
   - Trying again replaces what was sent, under the same `d`, so the relay stores one: an approval request for the same
-    card, column and text, and in the BBS client a new card or a dispatch to an agent as well. The page keeps it in memory
-    until the relay settles it. An approval of a request that was replaced is refused, and a request that was already
-    decided on is not replaced: the member is told, and asks anew.
+    card, column and text, and in the BBS client a new card or a dispatch to an agent as well. The page keeps in memory
+    what it sent, with its `d` (a request's is random), until the relay settles it.
+  - An approval request is replaced only while no card can name it. Once the relay has stored it and the card is about to
+    be marked, asking again makes a new request, so a card never waits for one that was replaced. An approval of a request
+    that was replaced is refused, and a request that was already decided on is not replaced: the member is told, and asks
+    anew.
   - The buttons for these are off while the relay's answer is awaited.
   - A card is marked as pending on its newest version, so an edit made while the request was waiting is kept. If its text,
     or its pending move, was changed meanwhile, the card is left alone and the member is told.

@@ -212,4 +212,9 @@ is logged by its reason alone and stored.
 Both halves wait for the same thing: clients from before `card_text` send requests without it, and those clients must be
 gone before `enforce`. While the gate is `warn`, a move without an approval is stored and logged, and so is such a request.
 
+A request's `d` is random, and an approval does not rest on it. Until a request is decided on, its author can replace it
+under the same `d`, also by one for another text or column. A decision names its request by event id and is taken only on
+the request the case holds, and the gate compares the card, board, column and text of a move with the request of that id.
+So an approval of a replaced request moves nothing. The clients replace a request only while no card can name it.
+
 The refusal of a zone tag that names no zone has no switch: no client sends one.
