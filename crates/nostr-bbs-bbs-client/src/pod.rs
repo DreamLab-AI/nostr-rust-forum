@@ -147,22 +147,6 @@ async fn get_text(url: &str, accept: &str) -> Result<String, String> {
     Ok(text_val.as_string().unwrap_or_default())
 }
 
-/// Fetch + parse the owner's pod container. Wasm-only (uses the Fetch API).
-#[cfg(target_arch = "wasm32")]
-pub async fn fetch_container(
-    pod_api: &str,
-    pubkey_hex: &str,
-    path: &str,
-) -> Result<Vec<PodResource>, String> {
-    if pod_api.is_empty() {
-        return Err("no pod configured".into());
-    }
-    let url = container_url(pod_api, pubkey_hex, path);
-    Ok(parse_container(
-        &get_text(&url, "application/ld+json").await?,
-    ))
-}
-
 /// Fetch the WebID of `pubkey_hex`'s pod from the pod's DID document, which
 /// names the WebID of the layout recorded for that pod. Wasm-only.
 ///
