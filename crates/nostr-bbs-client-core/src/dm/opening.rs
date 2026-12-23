@@ -284,6 +284,9 @@ impl Book {
             Answer::Done(outcome) => {
                 self.marks.set(&self.account, id, None);
                 self.held.opened();
+                if job.event.kind == KIND_GIFT_WRAP && outcome.is_ok() {
+                    self.no_nip44 = false;
+                }
                 self.done.insert(id.to_string(), outcome);
                 return self.waiting.remove(id).map(|w| w.retry).unwrap_or_default();
             }
@@ -316,7 +319,11 @@ impl Book {
         let cost = |aside: bool| {
             self.waiting
                 .iter()
-                .filter(|(id, _)| self.aside.contains_key(*id) == aside)
+                .filter(|(id, _)| match self.aside.get(*id) {
+                    // Without NIP-44 the extension is not even asked.
+                    Some(job) => aside && !(self.no_nip44 && job.event.kind == KIND_GIFT_WRAP),
+                    None => !aside,
+                })
                 .map(|(_, w)| w.requests)
                 .sum()
         };
@@ -679,6 +686,10 @@ fn shown(s: Status) -> Option<Shown> {
                 label: format!("Opening, {} left", s.messages),
                 can_ask: false,
             }),
+            _ if s.messages == 0 && s.aside_requests == 0 => Some(Button {
+                label: format!("Try {} again", them(s.aside)),
+                can_ask: true,
+            }),
             _ if s.messages == 0 => Some(Button {
                 label: format!(
                     "Try {} again (may ask your extension {})",
@@ -756,6 +767,7 @@ mod tests {
         refuse_from: Rc<Cell<usize>>,
         during: During,
         lacks: Rc<Cell<Lacks>>,
+        refusal: Rc<Cell<&'static str>>,
     }
 
     /// A method the extension does not offer, or always refuses.
@@ -793,7 +805,7 @@ mod tests {
                 f();
             }
             if self.asked.get() >= self.refuse_from.get() {
-                return Err(SignerError::SigningFailed("refused".into()));
+                return Err(SignerError::DecryptionFailed(self.refusal.get().into()));
             }
             self.key.nip44_decrypt(p, t).await
         }
@@ -820,21 +832,25 @@ mod tests {
         told: Rc<Cell<usize>>,
         during: During,
         lacks: Rc<Cell<Lacks>>,
+        refusal: Rc<Cell<&'static str>>,
     }
 
     fn extension() -> Setup {
         let (asked, refuse_from) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(usize::MAX)));
         let during = During::default();
         let lacks = Rc::<Cell<Lacks>>::default();
+        let refusal = Rc::new(Cell::new("refused"));
         Setup {
             during: during.clone(),
             lacks: lacks.clone(),
+            refusal: refusal.clone(),
             signer: Rc::new(Extension {
                 key: PrfSigner::new(generate_keypair().unwrap()),
                 asked: asked.clone(),
                 refuse_from: refuse_from.clone(),
                 during,
                 lacks,
+                refusal,
             }),
             asked,
             refuse_from,
@@ -1177,6 +1193,62 @@ mod tests {
         }
     }
 
+    /// Three messages, and an extension that refuses all with `words`, as
+    /// `auth::nip07` passes on what an extension throws.
+    fn refuses_with(words: &'static str) {
+        let s = extension();
+        s.choose(true);
+        for t in ["a", "b", "c"] {
+            let _ = s.open(&s.mail(t));
+        }
+        s.refusal.set(words);
+        s.refuse_from.set(1);
+        block_on(open_held(false));
+        assert_eq!(s.asked.get(), 2, "the message and the test");
+        assert_eq!(s.auto(), (false, Some(Why::Refused), false));
+        assert_eq!((s.status(), s.aside()), ((3, 6, Stage::Stopped), 0));
+        let line = shown(BOOK.with(|b| b.borrow().status())).unwrap().text;
+        assert!(!line.contains("NIP-44"), "{line}");
+    }
+
+    #[test]
+    fn a_refusal_whose_words_name_nip44_is_a_refusal() {
+        refuses_with(
+            "nip44.decrypt() rejected: JsValue(Error: window.nostr.nip44.decrypt was denied)",
+        );
+    }
+
+    #[test]
+    fn a_refusal_whose_stack_names_nip44_is_a_refusal() {
+        refuses_with("nip44.decrypt() rejected: JsValue(Error: denied\nError: denied\n    at window.nostr.nip44.decrypt (chrome-extension://a/b.js:1:2))");
+    }
+
+    #[test]
+    fn a_refusal_in_our_own_words_is_a_refusal() {
+        refuses_with("nip44.decrypt() rejected: JsValue(\"window.nostr.nip44 not supported by this extension\")");
+        refuses_with("nip44.decrypt() rejected: JsValue(Error: nip44 not supported while locked)");
+        refuses_with(
+            "nip44.decrypt() call failed: window.nostr.nip44 not supported by this extension",
+        );
+    }
+
+    #[test]
+    fn what_an_extension_without_nip44_is_told_ends_when_a_wrap_opens() {
+        let s = extension();
+        let wrap = s.mail("a");
+        s.lacks.set(Lacks::Nip44);
+        let _ = s.open(&wrap);
+        block_on(open_held(true));
+        let status = || BOOK.with(|b| b.borrow().status());
+        assert!(status().no_nip44);
+        let again = shown(status()).unwrap().button.unwrap().label;
+        assert_eq!(again, "Try it again", "it costs no request");
+        s.lacks.set(Lacks::Nothing);
+        block_on(open_held(true));
+        assert_eq!(text(s.open(&wrap)), "a");
+        assert!(!status().no_nip44);
+    }
+
     #[test]
     fn an_extension_without_nip44_still_opens_what_it_can() {
         let s = extension();
@@ -1337,6 +1409,10 @@ mod tests {
         run(&s);
         assert_eq!(s.auto(), (true, None, true));
         assert_eq!(s.status(), (0, 0, Stage::Offered));
+        // The second silence is remembered: it costs no more minutes.
+        s.reload();
+        let _ = s.open(&silent);
+        assert_eq!((s.status().0, s.aside()), (0, 1));
         // One that was unanswered once is tried after the others.
         let late = s.mail("b");
         with_book(|b| b.marks.set(s.signer.public_key(), &late.id, Some(false)));

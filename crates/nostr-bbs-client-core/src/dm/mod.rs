@@ -2155,10 +2155,11 @@ fn signer_lacks_nip44(e: &nostr_bbs_core::gift_wrap::SignerGiftWrapError) -> boo
     matches!(e, nostr_bbs_core::gift_wrap::SignerGiftWrapError::Signer(se) if lacks_nip44(se))
 }
 
-/// Whether the extension offers no NIP-44 (our own wording, `auth::nip07`).
+/// Whether the extension offers no NIP-44: our own finding, compared whole
+/// (see [`NO_NIP44`](crate::auth::nip07::NO_NIP44)).
 fn lacks_nip44(e: &nostr_bbs_core::signer::SignerError) -> bool {
-    let msg = e.to_string();
-    msg.contains("nip44 not supported") || msg.contains("window.nostr.nip44")
+    use nostr_bbs_core::signer::SignerError as E;
+    matches!(e, E::EncryptionFailed(m) | E::DecryptionFailed(m) if m == crate::auth::nip07::NO_NIP44)
 }
 
 /// What to tell the user (and the console) when a DM could not be wrapped.
