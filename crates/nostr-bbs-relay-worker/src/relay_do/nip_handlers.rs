@@ -1945,11 +1945,7 @@ impl NostrRelayDO {
                     );
                     return;
                 }
-                console_warn!(
-                    "kanban approval gate (warn): would refuse {}: {}",
-                    &event.id,
-                    reason.token()
-                );
+                console_warn!("{}", kanban_gate::would_refuse_line(reason));
             }
         }
         let mut approved_entry: Option<nostr_bbs_core::ApprovedEntry> = None;
@@ -1967,11 +1963,7 @@ impl NostrRelayDO {
                         );
                         return;
                     }
-                    console_warn!(
-                        "kanban approval gate (warn): would refuse {}: {}",
-                        &event.id,
-                        reason.token()
-                    );
+                    console_warn!("{}", kanban_gate::would_refuse_line(reason));
                 }
             }
         }
@@ -2074,11 +2066,7 @@ impl NostrRelayDO {
                     );
                     return;
                 }
-                console_warn!(
-                    "kanban approval gate (warn): would refuse {}: {}",
-                    &event.id,
-                    reason.token()
-                );
+                console_warn!("{}", kanban_gate::would_refuse_line(reason));
             }
         }
 
