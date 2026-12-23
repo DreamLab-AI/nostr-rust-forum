@@ -11043,6 +11043,245 @@
       },
       "refusal": "card_result_malformed",
       "result": null
+    },
+    {
+      "name": "with-a-panel-tag",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ],
+          [
+            "panel",
+            "p1"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": "card_result_other_case",
+      "result": null
+    },
+    {
+      "name": "with-a-panel-tag-without-a-value",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ],
+          [
+            "panel"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": "card_result_other_case",
+      "result": null
+    },
+    {
+      "name": "with-an-appeal-reference",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ],
+          [
+            "e",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "",
+            "appeal"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": "card_result_other_case",
+      "result": null
+    },
+    {
+      "name": "with-a-superseding-reference",
+      "event": {
+        "id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "created_at": 1790078410,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:r"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "target_col",
+            "review"
+          ],
+          [
+            "card_text",
+            "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+          ],
+          [
+            "result",
+            "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "run",
+            "https://runs.example/r/1"
+          ],
+          [
+            "card_version",
+            "1010101010101010101010101010101010101010101010101010101010101010"
+          ],
+          [
+            "e",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "",
+            "supersedes"
+          ]
+        ],
+        "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "refusal": "card_result_other_case",
+      "result": null
     }
   ],
   "card_flows": [
@@ -21002,6 +21241,170 @@
       "decisions": {
         "2020202020202020202020202020202020202020202020202020202020202020": "approved"
       }
+    },
+    {
+      "name": "request-with-another-zone-is-not-taken",
+      "board": {
+        "id": "3030303030303030303030303030303030303030303030303030303030303030",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078400,
+        "kind": 30301,
+        "tags": [
+          [
+            "d",
+            "board-1"
+          ],
+          [
+            "title",
+            "Work"
+          ],
+          [
+            "col",
+            "todo",
+            "To do",
+            "0"
+          ],
+          [
+            "col",
+            "triage",
+            "Agent triage",
+            "1"
+          ],
+          [
+            "col",
+            "review",
+            "Review",
+            "2"
+          ],
+          [
+            "col",
+            "done",
+            "Done",
+            "3"
+          ],
+          [
+            "approval_col",
+            "review"
+          ],
+          [
+            "p",
+            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          ],
+          [
+            "zone",
+            "family"
+          ],
+          [
+            "agent_col",
+            "triage",
+            "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+            "https://pod.example/prompts/triage.md#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ]
+        ],
+        "content": "",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "writers": [
+        "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+        "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+      ],
+      "versions": [
+        {
+          "id": "1010101010101010101010101010101010101010101010101010101010101010",
+          "pubkey": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+          "created_at": 1790078400,
+          "kind": 30302,
+          "tags": [
+            [
+              "d",
+              "card-1"
+            ],
+            [
+              "a",
+              "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+            ],
+            [
+              "title",
+              "Sort the inbox"
+            ],
+            [
+              "s",
+              "triage"
+            ],
+            [
+              "rank",
+              "10"
+            ],
+            [
+              "zone",
+              "family"
+            ]
+          ],
+          "content": "Text.",
+          "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+        }
+      ],
+      "requests": [
+        {
+          "id": "2020202020202020202020202020202020202020202020202020202020202020",
+          "pubkey": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+          "created_at": 1790078410,
+          "kind": 31402,
+          "tags": [
+            [
+              "d",
+              "kanban-approval:r"
+            ],
+            [
+              "k",
+              "30302"
+            ],
+            [
+              "a",
+              "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+            ],
+            [
+              "board",
+              "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+            ],
+            [
+              "card_d",
+              "card-1"
+            ],
+            [
+              "target_col",
+              "review"
+            ],
+            [
+              "card_text",
+              "d716be8e81cd0e467bbe2803a48d1b6a97818cd752bb70396304a57127982e3b"
+            ],
+            [
+              "result",
+              "https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ],
+            [
+              "run",
+              "https://runs.example/r/1"
+            ],
+            [
+              "card_version",
+              "1010101010101010101010101010101010101010101010101010101010101010"
+            ],
+            [
+              "zone",
+              "friends"
+            ]
+          ],
+          "content": "{\"fields\":{\"result\":\"https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"run\":\"https://runs.example/r/1\",\"card_version\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"target_col\":\"review\",\"card_d\":\"card-1\",\"board\":\"30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1\",\"card_title\":\"Sort the inbox\"},\"reasoning\":\"Move card \\\"Sort the inbox\\\" to column \\\"review\\\"\\nResult: https://pod.example/results/1.json#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nRun: https://runs.example/r/1\",\"risk_tier\":\"medium\"}",
+          "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+        }
+      ],
+      "standing": [],
+      "before_pending_move": "card_check_request",
+      "admins": [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      ]
     }
   ]
 }

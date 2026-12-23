@@ -103,7 +103,11 @@ board without parsing content.
 card carrying `zk`, and for a zone-bound card unless the caller states that
 nobody can read the intent who cannot read the card
 (`IntentReaders::WithinCardReaders`). Whoever reads an intent signs in to the
-relay (NIP-42), as the agent named in `p` or as a reader of the zone.
+relay (NIP-42), as the agent named in `p` or as a reader of the zone. A "Send to
+agent" intent carries the card's title and description, so an agent with no
+access to the zone can work from it, but cannot see later versions. An
+agent-column intent carries only instructions, so its agent needs a cohort that
+may read the zone.
 
 ## Results (kind 31402)
 
@@ -144,11 +148,14 @@ A request has one each of `d`, `k`, `a`, `board`, `card_d`, `target_col` and
 `card_text`, and at most one `zone` and one `e`. One of these nine twice or
 without a value is refused, as is a repeated result tag; `read_card_result`
 ignores other tags. `a` is exactly `30302:<pubkey>:<card_d>`, with a key of 64
-lower-case hex: the card version the agent worked from. The builder writes no
-`panel` tag, and an approver's client refuses a request that has one.
+lower-case hex: the card version the agent worked from. A request that also
+claims another case or panel is refused (`card_result_other_case`): one with any
+`panel` tag, or an `e` whose fourth element is `appeal` or `supersedes`. The
+approver's check refuses the same, and the builder writes neither.
 
 A board takes a result request only when its signer is the agent of an agent
-column and its target is the approval column directly after that column. A
+column, its target is the approval column directly after that column, and its
+`zone` tag, if it has one, is the board's zone. A
 person's client must check both, the signer and the target column, before it
 writes anything on a result.
 

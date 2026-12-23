@@ -2,9 +2,9 @@
 
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::kanban::{
-    agent_column, check_before_move, check_before_pending_move, parse_agent_intent,
-    read_card_result, requests_answering_card, validate_agent_columns, CardInput, KanbanBoard,
-    KanbanCard, PendingMoveState, PinnedRef, RunRef,
+    agent_column, card_to_approve, check_before_move, check_before_pending_move,
+    parse_agent_intent, read_card_result, requests_answering_card, validate_agent_columns,
+    CardInput, KanbanBoard, KanbanCard, PendingMoveState, PinnedRef, RunRef,
 };
 use serde_json::Value;
 
@@ -209,6 +209,15 @@ fn card_flow_vectors() {
             decision,
             admins(&v),
         );
+        // What a reader offers for approval, an approver's client may sign for.
+        let held = KanbanBoard::from_event(&board).expect("board");
+        for answer in &listed {
+            if ["open", "named", "not_chosen"].contains(&answer.standing.token()) {
+                let request = requests.iter().find(|r| r.id == answer.request_id);
+                let asked = card_to_approve(&held, versions.clone(), request.expect("listed"));
+                assert!(asked.is_ok(), "{n}: {asked:?}");
+            }
+        }
         if let Some(want) = v["listed"].as_array() {
             let ids: Vec<&str> = listed.iter().map(|a| a.request_id.as_str()).collect();
             assert_eq!(&ids, want, "{n}");

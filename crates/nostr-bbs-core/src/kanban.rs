@@ -2451,6 +2451,9 @@ pub enum CardResultRefusal {
     Malformed,
     /// `a` is not `30302:<pubkey>:<card_d>`.
     Coordinate,
+    /// The request also claims another case or panel, as [`card_to_approve`]
+    /// judges it: a `panel` tag, or an `e` marked `appeal` or `supersedes`.
+    OtherCase,
     /// `result` is not a [`PinnedRef`] of at most
     /// [`MAX_RESULT_REFERENCE_BYTES`].
     Reference,
@@ -2484,6 +2487,7 @@ impl CardResultRefusal {
             Self::Duplicate => "card_result_duplicate",
             Self::Malformed => "card_result_malformed",
             Self::Coordinate => "card_result_coordinate",
+            Self::OtherCase => "card_result_other_case",
             Self::Reference => "card_result_reference",
             Self::Run => "card_result_run",
             Self::CardVersion => "card_result_card_version",
@@ -2515,17 +2519,7 @@ pub fn read_card_result(request: &NostrEvent) -> Result<Option<CardResult>, Card
     if !is_kanban_approval_request(request) || !is_kanban_approval_d(case) {
         return Err(R::NotARequest);
     }
-    for name in [
-        "k",
-        "a",
-        "board",
-        "card_d",
-        "target_col",
-        CARD_TEXT_TAG,
-        "d",
-        crate::calendar::ZONE_TAG,
-        "e",
-    ] {
+    for name in APPROVAL_TAGS {
         let mut tags = tags_named(request, name);
         let Some(tag) = tags.next() else { continue };
         if tags.next().is_some() {
@@ -2586,6 +2580,9 @@ pub fn read_card_result(request: &NostrEvent) -> Result<Option<CardResult>, Card
         .is_some_and(|(pubkey, d)| crate::coordinate::is_lower_hex64(pubkey) && d == card_d);
     if !names_the_card {
         return Err(R::Coordinate);
+    }
+    if claims_other_case(request, Some(card_d)) {
+        return Err(R::OtherCase);
     }
     if result.len() > MAX_RESULT_REFERENCE_BYTES {
         return Err(R::Reference);
@@ -2840,7 +2837,11 @@ fn answer<'a>(
     let result = read_card_result(request).ok()??;
     let card_d = tag_value(request, "card_d")?;
     let target = tag_value(request, "target_col")?;
-    if tag_value(request, "board") != Some(&board.coord()) {
+    // As `card_to_approve` judges it: the board it names and, with a zone tag,
+    // the board's zone.
+    if tag_value(request, "board") != Some(&board.coord())
+        || read_zone_tag(request).is_some_and(|zone| Some(zone) != board.zone.as_deref())
+    {
         return None;
     }
     let column = tags_named(board_event, AGENT_COL_TAG)
@@ -5420,6 +5421,125 @@ mod tests {
                 card_to_approve(&board, vec![changed], &request).map(|_| ()),
                 Err(CardCheckRefusal::TextDiffers)
             );
+        });
+    }
+
+    /// `request` with the tags `change` leaves it.
+    fn retagged(request: &NostrEvent, change: impl FnOnce(&mut Vec<Vec<String>>)) -> NostrEvent {
+        let mut other = request.clone();
+        change(&mut other.tags);
+        other
+    }
+
+    fn tag(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// What the reader refuses as another case, or as unclear, an approver's
+    /// client refuses too.
+    #[test]
+    fn a_request_claiming_another_case_is_refused_by_reader_and_approver() {
+        block_on(async {
+            let (_, board) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let good = answer_to(&event, "").await;
+            let ee = "ee".repeat(32);
+            let approve = |r: &NostrEvent| card_to_approve(&board, vec![card.clone()], r);
+            let other_case: [&[&str]; 5] = [
+                &["panel", "p1"],
+                &["panel", ""],
+                &["panel"],
+                &["e", &ee, "", "appeal"],
+                &["e", &ee, "", "supersedes"],
+            ];
+            for extra in other_case {
+                let request = retagged(&good, |t| t.push(tag(extra)));
+                assert_eq!(
+                    read_card_result(&request),
+                    Err(CardResultRefusal::OtherCase),
+                    "{extra:?}"
+                );
+                assert_eq!(
+                    approve(&request).map(|_| ()),
+                    Err(CardCheckRefusal::OtherCase),
+                    "{extra:?}"
+                );
+            }
+            for (name, value) in [("zone", "family"), ("e", ee.as_str())] {
+                for extra in [
+                    vec![tag(&[name])],
+                    vec![tag(&[name, ""])],
+                    vec![tag(&[name, value]), tag(&[name, value])],
+                ] {
+                    let request = retagged(&good, |t| {
+                        t.retain(|t| t[0] != name);
+                        t.extend(extra.clone());
+                    });
+                    assert!(read_card_result(&request).is_err(), "{extra:?}");
+                    assert_eq!(
+                        approve(&request).map(|_| ()),
+                        Err(CardCheckRefusal::UnclearTag(name)),
+                        "{extra:?}"
+                    );
+                }
+            }
+            // An unmarked or otherwise marked `e` is no other case.
+            for extra in [&["e", ee.as_str()][..], &["e", &ee, "", "reply"]] {
+                let request = retagged(&good, |t| t.push(tag(extra)));
+                assert!(read_card_result(&request).unwrap().is_some());
+                assert!(approve(&request).is_ok());
+            }
+        });
+    }
+
+    /// Whatever the reader lists as approvable passes the approver's check: each
+    /// tag of a request dropped, doubled, blanked and changed, and tags added.
+    #[test]
+    fn what_the_reader_calls_open_an_approver_may_sign_for() {
+        block_on(async {
+            let (board_event, board) = agent_board();
+            let (_, event, card) = triage_card(Some("family"));
+            let good = answer_to(&event, "").await;
+            let mut requests = vec![good.clone()];
+            for at in 0..good.tags.len() {
+                requests.push(retagged(&good, |t| {
+                    t.remove(at);
+                }));
+                requests.push(retagged(&good, |t| t.push(t[at].clone())));
+                requests.push(retagged(&good, |t| t[at].truncate(1)));
+                requests.push(retagged(&good, |t| t[at][1] = String::new()));
+                requests.push(retagged(&good, |t| t[at][1].push('x')));
+                requests.push(retagged(&good, |t| t[at].push("x".into())));
+            }
+            let ee = "ee".repeat(32);
+            for extra in [
+                &["panel", "p"][..],
+                &["e", &ee],
+                &["e", &ee, "", "appeal"],
+                &["e", &ee, "", "supersedes"],
+                &["zone", "friends"],
+                &["x", "y"],
+            ] {
+                requests.push(retagged(&good, |t| t.push(tag(extra))));
+            }
+            requests.push(retagged(&good, |t| {
+                t.retain(|t| t[0] != "zone");
+                t.push(tag(&["zone", "friends"]));
+            }));
+            let mut open = 0;
+            for request in &requests {
+                let listed = standings(
+                    &board_event,
+                    std::slice::from_ref(&card),
+                    std::slice::from_ref(request),
+                );
+                if listed.iter().any(|(_, s)| *s == ResultStanding::Open) {
+                    open += 1;
+                    let asked = card_to_approve(&board, vec![card.clone()], request);
+                    assert!(asked.is_ok(), "{:?}: {asked:?}", request.tags);
+                }
+            }
+            assert!(open > 1, "{open}");
         });
     }
 

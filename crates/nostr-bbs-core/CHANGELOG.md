@@ -41,6 +41,8 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
   dispatch is kept under its own address. `KanbanError` gains `NotALiveCard`, `EncryptedCard`,
   `IntentReadableBeyondCard` and `ResultReferenceTooLong`.
 - `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
+- A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
+  (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
 
 ## [1.0.0-beta.26] — 2026-12-22
 
