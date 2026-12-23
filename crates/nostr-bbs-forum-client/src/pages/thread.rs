@@ -1677,9 +1677,10 @@ pub fn ThreadPage() -> impl IntoView {
             view! {
                 <div
                     id=post_anchor_id(&id)
-                    class="h-12 flex items-center px-4 rounded-lg border border-gray-700/50 bg-gray-800/30 text-sm text-gray-500 truncate scroll-mt-20"
+                    class="min-h-12 py-2 px-4 flex flex-col justify-center rounded-lg border border-gray-700/50 bg-gray-800/30 text-sm text-gray-500 scroll-mt-20"
                 >
-                    {note}
+                    <span class="truncate">{note}</span>
+                    {crate::components::key_offer::key_offer_for(note)}
                 </div>
             }
             .into_any()
@@ -2097,10 +2098,12 @@ fn PostBody(
     // Hide embedded media URLs from the visible text — the embed below (with its
     // own hover "open full" icon) is the representation.
     let text = crate::components::mention_text::strip_media_urls(&content, &media_urls);
+    let offer = crate::components::key_offer::key_offer_for(&content);
     let tags = tags.unwrap_or_default();
     view! {
         <>
             {(!text.is_empty()).then(|| view! { <MentionText content=text tags=tags /> })}
+            {offer}
             {media_urls
                 .into_iter()
                 .enumerate()

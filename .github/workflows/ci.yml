@@ -247,7 +247,14 @@ jobs:
           version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p}' Cargo.lock)
           cargo install wasm-bindgen-cli --version "$version" --locked
 
+      - name: Build the tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo test --locked --no-run -p nostr-bbs-client-core --target wasm32-unknown-unknown --test zone_key_storage --test zone_key_storage_held
+
+      # They take seconds; one that waits for ever must not hold the job.
       - name: Test in Chrome
+        timeout-minutes: 5
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
           CARGO_PROFILE_DEV_DEBUG: "0"

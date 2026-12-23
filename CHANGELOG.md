@@ -7,6 +7,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **With a signing extension, the zone-key sync asks for nothing by itself**, `nostr-bbs-client-core` (both clients). No relay
+  or schema change; members whose key the page holds see no change.
+  - A message is opened once for the message list, the key sync and the check at sign-out (`dm::opening`). Before, the sync
+    asked twice for every new message, and once more on every reload while the extension was locked.
+  - A new browser therefore shows encrypted posts closed until the member presses "Check my keys" once. Each closed post says
+    why and has the button. "Open new messages automatically on this device" covers key grants too.
+  - A live poker table opens messages under the same button and switch, which it now shows. Before, it opened every recent
+    message by itself.
+  - A message that could not be opened is set aside for the key sync too. Before, the sync asked about each one on every load.
+  - Grants of keys removed at sign-out are fetched by id at the next sign-in, and stay noted until each is dealt with.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox
@@ -29,7 +39,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
     to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
     for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
-  - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
   - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
   - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A forum agent can post without its key being given to the agents that draft**, new crate

@@ -37,24 +37,31 @@
 //! another page asking for the same message costs no second prompt. Signing
 //! out loads a new page, and a different account clears it.
 //!
+//! The zone-key sync looks at the same messages, since a key grant looks like
+//! any other until it is open. It asks through here too ([`open_for_keys`]),
+//! so one opening serves both. What the extension returned for each layer is
+//! kept, and each reader unwraps the message with that, through
+//! the same checks as with a key in the page.
+//!
 //! A held wrap may turn out to be a zone key or table traffic: that cannot be
 //! seen from outside, so the count is of messages to open, not of mail.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
 
+use async_trait::async_trait;
 use leptos::prelude::*;
 use nostr_bbs_core::gift_wrap::{
     unwrap_gift_with_signer, SignerGiftWrapError, UnwrappedGift, KIND_GIFT_WRAP,
 };
 use nostr_bbs_core::keys::generate_keypair;
-use nostr_bbs_core::signer::{PrfSigner, Signer};
-use nostr_bbs_core::NostrEvent;
+use nostr_bbs_core::signer::{PrfSigner, Signer, SignerError};
+use nostr_bbs_core::{NostrEvent, UnsignedEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::zone_crypto::key_check::{KeyCheck, Stage};
+use crate::zone_crypto::key_check::{self, KeyCheck, Stage};
 
 /// The kind of the seal inside a gift wrap (NIP-59).
 const KIND_SEAL: u64 = 13;
@@ -80,17 +87,115 @@ pub enum NotOpened {
 type Outcome = Result<Opened, NotOpened>;
 type Retry = Rc<dyn Fn()>;
 
+/// A signer that keeps what the extension returned for each layer it opened,
+/// and answers with that when asked again. Once sealed it asks nothing more:
+/// a layer it does not have is an error.
+struct Layers {
+    inner: Rc<dyn Signer>,
+    /// By the layer's sender and ciphertext.
+    text: RefCell<HashMap<(String, String), String>>,
+    sealed: Cell<bool>,
+}
+
+impl Layers {
+    fn new(inner: Rc<dyn Signer>) -> Rc<Self> {
+        Rc::new(Self {
+            inner,
+            text: RefCell::default(),
+            sealed: Cell::new(false),
+        })
+    }
+}
+
+#[async_trait(?Send)]
+impl Signer for Layers {
+    fn public_key(&self) -> &str {
+        self.inner.public_key()
+    }
+    async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<NostrEvent, SignerError> {
+        self.inner.sign_event(unsigned).await
+    }
+    async fn nip44_encrypt(&self, to: &str, text: &str) -> Result<String, SignerError> {
+        self.inner.nip44_encrypt(to, text).await
+    }
+    async fn nip44_decrypt(&self, from: &str, sealed: &str) -> Result<String, SignerError> {
+        let layer = (from.to_string(), sealed.to_string());
+        let known = self.text.borrow().get(&layer).cloned();
+        if let Some(text) = known {
+            return Ok(text);
+        }
+        if self.sealed.get() {
+            return Err(SignerError::KeyUnavailable(
+                "this layer was not opened".to_string(),
+            ));
+        }
+        let text = self.inner.nip44_decrypt(from, sealed).await?;
+        self.text.borrow_mut().insert(layer, text.clone());
+        Ok(text)
+    }
+    async fn nip04_encrypt(&self, to: &str, text: &str) -> Result<String, SignerError> {
+        self.inner.nip04_encrypt(to, text).await
+    }
+    async fn nip04_decrypt(&self, from: &str, text: &str) -> Result<String, SignerError> {
+        self.inner.nip04_decrypt(from, text).await
+    }
+}
+
+/// `signer`, keeping each layer it opens so that none is asked about twice.
+pub fn remembering(signer: Rc<dyn Signer>) -> Rc<dyn Signer> {
+    Layers::new(signer)
+}
+
 struct Job {
     event: NostrEvent,
     /// The other party, for a legacy message.
     peer: String,
-    signer: Rc<dyn Signer>,
+    signer: Rc<Layers>,
 }
 
 struct Waiting {
     /// Requests the extension gets for it.
     requests: usize,
-    retry: Vec<Retry>,
+    /// The message list's readers; none for a message only the key sync
+    /// wants.
+    mail: Vec<Retry>,
+    /// The key sync, the latest time it asked.
+    keys: Option<Retry>,
+    /// Someone sees it for the first time. A message the key sync dealt with
+    /// before and only looks at again is not opened by the switch.
+    fresh: bool,
+}
+
+/// Who wants a held message.
+enum Reader {
+    Mail(Retry),
+    Keys { again: bool, retry: Retry },
+}
+
+/// What a run opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Run {
+    /// The member asked for their messages.
+    Mail,
+    /// The member asked for their keys.
+    Keys,
+    /// New messages, by the member's standing choice.
+    Auto,
+}
+
+impl Run {
+    fn wants(self, w: &Waiting) -> bool {
+        match self {
+            Run::Mail => !w.mail.is_empty(),
+            Run::Keys => w.keys.is_some(),
+            Run::Auto => w.fresh,
+        }
+    }
+}
+
+struct Done {
+    outcome: Outcome,
+    layers: Rc<Layers>,
 }
 
 /// What asking for one message gave.
@@ -170,7 +275,7 @@ struct Book {
     /// Those set aside: damaged, or not for this extension.
     aside: BTreeMap<String, Job>,
     marks: Marks,
-    done: HashMap<String, Outcome>,
+    done: HashMap<String, Done>,
     /// Our own copies of messages sent from this page.
     sent: HashSet<String>,
     /// The extension has no NIP-44, so it can open no wrap.
@@ -203,8 +308,9 @@ impl Book {
     }
 
     /// Hold a message. Returns whether to open it without asking the member.
-    fn hold(&mut self, job: Job, retry: Retry) -> bool {
+    fn hold(&mut self, job: Job, reader: Reader) -> bool {
         self.extension = true;
+        self.refresh_auto();
         let id = job.event.id.clone();
         // A wrap, then the seal in it; a legacy message has one layer.
         let requests = if job.event.kind == KIND_GIFT_WRAP {
@@ -212,44 +318,43 @@ impl Book {
         } else {
             1
         };
-        if let Some(known) = self.waiting.get_mut(&id) {
-            known.retry.push(retry);
-            return self.auto;
-        }
-        match self.marks.get(&id).map(|m| m.aside) {
-            Some(true) => {
-                self.aside.insert(id.clone(), job);
-            }
-            Some(false) => self.held.hold_last(&id, job),
-            None => self.held.hold(&id, job),
-        }
-        self.waiting.insert(
-            id,
-            Waiting {
-                requests,
-                retry: vec![retry],
-            },
-        );
-        self.auto
-    }
-
-    /// Begin a run. When nothing else is left, the member's button is for the
-    /// messages set aside.
-    fn start(&mut self, by_member: bool) -> bool {
-        if !by_member && !self.auto {
-            return false;
-        }
-        if by_member && self.held.status().left == 0 {
-            for (id, job) in std::mem::take(&mut self.aside) {
-                self.held.hold(&id, job);
+        if !self.waiting.contains_key(&id) {
+            match self.marks.get(&id).map(|m| m.aside) {
+                Some(true) => {
+                    self.aside.insert(id.clone(), job);
+                }
+                Some(false) => self.held.hold_last(&id, job),
+                None => self.held.hold(&id, job),
             }
         }
-        self.held.start()
+        let open = !self.aside.contains_key(&id);
+        let waiting = self.waiting.entry(id).or_insert_with(|| Waiting {
+            requests,
+            mail: Vec::new(),
+            keys: None,
+            fresh: false,
+        });
+        match reader {
+            Reader::Mail(retry) => {
+                waiting.mail.push(retry);
+                waiting.fresh = true;
+            }
+            Reader::Keys { again, retry } => {
+                waiting.keys = Some(retry);
+                waiting.fresh |= !again;
+            }
+        }
+        self.auto && waiting.fresh && open
     }
 
     fn set_aside(&mut self, id: &str, job: Job) {
         self.held.opened();
         self.aside.insert(id.to_string(), job);
+    }
+
+    /// Read the member's choice again: another tab may have changed it.
+    fn refresh_auto(&mut self) {
+        self.auto = choice::load(&self.account);
     }
 
     /// The member's choice; a new one forgets why the last was turned off.
@@ -269,12 +374,29 @@ impl Book {
 
     /// The next message, unless the member turned the choice off during a run
     /// it started.
-    fn take_next(&mut self, by_member: bool) -> Option<(String, Job)> {
-        if !by_member && !self.auto {
+    fn take_next(&mut self, run: Run) -> Option<(String, Job)> {
+        self.refresh_auto();
+        if run == Run::Auto && !self.auto {
             self.held.pause();
             return None;
         }
-        self.held.take_next()
+        let waiting = &self.waiting;
+        self.held
+            .take_next(|id| waiting.get(id).is_some_and(|w| run.wants(w)))
+    }
+
+    /// Start a run if there is something for it to open. When nothing else is
+    /// left, the button for messages is for those set aside.
+    fn start(&mut self, run: Run) -> bool {
+        self.refresh_auto();
+        if run == Run::Mail && self.wanted(run, false).next().is_none() {
+            for (id, job) in std::mem::take(&mut self.aside) {
+                self.held.hold(&id, job);
+            }
+        }
+        (run != Run::Auto || self.auto)
+            && self.wanted(run, false).next().is_some()
+            && self.held.start()
     }
 
     /// Record what asking for `id` gave; returns who to tell. A refusal or no
@@ -287,8 +409,14 @@ impl Book {
                 if job.event.kind == KIND_GIFT_WRAP && outcome.is_ok() {
                     self.no_nip44 = false;
                 }
-                self.done.insert(id.to_string(), outcome);
-                return self.waiting.remove(id).map(|w| w.retry).unwrap_or_default();
+                let layers = job.signer;
+                layers.sealed.set(true);
+                self.done.insert(id.to_string(), Done { outcome, layers });
+                return self
+                    .waiting
+                    .remove(id)
+                    .map(|w| w.mail.into_iter().chain(w.keys).collect())
+                    .unwrap_or_default();
             }
             Answer::Damaged => {
                 self.marks.set(&self.account, id, Some(true));
@@ -315,23 +443,38 @@ impl Book {
         Vec::new()
     }
 
+    /// The messages `run` would open; `aside`: of those set aside.
+    fn wanted(&self, run: Run, aside: bool) -> impl Iterator<Item = &Waiting> {
+        self.waiting
+            .iter()
+            .filter(move |(id, w)| run.wants(w) && self.aside.contains_key(*id) == aside)
+            .map(|(_, w)| w)
+    }
+
     fn status(&self) -> Status {
-        let cost = |aside: bool| {
-            self.waiting
+        let cost = |aside| {
+            self.wanted(Run::Mail, aside)
+                .map(|w| w.requests)
+                .sum::<usize>()
+        };
+        // Without NIP-44 the extension is not even asked for a gift wrap.
+        let unasked: usize = match self.no_nip44 {
+            false => 0,
+            true => self
+                .aside
                 .iter()
-                .filter(|(id, _)| match self.aside.get(*id) {
-                    // Without NIP-44 the extension is not even asked.
-                    Some(job) => aside && !(self.no_nip44 && job.event.kind == KIND_GIFT_WRAP),
-                    None => !aside,
-                })
-                .map(|(_, w)| w.requests)
-                .sum()
+                .filter(|(_, job)| job.event.kind == KIND_GIFT_WRAP)
+                .filter_map(|(id, _)| self.waiting.get(id))
+                .filter(|w| Run::Mail.wants(w))
+                .map(|w| w.requests)
+                .sum(),
         };
         Status {
-            messages: self.waiting.len() - self.aside.len(),
+            messages: self.wanted(Run::Mail, false).count(),
             requests: cost(false),
-            aside: self.aside.len(),
-            aside_requests: cost(true),
+            aside: self.wanted(Run::Mail, true).count(),
+            aside_requests: cost(true) - unasked,
+            for_keys: self.wanted(Run::Keys, false).count(),
             stage: self.held.status().stage,
             no_nip44: self.no_nip44,
             extension: self.extension,
@@ -348,6 +491,8 @@ struct Status {
     requests: usize,
     aside: usize,
     aside_requests: usize,
+    /// Messages the key sync waits for, without those set aside.
+    for_keys: usize,
     stage: Stage,
     no_nip44: bool,
     extension: bool,
@@ -497,15 +642,15 @@ pub async fn open(
     with_book(|b| {
         b.for_account(signer.public_key());
         if let Some(done) = b.done.get(&event.id) {
-            return done.clone();
+            return done.outcome.clone();
         }
         let now = b.hold(
             Job {
                 event: event.clone(),
                 peer: peer.to_string(),
-                signer: signer.clone(),
+                signer: Layers::new(signer.clone()),
             },
-            Rc::new(retry),
+            Reader::Mail(Rc::new(retry)),
         );
         if now {
             run_soon();
@@ -514,10 +659,100 @@ pub async fn open(
     })
 }
 
+/// The key sync's way to a gift wrap addressed to an extension's account: a
+/// signer that opens `event` from what the extension returned before, without
+/// asking it, or `None` while the wrap waits to be opened. `retry` then runs
+/// once it has been; a later call replaces it. `again` marks a wrap that was
+/// dealt with before: the switch leaves it alone, the member can ask for it.
+pub fn open_for_keys(
+    event: &NostrEvent,
+    signer: &Rc<dyn Signer>,
+    again: bool,
+    retry: impl Fn() + 'static,
+) -> Option<Rc<dyn Signer>> {
+    let retry = Rc::new(retry);
+    layers_or_hold(event, signer, Reader::Keys { again, retry })
+}
+
+fn layers_or_hold(
+    event: &NostrEvent,
+    signer: &Rc<dyn Signer>,
+    reader: Reader,
+) -> Option<Rc<dyn Signer>> {
+    with_book(|b| {
+        b.for_account(signer.public_key());
+        if let Some(done) = b.done.get(&event.id) {
+            return Some(done.layers.clone() as Rc<dyn Signer>);
+        }
+        let now = b.hold(
+            Job {
+                event: event.clone(),
+                peer: String::new(),
+                signer: Layers::new(signer.clone()),
+            },
+            reader,
+        );
+        if now {
+            run_soon();
+        }
+        None
+    })
+}
+
+/// As [`open`], for a reader that unwraps the message itself: a signer that
+/// opens `event` without asking, or `None` while it waits. A page that uses
+/// this shows the line for the message pages, or nothing would open.
+pub fn open_for_reader(
+    event: &NostrEvent,
+    signer: &Rc<dyn Signer>,
+    retry: impl Fn() + 'static,
+) -> Option<Rc<dyn Signer>> {
+    if signer.raw_key_bytes().is_some() {
+        return Some(signer.clone());
+    }
+    layers_or_hold(event, signer, Reader::Mail(Rc::new(retry)))
+}
+
+/// A signer that opens the wrap `id` without asking, if `account` had it
+/// opened on this page.
+pub fn opened_before(account: &str, id: &str) -> Option<Rc<dyn Signer>> {
+    BOOK.with(|b| {
+        let b = b.borrow();
+        let done = b.done.get(id).filter(|_| b.account == account)?;
+        Some(done.layers.clone() as Rc<dyn Signer>)
+    })
+}
+
+/// Whether the wrap `id` was set aside on this device, because `account`'s
+/// extension could not open it.
+pub fn set_aside_before(account: &str, id: &str) -> bool {
+    Marks::load(account).get(id).is_some_and(|m| m.aside)
+}
+
+/// The messages the key sync waits for, and where the run is. Reactive.
+pub fn key_check_status() -> key_check::Status {
+    let s = STATUS.with(Clone::clone).get();
+    key_check::Status {
+        left: s.for_keys,
+        stage: s.stage,
+    }
+}
+
+/// Whether the key sync waits for a message that was not set aside. Not
+/// reactive.
+pub fn keys_wait() -> bool {
+    BOOK.with(|b| b.borrow().wanted(Run::Keys, false).next().is_some())
+}
+
+/// The member asked for their keys: open the messages the key sync waits for.
+pub fn check_keys() {
+    wasm_bindgen_futures::spawn_local(open_held(Run::Keys));
+}
+
 /// Start a run the member did not press the button for.
 fn run_soon() {
     #[cfg(target_arch = "wasm32")]
-    wasm_bindgen_futures::spawn_local(open_held(false));
+    wasm_bindgen_futures::spawn_local(open_held(Run::Auto));
 }
 
 /// `wrap_id` is our own copy of a message sent from this page.
@@ -555,12 +790,12 @@ async fn opens_a_test(job: &Job) -> bool {
     let Ok(text) = from.nip44_encrypt(me, TEST_TEXT).await else {
         return false;
     };
-    let mut opened = in_time(job.signer.nip44_decrypt(from.public_key(), &text)).await;
+    let mut opened = in_time(job.signer.inner.nip44_decrypt(from.public_key(), &text)).await;
     if matches!(&opened, Some(Err(e)) if super::lacks_nip44(e)) {
         let Ok(text) = from.nip04_encrypt(me, TEST_TEXT).await else {
             return false;
         };
-        opened = in_time(job.signer.nip04_decrypt(from.public_key(), &text)).await;
+        opened = in_time(job.signer.inner.nip04_decrypt(from.public_key(), &text)).await;
     }
     matches!(opened, Some(Ok(t)) if t == TEST_TEXT)
 }
@@ -594,12 +829,20 @@ async fn ask_extension(job: &Job) -> Answer {
 
 /// Open the held messages, one at a time, until the extension refuses or does
 /// not answer. One run at a time; messages that arrive meanwhile join it.
-async fn open_held(by_member: bool) {
-    if !with_book(|b| b.start(by_member)) {
+async fn open_held(mut run: Run) {
+    if !with_book(|b| b.start(run)) {
         return;
     }
     let account = BOOK.with(|b| b.borrow().account.clone());
-    while let Some((id, job)) = with_book(|b| b.take_next(by_member)) {
+    loop {
+        let Some((id, job)) = with_book(|b| b.take_next(run)) else {
+            // What arrived meanwhile and this run was not for.
+            if run != Run::Auto && with_book(|b| b.start(Run::Auto)) {
+                run = Run::Auto;
+                continue;
+            }
+            return;
+        };
         let answer = ask_extension(&job).await;
         let retry = with_book(|b| (b.account == account).then(|| b.settle(&id, job, answer)));
         let Some(retry) = retry else {
@@ -630,6 +873,9 @@ pub struct Shown {
     /// Whether messages are opened as they arrive: the state of the switch.
     pub auto: bool,
 }
+
+/// Said beside the line at a live poker table.
+pub const AT_THE_TABLE: &str = "The house's moves reach you as private messages. To play without pressing the button for each, let new messages open automatically.";
 
 /// The label of the switch.
 pub const AUTO_LABEL: &str = "Open new messages automatically on this device";
@@ -722,7 +968,7 @@ impl OpenMessagesLine {
     /// Open the held messages, or try those set aside once more when there are
     /// no others. Does nothing while a run is on.
     pub fn open(self) {
-        wasm_bindgen_futures::spawn_local(open_held(true));
+        wasm_bindgen_futures::spawn_local(open_held(Run::Mail));
     }
 
     /// The member's choice to open messages as they arrive, for this account
@@ -752,12 +998,8 @@ pub fn use_held_count() -> Memo<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
     use futures::executor::block_on;
     use nostr_bbs_core::gift_wrap::gift_wrap_with_signer;
-    use nostr_bbs_core::signer::SignerError;
-    use nostr_bbs_core::UnsignedEvent;
-    use std::cell::Cell;
 
     /// Stands in for an extension: keeps the key to itself, counts what it is
     /// asked, and refuses from the `refuse_from`th request on.
@@ -899,7 +1141,7 @@ mod tests {
         }
         assert_eq!(s.asked.get(), 0);
         assert_eq!(s.status(), (3, 6, Stage::Offered));
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(s.asked.get(), 6);
         assert_eq!(s.told.get(), 6, "every caller, for each message");
         assert_eq!(s.status(), (0, 0, Stage::Offered));
@@ -916,11 +1158,11 @@ mod tests {
             let _ = s.open(ev);
         }
         s.refuse_from.set(3);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(s.asked.get(), 4, "one message, one refusal, the test");
         assert_eq!(s.status(), (2, 4, Stage::Stopped));
         s.refuse_from.set(usize::MAX);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(s.asked.get(), 8);
         assert_eq!(s.status().0, 0);
         assert_eq!(text(s.open(&mail[0])), "a");
@@ -932,7 +1174,7 @@ mod tests {
         let mut ev = s.mail("a");
         ev.sig = "0".repeat(128);
         let _ = s.open(&ev);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert!(matches!(s.open(&ev), Err(NotOpened::Failed(_))));
         assert_eq!((s.asked.get(), s.status().0), (0, 0));
     }
@@ -950,7 +1192,7 @@ mod tests {
         let peer = from.public_key().to_string();
         assert!(block_on(open(&ev, &peer, &s.signer, || {})).is_err());
         assert_eq!(s.status(), (1, 1, Stage::Offered));
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(text(block_on(open(&ev, &peer, &s.signer, || {}))), "old");
         assert_eq!(s.asked.get(), 1);
     }
@@ -965,7 +1207,7 @@ mod tests {
         let _ = b.open(&b.mail("for b"));
         assert_eq!(b.status().0, 1);
         assert!(!sent_here("w"));
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!((a.asked.get(), b.asked.get()), (0, 2));
     }
 
@@ -987,17 +1229,62 @@ mod tests {
         let s = extension();
         let _ = s.open(&s.mail("a"));
         assert_eq!(s.auto(), (false, None, false));
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!((s.asked.get(), s.status().0), (0, 1));
         s.choose(true);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!((s.asked.get(), s.status().0), (2, 0));
         // Remembered: the next page of this account starts with it on.
         BOOK.with(|b| *b.borrow_mut() = Book::default());
         let _ = s.open(&s.mail("b"));
         assert_eq!(s.auto(), (true, None, true));
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!((s.asked.get(), s.status().0), (4, 0));
+    }
+
+    #[test]
+    fn another_tab_turning_the_choice_off_counts_here_too() {
+        let s = extension();
+        s.choose(true);
+        let _ = s.open(&s.mail("a"));
+        choice::save(s.signer.public_key(), false);
+        block_on(open_held(Run::Auto));
+        assert_eq!((s.asked.get(), s.auto().0), (0, false));
+    }
+
+    #[test]
+    fn a_message_set_aside_is_not_offered_as_a_key() {
+        let me = extension();
+        let bad = me.unreadable();
+        assert!(me.sync(&bad, false).is_none());
+        assert!(keys_wait());
+        block_on(open_held(Run::Keys));
+        assert!(!keys_wait());
+        me.reload();
+        assert!(me.sync(&bad, false).is_none());
+        assert!(!keys_wait());
+        assert_eq!(BOOK.with(|b| b.borrow().status()).for_keys, 0);
+    }
+
+    #[test]
+    fn a_reader_that_unwraps_for_itself_waits_like_the_others() {
+        let s = extension();
+        let ev = s.mail("a");
+        let told = Rc::new(Cell::new(0));
+        let ask = || {
+            let told = told.clone();
+            open_for_reader(&ev, &s.signer, move || told.set(told.get() + 1))
+        };
+        assert!(ask().is_none());
+        assert_eq!((s.asked.get(), s.status().0), (0, 1));
+        block_on(open_held(Run::Mail));
+        assert_eq!(told.get(), 1);
+        let signer = ask().unwrap();
+        assert!(block_on(unwrap_gift_with_signer(&ev, &*signer)).is_ok());
+        assert_eq!(s.asked.get(), 2);
+        // With the key in the page there is nothing to wait for.
+        let me: Rc<dyn Signer> = Rc::new(PrfSigner::new(generate_keypair().unwrap()));
+        assert!(open_for_reader(&ev, &me, || {}).is_some());
     }
 
     #[test]
@@ -1017,7 +1304,7 @@ mod tests {
             let _ = s.open(&s.mail(t));
         }
         s.refuse_from.set(1);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(s.asked.get(), 2, "the message and the test");
         assert_eq!(s.auto(), (false, Some(Why::Refused), false));
         assert_eq!(
@@ -1027,11 +1314,11 @@ mod tests {
         );
         // More mail, and nothing more is asked without the member.
         let _ = s.open(&s.mail("d"));
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(s.asked.get(), 2);
         // Opening by hand works and leaves the choice off, and the reason up.
         s.refuse_from.set(usize::MAX);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!((s.asked.get(), s.status().0), (10, 0));
         assert_eq!(s.auto(), (false, Some(Why::Refused), false));
         s.choose(true);
@@ -1044,7 +1331,7 @@ mod tests {
         s.choose(true);
         let _ = s.open(&s.mail("a"));
         assert!(with_book(|b| b.held.start()));
-        let (id, job) = with_book(|b| b.take_next(false)).unwrap();
+        let (id, job) = with_book(|b| b.take_next(Run::Auto)).unwrap();
         assert!(with_book(|b| b.settle(&id, job, Answer::Unanswered)).is_empty());
         assert_eq!(s.auto(), (false, Some(Why::Unanswered), false));
         assert_eq!(s.status(), (1, 2, Stage::Stopped));
@@ -1058,11 +1345,11 @@ mod tests {
             let _ = s.open(&s.mail(t));
         }
         assert!(with_book(|b| b.held.start()));
-        let (id, job) = with_book(|b| b.take_next(false)).unwrap();
+        let (id, job) = with_book(|b| b.take_next(Run::Auto)).unwrap();
         s.choose(false);
         let out = block_on(ask_extension(&job));
         with_book(|b| b.settle(&id, job, out));
-        assert!(with_book(|b| b.take_next(false)).is_none());
+        assert!(with_book(|b| b.take_next(Run::Auto)).is_none());
         assert_eq!(s.status(), (1, 2, Stage::Offered));
         assert_eq!(s.auto(), (false, None, false));
     }
@@ -1131,7 +1418,7 @@ mod tests {
                     good.push(ev);
                 }
             }
-            block_on(open_held(true));
+            block_on(open_held(Run::Mail));
             for ev in &good {
                 assert_eq!(text(s.open(ev)), "hi", "{order}");
             }
@@ -1145,10 +1432,10 @@ mod tests {
         s.choose(true);
         let (bad, good) = (s.unreadable(), s.mail("a"));
         let _ = s.open(&bad);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(s.auto(), (true, None, true));
         let _ = s.open(&good);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(text(s.open(&good)), "a");
     }
 
@@ -1183,7 +1470,7 @@ mod tests {
             let _ = s.open(&good);
             // Tried first.
             let _ = s.open_legacy(&old);
-            block_on(open_held(false));
+            block_on(open_held(Run::Auto));
             assert_eq!(text(s.open(&good)), "a");
             assert_eq!(s.auto(), (true, None, true));
             assert_eq!(s.aside(), 1);
@@ -1203,7 +1490,7 @@ mod tests {
         }
         s.refusal.set(words);
         s.refuse_from.set(1);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(s.asked.get(), 2, "the message and the test");
         assert_eq!(s.auto(), (false, Some(Why::Refused), false));
         assert_eq!((s.status(), s.aside()), ((3, 6, Stage::Stopped), 0));
@@ -1238,13 +1525,13 @@ mod tests {
         let wrap = s.mail("a");
         s.lacks.set(Lacks::Nip44);
         let _ = s.open(&wrap);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         let status = || BOOK.with(|b| b.borrow().status());
         assert!(status().no_nip44);
         let again = shown(status()).unwrap().button.unwrap().label;
         assert_eq!(again, "Try it again", "it costs no request");
         s.lacks.set(Lacks::Nothing);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(text(s.open(&wrap)), "a");
         assert!(!status().no_nip44);
     }
@@ -1265,7 +1552,7 @@ mod tests {
         let _ = s.open_legacy(&old);
         let _ = s.open_legacy(&damaged);
         let _ = s.open(&wrap);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(text(s.open_legacy(&old)), "old");
         assert_eq!(s.auto(), (true, None, true));
         assert_eq!((s.status().0, s.aside()), (0, 2));
@@ -1276,7 +1563,7 @@ mod tests {
         s.lacks.set(Lacks::Nothing);
         s.reload();
         let _ = s.open(&wrap);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(text(s.open(&wrap)), "a");
     }
 
@@ -1319,7 +1606,7 @@ mod tests {
             s.asked.set(0);
             s.choose(true);
             let _ = s.open(&wrapped(&inside));
-            block_on(open_held(false));
+            block_on(open_held(Run::Auto));
             assert_eq!(s.auto(), (true, None, true), "{what}");
             assert_eq!((s.status().0, s.aside()), (0, 1), "{what}");
             assert_eq!(s.asked.get(), asked, "{what}: it answered, so no test");
@@ -1332,7 +1619,7 @@ mod tests {
         s.choose(true);
         let bad = s.unreadable();
         let _ = s.open(&bad);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         let asked = s.asked.get();
         s.reload();
         let good = s.mail("a");
@@ -1344,7 +1631,7 @@ mod tests {
             (1, 2, Stage::Offered),
             "only the good one counts"
         );
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(text(s.open(&good)), "a");
         assert_eq!(s.asked.get(), asked + 2);
         // Another account on this device is asked for its own.
@@ -1363,11 +1650,11 @@ mod tests {
             let (id, job) = b
                 .held
                 .start()
-                .then(|| b.held.take_next())
+                .then(|| b.held.take_next(|_| true))
                 .flatten()
                 .unwrap();
             b.settle(&id, job, Answer::Damaged);
-            assert!(b.held.take_next().is_none());
+            assert!(b.held.take_next(|_| true).is_none());
         });
         let status = BOOK.with(|b| b.borrow().status());
         assert_eq!(
@@ -1380,12 +1667,12 @@ mod tests {
         );
         // Not with new mail, and not by itself.
         let _ = s.open(&s.mail("b"));
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(s.asked.get(), 2);
         s.choose(true);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(s.asked.get(), 2);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(text(s.open(&ev)), "a");
         assert!(marks_store::load(s.signer.public_key()).is_empty());
     }
@@ -1396,10 +1683,13 @@ mod tests {
         let silent = s.mail("a");
         let run = |s: &Setup| {
             s.choose(true);
-            assert!(with_book(|b| b.start(false)));
-            let (id, job) = with_book(|b| b.take_next(false)).unwrap();
+            assert!(with_book(|b| b.start(Run::Auto)));
+            let (id, job) = with_book(|b| b.take_next(Run::Auto)).unwrap();
             with_book(|b| b.settle(&id, job, Answer::Unanswered));
-            assert!(with_book(|b| b.take_next(true)).is_none(), "the run ended");
+            assert!(
+                with_book(|b| b.take_next(Run::Mail)).is_none(),
+                "the run ended"
+            );
         };
         let _ = s.open(&silent);
         run(&s);
@@ -1421,8 +1711,8 @@ mod tests {
             let _ = s.open(ev);
         }
         let order: Vec<String> = with_book(|b| {
-            b.start(true);
-            std::iter::from_fn(|| b.held.take_next().map(|(id, _)| id)).collect()
+            b.start(Run::Mail);
+            std::iter::from_fn(|| b.held.take_next(|_| true).map(|(id, _)| id)).collect()
         });
         assert_eq!(order.last(), Some(&late.id));
     }
@@ -1447,9 +1737,9 @@ mod tests {
         let s = extension();
         let _ = s.open(&s.mail("a"));
         s.refuse_from.set(1);
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(s.status().2, Stage::Stopped);
-        block_on(open_held(false));
+        block_on(open_held(Run::Auto));
         assert_eq!(s.status().2, Stage::Stopped);
     }
 
@@ -1462,7 +1752,7 @@ mod tests {
         *a.during.borrow_mut() = Some(Box::new(move || {
             with_book(|b| b.for_account(&other));
         }));
-        block_on(open_held(true));
+        block_on(open_held(Run::Mail));
         assert_eq!(BOOK.with(|b| b.borrow().done.len()), 0);
         assert_eq!(a.told.get(), 0);
     }
@@ -1507,5 +1797,141 @@ mod tests {
         let off = shown(off).unwrap();
         assert_eq!(off.button, None);
         assert_eq!(off.text, "Opening new messages automatically was turned off, because your signing extension did not answer.");
+    }
+
+    impl Setup {
+        /// The key sync's look at `ev`.
+        fn sync(&self, ev: &NostrEvent, again: bool) -> Option<Rc<dyn Signer>> {
+            let told = self.told.clone();
+            open_for_keys(ev, &self.signer, again, move || told.set(told.get() + 1))
+        }
+        fn grant(&self) -> NostrEvent {
+            let admin = PrfSigner::new(generate_keypair().unwrap());
+            let to = self.signer.public_key();
+            block_on(nostr_bbs_core::gift_wrap::gift_wrap_with_signer_kind(
+                &admin,
+                to,
+                crate::zone_crypto::KIND_ZONE_KEY_GRANT,
+                "a key",
+            ))
+            .unwrap()
+        }
+        fn for_keys(&self) -> usize {
+            BOOK.with(|b| b.borrow().status().for_keys)
+        }
+    }
+
+    #[test]
+    fn one_opening_serves_the_message_list_and_the_key_sync() {
+        for run in [Run::Mail, Run::Keys] {
+            let me = extension();
+            let ev = me.mail("hello");
+            assert!(me.sync(&ev, false).is_none());
+            assert!(matches!(me.open(&ev), Err(NotOpened::Held)));
+            assert_eq!((me.asked.get(), me.for_keys(), me.status().0), (0, 1, 1));
+            block_on(open_held(run));
+            assert_eq!((me.asked.get(), me.told.get()), (2, 2), "both are told");
+            let signer = me.sync(&ev, false).expect("opened");
+            let again = block_on(unwrap_gift_with_signer(&ev, &*signer)).unwrap();
+            assert_eq!(again.rumor.content, "hello");
+            assert_eq!(text(me.open(&ev)), "hello");
+            assert_eq!(me.asked.get(), 2, "asked once for both");
+            assert_eq!((me.for_keys(), me.status().0), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_key_grant_the_list_cannot_show_still_reaches_the_sync() {
+        use crate::zone_crypto::grant_backlog::{Attempt, SignerKind};
+        let me = extension();
+        let ev = me.grant();
+        assert!(matches!(me.open(&ev), Err(NotOpened::Held)));
+        assert!(me.sync(&ev, false).is_none());
+        block_on(open_held(Run::Mail));
+        assert!(matches!(me.open(&ev), Err(NotOpened::Failed(_))));
+        let signer = me.sync(&ev, false).expect("opened");
+        let look = crate::zone_crypto::inbox_key::open_for_sync(
+            &ev,
+            None,
+            &*signer,
+            SignerKind::Local,
+            Attempt::First,
+        );
+        let (_, rumor, _) = block_on(look).unwrap();
+        assert_eq!(rumor.content, "a key");
+        assert_eq!(me.asked.get(), 2);
+    }
+
+    #[test]
+    fn each_button_opens_only_what_it_is_for() {
+        let me = extension();
+        let (mail, old) = (me.mail("new"), me.mail("dealt with before"));
+        let _ = me.open(&mail);
+        assert!(me.sync(&old, true).is_none());
+        assert_eq!((me.status().0, me.for_keys()), (1, 1));
+        block_on(open_held(Run::Mail));
+        assert!(me.sync(&old, true).is_none(), "still held");
+        assert_eq!((me.asked.get(), me.for_keys()), (2, 1));
+        block_on(open_held(Run::Keys));
+        assert!(me.sync(&old, true).is_some());
+        assert_eq!(me.asked.get(), 4);
+    }
+
+    #[test]
+    fn the_switch_opens_new_messages_not_those_looked_at_again() {
+        let me = extension();
+        let _ = me.open(&me.mail("first"));
+        with_book(|b| b.set_auto(true));
+        let (old, new) = (me.mail("old"), me.grant());
+        assert!(me.sync(&old, true).is_none());
+        assert!(me.sync(&new, false).is_none());
+        block_on(open_held(Run::Auto));
+        assert_eq!(me.asked.get(), 4);
+        assert!(me.sync(&new, false).is_some());
+        assert!(me.sync(&old, true).is_none());
+        // Once a reader sees it for the first time, it is new.
+        let _ = me.open(&old);
+        block_on(open_held(Run::Auto));
+        assert_eq!(me.asked.get(), 6);
+    }
+
+    #[test]
+    fn a_run_goes_on_with_new_messages_when_the_switch_is_on() {
+        let me = extension();
+        let (old, new) = (me.mail("old"), me.mail("new"));
+        assert!(me.sync(&old, true).is_none());
+        with_book(|b| b.set_auto(true));
+        let _ = me.open(&new);
+        block_on(open_held(Run::Keys));
+        assert_eq!(text(me.open(&new)), "new");
+        assert_eq!((me.asked.get(), me.status().2), (4, Stage::Offered));
+    }
+
+    #[test]
+    fn a_layer_already_opened_is_not_asked_about_again() {
+        let me = extension();
+        let ev = me.mail("hello");
+        let _ = me.open(&ev);
+        me.refuse_from.set(2);
+        block_on(open_held(Run::Mail));
+        assert_eq!(me.status(), (1, 2, Stage::Stopped));
+        me.refuse_from.set(usize::MAX);
+        block_on(open_held(Run::Mail));
+        assert_eq!(text(me.open(&ev)), "hello");
+        assert_eq!(me.asked.get(), 4, "the wrap, the seal twice, the test");
+    }
+
+    #[test]
+    fn what_was_opened_answers_for_that_message_only() {
+        let me = extension();
+        let (ev, other) = (me.mail("hello"), me.mail("other"));
+        let _ = me.open(&ev);
+        block_on(open_held(Run::Mail));
+        let account = me.signer.public_key().to_string();
+        let signer = opened_before(&account, &ev.id).unwrap();
+        assert!(block_on(unwrap_gift_with_signer(&other, &*signer)).is_err());
+        assert_eq!(me.asked.get(), 2, "and asks nothing");
+        assert!(opened_before(&account, &other.id).is_none());
+        assert!(opened_before(&"0".repeat(64), &ev.id).is_none());
     }
 }

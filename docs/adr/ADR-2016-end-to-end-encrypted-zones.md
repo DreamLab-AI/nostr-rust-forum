@@ -308,23 +308,27 @@ its epoch.
 where an unclaimed row covers a slot the account has no key for, every grant is looked at once more, and the device notes
 when that is complete (an empty answer is not noted, so an account without grants asks again at its next sign-in). A key
 held by the page does this unseen. A signing extension may ask about every message, twice each (the wrap and the seal inside
-it), and a grant looks like any private message until it is opened. NIP-07 has no call that opens several at once. There the
-page says that a key is missing and offers the check with an estimate of the requests it may cost: two for each message. It
-can be too low, because an epoch ticket (ADR-2028) is opened twice and costs four, and too high, because it can include
-messages opened moments earlier. It opens one message at a time and stops at the first one the extension does not open. The
-automatic re-check for a post at an epoch not held follows the same rule: with an extension it is offered, not run. The
-private-message list follows the same rule, with a choice of its own to open new messages as they arrive, off by default.
-Two things still open messages without asking: the first look at a new message, to see whether it is a grant, and a live
-poker table, which opens the recent messages addressed to the member while it is on screen, because the house's moves arrive
-as messages.
+it), and a grant looks like any private message until it is opened. NIP-07 has no call that opens several at once. So an
+extension is asked only when the member says so. Each message is opened once, one at a time, and what the extension returned
+is kept in the page's memory, so the message list, the key sync, an epoch ticket's second look (ADR-2028) and the check at
+sign-out share one opening. The run stops when the extension refuses or does not answer.
+
+**What starts it, with an extension.** A post whose key is missing says that the key may be in a message not opened yet,
+with the button "Check my keys" and the number of requests it may cost, in the post and at the top of the page. The message
+pages have a button for messages. The choice "Open new messages automatically on this device", off by default, covers both:
+with it on, a new message is opened as it arrives, for whoever wants it. It does not cover messages dealt with before and
+looked at once more; those need the button. With it off, a member with an extension on a new browser reads encrypted zones
+only after pressing the button once, and again after a key was replaced. A message that waits keeps the device's note of how
+far it has read its grants from passing it, so it is offered again after a reload. A live poker table follows the same rule:
+the house's moves arrive as messages, so it shows the same button and switch.
 
 **A message that cannot be opened.** What an extension says when it fails does not tell a refusal from a message it cannot
-decrypt. After a failure the message list therefore asks for one short text encrypted to the member on the spot. If that
-opens, the message is set aside: it stops no run, leaves the choice to open new messages alone, and its id is remembered on
-the device so that it is not asked about again unless the member presses "Try it again". If it does not open, that is a
-refusal, so a locked extension is asked twice before the list stops. The text is sent through NIP-44 whatever the message
-was, because an extension may refuse only the older NIP-04. An extension without NIP-44 gets it through NIP-04; gift wraps,
-which it cannot open, are set aside until the page is reloaded and do not stop the rest.
+decrypt. After a failure it is therefore asked for one short text encrypted to the member on the spot. If that opens, the
+message is set aside: it stops no run, leaves the choice to open new messages alone, and its id is remembered on the device
+so that it is not asked about again unless the member presses "Try it again". If it does not open, that is a refusal, so a
+locked extension is asked twice before the list stops. The text is sent through NIP-44 whatever the message was, because an
+extension may refuse only the older NIP-04. An extension without NIP-44 gets it through NIP-04; gift wraps, which it cannot
+open, are set aside until the page is reloaded and do not stop the rest.
 
 **When the granter is no longer an admin.** A grant looked at again is checked like a new one, so it is refused unless its
 sender is an admin now. For most accounts a key stored without an owner whose granter has since lost that role therefore
@@ -356,8 +360,9 @@ without an owner, are not touched.
 still holds it. The grant is taken off the device's list of wraps already dealt with, and the account's notes on how far it
 has read its grants are removed. That list is shared by all accounts on the device, so without this the next sign-in would
 skip the grant and the key would not come back. A tab still open from before the sign-out can write that list back whole, so
-the sign-out also leaves a note of the grants (message ids only), and the account's next sign-in takes them off the list
-once more. A record of refused keys that cannot be read is never taken for an empty one: nothing is removed then, and the
+the sign-out also leaves a note of the grants (message ids only). The account's next sign-in takes them off the list once
+more and asks for them by id, however old they are. Each stays noted until it is dealt with, so a locked extension does not
+lose it. A record of refused keys that cannot be read is never taken for an empty one: nothing is removed then, and the
 member is told.
 
 **Storage never holds a sign-out up.** Another tab can keep the browser's database from opening. Reading and removing each
@@ -379,7 +384,7 @@ The dialog says that keys left on the device are not encrypted and that someone 
 brings removed keys back. Once keys are being removed the sign-out can no longer be stopped.
 
 **Asking the relay.** When every key has its grant id, only those wraps are asked for, by id, with two requests to the
-extension for each, or up to four while epoch tickets (ADR-2028) are on, because a ticket is opened twice. Keys stored before ids were recorded need every wrap addressed to the account; the dialog's count then
+extension for each. Keys stored before ids were recorded need every wrap addressed to the account; the dialog's count then
 includes the member's private messages.
 
 **Not encrypted, and why.** Encrypting the kept keys needs a secret that survives signing out and that the next person at the

@@ -32,16 +32,15 @@ use super::grant_ledger::{GrantKv, GrantLedger};
 use super::grant_paging::{parse_marker, warm_marker, GrantScope, Marker, PagerAction, ScopePager};
 use super::inbox_key::{
     deletion_for_wrap, ensure_inbox_key, grant_sweep_enabled, open_for_sync,
-    recipient_keys_enabled, signer_kind_for, subscription_targets, sweep_targets, LivePort, Opener,
-    SweepCandidate,
+    recipient_keys_enabled, subscription_targets, sweep_targets, LivePort, Opener, SweepCandidate,
 };
-use super::key_check::{KeyCheck, Status};
 use super::key_owner::{self, Lease, Owner, Session, Switch};
 use super::keyset::{self, SendKeyError};
 use super::read_cache::ReadCache;
 use super::unbound_tickets::{self, HeldTicket};
-use super::wrap_queue::{Slot, Started, WrapQueue};
+use super::wrap_queue::{Slot, WrapQueue};
 use super::{is_zone_message, read_outcome, resolve_event, validate_grant, ZoneKey};
+use crate::dm::opening;
 use crate::relay::{EventCallback, Filter, RelayConnection};
 use crate::stores::indexed_db::{ForumDb, MintPut, ZoneKeyPut};
 
@@ -68,8 +67,7 @@ fn kv_processed() -> String {
 const PROCESSED_FLUSH_MS: i32 = 1_000;
 
 /// How long one wrap may hold an unwrap slot (see [`super::wrap_queue`])
-/// before the slot is given to the next wrap; not applied to a refusable
-/// signer's single slot before its first success (see `pump_wraps`). The wrap itself is not
+/// before the slot is given to the next wrap; the wrap itself is not
 /// abandoned: it is accounted for when it finishes, and holds the backlog
 /// open until then. One minute is three stall windows
 /// ([`super::grant_backlog::KEYS_STALL_MS`]), long enough for a person to
@@ -83,13 +81,13 @@ const UNWRAP_SLOT_TIMEOUT_MS: i32 = 60_000;
 pub(super) const ADMIN_CHECK_TIMEOUT_MS: i32 = 10_000;
 
 /// One wrap waiting in [`ZoneKeyStore::wrap_queue`].
+#[derive(Clone)]
 struct WrapJob {
     lease: Lease,
     ev: NostrEvent,
+    /// Opens it without asking anyone: a key in the page, or what an
+    /// extension returned before (see [`crate::dm::opening`]).
     signer: Rc<dyn Signer>,
-    /// Whether that sign-in's identity signer can refuse, fixed when the
-    /// wrap was queued (not read from the queue, which a switch resets).
-    kind: SignerKind,
     relay: RelayConnection,
 }
 
@@ -161,10 +159,6 @@ pub struct ZoneKeyStore {
     reconfirm: StoredValue<bool>,
     /// The scopes that did so to the end.
     reconfirmed: StoredValue<HashSet<GrantScope>>,
-    /// Wraps an extension would have to open again, waiting for the member to
-    /// ask (see [`super::key_check`]), and its state for the pages.
-    key_check: StoredValue<KeyCheck<WrapJob>, LocalStorage>,
-    key_check_status: RwSignal<Status>,
     /// Wrap ids handed to the wrap handler this sign-in. Paging re-delivers
     /// the inclusive `until` boundary row, and a reconnect replays the
     /// long-lived subscriptions; neither should process a wrap twice.
@@ -187,6 +181,8 @@ pub struct ZoneKeyStore {
     /// has started, so it can never apply outcomes computed with stale keys.
     redecrypt_gen: StoredValue<u64>,
     processed: StoredValue<HashSet<String>>,
+    /// Grants of keys the last sign-out removed, until each is dealt with.
+    noted: StoredValue<HashSet<String>>,
     /// Keys (by [`key_owner::inbox_granted_entry`], the full store id) that
     /// have been received through the signed-in identity's inbox key on this
     /// device. A copy addressed to the identity is only ever
@@ -261,14 +257,13 @@ impl ZoneKeyStore {
             wrap_queue: StoredValue::new_local(WrapQueue::new()),
             reconfirm: StoredValue::new(false),
             reconfirmed: StoredValue::new(HashSet::new()),
-            key_check: StoredValue::new_local(KeyCheck::default()),
-            key_check_status: RwSignal::new(Status::default()),
             seen_wraps: StoredValue::new(HashSet::new()),
             device_epochs: RwSignal::new(HashMap::new()),
             session: StoredValue::new(Session::default()),
             cache: StoredValue::new(ReadCache::default()),
             redecrypt_gen: StoredValue::new(0),
             processed: StoredValue::new(HashSet::new()),
+            noted: StoredValue::new(HashSet::new()),
             inbox_granted: StoredValue::new(HashSet::new()),
             admin_cache: StoredValue::new(HashMap::new()),
             grants: StoredValue::new(Arc::new(GrantLedger::default())),
@@ -388,7 +383,6 @@ impl ZoneKeyStore {
         self.seen_wraps.set_value(HashSet::new());
         self.reconfirm.set_value(false);
         self.reconfirmed.set_value(HashSet::new());
-        self.update_key_check(|c| *c = KeyCheck::default());
         let _ = self.keys.try_set(HashMap::new());
         let _ = self.conflicts.try_set(Vec::new());
         self.opened.set_value(HashMap::new());
@@ -1247,7 +1241,7 @@ impl ZoneKeyStore {
             }
             rows = db.zone_key_rows().await;
         }
-        let _ = db.look_again_at_removed(owner).await;
+        let noted = db.look_again_at_removed(owner).await.unwrap_or_default();
         let reconfirm = rows
             .as_ref()
             .is_ok_and(|r| key_owner::needs_check(r, owner, groups))
@@ -1272,6 +1266,7 @@ impl ZoneKeyStore {
         if !self.is_current(lease) {
             return;
         }
+        self.noted.set_value(noted.into_iter().collect());
         self.reconfirm.set_value(reconfirm);
         self.backfill_done.set_value(markers);
         if let Ok(rows) = rows {
@@ -1326,16 +1321,9 @@ impl ZoneKeyStore {
     /// unwrapped at most once per device (ids remembered in IndexedDB), so
     /// ordinary DMs are not re-decrypted on every visit. Runs once per
     /// sign-in; `me` must be the identity the store has switched to.
-    /// `signer_can_refuse` marks a signer whose decrypt can fail without the
-    /// wrap being unreadable (a NIP-07 extension); see
-    /// [`unwrap_failure_outcome`].
-    pub fn start_grant_sync(
-        &self,
-        relay: &RelayConnection,
-        signer: Rc<dyn Signer>,
-        me: String,
-        signer_can_refuse: bool,
-    ) {
+    /// With an extension the wraps wait for the member (see
+    /// [`crate::dm::opening`]).
+    pub fn start_grant_sync(&self, relay: &RelayConnection, signer: Rc<dyn Signer>, me: String) {
         let Some(lease) = self.current_lease() else {
             return;
         };
@@ -1350,13 +1338,6 @@ impl ZoneKeyStore {
         // Posts already on screen may name an epoch this device lacks, and the
         // normal sync above may have refused or skipped its wraps.
         self.schedule_recheck();
-        self.wrap_queue.update_value(|q| {
-            q.set_signer(if signer_can_refuse {
-                SignerKind::CanRefuse
-            } else {
-                SignerKind::Local
-            })
-        });
         let _ = self.grant_backlog.try_set(Some((
             lease.owner().clone(),
             GrantBacklog::new(recipient_keys_enabled(), js_sys::Date::now()),
@@ -1367,6 +1348,11 @@ impl ZoneKeyStore {
             relay,
             &lease,
             GrantScope::Identity,
+            subscription_targets(&me, None),
+            self.wrap_handler(relay, signer.clone(), lease.clone(), false, false),
+        );
+        self.fetch_noted(
+            relay,
             subscription_targets(&me, None),
             self.wrap_handler(relay, signer.clone(), lease.clone(), false, false),
         );
@@ -1412,6 +1398,7 @@ impl ZoneKeyStore {
                     if !store.is_current(&lease) {
                         return;
                     }
+                    store.fetch_noted(&relay, vec![key.pubkey.clone()], handler.clone());
                     store.run_scope(&relay, &lease, GrantScope::Inbox, vec![key.pubkey], handler);
                 }
                 Ok(_) => {}
@@ -1422,6 +1409,20 @@ impl ZoneKeyStore {
             }
             replay.await;
         });
+    }
+
+    /// Ask for the grants of keys the last sign-out removed by id: it found
+    /// them that way, and they may lie deeper than the paging goes.
+    fn fetch_noted(&self, relay: &RelayConnection, targets: Vec<String>, handler: EventCallback) {
+        let ids: Vec<String> = self.noted.with_value(|s| s.iter().cloned().collect());
+        for ids in ids.chunks(super::sign_out::IDS_PER_REQUEST) {
+            let filter = Filter {
+                ids: Some(ids.to_vec()),
+                ..wrap_filter(targets.clone(), None)
+            };
+            let sub = relay.subscribe(vec![filter], handler.clone(), None);
+            self.grant_subs.update_value(|v| v.push(sub));
+        }
     }
 
     /// Fetch every stored wrap for one grant scope, paging past the relay's
@@ -1562,20 +1563,23 @@ impl ZoneKeyStore {
             return;
         }
         // Untracked: taking the due set changes nothing a page renders.
-        let (due, floor) = self
+        let (due, floor, unread) = self
             .grant_backlog
             .try_update_untracked(|b| match b {
-                Some((owner, backlog)) if owner == lease.owner() => {
-                    (backlog.take_due_markers(), backlog.marker_floor())
-                }
-                _ => (Vec::new(), None),
+                Some((owner, backlog)) if owner == lease.owner() => (
+                    backlog.take_due_markers(),
+                    backlog.marker_floor(),
+                    backlog.left_unread(),
+                ),
+                _ => (Vec::new(), None, false),
             })
             .unwrap_or_default();
         if due.is_empty() {
             return;
         }
-        // A floor says the signer left a wrap unread: not a full look.
-        if floor.is_none() {
+        // Not a full look when the signer left a wrap unread. Wraps still held
+        // are asked about in `note_reconfirmed`.
+        if !unread {
             self.reconfirmed
                 .update_value(|s| s.extend(due.iter().copied()));
         }
@@ -1615,7 +1619,10 @@ impl ZoneKeyStore {
             s.contains(&GrantScope::Identity)
                 && (!recipient_keys_enabled() || s.contains(&GrantScope::Inbox))
         });
-        let waiting = self.key_check.with_value(|c| c.status().left > 0);
+        let busy = self
+            .grant_backlog
+            .with_untracked(|b| b.as_ref().is_none_or(|(_, b)| !b.marker_writable()));
+        let waiting = busy || opening::keys_wait();
         if !self.reconfirm.get_value() || !walked || waiting || !self.is_current(lease) {
             return;
         }
@@ -1630,11 +1637,6 @@ impl ZoneKeyStore {
 
     // -- Key check --------------------------------------------------------
 
-    /// Where the check of already-seen wraps is. Reactive.
-    pub fn key_check_status(&self) -> Status {
-        self.key_check_status.get()
-    }
-
     /// Whether some post seen names a key this identity does not hold.
     /// Reactive.
     pub fn misses_a_key(&self) -> bool {
@@ -1648,49 +1650,6 @@ impl ZoneKeyStore {
                 .is_empty()
             })
         })
-    }
-
-    fn update_key_check(&self, f: impl FnOnce(&mut KeyCheck<WrapJob>)) {
-        self.key_check.update_value(f);
-        let status = self.key_check.with_value(KeyCheck::status);
-        if self.key_check_status.get_untracked() != status {
-            self.key_check_status.set(status);
-        }
-    }
-
-    /// The member asked for their keys to be looked for among the wraps
-    /// collected ([`KeyCheck`]): open them one after the other until one is
-    /// not opened.
-    pub fn check_keys(&self) {
-        let Some(lease) = self.current_lease() else {
-            return;
-        };
-        let mut started = false;
-        self.update_key_check(|c| started = c.start());
-        if !started {
-            return;
-        }
-        let store = *self;
-        spawn_local(async move {
-            loop {
-                let mut next = None;
-                store.update_key_check(|c| next = c.take_next());
-                let Some((_, job)) = next else {
-                    break;
-                };
-                let outcome = store.process_wrap(&job, Attempt::First, None).await;
-                if !store.is_current(&lease) {
-                    return; // the check went with that sign-in
-                }
-                store.update_key_check(|c| match outcome {
-                    WrapOutcome::Settled | WrapOutcome::Unreadable => c.opened(),
-                    WrapOutcome::Retry | WrapOutcome::Refused | WrapOutcome::UnreadableBySigner => {
-                        c.not_opened(job)
-                    }
-                });
-            }
-            store.note_reconfirmed(&lease);
-        });
     }
 
     /// The callback for one grant subscription. `inbox` marks the inbox-key
@@ -1708,8 +1667,6 @@ impl ZoneKeyStore {
     ) -> EventCallback {
         let store = *self;
         let relay = relay.clone();
-        // Set by `start_grant_sync` before any handler is made.
-        let kind = self.wrap_queue.with_value(WrapQueue::signer);
         Rc::new(move |ev: NostrEvent| {
             if ev.kind != nostr_bbs_core::gift_wrap::KIND_GIFT_WRAP || !store.is_current(&lease) {
                 return;
@@ -1718,17 +1675,21 @@ impl ZoneKeyStore {
             // Dealt with in an earlier sign-in, and looked at once more now.
             let old = done && !store.seen_wraps.with_value(|s| s.contains(&ev.id));
             let again = force || (old && store.reconfirm.get_value());
-            if again && kind == SignerKind::CanRefuse && !inbox {
-                // The extension may ask about each: only when told to.
-                let id = ev.id.clone();
-                let job = WrapJob {
-                    lease: lease.clone(),
-                    ev,
-                    signer: signer.clone(),
-                    kind,
-                    relay: relay.clone(),
-                };
-                store.update_key_check(|c| c.hold(&id, job));
+            if !inbox && store.member_opens(&ev, &signer) {
+                let sweep =
+                    grant_sweep_enabled() && p_tags(&ev).any(|p| p == lease.owner().as_str());
+                // Our own copy of a message sent here holds no key.
+                if (!done || again || sweep) && !opening::sent_here(&ev.id) {
+                    store.take_opened(
+                        WrapJob {
+                            lease: lease.clone(),
+                            ev,
+                            signer: signer.clone(),
+                            relay: relay.clone(),
+                        },
+                        done,
+                    );
+                }
                 return;
             }
             // Once per sign-in, whichever subscription or page delivered it
@@ -1758,10 +1719,54 @@ impl ZoneKeyStore {
                 lease: lease.clone(),
                 ev,
                 signer: signer.clone(),
-                kind,
                 relay: relay.clone(),
             });
         })
+    }
+
+    /// Whether opening `ev` is up to the member: it is addressed to an account
+    /// whose signer is an extension, not to its inbox key.
+    fn member_opens(&self, ev: &NostrEvent, signer: &Rc<dyn Signer>) -> bool {
+        if signer.raw_key_bytes().is_some() {
+            return false;
+        }
+        let inbox = self
+            .inbox_sk
+            .get_value()
+            .and_then(|sk| super::inbox_key::inbox_signer(&sk).ok());
+        let inbox = inbox.as_ref().map(|s| s.public_key());
+        super::inbox_key::opener_for(ev, inbox, signer.public_key()) != Some(Opener::Inbox)
+    }
+
+    /// Process a wrap an extension has to open, once it has: now, if it was
+    /// opened on this page before, or when the member has it opened. `done`
+    /// marks one dealt with before.
+    fn take_opened(&self, job: WrapJob, done: bool) {
+        if !self.is_current(&job.lease) {
+            return;
+        }
+        let (store, later) = (*self, job.clone());
+        let retry = move || store.take_opened(later.clone(), done);
+        let id = job.ev.id.clone();
+        let Some(signer) = opening::open_for_keys(&job.ev, &job.signer, done, retry) else {
+            if !done {
+                self.note_backlog(&job.lease, |b, _| b.wrap_held(&id, job.ev.created_at));
+            }
+            return;
+        };
+        let first = self
+            .seen_wraps
+            .try_update_value(|s| s.insert(id.clone()))
+            .unwrap_or(false);
+        if !first && !done {
+            return; // being processed already
+        }
+        super::public_inbox::sweep_wrap_started();
+        self.note_backlog(&job.lease, |b, _| {
+            b.wrap_opened(&id);
+            b.wrap_started();
+        });
+        self.enqueue_wrap(WrapJob { signer, ..job });
     }
 
     /// Queue a wrap for processing and start as many as the queue allows.
@@ -1807,21 +1812,13 @@ impl ZoneKeyStore {
             };
             let slot = Rc::new(Cell::new(Some(started.slot)));
             let store = *self;
-            // Not while a refusable signer has yet to succeed: its one slot is
-            // then waiting on a permission prompt (the admin check has its own
-            // bound), and releasing it would raise another prompt every minute
-            // for a person who has walked away.
-            let refusable_unproven =
-                started.successes_at_start == 0 && started.job.kind == SignerKind::CanRefuse;
-            if !refusable_unproven {
-                let slot = slot.clone();
-                crate::utils::set_timeout_once(
-                    move || store.release_slot(&slot),
-                    UNWRAP_SLOT_TIMEOUT_MS,
-                );
-            }
+            let timed = slot.clone();
+            crate::utils::set_timeout_once(
+                move || store.release_slot(&timed),
+                UNWRAP_SLOT_TIMEOUT_MS,
+            );
             spawn_local(async move {
-                store.run_wrap(started).await;
+                store.run_wrap(started.job).await;
                 store.release_slot(&slot);
             });
         }
@@ -1835,57 +1832,17 @@ impl ZoneKeyStore {
         }
     }
 
-    /// The refusable signer decrypted a wrap in the job holding `slot`: queue
-    /// the wraps it refused earlier once more (see [`super::wrap_queue`]).
-    /// Nothing for a sign-in that has since switched.
-    fn note_signer_success(&self, lease: &Lease, slot: Slot) {
-        if !self.is_current(lease) {
-            return;
-        }
-        let requeued = self
-            .wrap_queue
-            .try_update_value(|q| q.signer_succeeded(slot))
-            .unwrap_or(0);
-        for _ in 0..requeued {
-            self.note_backlog(lease, |b, _| b.wrap_started());
-        }
-        if requeued > 0 {
-            self.pump_wraps();
-        }
-    }
-
     /// Process one queued wrap and account for it.
-    async fn run_wrap(&self, started: Started<WrapJob>) {
-        let Started {
-            job,
-            slot,
-            attempt,
-            successes_at_start,
-        } = started;
+    async fn run_wrap(&self, job: WrapJob) {
         if !self.is_current(&job.lease) {
             return; // its sign-in is over; the backlog was reset
         }
-        let outcome = self.process_wrap(&job, attempt, Some(slot)).await;
+        let outcome = self.process_wrap(&job).await;
         let lease = job.lease.clone();
         let id = job.ev.id.clone();
         let created_at = job.ev.created_at;
         self.note_backlog(&lease, |b, now| b.wrap_done(now, &id, created_at, outcome));
         match outcome {
-            WrapOutcome::Refused => {
-                // Held for the signer's next success. Still seen, so a replay
-                // does not queue it twice; still counted by the sweep.
-                if self.is_current(&lease) {
-                    let requeued = self
-                        .wrap_queue
-                        .try_update_value(|q| q.park(job, successes_at_start))
-                        .unwrap_or(false);
-                    if requeued {
-                        self.note_backlog(&lease, |b, _| b.wrap_started());
-                        self.pump_wraps();
-                    }
-                }
-                return;
-            }
             WrapOutcome::Retry => {
                 // Left unmarked to be retried: let a reconnect's replay of the
                 // same wrap in this session try again.
@@ -1904,7 +1861,8 @@ impl ZoneKeyStore {
                     });
                 }
             }
-            WrapOutcome::Unreadable | WrapOutcome::UnreadableBySigner => {}
+            // The last two are an asking signer's, which no job here has.
+            WrapOutcome::Unreadable | WrapOutcome::Refused | WrapOutcome::UnreadableBySigner => {}
         }
         // A switch reset the tracker: an earlier identity's wrap no longer
         // counts towards the new one's cleanup.
@@ -1912,16 +1870,11 @@ impl ZoneKeyStore {
             super::public_inbox::sweep_wrap_done(lease.owner().as_str());
         }
         self.try_write_markers(&lease);
+        self.note_reconfirmed(&lease);
     }
 
-    /// Open one wrap and act on what it holds. `slot` is the queue's, or
-    /// `None` for a wrap opened by the key check.
-    async fn process_wrap(
-        &self,
-        job: &WrapJob,
-        attempt: Attempt,
-        slot: Option<Slot>,
-    ) -> WrapOutcome {
+    /// Open one wrap and act on what it holds.
+    async fn process_wrap(&self, job: &WrapJob) -> WrapOutcome {
         let (lease, wrap, signer, relay) = (&job.lease, &job.ev, &*job.signer, &job.relay);
         let me = lease.owner().as_str();
         let inbox = self
@@ -1930,20 +1883,16 @@ impl ZoneKeyStore {
             .filter(|_| self.is_current(lease))
             .and_then(|sk| super::inbox_key::inbox_signer(&sk).ok());
         let inbox_ref = inbox.as_ref().map(|s| s as &dyn Signer);
-        let identity_kind = job.kind;
+        // It asks no one, so a failure is final.
+        let (kind, attempt) = (SignerKind::Local, Attempt::First);
         let (sealer, rumor, opener) =
-            match open_for_sync(wrap, inbox_ref, signer, identity_kind, attempt).await {
+            match open_for_sync(wrap, inbox_ref, signer, kind, attempt).await {
                 Ok(v) => v,
                 // Left unmarked so a later session with a capable signer
                 // retries; the outcome says whether it holds this one.
                 Err(outcome) => return outcome,
             };
-        if let (Opener::Identity, SignerKind::CanRefuse, Some(slot)) = (opener, identity_kind, slot)
-        {
-            self.note_signer_success(lease, slot);
-        }
         let via_inbox = opener == Opener::Inbox;
-        let kind = signer_kind_for(wrap, inbox_ref, signer, identity_kind);
         match super::tickets::route(rumor.kind, super::tickets::zone_groups_enabled()) {
             super::tickets::Route::Grant => {}
             super::tickets::Route::Ignore => {
@@ -2299,7 +2248,8 @@ impl ZoneKeyStore {
     }
 
     /// Mark a wrap processed. Memory changes at once; the IndexedDB copy is
-    /// written at most once a second ([`PROCESSED_FLUSH_MS`]) and when a
+    /// written at most once a second ([`PROCESSED_FLUSH_MS`]; at once for an
+    /// extension, whose wraps come one at a time) and when a
     /// scope's backfill completes. Writing the whole set per wrap made a
     /// paged backfill quadratic (thousands of wraps, each rewriting every id
     /// before it), inside the time the page waits for keys. A flush lost to a
@@ -2309,6 +2259,19 @@ impl ZoneKeyStore {
         self.processed.update_value(|s| {
             s.insert(wrap_id.to_string());
         });
+        if self.noted.try_update_value(|s| s.remove(wrap_id)) == Some(true) {
+            if let (Some(lease), Ok(db)) = (self.current_lease(), ForumDb::open().await) {
+                let _ = db.looked_at_again(lease.owner(), wrap_id).await;
+            }
+        }
+        // An extension was asked for this one: a reload must not ask again.
+        let asked = self
+            .grant_signer
+            .try_with_value(|s| s.as_ref().is_some_and(|s| s.raw_key_bytes().is_none()));
+        if asked == Some(true) {
+            self.flush_processed().await;
+            return;
+        }
         if self.processed_flush_pending.try_get_value().unwrap_or(true) {
             return;
         }

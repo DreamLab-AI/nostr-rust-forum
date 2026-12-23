@@ -61,7 +61,7 @@ use nostr_bbs_client_core::zone_crypto::{encryption_enabled, has_zk_tag};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 
 use crate::ascii_img::{extract_image_urls, is_protected_media, AsciiImg};
-use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
+use crate::components::{AuthorChip, EmptyCard, KeyOffer, MarkdownBody};
 use crate::config::BbsConfig;
 use crate::router::{use_router, Route};
 use crate::subs::{read_marker_ids, row_key, RowKey, RowSubs, SubsAnnouncer, SubsRowFrame};
@@ -1611,6 +1611,7 @@ pub fn ThreadView(zone: String, channel_id: String, root_id: String) -> impl Int
                     Some(PageCard::Locked { id }) => view! {
                         <div class="tui-card bbs-post-gone bbs-post-reply-indent" id=post_anchor_id(&id)>
                             <span class="tui-muted">"🔒 Encrypted post: no key on this device opens it"</span>
+                            <KeyOffer />
                         </div>
                     }.into_any(),
                     None => ().into_any(),
@@ -1851,6 +1852,7 @@ fn PostCard(
     // its link holds the file's key and is never shown or requested.
     let has_sealed_file = carries_key(&post.content);
     let shown_text = name_sealed_links(&post.content);
+    let closed = post.content == nostr_bbs_client_core::zone_crypto::PLACEHOLDER_MISSING_KEY;
     let imgs = extract_image_urls(&shown_text);
     // The post in the forum, for images the BBS cannot render: its
     // canonical topic URL, focused on this post.
@@ -2105,7 +2107,10 @@ fn PostCard(
                     </div>
                 }.into_any()
             } else {
-                view! { <MarkdownBody content=shown_text.clone() /> }.into_any()
+                view! {
+                    <MarkdownBody content=shown_text.clone() />
+                    {closed.then(|| view! { <KeyOffer /> })}
+                }.into_any()
             }}
 
             {has_sealed_file.then(|| view! {

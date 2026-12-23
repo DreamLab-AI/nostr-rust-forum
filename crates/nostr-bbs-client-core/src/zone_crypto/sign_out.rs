@@ -30,6 +30,7 @@ use super::key_owner::{Owner, RefusedKey};
 use super::log_out::{ask, plan, Ask, InboxCopy, Plan, Served};
 use super::store::{fetch_is_admin, with_timeout, ZoneKeyStore, ADMIN_CHECK_TIMEOUT_MS};
 use crate::auth::{AuthStore, LogoutOutcome};
+use crate::dm::opening;
 use crate::relay::{Filter, OneShot, RelayConnection};
 use crate::stores::indexed_db::{ForumDb, StoredZoneKey};
 
@@ -47,7 +48,7 @@ const ANSWER_LIMIT_MS: i32 = crate::relay::sign_in::ASK_AGAIN_AFTER_MS;
 /// Most pages of messages read; keys whose grants lie beyond stay.
 const MAX_PAGES: usize = 40;
 /// Most wraps asked for by id at once.
-const IDS_PER_REQUEST: usize = 100;
+pub(super) const IDS_PER_REQUEST: usize = 100;
 
 /// What the member can answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +98,7 @@ pub struct Dialog {
 const NOT_ENCRYPTED: &str = "Keys left on this device are not encrypted. No other account is shown them, but someone with this device could read them.";
 
 /// Said wherever keys are removed: what brings them back, and what would not.
-const FETCHED_AGAIN: &str = "Keys that are removed are fetched again when you sign in. That needs the message that brought them to be there still, from someone who is an admin then. Otherwise an admin has to send them to you again.";
+const FETCHED_AGAIN: &str = "Keys that are removed are fetched again when you sign in; with a signing extension, once you press \"Check my keys\". That needs the message that brought them to be there still, from someone who is an admin then. Otherwise an admin has to send them to you again.";
 
 fn count(n: usize) -> String {
     match n {
@@ -402,15 +403,16 @@ impl SignOut {
             inbox: Rc::new(Cell::new(held.inbox_copy())),
         };
         if let Some((relay, signer)) = ground {
-            let wraps = fetch_wraps(&relay, &owner, &held).await;
+            let mut wraps = fetch_wraps(&relay, &owner, &held).await;
+            // One the extension could not open would only end the check.
+            wraps.retain(|w| !opening::set_aside_before(owner.as_str(), &w.id));
             let backup = fetch_backup(&relay, &owner, &held).await;
             let is_admin = |pubkey: String| async move { fetch_is_admin(&pubkey).await };
             if !live() {
                 return false;
             }
             if signer.raw_key_bytes().is_none() {
-                let groups = super::tickets::zone_groups_enabled();
-                let requests = requests_for(&wraps, &held, &owner, backup.is_some(), groups);
+                let requests = requests_for(&wraps, &held, &owner, backup.is_some());
                 if requests > 0 {
                     let offer = Step::Offer {
                         keys: held.keys(),
@@ -491,23 +493,17 @@ fn inbox_signer(held: &Held) -> Option<nostr_bbs_core::signer::PrfSigner> {
         .and_then(|sk| inbox_key::inbox_signer(sk).ok())
 }
 
-/// The most requests an extension gets: two for each wrap it has to open, as
-/// many again where a wrap may be an epoch ticket (`groups`), which is opened
-/// a second time to check it, and one for the inbox key's backup.
-fn requests_for(
-    wraps: &[NostrEvent],
-    held: &Held,
-    owner: &Owner,
-    backup: bool,
-    groups: bool,
-) -> usize {
+/// The most requests an extension gets: two for each wrap it still has to
+/// open, one for the inbox key's backup.
+fn requests_for(wraps: &[NostrEvent], held: &Held, owner: &Owner, backup: bool) -> usize {
     let inbox = inbox_signer(held);
     let inbox_pk = inbox.as_ref().map(|s| s.public_key());
     let to_identity = wraps
         .iter()
         .filter(|w| inbox_key::opener_for(w, inbox_pk, owner.as_str()) == Some(Opener::Identity))
+        .filter(|w| opening::opened_before(owner.as_str(), &w.id).is_none())
         .count();
-    to_identity * if groups { 4 } else { 2 } + usize::from(backup)
+    to_identity * 2 + usize::from(backup)
 }
 
 async fn page(relay: &RelayConnection, filter: Filter) -> Option<Vec<NostrEvent>> {
@@ -631,7 +627,11 @@ async fn confirm<A>(
         if now.only_copy == inbox_left {
             return; // every zone key is confirmed
         }
-        let opened = inbox_key::open_for_sync(wrap, inbox, &**signer, kind, Attempt::First);
+        // What was opened on this page before is not asked about again, nor is
+        // a ticket's second look at the same layers.
+        let signer = opening::opened_before(owner.as_str(), &wrap.id)
+            .unwrap_or_else(|| opening::remembering(signer.clone()));
+        let opened = inbox_key::open_for_sync(wrap, inbox, &*signer, kind, Attempt::First);
         let (sealer, rumor, opener) = match with_timeout(opened, ANSWER_LIMIT_MS).await {
             Some(Ok(v)) => v,
             Some(Err(WrapOutcome::Unreadable | WrapOutcome::Settled)) => continue,
@@ -657,7 +657,7 @@ async fn confirm<A>(
             super::tickets::Route::Ticket => {
                 let again = async {
                     let _ = super::tickets::ensure_bindings_loaded().await;
-                    super::tickets::open_ticket(wrap, inbox, &**signer).await
+                    super::tickets::open_ticket(wrap, inbox, &*signer).await
                 };
                 let Some(ticket) = with_timeout(again, ANSWER_LIMIT_MS).await else {
                     return;
@@ -909,11 +909,8 @@ mod tests {
     fn the_count_is_the_most_an_extension_may_be_asked() {
         let m = member(in_the_page(), 3);
         let held = m.held();
-        let ask = |backup, groups| requests_for(&m.wraps, &held, &m.owner, backup, groups);
-        assert_eq!(ask(false, false), 6);
-        assert_eq!(ask(true, false), 7);
-        // Any of them may be a ticket, which is opened twice.
-        assert_eq!(ask(true, true), 13);
+        assert_eq!(requests_for(&m.wraps, &held, &m.owner, false), 6);
+        assert_eq!(requests_for(&m.wraps, &held, &m.owner, true), 7);
     }
 
     /// Storage needs a browser, so who may call it is checked in the text.
@@ -927,6 +924,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        // The next sign-in asks for the grants by id, for both kinds of
+        // address, and each stays noted until it is dealt with.
+        let store = code(include_str!("store.rs"));
+        assert_eq!(store.matches(".fetch_noted(").count(), 2);
+        let dealt_with = store.split_once("async fn mark_processed(").unwrap().1;
+        assert!(dealt_with.contains("db.looked_at_again(lease.owner(), wrap_id)"));
         let this = code(include_str!("sign_out.rs"));
         assert_eq!(this.matches("remove_confirmed_keys(").count(), 1);
         assert_eq!(
@@ -955,7 +958,12 @@ mod tests {
             assert!(again < load.find(read).expect(read), "{read}");
         }
         // Between planning and removing, the member has said yes to what stays.
+        // What the checks are asked with: the real answers, not a constant.
+        assert!(this.contains("recipient_keys: inbox_key::recipient_keys_enabled(),"));
         let settle = this.split_once("async fn settle_keys(").unwrap().1;
+        assert!(settle.contains(
+            "let is_admin = |pubkey: String| async move { fetch_is_admin(&pubkey).await };"
+        ));
         let (before, after) = settle.split_once("remove_within(&owner, &plan").unwrap();
         assert!(before.contains("if answer(left).await != Choice::Keep { return false; }"));
         assert!(before.contains("if !live() { return false; } let plan = plan("));

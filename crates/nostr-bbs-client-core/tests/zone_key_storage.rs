@@ -217,9 +217,13 @@ async fn a_tab_left_open_cannot_hide_the_grants_of_removed_keys() {
     db.look_again_at_removed(&a).await.unwrap();
     let mail = Some(vec!["mail".to_string()]);
     assert_eq!(list(&db, "processed_wraps:r").await, mail);
-    // Once: later sign-ins do not open the grant again.
+    // Noted until it is dealt with, and then no longer.
+    let again = db.look_again_at_removed(&a).await.unwrap();
+    assert_eq!(again, ["g1"]);
+    db.looked_at_again(&a, "g1").await.unwrap();
     let note = key_owner::look_again_id(&a);
     assert_eq!(db.get_zone_kv(&note).await.unwrap(), None);
+    assert!(db.look_again_at_removed(&a).await.unwrap().is_empty());
 }
 
 #[wasm_bindgen_test]

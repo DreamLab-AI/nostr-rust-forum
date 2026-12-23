@@ -1475,15 +1475,24 @@ impl LiveStore {
     }
 
     async fn process(&self, event: NostrEvent) {
-        let fresh = self.seen.try_update_value(|s| s.insert(event.id.clone()));
-        if fresh != Some(true) {
-            return;
-        }
         // an event already in flight when the table closed finds the store
         // gone, before or after the unwrap: drop it
         let Some(signer) = self.signer.try_get_value() else {
             return;
         };
+        // an extension opens a message only when the member lets it
+        let (store, again) = (*self, event.clone());
+        let retry = move || {
+            let event = again.clone();
+            wasm_bindgen_futures::spawn_local(async move { store.process(event).await });
+        };
+        let Some(signer) = crate::dm::opening::open_for_reader(&event, &signer, retry) else {
+            return;
+        };
+        let fresh = self.seen.try_update_value(|s| s.insert(event.id.clone()));
+        if fresh != Some(true) {
+            return;
+        }
         let unwrapped = unwrap_gift_with_signer_kind(&event, signer.as_ref(), RUMOR_KIND).await;
         let Ok(unwrapped) = unwrapped else {
             return; // a DM or a zone-key grant: not ours

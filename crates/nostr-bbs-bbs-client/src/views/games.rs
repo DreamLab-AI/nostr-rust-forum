@@ -804,6 +804,8 @@ fn LivePokerTable(table: poker::AssetTable) -> impl IntoView {
                 </button>
             </div>
 
+            <crate::components::OpenMessages note=nostr_bbs_client_core::dm::opening::AT_THE_TABLE />
+
             {move || live.error.get().map(|e| view! { <div class="bbs-alert bbs-alert-err">{e}</div> })}
             {move || live.notice.get().map(|n| view! { <div class="bbs-alert">{n}</div> })}
 

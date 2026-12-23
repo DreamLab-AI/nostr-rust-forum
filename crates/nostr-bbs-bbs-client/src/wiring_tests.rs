@@ -93,9 +93,22 @@ fn the_key_check_is_offered_with_a_button_that_starts_it() {
 }
 
 #[test]
+fn signing_out_settles_the_stored_keys_first() {
+    assert!(code(include_str!("app.rs")).contains("<SignOutDialog />"));
+    let page = code(include_str!("views/system.rs"));
+    assert!(page.contains("sign_out.request("));
+    assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    let view = code(include_str!("components.rs"));
+    let dialog = view.split_once("fn SignOutDialog()").unwrap().1;
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+    assert!(dialog.contains("sign_out.choose(Choice::Stay)"));
+    assert!(dialog.contains("show_what_stayed();"));
+}
+
+#[test]
 fn held_messages_are_offered_with_a_button_and_a_switch() {
     let view = code(include_str!("components.rs"));
-    let view = view.split_once("fn OpenMessages()").unwrap().1;
+    let view = view.split_once("fn OpenMessages(").unwrap().1;
     let button = between(view, "<button", "</button>");
     assert!(button.contains("on:click=move |_| mail.open()"));
     assert!(button.contains("button.get().map(|b| b.label)"));
@@ -120,14 +133,18 @@ fn an_extension_is_not_asked_at_start_for_messages_already_announced() {
 }
 
 #[test]
-fn signing_out_settles_the_stored_keys_first() {
-    assert!(code(include_str!("app.rs")).contains("<SignOutDialog />"));
-    let page = code(include_str!("views/system.rs"));
-    assert!(page.contains("sign_out.request("));
-    assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+fn a_closed_post_offers_the_way_to_its_key_in_place() {
+    let thread = code(include_str!("views/thread.rs"));
+    let locked = between(&thread, "PageCard::Locked { id }) =>", ".into_any()");
+    assert!(locked.contains("<KeyOffer />"));
+    assert!(thread.contains("{closed.then(|| view! { <KeyOffer /> })}"));
     let view = code(include_str!("components.rs"));
-    let dialog = view.split_once("fn SignOutDialog()").unwrap().1;
-    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
-    assert!(dialog.contains("sign_out.choose(Choice::Stay)"));
-    assert!(dialog.contains("show_what_stayed();"));
+    let offer = view.split_once("fn KeyOffer()").unwrap().1;
+    assert!(offer.contains("on:click=move |_| keys.check()"));
+}
+
+#[test]
+fn a_live_table_shows_the_button_its_messages_wait_for() {
+    let table = code(include_str!("views/games.rs"));
+    assert!(table.contains("OpenMessages note="));
 }

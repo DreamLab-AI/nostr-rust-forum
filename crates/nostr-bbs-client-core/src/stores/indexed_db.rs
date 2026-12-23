@@ -695,11 +695,14 @@ impl ForumDb {
 
     /// At `owner`'s sign-in, before the wraps dealt with are read: take the
     /// grants of keys their last sign-out removed off that list again, with
-    /// the notes that would hide them ([`key_owner::look_again_id`]).
-    pub async fn look_again_at_removed(&self, owner: &Owner) -> Result<(), JsValue> {
+    /// the notes that would hide them ([`key_owner::look_again_id`]). Returns
+    /// the grants. They stay noted until each is dealt with
+    /// ([`looked_at_again`](Self::looked_at_again)), because an extension may
+    /// not open them in this session.
+    pub async fn look_again_at_removed(&self, owner: &Owner) -> Result<Vec<String>, JsValue> {
         let again = key_owner::look_again_id(owner);
         if self.get_zone_kv(&again).await?.is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let tx = self
             .db
@@ -717,8 +720,23 @@ impl ForumDb {
                 put_list_in(&kv, &id, &list).await?;
             }
         }
-        // Last, so that a failure before it leaves the note for the next time.
-        idb_request_result(&kv.delete(&JsValue::from_str(&again))?).await?;
+        Ok(grants)
+    }
+
+    /// Take the grant `id` off the note [`Self::look_again_at_removed`] reads.
+    pub async fn looked_at_again(&self, owner: &Owner, id: &str) -> Result<(), JsValue> {
+        let note = key_owner::look_again_id(owner);
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
+        let kv = tx.object_store(STORE_ZONE_KV)?;
+        let mut list: Vec<String> = list_in(&kv, &note).await?;
+        list.retain(|w| w != id);
+        if list.is_empty() {
+            idb_request_result(&kv.delete(&JsValue::from_str(&note))?).await?;
+        } else {
+            put_list_in(&kv, &note, &list).await?;
+        }
         Ok(())
     }
 

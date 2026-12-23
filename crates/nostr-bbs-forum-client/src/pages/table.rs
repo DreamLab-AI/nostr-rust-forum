@@ -2106,6 +2106,8 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                 </div>
             </div>
 
+            <crate::components::open_messages::OpenMessages note=crate::dm::opening::AT_THE_TABLE />
+
             {move || live.error.get().map(|e| view! {
                 <p class="text-sm text-red-400" role="alert">{e}</p>
             })}

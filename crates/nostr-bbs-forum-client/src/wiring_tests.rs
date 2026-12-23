@@ -143,9 +143,31 @@ fn the_key_check_is_offered_with_a_button_that_starts_it() {
 }
 
 #[test]
+fn every_way_to_sign_out_settles_the_stored_keys_first() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("<crate::components::sign_out_dialog::SignOutDialog />"));
+    for (page, call) in [
+        (app, "sign_out.request("),
+        (code(include_str!("pages/settings.rs")), "sign_out.request("),
+        (
+            code(include_str!("components/welcome_onboarding.rs")),
+            "leave.request(",
+        ),
+    ] {
+        assert!(page.contains(call));
+        assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    }
+    let dialog = code(include_str!("components/sign_out_dialog.rs"));
+    assert!(dialog.contains("on_close=stay"), "closing it is staying");
+    assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
+    assert!(dialog.contains("show_what_stayed();"));
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+}
+
+#[test]
 fn held_messages_are_offered_with_a_button_and_a_switch() {
     let view = code(include_str!("components/open_messages.rs"));
-    let view = view.split_once("fn OpenMessages()").unwrap().1;
+    let view = view.split_once("fn OpenMessages(").unwrap().1;
     let button = between(view, "<button", "</button>");
     assert!(button.contains("on:click=move |_| mail.open()"));
     assert!(button.contains("button.get().map(|b| b.label)"));
@@ -169,23 +191,26 @@ fn held_messages_are_offered_with_a_button_and_a_switch() {
 }
 
 #[test]
-fn every_way_to_sign_out_settles_the_stored_keys_first() {
-    let app = code(include_str!("app.rs"));
-    assert!(app.contains("<crate::components::sign_out_dialog::SignOutDialog />"));
-    for (page, call) in [
-        (app, "sign_out.request("),
-        (code(include_str!("pages/settings.rs")), "sign_out.request("),
-        (
-            code(include_str!("components/welcome_onboarding.rs")),
-            "leave.request(",
-        ),
-    ] {
-        assert!(page.contains(call));
-        assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
-    }
-    let dialog = code(include_str!("components/sign_out_dialog.rs"));
-    assert!(dialog.contains("on_close=stay"), "closing it is staying");
-    assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
-    assert!(dialog.contains("show_what_stayed();"));
-    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+fn a_closed_post_offers_the_way_to_its_key_in_place() {
+    let thread = code(include_str!("pages/thread.rs"));
+    let locked = thread
+        .rsplit_once("PageCard::Locked { id } => {")
+        .unwrap()
+        .1;
+    let locked = between(locked, "let note", ".into_any()");
+    assert!(locked.contains("key_offer::key_offer_for(note)"));
+    let body = thread.split_once("fn PostBody(").unwrap().1;
+    let body = between(body, "let offer =", "{media_urls");
+    assert!(body.starts_with(" crate::components::key_offer::key_offer_for(&content);"));
+    assert!(body.contains("{offer}"));
+    let bubble = code(include_str!("components/message_bubble.rs"));
+    assert!(bubble.contains("key_offer::key_offer_for(&content)"));
+    let offer = code(include_str!("components/key_offer.rs"));
+    assert!(offer.contains("on:click=move |_| keys.check()"));
+}
+
+#[test]
+fn a_live_table_shows_the_button_its_messages_wait_for() {
+    let table = code(include_str!("pages/table.rs"));
+    assert!(table.contains("OpenMessages note="));
 }

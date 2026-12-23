@@ -63,7 +63,7 @@ pub enum KeyPhase {
     Stalled,
 }
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::grant_paging::GrantScope;
 use super::UnwrapError;
@@ -202,6 +202,9 @@ pub struct GrantBacklog {
     /// The oldest `created_at` of a wrap that ended
     /// [`WrapOutcome::UnreadableBySigner`] this sign-in.
     floor: Option<u64>,
+    /// Wraps an extension has not been asked to open yet, with their
+    /// `created_at`.
+    held: HashMap<String, u64>,
 }
 
 impl GrantBacklog {
@@ -224,7 +227,25 @@ impl GrantBacklog {
             retrying: HashSet::new(),
             markers_due: HashSet::new(),
             floor: None,
+            held: HashMap::new(),
         }
+    }
+
+    /// Wrap `id` waits for the member to have it opened. Nothing is being
+    /// done about it, so no page waits for it; the marker's floor keeps the
+    /// next session from skipping it.
+    pub fn wrap_held(&mut self, id: &str, created_at: u64) {
+        self.held.insert(id.to_string(), created_at);
+    }
+
+    /// Wrap `id` has been opened and is about to be processed.
+    pub fn wrap_opened(&mut self, id: &str) {
+        self.held.remove(id);
+    }
+
+    /// Whether a signer failed on a wrap for good this sign-in.
+    pub fn left_unread(&self) -> bool {
+        self.floor.is_some()
     }
 
     /// A wrap began processing. Not progress by itself: a wrap that starts
@@ -249,9 +270,9 @@ impl GrantBacklog {
     }
 
     /// The floor to store with this sign-in's markers (see
-    /// [`WrapOutcome::UnreadableBySigner`]).
+    /// [`WrapOutcome::UnreadableBySigner`] and [`GrantBacklog::wrap_held`]).
     pub fn marker_floor(&self) -> Option<u64> {
-        self.floor
+        self.held.values().copied().chain(self.floor).min()
     }
 
     /// Wraps whose latest attempt was retryable.
@@ -381,6 +402,25 @@ mod tests {
         let mut b = GrantBacklog::new(false, 0.0);
         b.scope_delivered(GrantScope::Identity, true, 1.0);
         assert!(b.settled(), "a member with no grants must not wait forever");
+    }
+
+    #[test]
+    fn a_wrap_waiting_for_the_member_holds_no_page_but_is_not_skipped_later() {
+        let mut b = GrantBacklog::new(false, 0.0);
+        b.wrap_held("old", 10);
+        b.wrap_held("new", 20);
+        b.scope_delivered(GrantScope::Identity, true, 1.0);
+        assert!(b.settled(), "nothing is being opened");
+        assert!(b.marker_writable());
+        assert_eq!(b.marker_floor(), Some(10));
+        assert!(!b.left_unread(), "it was not tried");
+        b.wrap_opened("old");
+        assert_eq!(b.marker_floor(), Some(20));
+        b.wrap_started();
+        b.wrap_done(2.0, "new", 20, WrapOutcome::UnreadableBySigner);
+        b.wrap_opened("new");
+        assert_eq!(b.marker_floor(), Some(20));
+        assert!(b.left_unread());
     }
 
     #[test]
