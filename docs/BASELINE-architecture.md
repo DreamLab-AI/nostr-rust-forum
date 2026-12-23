@@ -40,7 +40,7 @@ delivery and trust levels live in the sibling doc `IDENTITY-keys-and-trust.md`.
 
 ### Workspace topology
 
-A Cargo workspace (`resolver = "2"`, `edition = "2021"`, `rust-version = "1.85"`,
+A Cargo workspace (`resolver = "2"`, `edition = "2021"`, `rust-version = "1.89"`,
 `Cargo.toml`) of 20 member crates (counted at `0065dd9`; the layer list below
 names the original four layers and is not exhaustive: poker, sidestr-admin,
 zone-migrate, jev and governance-probe have since joined) (`Cargo.toml`
