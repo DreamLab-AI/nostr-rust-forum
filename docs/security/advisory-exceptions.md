@@ -8,14 +8,13 @@ under "Review of 2026-12-23"; it was due by 2026-11-20.
 
 | Advisory | Dependency path / rationale | Removal target |
 |---|---|---|
-| RUSTSEC-2025-0141 | `bincode 1.3.3` through `gloo-worker`; unmaintained, with no known vulnerability. Browser-only serialization path. | Remove when Gloo replaces bincode or the client moves off `gloo-worker`. |
-| RUSTSEC-2024-0384 | `instant 0.1.13` is target-specific legacy browser timing code, through `nostr 0.44.8` for `wasm32` only; unmaintained, with no known vulnerability. | Remove when the workspace moves to a `nostr` release without `instant`. |
+| RUSTSEC-2024-0384 | `instant 0.1.13` is target-specific legacy browser timing code, through `nostr 0.44.8` for `wasm32` only; unmaintained, with no known vulnerability. | Remove with the move to `nostr` 0.45, which no longer depends on `instant`. That is separate planned work: it needs a port of the code that uses `nostr`, and it is a breaking change for the published `nostr-bbs-core`, four of whose public functions expose `nostr` types. |
 | RUSTSEC-2024-0436 | `paste 1.0.15` is a compile-time macro dependency of Leptos, of the number libraries under `candle-core` (`gemm`, `pulp`) and of `tokenizers` (tests of `nostr-bbs-sealed-search` only); unmaintained and absent at runtime. | Remove when Leptos, `candle-core`'s tree and `tokenizers` have all dropped it. |
 | RUSTSEC-2026-0173 | `proc-macro-error2 2.0.1` is a compile-time dependency of the Leptos macros and of `age`'s i18n macro (`i18n-embed-fl`); unmaintained and absent at runtime. | Remove when both Leptos and `age` have dropped it. |
 | RUSTSEC-2026-0543 | `chrono 0.4.45` enters through two crates: `solid-pod-rs` (date handling in its WAC/JSON-LD and provisioning code), and `worker 0.8.5`, on which the relay, auth, pod, preview and search workers are built. Informational "unmaintained" advisory with no known vulnerability and no patched release. Not a direct dependency of this workspace. | Remove when both `solid-pod-rs` and `worker` have dropped `chrono`. One of them alone does not end the exception. |
 | RUSTSEC-2026-0367, -0368, -0369, -0429, -0545, -0546, -0547, -0548 | `zip 7.4.0` enters only through `candle-core 0.9.2`, which reads the sealed-search model file. No affected function is called and no affected feature is enabled: see "The archive library (`zip`)" below. | Move to `candle-core` 0.11.1 or later together with the next rebuild of the search index, not before: `docs/runbooks/sealed-search-incremental.md`, "Planned with the next index rebuild". |
 | RUSTSEC-2026-0374 | `basic-toml 0.1.10` is a build-time dependency of `i18n-config` (via `age`'s i18n macros); unmaintained, no known vulnerability. | Remove when `age`/`i18n-embed` drop it. |
-| RUSTSEC-2026-0620 | `curve25519-dalek 4.1.3` enters only through `age 0.11.5` -> `x25519-dalek 2.0.1` (encryption of the sealed-search index and of attachments). The bug is in the AVX-512 backend, which in 4.0.0-4.1.3 is compiled only by a nightly toolchain; this workspace pins `stable` in `rust-toolchain.toml`, and the browser clients and Workers are `wasm32`, which has no AVX-512. The advisory also states that the x-only multiplication `x25519-dalek` uses is unaffected. The only fixed release is 5.1.0, which `x25519-dalek 2` cannot use. Added 2026-11-29. | Remove when `age` moves to an `x25519-dalek` built on `curve25519-dalek` >= 5.1.0. Re-review if the toolchain ever leaves stable. |
+| RUSTSEC-2026-0620 | `curve25519-dalek 4.1.3` enters only through `age 0.11.5` -> `x25519-dalek 2.0.1` (encryption of the sealed-search index and of attachments). The bug is in the AVX-512 backend, which in 4.0.0-4.1.3 is compiled only by a nightly toolchain; this workspace pins `stable` in `rust-toolchain.toml`, and the browser clients and Workers are `wasm32`, which has no AVX-512. The advisory also states that the x-only multiplication `x25519-dalek` uses is unaffected. The only fixed release is 5.1.0, which `x25519-dalek 2` cannot use. Added 2026-11-29. | Remove with the move to `age` 0.13, which resolves to `curve25519-dalek` 5.1.0. It needs Rust 1.87 and goes with the rise of the minimum Rust version for `candle-core` (see below). Two things to settle in that change: `age` 0.13 refuses identities in lower case, so an attachment link whose key is in lower case would stop opening (the links our clients write are in upper case); and it marks the X25519 calls we use as deprecated. Re-review if the toolchain ever leaves stable. |
 
 Exceptions suppress CI warnings, not vulnerabilities in application-owned
 code. A newly published vulnerability or a change in deployment target must
@@ -76,13 +75,13 @@ not read those files and stay open.
 Every row was compared with `Cargo.lock` on `main` and with the advisory
 database, and every dependency path with `cargo tree -i` over all workspace
 members, features and targets. No exception was added and
-two ended.
+two ended. A third, `bincode`, ended the same day with the move to `gloo` 0.13.
 
 | Advisory | Result |
 |---|---|
 | RUSTSEC-2026-0097 (`rand`) | **No longer applies.** The locked versions, 0.8.8, 0.9.5 and 0.10.3, have the fix. Row and ignore entry removed. |
 | RUSTSEC-2026-0221 (`event-listener`) | **No longer applies.** The locked version, 5.4.2, has the fix. Row and ignore entry removed. |
-| RUSTSEC-2025-0141 (`bincode`) | Stays. Only through `gloo-worker`, from `gloo`. `gloo-worker` 0.7.0 no longer depends on `bincode`; 0.5.0 is locked. |
+| RUSTSEC-2025-0141 (`bincode`) | **No longer applies.** It came in only through `gloo-worker` 0.5.0, from `gloo` 0.11. `gloo` 0.13 brings `gloo-worker` 0.7.0, which does not depend on it. Row and ignore entries removed. |
 | RUSTSEC-2024-0384 (`instant`) | Stays. Only through `nostr` 0.44.8, for `wasm32` only. `nostr` 0.45.11 no longer depends on it. |
 | RUSTSEC-2024-0436 (`paste`) | Stays. Path corrected: also through `candle-core`'s tree and `tokenizers`. `leptos` 0.8.23 still depends on it. |
 | RUSTSEC-2026-0173 (`proc-macro-error2`) | Stays. Path corrected: also through `age`. |
@@ -91,8 +90,8 @@ two ended.
 | RUSTSEC-2026-0620 (`curve25519-dalek`) | Stays. Only through `age`. The toolchain is still stable. `age` 0.13.0 uses `x25519-dalek` 3, which is built on `curve25519-dalek` 5. |
 | the eight `zip` ids | Stay, for the reasons above. |
 
-The newer `gloo-worker`, `nostr` and `age` releases were read for their
-dependencies only. None was tried here.
+`age` 0.13.0 and `nostr` 0.45.11 were tried on a scratch branch and not taken; the
+table above says what each would need.
 
 ## Advisory drift and the watch list
 
