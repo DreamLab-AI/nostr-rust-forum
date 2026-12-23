@@ -26,7 +26,7 @@ finish because concurrent rotations collided. NIP-171's random per-rotation revi
 that, and our single relay can enforce one key per zone and epoch, which the draft cannot promise
 across relays.
 
-Production holds 502 zone-encrypted posts across 3 zones, 430 of them already sealed under
+Production holds [figure recorded privately] zone-encrypted posts across [figure recorded privately] zones, [figure recorded privately] of them already sealed under
 ADR-2017, and the epoch secrets live only in admin browsers. Posts encrypted from the start are
 signed over their ciphertext, so re-sealing them is impossible; the ADR-2017 migrator refuses an
 inner event that carries `zk`.

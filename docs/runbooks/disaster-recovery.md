@@ -34,13 +34,13 @@ Verified 2026-10-20 (UTC). `C` = `--config crates/nostr-bbs-relay-worker/wrangle
 | D1 `nostr-bbs-auth` | WebAuthn credentials, challenges, members, invitations, username reservations, agent_jobs, broker and ledger tables (25 tables) | `wrangler d1 export nostr-bbs-auth --remote $C --output auth.sql` | as above | export verified 2026-10-20; **import not rehearsed** |
 | D1 Time Travel (both) | point-in-time history (retention depends on the Cloudflare plan; confirm it, not verified here) | `wrangler d1 time-travel info <db> $C` | `wrangler d1 time-travel restore <db> --bookmark=<id> $C` (destructive, in place) | `info` verified; `restore` **deliberately not run** |
 | Durable Object (relay) | session state only, rebuilt on reconnect | none needed | none needed | by design |
-| KV `POD_META` `8ec8759a…` | pod metadata, 125 keys | `wrangler kv bulk get <keys.json> --namespace-id <id> --remote` (open beta) | `wrangler kv bulk put` | key count verified; bulk get not run |
-| KV `SEARCH_CONFIG` `440b1f07…` | search config, 1 key | as above | as above | key count verified |
-| R2 `dreamlab-pods` (config: `nostr-bbs-pods`) | pod files, 1,051 objects, 15.2 MB | none in wrangler (see §7) | `wrangler r2 object put` per object | `r2 bucket info` verified |
-| R2 `dreamlab-vectors` (config: `nostr-bbs-vectors`) | search vectors, 1 object, 18.8 kB | none in wrangler | rebuildable by the search worker | `r2 bucket info` verified |
+| KV `POD_META` `8ec8759a…` | pod metadata | `wrangler kv bulk get <keys.json> --namespace-id <id> --remote` (open beta) | `wrangler kv bulk put` | key count verified; bulk get not run |
+| KV `SEARCH_CONFIG` `440b1f07…` | search config | as above | as above | key count verified |
+| R2 `dreamlab-pods` (config: `nostr-bbs-pods`) | pod files | none in wrangler (see §7) | `wrangler r2 object put` per object | `r2 bucket info` verified |
+| R2 `dreamlab-vectors` (config: `nostr-bbs-vectors`) | search vectors | none in wrangler | rebuildable by the search worker | `r2 bucket info` verified |
 
-The relay holds 7,987 rows across its tables at rehearsal time (events 2,439;
-event_tags 4,527; admin_log 301; broker_cases 254; channel_zones 115; others smaller).
+Record each table's row count privately at every export: the comparison after a
+restore (§3) needs them.
 
 ## 2. Procedure: SAFE-READ then WRITE, in this order
 
@@ -68,7 +68,7 @@ event_tags 4,527; admin_log 301; broker_cases 254; channel_zones 115; others sma
 ## 3. Hazard: the `event_tags` trigger, and the drop-only rule
 
 `wrangler d1 export` emits `CREATE TABLE` statements first and `CREATE TRIGGER`
-statements last (observed: 8,053 statements, tables before triggers). So **importing
+statements last (observed: tables before triggers). So **importing
 into a database that already has `trg_event_tags_ai_v2` fires the trigger for every
 inserted `events` row and doubles `event_tags`**; `event_tags` has no primary key to
 reject the duplicates. Rules:
@@ -81,7 +81,7 @@ reject the duplicates. Rules:
 - `reset-db` deletes `events`, `whitelist` and the tombstones (`deleted_events`, `deleted_addresses`), and `event_tags`
   via `trg_event_tags_ad`. It leaves `channel_zones`, `profiles` and the governance tables, and the relay's cron later
   restores decision envelopes from their decision rows. It is not a restore tool; do not use it as the first step of one.
-- After any restore compare `event_tags` against the source (4,527 at rehearsal) and
+- After any restore compare `event_tags` against the source (its count at the export) and
   the trigger count (3). A doubled `event_tags` is the signature of this hazard.
 
 ## 4. Time Travel path
@@ -105,8 +105,8 @@ Counted 2026-10-20 with `wrangler kv key list --namespace-id <id> --remote`.
 
 | Namespace | Id | Keys | Nature |
 |---|---|---|---|
-| POD_META | `8ec8759ab40d4709a831bf6b0e5241eb` | 125 | durable, back up |
-| SEARCH_CONFIG | `440b1f07ff224fb8ad644e094c6766c0` | 1 | durable, back up |
+| POD_META | `8ec8759ab40d4709a831bf6b0e5241eb` | present (record the count privately) | durable, back up |
+| SEARCH_CONFIG | `440b1f07ff224fb8ad644e094c6766c0` | present | durable, back up |
 | auth-worker-admin-kv | `761619675e114d53ab92d3895cd8c274` | 0 | empty |
 | dreamlab-admin-kv | `b294deb03d3a49df9ccb9bee41bcb5ef` | 0 | empty |
 | pod-worker-admin-kv | `9e414a16557a4c4b82a1c5dbffbd26b2` | 0 | empty |
@@ -172,14 +172,14 @@ prefer a D1 export restore whenever one exists.
 | Source | production relay D1 `97c77d23-…` (live name `dreamlab-relay`), SELECT and export only |
 | Scratch DB | `nostr-bbs-relay-restore-rehearsal`, `8239259f-74dc-468b-8d2d-840db0c50ff0`, created 10:49:03Z, deleted |
 | Export | `wrangler d1 export nostr-bbs-relay --remote --config crates/nostr-bbs-relay-worker/wrangler.toml --output relay-rehearsal.sql`, exit 0, sha256 `ae52029f…32f0` |
-| Import | `wrangler d1 execute nostr-bbs-relay-restore-rehearsal --remote --file relay-rehearsal.sql --yes`, exit 0, 8,053 queries in 719 ms, final bookmark `00000000-000005e5-…` |
-| Compare | per-table `count(*)` over the 21 user tables, production (SELECT) versus scratch: **identical** (total 7,987 rows each, `event_tags` 4,527, `events` 2,439); `sqlite_master` object counts identical (39 indexes, 21 tables, 3 triggers) |
+| Import | `wrangler d1 execute nostr-bbs-relay-restore-rehearsal --remote --file relay-rehearsal.sql --yes`, exit 0 (record the duration privately), final bookmark `00000000-000005e5-…` |
+| Compare | per-table `count(*)` over the 21 user tables, production (SELECT) versus scratch: **identical**, `events` and `event_tags` included; `sqlite_master` object counts identical (39 indexes, 21 tables, 3 triggers) |
 | Drift control | production bookmark `0000a738-0000011f-…` before and after both count queries: unchanged |
 | Outcome | **PASS.** Restore into an empty D1 reproduced rows, indexes and triggers. `event_tags` equalled production, so the §3 hazard did not occur on an empty target |
 | Teardown | `wrangler d1 delete nostr-bbs-relay-restore-rehearsal --skip-confirmation`: "Deleted … successfully"; `d1 list` then shows only `dreamlab-relay` and `dreamlab-auth` |
 | Not covered | auth DB import; Time Travel `restore`; KV and R2 restore; the import-into-populated-DB hazard (documented from the export's statement order, not triggered) |
 
-Notes: the brief expected `event_tags` = 4,515 and 7,964 total rows; production had
-since grown to 4,527 and 7,987, and scratch matched production, not the earlier
-figures. `d1 list` reports `num_tables: 0` for both DBs, a display quirk and not
+Notes: production had grown since the counts taken before the rehearsal, and scratch
+matched production, not the earlier counts. Compare with counts taken at the export,
+which are recorded privately. `d1 list` reports `num_tables: 0` for both DBs, a display quirk and not
 evidence of emptiness.

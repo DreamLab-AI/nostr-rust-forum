@@ -1865,8 +1865,8 @@ review (two blocking seam bugs fixed), Codex gpt-6-astra cross-vendor audit, dee
 ### Upgrade Phase 0 and 1: backup discipline and interop hygiene (2026-10-20)
 
 Phase 0: `docs/runbooks/disaster-recovery.md` and `scripts/dr-export.sh`. One restore rehearsal
-was run into a scratch D1 and deleted; per-table counts matched production exactly (21 tables,
-7,987 rows). The runbook records that the live account names its D1 and R2 resources
+was run into a scratch D1 and deleted; per-table counts matched production exactly, in all
+21 tables. The runbook records that the live account names its D1 and R2 resources
 `dreamlab-*` while every config in this repo says `nostr-bbs-*`; D1 binds by UUID, R2 by name.
 
 Phase 1, all additive or correctness fixes, no wire change: core 1.0.0-beta.19 accepts NIP-17

@@ -7,12 +7,10 @@
 //! queries for every kind-40/42 event it let through (`channel_zones` for the
 //! channel, then the viewer's whitelist row again for zone access), and
 //! `resolve_viewer_context` re-read the viewer's device-owner and cohort rows on
-//! every frame. A forum tab opening a 50-message channel cost ~110 D1 queries;
-//! a client re-sending a subscription every 15 seconds cost seven queries and
-//! three writes a time. On a production instance that alone consumed ~70% of
-//! D1's free-tier daily row-read budget before a single human read anything,
-//! and one busy evening exhausted it — the relay then served nothing to anyone
-//! until midnight UTC.
+//! every frame. Opening a channel cost D1 queries for every message in it, and a
+//! client re-sending a subscription cost several queries and writes each time.
+//! An idle tab could so use up a daily row-read budget, after which the relay
+//! serves nothing to anyone until the budget is renewed.
 //!
 //! # What it does
 //!
