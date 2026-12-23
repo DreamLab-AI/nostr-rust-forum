@@ -13,6 +13,7 @@ match it.
 | `blocked: kanban_card_zone_mismatch` | the card version's zone is not its stored board's |
 | `blocked: kanban_board_zone_fixed` | the board version's zone is not the stored one's (an admin's own boards are exempt) |
 | `blocked: kanban_reference_zone_mismatch` | an intent, approval request or calendar event about a board does not carry that board's zone |
+| `blocked: kanban_zone_empty` | a board's or card's zone tag names no zone: its value is empty or missing (admins included) |
 | `blocked: kanban_request_unclear_tag` | an approval request says something twice, or leaves it blank |
 | `blocked: kanban_request_missing_tag` | an approval request lacks a tag every card move has |
 | `blocked: kanban_request_other_case` | an approval request also claims to be about something other than a card move |
@@ -52,6 +53,28 @@ wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
 A card whose board is not stored is not listed; it is judged by its own zone tag until the board exists.
 
 The file names members' keys and private zones: delete it afterwards.
+
+## Boards and cards that name no zone
+
+The relay refuses a board or card whose zone tag names no zone, whoever signs it. A zone with an empty id is refused when
+the configuration is checked, and left out if it is deployed all the same. Nothing stored earlier is changed or deleted.
+To count and find it (event ids, no names, no text):
+
+```
+wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
+  --command "$(grep -v '^--' scripts/sql/kanban-empty-zones.sql)"
+```
+
+Empty `results`: nothing to do. Otherwise no row should stay as it is, because its author may have meant a zone and the tag
+does not say which:
+
+- `zone` is `null` (a tag with no value): take these first. Ask the author which zone was meant.
+- `zone` is empty text (an empty value): these are an administrator's own. Decide which zone was meant.
+- `zone` is a name: another tag on the same event names that zone. Check with the author that it is the right one.
+
+The author then deletes the board or card and publishes it again with the right zone, the board before its cards, or
+with no zone tag if none was meant. If the author cannot be reached, an administrator deletes it by id. Agree with the
+administrators what happens to a board before removing it.
 
 ## What refers to a card
 

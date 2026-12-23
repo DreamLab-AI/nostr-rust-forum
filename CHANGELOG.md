@@ -12,6 +12,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
     twice, blank or missing, a claim to another case or panel, or a board that is none. The builders' requests, and an
     agent's with its result, are stored as before. Whether the card exists and what it says is still the approver's check.
+  - The relay refuses a board or card whose zone tag names no zone (`kanban_zone_empty`), admins included. A zone with an
+    empty id fails config validation, and the relay leaves it out. `scripts/sql/kanban-empty-zones.sql` counts what was
+    stored before; nothing is deleted.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox

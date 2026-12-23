@@ -18,6 +18,7 @@ use nostr_bbs_core::governance::{KIND_ACTION_REQUEST, KIND_ACTION_RESPONSE};
 use nostr_bbs_core::{
     decision_request_link, is_kanban_approval_request, is_kanban_case_d, is_kanban_kind,
     parse_coord, read_zone_tag, KanbanCard, KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
+    ZONE_TAG,
 };
 
 use super::nip_handlers::ViewerContext;
@@ -33,6 +34,9 @@ pub(crate) const CARD_ZONE_REFUSAL: &str = "blocked: kanban_card_zone_mismatch";
 
 /// Refusal: a board version's zone tag is not the stored board's.
 pub(crate) const BOARD_ZONE_REFUSAL: &str = "blocked: kanban_board_zone_fixed";
+
+/// Refusal: a board's or card's zone tag names no zone.
+pub(crate) const EMPTY_ZONE_REFUSAL: &str = "blocked: kanban_zone_empty";
 
 /// Refusal: an event about a card or board does not carry its board's zone.
 pub(crate) const QUOTE_ZONE_REFUSAL: &str = "blocked: kanban_reference_zone_mismatch";
@@ -74,17 +78,30 @@ pub(crate) fn board_of(event: &NostrEvent) -> Option<(String, String)> {
     Some((pubkey.to_string(), d.to_string()))
 }
 
+/// Whether `event` has a zone tag that names no zone: one with an empty value, or
+/// with none.
+fn names_no_zone(event: &NostrEvent) -> bool {
+    event
+        .tags
+        .iter()
+        .any(|t| t.first().is_some_and(|n| n == ZONE_TAG) && t.get(1).is_none_or(String::is_empty))
+}
+
 /// The zone whose write access `event` needs (`None`: no zone), or why it is
 /// refused whatever access its author has.
 ///
 /// A card must carry its stored board's zone, admins' cards included: clients
 /// show no other. A board must carry the zone it is stored with, except an
-/// admin's own. With no board stored, the event's own tag is all there is.
+/// admin's own. With no board stored, the event's own tag is all there is. A
+/// zone tag that names no zone is refused, whoever signs.
 pub(crate) fn write_zone(
     event: &NostrEvent,
     board: &StoredBoard,
     is_admin: bool,
 ) -> Result<Option<String>, &'static str> {
+    if names_no_zone(event) {
+        return Err(EMPTY_ZONE_REFUSAL);
+    }
     let own = read_zone_tag(event);
     match board {
         StoredBoard::Unknown => return Err(BOARD_LOOKUP_REFUSAL),
@@ -873,6 +890,63 @@ mod tests {
                 .collect();
             assert_eq!(by_rule, expected);
         }
+    }
+
+    /// A tag that names no zone is no board's or card's, whoever signs, and
+    /// whatever is stored.
+    #[test]
+    fn a_zone_tag_that_names_no_zone_is_refused() {
+        for bad in [t(&["zone"]), t(&["zone", ""]), t(&["zone", "", "family"])] {
+            for (mut e, stored) in [
+                (board(None), vec![]),
+                (board(None), vec![board(Some(""))]),
+                (board(Some("family")), vec![board(Some("family"))]),
+                (card(None), vec![]),
+                (card(None), vec![board(Some(""))]),
+                (card(Some("family")), vec![board(Some("family"))]),
+            ] {
+                e.tags.push(bad.clone());
+                for is_admin in [false, true] {
+                    let answer = write_zone(&e, &lookup(&stored, &e), is_admin);
+                    assert_eq!(answer, Err(EMPTY_ZONE_REFUSAL), "{:?}", e.tags);
+                }
+            }
+        }
+    }
+
+    /// The operator's query counts what was stored before that rule.
+    #[test]
+    fn the_operators_query_counts_boards_and_cards_that_name_no_zone() {
+        const QUERY: &str = include_str!("../../../../scripts/sql/kanban-empty-zones.sql");
+        let bare = |mut e: NostrEvent| {
+            e.tags.push(t(&["zone"]));
+            e
+        };
+        let conn = db(&[
+            board(Some("")),
+            card(Some("")),
+            card(Some("")),
+            bare(card(None)),
+            bare(card(Some("family"))),
+            card(Some("family")),
+            card(None),
+        ]);
+        let mut query = conn.prepare(QUERY).unwrap();
+        let rows: Vec<(i64, Option<String>, i64)> = query
+            .query_map([], |r| {
+                Ok((r.get("kind")?, r.get("zone")?, r.get("events")?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let zone = |z: &str| Some(z.to_string());
+        let expected = [
+            (30301, zone(""), 1),
+            (30302, None, 1),
+            (30302, zone(""), 2),
+            (30302, zone("family"), 1),
+        ];
+        assert_eq!(rows, expected);
     }
 
     // -- What quotes a card ----------------------------------------------------

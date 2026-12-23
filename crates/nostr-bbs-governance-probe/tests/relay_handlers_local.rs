@@ -88,6 +88,7 @@ fn the_handlers_ask_the_rules() {
         events(&url, &admin, &member).await;
         cards(&url, [&admin, &member, &writer, &reader]).await;
         requests(&url, &admin, &writer).await;
+        empty_zones(&url, &admin, &member).await;
         removals(&url, &base, &admin, &member).await;
         routes(&base, &admin, &member).await;
     };
@@ -414,6 +415,36 @@ async fn requests(url: &str, admin: &Identity, writer: &Identity) {
                 session.query(ask).await.unwrap().is_empty(),
                 "stored: {why}"
             );
+        }
+    }
+}
+
+/// A board or card whose zone tag names no zone is not stored, whoever signs.
+async fn empty_zones(url: &str, admin: &Identity, member: &Identity) {
+    let now = now_secs();
+    for who in [admin, member] {
+        let mut session = RelaySession::connect(url, who).await.unwrap();
+        for (n, zone) in [&["zone", ""][..], &["zone"][..]].into_iter().enumerate() {
+            let d = format!("no-zone-{now}-{n}");
+            let coord = format!("30301:{}:{d}", who.pubkey());
+            let board: &[&[&str]] = &[
+                &["d", &d],
+                &["title", "B"],
+                &["col", "todo", "To do", "0"],
+                zone,
+            ];
+            let card: &[&[&str]] = &[
+                &["d", &d],
+                &["a", &coord],
+                &["title", "T"],
+                &["s", "todo"],
+                zone,
+            ];
+            for (kind, tags) in [(30301, board), (30302, card)] {
+                let event = signed(who, kind, now, tags, "");
+                let answer = session.publish(&event, who).await.unwrap();
+                refused(&answer, "kanban_zone_empty");
+            }
         }
     }
 }
