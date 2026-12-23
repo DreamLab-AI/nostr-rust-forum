@@ -1124,3 +1124,228 @@ fn a_stored_event_that_was_altered_is_not_trusted() {
     let answer = signed(peer.sign(&mut engine, "last", &draft, now_secs()));
     assert_eq!(answer.content, "x");
 }
+
+/// Hold the lock that a denial holds while it is made.
+fn denying(rig: &Rig) -> files::Lock {
+    files::Lock::wait(&rig.state().join("answers.lock")).expect("lock")
+}
+
+/// While the owner is turning a request down, the signer hands out nothing for
+/// it: neither what was approved, nor an event signed before a kill.
+#[test]
+fn nothing_leaves_while_a_denial_is_being_made() {
+    let rig = Rig::new("", "");
+    let (mut engine, peer, id) = one_waiting(&rig);
+    approve(&rig, &id, NOW);
+    let lock = denying(&rig);
+    assert!(engine.poll(NOW).is_empty(), "approved");
+    drop(lock);
+    deny(&rig, &id);
+    let answers = engine.poll(NOW);
+    assert_eq!(refused(Some(peer.read(&answers[0], NOW))), "denied");
+
+    let rig = Rig::new("", "");
+    let (peer, _, id, _) = signed_and_waiting(&rig);
+    let mut engine = rig.start(now_secs());
+    let lock = denying(&rig);
+    assert!(engine.poll(now_secs()).is_empty(), "signed before a kill");
+    drop(lock);
+    let withdrawn = approvals::deny(rig.state(), &id, now_secs()).expect("deny");
+    assert!(withdrawn.is_some());
+    let answers = engine.poll(now_secs());
+    let answer = peer.read(&answers[0], now_secs());
+    assert_eq!(refused(Some(answer)), "denied");
+}
+
+/// The same when the client asks again just then.
+#[test]
+fn asking_again_gives_nothing_while_a_denial_is_being_made() {
+    let rig = Rig::new("", "");
+    let (peer, draft, id, _) = signed_and_waiting(&rig);
+    let mut engine = rig.start(now_secs());
+    let lock = denying(&rig);
+    let answer = peer.sign(&mut engine, "2", &draft, now_secs());
+    assert_eq!(refused(answer), "internal");
+    drop(lock);
+    let withdrawn = approvals::deny(rig.state(), &id, now_secs()).expect("deny");
+    assert!(withdrawn.is_some());
+    let answer = peer.sign(&mut engine, "3", &draft, now_secs());
+    assert_eq!(refused(answer), "denied");
+}
+
+/// Kills `deny` for good just after it recorded the denial, or just after it
+/// destroyed the stored event.
+#[cfg(target_os = "linux")]
+const KILLED_WHILE_DENYING: &str = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static void at(const char *point) {
+    const char *chosen = getenv("KILLED_WHEN");
+    if (chosen && !strcmp(chosen, point)) kill(getpid(), SIGKILL);
+}
+int rename(const char *from, const char *to) {
+    int r = syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 0);
+    if (r == 0 && strstr(to, "/denied/")) at("recorded");
+    return r;
+}
+int unlink(const char *path) {
+    int r = syscall(SYS_unlinkat, AT_FDCWD, path, 0);
+    if (r == 0 && strstr(path, "/signed/")) at("destroyed");
+    return r;
+}
+"#;
+
+/// Run `deny` and kill it at `point`, before it has answered.
+#[cfg(target_os = "linux")]
+fn deny_killed(rig: &Rig, id: &str, point: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    let run = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"))
+        .args(["deny", "--state"])
+        .arg(rig.state())
+        .arg(id)
+        .stdin(std::process::Stdio::null())
+        .env(
+            "LD_PRELOAD",
+            common::preloaded(rig.state(), "denying", KILLED_WHILE_DENYING),
+        )
+        .env("KILLED_WHEN", point)
+        .output()
+        .expect("run");
+    assert_eq!(run.status.signal(), Some(9), "{point}: {run:?}");
+    assert!(run.stdout.is_empty(), "{run:?}");
+    let answer = rig.state().join(format!("pending/{id}.deny"));
+    assert!(!answer.exists(), "killed too late");
+}
+
+/// The denials in the log that name an event as withdrawn.
+#[cfg(target_os = "linux")]
+fn withdrawals(rig: &Rig) -> Vec<String> {
+    let (log, _) = audit::read(rig.state()).expect("log");
+    log.into_iter()
+        .filter_map(|e| e.reason)
+        .filter(|r| r.contains("withdrawn"))
+        .collect()
+}
+
+/// The signer runs, the denial is recorded, and `deny` got no further. The
+/// stored event is still there and must stay there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stored_event_does_not_leave_once_its_denial_is_recorded() {
+    let rig = Rig::new("", "");
+    let (peer, draft, id, stored) = signed_and_waiting(&rig);
+    let mut engine = rig.start(now_secs());
+    deny_killed(&rig, &id, "recorded");
+    assert!(stored.exists());
+    let answers = engine.poll(now_secs());
+    let answer = peer.read(&answers[0], now_secs());
+    assert_eq!(refused(Some(answer)), "denied");
+    let answer = peer.sign(&mut engine, "2", &draft, now_secs());
+    assert_eq!(refused(answer), "denied");
+}
+
+/// The same for a request that was never signed, if it is approved after that.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_approval_is_not_signed_once_a_denial_is_recorded() {
+    let rig = Rig::new("", "");
+    let now = now_secs();
+    let mut engine = rig.start(now);
+    let peer = rig.client("drafts", Grant::default(), None, now);
+    peer.connect(&mut engine, now);
+    assert!(peer.sign(&mut engine, "1", &reply("x", now), now).is_none());
+    let id = waiting(&rig).remove(0);
+    deny_killed(&rig, &id, "recorded");
+    approve(&rig, &id, now_secs());
+    let answers = engine.poll(now_secs());
+    let answer = peer.read(&answers[0], now_secs());
+    assert_eq!(refused(Some(answer)), "denied");
+    let stored = std::fs::read_dir(rig.state().join("signed"));
+    assert_eq!(stored.expect("directory").count(), 0, "nothing was signed");
+}
+
+/// The log says that the event was withdrawn, once, wherever `deny` was killed
+/// and whoever finishes it: a new start, the signer that runs, or the owner who
+/// types `deny` again. A start removes a stored event that is left over.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_denial_is_finished_and_logged() {
+    for point in ["recorded", "destroyed"] {
+        for finished_by in ["a new start", "the running signer", "the owner"] {
+            let what = format!("killed when {point}, finished by {finished_by}");
+            let rig = Rig::new("", "");
+            let (peer, _, id, stored) = signed_and_waiting(&rig);
+            let event = std::fs::read_to_string(&stored).expect("read");
+            let event: serde_json::Value = serde_json::from_str(&event).expect("json");
+            let event = event["event"]["id"].as_str().expect("an id");
+            let running = (finished_by == "the running signer").then(|| rig.start(now_secs()));
+            deny_killed(&rig, &id, point);
+            assert_eq!(stored.exists(), point == "recorded", "{what}");
+            if finished_by == "the owner" {
+                let withdrawn = approvals::deny(rig.state(), &id, now_secs());
+                assert_eq!(withdrawn.expect("deny").as_deref(), Some(event), "{what}");
+            }
+            let mut engine = running.unwrap_or_else(|| {
+                let engine = rig.start(now_secs());
+                assert!(!stored.exists(), "{what}");
+                engine
+            });
+            let answers = engine.poll(now_secs());
+            assert_eq!(answers.len(), 1, "{what}");
+            let answer = peer.read(&answers[0], now_secs());
+            assert_eq!(refused(Some(answer)), "denied", "{what}");
+            assert!(waiting(&rig).is_empty(), "{what}");
+            drop(engine);
+            assert!(rig.start(now_secs()).poll(now_secs()).is_empty(), "{what}");
+            assert!(!stored.exists(), "{what}");
+            let logged = withdrawals(&rig);
+            assert_eq!(logged.len(), 1, "{what}: {logged:?}");
+            assert!(logged[0].contains(event), "{what}: {logged:?}");
+        }
+    }
+}
+
+/// The error about a damaged file names the field and what belongs there. What
+/// stands there instead may be anybody's text and is not repeated.
+#[test]
+fn a_damaged_stored_event_is_named_by_its_field_only() {
+    let rig = Rig::new("", "");
+    let (_, _, _, stored) = signed_and_waiting(&rig);
+    let good = std::fs::read_to_string(&stored).expect("read");
+    let good: serde_json::Value = serde_json::from_str(&good).expect("json");
+    let (words, number) = (serde_json::json!("ZQ words"), serde_json::json!(77_441_177));
+    for (field, wrong, wanted) in [
+        ("/client", &number, "text"),
+        ("/request", &number, "text"),
+        ("/signed_at", &words, "a whole number"),
+        ("/event", &words, "an object"),
+        ("/event/id", &number, "text"),
+        ("/event/pubkey", &number, "text"),
+        ("/event/created_at", &words, "a whole number"),
+        ("/event/kind", &words, "a whole number"),
+        ("/event/tags", &words, "lists of text"),
+        ("/event/content", &number, "text"),
+        ("/event/sig", &number, "text"),
+    ] {
+        let mut damaged = good.clone();
+        *damaged.pointer_mut(field).expect("a field") = wrong.clone();
+        files::replace_private(&stored, &damaged.to_string()).expect("write");
+        let keys = keys::AgentKeys::open(rig.state(), common::PASSPHRASE).expect("unlock");
+        let start = nostr_bbs_agent_signer::engine::Engine::start;
+        let why = start(rig.state(), rig.policy.clone(), keys, now_secs());
+        let why = why.expect_err("refused").to_string();
+        let name = field[1..].replace('/', ".");
+        assert!(why.contains(&format!("{name} is not {wanted}")), "{why}");
+        let file = stored.file_name().and_then(|n| n.to_str()).expect("name");
+        assert!(why.contains(file), "{why}");
+        for value in ["ZQ", "77441177"] {
+            assert!(!why.contains(value), "{why}");
+        }
+    }
+}

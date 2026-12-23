@@ -156,6 +156,9 @@ pub(crate) enum Answer {
 struct Denial {
     event_id: String,
     denied_at: u64,
+    /// The event that was signed before and is withdrawn by this, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawn: Option<String>,
 }
 
 /// An event that was signed, kept so the same draft is not signed twice.
@@ -362,7 +365,8 @@ pub fn approve(
 /// before it answered, the event is withdrawn: its stored copy, the only one,
 /// is destroyed before this returns, and its id is given back. The denial is
 /// written first and wins over a stored event, so a kill in between lets
-/// nothing out.
+/// nothing out. It names the withdrawn event, so whoever finishes the denial
+/// after a kill, the next start or a second `deny`, can still say so.
 ///
 /// # Errors
 ///
@@ -378,14 +382,56 @@ pub fn deny(state_dir: &Path, id: &str, now: u64) -> Result<Option<String>, Erro
     let item: Waiting = serde_json::from_str(&files::read_private(&path)?)
         .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
     let signed = signed_for(state_dir, &item)?;
-    keep_denied(state_dir, &item, now)?;
+    let withdrawn = match &signed {
+        Some(id) => Some(id.clone()),
+        None => withdrawn_by_denial(state_dir, &item)?,
+    };
+    keep_denied(state_dir, &item, withdrawn.clone(), now)?;
     if signed.is_some() {
-        let path = signed_file(state_dir, &draft_digest(&item.draft)?);
-        std::fs::remove_file(&path).map_err(|e| Error::io("remove", &path, e))?;
-        files::sync_parent(&path)?;
+        destroy(&signed_file(state_dir, &draft_digest(&item.draft)?))?;
     }
-    files::create_private(&answer, signed.as_deref().unwrap_or_default())?;
-    Ok(signed)
+    files::create_private(&answer, withdrawn.as_deref().unwrap_or_default())?;
+    Ok(withdrawn)
+}
+
+fn destroy(path: &Path) -> Result<(), Error> {
+    std::fs::remove_file(path).map_err(|e| Error::io("remove", path, e))?;
+    files::sync_parent(path)
+}
+
+/// The event that a denial of `item` withdrew, if the denial was recorded. The
+/// owner's command may have been killed before it wrote its answer.
+pub(crate) fn withdrawn_by_denial(
+    state_dir: &Path,
+    item: &Waiting,
+) -> Result<Option<String>, Error> {
+    let denial = find_denial(state_dir, &draft_digest(&item.draft)?)?;
+    Ok(denial
+        .filter(|d| d.event_id == item.id)
+        .and_then(|d| d.withdrawn))
+}
+
+/// Finish, at start, what a killed `deny` left: destroy a stored event whose
+/// denial is recorded, and write the answer for a request whose event was
+/// withdrawn. The signer then answers and logs it like any other denial.
+pub(crate) fn finish_denials(state_dir: &Path, window: u64, now: u64) -> Result<(), Error> {
+    let _lock = lock_answers(state_dir)?;
+    for path in signed_files(state_dir)? {
+        let digest = path.file_stem().and_then(|n| n.to_str());
+        if was_denied(state_dir, digest.unwrap_or_default(), window, now)? {
+            destroy(&path)?;
+        }
+    }
+    for item in list(state_dir)? {
+        let answer = waiting_file(state_dir, &item.id, "deny");
+        if answer.exists() {
+            continue;
+        }
+        if let Some(id) = withdrawn_by_denial(state_dir, &item)? {
+            files::create_private(&answer, &id)?;
+        }
+    }
+    Ok(())
 }
 
 /// The id of a signed event that was handed to its client, found by the start
@@ -415,13 +461,29 @@ fn require_waiting(state_dir: &Path, id: &str) -> Result<(), Error> {
 }
 
 /// Remember that the owner turned this down.
-pub(crate) fn keep_denied(state_dir: &Path, item: &Waiting, now: u64) -> Result<(), Error> {
+pub(crate) fn keep_denied(
+    state_dir: &Path,
+    item: &Waiting,
+    withdrawn: Option<String>,
+    now: u64,
+) -> Result<(), Error> {
     let denial = Denial {
         event_id: item.id.clone(),
         denied_at: now,
+        withdrawn,
     };
     let name = format!("{}.json", draft_digest(&item.draft)?);
     files::replace_private(&denied_dir(state_dir).join(name), &to_json(&denial)?)
+}
+
+fn find_denial(state_dir: &Path, digest: &str) -> Result<Option<Denial>, Error> {
+    let path = denied_dir(state_dir).join(format!("{digest}.json"));
+    if !path.exists() {
+        return Ok(None);
+    }
+    serde_json::from_str(&files::read_private(&path)?)
+        .map(Some)
+        .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))
 }
 
 /// Whether the owner turned down this post, under any date, within `window`.
@@ -431,13 +493,8 @@ pub(crate) fn was_denied(
     window: u64,
     now: u64,
 ) -> Result<bool, Error> {
-    let path = denied_dir(state_dir).join(format!("{digest}.json"));
-    if !path.exists() {
-        return Ok(false);
-    }
-    let denial: Denial = serde_json::from_str(&files::read_private(&path)?)
-        .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
-    Ok(now.saturating_sub(denial.denied_at) < window)
+    let denial = find_denial(state_dir, digest)?;
+    Ok(denial.is_some_and(|d| now.saturating_sub(d.denied_at) < window))
 }
 
 fn signed_file(state_dir: &Path, digest: &str) -> PathBuf {
@@ -459,6 +516,41 @@ fn signed_files(state_dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(out)
 }
 
+/// Why `text` is no stored event: the first field that does not fit, and what
+/// belongs there. The JSON library's own message would repeat what stands there.
+fn misfit(text: &str) -> String {
+    use serde_json::Value;
+    let Ok(whole) = serde_json::from_str::<Value>(text) else {
+        return "not a stored event: it is not JSON".into();
+    };
+    let is_tags = |v: &Value| {
+        let is_tag = |t: &Value| t.as_array().is_some_and(|t| t.iter().all(Value::is_string));
+        v.as_array().is_some_and(|tags| tags.iter().all(is_tag))
+    };
+    let is_optional_text = |v: &Value| v.is_null() || v.is_string();
+    let fields: [(&str, &str, &dyn Fn(&Value) -> bool); 11] = [
+        ("client", "text", &Value::is_string),
+        ("request", "text", &is_optional_text),
+        ("signed_at", "a whole number", &Value::is_u64),
+        ("event", "an object", &Value::is_object),
+        ("event.id", "text", &Value::is_string),
+        ("event.pubkey", "text", &Value::is_string),
+        ("event.created_at", "a whole number", &Value::is_u64),
+        ("event.kind", "a whole number", &Value::is_u64),
+        ("event.tags", "lists of text", &is_tags),
+        ("event.content", "text", &Value::is_string),
+        ("event.sig", "text", &Value::is_string),
+    ];
+    for (name, wanted, fits) in fields {
+        let found = whole.pointer(&format!("/{}", name.replace('.', "/")));
+        // `request` may be missing.
+        if !fits(found.unwrap_or(&Value::Null)) {
+            return format!("not a stored event: {name} is not {wanted}");
+        }
+    }
+    "not a stored event".into()
+}
+
 /// Read a stored event and check it: whole, with a good id and signature, and
 /// for the draft its file is named after.
 fn read_signed(path: &Path) -> Result<Signed, Error> {
@@ -469,8 +561,8 @@ fn read_signed(path: &Path) -> Result<Signed, Error> {
             path.display()
         ))
     };
-    let signed: Signed = serde_json::from_str(&files::read_private(path)?)
-        .map_err(|e| bad(format!("not a stored event ({e})")))?;
+    let text = files::read_private(path)?;
+    let signed: Signed = serde_json::from_str(&text).map_err(|_| bad(misfit(&text)))?;
     let event = &signed.event;
     verify_event_strict(event).map_err(|_| bad("its id or signature is wrong".into()))?;
     let digest = draft_digest(&Draft {
@@ -560,5 +652,57 @@ pub(crate) fn prune(state_dir: &Path, window: u64, now: u64) {
                 let _ = std::fs::remove_file(&path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `deny` comes while the signer is answering, so it has to wait, and then
+    /// finds that the answer has gone. Nothing here goes by the clock: `deny`
+    /// says when it has come to the lock, or ends without having come to one.
+    #[test]
+    fn a_denial_waits_for_an_answer_that_is_leaving() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let state = dir.path().join("state");
+        files::create_private_dir(&state).expect("directory");
+        prepare(&state).expect("prepare");
+        let mut item = Waiting {
+            id: String::new(),
+            agent: "a".repeat(64),
+            client: "c".repeat(64),
+            request_id: "1".into(),
+            draft: Draft {
+                kind: 42,
+                created_at: 1_000,
+                tags: Vec::new(),
+                content: "x".into(),
+            },
+            zone: None,
+            queued_at: 1_000,
+        };
+        item.id = item.event_id(1_000);
+        save(&state, &item).expect("save");
+
+        let answering = lock_answers(&state).expect("lock");
+        let (told, came) = std::sync::mpsc::channel();
+        let denied = std::thread::scope(|threads| {
+            let deny = threads.spawn(|| {
+                files::ABOUT_TO_WAIT.set(Some(told));
+                let denied = deny(&state, &item.id, 1_001);
+                files::ABOUT_TO_WAIT.set(None);
+                denied
+            });
+            let waits = came.recv().is_ok();
+            clear(&state, &item.id).expect("clear");
+            drop(answering);
+            let denied = deny.join().expect("deny");
+            assert!(waits, "deny did not wait: {denied:?}");
+            denied
+        });
+        let why = denied.expect_err("too late").to_string();
+        assert!(why.contains("nothing is waiting"), "{why}");
+        assert!(!waiting_file(&state, &item.id, "deny").exists());
     }
 }
