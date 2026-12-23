@@ -421,24 +421,47 @@ pub fn admin_global_count_target(
     Some((kind, f.since, f.until))
 }
 
+/// Whether an event's NIP-40 `expiration` has passed at the bound time `{now}`,
+/// in SQL over `events.tags`: the rule of `storage::nip40_expired`. The first
+/// `expiration` tag with a value decides, read as Rust reads a `u64` (digits
+/// after at most one `+`); any other value never expires. The NUL is looked for
+/// in the value as stored, because `substr` and `GLOB` stop at one. A value
+/// beyond SQLite's integers is cast to the largest, which is still in the
+/// future.
+fn sql_expired(now: &str) -> String {
+    format!(
+        "COALESCE((SELECT v <> '' AND v NOT GLOB '*[^0-9]*' AND instr(raw, char(0)) = 0 \
+           AND CAST(v AS INTEGER) < {now} \
+         FROM (SELECT raw, CASE WHEN raw GLOB '+*' THEN substr(raw, 2) ELSE raw END AS v \
+         FROM (SELECT json_extract(j.value, '$[1]') AS raw FROM json_each(events.tags) j \
+          WHERE j.type = 'array' AND json_array_length(j.value) >= 2 \
+            AND json_extract(j.value, '$[0]') = 'expiration' \
+          ORDER BY j.key LIMIT 1))), 0)"
+    )
+}
+
 /// Exact, unclamped count of every kind-42 (or kind-40) event for an ADMIN reader.
 ///
 /// The generic COUNT path materialises matches and stops at the filter's
-/// `limit` (500 by default), so the admin Overview showed 500 for a forum of
-/// ~242k messages. `grouped` is one aggregate row (`ch` is a constant label,
-/// there is no per-channel grouping: an admin reads every zone, so no per-zone
-/// decision is needed); `exceptions` returns the events carrying an
-/// `expiration` tag, bounded by the caller, for NIP-40 filtering. Expiring
-/// events are told apart through `event_tags`: the total is a covering count on
-/// the kind index, minus the (rare) expiring ones, so no row's JSON tags are
-/// parsed. The expiring ones are read from their tags: `CROSS JOIN` looks each
-/// up by id, where `id IN (…)` let SQLite open every event of the kind. Limit:
-/// the exceptions are read up to the frame row cap (10,000); beyond that
-/// expiring events are under-counted.
+/// `limit` (500 by default), so the admin Overview showed 500 for a large
+/// relay. `grouped` is one aggregate row (`ch` is a constant label, there is no
+/// per-channel grouping: an admin reads every zone, so no per-zone decision is
+/// needed) of the events without an `expiration` tag; `exceptions` returns
+/// those that have one and have not expired at `now`, for the per-event read
+/// decision. Expiring events are told apart through `event_tags`: the total is
+/// a covering count on the kind index, minus the (rare) expiring ones, each
+/// looked up by id. `CROSS JOIN` keeps that order; without it SQLite may open
+/// every event of the kind (`index_choice_tests`).
+///
+/// `exceptions` asks for one row more than `MAX_ROWS_PER_FRAME`, by which
+/// `storage::cut_rows` tells a full answer from a cut one. The expired are left
+/// out before that cut, so they never take the place of one that counts, and
+/// the cut is in id order, so the same relay always gives the same answer.
 pub fn build_admin_kind_count(
     kind: u64,
     since: Option<u64>,
     until: Option<u64>,
+    now: u64,
 ) -> ChannelCountQueries {
     let mut b = Binds { params: Vec::new() };
     let mut range = String::new();
@@ -452,19 +475,23 @@ pub fn build_admin_kind_count(
         "FROM (SELECT DISTINCT event_id FROM event_tags WHERE name = 'expiration') x \
          CROSS JOIN events ON events.id = x.event_id WHERE events.kind = {kind}{range}"
     );
-    let params = b.params;
+    let grouped = FilterQuery {
+        sql: format!(
+            "SELECT 'all' AS ch, \
+             (SELECT COUNT(*) FROM events WHERE events.kind = {kind}{range}) \
+             - (SELECT COUNT(*) {expiring}) AS n"
+        ),
+        params: b.params.clone(),
+    };
+    let expired = sql_expired(&b.int(now as i64));
     ChannelCountQueries {
-        grouped: FilterQuery {
-            sql: format!(
-                "SELECT 'all' AS ch, \
-                 (SELECT COUNT(*) FROM events WHERE events.kind = {kind}{range}) \
-                 - (SELECT COUNT(*) {expiring}) AS n"
-            ),
-            params: params.clone(),
-        },
+        grouped,
         exceptions: FilterQuery {
-            sql: format!("SELECT {EVENT_COLUMNS} {expiring}"),
-            params,
+            sql: format!(
+                "SELECT {EVENT_COLUMNS} {expiring} AND NOT {expired} ORDER BY events.id LIMIT {}",
+                super::storage::MAX_ROWS_PER_FRAME + 1
+            ),
+            params: b.params,
         },
     }
 }
@@ -1817,7 +1844,7 @@ mod query_builder_tests {
         let c = db();
         store(&c, &events);
         let count = |since, until| -> (i64, usize) {
-            let q = build_admin_kind_count(42, since, until);
+            let q = build_admin_kind_count(42, since, until, 2_000);
             let n: i64 = c
                 .query_row(
                     &q.grouped.sql,

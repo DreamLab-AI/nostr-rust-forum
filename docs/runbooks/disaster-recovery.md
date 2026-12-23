@@ -59,7 +59,9 @@ restore (§3) needs them.
 
 4. Prefer Time Travel for "bad write or bad migration inside the Time Travel retention window" (see §4).
 5. For loss or corruption beyond that, create a fresh D1 and import the export (§3).
-   Rehearse into a scratch DB first and compare counts.
+   Rehearse into a scratch DB first and compare counts. Do not run `ANALYZE` or
+   `PRAGMA optimize` on the fresh DB before the import is complete (why:
+   `applying-pending-relay-schema-changes.md`, section 4).
 6. Re-point bindings (`database_id`) only after the counts match; redeploy workers
    from the host shell, not from here.
 
