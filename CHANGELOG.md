@@ -15,6 +15,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The relay refuses a board or card whose zone tag names no zone (`kanban_zone_empty`), admins included. A zone with an
     empty id fails config validation, and the relay leaves it out. `scripts/sql/kanban-empty-zones.sql` counts what was
     stored before; nothing is deleted.
+  - Whoever approves a card move is also shown the board's title, in a box of its own.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox

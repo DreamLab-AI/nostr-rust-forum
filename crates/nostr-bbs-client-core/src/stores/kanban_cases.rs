@@ -29,6 +29,8 @@ pub const REQUESTER_TEXT_LABEL: &str = "Written by the requester, not checked";
 /// What an approver is shown of a kanban request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownMove {
+    /// The board's title.
+    pub board: String,
     /// The card's title, from the board.
     pub title: String,
     /// The card's description, from the board.
@@ -51,6 +53,7 @@ pub fn shown_move(
         format!("{} ({})", column.name, column.id)
     };
     Ok(ShownMove {
+        board: board.title.clone(),
         title: card.title,
         description: card.description,
         target,
@@ -565,6 +568,7 @@ mod tests {
     fn board() -> KanbanBoard {
         let tags: &[&[&str]] = &[
             &["d", "board1"],
+            &["title", "Family board"],
             &["col", "todo", "To do", "0"],
             &["col", "done", "Done", "1"],
             &["zone", "family"],
@@ -623,6 +627,7 @@ mod tests {
         assert_eq!(
             shown(&asking_for("Real", "text", "done")),
             CaseCard::Shown(ShownMove {
+                board: "Family board".into(),
                 title: "Real".into(),
                 description: "text".into(),
                 target: "Done (done)".into(),
@@ -751,6 +756,7 @@ mod tests {
         let mut other = entry(&[]);
         other.d_tag = "vc-elev-x".into();
         let shown = CaseCard::Shown(ShownMove {
+            board: "B".into(),
             title: "T".into(),
             description: String::new(),
             target: "done".into(),
