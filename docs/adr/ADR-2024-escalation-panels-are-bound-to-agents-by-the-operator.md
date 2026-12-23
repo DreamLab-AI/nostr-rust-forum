@@ -4,7 +4,7 @@ title: Escalation panels are bound to agents by the operator, never selected by 
 date: 2026-10-19
 decision_status: accepted
 implementation_status: partial
-activation_status: inactive
+activation_status: staged
 supersedes: []
 superseded_by: []
 verified_commit: 4a9b4ff
@@ -186,3 +186,20 @@ hand split is `governance::parse_panel_address`, which lower-cases the pubkey an
 to the same parser. Tests `client_and_relay_resolve_a_noncanonical_panel_a_tag_the_same_way` and
 `an_ack_bound_by_a_noncanonical_address_binds_to_nothing`, which failed at `7839fc7e`; commit `b8a32807`. Both
 principles of the ADR-2010 note of the same date (after review 17) apply.
+
+## Note (2026-12-23): built, on `main`, and deployed in `warn`
+
+Several notes above say "not merged" or "not deployed", which was true when they were written. Decisions 1 to 4
+(`70a40569`), the case prefix and the client's preview are on `main`, and have been deployed since kit `1.0.0-beta.25`,
+with `GOVERNANCE_PANEL_BINDING` and `GOVERNANCE_CASE_NAMESPACE` unset, which means `warn`: the relay stores the answer it
+gave before and logs where the bound one differs. `activation_status` moves from `inactive` to `staged` for that reason.
+The header's `acceptance_boundary` still describes the record's text as verified at `4a9b4ff`.
+
+Left before `enforce`, which is the owner's decision for each of the two switches:
+
+- **`GOVERNANCE_PANEL_BINDING`:** an operator key publishes each agent's panel, its `tp-*` tags are checked (without them
+  low cases become medium), an admin binds the agent to it, and the `warn` log shows no unexpected difference.
+- **`GOVERNANCE_CASE_NAMESPACE`:** an admin gives each agent a case prefix, and `vault propose` stops using a bare digest as
+  its case id. Until then this switch stays at `warn`.
+
+PR #104, where this text was first proposed, is closed: its text is above, unchanged.
