@@ -137,6 +137,20 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+- **The pod worker blocks scripts in every file it serves, and shows only a short list of types in the browser**,
+  `nostr-bbs-pod-worker`. No migration, and no stored file is changed.
+  - Every answer, errors included, carries `Content-Security-Policy: default-src 'none'; media-src 'self'; sandbox` and
+    `X-Content-Type-Options: nosniff`.
+  - A video that anyone with its link gets without signing in is answered with `Access-Control-Allow-Origin: null`, and
+    no `Access-Control-Allow-Credentials`, when it is asked for with `Origin: null`: the browser's own page around a video
+    does that in newer Chromium.
+  - JPEG, PNG, WebP, GIF, AVIF and BMP pictures, MP4 and WebM videos, plain text and JSON are shown when opened by their
+    link. MOV is on the list too, but Chromium saves it and plays it only inside a page. **Everything else is a download**:
+    HTML, SVG, XML and PDF files too. The WebID profile page still opens. Pictures inside other pages, SVG included, still
+    show, and apps that fetch files see no difference.
+  - An upload whose `Content-Type` is not one media type is refused (415 `bad_content_type`). The others are stored in one
+    spelling; a parameter such as `codecs=vp8,opus` is kept, in quotes. A stored type that is not one media type is
+    served as `application/octet-stream`.
 - **The pod worker lists a folder for its owner and for a key its access rules name with Read**, `nostr-bbs-pod-worker`. No
   migration, and no stored access rule changes.
   - Other requests for a folder are answered 401, or 403 when signed in. Links to files follow the folder's rules.
