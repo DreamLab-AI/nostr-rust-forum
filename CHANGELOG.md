@@ -7,6 +7,29 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **New `check_request_form`**, `nostr-bbs-core`: whether a kanban approval request has the form an approver could sign
+  for, judged from its tags alone. `card_to_approve` asks it first and accepts the same requests as before. A `board` that
+  is no board's coordinate now reads `CardCheckRefusal::BadBoard`, where it read `NotForThisBoard`, and a request without
+  `card_text` reads `TextNotNamed` before anything is said of its case, board or card. A `KanbanBoard` built by hand
+  with a key that is not 64 lower-case hex digits is now `BadBoard` too.
+  The relay asks `check_request_form`; a `board` that is not `30301:<64 lower-case hex>:<d>` is refused as
+  `kanban_request_bad_board`.
+- **A write the relay has not answered is no longer called a failure on the kanban boards**, `nostr-bbs-client-core`, both
+  clients.
+  - After 20 seconds without an answer the message says so, and to check whether the write went through before sending it
+    again. A refusal still says that nothing was done, and why.
+  - Trying again replaces what was sent, under the same `d`, so the relay stores one: an approval request for the same
+    card, column and text, and in the BBS client a new card or a dispatch to an agent as well. The page keeps in memory
+    what it sent, with its `d` (a request's is random), until the relay settles it.
+  - An approval request is replaced only while no card can name it. Once the relay has stored it and the card is about to
+    be marked, asking again makes a new request, so a card never waits for one that was replaced. An approval of a request
+    that was replaced is refused, and a request that was already decided on is not replaced: the member is told, and asks
+    anew.
+  - The buttons for these are off while the relay's answer is awaited.
+  - A card is marked as pending on its newest version, so an edit made while the request was waiting is kept. If its text,
+    or its pending move, was changed meanwhile, the card is left alone and the member is told.
+- **The kanban runbook counts boards and cards that name no zone before the relay is deployed**, and says how to settle one.
+  No code change.
 ### Thread pages: a topic opens on numbered pages of 25 posts (record published; built 2026-11-29)
 
 Decided and recorded in [ADR-2039](docs/adr/ADR-2039-a-thread-opens-on-numbered-pages-addressed-by-the-relay.md) (with its

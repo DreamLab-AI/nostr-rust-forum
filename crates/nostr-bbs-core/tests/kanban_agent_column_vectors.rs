@@ -3,8 +3,9 @@
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::kanban::{
     agent_column, card_to_approve, check_before_move, check_before_pending_move,
-    parse_agent_intent, read_card_result, requests_answering_card, validate_agent_columns,
-    CardInput, KanbanBoard, KanbanCard, PendingMoveState, PinnedRef, RunRef,
+    check_request_form, parse_agent_intent, read_card_result, requests_answering_card,
+    validate_agent_columns, CardInput, KanbanBoard, KanbanCard, PendingMoveState, PinnedRef,
+    RunRef,
 };
 use serde_json::Value;
 
@@ -178,6 +179,15 @@ fn admins(v: &Value) -> impl Fn(&str) -> Option<bool> + '_ {
     move |pk| {
         let failed = unknown.is_some_and(|keys| keys.iter().any(|k| k == pk));
         (!failed).then(|| listed.iter().any(|a| a == pk))
+    }
+}
+
+#[test]
+fn request_form_vectors() {
+    for v in vectors("request_forms") {
+        let got = check_request_form(&event(&v)).map_err(|refusal| format!("{refusal:?}"));
+        let want = v["refusal"].as_str().map_or(Ok(()), |r| Err(r.to_string()));
+        assert_eq!(got, want, "{}", name(&v));
     }
 }
 
