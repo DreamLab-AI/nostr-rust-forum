@@ -197,7 +197,7 @@ check that it still downloads **two hours later**. If confirming an upload
 failed, the hourly sweep would remove every new EPUB.
 
 Cached responses: purge any cache in front of the pod worker after each deploy
-of it. A folder listing fetched earlier can stay in a browser's cache.
+of it.
 
 ## 4. Configure DNS
 
