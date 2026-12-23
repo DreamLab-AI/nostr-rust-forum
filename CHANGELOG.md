@@ -20,6 +20,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     updating, with a button that loads them again.
   - Behaviour change, in force since the approver was first shown the card (KF-80, below): a kanban request has no Amend
     or Delegate button. It is approved as shown, or rejected.
+- **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
+  - The unmaintained `bincode` leaves the lock file, and its advisory exception ends (RUSTSEC-2025-0141).
+  - No message format changes. `bincode` came in through `gloo-worker`, which no code here uses; the search worker and its
+    page exchange plain JavaScript objects, and the worker does not depend on `gloo`.
 - **Signing out removes the account's stored zone keys, where the relay would give them back**, `nostr-bbs-client-core` (both
   clients). No relay or schema change.
   - A key is removed only when the relay has just served a grant that yields the same key, from a current admin. The inbox

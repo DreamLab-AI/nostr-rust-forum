@@ -10,7 +10,6 @@ all-features = true
 # ---------------------------------------------------------------------------
 [advisories]
 ignore = [
-    "RUSTSEC-2025-0141", # unmaintained: transitive dep, no replacement available
     "RUSTSEC-2024-0384", # unmaintained: transitive dep, no replacement available
     "RUSTSEC-2024-0436", # unmaintained: transitive dep, no replacement available
     # Reviewed exceptions are documented with owners and expiries in

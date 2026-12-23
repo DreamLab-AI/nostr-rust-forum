@@ -161,7 +161,7 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = "0.3"
-gloo = "0.11"
+gloo = "0.13"
 
 # Markdown
 comrak = { version = "0.38", default-features = false }
