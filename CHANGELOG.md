@@ -7,6 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The admin message count leaves out expired posts before its row limit**, `nostr-bbs-relay-worker`. No schema change.
+  - On a relay with more than 10,000 expiring posts, those already expired could take the place of ones that count, and
+    the figure came out too low. Below that the count is as before.
+  - When more than 10,000 unexpired ones remain, the answer carries NIP-45's optional `approximate` key; the count is
+    then a lower bound, and the same each time.
+  - For operators: until the join order of the single encrypted-post lookup is pinned, do not run `ANALYZE` or
+    `PRAGMA optimize` on an empty or nearly empty relay database. The schema runbook says why.
 - **With a signing extension, the zone-key sync asks for nothing by itself**, `nostr-bbs-client-core` (both clients). No relay
   or schema change; members whose key the page holds see no change.
   - A message is opened once for the message list, the key sync and the check at sign-out (`dm::opening`). Before, the sync

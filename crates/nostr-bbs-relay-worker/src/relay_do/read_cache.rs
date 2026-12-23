@@ -77,11 +77,10 @@ pub(crate) const COUNT_SUBTRACT_MAX_GAP_SECS: u64 = 86_400;
 /// cheap to redo, and a random id (no messages) must never occupy storage.
 pub(crate) const COUNT_PERSIST_MIN: u64 = 200;
 
-/// Rows per window of a full count, and the pause between windows. D1's
-/// limit is total work per 10-second window, not per statement: with
-/// 10k-row windows and short pauses the 241k-message channel still spent
-/// ~5 s of D1 time in 10 s, hit "overloaded" midway and never finished
-/// (2026-11-26). 2k rows (~40 ms) then 400 ms keeps a count near 10% of D1.
+/// Rows per window of a full count, and the pause between windows: a bound on
+/// the rows read per count, so one request cannot exhaust the database's time.
+/// D1 limits the total work over a period, not per statement, so small windows
+/// need the pause as well.
 pub(crate) const COUNT_WINDOW_ROWS: u32 = 2_000;
 pub(crate) const COUNT_WINDOW_PAUSE_MS: u64 = 400;
 
