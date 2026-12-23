@@ -21,7 +21,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::zone_crypto::key_owner::{self, MintDecision, Owner, PutDecision};
+use crate::zone_crypto::key_owner::{
+    self, LookAgain, MintDecision, Owner, PutDecision, StoredLookAgain,
+};
 use crate::zone_crypto::log_out::{self, Plan};
 use crate::zone_crypto::unbound_tickets::{self, HeldTicket};
 use wasm_bindgen::prelude::*;
@@ -308,6 +310,16 @@ async fn list_in<T: serde::de::DeserializeOwned>(
     Ok(read_list_in(kv, id).await?.unwrap_or_default())
 }
 
+/// The grants noted in record `id` ([`key_owner::look_again_id`]).
+async fn noted_in(
+    kv: &web_sys::IdbObjectStore,
+    id: &str,
+    now: u64,
+) -> Result<Vec<LookAgain>, JsValue> {
+    let list: Vec<StoredLookAgain> = list_in(kv, id).await?;
+    Ok(list.into_iter().map(|n| n.dated(now)).collect())
+}
+
 /// The list in record `id`, empty without one, or `None` if it is unreadable.
 async fn read_list_in<T: serde::de::DeserializeOwned>(
     kv: &web_sys::IdbObjectStore,
@@ -358,6 +370,11 @@ pub struct ForumDb {
 impl ForumDb {
     /// Open (or create) the `members-forum` IndexedDB database.
     pub async fn open() -> Result<Self, JsValue> {
+        // Native builds (the unit tests) have no database, and no strings to
+        // make a `JsValue` of.
+        if cfg!(not(target_arch = "wasm32")) {
+            return Err(JsValue::NULL);
+        }
         let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
         let idb_factory = window
             .indexed_db()?
@@ -680,8 +697,13 @@ impl ForumDb {
             }
             if !plan.unmark.is_empty() {
                 let id = key_owner::look_again_id(owner);
-                let mut list: Vec<String> = list_in(&kv, &id).await?;
-                list.extend(plan.unmark.iter().cloned());
+                let at = (js_sys::Date::now() / 1000.0) as u64;
+                let mut list = noted_in(&kv, &id, at).await?;
+                list.extend(
+                    plan.unmark
+                        .iter()
+                        .map(|id| LookAgain { id: id.clone(), at }),
+                );
                 put_list_in(&kv, &id, &list).await?;
             }
             Ok(())
@@ -695,17 +717,29 @@ impl ForumDb {
 
     /// At `owner`'s sign-in, before the wraps dealt with are read: take the
     /// grants of keys their last sign-out removed off that list again, with
-    /// the notes that would hide them ([`key_owner::look_again_id`]).
-    pub async fn look_again_at_removed(&self, owner: &Owner) -> Result<(), JsValue> {
+    /// the notes that would hide them ([`key_owner::look_again_id`]). Returns
+    /// the grants. They stay noted until each is dealt with
+    /// ([`looked_at_again`](Self::looked_at_again)), because an extension may
+    /// not open them in this session, or too old ([`LookAgain::is_due`]).
+    pub async fn look_again_at_removed(&self, owner: &Owner) -> Result<Vec<String>, JsValue> {
         let again = key_owner::look_again_id(owner);
         if self.get_zone_kv(&again).await?.is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let tx = self
             .db
             .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
         let kv = tx.object_store(STORE_ZONE_KV)?;
-        let grants: Vec<String> = list_in(&kv, &again).await?;
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        let mut noted = noted_in(&kv, &again, now).await?;
+        noted.retain(|n| n.is_due(now));
+        if noted.is_empty() {
+            idb_request_result(&kv.delete(&JsValue::from_str(&again))?).await?;
+            return Ok(Vec::new());
+        }
+        // Always written back: an entry without a time has one from now on.
+        put_list_in(&kv, &again, &noted).await?;
+        let grants: Vec<String> = noted.into_iter().map(|n| n.id).collect();
         let ids = idb_request_result(&kv.get_all_keys()?).await?;
         let ids: js_sys::Array = ids.dyn_into().unwrap_or_else(|_| js_sys::Array::new());
         for id in ids.iter().filter_map(|k| k.as_string()) {
@@ -717,8 +751,24 @@ impl ForumDb {
                 put_list_in(&kv, &id, &list).await?;
             }
         }
-        // Last, so that a failure before it leaves the note for the next time.
-        idb_request_result(&kv.delete(&JsValue::from_str(&again))?).await?;
+        Ok(grants)
+    }
+
+    /// Take the grant `id` off the note [`Self::look_again_at_removed`] reads.
+    pub async fn looked_at_again(&self, owner: &Owner, id: &str) -> Result<(), JsValue> {
+        let note = key_owner::look_again_id(owner);
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(STORE_ZONE_KV, IdbTransactionMode::Readwrite)?;
+        let kv = tx.object_store(STORE_ZONE_KV)?;
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        let mut list = noted_in(&kv, &note, now).await?;
+        list.retain(|n| n.id != id);
+        if list.is_empty() {
+            idb_request_result(&kv.delete(&JsValue::from_str(&note))?).await?;
+        } else {
+            put_list_in(&kv, &note, &list).await?;
+        }
         Ok(())
     }
 

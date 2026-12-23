@@ -1105,8 +1105,10 @@ pub fn is_superseded_refusal(message: &str) -> bool {
     message.contains(REFUSAL_SUPERSEDED)
 }
 
-/// Words for a relay refusal that is about key rotation, or `None`.
-pub fn explain_rotation_refusal(message: &str) -> Option<String> {
+/// Words for a relay refusal that is about key rotation, or `None`. `asks`:
+/// the member's keys are opened by a signing extension, so the new one is
+/// looked for only when the member says so.
+pub fn explain_rotation_refusal(message: &str, asks: bool) -> Option<String> {
     if message.contains(REFUSAL_PENDING) {
         Some(
             "Posting in this zone is paused until an admin rotates the zone key. \
@@ -1115,9 +1117,17 @@ pub fn explain_rotation_refusal(message: &str) -> Option<String> {
         )
     } else if is_superseded_refusal(message) {
         Some(
-            "The zone key has changed and your client is fetching the new one. \
-             Your message was not sent: try again in a moment."
-                .to_string(),
+            if asks {
+                "Your message was not sent: this zone has a new key, which you do not have yet. \
+                 It may be in a private message your signing extension has not opened. Press \
+                 \"Check my keys\", then send again. Without that button, an admin still has to \
+                 send you the key."
+            } else {
+                "Your message was not sent: this zone has a new key, which this page is now \
+                 looking for. Try again in a moment. If that does not help, an admin still has \
+                 to send you the key."
+            }
+            .to_string(),
         )
     } else {
         None
@@ -1825,15 +1835,16 @@ mod tests {
 
     #[test]
     fn the_two_relay_refusals_get_plain_messages() {
-        let p = explain_rotation_refusal("blocked: zone key rotation pending").unwrap();
-        assert!(
-            p.contains("paused until an admin rotates the zone key"),
-            "{p}"
-        );
-        let s = explain_rotation_refusal("blocked: zone key epoch superseded").unwrap();
-        assert!(s.contains("zone key has changed"), "{s}");
-        assert!(s.contains("fetching the new one"), "{s}");
-        assert!(explain_rotation_refusal("rate limited").is_none());
+        for asks in [false, true] {
+            let p = explain_rotation_refusal("blocked: zone key rotation pending", asks).unwrap();
+            assert!(p.contains("paused until an admin rotates the zone key"));
+            assert!(explain_rotation_refusal("rate limited", asks).is_none());
+        }
+        let superseded =
+            |asks| explain_rotation_refusal("blocked: zone key epoch superseded", asks).unwrap();
+        assert!(superseded(false).contains("this page is now looking for"));
+        assert!(superseded(true).contains("Press \"Check my keys\""));
+        assert!(!superseded(true).contains("looking for"));
         assert!(is_superseded_refusal(
             "OK false blocked: zone key epoch superseded"
         ));
@@ -1880,8 +1891,8 @@ mod tests {
         assert_eq!(REFUSAL_SUPERSEDED, "blocked: zone key epoch superseded");
         // And the readers of those refusals still recognise them.
         assert!(is_superseded_refusal(REFUSAL_SUPERSEDED));
-        assert!(explain_rotation_refusal(REFUSAL_PENDING).is_some());
-        assert!(explain_rotation_refusal(REFUSAL_SUPERSEDED).is_some());
+        assert!(explain_rotation_refusal(REFUSAL_PENDING, false).is_some());
+        assert!(explain_rotation_refusal(REFUSAL_SUPERSEDED, false).is_some());
     }
 
     #[test]

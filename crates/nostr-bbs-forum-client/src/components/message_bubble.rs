@@ -271,6 +271,7 @@ pub fn MessageBubble(message: MessageData) -> impl IntoView {
                         <MentionText content=body_text />
                     </div>
                 })}
+                {crate::components::key_offer::key_offer_for(&content)}
 
                 // Media embeds (images, YouTube)
                 {media_urls.into_iter().enumerate().map(|(position, url)| {

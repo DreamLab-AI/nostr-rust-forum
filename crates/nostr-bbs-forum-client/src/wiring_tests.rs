@@ -306,9 +306,31 @@ fn the_key_check_is_offered_with_a_button_that_starts_it() {
 }
 
 #[test]
+fn every_way_to_sign_out_settles_the_stored_keys_first() {
+    let app = code(include_str!("app.rs"));
+    assert!(app.contains("<crate::components::sign_out_dialog::SignOutDialog />"));
+    for (page, call) in [
+        (app, "sign_out.request("),
+        (code(include_str!("pages/settings.rs")), "sign_out.request("),
+        (
+            code(include_str!("components/welcome_onboarding.rs")),
+            "leave.request(",
+        ),
+    ] {
+        assert!(page.contains(call));
+        assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+    }
+    let dialog = code(include_str!("components/sign_out_dialog.rs"));
+    assert!(dialog.contains("on_close=stay"), "closing it is staying");
+    assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
+    assert!(dialog.contains("show_what_stayed();"));
+    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+}
+
+#[test]
 fn held_messages_are_offered_with_a_button_and_a_switch() {
     let view = code(include_str!("components/open_messages.rs"));
-    let view = view.split_once("fn OpenMessages()").unwrap().1;
+    let view = view.split_once("fn OpenMessages(").unwrap().1;
     let button = between(view, "<button", "</button>");
     assert!(button.contains("on:click=move |_| mail.open()"));
     assert!(button.contains("button.get().map(|b| b.label)"));
@@ -332,23 +354,122 @@ fn held_messages_are_offered_with_a_button_and_a_switch() {
 }
 
 #[test]
-fn every_way_to_sign_out_settles_the_stored_keys_first() {
-    let app = code(include_str!("app.rs"));
-    assert!(app.contains("<crate::components::sign_out_dialog::SignOutDialog />"));
-    for (page, call) in [
-        (app, "sign_out.request("),
-        (code(include_str!("pages/settings.rs")), "sign_out.request("),
-        (
-            code(include_str!("components/welcome_onboarding.rs")),
-            "leave.request(",
-        ),
+fn a_closed_post_offers_the_way_to_its_key_in_place() {
+    let thread = code(include_str!("pages/thread.rs"));
+    let locked = thread
+        .rsplit_once("PageCard::Locked { id } => {")
+        .unwrap()
+        .1;
+    let locked = between(locked, "let note", ".into_any()");
+    assert!(locked.contains("key_offer::key_offer_for(note)"));
+    let body = thread.split_once("fn PostBody(").unwrap().1;
+    let body = between(body, "let offer =", "{media_urls");
+    assert!(body.starts_with(" crate::components::key_offer::key_offer_for(&content);"));
+    assert!(body.contains("{offer}"));
+    let bubble = code(include_str!("components/message_bubble.rs"));
+    assert!(bubble.contains("key_offer::key_offer_for(&content)"));
+    let offer = code(include_str!("components/key_offer.rs"));
+    assert!(offer.contains("on:click=move |_| keys.check()"));
+}
+
+#[test]
+fn a_live_table_shows_the_button_its_messages_wait_for() {
+    let table = code(include_str!("pages/table.rs"));
+    assert!(table.contains("OpenMessages note="));
+}
+
+/// What was typed goes only once the relay has taken it.
+#[test]
+fn a_refused_topic_edit_or_event_keeps_its_text() {
+    for page in [
+        include_str!("pages/category.rs"),
+        include_str!("pages/section.rs"),
     ] {
-        assert!(page.contains(call));
-        assert!(!page.contains(".logout()") && !page.contains(".logout_to("));
+        let page = code(page);
+        let publish = page.split_once("async fn publish_topic_root(").unwrap().1;
+        assert!(publish.contains("zone_writer.publish(relay, &signed).await }"));
     }
-    let dialog = code(include_str!("components/sign_out_dialog.rs"));
-    assert!(dialog.contains("on_close=stay"), "closing it is staying");
-    assert!(dialog.contains("let stay = Callback::new(move |()| sign_out.choose(Choice::Stay));"));
-    assert!(dialog.contains("show_what_stayed();"));
-    assert!(dialog.contains("on:click=move |_| sign_out.choose(choice)"));
+    let category = code(include_str!("pages/category.rs"));
+    assert_eq!(
+        category
+            .matches("topic_name.try_set(String::new())")
+            .count(),
+        1
+    );
+    assert!(category.contains("Ok(()) => { let _ = topic_name.try_set(String::new());"));
+    let section = code(include_str!("pages/section.rs"));
+    assert!(section.contains(
+        "if here { let _ = create_error.try_set(Some(e)); \
+         let _ = topic_restore.try_set(Some(body_for_restore)); }"
+    ));
+    assert!(section.contains(
+        "let here = resolved_channel.try_get_untracked().flatten().is_some_and(|c| c.id == cid);"
+    ));
+    // Said where the member is by then.
+    let said =
+        "Err(e) => { toasts.show( format!(\"Topic not created: {e}\"), ToastVariant::Error, );";
+    assert!(category.contains(said));
+    assert!(
+        section.contains("toasts.show(format!(\"Topic not created: {e}\"), ToastVariant::Error);")
+    );
+    let thread = code(include_str!("pages/thread.rs"));
+    let edit = between(&thread, "let publish_edit = {", "let publish_delete = {");
+    // Not sealed, not signed, refused: each puts the text back.
+    assert_eq!(edit.matches("put_back(typed);").count(), 3);
+    assert!(edit.contains("if open() { let _ = edit_restore.try_set(Some(text)); }"));
+    let (before, _) = edit
+        .split_once("match zone_writer.publish(&relay, &signed).await { Ok(()) => {")
+        .expect("waits for the relay");
+    assert!(!before.contains("editing_id.try_set") && !before.contains("editing_id.set"));
+    let reply = between(&thread, "let do_send_reply = {", "let send_callback =");
+    assert_eq!(reply.matches("put_back(original);").count(), 3);
+    assert!(reply.contains(
+        "match zone_writer.publish(&relay, &signed).await { \
+         Ok(()) => on_own_reply(signed, reply_root), \
+         Err(why) => { toasts.show(why, ToastVariant::Error); put_back(original); } }"
+    ));
+    assert!(reply.contains(
+        "if opened_root.try_get_untracked().flatten() == Some(written_for) { \
+         let _ = restore_failed.try_set(Some(text)); }"
+    ));
+    assert_eq!(thread.matches("restore_failed=edit_restore").count(), 2);
+    let event = code(include_str!("components/create_event_modal.rs"));
+    assert!(event.contains("match relay.publish_and_wait(&event).await { Ok(()) => {"));
+    let comment = code(include_str!("components/thread_view.rs"));
+    assert!(comment.contains(
+        "match relay.publish_and_wait(&signed).await { Ok(()) => { let _ = reply_text_sig"
+    ));
+    let report = code(include_str!("components/report_button.rs"));
+    assert!(report.contains("let sent = relay.publish_and_wait(&signed).await;"));
+    let game = code(include_str!("components/poker_schedule.rs"));
+    let (_, after) = game
+        .split_once("if let Err(why) = relay.publish_and_wait(&event).await {")
+        .expect("waits for the relay");
+    assert!(after.contains(".send_message(") && after.contains("on_close.run(())"));
+}
+
+/// The relay may answer when the page has gone: running one of its callbacks
+/// then panics. And a second press must not send the same thing twice.
+#[test]
+fn a_form_that_waits_for_the_relay_can_be_left_and_sends_once() {
+    let event = code(include_str!("components/create_event_modal.rs"));
+    let game = code(include_str!("components/poker_schedule.rs"));
+    let comment = code(include_str!("components/thread_view.rs"));
+    let report = code(include_str!("components/report_button.rs"));
+    let category = code(include_str!("pages/category.rs"));
+    let submit = |form: &str| form.split_once("let on_submit = ").unwrap().1.to_string();
+    for form in [submit(&event), submit(&game)] {
+        assert!(form.contains("if submitting.get_untracked() { return; }"));
+        let (_, after) = form.split_once(".publish_and_wait(&event).await").unwrap();
+        let after = after.split_once("let on_modal_close").unwrap().0;
+        let (unguarded, guarded) = after
+            .split_once("if !submitting.is_disposed() {")
+            .expect("asks whether the page is there");
+        assert!(!unguarded.contains(".run(") && guarded.contains("on_close.run(())"));
+        assert!(!unguarded.contains(".set("), "a signal of the page");
+    }
+    assert!(game.contains("toasts.show(msg.clone(), ToastVariant::Error);"));
+    assert!(comment.contains("if content.trim().is_empty() || sending.get_untracked()"));
+    assert!(report.contains("if reason.is_empty() || submitting.get_untracked()"));
+    assert!(category.contains("if creating.get_untracked() { return; }"));
 }

@@ -11,12 +11,13 @@
 //! one wrap at a time (NIP-07 has no call that opens several), and stops at
 //! the first one the extension does not open.
 //!
-//! [`KeyCheck`] is pure; the store supplies the jobs and runs them, and
+//! [`KeyCheck`] is pure. The message list waits for the same extension, so
+//! [`crate::dm::opening`] holds the wraps of both and runs the check, and
 //! [`use_key_check_line`] is what both clients render.
 
 use leptos::prelude::*;
 
-use super::store::ZoneKeyStore;
+use crate::dm::opening;
 
 /// Where the check is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,13 +86,18 @@ impl<J> KeyCheck<J> {
         true
     }
 
-    /// The next wrap to open, last collected first: wraps arrive newest
-    /// first, and grants are usually the oldest. `None` ends the run.
-    pub fn take_next(&mut self) -> Option<(String, J)> {
+    /// The next wrap to open among those `wanted` by id, last collected
+    /// first: wraps arrive newest first, and grants are usually the oldest.
+    /// `None` ends the run.
+    pub fn take_next(&mut self, wanted: impl Fn(&str) -> bool) -> Option<(String, J)> {
         if self.stage != Stage::Running {
             return None;
         }
-        let next = self.held.pop();
+        let next = self
+            .held
+            .iter()
+            .rposition(|(id, _)| wanted(id))
+            .map(|i| self.held.remove(i));
         match &next {
             Some((id, _)) => self.current = Some(id.clone()),
             None => self.stage = Stage::Offered,
@@ -142,11 +148,14 @@ pub struct Shown {
     pub can_ask: bool,
 }
 
+/// What a closed post says beside the button, while there is one.
+pub const IN_POST: &str = "Your key may be in a message your signing extension has not opened yet.";
+
 /// Requests an extension gets for one wrap: the wrap, then the seal in it.
 const REQUESTS_PER_WRAP: usize = 2;
 
-/// What to show: nothing unless a post on this device needs a key the member
-/// does not hold (`wanted`) and there are wraps to look at.
+/// What to show: nothing unless the member lacks a key a post needs or the
+/// relay asks for (`wanted`) and there are wraps to look at.
 fn shown(status: Status, wanted: bool) -> Option<Shown> {
     if status.left == 0 || !(wanted || status.stage == Stage::Running) {
         return None;
@@ -157,7 +166,7 @@ fn shown(status: Status, wanted: bool) -> Option<Shown> {
     );
     Some(match status.stage {
         Stage::Offered => Shown {
-            text: "You don't have the key yet for some encrypted posts. It may be among the private messages sent to your account, which your signing extension has to open.",
+            text: "You don't have a key yet that this forum's encrypted posts need. It may be among the private messages sent to your account, which your signing extension has to open.",
             button: offer,
             can_ask: true,
         },
@@ -179,15 +188,12 @@ fn shown(status: Status, wanted: bool) -> Option<Shown> {
 pub struct KeyCheckLine {
     /// The line, or `None` when there is nothing to offer.
     pub shown: Memo<Option<Shown>>,
-    store: Option<ZoneKeyStore>,
 }
 
 impl KeyCheckLine {
     /// Start the check. Does nothing while one runs.
     pub fn check(self) {
-        if let Some(store) = self.store {
-            store.check_keys();
-        }
+        opening::check_keys();
     }
 }
 
@@ -196,9 +202,8 @@ pub fn use_key_check_line() -> KeyCheckLine {
     let store = super::store::try_use_zone_key_store();
     KeyCheckLine {
         shown: Memo::new(move |_| {
-            store.and_then(|s| shown(s.key_check_status(), s.misses_a_key()))
+            store.and_then(|s| shown(opening::key_check_status(), s.misses_a_key()))
         }),
-        store,
     }
 }
 
@@ -222,10 +227,10 @@ mod tests {
     fn nothing_is_opened_until_the_member_asks() {
         let mut c = check(&["new", "old"]);
         assert_eq!(c.status(), status(2, Stage::Offered));
-        assert!(c.take_next().is_none());
+        assert!(c.take_next(|_| true).is_none());
         assert!(c.start());
         assert!(!c.start(), "one run at a time");
-        assert_eq!(c.take_next().unwrap().0, "old");
+        assert_eq!(c.take_next(|_| true).unwrap().0, "old");
         assert_eq!(c.status(), status(2, Stage::Running));
     }
 
@@ -234,7 +239,7 @@ mod tests {
         let mut c = check(&["a", "a"]);
         assert_eq!(c.status().left, 1);
         c.start();
-        c.take_next();
+        c.take_next(|_| true);
         c.hold("a", ());
         assert_eq!(c.status().left, 1, "nor while it is being opened");
     }
@@ -243,7 +248,7 @@ mod tests {
     fn a_run_ends_when_every_wrap_was_opened() {
         let mut c = check(&["a", "b"]);
         c.start();
-        while c.take_next().is_some() {
+        while c.take_next(|_| true).is_some() {
             c.opened();
         }
         assert_eq!(c.status(), status(0, Stage::Offered));
@@ -254,23 +259,23 @@ mod tests {
     fn the_first_wrap_not_opened_stops_the_run() {
         let mut c = check(&["a", "b", "c"]);
         c.start();
-        c.take_next();
+        c.take_next(|_| true);
         c.opened();
-        assert_eq!(c.take_next().unwrap().0, "b");
+        assert_eq!(c.take_next(|_| true).unwrap().0, "b");
         c.not_opened(());
         assert_eq!(c.status(), status(2, Stage::Stopped));
-        assert!(c.take_next().is_none(), "no further request");
+        assert!(c.take_next(|_| true).is_none(), "no further request");
         // Asked again, it goes on with another wrap and comes back to "b".
         assert!(c.start());
-        assert_eq!(c.take_next().unwrap().0, "a");
+        assert_eq!(c.take_next(|_| true).unwrap().0, "a");
         c.opened();
-        assert_eq!(c.take_next().unwrap().0, "b");
+        assert_eq!(c.take_next(|_| true).unwrap().0, "b");
     }
 
     #[test]
     fn the_offer_says_how_often_the_extension_may_ask() {
         let line = shown(status(7, Stage::Offered), true).unwrap();
-        assert!(line.text.starts_with("You don't have the key yet"));
+        assert!(line.text.starts_with("You don't have a key yet"));
         assert_eq!(
             line.button,
             "Check my keys (may ask your extension up to 14 times)"
@@ -286,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_offered_without_a_post_that_needs_it() {
+    fn nothing_is_offered_while_no_key_is_missing() {
         assert_eq!(shown(status(7, Stage::Offered), false), None);
         assert_eq!(shown(status(0, Stage::Offered), true), None);
         assert!(
@@ -315,19 +320,28 @@ mod tests {
                 .0
                 .to_string()
         };
-        let handler = part("fn wrap_handler(", "fn enqueue_wrap(");
+        let handler = part("fn wrap_handler(", "fn member_opens(");
         let hold = handler
-            .find("if again && kind == SignerKind::CanRefuse && !inbox {")
+            .find("if !inbox && store.member_opens(&ev, &signer) {")
             .expect("held for an extension");
         assert!(handler.contains("let again = force || (old && store.reconfirm.get_value());"));
-        assert!(handler[hold..].contains("c.hold(&id, job)); return; }"));
-        assert!(hold < handler.find("store.enqueue_wrap(").unwrap());
+        assert!(handler[hold..].contains("store.take_opened( WrapJob {"));
+        let queue = handler.find("store.enqueue_wrap(").unwrap();
+        assert!(handler[hold..queue].contains("done, ); } return; }"));
+        // What is queued for an extension carries the opened layers.
+        let take = part("fn take_opened(", "fn enqueue_wrap(");
+        let ask = take
+            .find("let Some(signer) = opening::open_for_keys(&job.ev, &job.signer, done, retry) else {")
+            .expect("through the one place that asks");
+        assert!(
+            ask < take
+                .find("self.enqueue_wrap(WrapJob { signer, ..job });")
+                .unwrap()
+        );
         let load = part("async fn load_stored(", "pub fn start_grant_sync(");
         assert!(load.contains("key_owner::granted_by_owner(r, owner, groups)"));
         assert!(load.contains("key_owner::needs_check(r, owner, groups)"));
         assert!(load.contains("self.reconfirm.set_value(reconfirm);"));
-        let run = part("pub fn check_keys(", "pub fn prepare_incoming(");
-        assert!(run.contains("| WrapOutcome::UnreadableBySigner => { c.not_opened(job) }"));
         let grant = part("async fn insert_persisted(", "pub async fn insert_local(");
         assert!(grant.contains("(lease.owner(), &key, Some(grant_id))"));
     }

@@ -7,6 +7,28 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **With a signing extension, the zone-key sync asks for nothing by itself**, `nostr-bbs-client-core` (both clients). No relay
+  or schema change; members whose key the page holds see no change.
+  - A message is opened once for the message list, the key sync and the check at sign-out (`dm::opening`). Before, the sync
+    asked twice for every new message, and once more on every reload while the extension was locked.
+  - A new browser therefore shows encrypted posts closed until the member presses "Check my keys" once. Each closed post says
+    why and has the button. "Open new messages automatically on this device" covers key grants too.
+  - A live poker table opens messages under the same button and switch, which it now shows. Before, it opened every recent
+    message by itself. It says hello to the house once, not every eight seconds, and says when a message is waiting or the
+    house has not answered; the member can ask again. An older offer does not replace a newer one, whatever order the
+    messages are opened in. Of two sent in the same second the later to arrive counts.
+  - When the relay refuses a post because the zone has a newer key, "Check my keys" appears and both clients say what to do.
+    The BBS showed the relay's own words.
+  - A topic, reply, comment, edit, report or calendar event the relay refuses, or does not answer within 20 seconds,
+    is not lost, and the reason is shown, in both clients (`RelayConnection::publish_and_wait`). The forum's composer is
+    empty while it waits and then has the text again, above anything written since. A second press while a form waits
+    sends nothing, and leaving the page meanwhile is safe. Before, the BBS dropped a refused reply and reported an edit as
+    published without waiting for the relay, and both clients cleared a refused calendar event.
+  - A message that could not be opened is set aside for the key sync too. Before, the sync asked about each one on every load.
+  - Grants of keys removed at sign-out are fetched by id at the next sign-in, and stay noted until each is dealt with, for
+    at most 30 days. Notes from earlier versions, which have no date, are read too.
+  - No message is opened once a sign-out has begun, so the number in its dialog holds.
+  - Signing out checks the keys with what was opened on the page, and asks only for the rest.
 - **The encrypted-post lookups and the admin message count use the intended indexes**, `nostr-bbs-relay-worker`. Results
   are unchanged. No schema change.
   - Finding the stored post behind an original id, for a reaction, a reply or a moderator's deletion, now checks that
@@ -65,7 +87,6 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
     to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
     for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
-  - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
   - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
   - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A forum agent can post without its key being given to the agents that draft**, new crate
