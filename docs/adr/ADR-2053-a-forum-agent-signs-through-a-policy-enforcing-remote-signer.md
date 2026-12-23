@@ -77,11 +77,16 @@ connection secret, and it stops serving when a message is not valid JSON.
     with a carriage return instead.
     **A kanban request (kind 31402) is summed up beside the question**: card, board and target column, from the same tags
     that are hashed into the event id, with a warning for a tag that is repeated, has no value or is cut in the summary.
+    The card and the board have two rows each, because a board's address does not fit one, so an ordinary request carries
+    no warning. That sets the smallest window to 11 rows.
     `refuse_unclear_requests` refuses the first two. It is off by default and on in the runbook's example.
     **Relays cannot flood the owner's log or each other.** What one relay can make the signer print is cut to 300
     characters a line and ten lines a minute. That an answer was not delivered has ten lines of its own. Each
     relay has its own inbox, and they are read in turn. An inbox holds 256 messages of at most 136 KiB, so one relay can
     make the signer hold 34 MiB.
+    **An event leaves only after its log line and the event itself are on disk.** If the signer is killed after that, it
+    sends the kept event when it runs again; `pending` and `approve` say it is already signed and offer no other. If it is
+    killed between the log line and keeping the event, that event never left, and the request waits for the owner again.
 13. **The operating system user is the boundary, and the program checks it.** It refuses to run as root, or if others can
     write the user's home, the policy, any state file or a directory above them. Links are refused.
 

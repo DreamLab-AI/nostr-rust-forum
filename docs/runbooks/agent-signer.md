@@ -176,7 +176,7 @@ A request that does not fit the window comes in pages. Enter shows the next one,
 The question comes only after the last page. The number of rows stands before and after the text. If it is large for a
 short post, the post is mostly line breaks: read the first page with care, or deny it.
 
-Both commands need a window at least 76 columns wide, and `approve` 10 rows. In a narrower one, text from a post could look
+Both commands need a window at least 76 columns wide, and `approve` 11 rows. In a narrower one, text from a post could look
 like a line of the program, so they refuse. They also refuse if the terminal gives no size, as some serial and container
 consoles do. Set the real size there, for example with `stty cols 80 rows 24`; a wrong one defeats the check.
 `pending` can also be piped or written to a file, in the same rows of at most 76 columns: read that in a window as wide.
@@ -198,6 +198,12 @@ arrives while the terminal still shows what is typed, and it stands on your scre
 - The signer must be running. If it is not, `approve` says so and approves nothing.
 - The signer acts within seconds. If it cannot, for example because of the rate limit, the approval lapses after 15 minutes
   (`approval_valid_secs`) and the request waits for you again. So does an approval found when the signer starts.
+- **After a crash or a kill, expect to approve again.** An approval the signer had not acted on is dropped when it starts,
+  and the request waits.
+- If the signer was killed just after signing, `pending` says `Already signed`, `approve` refuses, and the signer sends that
+  same event when it runs. You approve nothing, and there is no second post. This holds for a day (`duplicate_window_secs`).
+- If `audit` shows a request as `signed` and yet `pending` offers it as usual, the kill came before the event was stored.
+  The event never left the signer, so approving again makes the only post. To be sure, look on the forum for the post first.
 - A denial holds for a day: the same post is refused under any date, from any client, and after a restart.
 
 `post` waits up to an hour (`--wait`), then publishes. If it stopped waiting, run it again with the same draft: it joins
@@ -250,10 +256,20 @@ past_secs = 1800
 - `approve` shows such a request like any other: each tag whole, as JSON behind the `tag |` margin, then the text. A
   value of 1,024 bytes takes 16 rows. Eleven tags that long are 176 rows, or nine pages of a window 24 rows high; the
   usual request fits on one or two.
-- Beside the question stands again which card moves where, one row each: `card |`, `board |` and `to |`. They come from
-  the tags that are signed. `WARNING: repeated`, `no value` or `cut here` names the tags concerned. `cut here` means the
-  value is longer than its row: read the whole tag above. Deny a request with either of the other two.
-- The signer checks size, characters and rate. It does not check which card or board a request names. You do.
+- Beside the question stands again which card moves where: `card |`, `board |` and `to |`, from the tags that are signed.
+  A board is `30301:<its owner's key>:<its name>` and takes two rows, so its name stands on the second. A space at either
+  end of a value is written `\u{20}`.
+- **An ordinary request has no `WARNING` line.** `WARNING: repeated`, `no value` or `cut here` names the tags concerned.
+  `cut here` means the value is longer than its rows (a board's name over 65 characters, for example): read the whole tag
+  above. Deny a request with either of the other two.
+
+**What the signer cannot tell you about such a request.** Check these yourself:
+
+- **Whether the column belongs to that board.** It knows no boards. A column of another board, or one that does not
+  exist, is shown as written. The same goes for the card.
+- **Whether the text agrees with the tags.** The text may name another card or column. The forum goes by the tags.
+- **Whether a name looks like another.** `\u{20}` marks a space at the end of a value in the summary. In the tags further
+  up, the closing quotation mark shows it.
 
 ## 5. Look at the record
 
@@ -307,6 +323,7 @@ forum too, because whoever has the key does not need the signer.
 | `bad_secret` | The address was used, or is for another key. It also ends an hour after it was made. Revoke, add again |
 | `created_at_out_of_range` | The two clocks disagree by more than five minutes |
 | `rate_limited` | Wait, or change `[rate]` |
+| `not_kept` | The signed event could not be stored, so it was not sent. Look at the disk, then ask again |
 | `log_unavailable` | The disk is full or the log cannot be written; nothing is signed until it can |
 
 An unlisted client gets no answer at all; the log shows `unknown_client` with its key.

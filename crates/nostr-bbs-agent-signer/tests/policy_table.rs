@@ -588,8 +588,9 @@ fn the_number_of_values_in_one_tag_is_limited() {
     }
 }
 
-/// The forum's clients refuse a kanban request that leaves open what it asks.
-/// The signer can as well, before it troubles the owner.
+/// A kanban request can leave open what it asks: the forum reads the first of
+/// two tags, and the owner may have read the other. The signer can refuse it
+/// before it troubles the owner.
 #[test]
 fn an_unclear_kanban_request_can_be_refused() {
     let policy = |top: &str| {

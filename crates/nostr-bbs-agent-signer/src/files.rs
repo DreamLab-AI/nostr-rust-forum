@@ -298,6 +298,37 @@ fn write_temporary(path: &Path, contents: &str) -> Result<PathBuf, Error> {
     Ok(tmp)
 }
 
+/// Remove what a process that has ended left in `dir` while it wrote a file
+/// that `is_ours` names. Only names [`temporary`] gives count. A file of a
+/// process that still runs stays: a command of the owner's may be at work.
+pub(crate) fn remove_unfinished(dir: &Path, is_ours: impl Fn(&str) -> bool) -> Result<(), Error> {
+    for entry in std::fs::read_dir(dir).map_err(|e| Error::io("read", dir, e))? {
+        let entry = entry.map_err(|e| Error::io("read", dir, e))?;
+        let name = entry.file_name();
+        let Some((file, number)) = name.to_str().and_then(|n| n.rsplit_once(".tmp-")) else {
+            continue;
+        };
+        let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        let writer = number.parse().ok().and_then(rustix::process::Pid::from_raw);
+        let Some(writer) = writer.filter(|_| digits && is_ours(file)) else {
+            continue;
+        };
+        // This process has written nothing yet, so its number was another's.
+        let ended = writer == rustix::process::getpid()
+            || rustix::process::test_kill_process(writer) == Err(rustix::io::Errno::SRCH);
+        if ended {
+            let path = entry.path();
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::io("remove", &path, e))
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn temporary(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".tmp-{}", std::process::id()));

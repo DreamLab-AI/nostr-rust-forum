@@ -51,7 +51,10 @@ const MARGIN: usize = 8;
 /// program.
 pub const MIN_COLUMNS: usize = MARGIN + WIDTH;
 /// Rows a terminal must have to page through a request.
-pub const MIN_ROWS: usize = 10;
+///
+/// The most that stands beside the question for a kanban request is ten rows,
+/// and the question is one more.
+pub const MIN_ROWS: usize = 11;
 
 /// Whether a terminal shows nothing useful for `c`, or obeys it: a control, a
 /// format or ignorable character, a line or paragraph separator, a private-use
@@ -147,14 +150,19 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// Add `text`, escaped, to `out` as one row or more behind a margin that
+/// Add `text`, escaped, to `out` as [`wrap_escaped`] does.
+fn wrap(label: &str, text: &str, out: &mut Vec<String>) {
+    wrap_escaped(label, &escape(text), out);
+}
+
+/// Add text that was escaped to `out` as one row or more behind a margin that
 /// starts with `label`. Wrapped here and not by the terminal, so that no text
 /// can start at the left edge and pass for the program's own.
-fn wrap(label: &str, text: &str, out: &mut Vec<String>) {
+fn wrap_escaped(label: &str, escaped: &str, out: &mut Vec<String>) {
     let mut margin = format!("{label:>5} | ");
     let mut row = String::new();
     let mut columns = 0;
-    for c in escape(text).chars() {
+    for c in escaped.chars() {
         // Two columns for anything that might be wide.
         let width = if c.is_ascii() { 1 } else { 2 };
         if columns + width > WIDTH {
@@ -184,13 +192,24 @@ pub fn tag(tag: &[String]) -> Vec<String> {
     out
 }
 
-/// The first row of `text` behind a margin that starts with `label`, and
-/// whether that is all of it.
-pub fn first_row(label: &str, text: &str) -> (String, bool) {
+/// `text` in at most `most` rows behind a margin that starts with `label`, and
+/// whether that is all of it. Nothing stands around the value to show where it
+/// ends, so a space at either end is written out.
+pub fn first_rows(label: &str, text: &str, most: usize) -> (Vec<String>, bool) {
+    let inner = text.trim_matches(' ');
+    let before = text.len() - text.trim_start_matches(' ').len();
+    let space = |n: usize| "\\u{20}".repeat(n);
+    let escaped = format!(
+        "{}{}{}",
+        space(before),
+        escape(inner),
+        space(text.len() - inner.len() - before)
+    );
     let mut out = Vec::new();
-    wrap(label, text, &mut out);
-    let whole = out.len() == 1;
-    (out.swap_remove(0), whole)
+    wrap_escaped(label, &escaped, &mut out);
+    let whole = out.len() <= most;
+    out.truncate(most);
+    (out, whole)
 }
 
 /// A post's content for the approval screen: numbered lines, each wrapped behind

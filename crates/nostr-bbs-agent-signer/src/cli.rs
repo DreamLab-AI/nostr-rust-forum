@@ -650,6 +650,13 @@ fn request_rows(state: &Path, item: &Waiting) -> Result<Vec<String>, Error> {
     Ok(rows)
 }
 
+/// The values the summary of a kanban request shows, in the order of
+/// [`policy::CARD_TAGS`]: the label and the most rows. A board's address is
+/// `30301:<64 characters>:<name>`, which one row cannot hold. With these,
+/// three warnings, two rows of [`identity_rows`] and the question, the last
+/// page has at most [`show::MIN_ROWS`] rows.
+const SUMMARY: [(&str, usize); 3] = [("card", 2), ("board", 2), ("to", 1)];
+
 /// Which card a kanban request moves where, from the tags that are signed, and
 /// what is unclear about it. [`request_rows`] shows the same tags whole; this
 /// stands beside the question, because there they may lie pages back.
@@ -659,15 +666,15 @@ fn card_rows(draft: &Draft) -> Vec<String> {
     };
     let mut rows = Vec::new();
     let mut cut = Vec::new();
-    for (name, label) in policy::CARD_TAGS.into_iter().zip(["card", "board", "to"]) {
+    for (name, (label, most)) in policy::CARD_TAGS.into_iter().zip(SUMMARY) {
         // Nothing here says which of two is meant, so neither is shown.
         if unclear.repeated.contains(&name) || unclear.without_value.contains(&name) {
             continue;
         }
         let tag = draft.tags.iter().find(|t| t[0] == name);
         let value = tag.and_then(|t| t.get(1)).map_or("", String::as_str);
-        let (row, whole) = show::first_row(label, value);
-        rows.push(row);
+        let (shown, whole) = show::first_rows(label, value, most);
+        rows.extend(shown);
         if !whole {
             cut.push(name);
         }
@@ -703,7 +710,14 @@ fn pending(state: &Path) -> Result<(), Error> {
     let mut rows = Vec::new();
     for item in &items {
         rows.extend(request_rows(state, item)?);
-        rows.extend(identity_rows(item, item.draft.created_at));
+        if let Some(id) = approvals::signed_for(state, item)? {
+            rows.push(
+                "  Already signed. The signer sends this event; nothing is left to approve.".into(),
+            );
+            rows.push(format!("  event id {}", show::escape(&id)));
+        } else {
+            rows.extend(identity_rows(item, item.draft.created_at));
+        }
         rows.push(String::new());
     }
     rows.push(format!(
@@ -743,6 +757,12 @@ fn approve(args: &Decide) -> Result<(), Error> {
         return Err(Error::Invalid(
             "no signer is running, so nothing was approved; start it, then approve".into(),
         ));
+    }
+    if let Some(id) = approvals::signed_for(state, &item)? {
+        return Err(Error::Invalid(format!(
+            "already signed, as event {id}; the running signer sends that one, so nothing is left \
+             to approve"
+        )));
     }
     let refused = || {
         show::say("Not approved. It is still waiting.");

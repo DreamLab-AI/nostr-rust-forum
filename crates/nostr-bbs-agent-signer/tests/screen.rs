@@ -222,7 +222,7 @@ fn text_never_starts_where_the_programs_own_lines_do() {
 fn a_terminal_that_gives_no_size_shows_nothing_to_approve() {
     let mut desk = Desk::new();
     let id = desk.queue(&reply("ZZZ", now_secs()));
-    for (columns, rows) in [(0, 0), (80, 0), (0, 24), (80, 9)] {
+    for (columns, rows) in [(0, 0), (80, 0), (0, 24), (80, 10)] {
         let mut screen = desk.approve(&id, columns, rows);
         assert_eq!(screen.next(&[MORE, PROMPT]), None, "{}", screen.shown);
         assert!(!screen.shown.contains("ZZZ"), "{}", screen.shown);
@@ -301,7 +301,7 @@ fn the_question_comes_only_after_every_row_was_shown() {
 #[test]
 fn no_page_is_longer_than_the_window() {
     let mut desk = Desk::new();
-    let height = 10;
+    let height = 11;
     for lines in 1..=usize::from(height) {
         let text = vec![format!("line of {lines}"); lines].join("\n");
         let id = desk.queue(&reply(&text, now_secs()));
@@ -661,6 +661,164 @@ fn a_long_kanban_request_is_shown_whole_and_page_by_page() {
 
 type Tags = Vec<Vec<String>>;
 
+/// The last page before the question, on the smallest window and a usual one.
+fn last_pages(desk: &Desk, id: &str) -> [String; 2] {
+    [11, 24].map(|height| {
+        let mut screen = desk.approve(id, 76, height);
+        let mut start = 0;
+        while screen.next(&[MORE, PROMPT]).expect("a question") == 0 {
+            start = screen.shown.len();
+            screen.type_line("");
+        }
+        check_rows(&screen.shown, 76);
+        let last = screen.shown[start..].replace('\r', "");
+        assert!(last.matches('\n').count() <= usize::from(height));
+        last
+    })
+}
+
+/// A request as the forum's own code makes it, for a card on a board with this
+/// name or, if there is none, one the forum makes up.
+async fn forum_request(board: Option<&str>, card: Option<&str>) -> (String, Draft) {
+    use nostr_bbs_core::kanban;
+    let secret = nostr::Keys::generate().secret_key().to_secret_bytes();
+    let column = |id: &str| (id.to_owned(), id.to_uppercase());
+    let made = kanban::create_board(
+        &secret,
+        "Plans",
+        "",
+        &[column("todo"), column("done")],
+        &["done".into()],
+        &[],
+        Some("team"),
+        board.map(str::to_owned),
+    );
+    let board = kanban::KanbanBoard::from_event(&made.expect("board")).expect("board");
+    let input = kanban::CardInput {
+        d_tag: card.map(str::to_owned),
+        board: board.coord(),
+        title: "Write it".into(),
+        column: "todo".into(),
+        zone: Some("team".into()),
+        ..Default::default()
+    };
+    let made = kanban::create_card(&secret, &input).expect("card");
+    let card = kanban::KanbanCard::from_event(&made).expect("card");
+    let keys = nostr_bbs_core::keys::SecretKey::from_bytes(secret).expect("key");
+    let signer = nostr_bbs_core::signer::PrfSigner::new(nostr_bbs_core::keys::Keypair {
+        public: keys.public_key(),
+        secret: keys,
+    });
+    let request = kanban::create_card_approval_request_signer(&signer, &card, "done", "ready");
+    let request = request.await.expect("request");
+    let draft = Draft {
+        kind: request.kind,
+        created_at: request.created_at,
+        tags: request.tags,
+        content: request.content,
+    };
+    (board.coord(), draft)
+}
+
+/// The value the rows after `label` show.
+fn summed_up(page: &str, label: &str) -> String {
+    let mut rows = page.lines().skip_while(|row| !row.starts_with(label));
+    let first = rows.next().expect("a row").to_owned();
+    let more = rows.take_while(|row| row.starts_with("      > "));
+    std::iter::once(first.as_str())
+        .chain(more)
+        .map(|row| &row[8..])
+        .collect()
+}
+
+/// A board's address does not fit one row. A warning on every request would
+/// teach the owner to ignore it.
+#[tokio::test]
+async fn an_ordinary_kanban_request_is_summed_up_whole_and_without_a_warning() {
+    let mut rig = Rig::new("", "");
+    rig.policy = example_policy(&rig);
+    let kinds = Some(vec![31402]);
+    let mut desk = Desk::over(rig, Grant { zones: None, kinds }, "cards");
+    let longest = "n".repeat(65);
+    let long_card = "c".repeat(136);
+    for (name, card) in [
+        (None, None),
+        (Some("roadmap"), Some("write-the-guide")),
+        (Some(longest.as_str()), Some(long_card.as_str())),
+    ] {
+        let (coord, draft) = forum_request(name, card).await;
+        let card = draft.tags.iter().find(|t| t[0] == "card_d");
+        let card = card.expect("a card")[1].clone();
+        let id = desk.queue(&draft);
+        for last in last_pages(&desk, &id) {
+            assert!(!last.contains("WARNING"), "{last}");
+            assert_eq!(summed_up(&last, "board | "), coord, "{last}");
+            assert_eq!(summed_up(&last, " card | "), card, "{last}");
+            assert_eq!(summed_up(&last, "   to | "), "done", "{last}");
+            // The name stands in one piece.
+            let name = coord.rsplit(':').next().expect("a name");
+            assert!(last.lines().any(|row| row.ends_with(&format!(":{name}"))));
+        }
+    }
+    // One more character does not fit.
+    let (_, draft) = forum_request(Some(&"n".repeat(66)), None).await;
+    let id = desk.queue(&draft);
+    for last in last_pages(&desk, &id) {
+        assert!(last.contains("  WARNING: cut here: board\n"), "{last}");
+    }
+}
+
+/// The longest summary there can be fits the smallest window, and a space at
+/// the edge of a value can be seen.
+#[test]
+fn the_longest_summary_fits_the_smallest_window() {
+    let kinds = Some(vec![31402]);
+    let limits = "[limits]\nmax_tags = 40\nmax_tag_value_bytes = 1024";
+    let grant = Grant { zones: None, kinds };
+    let mut desk = Desk::with("extra_kinds = [31402]", limits, grant);
+    let long = "Z".repeat(500);
+    let tags = [
+        &["k", "30302"][..],
+        &["k", "30302"],
+        &["d"],
+        &["card_d", &long],
+        &["board", &long],
+        &["target_col", &long],
+    ];
+    let own = |tags: &[&[&str]]| -> Tags {
+        let own = |t: &&[&str]| t.iter().map(|v| (*v).to_owned()).collect();
+        tags.iter().map(own).collect()
+    };
+    let draft = |tags: Tags| Draft {
+        kind: 31402,
+        created_at: now_secs(),
+        tags,
+        content: "{}".into(),
+    };
+    let id = desk.queue(&draft(own(&tags)));
+    for last in last_pages(&desk, &id) {
+        let rows: Vec<&str> = last.lines().collect();
+        let summary = &rows[rows.len() - 11..];
+        assert!(summary[0].starts_with(" card | Z"), "{last}");
+        assert!(summary[7].starts_with("  WARNING: cut here: card_d, board, target_col"));
+    }
+    let spaced = [
+        &["card_d", " Zcard"][..],
+        &["board", "Zboard  "],
+        &["target_col", "Zin progress "],
+    ];
+    let id = desk.queue(&draft(own(&spaced)));
+    for last in last_pages(&desk, &id) {
+        for row in [
+            " card | \\u{20}Zcard\n",
+            "board | Zboard\\u{20}\\u{20}\n",
+            "   to | Zin progress\\u{20}\n",
+        ] {
+            assert!(last.contains(row), "{row:?} not in {last}");
+        }
+    }
+}
+
 /// What a kanban request asks can lie pages back among its other tags. It is
 /// said again beside the question, with what makes it unclear.
 #[test]
@@ -761,16 +919,7 @@ fn a_kanban_request_says_beside_the_question_what_it_moves_where() {
             tags,
             content: "{}".into(),
         });
-        for height in [10, 24] {
-            let mut screen = desk.approve(&id, 76, height);
-            let mut start = 0;
-            while screen.next(&[MORE, PROMPT]).expect("a question") == 0 {
-                start = screen.shown.len();
-                screen.type_line("");
-            }
-            check_rows(&screen.shown, 76);
-            let last = screen.shown[start..].replace('\r', "");
-            assert!(last.matches('\n').count() <= usize::from(height));
+        for last in last_pages(&desk, &id) {
             for row in &wanted {
                 assert!(last.contains(row.as_str()), "{row:?} not in {last}");
             }
@@ -816,6 +965,33 @@ fn the_policy_can_ask_for_the_passphrase_at_approval() {
     screen.until("The running signer signs");
     assert!(!screen.shown.contains(common::PASSPHRASE), "not echoed");
     assert_eq!(desk.signed(), 1);
+}
+
+/// A kill can leave a request waiting though its event was signed. Until the
+/// signer has sent that event, the owner is told so and offered no other.
+#[test]
+fn a_request_already_signed_is_not_offered_for_approval() {
+    let mut desk = Desk::new();
+    let id = desk.queue(&reply("ZZZ", now_secs()));
+    let file = desk.rig.state().join(format!("pending/{id}.json"));
+    let request = std::fs::read_to_string(&file).expect("read");
+    let signed = common::approve(&desk.rig, &id, now_secs());
+    assert_eq!(desk.signed(), 1);
+    nostr_bbs_agent_signer::files::create_private(&file, &request).expect("write");
+    let list = ["pending", "--state", desk.state()];
+    let mut screen = Terminal::sized(&list, 76, 24);
+    screen.until("1 waiting.");
+    check_rows(&screen.shown, 76);
+    assert!(
+        screen.shown.contains("  Already signed"),
+        "{}",
+        screen.shown
+    );
+    assert_eq!(shown_id(&screen.shown), signed);
+    let mut screen = desk.approve(&id, 80, 24);
+    assert_eq!(screen.next(&[MORE, PROMPT]), None, "{}", screen.shown);
+    assert!(screen.shown.contains("already signed"), "{}", screen.shown);
+    assert!(screen.shown.contains(&signed), "{}", screen.shown);
 }
 
 /// Records the order of the calls that make a file appear and last.

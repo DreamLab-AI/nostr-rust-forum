@@ -833,3 +833,135 @@ fn an_approval_without_the_passphrase_is_not_honoured_if_the_policy_asks() {
     rig.start(NOW);
     assert!(!approvals::wants_passphrase(rig.state()));
 }
+
+/// A kill while a file is written leaves the unfinished one behind.
+#[test]
+fn files_a_kill_left_unfinished_are_removed_at_the_next_start() {
+    let rig = Rig::new("", "");
+    let (engine, _peer, id) = one_waiting(&rig);
+    drop(engine);
+    // A process that has ended, and one that still runs.
+    let mut ended = std::process::Command::new("true").spawn().expect("spawn");
+    ended.wait().expect("wait");
+    let (ended, running) = (ended.id(), std::os::unix::process::parent_id());
+    let own = std::process::id();
+    let other = "ab".repeat(32);
+    let stale = [
+        format!("pending/{other}.json.tmp-{ended}"),
+        format!("pending/{other}.approve.tmp-{ended}"),
+        format!("pending/{other}.deny.tmp-{ended}"),
+        // A number can be given out again, and this process is only starting.
+        format!("pending/{id}.json.tmp-{own}"),
+        format!("signed/{other}.json.tmp-{ended}"),
+        format!("denied/{other}.json.tmp-{ended}"),
+        format!("clients.json.tmp-{ended}"),
+        format!("approve-with-passphrase.tmp-{ended}"),
+    ];
+    let kept = [
+        // A command of the owner's may be at work.
+        format!("pending/{other}.deny.tmp-{running}"),
+        format!("clients.json.tmp-{running}"),
+        // Not names this program gives.
+        format!("notes.tmp-{ended}"),
+        format!("pending/notes.json.tmp-{ended}"),
+        format!("pending/{other}.txt.tmp-{ended}"),
+        format!("signed/{other}.approve.tmp-{ended}"),
+        format!("pending/{other}.json.tmp-"),
+        format!("pending/{other}.json.tmp-+{ended}"),
+        format!("pending/{other}.json.tmp-{ended}x"),
+        format!("pending/{id}.json"),
+    ];
+    for name in stale.iter().chain(&kept[..9]) {
+        let path = rig.state().join(name);
+        nostr_bbs_agent_signer::files::create_private(&path, "{").expect("write");
+    }
+    let beside = tempfile::tempdir().expect("dir");
+    let beside = beside.path().join(format!("clients.json.tmp-{ended}"));
+    std::fs::write(&beside, "").expect("write");
+    let _engine = rig.start(NOW);
+    for name in &stale {
+        assert!(!rig.state().join(name).exists(), "{name} is still there");
+    }
+    for name in &kept {
+        assert!(rig.state().join(name).exists(), "{name} is gone");
+    }
+    assert!(beside.exists(), "outside the state directory");
+    assert_eq!(waiting(&rig), [id]);
+}
+
+/// A kill just after signing leaves the request waiting, though its event was
+/// signed and kept. The owner approved that event, so that one is sent. A fresh
+/// approval would show another.
+#[test]
+fn an_event_signed_before_a_kill_is_sent_and_not_offered_again() {
+    for again in [false, true] {
+        let rig = Rig::new("", "");
+        let (mut engine, peer, id) = one_waiting(&rig);
+        let file = |end: &str| rig.state().join(format!("pending/{id}.{end}"));
+        let request = std::fs::read_to_string(file("json")).expect("read");
+        let shown = approve(&rig, &id, NOW + 5);
+        let approval = std::fs::read_to_string(file("approve")).expect("read");
+        let sent = engine.poll(NOW + 6);
+        let first = common::signed(Some(peer.read(&sent[0], NOW + 6)));
+        assert_eq!(first.id, shown);
+        // As the kill leaves it, before or after the approval was removed.
+        drop(engine);
+        let restore = |end: &str, text: &str| {
+            nostr_bbs_agent_signer::files::create_private(&file(end), text).expect("write");
+        };
+        restore("json", &request);
+        if again {
+            restore("approve", &approval);
+        }
+        let mut engine = rig.start(NOW + 60);
+        let sent = engine.poll(NOW + 61);
+        assert_eq!(sent.len(), 1, "the signed event is sent");
+        let second = common::signed(Some(peer.read(&sent[0], NOW + 61)));
+        assert_eq!((&second.id, &second.sig), (&first.id, &first.sig));
+        assert!(waiting(&rig).is_empty(), "nothing is left to approve");
+        assert_eq!(last_verdict(&rig), Verdict::Repeated);
+        let (log, _) = audit::read(rig.state()).expect("log");
+        let signed = log.iter().filter(|e| e.verdict == Verdict::Signed);
+        assert_eq!(signed.count(), 1);
+        assert!(engine.poll(NOW + 62).is_empty());
+    }
+}
+
+/// A client revoked meanwhile gets nothing.
+#[test]
+fn an_event_signed_before_a_kill_is_not_sent_to_a_revoked_client() {
+    let rig = Rig::new("", "");
+    let (mut engine, peer, id) = one_waiting(&rig);
+    let file = rig.state().join(format!("pending/{id}.json"));
+    let request = std::fs::read_to_string(&file).expect("read");
+    approve(&rig, &id, NOW + 5);
+    assert_eq!(engine.poll(NOW + 6).len(), 1);
+    drop(engine);
+    nostr_bbs_agent_signer::clients::revoke(rig.state(), "drafts", NOW + 7).expect("revoke");
+    nostr_bbs_agent_signer::files::create_private(&file, &request).expect("write");
+    let mut engine = rig.start(NOW + 60);
+    let sent = engine.poll(NOW + 61);
+    assert_eq!(
+        common::refused(Some(peer.read(&sent[0], NOW + 61))),
+        "client_revoked"
+    );
+    assert!(waiting(&rig).is_empty());
+}
+
+/// An event leaves only after it was kept, or a second approval of the same
+/// request could make a second post.
+#[test]
+fn an_event_that_cannot_be_kept_is_not_released() {
+    let rig = Rig::new("", "");
+    let (mut engine, peer, id) = one_waiting(&rig);
+    approve(&rig, &id, NOW + 5);
+    let signed = rig.state().join("signed");
+    chmod(&signed, 0o500);
+    let sent = engine.poll(NOW + 6);
+    chmod(&signed, 0o700);
+    assert_eq!(
+        common::refused(Some(peer.read(&sent[0], NOW + 6))),
+        "not_kept"
+    );
+    assert_eq!(last_verdict(&rig), Verdict::Refused, "one line says signed");
+}

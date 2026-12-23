@@ -179,6 +179,31 @@ pub(crate) fn prepare(state_dir: &Path) -> Result<(), Error> {
     files::create_private_dir(&signed_dir(state_dir))
 }
 
+/// Remove files that a kill left unfinished in the state directory. Called at
+/// start, before anything is written.
+pub(crate) fn remove_unfinished(state_dir: &Path) -> Result<(), Error> {
+    use crate::{clients, keys};
+    let own = [
+        clients::CLIENTS_FILE,
+        ASK_FILE,
+        keys::AGENT_KEY_FILE,
+        keys::TRANSPORT_KEY_FILE,
+        keys::TRANSPORT_PUBKEY_FILE,
+    ];
+    files::remove_unfinished(state_dir, |name| own.contains(&name))?;
+    for (dir, extensions) in [
+        (waiting_dir(state_dir), &["json", "approve", "deny"][..]),
+        (denied_dir(state_dir), &["json"]),
+        (signed_dir(state_dir), &["json"]),
+    ] {
+        files::remove_unfinished(&dir, |name| {
+            name.split_once('.')
+                .is_some_and(|(id, extension)| is_hex32(id) && extensions.contains(&extension))
+        })?;
+    }
+    Ok(())
+}
+
 /// Every waiting request, oldest first.
 ///
 /// # Errors
@@ -346,6 +371,21 @@ pub(crate) fn find_signed(
     let signed: Signed = serde_json::from_str(&files::read_private(&path)?)
         .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
     Ok((now.saturating_sub(signed.signed_at) < window).then_some(signed))
+}
+
+/// The id of the event signed for `item` since it was queued. A request still
+/// waits then only because the signer was killed; it sends that event when it
+/// runs again.
+///
+/// # Errors
+///
+/// If the record cannot be read.
+pub fn signed_for(state_dir: &Path, item: &Waiting) -> Result<Option<String>, Error> {
+    let digest = draft_digest(&item.draft)?;
+    let signed = find_signed(state_dir, &digest, u64::MAX, 0)?;
+    Ok(signed
+        .filter(|s| s.client == item.client && s.signed_at >= item.queued_at)
+        .map(|s| s.event.id))
 }
 
 pub(crate) fn keep_signed(state_dir: &Path, digest: &str, signed: &Signed) -> Result<(), Error> {
