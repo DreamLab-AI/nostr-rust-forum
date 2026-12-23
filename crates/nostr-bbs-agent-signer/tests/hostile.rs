@@ -58,33 +58,14 @@ impl Served {
     }
 }
 
-impl Served {
-    /// Ask the signer to end, and say whether it has.
-    fn ended(&mut self) -> bool {
-        use rustix::process::{kill_process, Pid, Signal};
-        for turn in 0..200 {
-            match self.child.try_wait() {
-                Ok(None) => {}
-                Ok(Some(_)) => return true,
-                Err(_) => return false,
-            }
-            if turn == 0 {
-                let _ = kill_process(Pid::from_child(&self.child), Signal::TERM);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        false
-    }
-}
-
-/// Killed only if it does not end when asked: a program killed on its way out
-/// leaves half a coverage profile, and the coverage job cannot read that.
+/// Killed at once. No test asks it to stop first, so it is not on its way out
+/// and is writing no coverage profile that a kill could cut short. A test that
+/// does ask has to wait for the end itself, well over the ten seconds that the
+/// signer may give its relays.
 impl Drop for Served {
     fn drop(&mut self) {
-        if !self.ended() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
