@@ -233,10 +233,7 @@ pub fn parse_int8(plain: &[u8]) -> Result<(Header, Vec<[u8; I8_ROW_BYTES]>), Str
     if plain.len() != off + header.body_len() {
         return Err("int8 length mismatch".into());
     }
-    let rows = plain[off..]
-        .chunks_exact(I8_ROW_BYTES)
-        .map(|r| <[u8; I8_ROW_BYTES]>::try_from(r).expect("chunks_exact yields full rows"))
-        .collect();
+    let rows = plain[off..].as_chunks::<I8_ROW_BYTES>().0.to_vec();
     Ok((header, rows))
 }
 
