@@ -305,10 +305,10 @@ pub fn DmListPage() -> impl IntoView {
                         {shield_icon()}
                         "Direct Messages"
                     </h1>
-                    <p class="text-gray-400 text-sm">"Private, encrypted conversations"</p>
+                    <p class="text-gray-400 text-sm">"Private conversations with encrypted text"</p>
                     <div class="text-xs text-green-400/60 flex items-center gap-1 mt-1">
                         {lock_icon_small()}
-                        "Encrypted ("
+                        "Text encrypted ("
                         <InfoTerm
                             term="NIP-44"
                             explainer="The encryption standard that scrambles the text of your messages so only you and the recipient can read it, not even the server. Pictures are not encrypted."
@@ -542,7 +542,7 @@ pub fn DmListPage() -> impl IntoView {
                             <crate::components::empty_state::EmptyState
                                 icon=empty_icon
                                 title="No conversations yet".to_string()
-                                description="Start a new encrypted conversation by clicking \"New Message\" above.".to_string()
+                                description="Start a new conversation with encrypted text by clicking \"New Message\" above.".to_string()
                             />
                         }.into_any()
                     } else {

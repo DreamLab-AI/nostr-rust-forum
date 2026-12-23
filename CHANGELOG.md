@@ -137,8 +137,9 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Name a key as `did:nostr:<key>`. The worker does not look up groups or WebID addresses.
   - Listings carry `Cache-Control: private, no-store`.
 - **Where the web client speaks of private messages being encrypted, it says that this covers their text and not their
-  pictures**, `nostr-bbs-forum-client`: the panel for adding a picture, the message pages, the glossary, the home page and
-  the footer. Wording only: how pictures are sent has not changed.
+  pictures**, `nostr-bbs-forum-client`, `nostr-bbs-client-core`: the panel for adding a picture, the message pages, the
+  confirmation for another person's relays, the glossary, the home page and the footer. Wording only: how pictures are
+  sent has not changed.
 
 ### Added
 

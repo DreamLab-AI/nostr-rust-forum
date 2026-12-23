@@ -226,7 +226,7 @@ pub fn HomePage() -> impl IntoView {
                         </p>
                         <ul class="space-y-2 list-disc list-inside marker:text-amber-400/60">
                             <li>
-                                <span class="text-gray-300">"End-to-end encrypted messages. "</span>
+                                <span class="text-gray-300">"End-to-end encrypted message text. "</span>
                                 "Direct messages use NIP-44 encryption, so only you and the person you're "
                                 "talking to can read the text. Pictures are not encrypted."
                             </li>

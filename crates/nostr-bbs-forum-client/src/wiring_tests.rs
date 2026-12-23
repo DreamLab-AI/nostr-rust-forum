@@ -54,50 +54,167 @@ fn the_notice_shows_its_line_and_its_button_asks_again() {
     assert!(!button.contains(" disabled="), "it would drop the focus");
 }
 
-#[test]
-fn a_private_message_page_says_its_pictures_are_not_encrypted() {
-    // Above the panel's states, so it is there before and after a picture is chosen.
-    let panel = code(include_str!("components/image_upload.rs"));
-    let view = panel
-        .split_once("view! { <div class=\"glass-card")
-        .unwrap()
-        .1;
-    let above = between(view, ">", "{move || match state.get()");
-    assert!(above.contains("{PICTURE_NOTE}"));
-    let note = between(&panel, "const PICTURE_NOTE: &str =", ";");
-    assert!(note.contains("Pictures are not encrypted"));
+/// The strings in `src`, as the page shows them.
+fn strings(src: &str) -> Vec<String> {
+    let src = code(src);
+    let mut chars = src.chars();
+    let mut found = Vec::new();
+    while chars.by_ref().any(|c| c == '"') {
+        let mut text = String::new();
+        while let Some(c) = chars.next().filter(|c| *c != '"') {
+            match c {
+                // A line continued in the source; `code` left one space.
+                '\\' => text.extend(chars.next().filter(|c| *c != ' ')),
+                c => text.push(c),
+            }
+        }
+        found.push(text);
+    }
+    found
+}
 
-    // Every promise of secrecy is about the text of a message.
-    let promises = [
-        include_str!("pages/dm_chat.rs"),
-        include_str!("pages/dm_list.rs"),
-    ]
-    .map(code);
-    let mut seen = 0;
-    for page in &promises {
-        for promise in page.split("explainer=\"").skip(1) {
-            let (promise, slug) = promise.split_once("\" slug=\"").unwrap();
-            if !["encryption", "nip44"].iter().any(|s| slug.starts_with(s)) {
+/// Whether a string is about who can read what.
+fn speaks_of_secrecy(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let any = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    any(&[
+        "encrypt",
+        "scrambl",
+        "gibberish",
+        "unwrap",
+        "'t read",
+        "’t read",
+        "cannot read",
+    ]) || any(&["only you", "only the", "no one", "nobody"])
+        || any(&["message", "conversation", "picture"])
+            && any(&["private", "secret", "secure", "safe"])
+}
+
+/// Each string of a page that speaks of secrecy, exactly and in order: one that
+/// is added, changed or taken away fails here. Encryption covers the text of a
+/// private message and not its pictures, and each place has to say so.
+#[test]
+fn every_word_about_private_messages_is_about_their_text() {
+    const NIP44: &str = "The encryption standard that scrambles the text of your messages so \
+        only you and the recipient can read it, not even the server. Pictures are not encrypted.";
+    let pages: [(&str, &str, &[&str]); 6] = [
+        (
+            "components/image_upload.rs",
+            include_str!("components/image_upload.rs"),
+            &[
+                "Pictures are not encrypted, only the text of a message is. Do not send a \
+             picture that only the two of you should see.",
+            ],
+        ),
+        (
+            "pages/dm_chat.rs",
+            include_str!("pages/dm_chat.rs"),
+            &[
+                "Text end-to-end encrypted",
+                "This covers the text of your messages: it is scrambled on your device and \
+             only unscrambled on theirs, so the server only sees gibberish. Pictures are \
+             not encrypted.",
+                "encryption",
+                "The text of messages is encrypted (",
+                NIP44,
+            ],
+        ),
+        (
+            "pages/dm_list.rs",
+            include_str!("pages/dm_list.rs"),
+            &[
+                "Private conversations with encrypted text",
+                "Text encrypted (",
+                NIP44,
+                "This browser extension can’t read encrypted messages",
+                "You’re signed in with a Nostr extension that doesn’t support NIP-44 \
+             encryption, which direct messages require. You can browse and post, but DMs \
+             sent to you can’t be decrypted here. To read them, sign in with your key \
+             (nsec) instead, or switch to an extension that supports NIP-44.",
+                "Start a new conversation with encrypted text by clicking \"New Message\" \
+             above.",
+            ],
+        ),
+        (
+            "pages/home.rs",
+            include_str!("pages/home.rs"),
+            &[
+                "The text of your private messages stays between you and the people you \
+             choose. We can't read it.",
+                "End-to-end encrypted message text. ",
+                "Direct messages use NIP-44 encryption, so only you and the person you're ",
+                "talking to can read the text. Pictures are not encrypted.",
+                "NIP-44 Encryption",
+            ],
+        ),
+        (
+            "pages/glossary.rs",
+            include_str!("pages/glossary.rs"),
+            &[
+                "encryption",
+                "End-to-end encryption",
+                "end-to-end encrypted",
+                ", it is scrambled on your device and only unscrambled on the other person's \
+             device. The server that carries the message — and anyone who might be \
+             watching it — only ever sees gibberish.",
+                "The text of your private messages on this forum is end-to-end encrypted, so \
+             no one in the middle can read it. Pictures you add to a private message are \
+             not encrypted.",
+                "\"NIP-44 Encrypted\"",
+                "\"NIP-44\" is simply the name of the modern encryption recipe this forum uses \
+             to scramble the text of private messages. \"NIP\" stands for ",
+                " — a numbered standard that apps agree to follow so they all encrypt and \
+             decrypt the same way.",
+                "In short: \"NIP-44 encrypted\" means the text of your message is locked with \
+             a strong, well-reviewed method that only you and the recipient can open. \
+             Pictures are not encrypted. See ",
+                "#encryption",
+                "end-to-end encryption",
+                "Gift wrap & private messages",
+                "When you send a direct message, the forum doesn't just encrypt the words — it \
+             also ",
+                " the whole message so that even the fact that you two are talking, and when, \
+             is hidden from onlookers. Only the recipient can unwrap it. Pictures are not \
+             encrypted.",
+                ": a private direct message between members.",
+            ],
+        ),
+        (
+            "app.rs",
+            include_str!("app.rs"),
+            &["Private message text is end-to-end encrypted"],
+        ),
+    ];
+    for (page, src, expected) in pages {
+        let all = strings(src);
+        let said: Vec<_> = all.iter().filter(|s| speaks_of_secrecy(s)).collect();
+        assert_eq!(said, expected, "{page}");
+        // Nor may the list above be given a promise for a whole message.
+        for text in all.iter().map(|s| s.to_lowercase()) {
+            // The glossary's word to be explained.
+            if text == "end-to-end encrypted" && page == "pages/glossary.rs" {
                 continue;
             }
-            assert!(promise.contains("the text of your messages"), "{promise}");
-            assert!(promise.contains("Pictures are not encrypted"), "{promise}");
-            seen += 1;
+            for blanket in [
+                "end-to-end encrypted",
+                "messages are encrypted",
+                "contents remain encrypted",
+                "read them.",
+            ] {
+                let limited = text.contains("text") || text.contains("to read them, sign in");
+                assert!(limited || !text.contains(blanket), "{page}: {text}");
+            }
         }
     }
-    assert_eq!(seen, 3);
-    let glossary = code(include_str!("pages/glossary.rs"));
-    let entry = between(&glossary, "<Entry id=\"encryption\"", "</Entry>");
-    assert!(entry.contains("The text of your private messages"));
-    assert!(entry.contains("Pictures you add to a private message are not"));
-    let home = code(include_str!("pages/home.rs"));
-    let card = between(&home, "title=\"Private by default\"", "/>");
-    assert!(card.contains("The text of your private messages"));
-    let detail = between(&home, "\"End-to-end encrypted messages. \"", "</li>");
-    assert!(detail.contains("can read the text. Pictures are not encrypted."));
-    let footer = between(&code(include_str!("app.rs")), "<footer", "</footer>").to_string();
-    assert!(footer.contains("Private message text is end-to-end encrypted"));
-    assert!(!footer.contains("\"End-to-end encrypted\""));
+
+    // The note stands above the panel's states: there before and after a choice.
+    let panel = code(include_str!("components/image_upload.rs"));
+    let above = between(
+        &panel,
+        "view! { <div class=\"glass-card",
+        "{move || match state",
+    );
+    assert!(above.contains("{PICTURE_NOTE}</p>"));
 }
 
 #[test]
