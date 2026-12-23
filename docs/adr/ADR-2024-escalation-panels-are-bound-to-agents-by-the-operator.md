@@ -195,6 +195,11 @@ with `GOVERNANCE_PANEL_BINDING` and `GOVERNANCE_CASE_NAMESPACE` unset, which mea
 gave before and logs where the bound one differs. `activation_status` moves from `inactive` to `staged` for that reason.
 The header's `acceptance_boundary` still describes the record's text as verified at `4a9b4ff`.
 
-Left before `enforce`, which is the owner's decision: an admin binds each agent to a panel its own key did not write and
-gives it a case prefix, and the `warn` log shows no unexpected difference. PR #104, where this text was first proposed, is
-closed: its text is above, unchanged.
+Left before `enforce`, which is the owner's decision for each of the two switches:
+
+- **`GOVERNANCE_PANEL_BINDING`:** an operator key publishes each agent's panel, its `tp-*` tags are checked (without them
+  low cases become medium), an admin binds the agent to it, and the `warn` log shows no unexpected difference.
+- **`GOVERNANCE_CASE_NAMESPACE`:** an admin gives each agent a case prefix, and `vault propose` stops using a bare digest as
+  its case id. Until then this switch stays at `warn`.
+
+PR #104, where this text was first proposed, is closed: its text is above, unchanged.
