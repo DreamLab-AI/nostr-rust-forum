@@ -496,10 +496,10 @@ fn flag_gated_schema(flags: SchemaFlags) -> Vec<(&'static str, &'static str)> {
 /// Bring the schema up to date at most once per deploy, not once per isolate.
 ///
 /// The full pass (`ensure_schema`, ~100 statements including `ALTER TABLE`
-/// writes, ~1.4 s) used to run in every new isolate. A quiet forum's isolates
-/// are recycled quickly, so a page load's ~6 parallel requests each started a
-/// pass in a fresh isolate and the queued DDL left D1 "overloaded" for about
-/// five seconds (2026-11-26). Now a new isolate reads one `settings` row; only
+/// writes) used to run in every new isolate. A quiet forum's isolates are
+/// recycled quickly, so a page load's parallel requests could each start a pass
+/// in a fresh isolate, and the queued DDL kept D1 from answering reads. Now a
+/// new isolate reads one `settings` row; only
 /// a build whose fingerprint differs runs the pass, then records it. A pass that fails is
 /// retried with backoff and a per-isolate cap ([`SchemaGateState`]); the worker serves requests
 /// meanwhile with whatever schema the database has.

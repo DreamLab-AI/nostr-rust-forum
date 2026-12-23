@@ -66,12 +66,10 @@ pub struct FilterQuery {
 /// scans every match but keeps the statement small.
 ///
 /// D1 refuses a compound SELECT of more than five terms, although stock
-/// SQLite allows 500: measured on the live relay (2026-11-26), a `#t` or
-/// `#sealed` filter of 1–5 values answered in ~50 ms, 6, 7, 16 and 32 values
-/// failed in D1 (so `query_events_checked` sent no EOSE and the REQ hung),
-/// and 33 values (the `IN` driver) answered again. The cap was 32, so every
-/// tag read of 6–32 values was silently dropped; sealed search resolving
-/// 2–6 hits (5 ids per hit with decoys) was one of them.
+/// SQLite allows 500. A union of more values than that fails in D1, so
+/// `query_events_checked` sends no EOSE and the REQ hangs. This cap must
+/// therefore never exceed D1's: sealed search, which asks for several ids per
+/// hit (decoys), passes it with two hits and takes the `IN` driver.
 pub const MAX_UNION_BRANCHES: usize = D1_MAX_COMPOUND_SELECT;
 
 /// The most terms D1 accepts in one compound SELECT (see
