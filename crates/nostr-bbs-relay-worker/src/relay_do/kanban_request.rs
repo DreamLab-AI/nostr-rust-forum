@@ -5,10 +5,16 @@
 //! a card that agree with everything the request says of them, so what is left to
 //! refuse is the request's form. The two cannot drift apart.
 //!
+//! Rollout: the refusal follows `KANBAN_APPROVAL_GATE` ([`super::kanban_gate`]).
+//! Clients from before the `card_text` tag send requests without it, and while the
+//! gate is `warn` such a request can still be approved by such a client and its
+//! move is stored. So in `warn` the request is logged and stored too.
+//!
 //! Not judged here: whether the board, card or column exists, and whether the
 //! card shows the text the request names. Tags the approver's rule does not read
 //! are ignored.
 
+use super::kanban_gate::GateMode;
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::{
     card_to_approve, is_kanban_approval_request, parse_coord, read_zone_tag, BoardColumn,
@@ -60,6 +66,21 @@ pub(crate) fn request_form_refusal(event: &NostrEvent) -> Option<&'static str> {
         _ => return None,
     };
     Some(refusal)
+}
+
+/// What to do with `event` while the approval gate is `gate`: refuse it (`Err`)
+/// or store it, after logging the line given, if any. The line says the reason
+/// alone, not the event, its author or its board.
+pub(crate) fn on_write(event: &NostrEvent, gate: GateMode) -> Result<Option<String>, &'static str> {
+    match (request_form_refusal(event), gate) {
+        (None, _) => Ok(None),
+        (Some(reason), GateMode::Enforce) => Err(reason),
+        (Some(reason), GateMode::Warn) => {
+            let reason = reason.trim_start_matches("blocked: ");
+            let line = format!("kanban request form (warn): would refuse: {reason}");
+            Ok(Some(line))
+        }
+    }
 }
 
 /// The board and card as `request` describes them. Only their coordinates, zone
@@ -261,6 +282,23 @@ mod tests {
             let board = e.tags.iter_mut().find(|t| t[0] == "board").unwrap();
             board[1] = format!("30301:{OWNER}:b1");
             assert_eq!(answer(&e), None);
+        }
+    }
+
+    /// Clients from before the tag send requests without the card's text.
+    #[test]
+    fn a_request_without_the_cards_text_is_refused_only_while_the_gate_enforces() {
+        for zone in [None, Some("family")] {
+            let good = request(zone);
+            assert_eq!(on_write(&good, GateMode::Warn), Ok(None));
+            assert_eq!(on_write(&good, GateMode::Enforce), Ok(None));
+
+            let mut old = request(zone);
+            old.tags.retain(|t| t[0] != CARD_TEXT_TAG);
+            assert_eq!(on_write(&old, GateMode::Enforce), Err(MISSING_TAG_REFUSAL));
+            // The script that runs the worker looks for this line.
+            let line = "kanban request form (warn): would refuse: kanban_request_missing_tag";
+            assert_eq!(on_write(&old, GateMode::Warn), Ok(Some(line.to_string())));
         }
     }
 

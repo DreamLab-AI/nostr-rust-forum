@@ -72,26 +72,34 @@ fn print_the_keys() {
 #[test]
 #[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
 fn the_handlers_ask_the_rules() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let member = Identity::from_env("RELAY_MEMBER_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    let reader = Identity::from_env("RELAY_READER_SK").unwrap();
+    on_one_thread(async {
+        let base = url.replacen("ws://", "http://", 1);
+        document(&base).await;
+        events(&url, &admin, &member).await;
+        cards(&url, [&admin, &member, &writer, &reader]).await;
+        requests(&url, &admin, &writer, true).await;
+        empty_zones(&url, &admin, &member).await;
+        removals(&url, &base, &admin, &member).await;
+        routes(&base, &admin, &member).await;
+    });
+}
+
+fn local_relay() -> String {
     let url = std::env::var(URL_VAR).expect(URL_VAR);
     let local = ["ws://127.0.0.1:", "ws://localhost:"];
     assert!(
         local.iter().any(|l| url.starts_with(l)),
         "only a relay on this machine"
     );
-    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
-    let member = Identity::from_env("RELAY_MEMBER_SK").unwrap();
-    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
-    let reader = Identity::from_env("RELAY_READER_SK").unwrap();
-    let run = async {
-        let base = url.replacen("ws://", "http://", 1);
-        document(&base).await;
-        events(&url, &admin, &member).await;
-        cards(&url, [&admin, &member, &writer, &reader]).await;
-        requests(&url, &admin, &writer).await;
-        empty_zones(&url, &admin, &member).await;
-        removals(&url, &base, &admin, &member).await;
-        routes(&base, &admin, &member).await;
-    };
+    url
+}
+
+fn on_one_thread(run: impl std::future::Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -319,9 +327,10 @@ fn signer(var: &str) -> PrfSigner {
 }
 
 /// A kanban approval request is stored in the form the shared builder gives it,
-/// with or without a zone and an agent's result, and refused in one no approver
-/// could sign for, whoever sends it.
-async fn requests(url: &str, admin: &Identity, writer: &Identity) {
+/// with or without a zone and an agent's result. In one no approver could sign
+/// for it is refused, whoever sends it, while the approval gate is `enforce`, and
+/// not refused for that while it is `warn`.
+async fn requests(url: &str, admin: &Identity, writer: &Identity, enforce: bool) {
     let now = now_secs();
     let mut a = RelaySession::connect(url, admin).await.unwrap();
     let mut w = RelaySession::connect(url, writer).await.unwrap();
@@ -398,7 +407,7 @@ async fn requests(url: &str, admin: &Identity, writer: &Identity) {
     for (n, (why, change)) in cases.into_iter().enumerate() {
         for (session, who) in [(&mut w, writer), (&mut a, admin)] {
             let mut tags = good.tags.clone();
-            tags[0][1] = format!("kanban-approval:refused-{now}-{n}");
+            tags[0][1] = format!("kanban-approval:form-{now}-{n}-{}", who.pubkey());
             change(&mut tags);
             let request = who
                 .sign(UnsignedEvent {
@@ -409,14 +418,32 @@ async fn requests(url: &str, admin: &Identity, writer: &Identity) {
                     content: good.content.clone(),
                 })
                 .unwrap();
-            refused(&session.publish(&request, who).await.unwrap(), why);
+            let answer = session.publish(&request, who).await.unwrap();
+            if enforce {
+                refused(&answer, why);
+            } else if why == "kanban_request_missing_tag" {
+                accepted(&answer);
+            } else {
+                // The rule on a board's zone may still refuse it.
+                assert!(!answer.message.contains("kanban_request_"), "{answer:?}");
+            }
             let ask = json!({ "ids": [request.id] });
-            assert!(
-                session.query(ask).await.unwrap().is_empty(),
-                "stored: {why}"
-            );
+            let stored = session.query(ask).await.unwrap().len();
+            assert_eq!(stored, usize::from(answer.accepted), "{why}");
         }
     }
+}
+
+/// Against a worker whose approval gate is `warn`: a request without the card's
+/// text, as clients from before that tag send it, is stored, and no other form is
+/// refused by the same rule. The script reads the log afterwards.
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_request_no_approver_could_sign_for_is_stored_while_the_gate_warns() {
+    let url = local_relay();
+    let admin = Identity::from_env("RELAY_ADMIN_SK").unwrap();
+    let writer = Identity::from_env("RELAY_WRITER_SK").unwrap();
+    on_one_thread(requests(&url, &admin, &writer, false));
 }
 
 /// A board or card whose zone tag names no zone is not stored, whoever signs.

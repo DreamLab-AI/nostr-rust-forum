@@ -7,11 +7,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
-- **Kanban approval requests are checked for their form when they are written**, `nostr-bbs-relay-worker`,
+- **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**, `nostr-bbs-relay-worker`,
   `nostr-bbs-client-core`, both clients. No schema change.
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said
     twice, blank or missing, a claim to another case or panel, or a board that is none. The builders' requests, and an
     agent's with its result, are stored as before. Whether the card exists and what it says is still the approver's check.
+  - While the gate is `warn`, the default, such a request is logged and stored: clients from before the `card_text` tag
+    still send them. The runbook gives the order of deployment.
   - The relay refuses a board or card whose zone tag names no zone (`kanban_zone_empty`), admins included. A zone with an
     empty id fails config validation, and the relay leaves it out. `scripts/sql/kanban-empty-zones.sql` counts what was
     stored before; nothing is deleted.

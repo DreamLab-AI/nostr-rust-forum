@@ -22,14 +22,24 @@ match it.
 
 ## Deployment
 
+The whole order is here; other sections say what each step is about.
+
 1. Check that every service that reads intents signs in on the subscription that asks for them, with a key the intents
    name in `p` or one that may read the board's zone.
-2. Deploy the relay and the auth worker, then both clients, close together.
-3. Cancel pending `kanban-move-` requests, and any that do not name the card's text (`card_text`), and ask again.
-4. Leave `KANBAN_APPROVAL_GATE` at `warn`. Set `enforce` only after both clients are deployed and pending requests have
-   been made again (ruling of 22 December 2026; the ADR text follows in the agent-columns change).
-5. Optional: count the requests, decisions and intents by board zone ("What refers to a card"). The count is a lower
-   bound.
+2. Deploy the relay and the auth worker with `KANBAN_APPROVAL_GATE` at `warn`. Clients from before this change keep
+   working: their approval requests do not name the card's text, and in `warn` they are logged and stored.
+3. Deploy both clients, close behind.
+4. Look for boards and cards that name no zone, and settle each ("Boards and cards that name no zone").
+5. Cancel pending `kanban-move-` requests, and any that do not name the card's text (`card_text`), and ask again.
+6. Wait until members' installed apps have updated. The relay's log then has no new line
+   `kanban request form (warn): would refuse: kanban_request_missing_tag`, and no unexpected `kanban approval gate (warn)`.
+7. Set `KANBAN_APPROVAL_GATE` to `enforce` and deploy the relay again (ruling of 22 December 2026; the ADR text follows in
+   the agent-columns change). Old forum clients must be gone first: they mark a card as pending without waiting for the
+   answer to its request, so a refused request leaves a card that waits for one that does not exist. Ask for the move
+   again from an updated client to mend such a card.
+
+To undo step 7, set it back to `warn`. Optional at any time: count the requests, decisions and intents by board zone
+("What refers to a card"). The count is a lower bound.
 
 ## Versions stored before the rule
 
@@ -120,8 +130,9 @@ reject it and ask again. A request is not made for a card whose title or id, or 
 characters, shows nothing, or holds a control, separator, text-direction or invisible character. The message gives that
 character's code point: change the title. The flags of England, Scotland and Wales are built from such characters.
 
-The relay refuses to store a kanban request in a form that no approver could sign for, by the approver's own rule
-(`card_to_approve`). When several reasons hold, the answer is the first of these, whatever the order of the tags:
+With `KANBAN_APPROVAL_GATE` at `enforce` the relay refuses to store a kanban request in a form that no approver could
+sign for, by the approver's own rule (`card_to_approve`), whoever sends it. At `warn` it logs the reason, without
+the event's id, its author or its board, and stores the request unless another rule refuses it. When several reasons hold, the answer is the first of these, whatever the order of the tags:
 
 1. `kanban_request_unclear_tag`
 2. `kanban_request_missing_tag`

@@ -24,8 +24,13 @@ JEV_API_KEY_NAME = "TYPESAFE_API_KEY"
 #             unspent request is logged ("kanban approval gate (warn): would
 #             refuse ...") and stored as before.
 #   "enforce" — the same card version is refused with "blocked: kanban_approval_*".
-# Admins bypass the gate in both modes. Switch to "enforce" only after the warn
-# logs show no honest divergence.
+# Admins bypass the gate in both modes.
+# The switch also covers approval requests in a form no approver could sign for,
+# from everyone: "warn" logs them ("kanban request form (warn): would refuse:
+# ...", with no event id) and stores them; "enforce" refuses them with
+# "blocked: kanban_request_*".
+# Switch to "enforce" only after both clients are live and the warn logs show no
+# honest divergence (docs/runbooks/kanban-card-zones.md, "Deployment").
 KANBAN_APPROVAL_GATE = "warn"
 # How long an admin's approval stays usable, in seconds, counted from the
 # deciding 31403's created_at. Past it the entry is refused with
