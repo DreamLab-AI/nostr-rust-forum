@@ -374,6 +374,8 @@ Move `candle-core` and `candle-nn` from 0.9 to 0.11.1 or later (recorded
 Dependabot alerts on `zip` 7.4.0. It may also change the vectors the model
 gives, and vectors from two versions must not share an index. So, in one change:
 
+0. For this and any other index build, use a release that checks the model file
+   against its pinned SHA-256: 1.0.0-beta.26 or later.
 1. Embed a fixed set of texts with the old version and keep the vectors.
 2. Bump, embed the same texts, and compare. Write the difference down.
 3. Make the Q8 file again (`model-q8`), build the whole index again from the
