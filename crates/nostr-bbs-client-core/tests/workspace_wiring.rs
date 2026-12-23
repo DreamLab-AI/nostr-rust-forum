@@ -562,9 +562,10 @@ fn source_s1_s4_the_bbs_command_box_and_keys_are_wired_to_the_freeze() {
          disabled=move || !connected.get() || windows.with(windows::Windows::input_frozen)
          class=",
     );
+    // A window key that was sent clears the unsent line; the other keys keep it.
     for send in [
         "send_pty_bytes(&seq);",
-        "send_pty_bytes(&[0x02, b'0' + win]);",
+        "if send_pty_bytes(&[0x02, b'0' + win]) { cmd_input.set(String::new()); }",
     ] {
         view.assert_has(&format!(
             "disabled=move || !connected.get() on:click=move |_| {{ {send} }} >"
@@ -579,7 +580,7 @@ fn source_s1_s4_the_bbs_command_box_and_keys_are_wired_to_the_freeze() {
     );
     view.assert_has("on:click=move |_| disconnect_ws.run(()) > \"DISCONNECT\"");
     // A new use of the draft is a new way to keep or restore it.
-    view.assert_counts(&[("cmd_input", 10)]);
+    view.assert_counts(&[("cmd_input", 11)]);
 }
 
 #[test]
