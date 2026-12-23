@@ -131,13 +131,19 @@ The text above is unchanged and no header field changes. Not deployed.
 - **Zone.** The relay checks write access to a card against the zone of its stored board, and refuses a version whose zone
   tag differs, whoever signs it (`relay_do/kanban_zone.rs`). It serves such a version, if already stored, only to its
   author and to admins; both clients leave it out (`KanbanBoard::holds`, `fold_board_cards`). A board keeps the zone it was
-  first stored with. Only the key in its coordinate can replace it, and of those keys only an admin's may change the zone;
-  its cards must then be published again. A card whose board is not stored is judged by its own tag, as before.
+  stored with. Only the key in its coordinate can replace it, and of those keys only an admin's may change the zone;
+  its cards must then be published again. An author may also
+  delete their board and publish it again with another zone, which gives no access to anyone else's. A card whose board is
+  not stored is judged by its own tag, as before.
 - **Authors.** Unchanged: whoever may write to the zone may replace any card on its boards, and the newest version wins
   across authors. That is the shared board the `kanban` module documents; this record assumes it and does not decide it.
 - **Approval.** A request names the title and description it asks about (`card_text`), and an approval admits a move of
-  that text only. Assignees, due date and rank may change meanwhile. A request without the tag approves no move, so moves
-  pending from before must be asked for again before `KANBAN_APPROVAL_GATE` is set to `enforce`.
+  that text only. Assignees, due date and rank may change meanwhile. A request without the tag approves no move, so
+  moves pending from before must be asked for again. The condition for setting `KANBAN_APPROVAL_GATE` to `enforce` is
+  accepted (ruling of 22 December 2026) and is given in the runbook; Decision 5 records it with the agent-columns
+  change.
+- **What an approver sees.** The request's text is its author's word, so both clients show the card as its board has it and
+  sign an approval only if the request names that text (`card_to_approve`); a rejection needs no check.
 - **What refers to a card.** Intents, kanban approval requests and decisions are read by the zone of the board they name,
   and must carry it. The agent in an intent's `p` may read that intent; it reads the board and its cards only with a cohort
   that may read the zone, so an agent without one works from the intent's text alone and cannot see later versions.

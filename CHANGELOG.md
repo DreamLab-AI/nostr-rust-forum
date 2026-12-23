@@ -61,7 +61,7 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - **Board cards: a version's zone must match its board's**, relay, both clients and `nostr-bbs-core` (KF-76, ADR-2035). No
   schema change.
   - The relay checks write access to a card against its stored board's zone and refuses a version tagged otherwise
-    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it was first stored with
+    (`blocked: kanban_card_zone_mismatch`), for every author. A board keeps the zone it is stored with
     (`blocked: kanban_board_zone_fixed`); an admin may still change their own.
   - Versions stored earlier with another zone are served only to their author and admins, and neither client shows them.
     They need no migration; `docs/runbooks/kanban-card-zones.md` lists them.
@@ -72,6 +72,13 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   `docs/runbooks/kanban-card-zones.md` has the relay's answers and what agents and bridges need.
   - The retro client sends intents and approval requests through the shared builders: "Agent" asks for the agent's key,
     and a move keeps the card's due date.
+- **An approver is shown the card itself** (KF-80), both clients and `nostr-bbs-core`. The governance pages and the forum
+  board show the card as its board has it and accept Approve only when the request names that text (`card_to_approve`). The
+  requester's words are shown apart. However many requests are listed, their cards are loaded over at most three relay
+  subscriptions, and one that cannot be loaded says so and can be tried again. Each text is in a box of limited height under
+  its own label and length, with invisible and direction characters written out. A kanban request is only approved or
+  rejected, whatever panel it names. An approval request quotes the card's title and column, and is refused for a title or
+  id over 200 characters or with control, separator, text-direction or invisible characters.
 - **Calendar events are told apart by author and name, and the newest version is shown** (KF-78), both clients.
 - The BBS client's Stratum command box is empty and disabled while a window switch is pending, and is cleared when the connection closes (`nostr-bbs-client-core`).
 - **Deleting a member, `nostr-bbs-forum-client`.** When the pod or the auth record

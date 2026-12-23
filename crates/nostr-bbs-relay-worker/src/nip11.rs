@@ -263,7 +263,7 @@ pub fn relay_info(env: &Env) -> serde_json::Value {
             "max_message_length": MAX_MESSAGE_LENGTH,
             "max_content_length": MAX_CONTENT_LENGTH,
             "max_event_tags": 2000,
-            "max_subscriptions": 20,
+            "max_subscriptions": nostr_bbs_core::event::MAX_SUBSCRIPTIONS_PER_CONNECTION,
             "max_filters": 10,
             "max_limit": 1000,
             "max_subid_length": 64,

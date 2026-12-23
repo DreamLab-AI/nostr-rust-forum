@@ -4,7 +4,9 @@
 > nothing. Removing anything it lists is an administrator's decision, row by row.
 
 A card belongs to its board, so its zone is its board's zone (ADR-2035, note of 2026-12-22). The relay refuses a card
-version whose zone tag says anything else, and a board keeps the zone it was first stored with.
+version whose zone tag says anything else, and a board keeps the zone it is stored with. Its author can still delete the
+board and publish it again with another zone; that gives no access to anyone else's zone, and its old cards then no longer
+match it.
 
 | Relay answer | Meaning |
 |---|---|
@@ -12,6 +14,17 @@ version whose zone tag says anything else, and a board keeps the zone it was fir
 | `blocked: kanban_board_zone_fixed` | the board version's zone is not the stored one's (an admin's own boards are exempt) |
 | `blocked: kanban_reference_zone_mismatch` | an intent, approval request or calendar event about a board does not carry that board's zone |
 | `error: could not look up the board; retry` | storage failed; nothing was stored |
+
+## Deployment
+
+1. Check that every service that reads intents signs in on the subscription that asks for them, with a key the intents
+   name in `p` or one that may read the board's zone.
+2. Deploy the relay and the auth worker, then both clients, close together.
+3. Cancel pending `kanban-move-` requests, and any that do not name the card's text (`card_text`), and ask again.
+4. Leave `KANBAN_APPROVAL_GATE` at `warn`. Set `enforce` only after both clients are deployed and pending requests have
+   been made again (ruling of 22 December 2026; the ADR text follows in the agent-columns change).
+5. Optional: count the requests, decisions and intents by board zone ("What refers to a card"). The count is a lower
+   bound.
 
 ## Versions stored before the rule
 
@@ -40,28 +53,47 @@ The file names members' keys and private zones: delete it afterwards.
 
 An agent intent (38000), a kanban approval request (31402) or decision (31403), and any other event that names a board or
 card is read by the zone of that board: by those who may read it, the event's author and admins. The agent an intent names
-in `p` reads that intent and nothing else by it. To let an agent read the board and its cards,
-add its key to the allow-list with a cohort that may read the zone.
+in `p` reads that intent and nothing else by it. To let an agent read the board and its cards, add its key to the
+allow-list with a cohort that may read the zone.
 
 A decision that names no board, as the governance pages sign one, is read as the request it answers is; if that request is
 not found, by its author and admins.
 
-There is nothing to migrate. To count these events by board zone (no names, no
-text; `other_tag` is how many carry another zone tag or none):
+There is nothing to migrate. To count these events by board zone (no names, no text; `other_tag` is how many carry another
+zone tag or none; events that name no stored board are not counted, so the totals are a lower bound):
 
 ```
 wrangler d1 execute <RELAY_DB_NAME> --remote --config <CONFIG> --json \
   --command "$(grep -v '^--' scripts/sql/kanban-requests-by-board-zone.sql)"
 ```
 
-Agents and bridges read intents over an authenticated connection (NIP-42). In the auth worker's governance routes, kanban
-cases go to admins and to whoever asked, and kanban decisions to admins; the board reads its requests from the relay.
-Every other case is served as before. The retro client's approval requests made before it used the shared builder cannot
-approve a move: cancel the move and ask again.
+Agents and bridges read intents over an authenticated connection (NIP-42), with a key the intent names in `p` or one that
+may read the board's zone. An intent that names no board and has no zone is for its author, that key and admins.
+
+In the auth worker's governance routes, kanban cases go to admins and to whoever asked, and kanban decisions to admins; the
+board reads its requests from the relay. Every other case is served as before.
+
+The retro client's approval requests made before it used the shared builder cannot approve a move, and a decision on one is
+read only by its author and admins.
 
 ## Approvals
 
 A request to move a card now names the card's text, and an approval admits a move of that text only
-(`kanban_approval_text_changed`). Requests made before this change do not name it. While `KANBAN_APPROVAL_GATE` is `warn`
-their moves are stored and logged; before setting `enforce`, ask again for any move still pending. If a card's title or
-description is edited while a request is pending, cancel it and ask again.
+(`kanban_approval_text_changed`). Requests made before this change do not name it. While `KANBAN_APPROVAL_GATE` is
+`warn`, a move with no approval is stored and only logged: the approver's check protects the decision, not the board. If
+a card's title or description is edited while a request is pending, cancel it and ask again.
+
+Both clients show the approver the card as its board has it now, with the column asked for, and accept Approve only when
+the request names that text; Reject always works. A request that says something twice, blank or not at all, that also
+names another panel or case, or that names a column the board does not have is listed with that reason and cannot be
+approved. A card the relay refused or did not send in time is reported as not loaded, with a button to try again. A
+kanban request is never amended, delegated or promoted. The requester's own words are shown apart and marked as theirs.
+A request made before it named the text, or before the shared builder, is listed with the reason it cannot be approved:
+reject it and ask again. A request is not made for a card whose title or id, or a column whose id, is over 200
+characters, shows nothing, or holds a control, separator, text-direction or invisible character. The message gives that
+character's code point: change the title. The flags of England, Scotland and Wales are built from such characters.
+
+## Deleting
+
+A member deletes their own versions. An administrator, and a member an administrator has raised to trust level 3, may
+delete any card, in any zone (`docs/IDENTITY-keys-and-trust.md`). This is older than the zone rule and unchanged.

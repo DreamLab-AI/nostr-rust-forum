@@ -44,7 +44,7 @@ const MAX_REGISTRATION_CONTENT_SIZE: usize = 8 * 1024;
 const MAX_TAG_COUNT: usize = 2000;
 const MAX_TAG_VALUE_SIZE: usize = 1024;
 const MAX_TIMESTAMP_DRIFT: u64 = nostr_bbs_core::event::MAX_CREATED_AT_DRIFT_SECS;
-const MAX_SUBSCRIPTIONS: usize = 20;
+const MAX_SUBSCRIPTIONS: usize = nostr_bbs_core::event::MAX_SUBSCRIPTIONS_PER_CONNECTION;
 
 /// NOTICE text for a frame longer than `max_message_length`.
 pub(crate) const FRAME_TOO_LONG: &str = "invalid: message too long";

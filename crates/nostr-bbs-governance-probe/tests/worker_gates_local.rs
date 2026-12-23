@@ -1,7 +1,7 @@
-//! Who the pod and search workers let in, asked of workers running locally.
+//! Who the pod, search and auth workers let in, asked of workers running locally.
 //!
 //! The rules have their own tests; the lines that call them run only inside the
-//! Workers runtime. `scripts/tests/worker-gates-local.sh` starts both workers
+//! Workers runtime. `scripts/tests/worker-gates-local.sh` starts each worker
 //! (`wrangler dev --local`) with a throwaway admin, and runs this.
 
 #[allow(dead_code)]
@@ -38,7 +38,7 @@ async fn unsigned(url: &str) -> u16 {
 #[test]
 #[ignore = "run by scripts/tests/worker-gates-local.sh"]
 fn print_the_keys() {
-    for name in ["ADMIN", "OWNER", "OTHER"] {
+    for name in ["ADMIN", "OWNER", "OTHER", "READER"] {
         let id = Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
         println!("{name}_PK={}", id.pubkey());
     }
@@ -106,6 +106,79 @@ fn every_search_route_but_the_status_asks_for_an_admin() {
             let answer = http.post_signed(&admin, &url, &json!({})).await.unwrap();
             let refused = [401, 403, 404].contains(&answer.status);
             assert!(!refused, "{path}: {} {}", answer.status, answer.body);
+        }
+    });
+}
+
+/// A kanban case is served to admins and whoever asked, and a kanban decision to
+/// admins; every other case and decision to any signed caller. The script stored
+/// one case of each form, all asked for by the owner, and three decisions.
+#[test]
+#[ignore = "needs a local auth worker: scripts/tests/worker-gates-local.sh"]
+fn a_kanban_case_is_served_to_admins_and_whoever_asked() {
+    const KANBAN: [&str; 3] = ["kanban-approval:1", "kanban-move-c-1", "older-1"];
+    const PANEL: &str = "panel-1";
+    let base = local("GATES_AUTH");
+    let callers = [
+        // caller, sees kanban cases, sees kanban decisions
+        ("ADMIN", true, true),
+        ("OWNER", true, false),
+        // Allow-listed with a cohort, allow-listed without one, not allow-listed.
+        ("READER", false, false),
+        ("OTHER", false, false),
+        ("STRANGER", false, false),
+    ];
+    on_one_thread(async {
+        let ids = |answer: &HttpAnswer, list: &str, key: &str| -> Vec<String> {
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            let rows = answer.body[list].as_array().unwrap().iter();
+            let mut ids: Vec<String> = rows.map(|r| r[key].as_str().unwrap().into()).collect();
+            ids.sort();
+            ids
+        };
+        for (n, (name, cases, decisions)) in callers.into_iter().enumerate() {
+            // The worker allows 20 requests a minute from one address.
+            let mut headers = reqwest::header::HeaderMap::new();
+            let address = format!("192.0.2.{}", n + 1);
+            headers.insert("CF-Connecting-IP", address.parse().unwrap());
+            let http = Http::with_headers(headers).unwrap();
+            let caller = Identity::from_env(&format!("GATES_{name}_SK")).unwrap();
+            let mut served = vec![PANEL];
+            if cases {
+                served.splice(0..0, KANBAN);
+            }
+            let url = format!("{base}/api/governance/cases");
+            assert_eq!(http.get_plain(&url).await.unwrap().status, 401);
+            let answer = http.get_signed(&caller, &url).await.unwrap();
+            assert_eq!(ids(&answer, "cases", "id"), served, "{name}");
+            if !cases {
+                assert!(!answer.body.to_string().contains("kept"), "{name}");
+            }
+
+            for case in KANBAN.into_iter().chain([PANEL]) {
+                let status = if cases || case == PANEL { 200 } else { 404 };
+                let url = format!("{base}/api/governance/cases/{case}");
+                let answer = http.get_signed(&caller, &url).await.unwrap();
+                assert_eq!(answer.status, status, "{name} {case}: {}", answer.body);
+                let url = format!("{url}/rationale-check");
+                let body = json!({ "rationale": "a draft" });
+                let answer = http.post_signed(&caller, &url, &body).await.unwrap();
+                assert_eq!(answer.status, status, "{name} {case}: {}", answer.body);
+            }
+
+            let mut served = vec![PANEL];
+            if decisions {
+                served.splice(0..0, [KANBAN[0], KANBAN[2]]);
+            }
+            let url = format!("{base}/api/governance/decisions");
+            let answer = http.get_signed(&caller, &url).await.unwrap();
+            assert_eq!(ids(&answer, "decisions", "case_id"), served, "{name}");
+            for case in [KANBAN[0], KANBAN[2]] {
+                let url = format!("{url}?case_id={case}");
+                let answer = http.get_signed(&caller, &url).await.unwrap();
+                let count = ids(&answer, "decisions", "case_id").len();
+                assert_eq!(count, usize::from(decisions), "{name} {case}");
+            }
         }
     });
 }
