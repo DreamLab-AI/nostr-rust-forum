@@ -24,7 +24,7 @@
  * the forum's /community/ SW, and no Service-Worker-Allowed header is needed.
  *
  * __SW_BUILD__ is stamped per-deploy (deploy.yml) so each release gets a fresh
- * cache; activation deletes every prior cache.
+ * cache; activation deletes only prior BBS caches.
  */
 
 'use strict';
@@ -45,7 +45,7 @@ self.addEventListener('activate', function (event) {
     caches.keys().then(function (keys) {
       return Promise.all(
         keys.map(function (k) {
-          if (k !== CACHE_NAME) return caches.delete(k);
+          if (k.startsWith('bbs-assets-') && k !== CACHE_NAME) return caches.delete(k);
           return undefined;
         })
       );

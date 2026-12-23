@@ -16,7 +16,7 @@
 ///   * Everything else (API, WS upgrades) -> NETWORK-ONLY.
 ///
 /// The cache name embeds a build token so each deploy gets a fresh cache and
-/// `activate` deletes every prior cache. `__SW_BUILD__` is rewritten by the
+/// `activate` deletes prior forum caches. `__SW_BUILD__` is rewritten by the
 /// operator deploy pipeline (sed) to the build SHA; if left unsubstituted it
 /// falls back to a static tag and the navigation-network-first rule alone still
 /// guarantees a fresh index.html (and thus a fresh build) on every load.
@@ -26,7 +26,39 @@ const CACHE_VERSION =
   BUILD_TOKEN === ('__SW_' + 'BUILD__') ? 'v2' : BUILD_TOKEN;
 const CACHE_NAME = `nostr-bbs-forum-${CACHE_VERSION}`;
 
-const STATIC_ASSETS = ['./', './index.html'];
+const LAUNCH_BUDGET_MS = 1500;
+const STAMPED = /^[a-f0-9]{7,40}$/.test(BUILD_TOKEN);
+
+async function shellBuild(response) {
+  const html = await response.clone().text();
+  return html.match(/BUILD_HASH:"([a-f0-9]{7,40})"/)?.[1];
+}
+
+// Only the anonymous, query-free public document may populate the fallback.
+// Never store navigation bodies (deep links, sign-in responses or API pages).
+async function refreshShell() {
+  const response = await fetch('./index.html', {
+    cache: 'reload', credentials: 'omit', redirect: 'error',
+  });
+  if (response.status !== 200 ||
+      !/^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '') ||
+      /private|no-store/i.test(response.headers.get('cache-control') || '') ||
+      /cookie|authorization|\*/i.test(response.headers.get('vary') || '')) return;
+  if (STAMPED && await shellBuild(response) !== BUILD_TOKEN) return;
+  const cache = await caches.open(CACHE_NAME);
+  await cache.put('./index.html', response);
+}
+
+async function cachedShell() {
+  const response = await caches.match('./index.html', { cacheName: CACHE_NAME });
+  if (!response || response.url !== new URL('index.html', self.registration.scope).href) return;
+  if (!STAMPED || await shellBuild(response) === BUILD_TOKEN) return response;
+}
+
+async function offlineShell() {
+  return await cachedShell().catch(() => undefined) ||
+    new Response('Offline', { status: 503, statusText: 'Offline' });
+}
 
 // Trunk fingerprints bundle output as `name-<16 hex digits>.ext` (`_bg.wasm`
 // for the wasm binary); wasm-bindgen
@@ -40,43 +72,39 @@ function isContentHashed(pathname) {
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      // Bypass the HTTP cache while precaching the shell so the very first
-      // install of a new worker grabs the freshly-deployed index.html.
-      .then((cache) =>
-        Promise.all(
-          STATIC_ASSETS.map((url) =>
-            fetch(url, { cache: 'reload' })
-              .then((r) => (r.ok ? cache.put(url, r) : undefined))
-              .catch(() => undefined)
-          )
-        )
-      )
-  );
+  event.waitUntil(refreshShell().catch(() => undefined));
   // Take over without waiting for existing tabs to close.
   self.skipWaiting();
 });
 
+// Registration follows mount, so the first WASM request bypasses this worker.
+// Also recover unchanged bytes when a website-only deploy rotates CACHE_NAME.
+// A miss must never trigger a speculative network download.
+async function seedWasm() {
+  const name = '__FORUM_WASM__';
+  if (!/^nostr-bbs-forum-client-[a-f0-9]{16}_bg\.wasm$/.test(name)) return;
+  const url = new URL(name, self.registration.scope);
+  const cache = await caches.open(CACHE_NAME);
+  if (await cache.match(url)) return;
+  const response = await caches.match(url) ||
+    await fetch(url, { mode: 'same-origin', cache: 'only-if-cached' });
+  if (response.status === 200 && response.headers.get('content-type') === 'application/wasm') {
+    await cache.put(url, response);
+  }
+}
+
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
+    seedWasm().catch(() => undefined)
+      .then(() => caches.keys())
       .then((keys) =>
         Promise.all(
-          keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
+          keys.filter((k) => k.startsWith('nostr-bbs-forum-') && k !== CACHE_NAME).map((k) => caches.delete(k))
         )
       )
       // Refresh the offline-fallback shell on activation, bypassing the HTTP
       // cache, so the cached fallback never pins stale content-hashed refs.
-      .then(() =>
-        caches.open(CACHE_NAME).then((cache) =>
-          fetch('./index.html', { cache: 'reload' })
-            .then((r) => (r.ok ? cache.put('./index.html', r) : undefined))
-            .catch(() => undefined)
-        )
-      )
+      .then(() => refreshShell().catch(() => undefined))
       .then(() => self.clients.claim())
   );
 });
@@ -102,36 +130,44 @@ self.addEventListener('fetch', (event) => {
     return; // no respondWith → default browser network handling
   }
 
-  // Network-first WITH HTTP-cache bypass for the SPA navigation document.
-  // This is the crux of the stale-deploy fix: a plain fetch(request) may return
-  // a stale browser-HTTP-cached index.html, re-pinning the old BUILD_HASH and
-  // old bundle pointer. `cache: 'reload'` forces a conditional revalidation
-  // against the origin. Falls back to the cached shell only when offline.
+  // Always bypass HTTP cache. Only the exact installed launch may race
+  // the network against this worker's public shell. Keep the fetch alive
+  // so a slow deploy response can still trigger the normal update/reload.
   if (event.request.mode === 'navigate') {
-    event.respondWith(
-      fetch(event.request, { cache: 'reload' })
-        .then((response) => {
-          if (response.ok) {
-            const clone = response.clone();
-            caches
-              .open(CACHE_NAME)
-              .then((cache) => cache.put('./index.html', clone));
-          }
-          return response;
-        })
-        .catch(() =>
-          caches
-            .match('./index.html')
-            .then(
-              (cached) =>
-                cached ||
-                new Response('Offline', {
-                  status: 503,
-                  statusText: 'Offline',
-                })
-            )
-        )
-    );
+    const network = fetch(event.request, { cache: 'reload' });
+    if (!STAMPED || url.pathname !== scopePath || url.search !== '?pwa=1') {
+      event.respondWith(network.catch(offlineShell));
+      return;
+    }
+
+    // Wait for the small shell body too: headers can arrive before a stall.
+    // Once a deploy is known, retire the old fallback even if sw.js lags.
+    const inspected = network.then(async response => {
+      const html = response.ok && !response.redirected &&
+        response.headers.get('content-type')?.startsWith('text/html');
+      return { response, build: html ? await shellBuild(response) : undefined };
+    });
+    // Storage failures must never suppress a good network response.
+    event.waitUntil(inspected.then(async ({ build }) => {
+      if (!build || build === BUILD_TOKEN) return;
+      await Promise.all([
+        caches.open(CACHE_NAME).then(cache => cache.delete('./index.html')),
+        self.registration.update(),
+      ]);
+    }).catch(() => undefined));
+    const document = inspected.then(({ response }) => response);
+
+    let timer;
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(resolve, LAUNCH_BUDGET_MS);
+    });
+    const fallback = deadline.then(async () => {
+      const shell = await cachedShell().catch(() => undefined);
+      return shell || document;
+    });
+    event.respondWith(Promise.race([document, fallback])
+      .finally(() => clearTimeout(timer))
+      .catch(offlineShell));
     return;
   }
 
