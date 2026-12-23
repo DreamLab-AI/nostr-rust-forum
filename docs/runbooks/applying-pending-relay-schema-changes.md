@@ -240,6 +240,11 @@ The relay's wrangler template declares `migrations_dir = "migrations"`, so wrang
 database was provisioned by the worker, not by `wrangler d1 migrations apply` (the comments in `ensure_schema` say so); its
 `d1_migrations` bookkeeping, if any, was not examined, so do not assume `migrations apply` would know what has run.
 
+**Do not run `ANALYZE` or `PRAGMA optimize` on an empty or nearly empty relay database**, for example one just created or not
+yet filled from a backup. SQLite keeps the statistics it takes then, and goes on planning for a tiny database as the relay
+grows: looking up one encrypted post can then read every one. The rule stands until the join order of that lookup is pinned in
+the code. The worker never runs either command. (Added 2026-12-23.)
+
 ## 5. Deploy
 
 How the DreamLab overlay deploys the relay, read from `dreamlab-ai-website` branch `fix/estate-audit-2026-12-20` (the change
