@@ -7,6 +7,21 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.27] — 2026-12-23
+
+`nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed
+below, and `-config` refuses a zone with an empty id. The four move together, to keep one version.
+
+**Before deploying**
+
+- `ENCRYPTION_ENABLED` is now on in the relay when it is unset. Compare your switches with
+  `docs/runbooks/deploy-phase-0-4.md`.
+- Coming from beta.25 or earlier, set `ENCRYPTION_ENABLED = "false"` on the pod worker for the rollout
+  (`docs/runbooks/encrypted-attachments-rollout.md`).
+- Count the boards and cards whose zone tag is empty, and settle them, before deploying the relay. It refuses new versions
+  with an empty zone tag, and that rule has no switch (`docs/runbooks/kanban-card-zones.md`).
+- Leave `KANBAN_APPROVAL_GATE` at `warn` until steps 1 to 6 of that runbook's deployment list are done.
+
 - **New `check_request_form`**, `nostr-bbs-core`: whether a kanban approval request has the form an approver could sign
   for, judged from its tags alone. `card_to_approve` asks it first and accepts the same requests as before. A `board` that
   is no board's coordinate now reads `CardCheckRefusal::BadBoard`, where it read `NotForThisBoard`, and a request without

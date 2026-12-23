@@ -124,9 +124,9 @@ path uses upsert-with-`DO NOTHING` to survive the SELECT-then-branch race
 ### Kit publishing & versioning
 
 The `nostr-bbs-*` crates are the publishable kit surface (legacy ADR-103). The
-current version, in the tree and on crates.io, is **`1.0.0-beta.26`** (2026-12-22)
-(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.26` in
-`Cargo.toml:220-223`). The release before it was `1.0.0-beta.25` (2026-12-22).
+current version, in the tree and on crates.io, is **`1.0.0-beta.27`** (2026-12-23)
+(`crates/nostr-bbs-core/Cargo.toml:3`; workspace path deps are pinned to `1.0.0-beta.27` in
+`Cargo.toml:220-223`). The release before it was `1.0.0-beta.26` (2026-12-22).
 `solid-pod-rs` is a **caret** requirement, `0.5.0-alpha.27` with `default-features =
 false` and `features = ["core"]` (`Cargo.toml:211`; `Cargo.lock` resolves `0.5.0-alpha.27`); `Cargo.lock` still fixes what a
 build resolves, so a newer alpha arrives only through a reviewed `cargo update`.
