@@ -259,6 +259,7 @@ pub fn DmListPage() -> impl IntoView {
     };
 
     let conversations = dm_store.conversations();
+    let held = crate::dm::opening::use_held_count();
     // (main list, requests): everything is in the main list with the flag off.
     let split = Memo::new(move |_| {
         let all = conversations.get();
@@ -480,6 +481,9 @@ pub fn DmListPage() -> impl IntoView {
                 </div>
             })}
 
+            // Messages an extension has to open first
+            <crate::components::open_messages::OpenMessages />
+
             // Conversation list
             {move || {
                 if is_loading.get() {
@@ -524,6 +528,9 @@ pub fn DmListPage() -> impl IntoView {
                                 }).collect_view()}
                             </div>
                         }.into_any()
+                    } else if convos.is_empty() && held.get() > 0 {
+                        // The line above says what there is.
+                        ().into_any()
                     } else if convos.is_empty() {
                         let empty_icon: Box<dyn FnOnce() -> leptos::prelude::AnyView + Send> = Box::new(|| view! {
                             <svg class="w-7 h-7 text-amber-400/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">

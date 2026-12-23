@@ -307,7 +307,7 @@ async fn nip07_nip44_encrypt(
     let nip44 = js_sys::Reflect::get(&nostr, &"nip44".into())
         .map_err(|_| "window.nostr.nip44 not found")?;
     if nip44.is_undefined() || nip44.is_null() {
-        return Err("window.nostr.nip44 not supported by this extension".to_string());
+        return Err(NO_NIP44.to_string());
     }
 
     let encrypt_fn = js_sys::Reflect::get(&nip44, &"encrypt".into())
@@ -357,9 +357,7 @@ async fn nip07_decrypt_via(
     let ns = js_sys::Reflect::get(&nostr, &namespace.into())
         .map_err(|_| format!("window.nostr.{namespace} not found"))?;
     if ns.is_undefined() || ns.is_null() {
-        return Err(format!(
-            "window.nostr.{namespace} not supported by this extension"
-        ));
+        return Err(no_namespace(namespace));
     }
 
     let decrypt_fn = js_sys::Reflect::get(&ns, &"decrypt".into())
@@ -393,6 +391,15 @@ async fn nip07_nip44_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Resul
     nip07_decrypt_via("nip44", sender_pubkey_hex, ciphertext).await
 }
 
+/// What we say when the extension has no NIP-44. Compared whole, never searched
+/// for: other errors carry the extension's own words and the browser's stack
+/// trace, which can name `window.nostr.nip44` in any refusal.
+pub(crate) const NO_NIP44: &str = "window.nostr.nip44 not supported by this extension";
+
+fn no_namespace(namespace: &str) -> String {
+    format!("window.nostr.{namespace} not supported by this extension")
+}
+
 /// NIP-04 decrypt via `window.nostr.nip04.decrypt(pubkey, ciphertext)`, falling
 /// back to NIP-44 only if the extension has no `nip04` namespace at all.
 ///
@@ -405,14 +412,29 @@ async fn nip07_nip44_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Resul
 /// better than refusing outright; it will fail on genuine NIP-04 ciphertext,
 /// which is the honest outcome.
 async fn nip07_nip04_decrypt(sender_pubkey_hex: &str, ciphertext: &str) -> Result<String, String> {
-    match nip07_decrypt_via("nip04", sender_pubkey_hex, ciphertext).await {
-        Ok(plaintext) => Ok(plaintext),
-        Err(nip04_err) => {
-            web_sys::console::warn_1(
-                &format!("[nip07] nip04.decrypt unavailable ({nip04_err}); trying nip44").into(),
-            );
-            nip07_nip44_decrypt(sender_pubkey_hex, ciphertext).await
-        }
+    let first = nip07_decrypt_via("nip04", sender_pubkey_hex, ciphertext).await;
+    or_without_namespace(first, |nip04_err| {
+        web_sys::console::warn_1(
+            &format!("[nip07] nip04.decrypt unavailable ({nip04_err}); trying nip44").into(),
+        );
+        nip07_nip44_decrypt(sender_pubkey_hex, ciphertext)
+    })
+    .await
+}
+
+/// `first`, or `second` if the extension lacks the namespace `first` needed.
+/// An extension that has it and did not open the message is not asked again:
+/// that would only be a second prompt.
+async fn or_without_namespace<F>(
+    first: Result<String, String>,
+    second: impl FnOnce(String) -> F,
+) -> Result<String, String>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    match first {
+        Err(e) if e == no_namespace("nip04") => second(e).await,
+        answered => answered,
     }
 }
 
@@ -440,6 +462,33 @@ mod tests {
     fn signed_by(sk: &[u8; 32], event: UnsignedEvent) -> NostrEvent {
         let signing = nostr_bbs_core::keys::signing_key_from_bytes(sk).expect("key");
         sign_event(event, &signing).expect("sign")
+    }
+
+    #[test]
+    fn the_sentence_for_no_nip44_is_the_one_given() {
+        assert_eq!(no_namespace("nip44"), NO_NIP44);
+    }
+
+    #[test]
+    fn nip44_is_tried_only_when_the_extension_has_no_nip04() {
+        let run = |first: Result<&str, &str>| {
+            let asked = std::cell::Cell::new(0);
+            let got = futures::executor::block_on(or_without_namespace(
+                first.map(String::from).map_err(String::from),
+                |_| {
+                    asked.set(asked.get() + 1);
+                    async { Ok("second".to_string()) }
+                },
+            ));
+            (got.ok(), asked.get())
+        };
+        let missing = "window.nostr.nip04 not supported by this extension";
+        assert_eq!(run(Err(missing)), (Some("second".into()), 1));
+        assert_eq!(run(Err("nip04.decrypt() rejected: denied")), (None, 0));
+        // The same words from the extension are not our finding.
+        let theirs = format!("nip04.decrypt() rejected: {missing}");
+        assert_eq!(run(Err(&theirs)), (None, 0));
+        assert_eq!(run(Ok("first")), (Some("first".into()), 0));
     }
 
     #[test]

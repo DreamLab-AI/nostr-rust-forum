@@ -6,13 +6,13 @@
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
-use nostr_bbs_client_core::dm::{use_dm_store, Delivery};
+use nostr_bbs_client_core::dm::{opening::use_held_count, use_dm_store, Delivery};
 use nostr_bbs_client_core::relay::RelayConnection;
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_client_core::utils::{format_relative_time, is_hex_pubkey};
 use nostr_bbs_core::decode_npub;
 
-use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
+use crate::components::{AuthorChip, EmptyCard, MarkdownBody, OpenMessages};
 use crate::router::{use_router, Route};
 
 fn parse_peer_input(raw: &str) -> Option<String> {
@@ -36,6 +36,7 @@ pub fn DmListView() -> impl IntoView {
     let toasts = use_toasts();
 
     let new_peer = RwSignal::new(String::new());
+    let held = use_held_count();
 
     // Ensure DM subscriptions are active once signed in.
     Effect::new(move |_| {
@@ -103,8 +104,13 @@ pub fn DmListView() -> impl IntoView {
                         </button>
                     </div>
 
+                    <OpenMessages />
+
                     {move || {
                         let convos = dm.conversations().get();
+                        if convos.is_empty() && held.get() > 0 {
+                            return ().into_any();
+                        }
                         if convos.is_empty() {
                             return view! {
                                 <EmptyCard
@@ -161,6 +167,7 @@ pub fn DmChatView(pubkey: String) -> impl IntoView {
     let toasts = use_toasts();
 
     let draft = RwSignal::new(String::new());
+    let held = use_held_count();
     let sending = RwSignal::new(false);
 
     let pk_load = pubkey.clone();
@@ -209,6 +216,8 @@ pub fn DmChatView(pubkey: String) -> impl IntoView {
                 <span class="bbs-badge bbs-badge-ok">"🔒 NIP-59"</span>
             </div>
 
+            <OpenMessages />
+
             // Foreign-relay consent prompt (ADR-2027)
             {move || dm.pending_consent().get().map(|req| view! {
                 <div class="tui-card tui-card-accent tui-stack">
@@ -242,6 +251,9 @@ pub fn DmChatView(pubkey: String) -> impl IntoView {
                     .filter(|m| m.sender_pubkey == pk_msgs || m.recipient_pubkey == pk_msgs)
                     .collect();
 
+                if list.is_empty() && held.get() > 0 {
+                    return ().into_any();
+                }
                 if list.is_empty() {
                     return view! {
                         <EmptyCard

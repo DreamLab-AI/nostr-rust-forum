@@ -42,6 +42,18 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - When the browser's database does not answer within five seconds, the member is signed out, nothing is removed, and the
     next page says that the keys are still on the device.
   - A session that ends by itself removes nothing.
+- **A signing extension is no longer asked to open private messages on every page load**, `nostr-bbs-client-core` (both
+  clients). No relay or schema change; members whose key the page holds see no change.
+  - Messages wait, and the message pages and the coach panel show how many and what opening them may cost. The button opens
+    them one at a time and stops at the first one refused or not answered within a minute (`dm::opening`).
+  - "Open new messages automatically on this device" is off by default and kept per account and device. The first refused or
+    unanswered message turns it off and says why.
+  - A message that cannot be opened no longer stops the others or turns the choice off. After a failure the extension is asked
+    to open one short test text; if it does, the message is set aside and remembered on the device (ids only, at most 500,
+    for 90 days), and tried again only when the member asks. A refusal therefore costs two requests before the list stops.
+  - Not covered: the zone-key sync's first look at a new message, and a live poker table while it is on screen.
+  - The BBS no longer opens messages it has already announced when it starts; the forum already left them alone.
+  - An extension that has NIP-04 and refuses a legacy message is no longer asked a second time through NIP-44.
 - **A forum agent can post without its key being given to the agents that draft**, new crate
   `nostr-bbs-agent-signer` (native, not published), [ADR-2053](docs/adr/ADR-2053-a-forum-agent-signs-through-a-policy-enforcing-remote-signer.md)
   (proposed). No worker, client or schema change.
@@ -102,6 +114,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   row, the member and the effect are still the reviewed ones; `undo-mixed-case-pubkeys-*.sql` takes single folds back. Clients no longer show old
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
+
+### Added
+
+- **Kanban contract amendment 1.2 (`contracts/kanban/v1/`, proposed, ADR-2035)**, `nostr-bbs-core`: agent columns
+  (`agent_col`), pinned references, agent intents with a prompt (carrying instructions, not the card's text), and approval requests that carry an agent's result,
+  matched to a card by its `card_text` and listed with a standing that takes the decision into account. No relay or client writes them yet.
+
+### Changed
+
+- `create_agent_intent_signer` gives each intent its own `d`, the card version and a seven-day `expiration`, so each
+  dispatch is kept under its own address. `KanbanError` gains `NotALiveCard`, `EncryptedCard`,
+  `IntentReadableBeyondCard` and `ResultReferenceTooLong`.
+- `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
+- A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
+  (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
+- An agent column is refused when the agent's key is a forum admin's or the caller cannot tell
+  (`agent_col_agent_is_admin`).
 
 ## [1.0.0-beta.26] — 2026-12-22
 
