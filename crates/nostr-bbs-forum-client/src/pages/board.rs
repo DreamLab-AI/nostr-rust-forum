@@ -41,8 +41,9 @@ use crate::components::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use crate::components::member_picker::{member_key_hint_tracked, MemberName, MemberPicker};
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::relay::{ConnectionState, Filter, RelayConnection};
-use crate::stores::kanban_ask::ask_to_move;
+use crate::stores::kanban_ask::{ask_to_move, newest_version};
 use crate::stores::kanban_cases::{shown_move, ShownMove};
+use crate::stores::unanswered::{asked, Waiting};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param, ZoneVisibility};
 use crate::utils::untrusted_text::move_view;
@@ -95,6 +96,13 @@ struct BoardCtx {
     dragging: RwSignal<Option<KanbanCard>>,
     /// Every card version received, for what an approver is shown.
     versions: RwSignal<Vec<KanbanCard>>,
+    /// The cards whose approval request waits for the relay ([`card_key`]).
+    waiting: Waiting,
+}
+
+/// What the Move buttons of `card` wait for.
+fn card_key(card: &KanbanCard) -> String {
+    asked(&[&card.board, &card.d_tag])
 }
 
 /// Publish with an ack toast — the RSVP-buttons pattern.
@@ -146,10 +154,16 @@ fn spawn_move(
     relay: RelayConnection,
     toasts: ToastStore,
     signer: Rc<dyn nostr_bbs_core::signer::Signer>,
+    ctx: BoardCtx,
+    board: &KanbanBoard,
     card: KanbanCard,
     target_col: String,
     needs_approval: bool,
 ) {
+    // A move asked for already is not asked for twice, nor overtaken.
+    let Some(wait) = ctx.waiting.start(&card_key(&card)) else {
+        return;
+    };
     if !needs_approval {
         let mut input = input_from(&card);
         input.pending_move = None;
@@ -164,8 +178,12 @@ fn spawn_move(
         return;
     }
 
+    let board = board.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        match ask_to_move(&relay, signer.as_ref(), &card, &target_col).await {
+        let _wait = wait;
+        let versions = ctx.versions;
+        let newest = || versions.try_with_untracked(|all| newest_version(&board, all, &card))?;
+        match ask_to_move(&relay, signer.as_ref(), &card, &target_col, newest).await {
             Ok(()) => toasts.show("Approval requested".to_string(), ToastVariant::Success),
             Err(why) => toasts.show(why, ToastVariant::Error),
         }
@@ -341,6 +359,7 @@ pub fn BoardPage() -> impl IntoView {
         decisions: RwSignal::new(HashMap::new()),
         dragging: RwSignal::new(None),
         versions: card_versions,
+        waiting: Waiting::default(),
     };
     provide_context(ctx);
     let toasts = use_toasts();
@@ -623,6 +642,7 @@ pub fn BoardPage() -> impl IntoView {
                                         // card's Move buttons use.
                                         let drop_col = col_id.clone();
                                         let drop_approval = needs_approval;
+                                        let drop_board = board.clone();
                                         let on_drop = move |ev: leptos::ev::DragEvent| {
                                             ev.prevent_default();
                                             let Some(card) =
@@ -647,6 +667,8 @@ pub fn BoardPage() -> impl IntoView {
                                                 relay,
                                                 toasts,
                                                 signer,
+                                                ctx,
+                                                &drop_board,
                                                 card,
                                                 drop_col.clone(),
                                                 drop_approval
@@ -871,6 +893,7 @@ fn CardView(
     let move_to = {
         let relay = relay.clone();
         let card = card.clone();
+        let board = board.clone();
         let approval_columns = approval_columns.clone();
         move |target_col: String| {
             let Some(signer) = auth.get_signer() else {
@@ -884,6 +907,8 @@ fn CardView(
                 relay.clone(),
                 toasts,
                 signer,
+                ctx,
+                &board,
                 card.clone(),
                 target_col,
                 needs_approval,
@@ -1064,6 +1089,14 @@ fn CardView(
                 }
             });
         }
+    };
+
+    // The Move buttons are off while a move of this card waits for the relay.
+    let waits_for = StoredValue::new(card_key(&card));
+    let move_waits = move || {
+        waits_for
+            .with_value(|key| ctx.waiting.on(key))
+            .then_some("true")
     };
 
     let card_column = card.column.clone();
@@ -1290,7 +1323,8 @@ fn CardView(
                                             {OUTDATED_REQUEST_NOTICE}
                                         </span>
                                         <button
-                                            class="text-[11px] text-gray-300 hover:text-white border border-gray-600 rounded px-2 py-1"
+                                            class="text-[11px] text-gray-300 hover:text-white border border-gray-600 rounded px-2 py-1 aria-disabled:opacity-50"
+                                            aria-disabled=move_waits
                                             on:click={
                                                 let target = target.clone();
                                                 move |_| ask_again(target.clone())
@@ -1335,7 +1369,8 @@ fn CardView(
                                 let target = c.id.clone();
                                 view! {
                                     <button
-                                        class="text-[11px] text-gray-300 hover:text-white bg-gray-800 hover:bg-gray-700 rounded px-2 py-1"
+                                        class="text-[11px] text-gray-300 hover:text-white bg-gray-800 hover:bg-gray-700 rounded px-2 py-1 aria-disabled:opacity-50"
+                                        aria-disabled=move_waits
                                         on:click=move |_| move_to(target.clone())
                                     >
                                         {c.name.clone()}

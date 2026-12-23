@@ -91,6 +91,28 @@ pub fn drain_time_ms(frames: usize) -> u32 {
     windows.saturating_mul(SEND_WINDOW_MS as u32)
 }
 
+/// Why [`RelayConnection::publish_and_wait`] cannot say that an event is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotConfirmed {
+    /// It was refused, or not sent: the reason.
+    Refused(String),
+    /// The relay has not answered. The event may be stored or not.
+    NoAnswer,
+}
+
+impl NotConfirmed {
+    /// What to tell the member: `failed` with the reason when it was refused.
+    /// Silence is not a failure, so it is never said to be one.
+    pub fn message(&self, failed: &str) -> String {
+        match self {
+            Self::Refused(why) => format!("{failed}: {why}"),
+            Self::NoAnswer => "No answer from the relay yet. It may still have been stored: \
+                               check the board before trying again."
+                .into(),
+        }
+    }
+}
+
 /// Connection state for the relay WebSocket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -1249,17 +1271,20 @@ impl RelayConnection {
     ///
     /// # Errors
     ///
-    /// The relay's reason, or that it gave no answer in time; the event may then
-    /// be stored or not.
-    pub async fn publish_and_wait(&self, event: &NostrEvent) -> Result<(), String> {
+    /// The relay refused it, or gave no answer in time; the event may then be
+    /// stored or not ([`NotConfirmed::NoAnswer`]).
+    pub async fn publish_and_wait(&self, event: &NostrEvent) -> Result<(), NotConfirmed> {
         let slot: Rc<OneShot<(bool, String)>> = OneShot::new();
         let answer = slot.clone();
-        self.publish_with_ack(event, Some(Rc::new(move |ok, why| answer.fill((ok, why)))))?;
+        self.publish_with_ack(event, Some(Rc::new(move |ok, why| answer.fill((ok, why)))))
+            .map_err(NotConfirmed::Refused)?;
         match host::within(WRITE_ANSWER_MS, slot.wait()).await {
             Some((true, _)) => Ok(()),
-            Some((false, why)) if why.trim().is_empty() => Err("refused by the relay".into()),
-            Some((false, why)) => Err(why),
-            None => Err("no answer from the relay".into()),
+            Some((false, why)) if why.trim().is_empty() => {
+                Err(NotConfirmed::Refused("refused by the relay".into()))
+            }
+            Some((false, why)) => Err(NotConfirmed::Refused(why)),
+            None => Err(NotConfirmed::NoAnswer),
         }
     }
 

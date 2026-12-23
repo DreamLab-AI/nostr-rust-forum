@@ -14,6 +14,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   with a key that is not 64 lower-case hex digits is now `BadBoard` too.
   The relay asks `check_request_form`; a `board` that is not `30301:<64 lower-case hex>:<d>` is refused as
   `kanban_request_bad_board`.
+- **A write the relay has not answered is no longer called a failure on the kanban boards**, `nostr-bbs-client-core`, both
+  clients.
+  - After 20 seconds without an answer the message says that the write may still have been stored, and to check the board
+    before trying again. A refusal still says that nothing was done, and why.
+  - Trying again replaces what was sent, under the same `d`, so the relay stores one: an approval request for the same
+    card, column and text, and in the BBS client a new card or a dispatch to an agent as well. The page keeps it in memory
+    until the relay settles it.
+  - The buttons for these are off while the relay's answer is awaited.
+  - A card is marked as pending on its newest version, so an edit made while the request was waiting is kept. If its text,
+    or its pending move, was changed meanwhile, the card is left alone and the member is told.
 - **Kanban approval requests are checked for their form when they are written, once `KANBAN_APPROVAL_GATE` is `enforce`**,
   `nostr-bbs-relay-worker`, `nostr-bbs-client-core`, both clients. No schema change.
   - The relay refuses a request no approver could sign for, by the approver's own rule (`card_to_approve`): a tag said

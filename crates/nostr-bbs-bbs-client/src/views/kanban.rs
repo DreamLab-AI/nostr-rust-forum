@@ -12,8 +12,9 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
-use nostr_bbs_client_core::relay::{Filter, RelayConnection};
-use nostr_bbs_client_core::stores::kanban_ask::ask_to_move;
+use nostr_bbs_client_core::relay::{Filter, NotConfirmed, RelayConnection};
+use nostr_bbs_client_core::stores::kanban_ask::{ask_to_move, newest_version};
+use nostr_bbs_client_core::stores::unanswered::{asked, send_once, settled, Waiting};
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
@@ -47,6 +48,14 @@ fn moved_card(card: &KanbanCard, target: String) -> CardInput {
         pending_move: None,
         deleted: card.deleted,
     }
+}
+
+/// What the new-card form waits for.
+const NEW_CARD: &str = "new card";
+
+/// What the controls of `card` wait for.
+fn card_key(card: &KanbanCard) -> String {
+    asked(&[&card.board, &card.d_tag])
 }
 
 /// Whether `key` can name the agent of an intent: a hex public key.
@@ -84,6 +93,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
     let new_title = RwSignal::new(String::new());
     let new_desc = RwSignal::new(String::new());
     let new_col = RwSignal::new(String::new());
+    let waiting = Waiting::default();
 
     // Subscribe to zone-scoped 30301 boards and 30302 cards.
     let zid_sub = zone_id.clone();
@@ -152,6 +162,18 @@ pub fn KanbanView(zone: String) -> impl IntoView {
         } else {
             col
         };
+        let Some(wait) = waiting.start(NEW_CARD) else {
+            return;
+        };
+        let content = new_desc.get_untracked().trim().to_string();
+        let key = asked(&[
+            signer.public_key(),
+            NEW_CARD,
+            &b_coord,
+            &title,
+            &content,
+            &col,
+        ]);
         let now = (js_sys::Date::now() / 1000.0) as u64;
         let d_tag = format!("card-{now}-{}", js_sys::Math::random().to_bits() & 0xffff);
         let tags = vec![
@@ -167,22 +189,24 @@ pub fn KanbanView(zone: String) -> impl IntoView {
             created_at: now,
             kind: KIND_KANBAN_CARD,
             tags,
-            content: new_desc.get_untracked().trim().to_string(),
+            content,
         };
         let relay = relay_create.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match signer.sign_event(unsigned).await {
-                Ok(signed) => {
-                    if let Err(why) = relay.publish_and_wait(&signed).await {
-                        toasts.show(format!("Card failed: {why}"), ToastVariant::Error);
-                        return;
-                    }
+            let _wait = wait;
+            let card = async {
+                let signed = signer.sign_event(unsigned).await;
+                signed.map_err(|e| e.to_string())
+            };
+            match send_once(&relay, signer.as_ref(), &key, card).await {
+                Ok(_) => {
+                    settled(&key);
                     new_title.set(String::new());
                     new_desc.set(String::new());
                     show_new_card.set(false);
                     toasts.show("Card published", ToastVariant::Success);
                 }
-                Err(e) => toasts.show(format!("Sign failed: {e}"), ToastVariant::Error),
+                Err(why) => toasts.show(why.message("Card failed"), ToastVariant::Error),
             }
         });
     };
@@ -194,17 +218,26 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                 toasts.show("Sign in to move cards", ToastVariant::Warning);
                 return;
             };
+            let Some(wait) = waiting.start(&card_key(&card)) else {
+                return;
+            };
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
+                let _wait = wait;
                 let moved = if needs_approval {
-                    ask_to_move(&relay, signer.as_ref(), &card, &target_col).await
+                    let newest = || {
+                        let board =
+                            boards.try_with_untracked(|b| b.get(&card.board).cloned())??;
+                        raw_cards.try_with_untracked(|all| newest_version(&board, all, &card))?
+                    };
+                    ask_to_move(&relay, signer.as_ref(), &card, &target_col, newest).await
                 } else {
                     match create_card_signer(signer.as_ref(), &moved_card(&card, target_col)).await
                     {
                         Ok(signed) => relay.publish_and_wait(&signed).await,
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(NotConfirmed::Refused(e.to_string())),
                     }
-                    .map_err(|why| format!("Move failed: {why}"))
+                    .map_err(|why| why.message("Move failed"))
                 };
                 match moved {
                     Ok(()) if needs_approval => {
@@ -228,18 +261,23 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                 toasts.show("Agent pubkey must be 64 hex chars", ToastVariant::Error);
                 return;
             }
+            let Some(wait) = waiting.start(&card_key(&card)) else {
+                return;
+            };
+            let key = asked(&[signer.public_key(), "dispatch", &agent, &card.id]);
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match create_agent_intent_signer(signer.as_ref(), &card, &agent, "").await {
-                    Ok(signed) => match relay.publish_and_wait(&signed).await {
-                        Ok(()) => {
-                            toasts.show("Dispatched to agent (kind-38000)", ToastVariant::Info)
-                        }
-                        Err(why) => {
-                            toasts.show(format!("Dispatch failed: {why}"), ToastVariant::Error)
-                        }
-                    },
-                    Err(e) => toasts.show(format!("Dispatch failed: {e}"), ToastVariant::Error),
+                let _wait = wait;
+                let intent = async {
+                    let signed = create_agent_intent_signer(signer.as_ref(), &card, &agent, "");
+                    signed.await.map_err(|e| e.to_string())
+                };
+                match send_once(&relay, signer.as_ref(), &key, intent).await {
+                    Ok(_) => {
+                        settled(&key);
+                        toasts.show("Dispatched to agent (kind-38000)", ToastVariant::Info)
+                    }
+                    Err(why) => toasts.show(why.message("Dispatch failed"), ToastVariant::Error),
                 }
             });
         }
@@ -293,12 +331,13 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                         <button
                             type="button"
                             class="bbs-btn bbs-btn-primary"
+                            aria-disabled=move || waiting.on(NEW_CARD).then_some("true")
                             on:click={
                                 let cb = create_card.clone();
                                 move |ev| cb(ev)
                             }
                         >
-                            "Publish Card ▶"
+                            {move || if waiting.on(NEW_CARD) { "Waiting for the relay…" } else { "Publish Card ▶" }}
                         </button>
                     </div>
                 </div>
@@ -385,6 +424,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                                                 let mv = move_card.clone();
                                                 let disp = dispatch_agent.clone();
                                                 let card_disp = card.clone();
+                                                let key_disp = card_key(&card);
                                                 let show_agent = RwSignal::new(false);
                                                 let agent = RwSignal::new(String::new());
 
@@ -413,11 +453,13 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                                                                 let dst_id = dst.id.clone();
                                                                 let gated = ap_cols.iter().any(|x| x == &dst_id);
                                                                 let c_mv = card.clone();
+                                                                let key = card_key(&card);
                                                                 let mv_fn = mv.clone();
                                                                 view! {
                                                                     <button
                                                                         type="button"
                                                                         class="bbs-btn bbs-btn-ghost bbs-btn-sm"
+                                                                        aria-disabled=move || waiting.on(&key).then_some("true")
                                                                         on:click=move |_| mv_fn(c_mv.clone(), dst_id.clone(), gated)
                                                                     >"→ " {dst.name}</button>
                                                                 }
@@ -439,6 +481,7 @@ pub fn KanbanView(zone: String) -> impl IntoView {
                                                             <button
                                                                 type="button"
                                                                 class="bbs-btn bbs-btn-ghost bbs-btn-sm"
+                                                                aria-disabled=move || waiting.on(&key_disp).then_some("true")
                                                                 on:click=move |_| disp(
                                                                     card_disp.clone(),
                                                                     agent.get_untracked().trim().to_ascii_lowercase(),
@@ -532,8 +575,13 @@ mod tests {
         let page = include_str!("kanban.rs");
         let page = &page[..page.find("#[cfg(test)]").unwrap()];
         assert!(!page.contains("relay.publish("));
-        assert_eq!(page.matches("publish_and_wait(").count(), 3);
+        assert_eq!(page.matches("publish_and_wait(").count(), 1);
+        assert_eq!(page.matches("send_once(").count(), 2);
         assert_eq!(page.matches("ask_to_move(").count(), 1);
+        // Each goes on only with a wait of its own, and its button shows it.
+        assert_eq!(page.matches("waiting.start(").count(), 3);
+        assert_eq!(page.matches("let _wait = wait;").count(), 3);
+        assert_eq!(page.matches("aria-disabled=move || waiting.on(").count(), 3);
     }
 
     #[test]
