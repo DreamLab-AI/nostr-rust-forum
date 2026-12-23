@@ -2106,6 +2106,8 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                 </div>
             </div>
 
+            <crate::components::open_messages::OpenMessages note=crate::dm::opening::AT_THE_TABLE />
+
             {move || live.error.get().map(|e| view! {
                 <p class="text-sm text-red-400" role="alert">{e}</p>
             })}
@@ -2171,11 +2173,15 @@ fn ChainTable(table: AssetTable) -> impl IntoView {
                                     <div class="rounded-xl bg-gray-900/60 p-4 ring-1 ring-gray-700/50 text-sm text-gray-400">
                                         {move || match live.offer.get() {
                                             Some(o) => format!("{} deals. Tables: {}.", o.name, o.tables.iter().map(|t| t.label.clone()).collect::<Vec<_>>().join(", ")),
-                                            None if live.house_quiet.get() => {
-                                                "The house is not answering yet. Still asking…".to_string()
-                                            }
-                                            None => "Reaching the house…".to_string(),
+                                            None => live.awaited_offer().line().to_string(),
                                         }}
+                                        {move || (live.offer.with(Option::is_none) && live.awaited_offer().can_ask()).then(|| view! {
+                                            <button
+                                                type="button"
+                                                class="block mt-2 text-amber-400 hover:text-amber-300 underline"
+                                                on:click=move |_| live.ask_house()
+                                            >"Ask the house again"</button>
+                                        })}
                                     </div>
                                 }.into_any(),
                             }

@@ -892,10 +892,7 @@ pub fn App() -> impl IntoView {
             if !store.ready_for(Some(&me)) {
                 return;
             }
-            // A NIP-07 extension can refuse a decrypt (a denied prompt), so its
-            // failures are retried rather than taken as unreadable wraps.
-            let can_refuse = auth_for_keys.state().with_untracked(|s| s.is_nip07);
-            store.start_grant_sync(&relay_for_keys, signer, me, can_refuse);
+            store.start_grant_sync(&relay_for_keys, signer, me);
         });
     }
 
@@ -1592,7 +1589,7 @@ fn Layout(children: Children) -> impl IntoView {
                             <span class="text-sm">{crate::utils::relay_url::brand_label()}</span>
                         </div>
                         <div class="flex items-center gap-3 text-xs text-gray-600">
-                            <span>"End-to-end encrypted"</span>
+                            <span>"Private message text is end-to-end encrypted"</span>
                             <span class="text-gray-700">"|"</span>
                             <span>"Built with Rust + WASM"</span>
                             <span class="text-gray-700">"|"</span>

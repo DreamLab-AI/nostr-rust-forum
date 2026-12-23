@@ -109,6 +109,8 @@ pub fn EventsView() -> impl IntoView {
     let rsvps = RwSignal::new(HashMap::<String, HashMap<String, String>>::new());
     let tab = RwSignal::new("upcoming"); // "upcoming" | "past"
     let show_create = RwSignal::new(false);
+    // An event is on its way to the relay: a second press would publish it twice.
+    let publishing = RwSignal::new(false);
     let new_title = RwSignal::new(String::new());
     let new_loc = RwSignal::new(String::new());
     let new_desc = RwSignal::new(String::new());
@@ -179,7 +181,7 @@ pub fn EventsView() -> impl IntoView {
         let relay = relay.clone();
         move |_| {
             let title = new_title.get_untracked().trim().to_string();
-            if title.is_empty() {
+            if title.is_empty() || publishing.get_untracked() {
                 return;
             }
             let Some(signer) = auth.get_signer() else {
@@ -212,18 +214,25 @@ pub fn EventsView() -> impl IntoView {
                 content: new_desc.get_untracked().trim().to_string(),
             };
             let relay = relay.clone();
+            publishing.set(true);
             wasm_bindgen_futures::spawn_local(async move {
                 match signer.sign_event(unsigned).await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        new_title.set(String::new());
-                        new_loc.set(String::new());
-                        new_desc.set(String::new());
-                        show_create.set(false);
-                        toasts.show("Event published", ToastVariant::Success);
-                    }
+                    // The form keeps what was typed until the relay has it.
+                    Ok(signed) => match relay.publish_and_wait(&signed).await {
+                        Ok(()) => {
+                            let _ = new_title.try_set(String::new());
+                            let _ = new_loc.try_set(String::new());
+                            let _ = new_desc.try_set(String::new());
+                            let _ = show_create.try_set(false);
+                            toasts.show("Event published", ToastVariant::Success);
+                        }
+                        Err(why) => {
+                            toasts.show(format!("Event not published: {why}"), ToastVariant::Error);
+                        }
+                    },
                     Err(e) => toasts.show(format!("Publish failed: {e}"), ToastVariant::Error),
                 }
+                let _ = publishing.try_set(false);
             });
         }
     };
@@ -283,12 +292,13 @@ pub fn EventsView() -> impl IntoView {
                     <button
                         type="button"
                         class="bbs-btn bbs-btn-primary"
+                        prop:disabled=move || publishing.try_get().unwrap_or(false)
                         on:click={
                             let cb = create_event.clone();
                             move |ev| cb(ev)
                         }
                     >
-                        "Publish Event ▶"
+                        {move || if publishing.try_get().unwrap_or(false) { "Publishing…" } else { "Publish Event ▶" }}
                     </button>
                 </div>
             </Show>

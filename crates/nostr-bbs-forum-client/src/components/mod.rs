@@ -61,6 +61,7 @@ pub mod back_button;
 pub mod breadcrumb;
 pub mod canonical_address;
 pub mod continue_link;
+pub mod key_offer;
 pub mod mobile_bottom_nav;
 pub mod notification_bell;
 pub mod open_messages;

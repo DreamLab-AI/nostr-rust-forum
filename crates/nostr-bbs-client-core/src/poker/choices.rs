@@ -42,6 +42,7 @@ pub trait KeyValue {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BrowserStorage;
 
+#[cfg(target_arch = "wasm32")]
 fn local() -> Result<web_sys::Storage, String> {
     web_sys::window()
         .ok_or_else(|| "no window".to_string())?
@@ -50,6 +51,7 @@ fn local() -> Result<web_sys::Storage, String> {
         .ok_or_else(|| "local storage is not available".to_string())
 }
 
+#[cfg(target_arch = "wasm32")]
 impl KeyValue for BrowserStorage {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         local()?
@@ -62,6 +64,24 @@ impl KeyValue for BrowserStorage {
             .set_item(key, value)
             .map_err(|_| "local storage is full or switched off".to_string())
     }
+}
+
+/// Off the browser (the native test builds): one map per thread.
+#[cfg(not(target_arch = "wasm32"))]
+impl KeyValue for BrowserStorage {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(KEPT.with(|k| k.borrow().get(key).cloned()))
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        KEPT.with(|k| k.borrow_mut().insert(key.into(), value.into()));
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static KEPT: std::cell::RefCell<std::collections::HashMap<String, String>> = std::cell::RefCell::default();
 }
 
 /// One hand's choices.
