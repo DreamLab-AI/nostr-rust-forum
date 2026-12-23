@@ -13,13 +13,13 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_client_core::auth::use_auth;
 use nostr_bbs_client_core::relay::{Filter, RelayConnection};
+use nostr_bbs_client_core::stores::kanban_ask::ask_to_move;
 use nostr_bbs_client_core::stores::zones::{load_zones, resolve_zone_param};
 use nostr_bbs_client_core::toast::{use_toasts, ToastVariant};
 use nostr_bbs_core::event::{NostrEvent, UnsignedEvent};
 use nostr_bbs_core::kanban::{
-    create_agent_intent_signer, create_card_approval_request_signer, create_card_signer,
-    fold_board_cards, CardInput, KanbanBoard, KanbanCard, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
-    RANK_TAG, STATUS_TAG,
+    create_agent_intent_signer, create_card_signer, fold_board_cards, CardInput, KanbanBoard,
+    KanbanCard, KIND_KANBAN_BOARD, KIND_KANBAN_CARD, RANK_TAG, STATUS_TAG,
 };
 
 use crate::components::{AuthorChip, EmptyCard, MarkdownBody};
@@ -32,24 +32,19 @@ fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCa
     cards
 }
 
-/// `card` moved to `target`, or, with the id of an approval request, waiting to
-/// be.
-fn moved_card(card: &KanbanCard, target: String, request: Option<String>) -> CardInput {
-    let (column, pending_move) = match request {
-        Some(id) => (card.column.clone(), Some((target, id))),
-        None => (target, None),
-    };
+/// `card` moved to `target`.
+fn moved_card(card: &KanbanCard, target: String) -> CardInput {
     CardInput {
         d_tag: Some(card.d_tag.clone()),
         board: card.board.clone(),
         title: card.title.clone(),
         description: card.description.clone(),
-        column,
+        column: target,
         rank: card.rank,
         assignees: card.assignees.clone(),
         due: card.due,
         zone: card.zone.clone(),
-        pending_move,
+        pending_move: None,
         deleted: card.deleted,
     }
 }
@@ -178,7 +173,10 @@ pub fn KanbanView(zone: String) -> impl IntoView {
         wasm_bindgen_futures::spawn_local(async move {
             match signer.sign_event(unsigned).await {
                 Ok(signed) => {
-                    relay.publish(&signed);
+                    if let Err(why) = relay.publish_and_wait(&signed).await {
+                        toasts.show(format!("Card failed: {why}"), ToastVariant::Error);
+                        return;
+                    }
                     new_title.set(String::new());
                     new_desc.set(String::new());
                     show_new_card.set(false);
@@ -198,42 +196,22 @@ pub fn KanbanView(zone: String) -> impl IntoView {
             };
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let request = if needs_approval {
-                    // The request goes first: the card names it.
-                    match create_card_approval_request_signer(
-                        signer.as_ref(),
-                        &card,
-                        &target_col,
-                        "",
-                    )
-                    .await
-                    {
-                        Ok(request) => {
-                            relay.publish(&request);
-                            Some(request.id)
-                        }
-                        Err(e) => {
-                            toasts.show(format!("Request failed: {e}"), ToastVariant::Error);
-                            return;
-                        }
-                    }
+                let moved = if needs_approval {
+                    ask_to_move(&relay, signer.as_ref(), &card, &target_col).await
                 } else {
-                    None
-                };
-                let input = moved_card(&card, target_col, request);
-                match create_card_signer(signer.as_ref(), &input).await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show(
-                            if needs_approval {
-                                "Approval requested (kind-31402)"
-                            } else {
-                                "Card moved"
-                            },
-                            ToastVariant::Success,
-                        );
+                    match create_card_signer(signer.as_ref(), &moved_card(&card, target_col)).await
+                    {
+                        Ok(signed) => relay.publish_and_wait(&signed).await,
+                        Err(e) => Err(e.to_string()),
                     }
-                    Err(e) => toasts.show(format!("Move failed: {e}"), ToastVariant::Error),
+                    .map_err(|why| format!("Move failed: {why}"))
+                };
+                match moved {
+                    Ok(()) if needs_approval => {
+                        toasts.show("Approval requested (kind-31402)", ToastVariant::Success)
+                    }
+                    Ok(()) => toasts.show("Card moved", ToastVariant::Success),
+                    Err(why) => toasts.show(why, ToastVariant::Error),
                 }
             });
         }
@@ -253,10 +231,14 @@ pub fn KanbanView(zone: String) -> impl IntoView {
             let relay = relay.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 match create_agent_intent_signer(signer.as_ref(), &card, &agent, "").await {
-                    Ok(signed) => {
-                        relay.publish(&signed);
-                        toasts.show("Dispatched to agent (kind-38000)", ToastVariant::Info);
-                    }
+                    Ok(signed) => match relay.publish_and_wait(&signed).await {
+                        Ok(()) => {
+                            toasts.show("Dispatched to agent (kind-38000)", ToastVariant::Info)
+                        }
+                        Err(why) => {
+                            toasts.show(format!("Dispatch failed: {why}"), ToastVariant::Error)
+                        }
+                    },
                     Err(e) => toasts.show(format!("Dispatch failed: {e}"), ToastVariant::Error),
                 }
             });
@@ -527,7 +509,7 @@ mod tests {
 
     /// A move keeps the rest of the card, its due date included.
     #[test]
-    fn a_moved_card_waits_in_its_column_when_it_needs_approval() {
+    fn a_moved_card_keeps_everything_but_its_column() {
         let tags = vec![
             vec!["d".into(), "card1".into()],
             vec!["a".into(), format!("30301:{}:board1", "22".repeat(32))],
@@ -537,14 +519,21 @@ mod tests {
         let card = event(KIND_KANBAN_CARD, 1, Some("family"), tags);
         let card = KanbanCard::from_event(&card).unwrap();
 
-        let moved = moved_card(&card, "done".into(), None);
+        let moved = moved_card(&card, "done".into());
         assert_eq!((moved.column.as_str(), moved.pending_move), ("done", None));
         assert_eq!(moved.due, Some(1766400000));
         assert_eq!(moved.zone.as_deref(), Some("family"));
+    }
 
-        let waiting = moved_card(&card, "done".into(), Some("r1".into()));
-        assert_eq!(waiting.column, "todo");
-        assert_eq!(waiting.pending_move, Some(("done".into(), "r1".into())));
+    /// The page needs a browser: hold that it says nothing was done before the
+    /// relay has said so.
+    #[test]
+    fn the_relays_answer_is_waited_for() {
+        let page = include_str!("kanban.rs");
+        let page = &page[..page.find("#[cfg(test)]").unwrap()];
+        assert!(!page.contains("relay.publish("));
+        assert_eq!(page.matches("publish_and_wait(").count(), 3);
+        assert_eq!(page.matches("ask_to_move(").count(), 1);
     }
 
     #[test]

@@ -41,6 +41,7 @@ use crate::components::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use crate::components::member_picker::{member_key_hint_tracked, MemberName, MemberPicker};
 use crate::components::toast::{use_toasts, ToastStore, ToastVariant};
 use crate::relay::{ConnectionState, Filter, RelayConnection};
+use crate::stores::kanban_ask::ask_to_move;
 use crate::stores::kanban_cases::{shown_move, ShownMove};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param, ZoneVisibility};
@@ -139,8 +140,8 @@ fn signs_as_admin(
 
 /// Move `card` into `target_col`, honouring the approval gate: a direct move
 /// republishes the card; an approval-gated move raises the kanban 31402 first
-/// and republishes the card with the `pending_move` tag. Shared by the card's
-/// Move buttons and column drag-and-drop.
+/// and, once that is stored, republishes the card with the `pending_move` tag.
+/// Shared by the card's Move buttons and column drag-and-drop.
 fn spawn_move(
     relay: RelayConnection,
     toasts: ToastStore,
@@ -149,10 +150,9 @@ fn spawn_move(
     target_col: String,
     needs_approval: bool,
 ) {
-    let mut input = input_from(&card);
-    input.pending_move = None;
-
     if !needs_approval {
+        let mut input = input_from(&card);
+        input.pending_move = None;
         input.column = target_col;
         input.rank = now_secs() as i64;
         wasm_bindgen_futures::spawn_local(async move {
@@ -165,24 +165,9 @@ fn spawn_move(
     }
 
     wasm_bindgen_futures::spawn_local(async move {
-        match nostr_bbs_core::create_card_approval_request_signer(
-            signer.as_ref(),
-            &card,
-            &target_col,
-            "",
-        )
-        .await
-        {
-            Ok(request) => {
-                let request_id = request.id.clone();
-                publish_with_toast(&relay, toasts, &request, "Approval requested");
-                input.pending_move = Some((target_col, request_id));
-                match nostr_bbs_core::create_card_signer(signer.as_ref(), &input).await {
-                    Ok(event) => publish_with_toast(&relay, toasts, &event, "Card marked pending"),
-                    Err(e) => toasts.show(format!("Card failed: {e}"), ToastVariant::Error),
-                }
-            }
-            Err(e) => toasts.show(format!("Approval request failed: {e}"), ToastVariant::Error),
+        match ask_to_move(&relay, signer.as_ref(), &card, &target_col).await {
+            Ok(()) => toasts.show("Approval requested".to_string(), ToastVariant::Success),
+            Err(why) => toasts.show(why, ToastVariant::Error),
         }
     });
 }

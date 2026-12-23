@@ -20,6 +20,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - Whoever approves a card move is also shown the board's title, in a box of its own.
   - When the relay refuses or ends the subscription for changes, the governance pages say that cards have stopped
     updating, with a button that loads them again.
+  - Asking for a card to be moved into an approval column marks it as pending only once the relay has stored the request.
+    The BBS client's board waits for the relay's answer before it says that something was done.
   - Behaviour change, in force since the approver was first shown the card (KF-80, below): a kanban request has no Amend
     or Delegate button. It is approved as shown, or rejected.
 - **`gloo` 0.11 to 0.13**, `nostr-bbs-client-core`, the forum client and the BBS client. No change to our code.
