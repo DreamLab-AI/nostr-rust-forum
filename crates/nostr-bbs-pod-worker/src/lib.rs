@@ -1841,6 +1841,20 @@ async fn fetch_inner(
         .await
     };
 
+    // Reading a folder lists it, which takes more than reading its files (see
+    // `acl::may_list`). A zone folder is the zone gate's to decide.
+    let is_container_path = container::is_container(&resource_path);
+    let lists =
+        is_container_path && zone_path.is_none() && matches!(method, Method::Get | Method::Head);
+    let has_access = has_access
+        && (!lists
+            || acl::may_list(
+                acl_doc.as_ref(),
+                agent_uri.as_deref(),
+                requester_pubkey.as_deref() == Some(owner_pubkey.as_str()),
+                &access_path,
+            ));
+
     if !has_access {
         return if requester_pubkey.is_some() {
             json_error(&env, "Forbidden", 403)
@@ -1886,9 +1900,6 @@ async fn fetch_inner(
         }
     }
 
-    // Detect container vs resource
-    let is_container_path = container::is_container(&resource_path);
-
     // R2 operations
     let r2_key = zone_files::r2_key(&owner_pubkey, &resource_path);
 
@@ -1912,7 +1923,10 @@ async fn fetch_inner(
                     agent_uri.as_deref(),
                     &access_path,
                 );
-                add_cache_control(resp.headers(), &resource_path);
+                // Decided per requester, so no cache may keep it.
+                resp.headers()
+                    .set("Cache-Control", "private, no-store")
+                    .ok();
                 return Ok(resp);
             }
 

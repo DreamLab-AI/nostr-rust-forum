@@ -148,6 +148,27 @@ where
     (acl, allowed)
 }
 
+/// Whether `agent` is shown the listing of the container `path`: its owner is,
+/// and so is an agent the rules name with Read, as `did:nostr:<key>`.
+///
+/// Rules for a class of agents (`foaf:Agent`, `acl:AuthenticatedAgent`) are about
+/// the files. Groups are not looked up, so a rule for a group names nobody.
+pub fn may_list(
+    acl: Option<&AclDocument>,
+    agent: Option<&str>,
+    is_owner: bool,
+    path: &str,
+) -> bool {
+    if is_owner {
+        return true;
+    }
+    let mut named = acl.cloned();
+    for rule in named.iter_mut().flat_map(|doc| &mut doc.graph).flatten() {
+        rule.agent_class = None;
+    }
+    evaluate_access(named.as_ref(), agent, path, AccessMode::Read)
+}
+
 // ---------------------------------------------------------------------------
 // Kit-specific: stricter 64 KiB ACL document cap + R2/KV resolver
 // ---------------------------------------------------------------------------
@@ -737,6 +758,93 @@ mod tests {
             "/media/photo.jpg",
             AccessMode::Read
         ));
+    }
+
+    /// Everyone may read, any signed-in key may read, or one agent is named.
+    fn folder_rules(classes: &[&str], named: Option<&str>) -> AclDocument {
+        let mut graph: Vec<serde_json::Value> = classes
+            .iter()
+            .map(|class| serde_json::json!({"acl:agentClass": {"@id": class}}))
+            .collect();
+        graph.extend(named.map(|agent| serde_json::json!({"acl:agent": {"@id": agent}})));
+        for rule in &mut graph {
+            rule["acl:accessTo"] = serde_json::json!({"@id": "/f/"});
+            rule["acl:default"] = serde_json::json!({"@id": "/f/"});
+            rule["acl:mode"] = serde_json::json!({"@id": "acl:Read"});
+        }
+        serde_json::from_value(serde_json::json!({ "@graph": graph })).unwrap()
+    }
+
+    #[test]
+    fn a_container_is_listed_only_for_its_owner_and_whom_the_rules_name() {
+        const NAMED: &str = "did:nostr:named";
+        const STRANGER: &str = "did:nostr:stranger";
+        for classes in [
+            &["foaf:Agent"][..],
+            &["http://xmlns.com/foaf/0.1/Agent"],
+            &["acl:AuthenticatedAgent"],
+            &["foaf:Agent", "acl:AuthenticatedAgent"],
+            &[],
+        ] {
+            let acl = folder_rules(classes, Some(NAMED));
+            for path in ["/f/", "/f/deep/"] {
+                let list = |agent| may_list(Some(&acl), agent, false, path);
+                assert!(list(Some(NAMED)), "{classes:?} {path}");
+                assert!(!list(Some(STRANGER)), "{classes:?} {path}");
+                assert!(!list(None), "{classes:?} {path}");
+            }
+        }
+        // Reading the files and listing them are separate decisions.
+        let open = folder_rules(&["foaf:Agent"], None);
+        assert!(evaluate_access(Some(&open), None, "/f/", AccessMode::Read));
+        assert!(!may_list(Some(&open), Some(NAMED), false, "/f/"));
+        // The owner needs no rule.
+        assert!(may_list(Some(&open), Some(NAMED), true, "/f/"));
+        assert!(!may_list(None, Some(NAMED), false, "/f/"));
+    }
+
+    #[test]
+    fn a_container_is_listed_only_for_a_key_named_with_read_on_it() {
+        const NAMED: &str = "did:nostr:named";
+        let rules = |rule: serde_json::Value| -> AclDocument {
+            let everyone = serde_json::json!({
+                "acl:agentClass": {"@id": "foaf:Agent"},
+                "acl:accessTo": {"@id": "/f/"},
+                "acl:default": {"@id": "/f/"},
+                "acl:mode": {"@id": "acl:Read"},
+            });
+            serde_json::from_value(serde_json::json!({ "@graph": [everyone, rule] })).unwrap()
+        };
+        let rule = |who: &str, name: &str, mode: &str| {
+            rules(serde_json::json!({
+                who: {"@id": name},
+                "acl:accessTo": {"@id": "/f/"},
+                "acl:default": {"@id": "/f/"},
+                "acl:mode": {"@id": mode},
+            }))
+        };
+        let list = |acl: &AclDocument, path| may_list(Some(acl), Some(NAMED), false, path);
+        assert!(list(&rule("acl:agent", NAMED, "acl:Read"), "/f/"));
+        for mode in ["acl:Append", "acl:Write"] {
+            assert!(!list(&rule("acl:agent", NAMED, mode), "/f/"), "{mode}");
+        }
+        // Neither a group nor a WebID address is looked up.
+        for name in ["/groups#friends", NAMED] {
+            let group = rule("acl:agentGroup", name, "acl:Read");
+            assert!(!list(&group, "/f/"), "{name}");
+        }
+        let webid = rule("acl:agent", "https://example.com/card#me", "acl:Read");
+        assert!(!list(&webid, "/f/"));
+
+        // Named for the parent folder only: that says nothing of one below it.
+        let mut acl = rules(serde_json::json!({
+            "acl:agent": {"@id": NAMED},
+            "acl:accessTo": {"@id": "/f/"},
+            "acl:mode": {"@id": "acl:Read"},
+        }));
+        assert!(list(&acl, "/f/"));
+        acl.inherited = true;
+        assert!(!list(&acl, "/f/deep/"));
     }
 
     #[test]

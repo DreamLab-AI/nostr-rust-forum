@@ -2,6 +2,7 @@
 # Who the pod, search and auth workers let in, against LOCAL workers: that a pod
 # is torn down only by its owner or an admin, that every search route but the
 # status asks for an admin, and whom the auth worker serves a kanban case.
+# Also for whom the pod lists a folder.
 #
 # Runs each with `wrangler dev --local` (workerd and miniflare; local D1, R2 and
 # KV under a throwaway directory, no remote binding, no credentials) and
@@ -103,9 +104,31 @@ echo note >"$state/note.txt"
 for pk in "$owner_pk" "$other_pk"; do
   wrangle r2 object put "nostr-bbs-pods/pods/$pk/note.txt" --file "$state/note.txt"
 done
+# Five folders in the admin's pod, by who may read the files in them.
+rule() { # <id> <who, as JSON members> <modes>
+  printf '{"@id":"#%s","@type":"acl:Authorization",%s,"acl:accessTo":{"@id":"./"},"acl:default":{"@id":"./"},"acl:mode":[%s]}' "$@"
+}
+read_mode='{"@id":"acl:Read"}'
+everyone="$(rule everyone '"acl:agentClass":{"@id":"foaf:Agent"}' "$read_mode")"
+signed_in="$(rule signed-in '"acl:agentClass":{"@id":"acl:AuthenticatedAgent"}' "$read_mode")"
+named="$(rule named "\"acl:agent\":{\"@id\":\"did:nostr:$other_pk\"}" "$read_mode")"
+owner="$(rule owner "\"acl:agent\":{\"@id\":\"did:nostr:$admin_pk\"}" \
+  "$read_mode,{\"@id\":\"acl:Write\"},{\"@id\":\"acl:Control\"}")"
+folder() { # <path> <rules, comma-separated>
+  printf '{"@context":{"acl":"http://www.w3.org/ns/auth/acl#"},"@graph":[%s]}' "$2" >"$state/folder.acl"
+  wrangle r2 object put "nostr-bbs-pods/pods/$admin_pk/$1/.acl" --file "$state/folder.acl"
+  wrangle r2 object put "nostr-bbs-pods/pods/$admin_pk/$1/kept-name.txt" --file "$state/note.txt"
+}
+folder public "$everyone,$owner"
+folder media/public "$everyone,$owner"
+folder signed "$signed_in,$owner"
+folder shared "$everyone,$named,$owner"
+folder unnamed "$everyone"
+wrangle r2 object put "nostr-bbs-pods/pods/$admin_pk/public/deep/kept-name.txt" --file "$state/note.txt"
 start /health
-log "running the pod test"
+log "running the pod tests"
 run_test a_pod_is_torn_down_by_its_owner_or_an_admin
+run_test a_folder_is_listed_for_its_owner_and_whom_it_names
 stop
 
 cd "$search"

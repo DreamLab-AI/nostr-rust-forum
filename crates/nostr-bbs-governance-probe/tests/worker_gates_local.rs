@@ -85,6 +85,141 @@ fn a_pod_is_torn_down_by_its_owner_or_an_admin() {
     });
 }
 
+/// A folder is listed for its owner and for a key its rules name, and a file in
+/// it opens for whoever the rules let read. The script made five folders in the
+/// admin's pod, each with the file `kept-name.txt`: `public/` and
+/// `media/public/` have a rule for everyone, `signed/` one for any signed-in
+/// key, `shared/` also names the other member, and `unnamed/` does not name
+/// its owner.
+#[test]
+#[ignore = "needs a local pod worker: scripts/tests/worker-gates-local.sh"]
+fn a_folder_is_listed_for_its_owner_and_whom_it_names() {
+    const FILE: &str = "kept-name.txt";
+    let base = local("GATES_POD");
+    let key = |name: &str| -> [u8; 32] {
+        let hex = std::env::var(format!("GATES_{name}_SK")).unwrap();
+        hex::decode(hex).unwrap().try_into().unwrap()
+    };
+    let (owner, named, stranger) = (key("ADMIN"), key("OTHER"), key("OWNER"));
+    let admin = Identity::from_env("GATES_ADMIN_SK").unwrap();
+    let pod = format!("{base}/pods/{}", admin.pubkey());
+    on_one_thread(async {
+        let client = reqwest::Client::new();
+        // Two equal requests in one second are one signed token, and the second
+        // is refused as a replay, so each address here is numbered.
+        let sent = std::cell::Cell::new(0);
+        let ask = async |by: Option<&[u8; 32]>, method: &str, path: &str, extra: (&str, &str)| {
+            sent.set(sent.get() + 1);
+            let mark = if path.contains('?') { '&' } else { '?' };
+            let url = format!("{pod}{path}{mark}n={}", sent.get());
+            let mut request = client
+                .request(method.parse().unwrap(), &url)
+                .header(extra.0, extra.1);
+            if let Some(key) = by {
+                // The worker reads a method it does not know as GET.
+                let signed = if method == "HEAD" { "HEAD" } else { "GET" };
+                let auth = nostr_bbs_core::nip98::sign_request_header(key, &url, signed, None);
+                request = request.header("Authorization", auth.unwrap());
+            }
+            let answer = request.send().await.unwrap();
+            let status = answer.status().as_u16();
+            let headers = format!("{:?}", answer.headers());
+            let body = answer.text().await.unwrap();
+            (status, headers, body)
+        };
+        let plain = ("Accept", "*/*");
+
+        let folders = [
+            "/public/",
+            "/media/public/",
+            "/signed/",
+            "/shared/",
+            "/unnamed/",
+            "/public/deep/",
+        ];
+        for folder in folders {
+            // Every way of asking for the folder itself.
+            for method in ["GET", "HEAD", "PROPFIND"] {
+                let (status, headers, body) = ask(None, method, folder, plain).await;
+                assert_eq!(status, 401, "{method} {folder}: {body}");
+                assert!(!(headers + &body).contains(FILE), "{method} {folder}");
+                let (status, headers, body) = ask(Some(&stranger), method, folder, plain).await;
+                assert_eq!(status, 403, "{method} {folder}: {body}");
+                assert!(!(headers + &body).contains(FILE), "{method} {folder}");
+            }
+            for extra in [
+                ("Accept", "text/turtle"),
+                ("Accept", "text/html"),
+                ("Accept", "application/ld+json"),
+                ("Range", "bytes=0-9999"),
+                ("If-None-Match", "*"),
+                ("X-HTTP-Method-Override", "PROPFIND"),
+            ] {
+                for by in [None, Some(&stranger)] {
+                    let (status, _, body) = ask(by, "GET", folder, extra).await;
+                    assert!(
+                        [401, 403].contains(&status),
+                        "{extra:?} {folder}: {status} {body}"
+                    );
+                }
+            }
+            // Its neighbours: other spellings, its rules and its own records.
+            let bare = folder.trim_end_matches('/');
+            for path in [
+                bare.to_string(),
+                format!("{folder}/"),
+                format!("{folder}./"),
+                format!("{folder}?format=ascii"),
+                format!("{folder}?ticket"),
+                format!("{folder}.acl"),
+                format!("{folder}.meta"),
+                format!("{bare}.acl"),
+                format!("{bare}.meta"),
+                format!("{folder}.notifications"),
+            ] {
+                for by in [None, Some(&stranger)] {
+                    let (status, headers, body) = ask(by, "GET", &path, plain).await;
+                    assert!(status >= 400, "{path}: {status} {body}");
+                    assert!(!(headers + &body).contains(FILE), "{path}");
+                }
+            }
+            // The owner lists it, and no cache may keep the answer.
+            let (status, headers, body) = ask(Some(&owner), "GET", folder, plain).await;
+            assert_eq!(status, 200, "{folder}: {body}");
+            assert!(body.contains(FILE), "{folder}: {body}");
+            assert!(headers.contains("private, no-store"), "{folder}: {headers}");
+        }
+        // The folders above them, in both spellings of the root.
+        for path in ["", "/", "/media/"] {
+            for by in [None, Some(&stranger)] {
+                let (status, _, body) = ask(by, "GET", path, plain).await;
+                assert!([401, 403].contains(&status), "{path}: {status} {body}");
+            }
+        }
+
+        // A member the rules name lists that folder, and only that one.
+        let (status, _, body) = ask(Some(&named), "GET", "/shared/", plain).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(FILE), "{body}");
+        for folder in ["/public/", "/media/public/", "/signed/"] {
+            let (status, _, body) = ask(Some(&named), "GET", folder, plain).await;
+            assert_eq!(status, 403, "{folder}: {body}");
+        }
+
+        // Links to the files themselves follow the rules.
+        for folder in ["/public/", "/media/public/", "/shared/", "/public/deep/"] {
+            for method in ["GET", "HEAD"] {
+                let path = format!("{folder}{FILE}");
+                let (status, _, body) = ask(None, method, &path, plain).await;
+                assert_eq!(status, 200, "{method} {path}: {body}");
+            }
+        }
+        let file = format!("/signed/{FILE}");
+        assert_eq!(ask(None, "GET", &file, plain).await.0, 401);
+        assert_eq!(ask(Some(&stranger), "GET", &file, plain).await.0, 200);
+    });
+}
+
 /// Every search route but the status asks for an admin first.
 #[test]
 #[ignore = "needs a local search worker: scripts/tests/worker-gates-local.sh"]
