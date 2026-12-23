@@ -238,6 +238,7 @@ pub fn validate_config(cfg: &ForumConfig) -> Result<(), String> {
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_slugs = std::collections::HashSet::new();
         for zone in &cfg.zones {
+            check_zone_id(&zone.id)?;
             if !seen_ids.insert(zone.id.as_str()) {
                 return Err(format!(
                     "duplicate zone id '{}' — zone ids must be unique (a duplicate \
@@ -549,8 +550,17 @@ pub const ZONE_SCHEMA_KEYS: &[&str] = &[
 /// every live projection.
 pub const CLIENT_ONLY_ZONE_KEYS: &[&str] = &["section_order"];
 
-/// Check a `ZONE_CONFIG` JSON value as deployed (ADR-2037): misspelt pin
-/// keys, malformed or duplicate `channels` entries, and pinning zone ids that
+/// A zone's id is what events, invitations and channels name it by, so it may
+/// not be empty.
+fn check_zone_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("a zone has an empty id; every zone needs one".into());
+    }
+    Ok(())
+}
+
+/// Check a `ZONE_CONFIG` JSON value as deployed (ADR-2037): empty zone ids,
+/// misspelt pin keys, malformed or duplicate `channels` entries, and pinning zone ids that
 /// extend another zone's id. Use it on a hand-edited projection before it is
 /// handed to the workers; `forum.toml` gets the same checks on load.
 ///
@@ -609,6 +619,9 @@ pub fn validate_zone_config_json(raw: &str) -> Result<(), String> {
             serde_json::from_value(z).map_err(|e| format!("ZONE_CONFIG zone: {e}"))
         })
         .collect::<Result<_, String>>()?;
+    for zone in &zones {
+        check_zone_id(&zone.id)?;
+    }
     validate_channel_pins(&zones)
 }
 
@@ -1146,6 +1159,20 @@ operator = "tier-2"
         let mut cfg = baseline_cfg();
         cfg.mesh.peer_relays = vec!["wss://peer.example.com".into()];
         assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn a_zone_with_an_empty_id_is_rejected() {
+        for id in ["", " "] {
+            let mut cfg = baseline_cfg();
+            let zone = format!("id = \"{id}\"\ndisplay_name = \"General\"");
+            cfg.zones = vec![toml::from_str(&zone).unwrap()];
+            assert!(validate_config(&cfg).unwrap_err().contains("empty id"));
+            let deployed = format!(r#"[{{"id":"{id}"}}]"#);
+            let refused = validate_zone_config_json(&deployed).unwrap_err();
+            assert!(refused.contains("empty id"), "{refused}");
+        }
+        assert_eq!(validate_zone_config_json(r#"[{"id":"general"}]"#), Ok(()));
     }
 
     #[test]

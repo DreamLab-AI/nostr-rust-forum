@@ -7,7 +7,8 @@
 //! id beside the request. The signer computes the id again from the request it
 //! stored and signs only if the two agree, so an empty or copied file approves
 //! nothing. This is no defence against another process of the same user: it
-//! could compute the id too.
+//! could compute the id too. With `approve_with_passphrase` in the policy it
+//! would also need the passphrase.
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use nostr_bbs_core::event::compute_event_id;
-use nostr_bbs_core::{NostrEvent, UnsignedEvent};
+use nostr_bbs_core::{verify_event_strict, NostrEvent, UnsignedEvent};
 
-use crate::files;
+use crate::files::{self, Lock};
+use crate::keys::TransportKey;
 use crate::policy::{is_hex32, Draft};
 use crate::Error;
 
@@ -55,7 +57,7 @@ impl Waiting {
 }
 
 /// What the owner approved: one event, whole.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Approval {
     /// The waiting request's id.
@@ -66,15 +68,88 @@ pub(crate) struct Approval {
     pub(crate) created_at: u64,
     /// When the owner approved it.
     pub(crate) approved_at: u64,
+    /// All of the above as the content of an event signed with the transport
+    /// key, which only the passphrase unlocks. Never sent anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) proof: Option<NostrEvent>,
+}
+
+/// Data that belongs to one program (NIP-78). The transport key signs no other
+/// event of this kind, so nothing a relay or client can have it sign will do.
+const KIND_PROOF: u64 = 30_078;
+const PROOF_NAME: &str = "agent-signer approval";
+
+impl Approval {
+    fn prove(&mut self, key: &TransportKey) -> Result<(), Error> {
+        self.proof = Some(key.sign(UnsignedEvent {
+            pubkey: key.pubkey().to_owned(),
+            created_at: self.approved_at,
+            kind: KIND_PROOF,
+            tags: vec![vec!["d".into(), PROOF_NAME.into()]],
+            content: to_json(&*self)?,
+        })?);
+        Ok(())
+    }
+
+    /// Whether somebody who could unlock `transport` made this approval.
+    pub(crate) fn is_proved(&self, transport: &str) -> bool {
+        let mut plain = self.clone();
+        plain.proof.take().is_some_and(|proof| {
+            proof.pubkey == transport
+                && proof.kind == KIND_PROOF
+                && verify_event_strict(&proof).is_ok()
+                && to_json(&plain).is_ok_and(|text| proof.content == text)
+        })
+    }
+}
+
+/// Held while a waiting request is settled, given its stored event or turned
+/// down, so that these exclude each other: an event is withdrawn or it leaves.
+const ANSWER_LOCK: &str = "answers.lock";
+const LOCK_TRIES: u32 = 40;
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The lock, for the signer. It waits two seconds at most: a command of the
+/// owner's that hangs must not stop it.
+pub(crate) fn lock_answers(state_dir: &Path) -> Result<Lock, Error> {
+    let path = state_dir.join(ANSWER_LOCK);
+    for _ in 0..LOCK_TRIES {
+        if let Some(lock) = Lock::attempt(&path)? {
+            return Ok(lock);
+        }
+        std::thread::sleep(LOCK_PAUSE);
+    }
+    Err(Error::Io(format!("{} is held", path.display())))
+}
+
+/// Present while a signer runs that wants the passphrase at each approval. It
+/// only tells `approve` to ask: the signer goes by its policy.
+const ASK_FILE: &str = "approve-with-passphrase";
+
+/// Whether the running signer wants the passphrase.
+pub fn wants_passphrase(state_dir: &Path) -> bool {
+    state_dir.join(ASK_FILE).exists()
+}
+
+pub(crate) fn want_passphrase(state_dir: &Path, wanted: bool) -> Result<(), Error> {
+    let path = state_dir.join(ASK_FILE);
+    if wanted {
+        return files::replace_private(&path, "");
+    }
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::io("remove", &path, e)),
+        _ => Ok(()),
+    }
 }
 
 /// The owner's answer to a waiting request.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Answer {
     Approved(Approval),
     /// There is an approval file, but `approve` did not write it.
     Unusable,
-    Denied,
+    /// With the id of the event that was signed before and is withdrawn, if any.
+    Denied(Option<String>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -87,6 +162,9 @@ struct Denial {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Signed {
     pub(crate) client: String,
+    /// The waiting request it was signed for, if it waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request: Option<String>,
     pub(crate) signed_at: u64,
     pub(crate) event: NostrEvent,
 }
@@ -122,6 +200,31 @@ pub(crate) fn prepare(state_dir: &Path) -> Result<(), Error> {
     files::create_private_dir(&waiting_dir(state_dir))?;
     files::create_private_dir(&denied_dir(state_dir))?;
     files::create_private_dir(&signed_dir(state_dir))
+}
+
+/// Remove files that a kill left unfinished in the state directory. Called at
+/// start, before anything is written.
+pub(crate) fn remove_unfinished(state_dir: &Path) -> Result<(), Error> {
+    use crate::{clients, keys};
+    let own = [
+        clients::CLIENTS_FILE,
+        ASK_FILE,
+        keys::AGENT_KEY_FILE,
+        keys::TRANSPORT_KEY_FILE,
+        keys::TRANSPORT_PUBKEY_FILE,
+    ];
+    files::remove_unfinished(state_dir, |name| own.contains(&name))?;
+    for (dir, extensions) in [
+        (waiting_dir(state_dir), &["json", "approve", "deny"][..]),
+        (denied_dir(state_dir), &["json"]),
+        (signed_dir(state_dir), &["json"]),
+    ] {
+        files::remove_unfinished(&dir, |name| {
+            name.split_once('.')
+                .is_some_and(|(id, extension)| is_hex32(id) && extensions.contains(&extension))
+        })?;
+    }
+    Ok(())
 }
 
 /// Every waiting request, oldest first.
@@ -164,6 +267,21 @@ pub(crate) fn remove(state_dir: &Path, id: &str) {
     }
 }
 
+/// Take a request away before its signed event leaves. After this nobody can
+/// withdraw the event, so it must have happened: the file is gone, and the
+/// directory synced.
+pub(crate) fn clear(state_dir: &Path, id: &str) -> Result<(), Error> {
+    let path = waiting_file(state_dir, id, "json");
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Error::io("remove", &path, e))
+        }
+        _ => {}
+    }
+    remove(state_dir, id);
+    files::sync_parent(&path)
+}
+
 /// Drop everything a client has waiting.
 pub(crate) fn forget_client(state_dir: &Path, client: &str) -> Result<(), Error> {
     for item in list(state_dir)?.iter().filter(|w| w.client == client) {
@@ -180,8 +298,12 @@ pub(crate) fn forget_client(state_dir: &Path, client: &str) -> Result<(), Error>
 
 /// The owner's answer to `id`, if there is one. A denial wins over an approval.
 pub(crate) fn answer(state_dir: &Path, id: &str) -> Option<Answer> {
-    if waiting_file(state_dir, id, "deny").exists() {
-        return Some(Answer::Denied);
+    let path = waiting_file(state_dir, id, "deny");
+    if path.exists() {
+        let withdrawn = files::read_private(&path).ok();
+        return Some(Answer::Denied(
+            withdrawn.filter(|id| is_hex32(id)).map(|id| id.to_string()),
+        ));
     }
     let path = waiting_file(state_dir, id, "approve");
     if std::fs::symlink_metadata(&path).is_err() {
@@ -205,7 +327,8 @@ pub(crate) fn withdraw(state_dir: &Path, id: &str) -> Result<bool, Error> {
 }
 
 /// Approve `item`, as it was shown, dated `created_at`. The running signer
-/// acts on it within seconds. Returns the id of the event to be signed.
+/// acts on it within seconds. `key`, from [`TransportKey::unlock`], shows that
+/// the passphrase was given. Returns the id of the event to be signed.
 ///
 /// # Errors
 ///
@@ -215,14 +338,19 @@ pub fn approve(
     item: &Waiting,
     created_at: u64,
     now: u64,
+    key: Option<&TransportKey>,
 ) -> Result<String, Error> {
     require_waiting(state_dir, &item.id)?;
-    let approval = Approval {
+    let mut approval = Approval {
         request: item.id.clone(),
         event_id: item.event_id(created_at),
         created_at,
         approved_at: now,
+        proof: None,
     };
+    if let Some(key) = key {
+        approval.prove(key)?;
+    }
     let path = waiting_file(state_dir, &item.id, "approve");
     files::create_private(&path, &to_json(&approval)?)?;
     Ok(approval.event_id)
@@ -230,12 +358,52 @@ pub fn approve(
 
 /// Turn down the request under `id`. It holds even if no signer is running.
 ///
+/// If the request's event was signed already, by a signer that was killed
+/// before it answered, the event is withdrawn: its stored copy, the only one,
+/// is destroyed before this returns, and its id is given back. The denial is
+/// written first and wins over a stored event, so a kill in between lets
+/// nothing out.
+///
 /// # Errors
 ///
 /// If nothing waits under `id`, or it was turned down already.
-pub fn deny(state_dir: &Path, id: &str) -> Result<(), Error> {
+pub fn deny(state_dir: &Path, id: &str, now: u64) -> Result<Option<String>, Error> {
+    let _lock = Lock::wait(&state_dir.join(ANSWER_LOCK))?;
     require_waiting(state_dir, id)?;
-    files::create_private(&waiting_file(state_dir, id, "deny"), "")
+    let answer = waiting_file(state_dir, id, "deny");
+    if answer.exists() {
+        return Err(Error::Invalid(format!("{id} was turned down already")));
+    }
+    let path = waiting_file(state_dir, id, "json");
+    let item: Waiting = serde_json::from_str(&files::read_private(&path)?)
+        .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+    let signed = signed_for(state_dir, &item)?;
+    keep_denied(state_dir, &item, now)?;
+    if signed.is_some() {
+        let path = signed_file(state_dir, &draft_digest(&item.draft)?);
+        std::fs::remove_file(&path).map_err(|e| Error::io("remove", &path, e))?;
+        files::sync_parent(&path)?;
+    }
+    files::create_private(&answer, signed.as_deref().unwrap_or_default())?;
+    Ok(signed)
+}
+
+/// The id of a signed event that was handed to its client, found by the start
+/// of its own id or of the request's. It can no longer be withdrawn.
+///
+/// # Errors
+///
+/// If the stored events cannot be read.
+pub fn handed_over(state_dir: &Path, prefix: &str) -> Result<Option<String>, Error> {
+    let found = signed_files(state_dir)?
+        .iter()
+        // One that is damaged says nothing. The signer reports it.
+        .filter_map(|path| read_signed(path).ok())
+        .find(|s| {
+            let request = s.request.as_deref().unwrap_or_default();
+            s.event.id.starts_with(prefix) || request.starts_with(prefix)
+        });
+    Ok(found.map(|s| s.event.id))
 }
 
 fn require_waiting(state_dir: &Path, id: &str) -> Result<(), Error> {
@@ -272,25 +440,104 @@ pub(crate) fn was_denied(
     Ok(now.saturating_sub(denial.denied_at) < window)
 }
 
+fn signed_file(state_dir: &Path, digest: &str) -> PathBuf {
+    signed_dir(state_dir).join(format!("{digest}.json"))
+}
+
+fn signed_files(state_dir: &Path) -> Result<Vec<PathBuf>, Error> {
+    let dir = signed_dir(state_dir);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
+        let path = entry.map_err(|e| Error::io("read", &dir, e))?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// Read a stored event and check it: whole, with a good id and signature, and
+/// for the draft its file is named after.
+fn read_signed(path: &Path) -> Result<Signed, Error> {
+    let bad = |why: String| {
+        Error::Invalid(format!(
+            "{}: {why}. Look for this post on the forum, then remove the file; if the same text \
+             is asked for after that, it is a new post",
+            path.display()
+        ))
+    };
+    let signed: Signed = serde_json::from_str(&files::read_private(path)?)
+        .map_err(|e| bad(format!("not a stored event ({e})")))?;
+    let event = &signed.event;
+    verify_event_strict(event).map_err(|_| bad("its id or signature is wrong".into()))?;
+    let digest = draft_digest(&Draft {
+        kind: event.kind,
+        created_at: event.created_at,
+        tags: event.tags.clone(),
+        content: event.content.clone(),
+    })?;
+    if path.file_stem().and_then(|n| n.to_str()) != Some(digest.as_str()) {
+        return Err(bad("it holds another post than its name says".into()));
+    }
+    Ok(signed)
+}
+
+fn check_author(path: &Path, signed: &Signed, agent: &str) -> Result<(), Error> {
+    if signed.event.pubkey == agent {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "{}: signed by another key than the agent's; remove the file",
+        path.display()
+    )))
+}
+
+/// Check every stored event, at start.
+pub(crate) fn check_signed(state_dir: &Path, agent: &str) -> Result<(), Error> {
+    for path in signed_files(state_dir)? {
+        check_author(&path, &read_signed(&path)?, agent)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn find_signed(
     state_dir: &Path,
+    agent: &str,
     digest: &str,
     window: u64,
     now: u64,
 ) -> Result<Option<Signed>, Error> {
-    let path = signed_dir(state_dir).join(format!("{digest}.json"));
+    let path = signed_file(state_dir, digest);
     if !path.exists() {
         return Ok(None);
     }
-    let signed: Signed = serde_json::from_str(&files::read_private(&path)?)
-        .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+    let signed = read_signed(&path)?;
+    check_author(&path, &signed, agent)?;
     Ok((now.saturating_sub(signed.signed_at) < window).then_some(signed))
+}
+
+/// The id of the event signed for `item` since it was queued. A request still
+/// waits then only because the signer was killed before it answered. Nobody has
+/// the event yet: a request is cleared before its event leaves.
+///
+/// # Errors
+///
+/// If the record cannot be read.
+pub fn signed_for(state_dir: &Path, item: &Waiting) -> Result<Option<String>, Error> {
+    let digest = draft_digest(&item.draft)?;
+    let signed = find_signed(state_dir, &item.agent, &digest, u64::MAX, 0)?;
+    Ok(signed
+        .filter(|s| s.client == item.client && s.signed_at >= item.queued_at)
+        .map(|s| s.event.id))
 }
 
 pub(crate) fn keep_signed(state_dir: &Path, digest: &str, signed: &Signed) -> Result<(), Error> {
     let text =
         serde_json::to_string(signed).map_err(|e| Error::Invalid(format!("signed event: {e}")))?;
-    files::replace_private(&signed_dir(state_dir).join(format!("{digest}.json")), &text)
+    files::replace_private(&signed_file(state_dir, digest), &text)
 }
 
 /// Drop signed events and denials older than `window`. Best effort.

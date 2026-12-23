@@ -1461,6 +1461,17 @@ impl NostrRelayDO {
             Self::send_ok(ws, &event.id, false, reason);
             return;
         }
+        // Nor is a kanban request no approver could sign for, once the approval
+        // gate is `enforce`; in `warn` it is logged and stored
+        // (`kanban_request.rs`).
+        match super::kanban_request::on_write(&event, self.kanban_approval_gate_mode()) {
+            Ok(None) => {}
+            Ok(Some(line)) => console_warn!("{line}"),
+            Err(reason) => {
+                Self::send_ok(ws, &event.id, false, reason);
+                return;
+            }
+        }
         if governance::is_governance_kind(event.kind)
             && event.kind != governance::KIND_ACTION_RESPONSE
             && !nostr_bbs_core::is_kanban_approval_request(&event)

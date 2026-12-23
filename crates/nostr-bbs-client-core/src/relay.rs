@@ -1251,7 +1251,11 @@ impl RelayConnection {
         self.publish_with_ack(
             event,
             Some(Rc::new(move |accepted, why| {
-                answer.fill(if accepted { Ok(()) } else { Err(why) })
+                answer.fill(match accepted {
+                    true => Ok(()),
+                    false if why.trim().is_empty() => Err("refused by the relay".into()),
+                    false => Err(why),
+                })
             })),
         )?;
         host::within(ANSWER_WAIT_MS, slot.wait())
@@ -1400,7 +1404,8 @@ impl<T> OneShot<T> {
 pub const ANSWER_WAIT_MS: i32 = 20_000;
 
 /// Said when the relay did not answer a publish in that time.
-pub const NO_ANSWER: &str = "The relay has not answered. Your text is still here. Check whether it was published before you send it again.";
+pub const NO_ANSWER: &str =
+    "There was no answer from the relay. Check whether this went through before you send it again.";
 
 /// Publish one event to a relay that is not ours and report what it said.
 ///

@@ -43,6 +43,9 @@ on:
       - 'scripts/identity-vector-parity.mjs'
       - 'scripts/sql/**'
       - 'scripts/tests/*-local*.sh'
+      - 'scripts/tests/agent-signer-unit.sh'
+      - 'crates/nostr-bbs-agent-signer/agent-signer.service'
+      - 'docs/runbooks/agent-signer.md'
       - 'contracts/governance/**'
       - 'crates/*/wrangler.toml'
       - 'docs/runbooks/normalising-mixed-case-pubkeys.md'
@@ -70,6 +73,9 @@ on:
       - 'scripts/identity-vector-parity.mjs'
       - 'scripts/sql/**'
       - 'scripts/tests/*-local*.sh'
+      - 'scripts/tests/agent-signer-unit.sh'
+      - 'crates/nostr-bbs-agent-signer/agent-signer.service'
+      - 'docs/runbooks/agent-signer.md'
       - 'contracts/governance/**'
       - 'crates/*/wrangler.toml'
       - 'docs/runbooks/normalising-mixed-case-pubkeys.md'
@@ -140,6 +146,9 @@ jobs:
 
       - name: Check Stratum client boundaries
         run: python3 scripts/tests/test_stratum_surfaces.py
+
+      - name: Run the agent signer's systemd unit with a published test key
+        run: scripts/tests/agent-signer-unit.sh target/debug/nostr-bbs-agent-signer
 
       - name: 3D poker table (node, recorded hands)
         run: node crates/nostr-bbs-forum-client/tools/table3d-test.mjs

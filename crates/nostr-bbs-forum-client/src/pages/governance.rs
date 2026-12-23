@@ -29,7 +29,7 @@ use crate::utils::governance_view::{
     self, CardSection, CaseBoundary, DecisionControls, PanelAck, ACK_ALERTS_ACTION,
     MIN_RATIONALE_LEN,
 };
-use crate::utils::untrusted_text::case_body;
+use crate::utils::untrusted_text::{case_body, updates_notice};
 use nostr_bbs_core::governance::broker::DecisionOutcome;
 use wasm_bindgen_futures::spawn_local;
 
@@ -304,6 +304,8 @@ pub fn GovernancePage(#[prop(default = false)] member_view: bool) -> impl IntoVi
                     <span class="text-gray-400 text-sm">"Registered Agents"</span>
                 </div>
             </div>
+
+            {updates_notice(kanban)}
 
             <Show
                 when=move || action_count.get() != 0
@@ -1598,6 +1600,7 @@ mod tests {
             r"{move || (!is_kanban && is_admin.get()).then(|| view! {",
             r"disabled=move || blocked() || !may_approve.get() on:click=move |_| { if may_approve.get_untracked() { (publish.get_value())(outcome.clone()) } }",
             r"tags: decision_tags.get_value(),",
+            r"{updates_notice(kanban)}",
             r"let header = card_header(item, before, after, kanban).into_any();",
             r"if archive_open.get() { listed.extend(archived.get()); }",
             r"let decision_tags = StoredValue::new(decision_tags(&card.item));",

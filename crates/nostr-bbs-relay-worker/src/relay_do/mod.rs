@@ -45,6 +45,7 @@ pub(crate) mod governance_evidence_tests;
 #[cfg(test)]
 pub(crate) mod governance_harness;
 mod kanban_gate;
+mod kanban_request;
 mod kanban_zone;
 #[cfg(test)]
 mod moderator_removal_tests;
