@@ -39,12 +39,14 @@ pub(crate) const TARGETS_BY_IDS_SQL: &str =
 /// `SEALED_TARGET_SQL` for every original id in `?1` (a JSON array), with the
 /// same shape and trusted-sealer rules (`?2`), as [`TargetRow`]s. At most `?3`
 /// rows come back for each id: one more than `MAX_REFERENCE_TARGETS`, enough to
-/// tell that there are too many. `+z.name` as in `SEALED_TARGET_SQL`.
+/// tell that there are too many. Its indexes are fixed as in `SEALED_TARGET_SQL`.
 pub(crate) const SEALED_TARGETS_SQL: &str =
     "SELECT original, id, kind, tags FROM (\
      SELECT t.value AS original, s.id AS id, s.kind AS kind, s.tags AS tags, \
        ROW_NUMBER() OVER (PARTITION BY t.value ORDER BY s.id) AS nth \
-     FROM json_each(?1) w CROSS JOIN event_tags t CROSS JOIN events s \
+     FROM json_each(?1) w \
+       CROSS JOIN event_tags t INDEXED BY idx_event_tags_lookup \
+       CROSS JOIN events s INDEXED BY sqlite_autoindex_events_1 \
      WHERE t.name = 'sealed' AND t.value = w.value AND s.id = t.event_id AND s.kind = 42 \
        AND EXISTS (SELECT 1 FROM json_each(s.tags) st \
                    WHERE json_extract(st.value, '$[0]') = 'sealed' \
@@ -52,7 +54,8 @@ pub(crate) const SEALED_TARGETS_SQL: &str =
                      AND json_type(st.value, '$[2]') = 'text' \
                      AND json_extract(st.value, '$[2]') <> '' \
                      AND json_extract(st.value, '$[2]') NOT GLOB '*[^0-9]*') \
-       AND EXISTS (SELECT 1 FROM event_tags z WHERE z.event_id = s.id AND +z.name = 'zk') \
+       AND EXISTS (SELECT 1 FROM event_tags z INDEXED BY idx_event_tags_event \
+                   WHERE z.event_id = s.id AND z.name = 'zk') \
        AND (s.pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1) \
             OR s.pubkey IN (SELECT a.old_pubkey FROM pubkey_aliases a \
                             WHERE a.new_pubkey IN (SELECT pubkey FROM whitelist WHERE is_admin = 1)) \
@@ -372,7 +375,7 @@ impl D1Reference {
             .map_err(|_| ())?
             .all()
             .await
-            .map_err(|_| ())?
+            .map_err(|e| worker::console_error!("reference target lookup failed: {e}"))?
             .results()
             .map_err(|_| ())
     }

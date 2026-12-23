@@ -2,7 +2,8 @@
 # The relay worker's handlers against a LOCAL relay worker: that they ask the
 # rules the unit tests cover (event shape, bans and their cache, the first
 # decision gate, a card's zone, the form of an approval request in both gate
-# modes, the admin routes' 404s, epoch recording).
+# modes, the admin routes' 404s, epoch recording, a deletion while an index is
+# missing).
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
 # under a throwaway directory, no remote binding, no credentials) and four
@@ -154,4 +155,35 @@ if printf '%s\n' "$logged" | grep -qvxE 'kanban approval gate \(warn\): would re
   exit 1
 fi
 gate_log_names_nothing
+
+# An encrypted post, then the indexes its lookups name are gone.
+RELAY_SEALED_ORIGINAL="$(openssl rand -hex 32)"
+export RELAY_SEALED_ORIGINAL
+envelope="$(openssl rand -hex 32)"
+d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES ('$envelope', '$admin_pk', $now, 42, \
+  '[[\"e\",\"$(printf 'c%.0s' $(seq 1 64))\",\"\",\"root\"],[\"zk\",\"sealed\",\"1\",\"$admin_pk\"],[\"sealed\",\"$RELAY_SEALED_ORIGINAL\",\"1\"]]', 'x', '$(printf '0%.0s' $(seq 1 128))'); \
+  DROP INDEX idx_event_tags_lookup; DROP INDEX idx_event_tags_event;"
+# copies <count>: whether so many of that post are stored.
+copies() {
+  d1 nostr-bbs-relay "SELECT 'copies' || '=' || COUNT(*) AS found FROM events WHERE id = '$envelope';"
+  grep -qF "copies=$1" "$state/d1.log"
+}
+kill "$wrangler_pid"
+wait "$wrangler_pid" 2>/dev/null || true
+start_worker warn
+run_test what_needs_an_encrypted_post_is_refused_while_an_index_is_missing
+grep -qF 'schema check: missing index idx_event_tags_lookup, idx_event_tags_event:' "$state/wrangler.log" \
+  || { log "the missing indexes are not logged"; exit 1; }
+copies 1 || { log "the encrypted post is not there"; exit 1; }
+d1 nostr-bbs-relay "SELECT 'deletions' || '=' || COUNT(*) AS found FROM events WHERE kind = 5 AND instr(tags, '$RELAY_SEALED_ORIGINAL') > 0;"
+grep -qF 'deletions=0' "$state/d1.log" || { log "a refused deletion is stored"; exit 1; }
+d1 nostr-bbs-relay "CREATE INDEX idx_event_tags_lookup ON event_tags(name, value, event_id); \
+  CREATE INDEX idx_event_tags_event ON event_tags(event_id);"
+run_test a_moderators_deletion_of_an_encrypted_post_is_accepted
+# The copy goes just after the answer.
+for _ in $(seq 1 20); do
+  if copies 0; then break; fi
+  sleep 1
+done
+copies 0 || { log "the encrypted copy is still stored"; exit 1; }
 log "passed against $url"
