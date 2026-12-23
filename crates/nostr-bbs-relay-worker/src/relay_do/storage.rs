@@ -26,7 +26,7 @@ const MAX_QUERY_LIMIT: u32 = 1000;
 /// frame-wide budget a client could still force `MAX_FILTERS * MAX_QUERY_LIMIT`
 /// rows of D1 work per frame. This makes that worst case an explicit, enforced
 /// ceiling: once the budget is spent, remaining filters are clamped or skipped.
-const MAX_ROWS_PER_FRAME: u32 = super::MAX_FILTERS as u32 * MAX_QUERY_LIMIT;
+pub(crate) const MAX_ROWS_PER_FRAME: u32 = super::MAX_FILTERS as u32 * MAX_QUERY_LIMIT;
 
 // ---------------------------------------------------------------------------
 // Addressable (3xxxx) replacement
@@ -525,7 +525,11 @@ impl NostrRelayDO {
                 let q = filter::build_channel_count(value, Some(from), until);
                 let newer = self.run_count_groups(&q.grouped).await.ok_or(FAILED)?;
                 let mut rows = base_rows;
-                rows.extend(self.count_exception_rows(&q).await.ok_or(FAILED)?);
+                rows.extend(
+                    self.count_exception_rows(&q, MAX_ROWS_PER_FRAME)
+                        .await
+                        .ok_or(FAILED)?,
+                );
                 (merge_groups(&snap.groups, &newer), rows)
             }
             CountPlan::Subtract { lo, hi } => {
@@ -660,7 +664,10 @@ impl NostrRelayDO {
                 next_window(part.lo, edge.map(|e| e.created_at as u64), part.hi);
             let q = filter::build_channel_count(value, Some(w_lo), Some(w_hi));
             let groups = self.run_count_groups(&q.grouped).await.ok_or(FAILED)?;
-            let rows = self.count_exception_rows(&q).await.ok_or(FAILED)?;
+            let rows = self
+                .count_exception_rows(&q, MAX_ROWS_PER_FRAME)
+                .await
+                .ok_or(FAILED)?;
             part.absorb(&groups, rows);
             windows += 1;
             let Some(n) = next else {
@@ -785,7 +792,7 @@ impl NostrRelayDO {
             let (w_lo, w_hi, next) = next_window(lo, edge.map(|e| e.created_at as u64), hi);
             let q = filter::build_channel_count(value, Some(w_lo), Some(w_hi));
             groups = merge_groups(&groups, &self.run_count_groups(&q.grouped).await?);
-            rows.extend(self.count_exception_rows(&q).await?);
+            rows.extend(self.count_exception_rows(&q, MAX_ROWS_PER_FRAME).await?);
             windows += 1;
             match next {
                 Some(n) => {
@@ -799,36 +806,34 @@ impl NostrRelayDO {
         Some((groups, rows, windows))
     }
 
-    /// Run a tag-scoped message count (`filter::build_channel_count`): the
-    /// per-channel groups `(own channel, n)`, and the exception rows (those
-    /// with an `expiration` tag) with NIP-40 expiry already applied as in
-    /// [`Self::query_events`]. Exception rows are capped at
-    /// `MAX_ROWS_PER_FRAME` (the same DoS bound as every read); they are
-    /// normally none. `None` when D1 is unavailable or a statement fails, so
-    /// the caller can fall back to the generic path.
-    pub(crate) async fn count_channel_messages(
+    /// Run an admin's count of a whole kind (`filter::build_admin_kind_count`):
+    /// the number of events that never expire, those that do but have not yet,
+    /// and whether the latter were cut at `MAX_ROWS_PER_FRAME` (the same DoS
+    /// bound as every read; normally there are none). `None` when D1 is
+    /// unavailable or a statement fails, so the caller can fall back to the
+    /// generic path.
+    pub(crate) async fn count_admin_kind(
         &self,
-        q: &filter::ChannelCountQueries,
-    ) -> Option<(Vec<(String, u64)>, Vec<NostrEvent>)> {
+        kind: u64,
+        since: Option<u64>,
+        until: Option<u64>,
+    ) -> Option<(u64, Vec<NostrEvent>, bool)> {
+        let q = filter::build_admin_kind_count(kind, since, until, auth::js_now_secs());
         let groups = self.run_count_groups(&q.grouped).await?;
-        let exceptions = self.count_channel_exceptions(q).await?;
-        Some((groups, exceptions))
+        // One row more than is kept tells a full answer from a cut one.
+        let rows = self
+            .count_exception_rows(&q, MAX_ROWS_PER_FRAME + 1)
+            .await?;
+        let (rows, cut) = cut_rows(rows);
+        Some((groups.iter().map(|(_, n)| *n).sum(), rows, cut))
     }
 
-    /// The exception rows of a message count (those with an `expiration`
-    /// tag), NIP-40 expiry applied, capped at `MAX_ROWS_PER_FRAME`.
-    async fn count_channel_exceptions(
-        &self,
-        q: &filter::ChannelCountQueries,
-    ) -> Option<Vec<NostrEvent>> {
-        let rows = self.count_exception_rows(q).await?;
-        Some(drop_expired(rows, auth::js_now_secs()))
-    }
-
-    /// The raw exception rows of a message count, expiry not yet applied.
+    /// The exception rows of a message count, at most `limit`, as the
+    /// statement returns them.
     async fn count_exception_rows(
         &self,
         q: &filter::ChannelCountQueries,
+        limit: u32,
     ) -> Option<Vec<NostrEvent>> {
         let db = self.env.d1("DB").ok()?;
         let bind = |p: &[filter::SqlParam]| -> Vec<JsValue> {
@@ -839,7 +844,7 @@ impl NostrRelayDO {
                 })
                 .collect()
         };
-        let sql = format!("{} LIMIT {}", q.exceptions.sql, MAX_ROWS_PER_FRAME);
+        let sql = format!("{} LIMIT {}", q.exceptions.sql, limit);
         let rows: Vec<EventRow> = db
             .prepare(&sql)
             .bind(&bind(&q.exceptions.params))
@@ -1016,6 +1021,13 @@ pub(crate) fn hidden_at_read(event: &NostrEvent, now: u64, taken_effect: bool) -
 /// 31402 or 31403 can have taken effect.
 pub(crate) fn expiry_needs_lookup(event: &NostrEvent, now: u64) -> bool {
     matches!(event.kind, 31402 | 31403) && nip40_expired(event, now)
+}
+
+/// The first `MAX_ROWS_PER_FRAME` of `rows`, and whether there were more.
+pub(crate) fn cut_rows<T>(mut rows: Vec<T>) -> (Vec<T>, bool) {
+    let cut = rows.len() > MAX_ROWS_PER_FRAME as usize;
+    rows.truncate(MAX_ROWS_PER_FRAME as usize);
+    (rows, cut)
 }
 
 /// `rows` without those whose NIP-40 `expiration` has passed at `now`.

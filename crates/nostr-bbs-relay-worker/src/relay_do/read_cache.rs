@@ -79,7 +79,7 @@ pub(crate) const COUNT_PERSIST_MIN: u64 = 200;
 
 /// Rows per window of a full count, and the pause between windows. D1's
 /// limit is total work per 10-second window, not per statement: with
-/// 10k-row windows and short pauses the 241k-message channel still spent
+/// 10k-row windows and short pauses a very large channel still spent
 /// ~5 s of D1 time in 10 s, hit "overloaded" midway and never finished
 /// (2026-11-26). 2k rows (~40 ms) then 400 ms keeps a count near 10% of D1.
 pub(crate) const COUNT_WINDOW_ROWS: u32 = 2_000;

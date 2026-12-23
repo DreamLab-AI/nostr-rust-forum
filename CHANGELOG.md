@@ -7,6 +7,11 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 ## [Unreleased]
 
+- **The admin message count leaves out expired posts before its row limit**, `nostr-bbs-relay-worker`. No schema change.
+  - On a relay with more than 10,000 expiring posts, those already expired could take the place of ones that count, and
+    the figure came out too low. Below that the count is as before.
+  - When more than 10,000 unexpired ones remain, the answer carries NIP-45's optional `approximate` key; the count is
+    then a lower bound, and the same each time.
 - **The encrypted-post lookups and the admin message count use the intended indexes**, `nostr-bbs-relay-worker`. Results
   are unchanged. No schema change.
   - Finding the stored post behind an original id, for a reaction, a reply or a moderator's deletion, now checks that
