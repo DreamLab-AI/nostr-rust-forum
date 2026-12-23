@@ -6,8 +6,9 @@ result for a decision (ADR-2035). `nostr-bbs-core`
 amendment 1.2; it adds to the governance contract (`contracts/governance/v1/`,
 revision 1.1) and changes nothing in it.
 
-Status: proposed. ADR-2035 is not accepted; its Decision 3 was amended by the
-owner on 2026-12-22 to put the result on the approval request, as below. No
+Status: proposed. ADR-2035 is not accepted; its Decisions 1, 3 and 5 were
+amended by the owner on 2026-12-22, Decision 3 to put the result on the approval
+request, as below. No
 relay or client in this repository writes an agent column or a result request.
 
 `agent-column-vectors.json` gives boards, references, intents, result requests
@@ -44,19 +45,26 @@ dispatches only when all of these hold; otherwise it dispatches nothing
 - the board defines the column; column ids are unique, every column has an
   order, and the column and the one after it each have an order of their own;
 - the column directly after it is an approval column;
-- the key is 64 lower-case hex and is not the board's author;
+- the key is 64 lower-case hex, is not the board's author and is not a forum
+  admin's (`agent_col_agent_is_admin`);
 - the board's author is a forum admin (ADR-2035 decision 1), whoever the board
   lists as maintainers;
 - the prompt is a `PinnedRef`;
 - the board carries no `zk` tag;
 - the caller's registry lookup lists the agent as active.
 
+A deployment switches agent columns on only where the relay's
+`KANBAN_APPROVAL_GATE` is `enforce`.
+
 Only forum admins set up agent columns. A client asks the relay whether the
 board's author is an admin at the time it uses the column, and does not rely on
-an earlier answer: admin status can change after the board is accepted. The
-functions that read an agent column take that answer (`is_admin`), and a client
-that cannot tell answers no. This changes nothing about who may write or move
-cards.
+an earlier answer: admin status can change after the board is accepted. The same
+holds for the agent's key, which must be no admin's. The functions that read an
+agent column take those answers from `is_admin`: `Some(true)`, `Some(false)`, or
+`None` when the lookup failed or is missing, which refuses the column for either
+key. Turning a failed lookup into `None` is the client's duty for both keys:
+answering `Some(false)` for it would admit the agent's. This changes nothing
+about who may write or move cards.
 
 A board without the tag reads exactly as before. The caller verifies the board's
 signature.
@@ -240,7 +248,7 @@ registry now says. The first row that applies decides the standing:
 | Standing | When | Show |
 |---|---|---|
 | `rejected` | the decision known to the caller rejects the request | the result, rejected |
-| `not_taken` | `pending_move` names the request and this board does not take it: the signer is not the agent of a column that leads to the target, or the board's author is not an admin | "this board does not take this request; it may have changed since" |
+| `not_taken` | `pending_move` names the request and this board does not take it: the signer is not the agent of a column that leads to the target, the board's author is not an admin, or the agent is one | "this board does not take this request; it may have changed since" |
 | `other_text` | the request was made from different text | "made from different text" |
 | `moved_on` | matches and is in the request's target column | the card has moved on |
 | `named` | matches, in the agent column, and `pending_move` names this request and its target | the result under decision |

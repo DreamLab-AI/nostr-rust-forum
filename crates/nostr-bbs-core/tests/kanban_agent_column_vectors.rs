@@ -78,11 +78,11 @@ fn a_board_without_the_tag_is_unchanged() {
     assert_eq!(board.approval_columns, ["review"]);
     assert_eq!(Some(&board), KanbanBoard::from_event(&tagged).as_ref());
     assert_eq!(
-        validate_agent_columns(&plain, |_| false, |_| false),
+        validate_agent_columns(&plain, |_| false, |_| None),
         Ok(Vec::new())
     );
     for id in ids {
-        assert_eq!(agent_column(&plain, id, true, |_| true, |_| true), Ok(None));
+        assert_eq!(agent_column(&plain, id, true, |_| true, |_| None), Ok(None));
     }
 }
 
@@ -170,10 +170,15 @@ fn result_request_vectors() {
     }
 }
 
-/// The keys the vector says are forum admins.
-fn admins(v: &Value) -> impl Fn(&str) -> bool + '_ {
+/// The keys the vector says are forum admins, and those it says the lookup
+/// fails for.
+fn admins(v: &Value) -> impl Fn(&str) -> Option<bool> + '_ {
     let listed = v["admins"].as_array().expect("admins");
-    move |pk| listed.iter().any(|a| a == pk)
+    let unknown = v["admin_unknown"].as_array();
+    move |pk| {
+        let failed = unknown.is_some_and(|keys| keys.iter().any(|k| k == pk));
+        (!failed).then(|| listed.iter().any(|a| a == pk))
+    }
 }
 
 fn events(v: &Value) -> Vec<NostrEvent> {

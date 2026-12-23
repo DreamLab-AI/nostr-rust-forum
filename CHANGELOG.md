@@ -95,6 +95,8 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 - `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
 - A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
   (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
+- An agent column is refused when the agent's key is a forum admin's or the caller cannot tell
+  (`agent_col_agent_is_admin`).
 
 ## [1.0.0-beta.26] — 2026-12-22
 

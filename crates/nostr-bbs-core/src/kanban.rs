@@ -1947,10 +1947,12 @@ pub enum AgentColumnRefusal {
     AgentPubkey,
     /// The prompt is not a [`PinnedRef`].
     Prompt,
-    /// The board's author is not a forum admin.
+    /// The board's author is not a forum admin, or the caller could not tell.
     AuthorNotAdmin,
     /// The agent is the board's author.
     AgentIsAuthor,
+    /// The agent's key is a forum admin's, or the caller could not tell.
+    AgentIsAdmin,
     /// Column ids repeat, an order is missing, or the column or its successor
     /// shares its order, so "directly after" has no single answer.
     AmbiguousColumns,
@@ -1973,6 +1975,7 @@ impl AgentColumnRefusal {
             Self::Prompt => "agent_col_prompt",
             Self::AuthorNotAdmin => "agent_col_author_not_admin",
             Self::AgentIsAuthor => "agent_col_agent_is_author",
+            Self::AgentIsAdmin => "agent_col_agent_is_admin",
             Self::AmbiguousColumns => "agent_col_ambiguous_columns",
             Self::NoApprovalColumn => "agent_col_no_approval_column",
             Self::AgentNotRegistered => "agent_col_agent_not_registered",
@@ -2032,7 +2035,7 @@ fn declared_agent_column(
     event: &NostrEvent,
     board: &KanbanBoard,
     column: &str,
-    is_admin: &impl Fn(&str) -> bool,
+    is_admin: &impl Fn(&str) -> Option<bool>,
 ) -> Result<Option<AgentColumn>, AgentColumnRefusal> {
     use AgentColumnRefusal as R;
     let mut named =
@@ -2053,11 +2056,15 @@ fn declared_agent_column(
         return Err(R::AgentPubkey);
     }
     let prompt = PinnedRef::parse(prompt).map_err(|_| R::Prompt)?;
-    if !is_admin(&board.pubkey) {
+    if is_admin(&board.pubkey) != Some(true) {
         return Err(R::AuthorNotAdmin);
     }
     if *agent == board.pubkey {
         return Err(R::AgentIsAuthor);
+    }
+    // Only a key the caller knows is no admin's may be an agent.
+    if is_admin(agent) != Some(false) {
+        return Err(R::AgentIsAdmin);
     }
     let approval_column = successor_column(event, column)?
         .filter(|next| board.column_needs_approval(next))
@@ -2074,9 +2081,11 @@ fn declared_agent_column(
 ///
 /// `enabled` is the deployment's agent-column switch, off unless it says
 /// otherwise; when off the answer is `Ok(None)`. `is_active_agent` is the
-/// caller's registry lookup and `is_admin` says whether a key is a forum admin
-/// now, asked of the relay; each answers `false` when it cannot tell. Only an
-/// admin's board has agent columns, whoever it lists as maintainers. `Ok(None)`
+/// caller's registry lookup, answering `false` when it cannot tell. `is_admin`
+/// says whether a key is a forum admin now, asked of the relay, and `None` when
+/// the lookup failed or is missing; the caller must not answer `Some(false)`
+/// for that. Only an admin's board has agent columns, whoever it lists as
+/// maintainers, and an admin's key is no agent. `Ok(None)`
 /// means no tag names the column. Any `Err` means the column dispatches
 /// nothing. The caller verifies the board event's signature.
 pub fn agent_column(
@@ -2084,7 +2093,7 @@ pub fn agent_column(
     column: &str,
     enabled: bool,
     is_active_agent: impl Fn(&str) -> bool,
-    is_admin: impl Fn(&str) -> bool,
+    is_admin: impl Fn(&str) -> Option<bool>,
 ) -> Result<Option<AgentColumn>, AgentColumnRefusal> {
     if !enabled {
         return Ok(None);
@@ -2103,7 +2112,7 @@ pub fn agent_column(
 pub fn validate_agent_columns(
     board_event: &NostrEvent,
     is_active_agent: impl Fn(&str) -> bool,
-    is_admin: impl Fn(&str) -> bool,
+    is_admin: impl Fn(&str) -> Option<bool>,
 ) -> Result<Vec<AgentColumn>, (Option<String>, AgentColumnRefusal)> {
     if KanbanBoard::from_event(board_event).is_none() {
         return Err((None, AgentColumnRefusal::NotABoard));
@@ -2392,7 +2401,10 @@ pub fn parse_agent_intent(event: &NostrEvent) -> Result<AgentIntent, IntentRefus
         Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => Some(v.parse().map_err(|_| R::Tags)?),
         Some(_) => return Err(R::Tags),
     };
-    let d_tag = single(event, "d").map_err(|()| R::D)?;
+    // At most one `d`, with a value and nothing after it; the value is the one
+    // the event is stored under.
+    optional("d").map_err(|_| R::D)?;
+    let d_tag = crate::governance::extract_d_tag(&event.tags);
     if let Some(d) = d_tag {
         let text = prompt.as_ref().map(PinnedRef::to_string);
         let derived =
@@ -2505,9 +2517,6 @@ impl CardResultRefusal {
 fn result_lines(result: &PinnedRef, run: &RunRef) -> String {
     format!("\nResult: {result}\nRun: {run}")
 }
-
-// The three rules for text quoted in a request. A private copy, to be replaced
-// by the shared functions of the same names.
 
 /// Read the result a kanban approval request carries. `Ok(None)` is a request
 /// with no result. Any `Err` means no result is to be shown from it. The
@@ -2832,7 +2841,7 @@ fn answer<'a>(
     board_event: &NostrEvent,
     board: &KanbanBoard,
     request: &'a NostrEvent,
-    is_admin: &impl Fn(&str) -> bool,
+    is_admin: &impl Fn(&str) -> Option<bool>,
 ) -> Option<Answer<'a>> {
     let result = read_card_result(request).ok()??;
     let card_d = tag_value(request, "card_d")?;
@@ -2963,7 +2972,7 @@ pub fn requests_answering_card(
     requests: &[NostrEvent],
     may_write: impl Fn(&str) -> bool,
     decision: impl Fn(&str) -> PendingMoveState,
-    is_admin: impl Fn(&str) -> bool,
+    is_admin: impl Fn(&str) -> Option<bool>,
 ) -> Vec<AnsweringRequest> {
     let Some(board) = KanbanBoard::from_event(board_event) else {
         return Vec::new();
@@ -3012,7 +3021,7 @@ fn checked_current(
     wanted: ResultStanding,
     may_write: &impl Fn(&str) -> bool,
     decision: PendingMoveState,
-    is_admin: &impl Fn(&str) -> bool,
+    is_admin: &impl Fn(&str) -> Option<bool>,
 ) -> Result<(KanbanCard, String), ResultWriteRefusal> {
     use ResultWriteRefusal as R;
     let board = KanbanBoard::from_event(board_event).ok_or(R::Request)?;
@@ -3065,8 +3074,9 @@ fn input_of(card: &KanbanCard) -> CardInput {
 /// board holds ([`KanbanBoard::holds`]), by an accepted author, not deleted, in
 /// that agent column, with the text the request names and no `pending_move`
 /// ([`ResultStanding::Open`]). `may_write` says whether a key may write to the
-/// board's zone and `is_admin` whether a key is a forum admin now, each
-/// answering `false` when the client cannot tell. A request whose
+/// board's zone, answering `false` when the client cannot tell, and `is_admin`
+/// whether a key is a forum admin now, `None` when it cannot
+/// ([`agent_column`]). A request whose
 /// `decision` is [`Rejected`](PendingMoveState::Rejected) is refused. The
 /// caller verifies the board's and request's signatures.
 ///
@@ -3078,7 +3088,7 @@ pub fn check_before_pending_move(
     request: &NostrEvent,
     may_write: impl Fn(&str) -> bool,
     decision: PendingMoveState,
-    is_admin: impl Fn(&str) -> bool,
+    is_admin: impl Fn(&str) -> Option<bool>,
 ) -> Result<CardInput, ResultWriteRefusal> {
     let (current, target) = checked_current(
         board_event,
@@ -3105,7 +3115,7 @@ pub fn check_before_move(
     request: &NostrEvent,
     may_write: impl Fn(&str) -> bool,
     decision: PendingMoveState,
-    is_admin: impl Fn(&str) -> bool,
+    is_admin: impl Fn(&str) -> Option<bool>,
 ) -> Result<CardInput, ResultWriteRefusal> {
     let (current, target) = checked_current(
         board_event,
@@ -5183,24 +5193,21 @@ mod tests {
         standings_with(board, store, requests, |_| PendingMoveState::Awaiting)
     }
 
+    /// Every key is an admin's but the agent's.
+    fn admin(pubkey: &str) -> Option<bool> {
+        Some(pubkey != AGENT)
+    }
+
     fn standings_with(
         board: &NostrEvent,
         store: &[KanbanCard],
         requests: &[NostrEvent],
         decision: impl Fn(&str) -> PendingMoveState,
     ) -> Vec<(String, ResultStanding)> {
-        requests_answering_card(
-            board,
-            store,
-            "card-1",
-            requests,
-            |_| true,
-            decision,
-            |_| true,
-        )
-        .into_iter()
-        .map(|a| (a.request_id, a.standing))
-        .collect()
+        requests_answering_card(board, store, "card-1", requests, |_| true, decision, admin)
+            .into_iter()
+            .map(|a| (a.request_id, a.standing))
+            .collect()
     }
 
     fn admits(
@@ -5242,10 +5249,10 @@ mod tests {
             let at = card.created_at;
             let all = |_: &str| true;
             let pending = |store: &[KanbanCard], request: &NostrEvent, decision| {
-                check_before_pending_move(&board_event, store, request, all, decision, all)
+                check_before_pending_move(&board_event, store, request, all, decision, admin)
             };
             let go = |store: &[KanbanCard], request: &NostrEvent, decision| {
-                check_before_move(&board_event, store, request, all, decision, all)
+                check_before_move(&board_event, store, request, all, decision, admin)
             };
 
             // The first request: pending_move, then a reload.
@@ -5378,28 +5385,66 @@ mod tests {
     }
 
     /// A board gets its agent column from its author being an admin, and from
-    /// nothing the author writes.
+    /// nothing the author writes; its agent is a key known to be no admin's.
     #[test]
     fn only_an_admins_board_has_an_agent_column() {
+        use AgentColumnRefusal::{AgentIsAdmin, AuthorNotAdmin};
         let (mut event, _) = agent_board();
         event.tags.push(vec!["p".into(), event.pubkey.clone()]);
         let author = event.pubkey.clone();
-        let is_author = |pk: &str| pk == author;
-        let listed = |e: &NostrEvent| agent_column(e, "doing", true, |_| true, |_| false);
-        assert_eq!(listed(&event), Err(AgentColumnRefusal::AuthorNotAdmin));
-        assert_eq!(
-            validate_agent_columns(&event, |_| true, |_| false),
-            Err((Some("doing".into()), AgentColumnRefusal::AuthorNotAdmin))
-        );
+        let asked = |e: &NostrEvent, of_author: Option<bool>, of_agent: Option<bool>| {
+            let is_admin = |pk: &str| if pk == author { of_author } else { of_agent };
+            (
+                agent_column(e, "doing", true, |_| true, is_admin).map(|c| c.is_some()),
+                validate_agent_columns(e, |_| true, is_admin).map(|c| c.len()),
+            )
+        };
+        let refused = |why| (Err(why), Err((Some("doing".to_string()), why)));
+        for of_author in [Some(false), None] {
+            assert_eq!(
+                asked(&event, of_author, Some(false)),
+                refused(AuthorNotAdmin)
+            );
+        }
+        for of_agent in [Some(true), None] {
+            assert_eq!(asked(&event, Some(true), of_agent), refused(AgentIsAdmin));
+        }
         // No maintainer tag is needed.
         event.tags.retain(|t| t[0] != "p");
-        assert!(agent_column(&event, "doing", true, |_| true, is_author)
-            .unwrap()
-            .is_some());
+        assert_eq!(asked(&event, Some(true), Some(false)), (Ok(true), Ok(1)));
     }
 
-    /// An approver's client may sign for a result request this crate builds,
-    /// while the card has the text the agent worked from, and not after.
+    /// An intent has no `d`, or one with a value and nothing after it.
+    #[test]
+    fn an_intent_with_more_or_less_than_one_whole_d_is_refused() {
+        block_on(async {
+            let (_, _, card) = triage_card(Some("family"));
+            let good = create_agent_intent_signer(&test_signer(), &card, &"12".repeat(32), "do")
+                .await
+                .unwrap();
+            let d = good.tags.iter().find(|t| t[0] == "d").unwrap().clone();
+            let with = |ds: &[Vec<String>]| {
+                retagged(&good, |t| {
+                    t.retain(|t| t[0] != "d");
+                    t.splice(0..0, ds.iter().cloned());
+                })
+            };
+            let read = |ds: &[Vec<String>]| parse_agent_intent(&with(ds)).map(|i| i.d_tag);
+            assert_eq!(read(&[]), Ok(None));
+            assert_eq!(read(&[d.clone()]), Ok(Some(d[1].clone())));
+            let longer = tag(&["d", &d[1], "more"]);
+            for ds in [
+                vec![tag(&["d"])],
+                vec![d.clone(), d.clone()],
+                vec![tag(&["d"]), d.clone()],
+                vec![d.clone(), tag(&["d"])],
+                vec![longer],
+            ] {
+                assert_eq!(read(&ds), Err(IntentRefusal::D), "{ds:?}");
+            }
+        });
+    }
+
     #[test]
     fn a_result_request_passes_the_approvers_check_until_the_text_changes() {
         block_on(async {
