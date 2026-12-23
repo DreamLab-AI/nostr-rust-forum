@@ -1800,4 +1800,60 @@ mod tests {
             ["unapproved", "approved-elsewhere", "not-listed"]
         );
     }
+
+    /// Why that query cannot show a card that was approved for the column, left
+    /// it and came back without an approval: one member's versions replace each
+    /// other, so the database is as if the approved card had been edited.
+    #[test]
+    fn a_return_without_an_approval_leaves_the_rows_of_an_edit() {
+        const QUERY: &str =
+            include_str!("../../../../scripts/sql/kanban-moves-without-approval.sql");
+        use crate::relay_do::storage::{addressable_insert_sql, addressable_prune_sql};
+        let after = |columns: &[&str]| {
+            let conn = db();
+            conn.execute_batch(include_str!("../../migrations/0008_whitelist.sql"))
+                .unwrap();
+            insert(&conn, &board_event("board", BOARD_PK, "board1", &["done"]));
+            let save = |id: &str, at: i64, column: &str| {
+                let tags = serde_json::json!([["d", "card1"], ["a", BOARD_COORD], ["s", column]]);
+                let row = params![
+                    id,
+                    "member",
+                    at,
+                    30302,
+                    tags.to_string(),
+                    "",
+                    "",
+                    "card1",
+                    at
+                ];
+                let saved = conn.execute(addressable_insert_sql(30302), row).unwrap();
+                assert_eq!(saved, 1);
+                let beaten = params![id, "member", at, 30302, "card1"];
+                conn.execute(addressable_prune_sql(30302), beaten).unwrap();
+            };
+            save("approved", 1, "done");
+            claim(&conn, "request", "approved", "warn");
+            for (at, column) in (2..).zip(columns) {
+                save(&format!("v{at}"), at, column);
+            }
+            save("last", 10, "done");
+            assert!(ids(&conn, QUERY).is_empty(), "the query shows neither");
+            let all = |table: &str, columns: &str| {
+                let sql = format!("SELECT json_array({columns}) FROM {table} ORDER BY 1");
+                rows(&conn, &sql, &[])
+            };
+            [
+                all("events", "id, pubkey, created_at, tags, received_at"),
+                all("event_tags", "event_id, name, value, created_at"),
+                all(
+                    "kanban_move_approvals",
+                    "request_event_id, card_d, target_col, card_event_id, consumed_at",
+                ),
+            ]
+        };
+        let (edited, returned) = (after(&["done"]), after(&["todo"]));
+        assert_eq!(edited[0].len(), 2, "the board and one version: {edited:?}");
+        assert_eq!(edited, returned);
+    }
 }
