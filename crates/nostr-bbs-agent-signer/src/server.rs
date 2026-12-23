@@ -1,7 +1,7 @@
 //! The relay loop around an [`Engine`].
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nostr_bbs_core::{NostrEvent, UnsignedEvent};
@@ -11,7 +11,8 @@ use crate::engine::Engine;
 use crate::keys::TransportKey;
 use crate::policy::KIND_RELAY_AUTH;
 use crate::relay::{Relays, SignIn};
-use crate::{show, Error};
+use crate::show::{self, Notes};
+use crate::Error;
 
 /// How often the owner's answers are looked for.
 const POLL_EVERY: Duration = Duration::from_secs(1);
@@ -65,11 +66,13 @@ pub(crate) async fn join(key: &Arc<TransportKey>, relays: &[String]) -> Arc<Rela
     Arc::new(joined)
 }
 
-fn send_soon(relays: &Arc<Relays>, event: NostrEvent) {
-    let relays = Arc::clone(relays);
+fn send_soon(relays: &Arc<Relays>, notes: &Arc<Mutex<Notes>>, event: NostrEvent) {
+    let (relays, notes) = (Arc::clone(relays), Arc::clone(notes));
     tokio::spawn(async move {
         if let Err(e) = relays.send(&event).await {
-            show::note(&format!("response not delivered: {e}"));
+            let notes = notes.lock();
+            let mut notes = notes.unwrap_or_else(PoisonError::into_inner);
+            notes.note(&format!("response not delivered: {e}"));
         }
     });
 }
@@ -83,6 +86,9 @@ pub async fn serve(mut engine: Engine, stop: impl Future<Output = ()>) -> Result
     let urls = engine.policy().transport_relays.clone();
     let relays = join(&engine.transport_key(), &urls).await;
     let mut incoming = relays.messages();
+    // Two allowances, so that a flood cannot hide that an answer was lost.
+    let undelivered = Arc::new(Mutex::new(Notes::new()));
+    let mut missed = Notes::new();
     let mut tick = tokio::time::interval(POLL_EVERY);
     tokio::pin!(stop);
     loop {
@@ -90,16 +96,16 @@ pub async fn serve(mut engine: Engine, stop: impl Future<Output = ()>) -> Result
             () = &mut stop => break,
             _ = tick.tick() => {
                 for event in engine.poll(now_secs()) {
-                    send_soon(&relays, event);
+                    send_soon(&relays, &undelivered, event);
                 }
             }
             message = incoming.recv() => match message {
                 Ok(event) => {
                     if let Some(reply) = engine.receive(&event, now_secs()) {
-                        send_soon(&relays, reply);
+                        send_soon(&relays, &undelivered, reply);
                     }
                 }
-                Err(RecvError::Lagged(n)) => show::note(&format!("{n} messages were missed")),
+                Err(RecvError::Lagged(n)) => missed.note(&format!("{n} messages were missed")),
                 Err(RecvError::Closed) => break,
             }
         }

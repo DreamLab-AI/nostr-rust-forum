@@ -1,9 +1,11 @@
 //! The program on a terminal of its own.
 
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
+
+use rustix::termios::{tcgetattr, tcsetattr, OptionalActions, Termios};
 
 /// How the question that approves ends.
 pub const PROMPT: &str = "characters of the event id: ";
@@ -27,6 +29,30 @@ impl Terminal {
 
     /// Run the program on a terminal of this size.
     pub fn sized(args: &[&str], columns: u16, rows: u16) -> Self {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"));
+        program.args(args);
+        Self::with(program, columns, rows, |_| {})
+    }
+
+    /// Run `program` on a terminal of this size, in the mode `set` leaves.
+    pub fn with(program: Command, columns: u16, rows: u16, set: impl Fn(&mut Termios)) -> Self {
+        Self::start(program, columns, rows, set, None)
+    }
+
+    /// As [`Terminal::with`], but with standard output in a pipe.
+    pub fn piped(program: Command, set: impl Fn(&mut Termios)) -> (Self, ChildStdout) {
+        let mut terminal = Self::start(program, 80, 24, set, Some(Stdio::piped()));
+        let output = terminal.child.stdout.take().expect("a pipe");
+        (terminal, output)
+    }
+
+    fn start(
+        mut program: Command,
+        columns: u16,
+        rows: u16,
+        set: impl Fn(&mut Termios),
+        stdout: Option<Stdio>,
+    ) -> Self {
         use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
         let pty = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("pty");
         grantpt(&pty).and_then(|()| unlockpt(&pty)).expect("pty");
@@ -34,6 +60,9 @@ impl Terminal {
         let name = name.to_str().expect("utf-8").to_owned();
         let screen: std::fs::File = pty.into();
         resize(&screen, columns, rows);
+        let mut mode = tcgetattr(&screen).expect("mode");
+        set(&mut mode);
+        tcsetattr(&screen, OptionalActions::Now, &mode).expect("mode");
         let open = || {
             let options = std::fs::OpenOptions::new()
                 .read(true)
@@ -41,10 +70,9 @@ impl Terminal {
                 .open(&name);
             Stdio::from(options.expect("terminal"))
         };
-        let child = Command::new(env!("CARGO_BIN_EXE_nostr-bbs-agent-signer"))
-            .args(args)
+        let child = program
             .stdin(open())
-            .stdout(open())
+            .stdout(stdout.unwrap_or_else(open))
             .stderr(open())
             .spawn()
             .expect("spawn");
@@ -71,6 +99,22 @@ impl Terminal {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// The mode the terminal is in.
+    pub fn mode(&self) -> Termios {
+        tcgetattr(&self.screen).expect("mode")
+    }
+
+    /// Send the program a signal and wait for its end.
+    pub fn signal(&mut self, signal: rustix::process::Signal) -> std::process::ExitStatus {
+        let pid = rustix::process::Pid::from_child(&self.child);
+        rustix::process::kill_process(pid, signal).expect("signal");
+        self.child.wait().expect("wait")
+    }
+
+    pub fn wait(&mut self) -> std::process::ExitStatus {
+        self.child.wait().expect("wait")
     }
 
     pub fn resize(&self, columns: u16, rows: u16) {
@@ -118,6 +162,15 @@ impl Terminal {
         }
     }
 
+    /// How often `text` is on the screen by now.
+    pub fn count(&mut self, text: &str) -> usize {
+        while let Ok(bytes) = self.output.try_recv() {
+            self.raw.extend(bytes);
+        }
+        self.shown = String::from_utf8_lossy(&self.raw).into_owned();
+        self.shown.matches(text).count()
+    }
+
     pub fn type_line(&mut self, line: &str) {
         self.screen
             .write_all(format!("{line}\n").as_bytes())
@@ -135,11 +188,36 @@ fn resize(screen: &std::fs::File, columns: u16, rows: u16) {
     rustix::termios::tcsetwinsize(screen, size).expect("size");
 }
 
+impl Terminal {
+    /// Whether the program ends within ten seconds, given an end of input, which
+    /// answers any question it asks.
+    fn ended(&mut self) -> bool {
+        const END_OF_INPUT: u8 = 4;
+        for _ in 0..1000 {
+            match self.child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => return true,
+                Err(_) => return false,
+            }
+            // Every time: what is typed before a question is asked is dropped.
+            let _ = self.screen.write_all(&[END_OF_INPUT]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+
+/// A program killed on its way out leaves half a coverage profile, which the
+/// coverage job cannot read. So a program that ends by itself is waited for. A
+/// running signer does not end by itself, and is killed at once: asked to stop,
+/// it may take ten seconds.
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // After a failed assertion it would wait for a line nobody types.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let serving = self.shown.contains("Signing for ");
+        if serving || !self.ended() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 

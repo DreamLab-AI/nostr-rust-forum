@@ -93,7 +93,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   - The signer refuses to run as root, or on files or directories that other users can change.
   - Clients are listed by key, connect once with a single-use secret, and can be revoked while the signer runs.
   - Every request is logged, and a signature leaves only after its log line is on disk.
-  - Operator steps are in `docs/runbooks/agent-signer.md`.
+  - The signer never posts: it gives the signed event to the client, which does. `deny` also withdraws an event signed
+    before a kill that no client has yet, and refuses once a client may have it.
+  - A relay that floods the signer can neither fill its log or memory nor keep it from another relay. One tag holds 16 values at
+    most by default (`max_tag_values`).
+  - `approve_with_passphrase`, off by default, asks for the passphrase at each approval.
+  - Beside the question, `approve` repeats which card a kanban request (31402) moves where, and warns of a repeated or
+    empty tag. `refuse_unclear_requests`, off by default, refuses such a request.
+  - A hardened systemd unit, `crates/nostr-bbs-agent-signer/agent-signer.service`, is installed and run in CI.
+  - Operator steps are in `docs/runbooks/agent-signer.md`, with a checklist to go through before installing a real key and
+    an example policy for an agent that asks for decisions on kanban cards.
 - **A zone key stored before keys recorded their account is no longer shown to every account on the browser**,
   `nostr-bbs-client-core` (both clients). No relay or schema change; no stored key is deleted.
   - Such a key now belongs to an account only once a grant addressed to that account carries the same key, or if the stored

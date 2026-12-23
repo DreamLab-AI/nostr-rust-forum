@@ -16,6 +16,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use nostr_bbs_core::NostrEvent;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -24,6 +25,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::policy::KIND_REMOTE_SIGNING;
+use crate::protocol::MAX_MESSAGE_BYTES;
 use crate::server::now_secs;
 use crate::{show, Error};
 
@@ -38,8 +40,13 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const SEND_WAIT: Duration = Duration::from_secs(45);
 /// Largest frame read from a relay.
 const MAX_FRAME_BYTES: usize = 512 * 1024;
-/// Messages held for a slow reader. Older ones are dropped, and asked again.
-const INBOX: usize = 1_024;
+/// Messages held from one relay for a slow reader. Older ones are dropped. With
+/// [`MAX_HELD_BYTES`] this bounds what one relay can make the program hold to
+/// 34 MiB; the unit's `MemoryMax` counts on it.
+const INBOX: usize = 256;
+/// Memory one held message may take: the longest content that is read, and room
+/// for its ids and tags. A client's message has one tag, its address.
+const MAX_HELD_BYTES: usize = MAX_MESSAGE_BYTES + 8 * 1024;
 const OUTBOX: usize = 256;
 const SUBSCRIPTION: &str = "signing";
 /// Stored signing messages asked for on connecting.
@@ -61,7 +68,8 @@ struct Outgoing {
 /// The relays in use. Dropping it closes the connections.
 pub(crate) struct Relays {
     outboxes: Vec<mpsc::Sender<Outgoing>>,
-    inbox: broadcast::Sender<NostrEvent>,
+    /// One for each relay, so that a flood on one drops only its own messages.
+    inboxes: Vec<broadcast::Sender<NostrEvent>>,
     subscribed: Vec<watch::Receiver<bool>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -91,25 +99,27 @@ impl Relays {
         // Named here because a build may hold more than one TLS provider. It
         // fails only if one is installed already, which serves as well.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let (inbox, _) = broadcast::channel(INBOX);
         let mut relays = Self {
             outboxes: Vec::new(),
-            inbox,
+            inboxes: Vec::new(),
             subscribed: Vec::new(),
             tasks: Vec::new(),
         };
         for url in urls {
             let (outbox, queue) = mpsc::channel(OUTBOX);
             let (ready, subscribed) = watch::channel(false);
+            let (inbox, _) = broadcast::channel(INBOX);
             let link = Link {
                 url: url.clone(),
                 addressed_to: addressed_to.map(str::to_owned),
                 sign_in: Arc::clone(&sign_in),
-                inbox: relays.inbox.clone(),
+                inbox: inbox.clone(),
                 ready,
                 queue,
                 unsent: VecDeque::new(),
+                notes: show::Notes::new(),
             };
+            relays.inboxes.push(inbox);
             relays.outboxes.push(outbox);
             relays.subscribed.push(subscribed);
             relays.tasks.push(tokio::spawn(link.run()));
@@ -134,8 +144,15 @@ impl Relays {
     }
 
     /// Messages from now on.
-    pub(crate) fn messages(&self) -> broadcast::Receiver<NostrEvent> {
-        self.inbox.subscribe()
+    pub(crate) fn messages(&self) -> Messages {
+        Messages {
+            inboxes: self
+                .inboxes
+                .iter()
+                .map(broadcast::Sender::subscribe)
+                .collect(),
+            next: 0,
+        }
     }
 
     /// Publish an event. Succeeds when one relay takes it.
@@ -180,6 +197,59 @@ impl Relays {
     }
 }
 
+/// The messages of every relay, one from each in turn.
+pub(crate) struct Messages {
+    inboxes: Vec<broadcast::Receiver<NostrEvent>>,
+    next: usize,
+}
+
+impl Messages {
+    /// The next message, or how many of one relay's were dropped because it
+    /// sent more than could be read. Nothing is lost if this is cancelled.
+    pub(crate) async fn recv(&mut self) -> Result<NostrEvent, RecvError> {
+        // With a flood there is always a message. Let other tasks run.
+        tokio::task::yield_now().await;
+        loop {
+            let count = self.inboxes.len();
+            let mut closed = 0;
+            for at in (0..count).map(|i| (self.next + i) % count) {
+                let got = match self.inboxes[at].try_recv() {
+                    Ok(event) => Ok(event),
+                    Err(TryRecvError::Lagged(n)) => Err(RecvError::Lagged(n)),
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Closed) => {
+                        closed += 1;
+                        continue;
+                    }
+                };
+                self.next = at + 1;
+                return got;
+            }
+            if closed == count {
+                return Err(RecvError::Closed);
+            }
+            let any = self.inboxes.iter_mut().map(|inbox| Box::pin(inbox.recv()));
+            match futures_util::future::select_all(any).await {
+                (Err(RecvError::Closed), _, _) => {}
+                (got, _, _) => return got,
+            }
+        }
+    }
+}
+
+/// Whether an event takes at most [`MAX_HELD_BYTES`]. Short JSON can take much
+/// more memory than its own length: `[]` is a list of 24 bytes.
+fn fits(event: &NostrEvent) -> bool {
+    let list = std::mem::size_of::<Vec<String>>();
+    let text = std::mem::size_of::<String>();
+    let tag = |t: &Vec<String>| t.capacity() * text + t.iter().map(String::len).sum::<usize>();
+    let texts = [&event.id, &event.pubkey, &event.sig, &event.content];
+    let held = event.tags.capacity() * list
+        + event.tags.iter().map(tag).sum::<usize>()
+        + texts.iter().map(|t| t.len()).sum::<usize>();
+    held <= MAX_HELD_BYTES
+}
+
 /// One relay.
 struct Link {
     url: String,
@@ -190,6 +260,8 @@ struct Link {
     queue: mpsc::Receiver<Outgoing>,
     /// Given to us and not yet answered by the relay.
     unsent: VecDeque<Outgoing>,
+    /// For all this relay can make us print.
+    notes: show::Notes,
 }
 
 /// Where one connection stands with NIP-42.
@@ -211,7 +283,8 @@ impl Link {
             let started = Instant::now();
             let why = self.session().await;
             self.ready.send_replace(false);
-            show::note(&format!("{}: {why}; trying again", self.url));
+            self.notes
+                .note(&format!("{}: {why}; trying again", self.url));
             if started.elapsed() > MAX_BACKOFF {
                 backoff = FIRST_BACKOFF;
             }
@@ -233,8 +306,9 @@ impl Link {
     fn settle(&mut self, id: &str, outcome: Result<(), String>) {
         if let Some(at) = self.unsent.iter().position(|o| o.event.id == id) {
             if let Some(out) = self.unsent.remove(at) {
-                // The sender may have stopped waiting.
-                let _ = out.done.send(outcome);
+                // The sender may have stopped waiting. It prints the reason, and
+                // `post` does so without the limits of `Notes`.
+                let _ = out.done.send(outcome.map_err(|why| show::clip(&why)));
             }
         }
     }
@@ -320,14 +394,17 @@ impl Link {
                         Some(Ok(Message::Text(text))) => text,
                         Some(Ok(_)) => continue,
                     };
-                    let Ok(Value::Array(message)) = serde_json::from_str(&text) else { continue };
+                    let Ok(Value::Array(mut message)) = serde_json::from_str(&text) else { continue };
                     let word = |i: usize| message.get(i).and_then(Value::as_str).unwrap_or_default();
                     match word(0) {
                         "EVENT" if word(1) == SUBSCRIPTION => {
-                            let event = message.get(2).cloned().map(serde_json::from_value);
-                            if let Some(Ok(event)) = event {
+                            let event = message.get_mut(2).map(|e| serde_json::from_value(e.take()));
+                            match event {
                                 // Nobody listening is not an error.
-                                let _ = self.inbox.send(event);
+                                Some(Ok(event)) if fits(&event) => {
+                                    let _ = self.inbox.send(event);
+                                }
+                                _ => {}
                             }
                         }
                         "EOSE" => { self.ready.send_replace(true); }
@@ -376,7 +453,7 @@ impl Link {
                                 return format!("subscription closed: {}", word(2));
                             }
                         }
-                        "NOTICE" => show::note(&format!("{} says: {}", self.url, word(1))),
+                        "NOTICE" => self.notes.note(&format!("{} says: {}", self.url, word(1))),
                         _ => {}
                     }
                 }
@@ -387,4 +464,98 @@ impl Link {
 
 fn publish(event: &NostrEvent) -> Message {
     Message::Text(json!(["EVENT", event]).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(content: &str) -> NostrEvent {
+        serde_json::from_value(json!({
+            "id": "", "pubkey": "", "sig": "", "kind": 1, "created_at": 1,
+            "tags": [], "content": content
+        }))
+        .expect("event")
+    }
+
+    /// A sender is told why a relay refused, and prints it.
+    #[test]
+    fn a_relays_reason_is_cut_before_it_is_passed_on() {
+        let (inbox, _) = broadcast::channel(1);
+        let (ready, _) = watch::channel(false);
+        let (_, queue) = mpsc::channel(1);
+        let (done, mut answer) = oneshot::channel();
+        struct Nobody;
+        impl SignIn for Nobody {
+            fn sign_in(&self, _: String, _: String) -> Signing<'_> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let mut link = Link {
+            url: String::new(),
+            addressed_to: None,
+            sign_in: Arc::new(Nobody),
+            inbox,
+            ready,
+            queue,
+            unsent: VecDeque::from([Outgoing {
+                event: event(""),
+                done,
+            }]),
+            notes: show::Notes::new(),
+        };
+        link.settle("", Err("x".repeat(400_000)));
+        let why = answer.try_recv().expect("an answer").expect_err("refused");
+        assert!(why.len() < 1_000, "{} bytes", why.len());
+    }
+
+    /// What one relay can make this program hold.
+    #[tokio::test]
+    async fn a_full_inbox_is_bounded_in_bytes() {
+        let own = "x".repeat(128 * 1024);
+        assert!(fits(&event(&own)), "the longest message that is read");
+        assert!(!fits(&event(&"x".repeat(140 * 1024))));
+        // Short in JSON and long in memory.
+        let mut tags = event("");
+        tags.tags = vec![Vec::new(); 100_000];
+        assert!(!fits(&tags));
+        tags.tags = vec![vec![String::new(); 100_000]];
+        assert!(!fits(&tags));
+        tags.tags = vec![vec!["p".into(), "x".repeat(200_000)]];
+        assert!(!fits(&tags));
+        for field in ["id", "pubkey", "sig"] {
+            let mut long = json!(event(""));
+            long[field] = "x".repeat(200_000).into();
+            assert!(
+                !fits(&serde_json::from_value(long).expect("event")),
+                "{field}"
+            );
+        }
+        const { assert!(INBOX * MAX_HELD_BYTES <= 36 * 1024 * 1024) };
+    }
+
+    /// On one thread: a reader that never waits would keep every other task
+    /// from running for as long as a flood lasts.
+    #[tokio::test]
+    async fn a_reader_with_a_full_inbox_takes_turns() {
+        let (flood, (first, second)) = (
+            event("flood"),
+            (broadcast::channel(8), broadcast::channel(8)),
+        );
+        let mut messages = Messages {
+            inboxes: vec![first.1, second.1],
+            next: 0,
+        };
+        for _ in 0..20 {
+            first.0.send(flood.clone()).expect("read");
+        }
+        second.0.send(event("honest")).expect("read");
+        let (ran, mut has_run) = oneshot::channel();
+        tokio::spawn(async move { ran.send(()) });
+        // The flooded inbox says once that it dropped some of its own.
+        assert!(matches!(messages.recv().await, Err(RecvError::Lagged(12))));
+        assert_eq!(messages.recv().await.expect("second").content, "honest");
+        assert_eq!(messages.recv().await.expect("first").content, "flood");
+        assert!(has_run.try_recv().is_ok(), "the other task had no turn");
+    }
 }

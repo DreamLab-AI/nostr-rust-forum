@@ -15,7 +15,7 @@ use crate::Error;
 /// How far a message's own `created_at` may lie from this machine's clock.
 pub const MESSAGE_WINDOW_SECS: u64 = 300;
 /// Longest encrypted message read.
-const MAX_MESSAGE_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 
 /// A client's request.

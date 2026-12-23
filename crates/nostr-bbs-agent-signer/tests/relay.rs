@@ -367,3 +367,15 @@ async fn a_frame_over_the_limit_ends_the_connection() {
     relay.subscribers(2).await;
     running.stop().await;
 }
+
+/// Not a test: a relay for `scripts/tests/agent-signer-unit.sh`, which tries the
+/// systemd unit and names the port. It runs until it is stopped.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a relay for scripts/tests/agent-signer-unit.sh"]
+async fn a_relay_for_the_service_script() {
+    let Ok(port) = std::env::var("AGENT_SIGNER_TEST_RELAY_PORT") else {
+        return;
+    };
+    let _relay = Relay::run(port.parse().expect("a port"), false).await;
+    std::future::pending::<()>().await;
+}
