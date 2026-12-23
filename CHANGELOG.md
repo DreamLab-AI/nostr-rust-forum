@@ -85,6 +85,23 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   messages stored under an upper-case author, and nothing can restore them without their authors: count them before
   deploying. Steps in `docs/runbooks/normalising-mixed-case-pubkeys.md`.
 
+### Added
+
+- **Kanban contract amendment 1.2 (`contracts/kanban/v1/`, proposed, ADR-2035)**, `nostr-bbs-core`: agent columns
+  (`agent_col`), pinned references, agent intents with a prompt (carrying instructions, not the card's text), and approval requests that carry an agent's result,
+  matched to a card by its `card_text` and listed with a standing that takes the decision into account. No relay or client writes them yet.
+
+### Changed
+
+- `create_agent_intent_signer` gives each intent its own `d`, the card version and a seven-day `expiration`, so each
+  dispatch is kept under its own address. `KanbanError` gains `NotALiveCard`, `EncryptedCard`,
+  `IntentReadableBeyondCard` and `ResultReferenceTooLong`.
+- `is_refused_request_char` also refuses U+13430-U+1343F, the Egyptian hieroglyph format controls.
+- A result request is not read with a `panel` tag or an `e` marked `appeal` or `supersedes`
+  (`card_result_other_case`), and a board does not take one naming another zone, as `card_to_approve` refuses both.
+- An agent column is refused when the agent's key is a forum admin's or the caller cannot tell
+  (`agent_col_agent_is_admin`).
+
 ## [1.0.0-beta.26] — 2026-12-22
 
 `nostr-bbs-core`, `-config`, `-mesh` and `-rate-limit` are published at this version. `-core` changes behaviour as listed

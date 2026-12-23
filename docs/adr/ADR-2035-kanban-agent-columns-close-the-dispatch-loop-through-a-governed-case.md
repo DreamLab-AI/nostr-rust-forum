@@ -31,17 +31,17 @@ acceptance_boundary:
 - ADR-2024, cited below, is proposed and not on main: it lives on branch `docs/adr-2024-panel-binding`, verified only at `a76c3233`. The rules this record takes from it hold only once it lands.
 
 ## Decision
-1. **Agent column.** A board may declare `["agent_col", <col-id>, <agent-pubkey>, <prompt-ref>]`. `<prompt-ref>` is an `https` URL plus `#sha256=<hex>` naming a prompt version held in a pod (solid-pod-rs ADR-2012). The tag is honoured only when the board's author is a board maintainer who is not `<agent-pubkey>`, and `<agent-pubkey>` is an active row in `agent_registry`. The ADR-2024 rule applies: an agent never configures its own dispatch.
+1. **Agent column.** A board may declare `["agent_col", <col-id>, <agent-pubkey>, <prompt-ref>]`. `<prompt-ref>` is an `https` URL plus `#sha256=<hex>` naming a prompt version held in a pod (solid-pod-rs ADR-2012). The tag is honoured only when the board's author is a forum admin who is not `<agent-pubkey>`, and `<agent-pubkey>` is an active row in `agent_registry`. The ADR-2024 rule applies: an agent never configures its own dispatch. (Amended 2026-12-22 by the owner; see the note of that date.)
 2. **Dispatch.** When a card enters an agent column, the client of the person who moved it signs the 38000 intent. The intent carries `p` = agent, `["actor", <agent-pubkey>]`, `a` = card coordinate and `["prompt", <prompt-ref>]`. The person who started a run is therefore its signer of record. Manual "Send to agent" stays, but picks from the registry instead of taking a pasted key.
-3. **Return path.** An agent column must be followed directly by an approval column (`approval_col`), and the board is refused at validation otherwise. The agent finishes by republishing the card with `s=<agent column>` and `pending_move=(<approval column>, <31402 id>)`, plus `["result", <url>#sha256=<hex>]` and `["run", <run-record-url>]`, which raises the existing kanban-tagged 31402. Every agent output therefore becomes a case. The `pending_move` flow is reused unchanged.
+3. **Return path** (amended 2026-12-22 by the owner; see the note of that date). An agent column must be followed directly by an approval column (`approval_col`), and the board is refused at validation otherwise. The agent finishes by raising the existing kanban-tagged 31402 for the move into that column, carrying `["result", <url>#sha256=<hex>]`, `["run", <run-record-url>]` and `["card_version", <event-id>]` (the version it worked from), with the result and run also in the request's readable text. The agent signs no card. Every agent output therefore becomes a case, and nothing is applied until a person approves it: a person's client writes the card with `pending_move=(<approval column>, <31402 id>)` naming the request, and writes the move itself only after that request is approved; the move requires that approval (`check_approved_entry`).
 4. **Tier.** The case's task properties come from `tp-*` tags that the maintainer places on the board for that approval column, never from the agent. With none present, the operator's advertised default is the floor (ADR-2024 Decision 3). Calibration sampling, seeded probes, rationale and receipts apply as for any 31402.
-5. **Activation order.** A deployment enables agent columns only after AB-INTENT-ACTOR-FROM-CARD-DTAG and FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY are closed and ADR-2024 runs at `enforce`. The board feature stays default-off behind `[features].kanban_agent_columns`.
+5. **Activation order.** A deployment enables agent columns only after AB-INTENT-ACTOR-FROM-CARD-DTAG and FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY are closed and ADR-2024 runs at `enforce`. The board feature stays default-off behind `[features].kanban_agent_columns`. (Added 2026-12-22 by the owner.) Whether or not a deployment uses agent columns, `KANBAN_APPROVAL_GATE` is not set to `enforce` until the approver's check of the card's text (`contracts/kanban/v1/README.md`, "What an approver's client checks before it signs") is in every client people use to approve (forum and BBS), and requests pending at that moment have been made again. (Added 2026-12-23.) A deployment switches agent columns on only where `KANBAN_APPROVAL_GATE` is `enforce`; the `enforce` in the first sentence of this decision is ADR-2024's panel binding (`GOVERNANCE_PANEL_BINDING`), a different switch.
 6. **Review measurement.** The board shows, for each approval column, the number of open undecided cases and the median decision time over its last 30 decided cases. Decision time is the deciding 31403's `created_at` minus its 31402's `created_at`. Both are already signed, so this adds no tag and no event kind. The figures are visible to board maintainers and to the operator, and they are the input to any later throughput rule.
 
 ## Consequences
 - Boards become shared, reviewable agent workflows without a second governance system. The broker's existing tiers, probes and receipts govern agent output.
-- Each run leaves a trail: a human-signed intent, an agent-signed card version naming its result and run record, a signed 31403 and an `applied` receipt.
-- Costs: board validation in core and the client; a registry picker; relay enforcement of approval columns (the linked finding); an agentbox responder that republishes 30302 (agentbox work, outside this repository).
+- Each run leaves a trail: a human-signed intent, an agent-signed 31402 naming its result and run record, a signed 31403 and an `applied` receipt. (Amended 2026-12-22 to follow Decision 3.)
+- Costs: board validation in core and the client; a registry picker; relay enforcement of approval columns (the linked finding); a responder that raises the 31402 (outside this repository); clients that show the result and write `pending_move` and the move. (Amended 2026-12-22 to follow Decision 3.)
 - Dispatch is emitted by the client. A move made from a third-party client that does not implement this ADR raises no intent. An agent-side subscription to its own columns is the fallback if that proves material, and would need its own record.
 - Prompt versions and evals live in pods (solid-pod-rs ADR-2012), not in new Nostr kinds. This repository adds no event kind.
 - Open question, not decided here: review backpressure (holding dispatch while an approval column's backlog is high). Dispatch is client-signed, so a client-side limit would be a courtesy, not a guarantee, and would repeat the weakness filed as FORUM-KANBAN-APPROVAL-COL-CLIENT-ONLY. It gets its own record, enforced by the relay or the agent, only if Decision 6's figures show a backlog forming.
@@ -139,13 +139,65 @@ The text above is unchanged and no header field changes. Not deployed.
   across authors. That is the shared board the `kanban` module documents; this record assumes it and does not decide it.
 - **Approval.** A request names the title and description it asks about (`card_text`), and an approval admits a move of
   that text only. Assignees, due date and rank may change meanwhile. A request without the tag approves no move, so
-  moves pending from before must be asked for again. The condition for setting `KANBAN_APPROVAL_GATE` to `enforce` is
-  accepted (ruling of 22 December 2026) and is given in the runbook; Decision 5 records it with the agent-columns
-  change.
+  moves pending from before must be asked for again. Decision 5 says when
+  `KANBAN_APPROVAL_GATE` may be set to `enforce`.
 - **What an approver sees.** The request's text is its author's word, so both clients show the card as its board has it and
   sign an approval only if the request names that text (`card_to_approve`); a rejection needs no check.
 - **What refers to a card.** Intents, kanban approval requests and decisions are read by the zone of the board they name,
   and must carry it. The agent in an intent's `p` may read that intent; it reads the board and its cards only with a cohort
-  that may read the zone, so an agent without one works from the intent's text alone and cannot see later versions.
+  that may read the zone. A "Send to agent" intent carries the card's title and description, so an agent with no access to
+  the zone can work from it, but cannot see later versions. An agent-column intent carries only instructions, so its agent
+  needs a cohort that may read the zone.
 
 Operator steps: `docs/runbooks/kanban-card-zones.md`.
+
+## Note (2026-12-22): Decisions 1, 3 and 5 amended by the owner; wire contract on a branch
+
+The owner ruled three things on 2026-12-22, relayed to this branch by the lead of the work:
+
+- Decision 3: the agent's result is attached to the approval request (31402), and a person's approval is still required
+  before anything is applied.
+- Decision 1: only a forum admin may set up an agent column.
+- Decision 5: the activation condition on `KANBAN_APPROVAL_GATE` is added.
+
+The rulings cover these only: the record as a whole stays `proposed`, and activation `inactive`.
+
+Added on 2026-12-23, on review of the branch, and not among those rulings: the last sentence of Decision 5, and the
+core's refusal of an agent whose key is a forum admin's, or of which the caller cannot tell (`agent_col_agent_is_admin`).
+
+Decision 1 previously read, in the sentence that changed:
+
+> The tag is honoured only when the board's author is a board maintainer who is not `<agent-pubkey>`, and `<agent-pubkey>` is an active row in `agent_registry`.
+
+Decision 3 previously read:
+
+> **Return path.** An agent column must be followed directly by an approval column (`approval_col`), and the board is refused at validation otherwise. The agent finishes by republishing the card with `s=<agent column>` and `pending_move=(<approval column>, <31402 id>)`, plus `["result", <url>#sha256=<hex>]` and `["run", <run-record-url>]`, which raises the existing kanban-tagged 31402. Every agent output therefore becomes a case. The `pending_move` flow is reused unchanged.
+
+Reason: the decision binds the 31402, so the result is part of what is approved. The lines under Consequences that
+depended on the old wording are marked as amended. The order, `pending_move` first and the move after approval, is the
+one the existing `pending_move` flow already has.
+
+On branch `feat/agent-columns-2026-12-22`, not merged or deployed, `nostr-bbs-core` gains the `agent_col` reader and
+validation (Decision 1), the intent's `prompt` tag with its own derived `d` and an expiry, in an intent that does not repeat the card's text
+(Decision 2), and the result
+request of Decision 3. The contract is `contracts/kanban/v1/README.md`. Test
+`a_result_request_moves_nothing_without_an_approval` covers the move with no decision and with a rejection. The relay's
+approval gate still ships as `warn`, which logs a refusal and stores the event.
+
+Which text a result is for is decided by the request's `card_text` digest, not by holding the `card_version` event: a
+relay keeps only an author's newest version of an addressable event, so a reader cannot rely on holding that event.
+`card_text` is what the approval gate enforces; `card_version` records what the agent worked from.
+
+A person's client must check, before it writes anything on a result, that the request comes from the agent column's own
+agent and targets the approval column directly after it.
+
+A second limit: nothing a client can read says that an approval has already admitted a move, so a card moved back to the
+agent column lists the result as open again; the gate, when it enforces, refuses the second move, and the person clears
+the card. A new request is needed to apply the result again.
+
+Once the branch is merged, two earlier statements no longer describe the source: the note of 2026-12-21 at the top saying
+there is no agent column, and the line under Verification saying the `prompt` tag is not built. The core reads the agent
+column and builds the `prompt` tag; there is still no registry picker, return path or client that writes either.
+
+The core refuses a prompt intent for a zone-bound card unless the caller states the intent is no more widely readable
+than the card. Also open: no client yet writes `agent_col`, shows a result or runs the checks before writing.
