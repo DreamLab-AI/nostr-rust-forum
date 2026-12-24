@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-const name = 'nostr-bbs-forum-client-0123456789abcdef_bg.wasm';
+const name = 'nostr-bbs-forum-client-3721cf0cc17b7d9_bg.wasm';
 const scope = 'https://example.test/community/';
 const wasm = scope + name;
 

@@ -249,7 +249,7 @@ const SNIPPET = '/community/snippets/nostr-bbs-forum-client-0123456789abcdef/js/
 const ICON = '/community/icons/icon-192.png';
 
 test('fingerprinted and snippet assets are served cache-first', async () => {
-  for (const p of [WASM, BUNDLE_JS, SNIPPET]) {
+  for (const p of [WASM, WASM.replace('fe2d3df96da40e55', '3721cf0cc17b7d9'), BUNDLE_JS, SNIPPET]) {
     const w = makeWorker({ cfg: CFG, drain: {} });
     w.stored.set('https://forum.example' + p, { from: 'cache', status: 200, headers: new Headers() });
     const res = await w.fetchEvent(p);

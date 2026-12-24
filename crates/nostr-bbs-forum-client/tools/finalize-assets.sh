@@ -12,7 +12,8 @@ for file in "$stage"/*.wasm; do
         echo 'wasm-opt unavailable, skipping optimization' >&2
     fi
     name=${file##*/}
-    [[ $name =~ ^nostr-bbs-forum-client-[0-9a-f]{16}_bg\.wasm$ ]] || continue
+    # Trunk formats the 64-bit fingerprint without leading zeroes.
+    [[ $name =~ ^nostr-bbs-forum-client-[0-9a-f]{1,16}_bg\.wasm$ ]] || continue
     # Trunk computed preload SRI before wasm-opt changed the bytes.
     digest=$(openssl dgst -sha384 -binary "$file" | openssl base64 -A)
     sed -E -i.bak "s|(href=\"[^\"]*$name\"[^>]*integrity=\")sha384-[^\"]+|\1sha384-$digest|" "$stage/index.html"
