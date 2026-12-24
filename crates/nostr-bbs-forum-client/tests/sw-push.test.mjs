@@ -16,7 +16,7 @@ const swSource = fs.readFileSync(
 );
 
 /** Build a sandbox. `cfg` is the IndexedDB record; `drain` the relay reply. */
-function makeWorker({ cfg, drain, windows = [] }) {
+function makeWorker({ cfg, drain, windows = [], headers = {} }) {
   const listeners = {};
   const shown = [];
   const opened = [];
@@ -72,7 +72,7 @@ function makeWorker({ cfg, drain, windows = [] }) {
     fetch: async (url, init) => {
       fetched.push({ url, init });
       if (drain === 'network-error') throw new Error('offline');
-      return { ok: drain !== null, json: async () => drain, clone() { return this; }, from: 'network' };
+      return { status: 200, headers: new Headers(headers), ok: drain !== null, json: async () => drain, clone() { return this; }, from: 'network' };
     },
     URL,
     JSON,
@@ -100,14 +100,15 @@ function makeWorker({ cfg, drain, windows = [] }) {
   };
   /** Fire a same-origin GET `fetch` event; resolves to what respondWith got
    *  (`undefined` when the worker declined to handle it). */
-  const fetchEvent = async (pathname, mode = 'no-cors') => {
-    let responded;
+  const fetchEvent = async (pathname, mode = 'no-cors', headers = {}) => {
+    let responded, pending;
     listeners.fetch({
-      request: { method: 'GET', url: 'https://forum.example' + pathname, mode },
+      request: { method: 'GET', url: 'https://forum.example' + pathname, mode, headers: new Headers(headers) },
+      waitUntil: (p) => (pending = p),
       respondWith: (p) => (responded = Promise.resolve(p)),
     });
     const res = responded && (await responded);
-    await new Promise((r) => setTimeout(r)); // let the fire-and-forget cache.put land
+    await pending;
     return res;
   };
   return { fire, fetchEvent, stored, shown, opened, fetched, focused, navigated };
@@ -248,9 +249,9 @@ const SNIPPET = '/community/snippets/nostr-bbs-forum-client-0123456789abcdef/js/
 const ICON = '/community/icons/icon-192.png';
 
 test('fingerprinted and snippet assets are served cache-first', async () => {
-  for (const p of [WASM, BUNDLE_JS, SNIPPET]) {
+  for (const p of [WASM, WASM.replace('fe2d3df96da40e55', '3721cf0cc17b7d9'), BUNDLE_JS, SNIPPET]) {
     const w = makeWorker({ cfg: CFG, drain: {} });
-    w.stored.set('https://forum.example' + p, { from: 'cache' });
+    w.stored.set('https://forum.example' + p, { from: 'cache', status: 200, headers: new Headers() });
     const res = await w.fetchEvent(p);
     assert.equal(res.from, 'cache', p);
     assert.equal(w.fetched.length, 0, 'no network round trip on a hit');
@@ -266,14 +267,14 @@ test('fingerprinted and snippet assets are served cache-first', async () => {
 test('stable-URL static files are network-first with a cache fallback', async () => {
   // online: the network wins even though a stale copy is cached
   const w = makeWorker({ cfg: CFG, drain: {} });
-  w.stored.set('https://forum.example' + ICON, { from: 'cache' });
+  w.stored.set('https://forum.example' + ICON, { from: 'cache', status: 200, headers: new Headers() });
   const fresh = await w.fetchEvent(ICON);
   assert.equal(fresh.from, 'network');
   assert.equal(w.stored.get('https://forum.example' + ICON).from, 'network', 'cache refreshed');
 
   // offline: falls back to the cached copy, else a 503
   const off = makeWorker({ cfg: CFG, drain: 'network-error' });
-  off.stored.set('https://forum.example' + ICON, { from: 'cache' });
+  off.stored.set('https://forum.example' + ICON, { from: 'cache', status: 200, headers: new Headers() });
   assert.equal((await off.fetchEvent(ICON)).from, 'cache');
   const cold = makeWorker({ cfg: CFG, drain: 'network-error' });
   assert.equal((await cold.fetchEvent(ICON)).status, 503);
@@ -282,8 +283,30 @@ test('stable-URL static files are network-first with a cache fallback', async ()
 test('the shell documents are never cache-first', async () => {
   for (const p of ['/community/index.html', '/community/sw.js', '/community/manifest.webmanifest']) {
     const w = makeWorker({ cfg: CFG, drain: {} });
-    w.stored.set('https://forum.example' + p, { from: 'cache' });
+    w.stored.set('https://forum.example' + p, { from: 'cache', status: 200, headers: new Headers() });
     const res = await w.fetchEvent(p);
     assert.equal(res.from, 'network', p);
   }
+});
+
+test('static responses respect cache-control and credential variance', async () => {
+  for (const headers of [{ 'cache-control': 'private' }, { 'cache-control': 'no-store' },
+    { vary: 'Cookie' }, { vary: 'Authorization' }, { vary: '*' }]) {
+    const w = makeWorker({ drain: {}, headers });
+    for (const path of [WASM, ICON]) {
+      assert.equal((await w.fetchEvent(path)).from, 'network');
+    }
+    assert.equal(w.stored.size, 0);
+  }
+});
+
+test('out-of-scope, query, range and authorized assets bypass the worker', async () => {
+  const w = makeWorker({ drain: {} });
+  for (const path of ['/outside.png', ICON + '?token=fixture', '/community/bbs/app.js']) {
+    assert.equal(await w.fetchEvent(path), undefined);
+  }
+  for (const headers of [{ authorization: 'fixture' }, { range: 'bytes=1-2' }]) {
+    assert.equal(await w.fetchEvent(WASM, 'cors', headers), undefined);
+  }
+  assert.equal(w.stored.size, 0);
 });
