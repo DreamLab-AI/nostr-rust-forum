@@ -1,4 +1,4 @@
-// Run with node --test tools/sw-test.mjs
+// Run with node --test tests/sw-launch.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -8,7 +8,7 @@ const name = 'nostr-bbs-forum-client-0123456789abcdef_bg.wasm';
 const scope = 'https://example.test/community/';
 const wasm = scope + name;
 
-for (const source of ['http', 'previous', 'miss', 'bbs']) {
+for (const source of ['http', 'previous', 'miss', 'private', 'bbs']) {
   test('activation: ' + source, async () => {
     const bbs = source === 'bbs';
     const file = bbs ? '../../nostr-bbs-bbs-client/bbs-sw.js' : '../sw.js';
@@ -16,7 +16,10 @@ for (const source of ['http', 'previous', 'miss', 'bbs']) {
       .replaceAll('__SW_BUILD__', 'new').replace('__FORUM_WASM__', name);
     const stores = new Map(['other', 'bbs-assets-old', 'nostr-bbs-forum-old']
       .map(key => [key, new Map()]));
-    const response = new Response('bytes', { headers: { 'Content-Type': 'application/wasm' } });
+    const headers = { 'Content-Type': 'application/wasm' };
+    if (source === 'private') headers['Cache-Control'] = 'private, no-store';
+    const response = new Response('bytes', { headers });
+    stores.get('other').set(wasm, new Response('unrelated'));
     if (source === 'previous') stores.get('nostr-bbs-forum-old').set(wasm, response);
     const events = {};
     const requests = [];
@@ -30,7 +33,10 @@ for (const source of ['http', 'previous', 'miss', 'bbs']) {
       caches: {
         async keys() { return [...stores.keys()]; },
         async delete(key) { return stores.delete(key); },
-        async match(url) { return stores.get('nostr-bbs-forum-old').get(String(url)); },
+        async match(url, { cacheName }) {
+          assert.equal(cacheName, 'nostr-bbs-forum-old');
+          return stores.get(cacheName).get(String(url));
+        },
         async open(key) {
           if (!stores.has(key)) stores.set(key, new Map());
           const data = stores.get(key);
@@ -56,7 +62,7 @@ for (const source of ['http', 'previous', 'miss', 'bbs']) {
     assert.deepEqual(requests, bbs || source === 'previous' ? [] :
       [[wasm, 'same-origin', 'only-if-cached']]);
     if (!bbs) assert.equal(stores.get('nostr-bbs-forum-new').get(wasm),
-      source === 'miss' ? undefined : response);
+      ['miss', 'private'].includes(source) ? undefined : response);
   });
 }
 
@@ -175,4 +181,24 @@ test('ordinary, deep, extra-query and BBS routes do not use installed deadline',
   assert.equal(worker.writes, 0);
   worker.start('bbs/?pwa=1');
   assert.equal(worker.output, undefined);
+});
+
+test('a newer build seen on a normal home visit also retires the installed fallback', async () => {
+  const worker = launchWorker();
+  await worker.install(page('aaaaaaa'));
+  worker.start('');
+  assert.equal(worker.deadline, undefined);
+  worker.reply(page('bbbbbbb'));
+  assert.match(await (await worker.output).text(), /bbbbbbb/);
+  await worker.done;
+  assert.equal(worker.updates, 1);
+  assert.equal(worker.shell, undefined);
+});
+
+test('unstamped development worker cannot use the launch deadline', async () => {
+  const worker = launchWorker('__SW_BUILD__');
+  worker.start();
+  assert.equal(worker.deadline, undefined);
+  worker.reply(page('aaaaaaa'));
+  assert.match(await (await worker.output).text(), /aaaaaaa/);
 });

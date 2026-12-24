@@ -34,16 +34,21 @@ async function shellBuild(response) {
   return html.match(/BUILD_HASH:"([a-f0-9]{7,40})"/)?.[1];
 }
 
+// CacheStorage does not enforce HTTP cache directives on cache.put().
+function publicResponse(response) {
+  return response.status === 200 && !response.redirected &&
+    !/private|no-store/i.test(response.headers.get('cache-control') || '') &&
+    !/cookie|authorization|\*/i.test(response.headers.get('vary') || '');
+}
+
 // Only the anonymous, query-free public document may populate the fallback.
 // Never store navigation bodies (deep links, sign-in responses or API pages).
 async function refreshShell() {
   const response = await fetch('./index.html', {
     cache: 'reload', credentials: 'omit', redirect: 'error',
   });
-  if (response.status !== 200 ||
-      !/^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '') ||
-      /private|no-store/i.test(response.headers.get('cache-control') || '') ||
-      /cookie|authorization|\*/i.test(response.headers.get('vary') || '')) return;
+  if (!publicResponse(response) ||
+      !/^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '')) return;
   if (STAMPED && await shellBuild(response) !== BUILD_TOKEN) return;
   const cache = await caches.open(CACHE_NAME);
   await cache.put('./index.html', response);
@@ -51,7 +56,7 @@ async function refreshShell() {
 
 async function cachedShell() {
   const response = await caches.match('./index.html', { cacheName: CACHE_NAME });
-  if (!response || response.url !== new URL('index.html', self.registration.scope).href) return;
+  if (!response || !publicResponse(response) || response.url !== new URL('index.html', self.registration.scope).href) return;
   if (!STAMPED || await shellBuild(response) === BUILD_TOKEN) return response;
 }
 
@@ -86,9 +91,15 @@ async function seedWasm() {
   const url = new URL(name, self.registration.scope);
   const cache = await caches.open(CACHE_NAME);
   if (await cache.match(url)) return;
-  const response = await caches.match(url) ||
-    await fetch(url, { mode: 'same-origin', cache: 'only-if-cached' });
-  if (response.status === 200 && response.headers.get('content-type') === 'application/wasm') {
+  // CacheStorage is shared with other applications on the origin.
+  let response;
+  for (const key of await caches.keys()) {
+    if (key === CACHE_NAME || !key.startsWith('nostr-bbs-forum-')) continue;
+    response = await caches.match(url, { cacheName: key });
+    if (response) break;
+  }
+  response ??= await fetch(url, { mode: 'same-origin', cache: 'only-if-cached' });
+  if (publicResponse(response) && response.headers.get('content-type') === 'application/wasm') {
     await cache.put(url, response);
   }
 }
@@ -126,6 +137,7 @@ self.addEventListener('fetch', (event) => {
   // which the forum router can't resolve (→ NotFound / "404"). Leave every
   // BBS request to the network so both apps stay independent.
   const scopePath = new URL(self.registration.scope).pathname;
+  if (!url.pathname.startsWith(scopePath)) return;
   if (url.pathname === scopePath + 'bbs' || url.pathname.startsWith(scopePath + 'bbs/')) {
     return; // no respondWith → default browser network handling
   }
@@ -135,7 +147,10 @@ self.addEventListener('fetch', (event) => {
   // so a slow deploy response can still trigger the normal update/reload.
   if (event.request.mode === 'navigate') {
     const network = fetch(event.request, { cache: 'reload' });
-    if (!STAMPED || url.pathname !== scopePath || url.search !== '?pwa=1') {
+    const launch = url.pathname === scopePath && url.search === '?pwa=1';
+    const home = !url.search &&
+      (url.pathname === scopePath || url.pathname === scopePath + 'index.html');
+    if (!STAMPED || (!launch && !home)) {
       event.respondWith(network.catch(offlineShell));
       return;
     }
@@ -155,6 +170,12 @@ self.addEventListener('fetch', (event) => {
         self.registration.update(),
       ]);
     }).catch(() => undefined));
+    // A normal home visit can see a new build before the next PWA launch.
+    // Inspect its clone in the background without delaying the navigation.
+    if (!launch) {
+      event.respondWith(network.catch(offlineShell));
+      return;
+    }
     const document = inspected.then(({ response }) => response);
 
     let timer;
@@ -171,53 +192,36 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first (cache fallback) for static files with a stable URL: they can
-  // change between deploys without their URL changing.
-  if (STATIC_EXT.test(url.pathname) && !isContentHashed(url.pathname)) {
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          if (response.ok) {
-            const clone = response.clone();
-            caches
-              .open(CACHE_NAME)
-              .then((cache) => cache.put(event.request, clone));
-          }
-          return response;
-        })
-        .catch(() =>
-          caches
-            .match(event.request)
-            .then(
-              (cached) =>
-                cached ||
-                new Response('Offline', {
-                  status: 503,
-                  statusText: 'Offline',
-                })
-            )
-        )
-    );
-    return;
-  }
-
-  // Cache-first for immutable, content-hashed static assets.
+  // Query strings and authorization can carry member-specific credentials.
+  // Keep them out of both cache lookups and writes, even on asset-like URLs.
   if (STATIC_EXT.test(url.pathname)) {
-    event.respondWith(
-      caches.match(event.request).then(
-        (cached) =>
-          cached ||
-          fetch(event.request).then((response) => {
-            if (response.ok) {
-              const clone = response.clone();
-              caches
-                .open(CACHE_NAME)
-                .then((cache) => cache.put(event.request, clone));
-            }
-            return response;
-          })
-      )
-    );
+    const request = event.request;
+    if (url.search || request.headers.has('authorization') ||
+        request.headers.has('range') || request.cache === 'no-store') return;
+
+    const cached = async () => {
+      const hit = await caches.match(request, { cacheName: CACHE_NAME }).catch(() => undefined);
+      return hit && publicResponse(hit) ? hit : undefined;
+    };
+    const immutable = isContentHashed(url.pathname);
+    const result = (async () => {
+      if (immutable) {
+        const hit = await cached();
+        if (hit) return { response: hit };
+      }
+      try {
+        const response = await fetch(request);
+        const copy = publicResponse(response) ? response.clone() : undefined;
+        return { response, copy };
+      } catch (error) {
+        if (immutable) throw error;
+        return { response: await cached() || new Response('Offline', { status: 503 }) };
+      }
+    })();
+    event.respondWith(result.then(({ response }) => response));
+    event.waitUntil(result.then(async ({ copy }) => {
+      if (copy) await (await caches.open(CACHE_NAME)).put(request, copy);
+    }).catch(() => undefined));
     return;
   }
 
