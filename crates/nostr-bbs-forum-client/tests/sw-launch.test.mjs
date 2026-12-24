@@ -99,7 +99,8 @@ function launchWorker(build = 'aaaaaaa') {
     fetch(request, options) {
       state.request = request;
       state.options = options;
-      return new Promise(resolve => { state.reply = resolve; });
+      if (request === './index.html' && state.recover) return state.recover();
+      return new Promise((resolve, reject) => { state.reply = resolve; state.offline = reject; });
     },
     setTimeout(callback, ms) { state.deadline = callback; state.ms = ms; },
     clearTimeout() {},
@@ -201,4 +202,41 @@ test('unstamped development worker cannot use the launch deadline', async () => 
   assert.equal(worker.deadline, undefined);
   worker.reply(page('aaaaaaa'));
   assert.match(await (await worker.output).text(), /aaaaaaa/);
+});
+
+test('a healthy home visit repairs a mixed rollout for subsequent offline launch', async () => {
+  const worker = launchWorker();
+  await worker.install(page('bbbbbbb'));
+  assert.equal(worker.shell, undefined);
+  worker.recover = async () => page('aaaaaaa');
+  worker.start('');
+  worker.reply(page('aaaaaaa', { 'cache-control': 'private' }));
+  await worker.output;
+  await worker.done;
+  assert.equal(worker.request, './index.html');
+  assert.equal(worker.options.credentials, 'omit');
+  assert.equal(worker.writes, 1);
+  worker.start();
+  worker.offline(new Error('offline'));
+  assert.equal((await worker.output).status, 200);
+});
+
+test('a delayed repair cannot restore a retired shell', async () => {
+  const worker = launchWorker();
+  let finish;
+  worker.recover = () => new Promise(resolve => { finish = resolve; });
+  worker.start();
+  worker.reply(page('aaaaaaa'));
+  await worker.output;
+  const repair = worker.done;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof finish, 'function');
+  worker.start('');
+  worker.reply(page('bbbbbbb'));
+  await worker.output;
+  await worker.done;
+  finish(page('aaaaaaa'));
+  await repair;
+  assert.equal(worker.shell, undefined);
+  assert.equal(worker.updates, 1);
 });

@@ -27,6 +27,8 @@ const CACHE_VERSION =
 const CACHE_NAME = `nostr-bbs-forum-${CACHE_VERSION}`;
 
 const LAUNCH_BUDGET_MS = 1500;
+// An older request can finish after this worker has seen a newer shell.
+let shellRetired = false;
 const STAMPED = /^[a-f0-9]{7,40}$/.test(BUILD_TOKEN);
 
 async function shellBuild(response) {
@@ -51,13 +53,16 @@ async function refreshShell() {
       !/^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '')) return;
   if (STAMPED && await shellBuild(response) !== BUILD_TOKEN) return;
   const cache = await caches.open(CACHE_NAME);
+  if (shellRetired) return;
   await cache.put('./index.html', response);
+  if (shellRetired) await cache.delete('./index.html');
 }
 
 async function cachedShell() {
   const response = await caches.match('./index.html', { cacheName: CACHE_NAME });
   if (!response || !publicResponse(response) || response.url !== new URL('index.html', self.registration.scope).href) return;
-  if (!STAMPED || await shellBuild(response) === BUILD_TOKEN) return response;
+  if (STAMPED && await shellBuild(response) !== BUILD_TOKEN) return;
+  if (!shellRetired) return response;
 }
 
 async function offlineShell() {
@@ -164,7 +169,14 @@ self.addEventListener('fetch', (event) => {
     });
     // Storage failures must never suppress a good network response.
     event.waitUntil(inspected.then(async ({ build }) => {
-      if (!build || build === BUILD_TOKEN) return;
+      if (!build) return;
+      if (build === BUILD_TOKEN) {
+        // Install and activation can both miss during CDN propagation.
+        // Recover only from a separate anonymous, build-checked fetch.
+        if (!shellRetired && !await cachedShell()) await refreshShell();
+        return;
+      }
+      shellRetired = true;
       await Promise.all([
         caches.open(CACHE_NAME).then(cache => cache.delete('./index.html')),
         self.registration.update(),
