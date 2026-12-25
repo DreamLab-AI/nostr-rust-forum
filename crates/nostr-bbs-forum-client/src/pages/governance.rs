@@ -29,7 +29,7 @@ use crate::utils::governance_view::{
     self, CardSection, CaseBoundary, DecisionControls, PanelAck, ACK_ALERTS_ACTION,
     MIN_RATIONALE_LEN,
 };
-use crate::utils::untrusted_text::{case_body, updates_notice};
+use crate::utils::untrusted_text::{case_body, signer_note_view, updates_notice};
 use nostr_bbs_core::governance::broker::DecisionOutcome;
 use wasm_bindgen_futures::spawn_local;
 
@@ -1446,6 +1446,7 @@ fn DecisionChainRow(view: DecisionView) -> impl IntoView {
         .clone()
         .map(|full| (governance_view::short_id(&full), full));
     let signer_full = view.entry.signer_pubkey.clone();
+    let note = view.entry.note.as_ref().map(signer_note_view);
 
     // FR4.1: how far this decision actually got.
     let receipts = use_receipt_store();
@@ -1510,6 +1511,7 @@ fn DecisionChainRow(view: DecisionView) -> impl IntoView {
                     "Current"
                 </span>
             })}
+            {note.map(|note| view! { <div class="w-full min-w-0">{note}</div> })}
         </li>
     }
 }
@@ -1584,6 +1586,17 @@ mod tests {
             assert!(!html.contains(REQUESTER_TEXT_LABEL), "{html}");
             assert!(has_context_url(&wordy("vc-elev-1")));
         });
+    }
+
+    /// The page needs a browser: hold that a decision's note is shown with it, in
+    /// the box for a signer's own words.
+    #[test]
+    fn a_decision_is_listed_with_its_signers_note() {
+        let page = include_str!("governance.rs");
+        let row = &page[page.find("fn DecisionChainRow").unwrap()..];
+        let row = &row[..row.find("#[cfg(test)]").unwrap()];
+        assert!(row.contains("let note = view.entry.note.as_ref().map(signer_note_view);"));
+        assert!(row.contains("{note.map("));
     }
 
     /// The page needs a browser: hold that a kanban request is shown by its card,

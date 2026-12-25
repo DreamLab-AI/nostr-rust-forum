@@ -17,6 +17,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     without an unexpired row nothing changes, and `nostr-bbs-client-core` no longer calls such an admin reachable by
     direct message.
   - When the database cannot be asked, the endpoint answers with an error, not with "no admin".
+- **The forum client shows a signer's note on a task or a decision**, `nostr-bbs-forum-client`, `nostr-bbs-client-core`: the tag
+  `["note", <text>, <UTC time>]` inside a signed 38000 or 31403, on the board card and in the decision history, as plain text
+  under "Written by the signer, not checked". No rule reads it. The form is proposed in `contracts/kanban/v1`; ADR-2035 is
+  still not accepted.
 
 ## [1.0.0-beta.27] — 2026-12-23
 

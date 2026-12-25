@@ -32,8 +32,9 @@ use std::rc::Rc;
 
 use nostr_bbs_core::governance::extract_d_tag;
 use nostr_bbs_core::{
-    fold_board_cards, parse_approval_decision, BoardColumn, CardInput, KanbanBoard, KanbanCard,
-    NostrEvent, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
+    fold_board_cards, parse_agent_intent, parse_approval_decision, read_signer_note, BoardColumn,
+    CardInput, KanbanBoard, KanbanCard, NostrEvent, SignerNote, KIND_AGENT_INTENT,
+    KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
 };
 
 use crate::auth::use_auth;
@@ -46,7 +47,7 @@ use crate::stores::kanban_cases::{shown_move, ShownMove};
 use crate::stores::unanswered::{asked, Waiting};
 use crate::stores::zone_access::use_zone_access;
 use crate::stores::zones::{load_zones, resolve_zone_param, ZoneVisibility};
-use crate::utils::untrusted_text::move_view;
+use crate::utils::untrusted_text::{move_view, signer_note_view};
 
 const KIND_ACTION_REQUEST: u64 = 31402;
 const KIND_ACTION_RESPONSE: u64 = 31403;
@@ -91,6 +92,9 @@ struct BoardCtx {
     /// `decision_request_link`). Kept as events so the badge can apply the
     /// relay's rules (admin signer, latest wins, no self-review).
     decisions: RwSignal<HashMap<String, Vec<NostrEvent>>>,
+    /// Agent intents (38000) whose signer left a note on them. Read for the notes
+    /// only.
+    noted_intents: RwSignal<Vec<NostrEvent>>,
     /// Card currently being dragged (HTML5 drag-and-drop). Set on `dragstart`
     /// by the card, consumed on `drop` by the target column.
     dragging: RwSignal<Option<KanbanCard>>,
@@ -299,6 +303,72 @@ fn approver_view(shown: Result<ShownMove, nostr_bbs_core::CardCheckRefusal>) -> 
     }
 }
 
+/// A note on something done to a card, and by whom.
+#[derive(Debug, Clone, PartialEq)]
+struct CardNote {
+    /// What was signed.
+    act: &'static str,
+    signer: String,
+    signed_at: u64,
+    event_id: String,
+    note: SignerNote,
+}
+
+/// The most notes a card lists.
+const MAX_CARD_NOTES: usize = 5;
+
+/// The notes on tasks sent to an agent from `card` and on decisions about its
+/// moves, newest first. A decision that names no card is found by the request it
+/// answers.
+fn card_notes(
+    card: &KanbanCard,
+    intents: &[NostrEvent],
+    decisions: &HashMap<String, Vec<NostrEvent>>,
+    requests: &HashMap<String, NostrEvent>,
+) -> Vec<CardNote> {
+    let is_card = |board: Option<&str>, card_d: Option<&str>| {
+        board == Some(card.board.as_str()) && card_d == Some(card.d_tag.as_str())
+    };
+    let tag = |event: &NostrEvent, name: &str| {
+        nostr_bbs_core::governance::extract_tag(&event.tags, name).map(str::to_string)
+    };
+    let sent = intents.iter().filter_map(|event| {
+        let intent = parse_agent_intent(event).ok()?;
+        is_card(Some(&intent.board), Some(&intent.card_d)).then_some((event, "Sent to an agent"))
+    });
+    let decided = decisions.values().flatten().filter_map(|event| {
+        let decision = parse_approval_decision(event)?;
+        let (board, card_d) = match (decision.board, decision.card_d) {
+            (None, None) => {
+                let request = requests.get(&decision.request_id)?;
+                (tag(request, "board"), tag(request, "card_d"))
+            }
+            named => named,
+        };
+        let act = if decision.approved {
+            "Approved"
+        } else {
+            "Rejected"
+        };
+        is_card(board.as_deref(), card_d.as_deref()).then_some((event, act))
+    });
+    let mut notes: Vec<CardNote> = sent
+        .chain(decided)
+        .filter_map(|(event, act)| {
+            Some(CardNote {
+                act,
+                signer: event.pubkey.clone(),
+                signed_at: event.created_at,
+                event_id: event.id.clone(),
+                note: read_signer_note(event)?,
+            })
+        })
+        .collect();
+    notes.sort_by(|a, b| (b.signed_at, &a.event_id).cmp(&(a.signed_at, &b.event_id)));
+    notes.truncate(MAX_CARD_NOTES);
+    notes
+}
+
 /// The cards `board` shows, from every card version received.
 fn visible_cards(board: &KanbanBoard, versions: Vec<KanbanCard>) -> Vec<KanbanCard> {
     let mut cards = fold_board_cards(board, versions);
@@ -360,6 +430,7 @@ pub fn BoardPage() -> impl IntoView {
     let ctx = BoardCtx {
         approval_requests: RwSignal::new(HashMap::new()),
         decisions: RwSignal::new(HashMap::new()),
+        noted_intents: RwSignal::new(Vec::new()),
         dragging: RwSignal::new(None),
         versions: card_versions,
         waiting: Waiting::default(),
@@ -464,7 +535,28 @@ pub fn BoardPage() -> impl IntoView {
             None,
         );
 
-        sub_ids.set(vec![sid1, sid2]);
+        // Tasks sent to agents, for the notes on them. The relay sends those the
+        // reader may read.
+        let on_intent = Rc::new(move |event: NostrEvent| {
+            if read_signer_note(&event).is_none() {
+                return;
+            }
+            ctx.noted_intents.update(|list| {
+                if !list.iter().any(|e| e.id == event.id) {
+                    list.push(event);
+                }
+            });
+        });
+        let sid3 = relay_for_sub.subscribe(
+            vec![Filter {
+                kinds: Some(vec![KIND_AGENT_INTENT]),
+                ..Default::default()
+            }],
+            on_intent,
+            None,
+        );
+
+        sub_ids.set(vec![sid1, sid2, sid3]);
     });
 
     on_cleanup(move || {
@@ -856,6 +948,18 @@ fn CardView(
     let request_id = card.pending_move.as_ref().map(|(_, r)| r.clone());
     let pending_target = card.pending_move.as_ref().map(|(t, _)| t.clone());
 
+    let notes = Memo::new({
+        let card = card.clone();
+        move |_| {
+            ctx.noted_intents.with(|intents| {
+                ctx.decisions.with(|decisions| {
+                    ctx.approval_requests
+                        .with(|requests| card_notes(&card, intents, decisions, requests))
+                })
+            })
+        }
+    });
+
     let due_label = due.map(|ts| {
         let d = js_sys::Date::new_0();
         d.set_time((ts as f64) * 1000.0);
@@ -1183,6 +1287,23 @@ fn CardView(
                 <div class="mt-2 pt-2 border-t border-gray-700/50 space-y-2">
                     {(!description.is_empty())
                         .then(|| render_description(&description))}
+
+                    // What people remarked on what they did with this card.
+                    {move || {
+                        notes
+                            .get()
+                            .into_iter()
+                            .map(|n| {
+                                view! {
+                                    <div class="text-[11px] text-gray-300 min-w-0">
+                                        <span class="text-gray-500">{n.act}" by "</span>
+                                        <MemberName pubkey=n.signer.clone() peers=Vec::new() />
+                                        {signer_note_view(&n.note)}
+                                    </div>
+                                }
+                            })
+                            .collect_view()
+                    }}
 
                     // Assignees: nickname chips with remove, plus a
                     // type-to-search picker. The card still stores pubkeys.
@@ -1777,7 +1898,9 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState};
+    use super::{
+        card_notes, in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState,
+    };
     use nostr_bbs_core::event::NostrEvent;
     use nostr_bbs_core::{KanbanBoard, KanbanCard, PendingMoveState};
 
@@ -1851,6 +1974,98 @@ mod tests {
         let deleted = vec![vec!["deleted".to_string(), "1".to_string()]];
         let gone = card(card_event("44", 9, Some("family"), deleted));
         assert!(visible_cards(&board, vec![real, gone]).is_empty());
+    }
+
+    /// The notes a card lists are those on tasks sent from it and on decisions
+    /// about it, whichever way the decision says so.
+    #[test]
+    fn a_card_lists_the_notes_signed_on_it() {
+        let board = format!("30301:{}:board1", "22".repeat(32));
+        let card = card_event("33", 5, None, vec![]);
+        let card = KanbanCard::from_event(&card).unwrap();
+        let tag = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let note = |text: &str| tag(&["note", text, "2026-01-31T09:30:00Z"]);
+        let agent = "44".repeat(32);
+        let intent = |id: &str, at: u64, card_d: &str, text: &str| {
+            let mut e = request("x");
+            (e.id, e.created_at, e.kind) = (id.into(), at, 38000);
+            e.tags = vec![
+                tag(&["p", &agent]),
+                tag(&["actor", &agent]),
+                tag(&["a", &format!("30302:{}:{card_d}", "33".repeat(32))]),
+                tag(&["board", &board]),
+                tag(&["card_d", card_d]),
+                note(text),
+            ];
+            e
+        };
+        let decision = |id: &str, at: u64, action: &str, tags: Vec<Vec<String>>| {
+            let mut e = request("kanban-approval:1");
+            (e.id, e.created_at, e.kind) = (id.into(), at, 31403);
+            e.content = format!(r#"{{"action":"{action}"}}"#);
+            e.tags.extend(tags);
+            e
+        };
+        let of_card = |d: &str| vec![tag(&["board", &board]), tag(&["card_d", d])];
+        let mut asked = request("kanban-approval:1");
+        asked.tags.extend(of_card("card1"));
+        let requests = [("r1".to_string(), asked)].into();
+
+        let mut named = vec![tag(&["e", "r0"]), note("named")];
+        named.extend(of_card("card1"));
+        let mut elsewhere = vec![tag(&["e", "r1"]), note("elsewhere")];
+        elsewhere.extend(of_card("card2"));
+        let decisions = [
+            (
+                "r1".to_string(),
+                vec![
+                    decision(
+                        "d1",
+                        8,
+                        "approve",
+                        vec![tag(&["e", "r1"]), note("by request")],
+                    ),
+                    decision("d2", 9, "approve", vec![tag(&["e", "r1"])]),
+                    decision("d3", 9, "approve", elsewhere),
+                ],
+            ),
+            ("r0".to_string(), vec![decision("d0", 6, "reject", named)]),
+            (
+                "r9".to_string(),
+                vec![decision(
+                    "d9",
+                    9,
+                    "approve",
+                    vec![tag(&["e", "r9"]), note("unknown")],
+                )],
+            ),
+        ]
+        .into();
+        let intents = [
+            intent("i1", 7, "card1", "sent"),
+            intent("i2", 9, "card2", "another card"),
+            intent("i3", 9, "card1", "not\none line"),
+        ];
+        let seen = |intents: &[NostrEvent]| {
+            card_notes(&card, intents, &decisions, &requests)
+                .into_iter()
+                .map(|n| (n.act, n.note.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            seen(&intents),
+            [
+                ("Approved", "by request".to_string()),
+                ("Sent to an agent", "sent".to_string()),
+                ("Rejected", "named".to_string()),
+            ]
+        );
+        // However many there are, the newest few.
+        let many: Vec<_> = (0..40)
+            .map(|i| intent(&format!("m{i}"), 100 + i, "card1", &format!("{i}")))
+            .collect();
+        let newest: Vec<_> = seen(&many).into_iter().map(|(_, text)| text).collect();
+        assert_eq!(newest, ["39", "38", "37", "36", "35"]);
     }
 
     /// A kanban request stored before the `kanban-approval:` namespace cannot

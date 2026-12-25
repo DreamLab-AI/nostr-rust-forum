@@ -6,6 +6,9 @@ All notable changes to `nostr-bbs-core` are recorded here. Format follows
 
 ## [Unreleased]
 
+- New `read_signer_note`, `SignerNote` and `SIGNER_NOTE_TAG`: the remark a signer may leave on an agent intent or a decision,
+  for display only (proposed in `contracts/kanban/v1`). No other function reads the tag.
+
 ## [1.0.0-beta.27] — 2026-12-23
 
 Moves in lockstep with `nostr-bbs-config`, `nostr-bbs-mesh` and `nostr-bbs-rate-limit`.

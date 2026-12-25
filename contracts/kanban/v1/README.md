@@ -11,8 +11,11 @@ amended by the owner on 2026-12-22, Decision 3 to put the result on the approval
 request, as below. No
 relay or client in this repository writes an agent column or a result request.
 
-`agent-column-vectors.json` gives boards, references, intents, result requests
-and card histories with the expected answer or refusal token for each. Its ids
+"A signer's note" below is a proposed addition to amendment 1.2, not accepted
+either.
+
+`agent-column-vectors.json` gives boards, references, intents, result requests,
+notes and card histories with the expected answer or refusal token for each. Its ids
 and signatures are placeholders: it tests parsing and rules, not signatures.
 
 ## References
@@ -214,6 +217,31 @@ The caller says what it knows of each request's decision: approved, rejected, or
 none known. `request_decision` reads it from the 31403s by the same rule as the
 card's badge: the latest by an admin, not signed by the requester, that binds
 the request.
+
+## A signer's note (proposed)
+
+An agent intent (38000) and a decision (31403) may each carry one
+
+    ["note", <text>, <UTC time>]
+
+for example `["note","Confirmed in the VisionClaw headset","2026-01-31T09:30:00Z"]`.
+It is inside the signed event, so it is the signer's own remark, and only that:
+anybody can write anything in their own.
+
+- **No rule reads it.** Nothing that admits, refuses, counts, orders or matches an
+  event looks at the tag. An event with a note, without one, or with a malformed one
+  is treated alike. The `d` of an intent is not derived from it, so the same dispatch
+  with and without a note replaces itself.
+- **Form.** Exactly three elements, once in the event. The text passes the three tests
+  of `quoted_request_text` above, 200 characters at most among them. The time is
+  `YYYY-MM-DDTHH:MM:SSZ` and exists.
+- **What a reader shows** (`read_signer_note`): the text and the time, as plain text,
+  under a label saying that the signer wrote it and nobody checked it. A note of another
+  form, or on another kind, shows nothing; it is no reason to hide or refuse the event.
+  The time is the signer's statement too and replaces no `created_at`.
+
+A reader or relay that does not know the tag ignores it, as it does any other tag it
+does not know. The vectors under `notes` give what is shown.
 
 ## What an approver's client checks before it signs
 

@@ -22945,5 +22945,735 @@
       },
       "refusal": "UnclearTag(\"k\")"
     }
+  ],
+  "notes": [
+    {
+      "name": "on-an-intent",
+      "event": {
+        "id": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+        "pubkey": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+        "created_at": 1790078400,
+        "kind": 38000,
+        "tags": [
+          [
+            "d",
+            "kanban-intent:b60186b5aec7cc6e7f893fefbb0eb5ef6132fe21fac27d98dd106210bf10b193"
+          ],
+          [
+            "p",
+            "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+          ],
+          [
+            "actor",
+            "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+          ],
+          [
+            "a",
+            "30302:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:card-1"
+          ],
+          [
+            "board",
+            "30301:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:board-1"
+          ],
+          [
+            "card_d",
+            "card-1"
+          ],
+          [
+            "card_version",
+            "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+          ],
+          [
+            "prompt",
+            "https://pod.example/prompts/triage.md#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          [
+            "expiration",
+            "1790683200"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"instructions\":\"\",\"type\":\"kanban_card_task\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "Confirmed in the VisionClaw headset",
+        "at": "2026-01-31T09:30:00Z"
+      }
+    },
+    {
+      "name": "on-a-decision",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "Confirmed in the VisionClaw headset",
+        "at": "2026-01-31T09:30:00Z"
+      }
+    },
+    {
+      "name": "no-note",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "any-visible-text",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Agreed <b>by</b> phone \u2714",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "Agreed <b>by</b> phone \u2714",
+        "at": "2026-01-31T09:30:00Z"
+      }
+    },
+    {
+      "name": "a-leap-day",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2028-02-29T23:59:59Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "Confirmed in the VisionClaw headset",
+        "at": "2028-02-29T23:59:59Z"
+      }
+    },
+    {
+      "name": "exactly-200-characters",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        "at": "2026-01-31T09:30:00Z"
+      }
+    },
+    {
+      "name": "too-long",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "twice",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00Z"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "no-time",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "no-text",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "an-element-too-many",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00Z",
+            "approved"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "empty-text",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "nothing-visible",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            " \u200d",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "two-lines",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Agreed\nCurrent",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "reordering-character",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Agreed \u202eetoner",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "not-a-time",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "yesterday"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "a-day-that-is-not",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-02-29T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "an-hour-that-is-not",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T24:00:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "a-time-with-an-offset",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00+01:00"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "a-time-with-fractions",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00.5Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    },
+    {
+      "name": "on-another-kind",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31402,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": null
+    }
   ]
 }

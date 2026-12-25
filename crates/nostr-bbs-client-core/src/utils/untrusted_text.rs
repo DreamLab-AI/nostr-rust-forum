@@ -6,7 +6,7 @@
 //! out of sight, nor pass for the page around it.
 
 use leptos::prelude::*;
-use nostr_bbs_core::is_refused_request_char;
+use nostr_bbs_core::{is_refused_request_char, SignerNote};
 
 use crate::stores::kanban_cases::{CaseCard, KanbanCases, ShownMove, REQUESTER_TEXT_LABEL};
 use crate::stores::panel_registry::ActionEntry;
@@ -75,6 +75,19 @@ pub fn move_view(shown: &ShownMove) -> impl IntoView {
 /// The requester's own words.
 pub fn requester_words(words: &str) -> impl IntoView {
     text_box(REQUESTER_TEXT_LABEL, words, true)
+}
+
+/// The label over a signer's note.
+pub const SIGNER_NOTE_LABEL: &str = "Written by the signer, not checked";
+
+/// What the signer of an intent or a decision remarks on it, and the time they
+/// state.
+pub fn signer_note_view(note: &SignerNote) -> impl IntoView {
+    text_box(
+        SIGNER_NOTE_LABEL,
+        &format!("{}\n{}", note.text, note.at),
+        true,
+    )
 }
 
 /// What an approver is shown of a kanban request's card: the move, or why it may
@@ -214,6 +227,22 @@ mod tests {
             let html = case_body(KanbanCases::new(), &asked).to_html();
             assert!(!html.contains(REQUESTER_TEXT_LABEL), "{html}");
         });
+    }
+
+    #[test]
+    fn a_signers_note_is_plain_text_under_its_label() {
+        let note = SignerNote {
+            text: "Done <b>by all</b>".into(),
+            at: "2026-01-31T09:30:00Z".into(),
+        };
+        let html = signer_note_view(&note).to_html();
+        let label = html
+            .find(&format!("<strong>{SIGNER_NOTE_LABEL}</strong>"))
+            .unwrap();
+        let text = html
+            .find("<bdi>Done &lt;b&gt;by all&lt;/b&gt;\n2026-01-31T09:30:00Z</bdi>")
+            .unwrap();
+        assert!(label < text, "{html}");
     }
 
     #[test]

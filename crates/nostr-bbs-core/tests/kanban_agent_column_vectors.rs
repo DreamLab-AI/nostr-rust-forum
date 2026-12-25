@@ -3,9 +3,10 @@
 use nostr_bbs_core::event::NostrEvent;
 use nostr_bbs_core::kanban::{
     agent_column, card_to_approve, check_before_move, check_before_pending_move,
-    check_request_form, parse_agent_intent, read_card_result, requests_answering_card,
-    validate_agent_columns, CardInput, KanbanBoard, KanbanCard, PendingMoveState, PinnedRef,
-    RunRef,
+    check_request_form, decision_request_link, evaluate_pending_move, parse_agent_intent,
+    parse_approval_decision, read_card_result, read_signer_note, request_decision,
+    requests_answering_card, validate_agent_columns, CardInput, KanbanBoard, KanbanCard,
+    PendingMoveState, PinnedRef, RunRef,
 };
 use serde_json::Value;
 
@@ -275,4 +276,216 @@ fn card_flow_vectors() {
             assert_eq!(outcome(got), want, "{n}");
         }
     }
+}
+
+#[test]
+fn note_vectors() {
+    for v in vectors("notes") {
+        let shown = read_signer_note(&event(&v));
+        let want = &v["shown"];
+        match shown {
+            Some(note) => {
+                assert_eq!(want["text"], note.text.as_str(), "{}", name(&v));
+                assert_eq!(want["at"], note.at.as_str(), "{}", name(&v));
+            }
+            None => assert!(want.is_null(), "{}", name(&v)),
+        }
+    }
+}
+
+/// The note tags of the vectors: good ones, malformed ones and repeated ones, and
+/// one that claims a decision.
+fn note_tags() -> Vec<Vec<Vec<String>>> {
+    let mut all: Vec<Vec<Vec<String>>> = vectors("notes")
+        .iter()
+        .map(|v| {
+            let mut tags = event(v).tags;
+            tags.retain(|t| t[0] == "note");
+            tags
+        })
+        .filter(|tags| !tags.is_empty())
+        .collect();
+    let claim = ["note", "reject", "2026-01-31T09:30:00Z"].map(String::from);
+    all.push(vec![claim.to_vec()]);
+    all
+}
+
+/// `event` with `tags` before its own or after them.
+fn with_tags(event: &NostrEvent, tags: &[Vec<String>], before: bool) -> NostrEvent {
+    let mut noted = event.clone();
+    let at = if before { 0 } else { noted.tags.len() };
+    noted.tags.splice(at..at, tags.iter().cloned());
+    noted
+}
+
+/// Whatever a note says, and wherever it stands, an intent reads the same.
+#[test]
+fn a_note_changes_nothing_about_an_intent() {
+    for v in vectors("intents") {
+        let plain = event(&v);
+        for tags in note_tags() {
+            for before in [true, false] {
+                assert_eq!(
+                    parse_agent_intent(&with_tags(&plain, &tags, before)),
+                    parse_agent_intent(&plain),
+                    "{}: {tags:?}",
+                    name(&v)
+                );
+            }
+        }
+    }
+}
+
+/// Nor does it change what a decision decides, of which request, or which of two
+/// decisions counts.
+#[test]
+fn a_note_changes_nothing_about_a_decision() {
+    let flows = vectors("card_flows");
+    let request = flows
+        .iter()
+        .flat_map(|v| events(&v["requests"]))
+        .find(|r| read_card_result(r).is_ok())
+        .expect("a request");
+    let of = |tag: &str| {
+        let found = request.tags.iter().find(|t| t[0] == tag);
+        found.map(|t| t[1].clone()).expect("the tag")
+    };
+    let card = KanbanCard {
+        id: "c0".into(),
+        pubkey: "aa".into(),
+        d_tag: of("card_d"),
+        created_at: 1,
+        board: of("board"),
+        column: "triage".into(),
+        title: String::new(),
+        description: String::new(),
+        assignees: vec![],
+        due: None,
+        rank: 0,
+        pending_move: Some((of("target_col"), request.id.clone())),
+        zone: None,
+        deleted: false,
+    };
+    let decision = |id: &str, at: u64, action: &str| NostrEvent {
+        id: id.into(),
+        pubkey: "a1".repeat(32),
+        created_at: at,
+        kind: 31403,
+        tags: vec![
+            vec!["d".into(), of("d")],
+            vec!["e".into(), request.id.clone(), "".into(), "request".into()],
+        ],
+        content: format!(r#"{{"action":"{action}"}}"#),
+        sig: String::new(),
+    };
+    let is_admin = |pk: &str| pk == "a1".repeat(32);
+    let answers = |all: &[NostrEvent]| {
+        (
+            request_decision(&request, all, is_admin),
+            evaluate_pending_move(&card, Some(&request), all, is_admin),
+        )
+    };
+    for (first, second) in [("approve", "reject"), ("reject", "approve")] {
+        let plain = [decision("d1", 5, first), decision("d2", 6, second)];
+        let want = answers(&plain);
+        assert_ne!(want.0, PendingMoveState::Awaiting);
+        assert_eq!(want.1, Some(want.0));
+        for tags in note_tags() {
+            // A note on either, or on both.
+            for which in 1..4 {
+                let noted: Vec<NostrEvent> = plain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        let on = which & (1 << i) != 0;
+                        with_tags(d, if on { &tags } else { &[] }, i == 0)
+                    })
+                    .collect();
+                assert_eq!(answers(&noted), want, "{tags:?}");
+                for (n, p) in noted.iter().zip(&plain) {
+                    assert_eq!(parse_approval_decision(n), parse_approval_decision(p));
+                    assert_eq!(decision_request_link(n), decision_request_link(p));
+                }
+            }
+        }
+    }
+}
+
+/// The relay, the workers, the signer and every tool are without a reader of the
+/// note: only the files that show it name it.
+#[test]
+fn only_what_shows_a_note_reads_it() {
+    fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("a source directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let crates = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    let mut files = Vec::new();
+    for krate in std::fs::read_dir(crates).expect("the crates") {
+        let src = krate.expect("a crate").path().join("src");
+        if src.is_dir() {
+            sources(&src, &mut files);
+        }
+    }
+    let naming = |within: &[&str], words: &[&str]| {
+        let mut named: Vec<String> = files
+            .iter()
+            .map(|path| {
+                let path = path.strip_prefix(crates).unwrap().to_str().unwrap();
+                path.replace('\\', "/")
+            })
+            .filter(|path| {
+                let inside = within.iter().any(|c| path.starts_with(&format!("{c}/")));
+                let code = std::fs::read_to_string(crates.join(path)).expect("a source file");
+                (within.is_empty() || inside) && words.iter().any(|word| code.contains(word))
+            })
+            .collect();
+        named.sort();
+        named
+    };
+    assert_eq!(
+        naming(&[], &["signer_note", "SignerNote", "SIGNER_NOTE"]),
+        [
+            "nostr-bbs-client-core/src/stores/panel_registry.rs",
+            "nostr-bbs-client-core/src/utils/untrusted_text.rs",
+            "nostr-bbs-core/src/kanban.rs",
+            "nostr-bbs-core/src/lib.rs",
+            "nostr-bbs-forum-client/src/pages/board.rs",
+            "nostr-bbs-forum-client/src/pages/governance.rs",
+        ]
+    );
+    // Nor is the tag read by its bare name where an event is judged.
+    let judges = [
+        "nostr-bbs-agent-signer",
+        "nostr-bbs-auth-worker",
+        "nostr-bbs-core",
+        "nostr-bbs-relay-worker",
+    ];
+    assert_eq!(
+        naming(&judges, &["\"note\""]),
+        [
+            "nostr-bbs-core/src/kanban.rs",
+            // NIP-19's `note1…` and two texts for people and tests.
+            "nostr-bbs-core/src/nip19.rs",
+            "nostr-bbs-relay-worker/src/nip11.rs",
+            "nostr-bbs-relay-worker/src/relay_do/reference_lookup_tests.rs",
+        ]
+    );
+    // In the crate that has the rules, it is defined and no rule calls it.
+    let kanban = include_str!("../src/kanban.rs");
+    let calls = kanban
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//") && l.contains("read_signer_note("));
+    assert_eq!(calls.collect::<Vec<_>>().len(), 1);
+    let tag = kanban.lines().filter(|l| {
+        !l.trim_start().starts_with("//")
+            && (l.contains("SIGNER_NOTE_TAG") || l.contains("\"note\""))
+    });
+    assert_eq!(tag.collect::<Vec<_>>().len(), 2);
 }

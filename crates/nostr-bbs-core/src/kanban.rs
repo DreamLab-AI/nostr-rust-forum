@@ -2500,6 +2500,87 @@ pub fn parse_agent_intent(event: &NostrEvent) -> Result<AgentIntent, IntentRefus
     })
 }
 
+// -- A signer's note (proposed, contracts/kanban/v1) ----------------------------------
+
+/// Tag on an agent intent (38000) or a decision (31403): a remark by whoever
+/// signed it, `["note", <text>, <UTC time>]`.
+pub const SIGNER_NOTE_TAG: &str = "note";
+
+/// What a signer remarks on their own event, for people to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerNote {
+    /// The remark: visible text of at most [`MAX_REQUEST_TEXT_CHARS`] characters.
+    pub text: String,
+    /// The time it states, as `2026-01-31T09:30:00Z`.
+    pub at: String,
+}
+
+/// The note of an agent intent or a decision, to be shown as its signer's own
+/// words. `None` for another kind, and for a note that is not exactly the form
+/// above: repeated, with another number of elements, with a text
+/// [`quoted_request_text`] refuses, or with a time that is no UTC time to the
+/// second.
+///
+/// It is for display only. Nothing that admits, refuses, counts or orders an
+/// event may read it: whoever signs an event can write anything here.
+///
+/// ```
+/// use nostr_bbs_core::{read_signer_note, NostrEvent};
+///
+/// let mut decision = NostrEvent {
+///     id: String::new(),
+///     pubkey: String::new(),
+///     created_at: 0,
+///     kind: 31403,
+///     tags: vec![["note", "Confirmed at the desk", "2026-01-31T09:30:00Z"]
+///         .map(String::from)
+///         .to_vec()],
+///     content: String::new(),
+///     sig: String::new(),
+/// };
+/// let note = read_signer_note(&decision).unwrap();
+/// assert_eq!(note.text, "Confirmed at the desk");
+/// decision.tags[0].pop();
+/// assert_eq!(read_signer_note(&decision), None);
+/// ```
+pub fn read_signer_note(event: &NostrEvent) -> Option<SignerNote> {
+    if ![KIND_AGENT_INTENT, crate::governance::KIND_ACTION_RESPONSE].contains(&event.kind) {
+        return None;
+    }
+    let mut notes = tags_named(event, SIGNER_NOTE_TAG);
+    let (Some([_, text, at]), None) = (notes.next().map(Vec::as_slice), notes.next()) else {
+        return None;
+    };
+    (quoted_request_text(text).is_ok() && is_utc_second(at)).then(|| SignerNote {
+        text: text.clone(),
+        at: at.clone(),
+    })
+}
+
+/// Whether `at` is a time that exists, written `YYYY-MM-DDTHH:MM:SSZ`.
+fn is_utc_second(at: &str) -> bool {
+    let form = b"0000-00-00T00:00:00Z";
+    let fits = at.len() == form.len()
+        && at.bytes().zip(form).all(|(c, f)| match f {
+            b'0' => c.is_ascii_digit(),
+            _ => c == *f,
+        });
+    if !fits {
+        return false;
+    }
+    let number = |from: usize, to: usize| at[from..to].parse::<u32>().unwrap_or(u32::MAX);
+    let (year, month, day) = (number(0, 4), number(5, 7), number(8, 10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return false,
+    };
+    (1..=days).contains(&day) && number(11, 13) < 24 && number(14, 16) < 60 && number(17, 19) < 60
+}
+
 // -- Amendment 1.2: results on approval requests --------------------------------------
 
 /// What an agent's approval request says it produced.

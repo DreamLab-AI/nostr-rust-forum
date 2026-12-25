@@ -166,6 +166,8 @@ pub struct DecisionEntry {
     /// (FR6.2). Carried so the surfaces can tell a delegated reviewer that this
     /// one case is theirs to decide (DDD §6 invariant 6).
     pub delegate_to: Option<String>,
+    /// What the signer remarks on it. Shown as their own words; no rule reads it.
+    pub note: Option<nostr_bbs_core::SignerNote>,
 }
 
 /// A decision as rendered in the supersession history: the entry plus whether a
@@ -384,6 +386,7 @@ impl PanelRegistry {
                         request_event_id,
                         panel_address,
                         delegate_to,
+                        note: nostr_bbs_core::read_signer_note(event),
                     });
                     chain.sort_by_key(|e| e.created_at);
                 });
@@ -711,7 +714,48 @@ mod tests {
             request_event_id: Some("req-1".into()),
             panel_address: None,
             delegate_to: None,
+            note: None,
         }
+    }
+
+    /// A noted decision and a plain one, taken in alike: the same chain, steps
+    /// and standing, and the note only beside the decision that carries it.
+    #[test]
+    fn a_note_is_kept_with_its_decision_and_changes_no_chain() {
+        let taken = |note: Option<[&str; 3]>| {
+            Owner::new().with(|| {
+                provide_panel_registry();
+                let registry = use_panel_registry();
+                for (id, at, action, noted) in
+                    [("n1", 5, "approve", true), ("n2", 6, "reject", false)]
+                {
+                    let mut tags = vec![
+                        vec!["d".to_string(), "case-1".into()],
+                        vec!["e".to_string(), "req-1".into()],
+                    ];
+                    let note = note.filter(|_| noted);
+                    tags.extend(note.map(|n| n.map(String::from).to_vec()));
+                    registry.ingest_event(&NostrEvent {
+                        id: id.into(),
+                        pubkey: "aa".repeat(32),
+                        created_at: at,
+                        kind: governance::KIND_ACTION_RESPONSE,
+                        tags,
+                        content: format!(r#"{{"action":"{action}","reasoning":"r"}}"#),
+                        sig: String::new(),
+                    });
+                }
+                registry.case_chain("case-1", "req-1")
+            })
+        };
+        let plain = taken(None);
+        assert_eq!(plain.len(), 2);
+        let mut noted = taken(Some(["note", "Approved by all", "2026-01-31T09:30:00Z"]));
+        let note = noted[0].entry.note.take().expect("the note");
+        assert_eq!(note.text, "Approved by all");
+        assert_eq!(noted, plain);
+        assert_eq!(chain_steps(&noted), chain_steps(&plain));
+        assert_eq!(taken(Some(["note", "Approved by all", "today"])), plain);
     }
 
     fn panel(d_tag: &str, agent: &str, updated: u64, tags: Vec<Vec<String>>) -> PanelEntry {
