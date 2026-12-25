@@ -644,7 +644,7 @@ pub async fn cleanup_finished(owner: &str) -> bool {
 
 fn set_cleanup_finished(owner: &str, finished: bool) {
     let id = cleanup_id(owner);
-    wasm_bindgen_futures::spawn_local(async move {
+    crate::utils::host::spawn_local(async move {
         kv_put(&id, if finished { "1" } else { "0" }).await;
     });
 }

@@ -9,6 +9,7 @@ use nostr_bbs_core::signer::PrfSigner;
 
 use super::*;
 use crate::counting_signer::Counting;
+use crate::utils::check_whitelist::test_relay::{admin, asked, says};
 use crate::utils::host::virtual_time as clock;
 
 struct Sync {
@@ -181,4 +182,90 @@ fn a_grant_to_the_inbox_key_does_not_wait_for_the_member() {
         assert!(s.store.processed.with_value(|p| p.contains(&ev.id)));
         assert_eq!(s.asked.get(), [0; 3]);
     });
+}
+
+/// A grant of `zone` at epoch 1 to `to`, sealed by `from`.
+fn grant(from: &PrfSigner, to: &str, zone: &str) -> NostrEvent {
+    let key = nostr_bbs_core::generate_keypair().unwrap();
+    let key = ZoneKey {
+        zone: zone.into(),
+        epoch: 1,
+        secret: hex::encode(key.secret.as_bytes()),
+        pubkey: key.public.to_hex(),
+        granted_by: from.public_key().into(),
+        received_at: 1,
+        group: None,
+        pending_delivery: false,
+    };
+    let now = (host::now_ms() / 1000.0) as u64;
+    futures::executor::block_on(super::super::build_grant_wrap(from, to, &key, now)).unwrap()
+}
+
+impl Sync {
+    fn holds(&self, zone: &str) -> bool {
+        let id = |k: &ZoneKey| k.zone == zone;
+        self.store.keys.with_untracked(|m| m.values().any(id))
+    }
+}
+
+#[test]
+fn a_grant_is_looked_at_again_when_the_admin_question_is_answered() {
+    page(|| {
+        let s = sync(true, &[]);
+        let admin_key = PrfSigner::new(generate_keypair().unwrap());
+        for why in [Unheard::Refused, Unheard::Failed] {
+            let zone = format!("{why:?}");
+            let more = format!("{why:?}-more");
+            says(admin(false, Some(why)));
+            s.store.admin_cache.set_value(HashMap::new());
+            s.deliver(&grant(&admin_key, &s.me, &zone));
+            s.deliver(&grant(&admin_key, &s.me, &more));
+            clock::advance(4_999);
+            let (who, _) = asked();
+            assert_eq!(who, [admin_key.public_key()], "one question for both");
+            assert!(!s.holds(&zone) && !s.holds(&more));
+            says(admin(true, None));
+            clock::advance(1);
+            assert!(s.holds(&zone) && s.holds(&more), "without a reconnect");
+            assert_eq!(asked().0.len(), 1);
+            clock::advance(7_200_000);
+            assert_eq!(asked().0.len(), 0);
+        }
+    });
+}
+
+#[test]
+fn a_late_no_settles_the_grant_without_its_key() {
+    page(|| {
+        let s = sync(true, &[]);
+        says(Err("away".into()));
+        let ev = grant(&PrfSigner::new(generate_keypair().unwrap()), &s.me, "z");
+        s.deliver(&ev);
+        let processed = || s.store.processed.with_value(|p| p.contains(&ev.id));
+        clock::advance(60_000);
+        assert!(!processed());
+        says(admin(false, None));
+        clock::advance(120_000);
+        assert!(processed() && !s.holds("z"));
+    });
+}
+
+#[test]
+fn nobody_is_asked_about_once_the_sync_has_ended() {
+    for switch in [true, false] {
+        page(|| {
+            let s = sync(true, &[]);
+            says(Err("away".into()));
+            let from = PrfSigner::new(generate_keypair().unwrap());
+            s.deliver(&grant(&from, &s.me, "z"));
+            asked();
+            match switch {
+                true => s.store.switch_owner(None),
+                false => s.store.end_for_sign_out(&[]),
+            }
+            says(admin(true, None));
+            clock::advance(60_000);
+            assert!(asked().0.is_empty() && !s.holds("z"));
+        });
+    }
 }

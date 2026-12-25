@@ -20,7 +20,10 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
     with one is told what an unsigned question is.
   - When a signed question fails, the clients ask once unsigned, so access loads all the same, and leave open whether the key
     is an admin: they ask again after 5 s, 30 s, 2 min and then every 10 min. When the relay refuses the signature (401), a
-    warning says that the device's clock may be wrong. A failed question used to stand until the page was loaded again.
+    warning says that the device's clock may be wrong, once per browser session, and the later questions are an hour apart.
+    A zone key granted by such an admin meanwhile is looked at again as soon as the question is answered, not at the next
+    reconnect, and grants by the same admin wait for one question. A failed question used to stand until the page was
+    loaded again.
   - `isWhitelisted` is the whitelist row alone, as the relay admits events and gift wraps. For everybody but an admin
     without an unexpired row nothing changes, and `nostr-bbs-client-core` no longer calls such an admin reachable by
     direct message.

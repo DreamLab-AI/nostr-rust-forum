@@ -52,9 +52,27 @@ impl Answer {
     }
 }
 
-/// How long to wait before asking again, after `failed` earlier waits.
-pub fn wait_ms(failed: usize) -> i32 {
-    *[5_000, 30_000, 120_000].get(failed).unwrap_or(&600_000)
+/// How long to wait before asking again, after `failed` earlier waits. A wrong clock
+/// is seldom put right by itself, so a refused signature is soon tried once an hour only.
+pub fn wait_ms(failed: usize, why: Unheard) -> i32 {
+    let at_last = match why {
+        Unheard::Refused => 3_600_000,
+        Unheard::Failed => 600_000,
+    };
+    *[5_000, 30_000, 120_000].get(failed).unwrap_or(&at_last)
+}
+
+/// Whether `pubkey` is an admin, or why that stays open.
+///
+/// # Errors
+///
+/// The relay did not say; ask again after [`wait_ms`].
+pub async fn ask_is_admin(pubkey: &str, signer: Option<&dyn Signer>) -> Result<bool, Unheard> {
+    let answer = check_whitelist(pubkey, signer).await;
+    let answer = answer.map_err(|_| Unheard::Failed)?;
+    answer
+        .is_admin()
+        .ok_or(answer.unheard.unwrap_or(Unheard::Failed))
 }
 
 /// The relay's answer about `pubkey`, signed by `signer` where that disturbs
@@ -65,6 +83,10 @@ pub fn wait_ms(failed: usize) -> i32 {
 ///
 /// The relay could not be reached or gave no answer: not a "no".
 pub async fn check_whitelist(pubkey: &str, signer: Option<&dyn Signer>) -> Result<Answer, String> {
+    #[cfg(test)]
+    if let Some(said) = test_relay::answer(pubkey) {
+        return said;
+    }
     let url = format!(
         "{}/api/check-whitelist?pubkey={pubkey}",
         crate::utils::relay_url::relay_api_base()
@@ -105,6 +127,47 @@ async fn signed_then_unsigned(
     };
     let body = unsigned.await?;
     Ok(Answer { body, unheard })
+}
+
+/// A relay for tests of what asks it: what it will say, and when it was asked.
+#[cfg(test)]
+pub(crate) mod test_relay {
+    use super::{Answer, Unheard};
+    use std::cell::RefCell;
+
+    type Said = Result<Answer, String>;
+
+    thread_local! {
+        static SAYS: RefCell<Option<Said>> = const { RefCell::new(None) };
+        static ASKED: RefCell<Vec<(String, f64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// From now on every question is answered so.
+    pub(crate) fn says(said: Said) {
+        SAYS.with(|s| *s.borrow_mut() = Some(said));
+    }
+
+    pub(crate) fn admin(is_admin: bool, unheard: Option<Unheard>) -> Said {
+        let body = serde_json::json!({ "isAdmin": is_admin, "access": { "home": true } });
+        Ok(Answer { body, unheard })
+    }
+
+    /// Whom it was asked about since the last call, and the times, in seconds from the first.
+    pub(crate) fn asked() -> (Vec<String>, Vec<u64>) {
+        let asked = ASKED.with(|a| std::mem::take(&mut *a.borrow_mut()));
+        let from = asked.first().map_or(0.0, |(_, at)| *at);
+        asked
+            .into_iter()
+            .map(|(who, at)| (who, ((at - from) / 1000.0) as u64))
+            .unzip()
+    }
+
+    pub(super) fn answer(pubkey: &str) -> Option<Said> {
+        let said = SAYS.with(|s| s.borrow().clone())?;
+        let now = crate::utils::host::now_ms();
+        ASKED.with(|a| a.borrow_mut().push((pubkey.to_string(), now)));
+        Some(said)
+    }
 }
 
 #[cfg(test)]
@@ -189,7 +252,10 @@ mod tests {
 
     #[test]
     fn the_waits_grow_and_then_stay() {
-        let waits: Vec<_> = (0..5).map(wait_ms).collect();
-        assert_eq!(waits, [5_000, 30_000, 120_000, 600_000, 600_000]);
+        let waits = |why| (0..5).map(|n| wait_ms(n, why)).collect::<Vec<_>>();
+        let failed = [5_000, 30_000, 120_000, 600_000, 600_000];
+        assert_eq!(waits(Unheard::Failed), failed);
+        let refused = [5_000, 30_000, 120_000, 3_600_000, 3_600_000];
+        assert_eq!(waits(Unheard::Refused), refused);
     }
 }

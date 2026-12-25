@@ -41,6 +41,7 @@ use super::{is_zone_message, read_outcome, resolve_event, validate_grant, ZoneKe
 use crate::dm::opening;
 use crate::relay::{EventCallback, Filter, RelayConnection};
 use crate::stores::indexed_db::{ForumDb, MintPut, ZoneKeyPut};
+use crate::utils::check_whitelist::{ask_is_admin, wait_ms, Unheard};
 use crate::utils::host::{self, spawn_local};
 
 /// `zone_kv` id holding the ids of gift wraps already unwrapped here, for the
@@ -188,6 +189,9 @@ pub struct ZoneKeyStore {
     /// swept once its id is here.
     inbox_granted: StoredValue<HashSet<String>>,
     admin_cache: StoredValue<HashMap<String, bool>>,
+    /// By sealer, the grants that wait to hear whether it is an admin. While a
+    /// sealer is here the relay is asked about it, once for all of them.
+    waiting_for_admin: StoredValue<HashMap<String, Vec<WrapJob>>, leptos::prelude::LocalStorage>,
     /// "Granted from this device", shared by every Encryption-tab card.
     grants: StoredValue<Arc<GrantLedger>>,
     /// The lease the grant sync is running for.
@@ -268,6 +272,7 @@ impl ZoneKeyStore {
             noted: StoredValue::new(HashSet::new()),
             inbox_granted: StoredValue::new(HashSet::new()),
             admin_cache: StoredValue::new(HashMap::new()),
+            waiting_for_admin: StoredValue::new_local(HashMap::new()),
             grants: StoredValue::new(Arc::new(GrantLedger::default())),
             sync_for: StoredValue::new(None),
             grant_subs: StoredValue::new(Vec::new()),
@@ -383,6 +388,7 @@ impl ZoneKeyStore {
         // running finish and are ignored (their lease is no longer current),
         // and their slots belong to the old generation.
         self.wrap_queue.update_value(WrapQueue::reset);
+        self.waiting_for_admin.set_value(HashMap::new());
         self.seen_wraps.set_value(HashSet::new());
         self.reconfirm.set_value(false);
         self.reconfirmed.set_value(HashSet::new());
@@ -445,6 +451,7 @@ impl ZoneKeyStore {
     pub(super) fn end_for_sign_out(&self, unmark: &[String]) {
         self.stop_grant_sync();
         self.wrap_queue.update_value(WrapQueue::reset);
+        self.waiting_for_admin.set_value(HashMap::new());
         self.processed.update_value(|s| {
             for id in unmark {
                 s.remove(id);
@@ -1915,9 +1922,9 @@ impl ZoneKeyStore {
         }
         // A grant is marked processed only once its outcome is final. An
         // unreachable admin check or a key that did not reach IndexedDB leaves
-        // the wrap unmarked, so the next session retries instead of losing the
-        // key for good.
-        let admin = self.sealer_is_admin(&sealer).await;
+        // the wrap unmarked, so it is retried instead of losing the key for
+        // good: on this page once the relay has answered, or next session.
+        let admin = self.admin_or_wait(&sealer, job).await;
         let (valid, persisted, stored, grant_id) = match admin {
             None => (false, false, false, None),
             Some(is_admin) => match validate_grant(&rumor, &sealer, is_admin, now_secs()) {
@@ -1987,6 +1994,77 @@ impl ZoneKeyStore {
             }
         }
         outcome
+    }
+
+    /// [`Self::sealer_is_admin`] for the grant in `job`. While that is open the
+    /// grant is kept, and processed again when the relay has answered.
+    async fn admin_or_wait(&self, sealer: &str, job: &WrapJob) -> Option<bool> {
+        let being_asked = || {
+            self.waiting_for_admin
+                .with_value(|w| w.contains_key(sealer))
+        };
+        let why = match self.known_admin(sealer) {
+            Some(known) => return Some(known),
+            None if being_asked() => Unheard::Failed,
+            None => match self.ask_sealer(sealer).await {
+                Ok(is_admin) => return Some(is_admin),
+                Err(why) => why,
+            },
+        };
+        if !self.is_current(&job.lease) {
+            return None;
+        }
+        let first = !being_asked();
+        self.waiting_for_admin.update_value(|waiting| {
+            let jobs = waiting.entry(sealer.to_string()).or_default();
+            if jobs.iter().all(|j| j.ev.id != job.ev.id) {
+                jobs.push(job.clone());
+            }
+        });
+        if first {
+            let (store, sealer, lease) = (*self, sealer.to_string(), job.lease.clone());
+            spawn_local(async move { store.ask_until_answered(&sealer, &lease, why).await });
+        }
+        None
+    }
+
+    /// Ask about `sealer` until the relay answers or the grant sync ends, then
+    /// process the grants that waited for it.
+    async fn ask_until_answered(&self, sealer: &str, lease: &Lease, mut why: Unheard) {
+        let wanted = || {
+            let waits = self
+                .waiting_for_admin
+                .try_with_value(|w| w.contains_key(sealer));
+            self.is_current(lease) && waits == Some(true)
+        };
+        for failed in 0.. {
+            host::sleep(wait_ms(failed, why)).await;
+            if !wanted() {
+                return;
+            }
+            match self.ask_sealer(sealer).await {
+                Ok(_) => break,
+                Err(still) => why = still,
+            }
+        }
+        if !wanted() {
+            return;
+        }
+        let waited = self
+            .waiting_for_admin
+            .try_update_value(|w| w.remove(sealer))
+            .flatten();
+        for job in waited.unwrap_or_default() {
+            // A replay may have queued it meanwhile.
+            let first = self
+                .seen_wraps
+                .try_update_value(|s| s.insert(job.ev.id.clone()));
+            if first == Some(true) {
+                super::public_inbox::sweep_wrap_started();
+                self.note_backlog(lease, |b, _| b.wrap_started());
+                self.enqueue_wrap(job);
+            }
+        }
     }
 
     /// An NIP-171 epoch ticket (ADR-2028 decision 2): opened with its
@@ -2344,19 +2422,29 @@ impl ZoneKeyStore {
     /// Whether `pubkey` is a relay admin, or `None` when the relay could not
     /// be asked. Only definite answers are cached (per session).
     pub async fn sealer_is_admin(&self, pubkey: &str) -> Option<bool> {
-        if let Some(v) = self.admin_cache.with_value(|m| m.get(pubkey).copied()) {
-            return Some(v);
+        match self.known_admin(pubkey) {
+            Some(known) => Some(known),
+            None => self.ask_sealer(pubkey).await.ok(),
         }
+    }
+
+    fn known_admin(&self, pubkey: &str) -> Option<bool> {
+        self.admin_cache.with_value(|m| m.get(pubkey).copied())
+    }
+
+    /// Ask the relay whether `pubkey` is an admin, or say why that stays open.
+    async fn ask_sealer(&self, pubkey: &str) -> Result<bool, Unheard> {
         // Bounded: the fetch has no timeout of its own, and a hung check
         // would hold an unwrap slot (finding 4).
         let signer = self.grant_signer.get_value();
-        let v = with_timeout(fetch_is_admin(pubkey, signer), ADMIN_CHECK_TIMEOUT_MS)
+        let asked = ask_is_admin(pubkey, signer.as_deref());
+        let v = with_timeout(asked, ADMIN_CHECK_TIMEOUT_MS)
             .await
-            .flatten()?;
+            .unwrap_or(Err(Unheard::Failed))?;
         self.admin_cache.update_value(|m| {
             m.insert(pubkey.to_string(), v);
         });
-        Some(v)
+        Ok(v)
     }
 
     /// Pubkeys this admin has granted `(zone, epoch)` to, on this device.
@@ -2510,8 +2598,7 @@ pub(crate) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output
 }
 
 pub(super) async fn fetch_is_admin(pubkey: &str, signer: Option<Rc<dyn Signer>>) -> Option<bool> {
-    let answer = crate::utils::check_whitelist::check_whitelist(pubkey, signer.as_deref()).await;
-    answer.ok()?.is_admin()
+    ask_is_admin(pubkey, signer.as_deref()).await.ok()
 }
 
 // -- Context -----------------------------------------------------------------

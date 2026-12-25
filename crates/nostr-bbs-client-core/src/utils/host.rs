@@ -36,6 +36,19 @@ pub async fn within<T>(ms: i32, task: impl Future<Output = T>) -> Option<T> {
     }
 }
 
+/// Resolve after `ms` milliseconds.
+pub async fn sleep(ms: i32) {
+    let _ = within(ms, std::future::pending::<()>()).await;
+}
+
+/// Write to the console as an error.
+pub fn error(line: &str) {
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::error_1(&line.into());
+    #[cfg(not(target_arch = "wasm32"))]
+    virtual_time::record(line);
+}
+
 /// Write to the console at its ordinary level.
 pub fn log(line: &str) {
     #[cfg(target_arch = "wasm32")]

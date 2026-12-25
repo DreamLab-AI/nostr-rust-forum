@@ -15,6 +15,8 @@ use crate::stores::zones::{load_zones, Zone};
 use crate::toast::ToastVariant;
 #[cfg(not(feature = "dev-auth"))]
 use crate::utils::check_whitelist::{check_whitelist, wait_ms, Unheard, CLOCK_WARNING};
+#[cfg(not(feature = "dev-auth"))]
+use crate::utils::host;
 
 /// Friendly copy shown to the user when the whitelist/access lookup fails.
 ///
@@ -255,6 +257,8 @@ pub fn provide_zone_access() {
     let resolved_key = RwSignal::new(None::<String>);
     #[cfg(not(feature = "dev-auth"))]
     let request_id = RwSignal::new(0_u64);
+    #[cfg(not(feature = "dev-auth"))]
+    let clock_warned = StoredValue::new(clock_warned_before());
     let refresh_trigger = RwSignal::new(0u32);
 
     let home = Memo::new(move |_| flags.get().0);
@@ -325,7 +329,6 @@ pub fn provide_zone_access() {
                         || pubkey.try_get_untracked().flatten().as_ref() != Some(&pk)
                 };
                 let mut last = None;
-                let mut warned = false;
                 for failed in 0.. {
                     let response = fetch_user_access(&pk, auth.get_signer()).await;
                     if stale() {
@@ -333,9 +336,11 @@ pub fn provide_zone_access() {
                     }
                     let ask_again = match response {
                         Ok(found) => {
-                            if found.unheard == Some(Unheard::Refused) && !warned {
-                                warned = true;
+                            if found.unheard == Some(Unheard::Refused) && !clock_warned.get_value()
+                            {
                                 if let Some(toasts) = toasts {
+                                    clock_warned.set_value(true);
+                                    note_clock_warned();
                                     toasts.show_for(
                                         CLOCK_WARNING,
                                         ToastVariant::Warning,
@@ -346,35 +351,30 @@ pub fn provide_zone_access() {
                             // The same answer again must not wake what reads it.
                             if last.as_ref() != Some(&found.access) {
                                 let (h, d, m, admin, cohorts) = found.access.clone();
-                                web_sys::console::log_1(
-                                    &format!(
-                                        "[zone_access] flags for {}: home={}, members={}, private={}, admin={}, cohorts={:?}",
-                                        crate::utils::Abbrev::Name.apply(&pk), h, d, m, admin, cohorts
-                                    )
-                                    .into(),
-                                );
+                                host::log(&format!(
+                                    "[zone_access] flags for {}: home={}, members={}, private={}, admin={}, cohorts={:?}",
+                                    crate::utils::Abbrev::Name.apply(&pk), h, d, m, admin, cohorts
+                                ));
                                 flags_sig.set((h, d, m));
                                 admin_sig.set(admin);
                                 cohorts_set.set(cohorts);
                                 resolved_key.set(Some(pk.clone()));
                                 last = Some(found.access);
                             }
-                            found.ask_again
+                            found.unheard.filter(|_| found.ask_again)
                         }
                         Err(e) => {
-                            web_sys::console::error_1(
-                                &format!("[zone_access] failed to fetch access: {e}").into(),
-                            );
-                            true
+                            host::error(&format!("[zone_access] failed to fetch access: {e}"));
+                            Some(Unheard::Failed)
                         }
                     };
                     if !loaded_sig.get_untracked() {
                         loaded_sig.set(true);
                     }
-                    if !ask_again {
+                    let Some(why) = ask_again else {
                         return;
-                    }
-                    crate::zone_crypto::store::sleep_ms(wait_ms(failed)).await;
+                    };
+                    host::sleep(wait_ms(failed, why)).await;
                     if stale() {
                         return;
                     }
@@ -401,6 +401,32 @@ struct FoundAccess {
     ask_again: bool,
 }
 
+/// Set in the browser's session storage once [`CLOCK_WARNING`] was shown, so that a page
+/// loaded again does not repeat it.
+#[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
+const CLOCK_WARNED_KEY: &str = "nostr_bbs_clock_warned";
+
+#[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
+fn session_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.session_storage().ok().flatten()
+}
+
+#[cfg(not(feature = "dev-auth"))]
+fn clock_warned_before() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return session_storage().is_some_and(|s| matches!(s.get_item(CLOCK_WARNED_KEY), Ok(Some(_))));
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
+#[cfg(not(feature = "dev-auth"))]
+fn note_clock_warned() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = session_storage() {
+        let _ = storage.set_item(CLOCK_WARNED_KEY, "1");
+    }
+}
+
 /// Fetch the user's access flags from the relay's check-whitelist endpoint.
 ///
 /// Parses the `access` object first (new format). Falls back to normalizing
@@ -415,7 +441,7 @@ async fn fetch_user_access(
     let answer = check_whitelist(pubkey, signer.as_deref())
         .await
         .map_err(|e| {
-            web_sys::console::error_1(&format!("[zone_access] check-whitelist: {e}").into());
+            host::error(&format!("[zone_access] check-whitelist: {e}"));
             ACCESS_LOAD_ERROR.to_string()
         })?;
     Ok(FoundAccess {
@@ -565,19 +591,102 @@ mod tests {
         assert!(!has_current_lookup(true, None, "a"));
     }
 
-    /// The loading runs in a browser only: access is shown before the admin question
-    /// is put again, a refused signature is said, and an old session stops asking.
-    #[test]
-    fn an_open_admin_question_does_not_hold_up_access() {
-        let source = include_str!("zone_access.rs");
-        let load = &source[source.find("for failed in 0..").unwrap()..];
-        let load = &load[..load.find("} else {\n            flags.set").unwrap()];
-        let at = |part: &str| load.find(part).unwrap_or_else(|| panic!("no {part}"));
-        assert!(at("found.unheard == Some(Unheard::Refused)") < at("CLOCK_WARNING,"));
-        assert!(at("loaded_sig.set(true)") < at("if !ask_again {"));
-        let wait = at("sleep_ms(wait_ms(failed))");
-        assert!(at("if !ask_again {") < wait);
-        assert!(load[wait..].contains("if stale() {"));
+    /// The loading as a page runs it, on a clock the test moves.
+    #[cfg(not(feature = "dev-auth"))]
+    mod loading {
+        use super::*;
+        use crate::toast::{provide_toasts, use_toasts};
+        use crate::utils::check_whitelist::test_relay::{admin, asked, says};
+        use crate::utils::host::virtual_time as clock;
+
+        fn page(test: impl FnOnce(ZoneAccess)) {
+            clock::install();
+            Owner::new().with(|| {
+                provide_context(crate::auth::AuthStore::signed_in_for_tests(false));
+                provide_toasts();
+                provide_zone_access();
+                clock::settle();
+                test(use_zone_access());
+            });
+        }
+
+        fn times() -> Vec<u64> {
+            asked().1
+        }
+
+        #[test]
+        fn a_failed_load_is_put_again_until_it_is_answered() {
+            says(Err("away".into()));
+            page(|access| {
+                assert!(
+                    access.loaded.get_untracked(),
+                    "the page does not wait for it"
+                );
+                assert_eq!(access.flags.get_untracked(), (false, false, false));
+                clock::advance(1_500_000);
+                assert_eq!(times(), [0, 5, 35, 155, 755, 1355]);
+                says(admin(true, None));
+                clock::advance(600_000);
+                assert!(access.home.get_untracked() && access.is_admin.get_untracked());
+                assert_eq!(times().len(), 1);
+                clock::advance(7_200_000);
+                assert!(times().is_empty(), "answered: not asked again");
+            });
+        }
+
+        #[test]
+        fn an_open_admin_question_does_not_hold_up_access() {
+            says(admin(false, Some(Unheard::Failed)));
+            page(|access| {
+                assert!(access.loaded.get_untracked() && access.home.get_untracked());
+                says(admin(true, None));
+                clock::advance(5_000);
+                assert!(access.is_admin.get_untracked());
+            });
+        }
+
+        #[test]
+        fn a_refused_signature_is_said_once_and_asked_about_ever_less_often() {
+            says(admin(false, Some(Unheard::Refused)));
+            page(|access| {
+                let warnings = || {
+                    let toasts = use_toasts().toasts();
+                    toasts
+                        .with_untracked(|l| l.iter().filter(|t| t.message == CLOCK_WARNING).count())
+                };
+                assert_eq!(warnings(), 1);
+                clock::advance(7_400_000);
+                assert_eq!(times(), [0, 5, 35, 155, 3755, 7355]);
+                assert_eq!(warnings(), 0, "shown and gone");
+                access.refresh();
+                clock::settle();
+                assert_eq!(times().len(), 1);
+                assert_eq!(warnings(), 0, "not again for another load");
+            });
+        }
+
+        #[test]
+        fn a_refused_signature_is_said_to_a_known_admin_too() {
+            says(admin(true, Some(Unheard::Refused)));
+            page(|_| {
+                let toasts = use_toasts().toasts();
+                assert!(toasts.with_untracked(|l| l.iter().any(|t| t.message == CLOCK_WARNING)));
+                clock::advance(7_200_000);
+                assert_eq!(times(), [0], "nothing is open");
+            });
+        }
+
+        #[test]
+        fn a_load_that_a_newer_one_replaced_stops_asking() {
+            says(Err("away".into()));
+            page(|access| {
+                access.refresh();
+                clock::settle();
+                times();
+                clock::advance(5_000);
+                assert_eq!(times().len(), 1);
+            });
+        }
     }
 
     fn locked_zone(id: &str, cohort: &str) -> Zone {

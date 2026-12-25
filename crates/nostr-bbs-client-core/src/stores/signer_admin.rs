@@ -21,7 +21,7 @@ use nostr_bbs_core::signer::Signer;
 
 use crate::utils::check_whitelist::unasked;
 #[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
-use crate::utils::check_whitelist::{check_whitelist, wait_ms};
+use crate::utils::check_whitelist::{check_whitelist, wait_ms, Unheard};
 
 /// Reactive per-pubkey admin answers, keyed by lowercase hex pubkey.
 #[derive(Clone, Copy)]
@@ -104,9 +104,12 @@ impl SignerAdminCache {
     fn fetch(&self, pubkey: String, signer: Option<Rc<dyn Signer>>, signed: bool) {
         let cache = *self;
         leptos::task::spawn_local(async move {
-            let why = match check_whitelist(&pubkey, signer.as_deref()).await {
+            let (why, words) = match check_whitelist(&pubkey, signer.as_deref()).await {
                 // Left without an entry: "not answered yet", never "no".
-                Ok(answer) if answer.ask_again() => format!("{:?}", answer.unheard),
+                Ok(answer) if answer.ask_again() => {
+                    let why = answer.unheard.unwrap_or(Unheard::Failed);
+                    (why, format!("{why:?}"))
+                }
                 Ok(answer) => {
                     cache.known.update(|k| {
                         // An unsigned "no" may arrive after a signed "yes".
@@ -114,18 +117,19 @@ impl SignerAdminCache {
                     });
                     return;
                 }
-                Err(e) => e,
+                Err(e) => (Unheard::Failed, e),
             };
             web_sys::console::warn_1(
-                &format!("[signer_admin] check-whitelist failed, asked again later: {why}").into(),
+                &format!("[signer_admin] check-whitelist failed, asked again later: {words}")
+                    .into(),
             );
-            cache.ask_again_later(pubkey, signed);
+            cache.ask_again_later(pubkey, signed, why);
         });
     }
 
     /// Puts a failed question again after a wait, with the signer of that moment.
     #[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
-    fn ask_again_later(self, pubkey: String, signed: bool) {
+    fn ask_again_later(self, pubkey: String, signed: bool, why: Unheard) {
         let failed = self.failed.try_update_value(|f| {
             let n = f.entry(pubkey.clone()).or_default();
             *n += 1;
@@ -144,7 +148,7 @@ impl SignerAdminCache {
                     self.request([asked.0.as_str()]);
                 }
             },
-            wait_ms(failed),
+            wait_ms(failed, why),
         );
     }
 
@@ -209,11 +213,11 @@ mod tests {
         let fetch = body_of("    fn fetch(&self, pubkey");
         let open = fetch.find("Ok(answer) if answer.ask_again() =>").unwrap();
         assert!(open < fetch.find("cache.known.update").unwrap());
-        assert!(fetch.contains("cache.ask_again_later(pubkey, signed);"));
+        assert!(fetch.contains("cache.ask_again_later(pubkey, signed, why);"));
         let later = body_of("    fn ask_again_later(");
         assert!(later.contains("try_update_value(|r| r.remove(&asked))"));
         assert!(later.contains("self.request([asked.0.as_str()]);"));
-        assert!(later.contains("wait_ms(failed)"));
+        assert!(later.contains("wait_ms(failed, why)"));
     }
 
     #[test]
