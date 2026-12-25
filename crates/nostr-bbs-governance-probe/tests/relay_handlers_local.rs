@@ -68,9 +68,31 @@ fn print_the_keys() {
         ("MEMBER_PK", "RELAY_MEMBER_SK"),
         ("WRITER_PK", "RELAY_WRITER_SK"),
         ("READER_PK", "RELAY_READER_SK"),
+        ("SUSPENDED_PK", "RELAY_SUSPENDED_SK"),
     ] {
         println!("{name}={}", Identity::from_env(var).unwrap().pubkey());
     }
+}
+
+#[test]
+#[ignore = "needs a local relay: scripts/tests/relay-handlers-local-relay.sh"]
+fn a_signed_question_about_a_listed_admin_is_answered_by_who_asks() {
+    let base = local_relay().replacen("ws://", "http://", 1);
+    let listed = std::env::var("RELAY_LISTED_PK").unwrap();
+    let url = format!("{base}/api/check-whitelist?pubkey={listed}");
+    on_one_thread(async {
+        let http = Http::new().unwrap();
+        for (asker, told) in [
+            ("RELAY_STRANGER_SK", false),
+            ("RELAY_MEMBER_SK", true),
+            ("RELAY_SUSPENDED_SK", false),
+        ] {
+            let id = Identity::from_env(asker).unwrap();
+            let answer = http.get_signed(&id, &url).await.unwrap();
+            assert_eq!(answer.status, 200, "{asker}: {}", answer.body);
+            assert_eq!(answer.body["isAdmin"], told, "{asker}: {}", answer.body);
+        }
+    });
 }
 
 #[test]

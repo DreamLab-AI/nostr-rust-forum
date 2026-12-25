@@ -246,7 +246,8 @@ anybody can write anything in their own.
   reader says so in its place.
 - **Where a reader limits the notes it lists**, those on intents and those on decisions
   are counted apart: any member may send an intent, and must not push an approver's note
-  out of sight.
+  out of sight. With a limit of five, five newer decisions by other admins or reviewers
+  still push a note off the card; the signed decision itself stays on record.
 
 A reader or relay that does not know the tag ignores it, as it does any other tag it
 does not know. The vectors under `notes` give what is shown.

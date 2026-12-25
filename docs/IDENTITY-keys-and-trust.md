@@ -147,7 +147,7 @@ stored event, a gift wrap addressed to one of their recipient keys, or an id the
 (`member_deletion_gate`, `:3349`, called at `:1320-1321`); a member cannot delete a migrated post. Admin standing is
 the static `ADMIN_PUBKEYS` set plus the D1 `is_admin` flag (`admin_standing` in `auth.rs`), which the relay's gates read.
 `GET /api/check-whitelist` reports as `isAdmin` the flag of an unexpired row, and the static set to those who may know
-(`may_hear_of_listed` in `whitelist.rs`: the key itself, a member or a listed admin, by a signed question). That endpoint is what the
+(`listed_as_told` in `whitelist.rs`: the key itself, a listed admin or a member who is not suspended, by a signed question). That endpoint is what the
 forum client uses to decide whose deletion of a sealed original to honour (`stores/signer_admin.rs:108`). The client cannot
 identify TL3 moderators at all (`known-findings.md` KF-27).
 

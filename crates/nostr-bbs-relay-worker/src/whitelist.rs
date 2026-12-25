@@ -24,6 +24,14 @@ use crate::zone_rotation::{self as rotation, ReadScope};
 struct CohortRow {
     cohorts: String,
     is_admin: Option<i32>,
+    suspended_until: Option<f64>,
+}
+
+impl CohortRow {
+    /// As `trust::check_suspension` reads it for the events of this key.
+    fn is_suspended(&self, now: u64) -> bool {
+        self.suspended_until.is_some_and(|until| until as u64 > now)
+    }
 }
 
 #[derive(Deserialize)]
@@ -130,8 +138,8 @@ struct SetAdminBody {
 ///
 /// Anybody may ask, and is told of the whitelist row. That a key is an admin by
 /// `ADMIN_PUBKEYS` alone is told only to an asker who signs the question (NIP-98)
-/// and is that key, a member or an admin: a stranger could otherwise find the
-/// operators' keys by trying. See [`check_whitelist_body`].
+/// and is that key, a member who is not suspended or a listed admin: a stranger
+/// could otherwise find the operators' keys by trying. See [`check_whitelist_body`].
 pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let pubkey = url
@@ -163,15 +171,13 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
         Some(asker) => unexpired_row(asker, env).await,
         None => Ok(None),
     };
-    let told = may_hear_of_listed(
+    let listed = listed_as_told(
         asker.as_deref(),
         &pubkey,
         asker_row,
-        asker
-            .as_deref()
-            .is_some_and(|a| auth::is_listed_admin(a, env)),
+        auth::js_now_secs(),
+        |key| auth::is_listed_admin(key, env),
     )?;
-    let listed = auth::is_listed_admin(&pubkey, env) && told;
     // True when the pubkey is a config-declared gift-wrap recipient
     // (`INGRESS_RECIPIENTS`). Independent of `isWhitelisted`: it grants
     // no access, it only says wraps addressed to this key are admitted.
@@ -187,25 +193,31 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
 /// The whitelist row of `pubkey`, unless it has expired.
 async fn unexpired_row(pubkey: &str, env: &Env) -> Result<Option<CohortRow>> {
     env.d1("DB")?
-        .prepare("SELECT cohorts, is_admin FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
+        .prepare("SELECT cohorts, is_admin, suspended_until FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
         .bind(&[js_str(pubkey), js_f64(auth::js_now_secs() as f64)])?
         .first::<CohortRow>(None)
         .await
 }
 
-/// Whether `asker`, who signed the question, may hear that `asked` is an admin by
-/// `ADMIN_PUBKEYS`: the key itself, a member (`row`, unexpired) or a listed admin.
-/// `Err` when the row could not be read, which is no "no".
-fn may_hear_of_listed(
+/// Whether `asked` is an admin by `ADMIN_PUBKEYS`, as far as `asker`, who signed
+/// the question, may hear: the key itself, a listed admin, or a member
+/// (`asker_row`, unexpired) who is not suspended at `now`. `listed` says whether
+/// `ADMIN_PUBKEYS` names a key. `Err` when the row could not be read, which is no
+/// "no".
+fn listed_as_told(
     asker: Option<&str>,
     asked: &str,
-    row: Result<Option<CohortRow>>,
-    asker_listed: bool,
+    asker_row: Result<Option<CohortRow>>,
+    now: u64,
+    listed: impl Fn(&str) -> bool,
 ) -> Result<bool> {
     let Some(asker) = asker else {
         return Ok(false);
     };
-    Ok(asker.eq_ignore_ascii_case(asked) || asker_listed || row?.is_some())
+    let may_hear = asker.eq_ignore_ascii_case(asked)
+        || listed(asker)
+        || asker_row?.is_some_and(|row| !row.is_suspended(now));
+    Ok(may_hear && listed(asked))
 }
 
 /// What `GET /api/check-whitelist` says of a key. `entry` is the lookup of its
@@ -823,6 +835,14 @@ mod tests {
         Ok(Some(CohortRow {
             cohorts: cohorts.into(),
             is_admin: Some(is_admin),
+            suspended_until: None,
+        }))
+    }
+
+    fn suspended(until: f64, is_admin: i32) -> Result<Option<CohortRow>> {
+        Ok(Some(CohortRow {
+            suspended_until: Some(until),
+            ..row("[]", is_admin).unwrap().unwrap()
         }))
     }
 
@@ -866,19 +886,37 @@ mod tests {
         let failed = || Err(worker::Error::RustError("D1 is away".into()));
         assert!(check_whitelist_body(failed(), false, false).is_err());
         assert!(check_whitelist_body(failed(), true, false).is_err());
-        assert!(may_hear_of_listed(Some("aa"), "bb", failed(), false).is_err());
+        assert!(listed_as_told(Some("aa"), "bb", failed(), 100, |_| false).is_err());
     }
 
     /// Who hears of an admin by `ADMIN_PUBKEYS`: nobody who has not signed, and no
     /// stranger who has.
     #[test]
     fn only_the_key_itself_a_member_and_an_admin_hear_of_a_listed_admin() {
-        let hears = |asker, row, listed| may_hear_of_listed(asker, "Aa", row, listed).unwrap();
-        assert!(!hears(None, Ok(None), false));
-        assert!(!hears(Some("bb"), Ok(None), false));
-        assert!(hears(Some("aa"), Ok(None), false));
-        assert!(hears(Some("bb"), row("[]", 0), false));
-        assert!(hears(Some("bb"), Ok(None), true));
+        // `ADMIN_PUBKEYS` names aa and cc. The key asked about is listed, which must
+        // not pass for the asker's being so.
+        let listed = |key: &str| ["aa", "cc"].contains(&key.to_ascii_lowercase().as_str());
+        let hears = |asker, row| listed_as_told(asker, "Aa", row, 100, listed).unwrap();
+        assert!(!hears(None, Ok(None)));
+        assert!(!hears(Some("bb"), Ok(None)));
+        assert!(hears(Some("aa"), Ok(None)));
+        assert!(hears(Some("bb"), row("[]", 0)));
+        assert!(hears(Some("cc"), Ok(None)));
+        // Nobody hears it of a key that is not listed.
+        for asker in ["bb", "cc", "dd"] {
+            let told = listed_as_told(Some(asker), "dd", row("[]", 1), 100, listed);
+            assert!(!told.unwrap(), "{asker}");
+        }
+    }
+
+    #[test]
+    fn a_suspended_member_hears_what_a_stranger_hears() {
+        let hears = |asker, row| listed_as_told(Some(asker), "aa", row, 100, |k| k == "aa");
+        assert!(!hears("bb", suspended(101.0, 0)).unwrap());
+        assert!(!hears("bb", suspended(101.0, 1)).unwrap());
+        // A suspension that is over, and the key itself.
+        assert!(hears("bb", suspended(100.0, 0)).unwrap());
+        assert!(hears("aa", suspended(101.0, 0)).unwrap());
     }
 
     /// The parts are wired: the answer is made from the lookup itself and from the
@@ -891,13 +929,18 @@ mod tests {
             &source[from..from + source[from..].find("\n}\n").unwrap()]
         };
         let handler = body_of("pub async fn handle_check_whitelist");
-        assert!(handler.contains("let listed = auth::is_listed_admin(&pubkey, env) && told;"));
+        assert!(handler.contains("Some(asker) => unexpired_row(asker, env).await,"));
+        let told: String = handler.split_whitespace().collect();
+        assert!(told.contains(
+            "letlisted=listed_as_told(asker.as_deref(),&pubkey,asker_row,\
+             auth::js_now_secs(),|key|auth::is_listed_admin(key,env),)?;"
+        ));
         assert!(handler
             .contains("check_whitelist_body(unexpired_row(&pubkey, env).await, listed, ingress)?"));
         assert!(!handler.contains("admin_standing") && !handler.contains("is_admin("));
-        assert!(
-            body_of("async fn unexpired_row").contains("(expires_at IS NULL OR expires_at > ?2)")
-        );
+        let lookup = body_of("async fn unexpired_row");
+        assert!(lookup.contains("SELECT cohorts, is_admin, suspended_until FROM whitelist"));
+        assert!(lookup.contains("(expires_at IS NULL OR expires_at > ?2)"));
     }
 
     #[test]

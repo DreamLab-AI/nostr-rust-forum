@@ -71,13 +71,20 @@ RELAY_ADMIN_SK="$(openssl rand -hex 32)"
 RELAY_MEMBER_SK="$(openssl rand -hex 32)"
 RELAY_WRITER_SK="$(openssl rand -hex 32)"
 RELAY_READER_SK="$(openssl rand -hex 32)"
+RELAY_SUSPENDED_SK="$(openssl rand -hex 32)"
+RELAY_STRANGER_SK="$(openssl rand -hex 32)"
+# A key that only ADMIN_PUBKEYS names. It signs nothing.
+RELAY_LISTED_PK="$(printf 'a1%.0s' $(seq 1 32))"
 export RELAY_ADMIN_SK RELAY_MEMBER_SK RELAY_WRITER_SK RELAY_READER_SK RELAY_HANDLERS_LOCAL="$url"
+export RELAY_SUSPENDED_SK RELAY_STRANGER_SK RELAY_LISTED_PK
 keys="$(run_test print_the_keys)"
 admin_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*ADMIN_PK=//p')"
 member_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*MEMBER_PK=//p')"
 writer_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*WRITER_PK=//p')"
 reader_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*READER_PK=//p')"
 [ ${#writer_pk} -eq 64 ] && [ ${#reader_pk} -eq 64 ] || { log "no writer or reader pubkey: $keys"; exit 1; }
+suspended_pk="$(printf '%s\n' "$keys" | sed -n 's/^.*SUSPENDED_PK=//p')"
+[ ${#suspended_pk} -eq 64 ] || { log "no suspended pubkey: $keys"; exit 1; }
 [ ${#member_pk} -eq 64 ] && [ ${#admin_pk} -eq 64 ] || { log "no pubkeys: $keys"; exit 1; }
 
 cd "$worker"
@@ -94,8 +101,6 @@ config="$worker/wrangler.unquoted.toml"
 sed -E -e '/^(ZONE_ROTATION|PUSH)_ENABLED *=/d' \
   -e 's/^\[vars\].*/&\nZONE_ROTATION_ENABLED = true\nENCRYPTION_ENABLED = true\nPUSH_ENABLED = true/' wrangler.toml >"$config"
 grep -qx 'ZONE_ROTATION_ENABLED = true' "$config" || { log "no [vars] in wrangler.toml"; exit 1; }
-# A key that only ADMIN_PUBKEYS names. It signs nothing.
-listed_pk="$(printf 'a1%.0s' $(seq 1 32))"
 # says <pubkey> <isAdmin> <isWhitelisted>: what check-whitelist answers of a key.
 says() {
   local got part
@@ -110,7 +115,7 @@ start_worker() {
   wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
     --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
     --var "ZONE_CONFIG:$zones" --config "$config" \
-    --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" --var "ADMIN_PUBKEYS:$listed_pk" \
+    --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" --var "ADMIN_PUBKEYS:$RELAY_LISTED_PK" \
     >"$state/wrangler.log" 2>&1 &
   wrangler_pid=$!
   for _ in $(seq 1 "$start_wait"); do
@@ -127,6 +132,8 @@ now="$(date +%s)"
 d1 nostr-bbs-relay "INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts) VALUES ('$admin_pk', $now, 1, '[]'), \
   ('$member_pk', $now, 0, '[\"b\"]'), ('$writer_pk', $now, 0, '[\"a\"]'), \
   ('$reader_pk', $now, 0, '[\"a\"]'); \
+  INSERT INTO whitelist (pubkey, added_at, is_admin, cohorts, suspended_until) VALUES \
+  ('$suspended_pk', $now, 0, '[\"a\"]', $((now + 86400))); \
   INSERT INTO agent_registry (pubkey, name, registered_by, registered_at) VALUES ('$member_pk', 'test', '$admin_pk', $now);"
 
 # Boards from before the rule on empty zones: the relay would refuse them now.
@@ -139,10 +146,12 @@ d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, cont
 
 log "asking check-whitelist"
 # Unsigned, so nobody is told that ADMIN_PUBKEYS names a key.
-says "$listed_pk" false false
+says "$RELAY_LISTED_PK" false false
 says "$admin_pk" true true
 says "$member_pk" false true
 says "$(printf 'b2%.0s' $(seq 1 32))" false false
+# Signed: a member hears of the listed admin, a stranger and a suspended member do not.
+run_test a_signed_question_about_a_listed_admin_is_answered_by_who_asks
 
 log "running the test"
 run_test the_handlers_ask_the_rules
