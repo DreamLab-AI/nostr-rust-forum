@@ -155,7 +155,7 @@ impl AdminCache {
 
 #[derive(Deserialize)]
 struct IsAdminRow {
-    is_admin: i32,
+    is_admin: Option<i32>,
 }
 
 /// Query D1 to check whether a pubkey is an admin via the relay's `whitelist`
@@ -178,27 +178,38 @@ struct IsAdminRow {
 /// admin (adding one requires being one). The var is read through the canonical
 /// `nostr_bbs_core` helpers so the comma/whitespace/npub-or-hex semantics never
 /// drift from the auth- and search-workers.
-async fn query_is_admin(pubkey: &str, env: &Env) -> bool {
-    // Static admin set (ADMIN_PUBKEYS): deploy-time bootstrap/fallback. Checked
-    // before D1 so a no-seed deployment still authenticates the operator.
-    if let Ok(raw) = env
+///
+/// This is the one answer to who is an admin: the relay's own gates read it
+/// through [`is_admin`] and [`AdminCache`], and `GET /api/check-whitelist`
+/// reports it. `Err` when D1 could not be asked, which a gate reads as "no" and
+/// the endpoint does not report as one.
+pub(crate) async fn admin_standing(pubkey: &str, env: &Env) -> worker::Result<bool> {
+    // Checked before D1 so a no-seed deployment still authenticates the operator.
+    let listed = env
         .var(nostr_bbs_core::ADMIN_PUBKEYS_VAR)
         .map(|v| v.to_string())
-    {
-        if nostr_bbs_core::is_static_admin(pubkey, &raw) {
-            return true;
-        }
+        .unwrap_or_default();
+    if is_admin_by(pubkey, &listed, None) {
+        return Ok(true);
     }
+    let row = env
+        .d1("DB")?
+        .prepare("SELECT is_admin FROM whitelist WHERE pubkey = ?1")
+        .bind(&[JsValue::from_str(pubkey)])?
+        .first::<IsAdminRow>(None)
+        .await?;
+    Ok(is_admin_by(pubkey, &listed, row.and_then(|r| r.is_admin)))
+}
 
-    if let Ok(db) = env.d1("DB") {
-        let stmt = db.prepare("SELECT is_admin FROM whitelist WHERE pubkey = ?1");
-        if let Ok(bound) = stmt.bind(&[JsValue::from_str(pubkey)]) {
-            if let Ok(Some(row)) = bound.first::<IsAdminRow>(None).await {
-                return row.is_admin == 1;
-            }
-        }
-    }
-    false
+/// The rule of [`admin_standing`]: `pubkey` is in the static list `listed`, or
+/// its whitelist row has the flag. `flag` is `None` without a row.
+fn is_admin_by(pubkey: &str, listed: &str, flag: Option<i32>) -> bool {
+    nostr_bbs_core::is_static_admin(pubkey, listed) || flag == Some(1)
+}
+
+/// [`admin_standing`] for a gate: a failed lookup admits nobody.
+async fn query_is_admin(pubkey: &str, env: &Env) -> bool {
+    admin_standing(pubkey, env).await.unwrap_or(false)
 }
 
 /// Check whether a pubkey is an admin (uncached — queries D1 directly).
@@ -241,4 +252,25 @@ pub async fn require_nip98_admin(
     }
 
     Ok(token.pubkey)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_admin_by;
+
+    #[test]
+    fn an_admin_is_listed_or_flagged_and_nobody_else() {
+        let (listed, other) = ("ab".repeat(32), "cd".repeat(32));
+        let list = format!(" {listed} ,");
+        // By the static list, with no row, and with one that has no flag.
+        assert!(is_admin_by(&listed, &list, None));
+        assert!(is_admin_by(&listed, &list, Some(0)));
+        // By the flag.
+        assert!(is_admin_by(&other, &list, Some(1)));
+        assert!(is_admin_by(&other, "", Some(1)));
+        // A member, a stranger, and anybody when nothing is listed.
+        assert!(!is_admin_by(&other, &list, Some(0)));
+        assert!(!is_admin_by(&other, &list, None));
+        assert!(!is_admin_by(&listed, "", None));
+    }
 }

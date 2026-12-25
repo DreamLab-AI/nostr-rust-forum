@@ -2,7 +2,8 @@
 # The relay worker's handlers against a LOCAL relay worker: that they ask the
 # rules the unit tests cover (event shape, bans and their cache, the first
 # decision gate, a card's zone, the form of an approval request in both gate
-# modes, the admin routes' 404s, epoch recording).
+# modes, the admin routes' 404s, epoch recording), and that check-whitelist
+# reports an admin by ADMIN_PUBKEYS.
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
 # under a throwaway directory, no remote binding, no credentials) and four
@@ -93,13 +94,23 @@ config="$worker/wrangler.unquoted.toml"
 sed -E -e '/^(ZONE_ROTATION|PUSH)_ENABLED *=/d' \
   -e 's/^\[vars\].*/&\nZONE_ROTATION_ENABLED = true\nENCRYPTION_ENABLED = true\nPUSH_ENABLED = true/' wrangler.toml >"$config"
 grep -qx 'ZONE_ROTATION_ENABLED = true' "$config" || { log "no [vars] in wrangler.toml"; exit 1; }
+# A key that only ADMIN_PUBKEYS names. It signs nothing.
+listed_pk="$(printf 'a1%.0s' $(seq 1 32))"
+# says <pubkey> <isAdmin> <isWhitelisted>: what check-whitelist answers of a key.
+says() {
+  local got part
+  got="$(curl -fsS "http://127.0.0.1:$port/api/check-whitelist?pubkey=$1")"
+  for part in "\"isAdmin\":$2" "\"isWhitelisted\":$3"; do
+    grep -qF "$part" <<<"$got" || { log "check-whitelist of $1: no $part in $got"; exit 1; }
+  done
+}
 # start_worker <approval gate mode>
 start_worker() {
   log "starting wrangler dev --local on $url, approval gate $1"
   wrangler dev --local --ip 127.0.0.1 --port "$port" --persist-to "$state" \
     --var "RELAY_URL:$url" --var "RATE_LIMIT_MSGS_PER_SEC:100000" --var "AUTH_MODE:nip42" \
     --var "ZONE_CONFIG:$zones" --config "$config" \
-    --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" \
+    --var "JEV_TRIAGE:0" --var "KANBAN_APPROVAL_GATE:$1" --var "ADMIN_PUBKEYS:$listed_pk" \
     >"$state/wrangler.log" 2>&1 &
   wrangler_pid=$!
   for _ in $(seq 1 "$start_wait"); do
@@ -125,6 +136,12 @@ old_board() { # <id digit> <pubkey> <d>
 }
 d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag, received_at) VALUES \
   $(old_board 1 "$admin_pk" old-admin), $(old_board 2 "$member_pk" old-own), $(old_board 3 "$member_pk" old-gone);"
+
+log "asking check-whitelist"
+says "$listed_pk" true false
+says "$admin_pk" true true
+says "$member_pk" false true
+says "$(printf 'b2%.0s' $(seq 1 32))" false false
 
 log "running the test"
 run_test the_handlers_ask_the_rules

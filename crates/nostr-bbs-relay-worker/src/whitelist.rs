@@ -22,7 +22,6 @@ use crate::zone_rotation::{self as rotation, ReadScope};
 #[derive(Deserialize)]
 struct CohortRow {
     cohorts: String,
-    is_admin: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +125,9 @@ struct SetAdminBody {
 ///
 /// Returns the whitelist status for a given pubkey, including admin status and
 /// cohort memberships. Public endpoint used by the community forum client.
+///
+/// It reports what the relay does and grants nothing: `isAdmin` is the relay's own
+/// answer ([`auth::admin_standing`]). See [`check_whitelist_body`].
 pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let pubkey = url
@@ -142,26 +144,44 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
     let now = auth::js_now_secs();
 
     let stmt = db
-        .prepare("SELECT cohorts, is_admin FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
+        .prepare("SELECT cohorts FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
         .bind(&[js_str(&pubkey), js_f64(now as f64)])?;
 
     let entry = stmt.first::<CohortRow>(None).await?;
-    let is_admin_key = entry
-        .as_ref()
-        .map(|row| row.is_admin.unwrap_or(0) == 1)
-        .unwrap_or(false);
+    let is_admin = auth::admin_standing(&pubkey, env).await?;
+    // True when the pubkey is a config-declared gift-wrap recipient
+    // (`INGRESS_RECIPIENTS`). Independent of `isWhitelisted`: it grants
+    // no access, it only says wraps addressed to this key are admitted.
+    let ingress = nostr_bbs_config::ingress::is_ingress_recipient(
+        &crate::ingress::ingress_from_env(env),
+        &pubkey,
+    );
+    let mut body = check_whitelist_body(is_admin, entry.as_ref(), ingress);
+    body["verifiedAt"] = json!(js_sys::Date::now() as u64);
+    json_response(env, &body, 200)
+}
 
+/// What `GET /api/check-whitelist` says of a key. `entry` is its unexpired
+/// whitelist row.
+///
+/// An admin reads every zone, so `access` is all true for one. `isWhitelisted` is
+/// the row alone: the relay takes no event from a key without one, nor a gift wrap
+/// addressed to it, an admin by `ADMIN_PUBKEYS` included.
+fn check_whitelist_body(
+    is_admin: bool,
+    entry: Option<&CohortRow>,
+    ingress: bool,
+) -> serde_json::Value {
     let cohorts: Vec<String> = entry
-        .as_ref()
         .and_then(|row| serde_json::from_str(&row.cohorts).ok())
         .unwrap_or_default();
 
     // Compute 3-boolean access flags from cohort values.
-    let has_home = is_admin_key
+    let has_home = is_admin
         || cohorts
             .iter()
             .any(|c| matches!(c.as_str(), "home" | "lobby" | "approved" | "cross-access"));
-    let has_members = is_admin_key
+    let has_members = is_admin
         || cohorts.iter().any(|c| {
             matches!(
                 c.as_str(),
@@ -175,7 +195,7 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
                     | "cross-access"
             )
         });
-    let has_private = is_admin_key
+    let has_private = is_admin
         || cohorts.iter().any(|c| {
             matches!(
                 c.as_str(),
@@ -183,29 +203,18 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
             )
         });
 
-    json_response(
-        env,
-        &json!({
-            "isWhitelisted": entry.is_some() || is_admin_key,
-            "isAdmin": is_admin_key,
-            "cohorts": cohorts,
-            "access": {
-                "home": has_home,
-                "members": has_members,
-                "private": has_private,
-            },
-            // True when the pubkey is a config-declared gift-wrap recipient
-            // (`INGRESS_RECIPIENTS`). Independent of `isWhitelisted`: it grants
-            // no access, it only says wraps addressed to this key are admitted.
-            "ingressRecipient": nostr_bbs_config::ingress::is_ingress_recipient(
-                &crate::ingress::ingress_from_env(env),
-                &pubkey,
-            ),
-            "verifiedAt": js_sys::Date::now() as u64,
-            "source": "relay",
-        }),
-        200,
-    )
+    json!({
+        "isWhitelisted": entry.is_some(),
+        "isAdmin": is_admin,
+        "cohorts": cohorts,
+        "access": {
+            "home": has_home,
+            "members": has_members,
+            "private": has_private,
+        },
+        "ingressRecipient": ingress,
+        "source": "relay",
+    })
 }
 
 // The kind-0 ingest path maintains profiles by primary key. Looking up the
@@ -758,6 +767,53 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An admin by the static list alone is reported as one, with an admin's
+    /// reading, and not as a key the relay takes events from.
+    #[test]
+    fn a_static_admin_is_reported_as_an_admin_and_not_as_whitelisted() {
+        let body = check_whitelist_body(true, None, false);
+        assert_eq!(body["isAdmin"], true);
+        assert_eq!(body["isWhitelisted"], false);
+        assert_eq!(body["cohorts"], json!([]));
+        assert_eq!(
+            body["access"],
+            json!({"home": true, "members": true, "private": true})
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_no_admin_is_reported_by_its_row_alone() {
+        let stranger = check_whitelist_body(false, None, false);
+        assert_eq!(stranger["isAdmin"], false);
+        assert_eq!(stranger["isWhitelisted"], false);
+        let none = json!({"home": false, "members": false, "private": false});
+        assert_eq!(stranger["access"], none);
+
+        let row = CohortRow {
+            cohorts: r#"["home"]"#.into(),
+        };
+        let member = check_whitelist_body(false, Some(&row), true);
+        assert_eq!(member["isAdmin"], false);
+        assert_eq!(member["isWhitelisted"], true);
+        assert_eq!(member["ingressRecipient"], true);
+        assert_eq!(
+            member["access"],
+            json!({"home": true, "members": false, "private": false})
+        );
+    }
+
+    /// The endpoint asks the relay's own admin check, not a rule of its own.
+    #[test]
+    fn the_endpoint_asks_the_relays_own_admin_check() {
+        let source = include_str!("whitelist.rs");
+        let from = source.find("pub async fn handle_check_whitelist").unwrap();
+        let handler = &source[from..from + source[from..].find("\n}\n").unwrap()];
+        assert!(handler.contains("let is_admin = auth::admin_standing(&pubkey, env).await?;"));
+        assert!(handler.contains("check_whitelist_body(is_admin, entry.as_ref(), ingress)"));
+        let auth = include_str!("auth.rs");
+        assert!(auth.contains("admin_standing(pubkey, env).await.unwrap_or(false)"));
+    }
 
     #[test]
     fn list_filters_expires_and_pages_tied_members_without_requiring_profiles() {

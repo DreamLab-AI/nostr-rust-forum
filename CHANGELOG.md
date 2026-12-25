@@ -9,6 +9,14 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 - **The workspace command box in the BBS starts empty after a window key (`T0` to `T5`)**, `nostr-bbs-client-core`, as it does
   after a confirmed window switch. The other keys leave the line as it is.
+- **`GET /api/check-whitelist` reports an admin by `ADMIN_PUBKEYS` as one**, `nostr-bbs-relay-worker`. `isAdmin` came from the
+  database flag alone; it is now the relay's own admin check (`admin_standing`), which also counts the static list. Nobody
+  gains a right by it: the relay already treated these keys so. What follows in clients: they accept such an admin's zone-key
+  grants and deletions of sealed originals, and offer them the admin pages.
+  - `isWhitelisted` is the whitelist row alone, as the relay admits events and gift wraps. For everybody but an admin
+    without an unexpired row nothing changes, and `nostr-bbs-client-core` no longer calls such an admin reachable by
+    direct message.
+  - When the database cannot be asked, the endpoint answers with an error, not with "no admin".
 
 ## [1.0.0-beta.27] — 2026-12-23
 

@@ -85,7 +85,8 @@ pub fn enabled() -> bool {
 /// What the relay's `/api/check-whitelist` says about a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Access {
-    /// On the whitelist (or an admin): a member.
+    /// On the whitelist: a member. An admin without a row there is none: the relay
+    /// refuses a wrap addressed to one.
     pub member: bool,
     /// An ingress recipient: the relay admits wraps addressed to it even when it
     /// is not whitelisted.
@@ -100,7 +101,7 @@ impl Access {
             return None;
         }
         Some(Self {
-            member: flag("isWhitelisted") == Some(true) || flag("isAdmin") == Some(true),
+            member: flag("isWhitelisted") == Some(true),
             ingress: flag("ingressRecipient") == Some(true),
         })
     }
@@ -359,6 +360,9 @@ mod tests {
         assert!(m.member && m.reachable());
         let out = Access::parse(&serde_json::json!({"isWhitelisted": false})).unwrap();
         assert!(!out.reachable());
+        let listed_nowhere = serde_json::json!({"isWhitelisted": false, "isAdmin": true});
+        let admin = Access::parse(&listed_nowhere).unwrap();
+        assert!(!admin.member && !admin.reachable(), "the relay refuses it");
         assert!(Access::parse(&serde_json::json!({})).is_none());
     }
 
