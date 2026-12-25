@@ -2509,10 +2509,12 @@ pub const SIGNER_NOTE_TAG: &str = "note";
 /// What a signer remarks on their own event, for people to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerNote {
-    /// The remark: visible text of at most [`MAX_REQUEST_TEXT_CHARS`] characters.
+    /// The remark: visible text of at most [`MAX_REQUEST_TEXT_CHARS`] characters on
+    /// one line, with every run of white space as one space.
     pub text: String,
-    /// The time it states, as `2026-01-31T09:30:00Z`.
-    pub at: String,
+    /// The time it states, as `2026-01-31T09:30:00Z`. `None` when that is after the
+    /// event was signed (by more than [`FUTURE_SKEW_SECS`]).
+    pub at: Option<String>,
 }
 
 /// The note of an agent intent or a decision, to be shown as its signer's own
@@ -2530,7 +2532,7 @@ pub struct SignerNote {
 /// let mut decision = NostrEvent {
 ///     id: String::new(),
 ///     pubkey: String::new(),
-///     created_at: 0,
+///     created_at: 1_790_000_000,
 ///     kind: 31403,
 ///     tags: vec![["note", "Confirmed at the desk", "2026-01-31T09:30:00Z"]
 ///         .map(String::from)
@@ -2551,9 +2553,16 @@ pub fn read_signer_note(event: &NostrEvent) -> Option<SignerNote> {
     let (Some([_, text, at]), None) = (notes.next().map(Vec::as_slice), notes.next()) else {
         return None;
     };
-    (quoted_request_text(text).is_ok() && is_utc_second(at)).then(|| SignerNote {
-        text: text.clone(),
-        at: at.clone(),
+    if quoted_request_text(text).is_err() || !is_utc_second(at) {
+        return None;
+    }
+    let signed_by = event.created_at.saturating_add(FUTURE_SKEW_SECS);
+    let past = crate::ontology_governance::parse_rfc3339_utc(at)
+        .is_some_and(|stated| i128::from(stated) <= i128::from(signed_by));
+    Some(SignerNote {
+        // Spaces could otherwise lay out lines of their own under the label.
+        text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+        at: past.then(|| at.clone()),
     })
 }
 

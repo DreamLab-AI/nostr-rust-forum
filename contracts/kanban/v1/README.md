@@ -235,10 +235,18 @@ anybody can write anything in their own.
 - **Form.** Exactly three elements, once in the event. The text passes the three tests
   of `quoted_request_text` above, 200 characters at most among them. The time is
   `YYYY-MM-DDTHH:MM:SSZ` and exists.
+- **Replaced.** A task sent again replaces the one before at the same `d`, its note
+  included: without a note, none is shown.
 - **What a reader shows** (`read_signer_note`): the text and the time, as plain text,
   under a label saying that the signer wrote it and nobody checked it. A note of another
   form, or on another kind, shows nothing; it is no reason to hide or refuse the event.
-  The time is the signer's statement too and replaces no `created_at`.
+  The time is the signer's statement too and replaces no `created_at`. Every run of
+  white space in the text is shown as one space, so that a text cannot lay out lines of
+  its own. A time more than ten minutes after the event's `created_at` is not shown; a
+  reader says so in its place.
+- **Where a reader limits the notes it lists**, those on intents and those on decisions
+  are counted apart: any member may send an intent, and must not push an approver's note
+  out of sight.
 
 A reader or relay that does not know the tag ignores it, as it does any other tag it
 does not know. The vectors under `notes` give what is shown.

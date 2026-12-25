@@ -33,8 +33,8 @@ use std::rc::Rc;
 use nostr_bbs_core::governance::extract_d_tag;
 use nostr_bbs_core::{
     fold_board_cards, parse_agent_intent, parse_approval_decision, read_signer_note, BoardColumn,
-    CardInput, KanbanBoard, KanbanCard, NostrEvent, SignerNote, KIND_AGENT_INTENT,
-    KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
+    CardInput, KanbanBoard, KanbanCard, NostrEvent, SignerNote, FUTURE_SKEW_SECS,
+    KIND_AGENT_INTENT, KIND_KANBAN_BOARD, KIND_KANBAN_CARD,
 };
 
 use crate::auth::use_auth;
@@ -92,9 +92,9 @@ struct BoardCtx {
     /// `decision_request_link`). Kept as events so the badge can apply the
     /// relay's rules (admin signer, latest wins, no self-review).
     decisions: RwSignal<HashMap<String, Vec<NostrEvent>>>,
-    /// Agent intents (38000) whose signer left a note on them. Read for the notes
-    /// only.
-    noted_intents: RwSignal<Vec<NostrEvent>>,
+    /// Agent intents (38000), the newest at each address. Read for their notes only;
+    /// one without a note stays, as it replaces an older one that had it.
+    intents: RwSignal<Vec<NostrEvent>>,
     /// Card currently being dragged (HTML5 drag-and-drop). Set on `dragstart`
     /// by the card, consumed on `drop` by the target column.
     dragging: RwSignal<Option<KanbanCard>>,
@@ -104,6 +104,21 @@ struct BoardCtx {
     waiting: Waiting,
     /// Where what came of an action is said.
     toasts: ToastStore,
+}
+
+impl BoardCtx {
+    /// Keeps a decision about a kanban request, once.
+    fn take_decision(&self, event: NostrEvent) {
+        let Some(decision) = parse_approval_decision(&event) else {
+            return;
+        };
+        self.decisions.update(|map| {
+            let list = map.entry(decision.request_id).or_default();
+            if !list.iter().any(|e| e.id == event.id) {
+                list.push(event);
+            }
+        });
+    }
 }
 
 /// What the Move buttons of `card` wait for.
@@ -314,8 +329,54 @@ struct CardNote {
     note: SignerNote,
 }
 
-/// The most notes a card lists.
+/// The most notes a card lists on decisions, and the most on tasks. Counted apart:
+/// any member may send a task, and must not push an approver's note off the card.
 const MAX_CARD_NOTES: usize = 5;
+
+/// How many of the newest intents, and of the newest decisions, are asked for when
+/// a card is opened.
+const CARD_LOOKUP_LIMIT: u64 = 20;
+
+/// What asks the relay for the intents and decisions about one card. A decision
+/// that names no card is asked for by `request_id`, the request the card waits for.
+fn card_filters(board: &str, card_d: &str, request_id: Option<&str>) -> Vec<Filter> {
+    let about = |kind| Filter {
+        kinds: Some(vec![kind]),
+        board_tags: Some(vec![board.to_string()]),
+        card_d_tags: Some(vec![card_d.to_string()]),
+        limit: Some(CARD_LOOKUP_LIMIT),
+        ..Default::default()
+    };
+    let mut filters = vec![about(KIND_AGENT_INTENT), about(KIND_ACTION_RESPONSE)];
+    filters.extend(request_id.map(|id| Filter {
+        kinds: Some(vec![KIND_ACTION_RESPONSE]),
+        e_tags: Some(vec![id.to_string()]),
+        limit: Some(CARD_LOOKUP_LIMIT),
+        ..Default::default()
+    }));
+    filters
+}
+
+/// Puts `event` into `list`, in place of an older one its signer wrote at the same
+/// `d`; an older one arriving late is left out (NIP-01: the newest counts, and of
+/// two as new the one with the lower id).
+fn keep_newest(list: &mut Vec<NostrEvent>, event: NostrEvent) {
+    let d = extract_d_tag(&event.tags);
+    let same = |e: &NostrEvent| {
+        e.id == event.id || (d.is_some() && e.pubkey == event.pubkey && extract_d_tag(&e.tags) == d)
+    };
+    match list.iter().position(same) {
+        None => list.push(event),
+        Some(at) => {
+            let held = &list[at];
+            let newer = event.created_at > held.created_at
+                || (event.created_at == held.created_at && event.id < held.id);
+            if newer {
+                list[at] = event;
+            }
+        }
+    }
+}
 
 /// The notes on tasks sent to an agent from `card` and on decisions about its
 /// moves, newest first. A decision that names no card is found by the request it
@@ -332,11 +393,27 @@ fn card_notes(
     let tag = |event: &NostrEvent, name: &str| {
         nostr_bbs_core::governance::extract_tag(&event.tags, name).map(str::to_string)
     };
-    let sent = intents.iter().filter_map(|event| {
+    let newest = |acts: &mut dyn Iterator<Item = (&NostrEvent, &'static str)>| {
+        let mut notes: Vec<CardNote> = acts
+            .filter_map(|(event, act)| {
+                Some(CardNote {
+                    act,
+                    signer: event.pubkey.clone(),
+                    signed_at: event.created_at,
+                    event_id: event.id.clone(),
+                    note: read_signer_note(event)?,
+                })
+            })
+            .collect();
+        notes.sort_by(|a, b| (b.signed_at, &a.event_id).cmp(&(a.signed_at, &b.event_id)));
+        notes.truncate(MAX_CARD_NOTES);
+        notes
+    };
+    let mut sent = intents.iter().filter_map(|event| {
         let intent = parse_agent_intent(event).ok()?;
         is_card(Some(&intent.board), Some(&intent.card_d)).then_some((event, "Sent to an agent"))
     });
-    let decided = decisions.values().flatten().filter_map(|event| {
+    let mut decided = decisions.values().flatten().filter_map(|event| {
         let decision = parse_approval_decision(event)?;
         let (board, card_d) = match (decision.board, decision.card_d) {
             (None, None) => {
@@ -352,20 +429,9 @@ fn card_notes(
         };
         is_card(board.as_deref(), card_d.as_deref()).then_some((event, act))
     });
-    let mut notes: Vec<CardNote> = sent
-        .chain(decided)
-        .filter_map(|(event, act)| {
-            Some(CardNote {
-                act,
-                signer: event.pubkey.clone(),
-                signed_at: event.created_at,
-                event_id: event.id.clone(),
-                note: read_signer_note(event)?,
-            })
-        })
-        .collect();
+    let mut notes = newest(&mut sent);
+    notes.extend(newest(&mut decided));
     notes.sort_by(|a, b| (b.signed_at, &a.event_id).cmp(&(a.signed_at, &b.event_id)));
-    notes.truncate(MAX_CARD_NOTES);
     notes
 }
 
@@ -430,7 +496,7 @@ pub fn BoardPage() -> impl IntoView {
     let ctx = BoardCtx {
         approval_requests: RwSignal::new(HashMap::new()),
         decisions: RwSignal::new(HashMap::new()),
-        noted_intents: RwSignal::new(Vec::new()),
+        intents: RwSignal::new(Vec::new()),
         dragging: RwSignal::new(None),
         versions: card_versions,
         waiting: Waiting::default(),
@@ -515,14 +581,7 @@ pub fn BoardPage() -> impl IntoView {
                 }
             }
             KIND_ACTION_RESPONSE => {
-                if let Some(decision) = parse_approval_decision(&event) {
-                    ctx.decisions.update(|map| {
-                        let list = map.entry(decision.request_id).or_default();
-                        if !list.iter().any(|e| e.id == event.id) {
-                            list.push(event);
-                        }
-                    });
-                }
+                ctx.take_decision(event);
             }
             _ => {}
         });
@@ -535,24 +594,15 @@ pub fn BoardPage() -> impl IntoView {
             None,
         );
 
-        // Tasks sent to agents, for the notes on them. The relay sends those the
-        // reader may read.
-        let on_intent = Rc::new(move |event: NostrEvent| {
-            if read_signer_note(&event).is_none() {
-                return;
-            }
-            ctx.noted_intents.update(|list| {
-                if !list.iter().any(|e| e.id == event.id) {
-                    list.push(event);
-                }
-            });
-        });
+        // Tasks sent to agents from now on, for the notes on them; those before are
+        // asked for when a card is opened. The relay sends those the reader may read.
         let sid3 = relay_for_sub.subscribe(
             vec![Filter {
                 kinds: Some(vec![KIND_AGENT_INTENT]),
+                since: Some(now_secs().saturating_sub(FUTURE_SKEW_SECS)),
                 ..Default::default()
             }],
-            on_intent,
+            Rc::new(move |event| ctx.intents.update(|list| keep_newest(list, event))),
             None,
         );
 
@@ -951,12 +1001,52 @@ fn CardView(
     let notes = Memo::new({
         let card = card.clone();
         move |_| {
-            ctx.noted_intents.with(|intents| {
+            ctx.intents.with(|intents| {
                 ctx.decisions.with(|decisions| {
                     ctx.approval_requests
                         .with(|requests| card_notes(&card, intents, decisions, requests))
                 })
             })
+        }
+    });
+
+    // Once, when the card is first opened: what the relay holds about this card.
+    let lookup = StoredValue::new(None::<String>);
+    let end_lookup = {
+        let relay = relay.clone();
+        move || {
+            if let Some(id) = lookup.try_update_value(Option::take).flatten() {
+                relay.unsubscribe(&id);
+            }
+        }
+    };
+    on_cleanup(end_lookup.clone());
+    Effect::new({
+        let relay = relay.clone();
+        let filters = card_filters(&card.board, &card.d_tag, request_id.as_deref());
+        move |asked: Option<bool>| {
+            let asked = asked.unwrap_or(false);
+            if asked || !expanded.get() {
+                return asked;
+            }
+            let end_lookup = end_lookup.clone();
+            let id = relay.subscribe_with_receipt(
+                filters.clone(),
+                Rc::new(move |event: NostrEvent| match event.kind {
+                    KIND_AGENT_INTENT => ctx.intents.update(|list| keep_newest(list, event)),
+                    _ => ctx.take_decision(event),
+                }),
+                // Only an answer to the signed-in reader is the whole of it. The
+                // subscription is ended after the relay's own callback returns.
+                Rc::new(move |authenticated| {
+                    if authenticated {
+                        let end_lookup = end_lookup.clone();
+                        wasm_bindgen_futures::spawn_local(async move { end_lookup() });
+                    }
+                }),
+            );
+            lookup.set_value(Some(id));
+            true
         }
     });
 
@@ -1899,7 +1989,8 @@ fn CreateCardForm(board: KanbanBoard, on_close: Callback<()>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        card_notes, in_page_zone, pending_view_state, signs_as_admin, visible_cards, PendingState,
+        card_filters, card_notes, in_page_zone, keep_newest, pending_view_state, signs_as_admin,
+        visible_cards, PendingState,
     };
     use nostr_bbs_core::event::NostrEvent;
     use nostr_bbs_core::{KanbanBoard, KanbanCard, PendingMoveState};
@@ -2060,12 +2151,71 @@ mod tests {
                 ("Rejected", "named".to_string()),
             ]
         );
-        // However many there are, the newest few.
+        // However many tasks are sent, the newest few are listed, and they push no
+        // decision off the card.
         let many: Vec<_> = (0..40)
             .map(|i| intent(&format!("m{i}"), 100 + i, "card1", &format!("{i}")))
             .collect();
-        let newest: Vec<_> = seen(&many).into_iter().map(|(_, text)| text).collect();
-        assert_eq!(newest, ["39", "38", "37", "36", "35"]);
+        let listed: Vec<_> = seen(&many).into_iter().map(|(_, text)| text).collect();
+        assert_eq!(
+            listed,
+            ["39", "38", "37", "36", "35", "by request", "named"]
+        );
+
+        // The same task sent again without its note: the old one goes, whichever
+        // of the two arrives first.
+        let sent = |id: &str, at: u64, text: Option<&str>| {
+            let mut e = intent(id, at, "card1", text.unwrap_or_default());
+            let parsed = nostr_bbs_core::parse_agent_intent(&e).unwrap();
+            let version = "55".repeat(32);
+            let d = nostr_bbs_core::agent_intent_d(&version, &parsed.agent, None, &e.content);
+            e.tags.push(tag(&["card_version", &version]));
+            e.tags.push(tag(&["d", &d]));
+            e.tags.retain(|t| text.is_some() || t[0] != "note");
+            e
+        };
+        let (old, new) = (sent("o", 200, Some("old")), sent("n", 201, None));
+        for order in [[&old, &new], [&new, &old]] {
+            let mut held = Vec::new();
+            for event in order {
+                keep_newest(&mut held, event.clone());
+            }
+            assert_eq!(held.len(), 1);
+            assert!(!seen(&held)
+                .iter()
+                .any(|(act, _)| *act == "Sent to an agent"));
+        }
+        assert_eq!(seen(&[old])[0], ("Sent to an agent", "old".to_string()));
+    }
+
+    /// The relay is asked for this card's events, and for no more than some.
+    #[test]
+    fn a_cards_notes_are_looked_up_by_its_board_and_id() {
+        let json =
+            |request| serde_json::to_value(card_filters("30301:aa:b", "c1", request)).unwrap();
+        let about = |kind: u64| {
+            serde_json::json!({
+                "kinds": [kind], "#board": ["30301:aa:b"], "#card_d": ["c1"], "limit": 20
+            })
+        };
+        assert_eq!(json(None), serde_json::json!([about(38000), about(31403)]));
+        assert_eq!(
+            json(Some("r1"))[2],
+            serde_json::json!({"kinds": [31403], "#e": ["r1"], "limit": 20})
+        );
+    }
+
+    /// The page needs a browser: hold that a card's notes are shown only in the box
+    /// for a signer's own words, under its label, and that they are looked up when
+    /// the card is opened.
+    #[test]
+    fn a_card_shows_a_note_in_the_box_for_a_signers_words() {
+        let page = include_str!("board.rs");
+        let view = &page[page.find("\nfn CardView(").unwrap()..];
+        let view = &view[..view.find("#[cfg(test)]").unwrap()];
+        assert!(view.contains("{signer_note_view(&n.note)}"));
+        assert_eq!(view.matches("n.note").count(), 1, "shown in no other way");
+        assert!(view.contains("card_filters(&card.board, &card.d_tag, request_id.as_deref())"));
     }
 
     /// A kanban request stored before the `kanban-approval:` namespace cannot

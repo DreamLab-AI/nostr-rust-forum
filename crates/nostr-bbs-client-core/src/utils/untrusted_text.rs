@@ -80,14 +80,14 @@ pub fn requester_words(words: &str) -> impl IntoView {
 /// The label over a signer's note.
 pub const SIGNER_NOTE_LABEL: &str = "Written by the signer, not checked";
 
+/// In place of a stated time that is after the signing.
+const NO_SUCH_TIME: &str = "(the time stated is after the signing)";
+
 /// What the signer of an intent or a decision remarks on it, and the time they
 /// state.
 pub fn signer_note_view(note: &SignerNote) -> impl IntoView {
-    text_box(
-        SIGNER_NOTE_LABEL,
-        &format!("{}\n{}", note.text, note.at),
-        true,
-    )
+    let at = note.at.as_deref().unwrap_or(NO_SUCH_TIME);
+    text_box(SIGNER_NOTE_LABEL, &format!("{}\n{at}", note.text), true)
 }
 
 /// What an approver is shown of a kanban request's card: the move, or why it may
@@ -233,7 +233,7 @@ mod tests {
     fn a_signers_note_is_plain_text_under_its_label() {
         let note = SignerNote {
             text: "Done <b>by all</b>".into(),
-            at: "2026-01-31T09:30:00Z".into(),
+            at: Some("2026-01-31T09:30:00Z".into()),
         };
         let html = signer_note_view(&note).to_html();
         let label = html
@@ -243,6 +243,13 @@ mod tests {
             .find("<bdi>Done &lt;b&gt;by all&lt;/b&gt;\n2026-01-31T09:30:00Z</bdi>")
             .unwrap();
         assert!(label < text, "{html}");
+
+        let undated = SignerNote { at: None, ..note };
+        let html = signer_note_view(&undated).to_html();
+        assert!(
+            html.contains(NO_SUCH_TIME) && !html.contains("2026"),
+            "{html}"
+        );
     }
 
     #[test]

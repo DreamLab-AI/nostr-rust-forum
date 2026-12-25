@@ -286,7 +286,7 @@ fn note_vectors() {
         match shown {
             Some(note) => {
                 assert_eq!(want["text"], note.text.as_str(), "{}", name(&v));
-                assert_eq!(want["at"], note.at.as_str(), "{}", name(&v));
+                assert_eq!(want["at"].as_str(), note.at.as_deref(), "{}", name(&v));
             }
             None => assert!(want.is_null(), "{}", name(&v)),
         }

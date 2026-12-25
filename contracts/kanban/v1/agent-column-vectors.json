@@ -23130,7 +23130,7 @@
           [
             "note",
             "Confirmed in the VisionClaw headset",
-            "2028-02-29T23:59:59Z"
+            "2024-02-29T23:59:59Z"
           ]
         ],
         "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
@@ -23138,7 +23138,7 @@
       },
       "shown": {
         "text": "Confirmed in the VisionClaw headset",
-        "at": "2028-02-29T23:59:59Z"
+        "at": "2024-02-29T23:59:59Z"
       }
     },
     {
@@ -23209,6 +23209,114 @@
         "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
       },
       "shown": null
+    },
+    {
+      "name": "runs-of-spaces",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "  Agreed                                        Current\u3000\u00a0 by all ",
+            "2026-01-31T09:30:00Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "Agreed Current by all",
+        "at": "2026-01-31T09:30:00Z"
+      }
+    },
+    {
+      "name": "a-time-ten-minutes-after-the-signing",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-09-22T12:11:40Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "Confirmed in the VisionClaw headset",
+        "at": "2026-09-22T12:11:40Z"
+      }
+    },
+    {
+      "name": "a-time-later-than-that",
+      "event": {
+        "id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+        "pubkey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "created_at": 1790078500,
+        "kind": 31403,
+        "tags": [
+          [
+            "d",
+            "kanban-approval:1"
+          ],
+          [
+            "e",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+            "",
+            "request"
+          ],
+          [
+            "k",
+            "30302"
+          ],
+          [
+            "note",
+            "Confirmed in the VisionClaw headset",
+            "2026-09-22T12:11:41Z"
+          ]
+        ],
+        "content": "{\"action\":\"approve\",\"reasoning\":\"Read and agreed.\"}",
+        "sig": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+      },
+      "shown": {
+        "text": "Confirmed in the VisionClaw headset",
+        "at": null
+      }
     },
     {
       "name": "twice",

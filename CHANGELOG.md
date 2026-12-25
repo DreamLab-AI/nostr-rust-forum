@@ -9,17 +9,24 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
 
 - **The workspace command box in the BBS starts empty after a window key (`T0` to `T5`)**, `nostr-bbs-client-core`, as it does
   after a confirmed window switch. The other keys leave the line as it is.
-- **`GET /api/check-whitelist` reports an admin by `ADMIN_PUBKEYS` as one**, `nostr-bbs-relay-worker`. `isAdmin` came from the
-  database flag alone; it is now the relay's own admin check (`admin_standing`), which also counts the static list. Nobody
-  gains a right by it: the relay already treated these keys so. What follows in clients: they accept such an admin's zone-key
-  grants and deletions of sealed originals, and offer them the admin pages.
+- **`GET /api/check-whitelist` reports an admin by `ADMIN_PUBKEYS` as one, to those who may know**, `nostr-bbs-relay-worker`,
+  `nostr-bbs-client-core`. `isAdmin` came from the unexpired whitelist row alone; it now also counts the static list, when the
+  question is signed (NIP-98) by that key itself, a member or a listed admin. Nobody gains a right by it: the relay already
+  treated these keys so. What follows in clients: they accept such an admin's zone-key grants and deletions of sealed originals,
+  and offer them the admin pages.
+  - An unsigned question is answered as before, so a stranger learns nothing new. A signature that does not verify is refused
+    with 401, whoever is asked about.
+  - The clients sign with a key held in the page. A browser extension is not asked to, as it may prompt each time: a session
+    with one is told what an unsigned question is.
   - `isWhitelisted` is the whitelist row alone, as the relay admits events and gift wraps. For everybody but an admin
     without an unexpired row nothing changes, and `nostr-bbs-client-core` no longer calls such an admin reachable by
     direct message.
   - When the database cannot be asked, the endpoint answers with an error, not with "no admin".
 - **The forum client shows a signer's note on a task or a decision**, `nostr-bbs-forum-client`, `nostr-bbs-client-core`: the tag
   `["note", <text>, <UTC time>]` inside a signed 38000 or 31403, on the board card and in the decision history, as plain text
-  under "Written by the signer, not checked". No rule reads it. The form is proposed in `contracts/kanban/v1`; ADR-2035 is
+  under "Written by the signer, not checked". No rule reads it. Runs of spaces are shown as one, and a time after the signing
+  is not shown. A card's notes are asked for when it is opened, by board and card; those on tasks and those on decisions are
+  counted apart, and a task sent again without its note no longer shows the old one. The form is proposed in `contracts/kanban/v1`; ADR-2035 is
   still not accepted.
 
 ## [1.0.0-beta.27] — 2026-12-23
