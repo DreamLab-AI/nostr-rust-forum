@@ -179,17 +179,13 @@ struct IsAdminRow {
 /// `nostr_bbs_core` helpers so the comma/whitespace/npub-or-hex semantics never
 /// drift from the auth- and search-workers.
 ///
-/// This is the one answer to who is an admin: the relay's own gates read it
-/// through [`is_admin`] and [`AdminCache`], and `GET /api/check-whitelist`
-/// reports it. `Err` when D1 could not be asked, which a gate reads as "no" and
-/// the endpoint does not report as one.
-pub(crate) async fn admin_standing(pubkey: &str, env: &Env) -> worker::Result<bool> {
+/// The relay's gates read it through [`is_admin`] and [`AdminCache`]. What
+/// clients are told is `whitelist::check_whitelist_body`. `Err` when D1 could
+/// not be asked, which a gate reads as "no".
+async fn admin_standing(pubkey: &str, env: &Env) -> worker::Result<bool> {
     // Checked before D1 so a no-seed deployment still authenticates the operator.
-    let listed = env
-        .var(nostr_bbs_core::ADMIN_PUBKEYS_VAR)
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    if is_admin_by(pubkey, &listed, None) {
+    let listed = is_listed_admin(pubkey, env);
+    if listed {
         return Ok(true);
     }
     let row = env
@@ -198,13 +194,19 @@ pub(crate) async fn admin_standing(pubkey: &str, env: &Env) -> worker::Result<bo
         .bind(&[JsValue::from_str(pubkey)])?
         .first::<IsAdminRow>(None)
         .await?;
-    Ok(is_admin_by(pubkey, &listed, row.and_then(|r| r.is_admin)))
+    Ok(is_admin_by(listed, row.and_then(|r| r.is_admin)))
 }
 
-/// The rule of [`admin_standing`]: `pubkey` is in the static list `listed`, or
-/// its whitelist row has the flag. `flag` is `None` without a row.
-fn is_admin_by(pubkey: &str, listed: &str, flag: Option<i32>) -> bool {
-    nostr_bbs_core::is_static_admin(pubkey, listed) || flag == Some(1)
+/// Whether `ADMIN_PUBKEYS` names `pubkey`.
+pub(crate) fn is_listed_admin(pubkey: &str, env: &Env) -> bool {
+    env.var(nostr_bbs_core::ADMIN_PUBKEYS_VAR)
+        .is_ok_and(|raw| nostr_bbs_core::is_static_admin(pubkey, &raw.to_string()))
+}
+
+/// Who is an admin: a key in `ADMIN_PUBKEYS`, or one whose whitelist row has the
+/// flag. `flag` is `None` without a row.
+pub(crate) fn is_admin_by(listed: bool, flag: Option<i32>) -> bool {
+    listed || flag == Some(1)
 }
 
 /// [`admin_standing`] for a gate: a failed lookup admits nobody.
@@ -260,17 +262,13 @@ mod tests {
 
     #[test]
     fn an_admin_is_listed_or_flagged_and_nobody_else() {
-        let (listed, other) = ("ab".repeat(32), "cd".repeat(32));
-        let list = format!(" {listed} ,");
         // By the static list, with no row, and with one that has no flag.
-        assert!(is_admin_by(&listed, &list, None));
-        assert!(is_admin_by(&listed, &list, Some(0)));
+        assert!(is_admin_by(true, None));
+        assert!(is_admin_by(true, Some(0)));
         // By the flag.
-        assert!(is_admin_by(&other, &list, Some(1)));
-        assert!(is_admin_by(&other, "", Some(1)));
-        // A member, a stranger, and anybody when nothing is listed.
-        assert!(!is_admin_by(&other, &list, Some(0)));
-        assert!(!is_admin_by(&other, &list, None));
-        assert!(!is_admin_by(&listed, "", None));
+        assert!(is_admin_by(false, Some(1)));
+        // A member and a stranger.
+        assert!(!is_admin_by(false, Some(0)));
+        assert!(!is_admin_by(false, None));
     }
 }

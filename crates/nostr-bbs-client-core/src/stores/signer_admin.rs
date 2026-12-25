@@ -3,22 +3,32 @@
 //! The panel-level `acknowledge-alerts` rule counts a 31403 only when an admin
 //! signed it — the same authority the relay's 31403 admission gate applies to a
 //! case decision. The viewer's own admin flag (`ZoneAccess::is_admin`) cannot
-//! answer that for somebody else, so this cache asks the relay's public
-//! `GET /api/check-whitelist?pubkey=` per signer and records its `isAdmin`.
+//! answer that for somebody else, so this cache asks the relay's
+//! `GET /api/check-whitelist?pubkey=` per signer and records its `isAdmin`. The
+//! question is signed where that disturbs nobody ([`crate::utils::check_whitelist`]);
+//! a "no" to an unsigned one is asked again once it can be signed.
 //!
 //! **Fail-closed.** A signer not yet answered for, a failed fetch, or a
 //! dev-auth/host build all read as "not an admin": the acknowledgement simply
 //! does not show until the relay has vouched for the signer.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use leptos::prelude::*;
+use nostr_bbs_core::signer::Signer;
+
+#[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
+use crate::utils::check_whitelist::check_whitelist;
+use crate::utils::check_whitelist::unasked;
 
 /// Reactive per-pubkey admin answers, keyed by lowercase hex pubkey.
 #[derive(Clone, Copy)]
 pub struct SignerAdminCache {
     known: RwSignal<HashMap<String, bool>>,
-    requested: StoredValue<HashSet<String>>,
+    /// Pubkeys asked about, and whether the question was signed.
+    requested: StoredValue<HashSet<(String, bool)>>,
+    auth: Option<crate::auth::AuthStore>,
 }
 
 impl SignerAdminCache {
@@ -27,6 +37,7 @@ impl SignerAdminCache {
         Self {
             known: RwSignal::new(HashMap::new()),
             requested: StoredValue::new(HashSet::new()),
+            auth: use_context(),
         }
     }
 
@@ -64,26 +75,31 @@ impl SignerAdminCache {
 
     /// Ask the relay about each pubkey not already asked about.
     pub fn request<'a>(&self, pubkeys: impl IntoIterator<Item = &'a str>) {
+        let signer = self.auth.and_then(|auth| auth.get_signer());
+        let signed = unasked(signer.as_deref()).is_some();
         for pk in pubkeys {
             let pk = pk.to_ascii_lowercase();
             if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
-            let fresh = self.requested.try_update_value(|r| r.insert(pk.clone()));
-            if fresh != Some(true) {
-                continue;
+            let answered = self.answer_untracked(&pk);
+            let fresh = self
+                .requested
+                .try_update_value(|r| is_new_question(r, &pk, signed, answered));
+            if fresh == Some(true) {
+                self.fetch(pk, signer.clone());
             }
-            self.fetch(pk);
         }
     }
 
     #[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
-    fn fetch(&self, pubkey: String) {
+    fn fetch(&self, pubkey: String, signer: Option<Rc<dyn Signer>>) {
         let known = self.known;
         leptos::task::spawn_local(async move {
-            match fetch_is_admin(&pubkey).await {
-                Ok(admin) => known.update(|k| {
-                    k.insert(pubkey, admin);
+            match check_whitelist(&pubkey, signer.as_deref()).await {
+                Ok(body) => known.update(|k| {
+                    // An unsigned "no" may arrive after a signed "yes".
+                    *k.entry(pubkey).or_default() |= parse_is_admin(&body);
                 }),
                 Err(e) => web_sys::console::warn_1(
                     &format!("[signer_admin] check-whitelist failed: {e}").into(),
@@ -93,7 +109,7 @@ impl SignerAdminCache {
     }
 
     #[cfg(not(all(target_arch = "wasm32", not(feature = "dev-auth"))))]
-    fn fetch(&self, _pubkey: String) {}
+    fn fetch(&self, _pubkey: String, _signer: Option<Rc<dyn Signer>>) {}
 }
 
 impl Default for SignerAdminCache {
@@ -102,21 +118,20 @@ impl Default for SignerAdminCache {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
-async fn fetch_is_admin(pubkey: &str) -> Result<bool, String> {
-    let url = format!(
-        "{}/api/check-whitelist?pubkey={pubkey}",
-        crate::utils::relay_url::relay_api_base()
-    );
-    let resp = gloo::net::http::Request::get(&url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+/// Notes the question about `pubkey` in `asked`, and says whether to put it: not
+/// twice in the same way, and not unsigned after signed. `answered` is what is
+/// known by now; only a "no" is worth a signed question after an unsigned one.
+fn is_new_question(
+    asked: &mut HashSet<(String, bool)>,
+    pubkey: &str,
+    signed: bool,
+    answered: Option<bool>,
+) -> bool {
+    let was = |signed| asked.contains(&(pubkey.to_string(), signed));
+    if was(true) || was(signed) || answered == Some(true) {
+        return false;
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(parse_is_admin(&body))
+    asked.insert((pubkey.to_string(), signed))
 }
 
 /// `isAdmin` from a check-whitelist body; anything but `true` is `false`.
@@ -131,6 +146,22 @@ fn parse_is_admin(body: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_no_is_asked_again_once_the_question_can_be_signed() {
+        let mut asked = HashSet::new();
+        let mut put = |signed, answered| is_new_question(&mut asked, "aa", signed, answered);
+        assert!(put(false, None));
+        assert!(!put(false, None) && !put(false, Some(false)));
+        assert!(put(true, Some(false)));
+        assert!(!put(true, Some(false)) && !put(false, Some(false)));
+        assert!(!is_new_question(
+            &mut HashSet::new(),
+            "aa",
+            true,
+            Some(true)
+        ));
+    }
 
     #[test]
     fn only_an_explicit_true_is_an_admin() {

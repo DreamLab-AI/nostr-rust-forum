@@ -4,6 +4,7 @@ pub mod attachment;
 pub mod back_nav;
 pub mod bake;
 pub mod bootstrap;
+pub mod check_whitelist;
 pub mod clipboard;
 pub mod connect_link;
 pub mod devices;

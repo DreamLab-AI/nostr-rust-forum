@@ -3,7 +3,7 @@
 # rules the unit tests cover (event shape, bans and their cache, the first
 # decision gate, a card's zone, the form of an approval request in both gate
 # modes, the admin routes' 404s, epoch recording), and that check-whitelist
-# reports an admin by ADMIN_PUBKEYS.
+# does not tell a stranger of an admin by ADMIN_PUBKEYS.
 #
 # Runs the relay with `wrangler dev --local` (workerd and miniflare, a local D1
 # under a throwaway directory, no remote binding, no credentials) and four
@@ -138,7 +138,8 @@ d1 nostr-bbs-relay "INSERT INTO events (id, pubkey, created_at, kind, tags, cont
   $(old_board 1 "$admin_pk" old-admin), $(old_board 2 "$member_pk" old-own), $(old_board 3 "$member_pk" old-gone);"
 
 log "asking check-whitelist"
-says "$listed_pk" true false
+# Unsigned, so nobody is told that ADMIN_PUBKEYS names a key.
+says "$listed_pk" false false
 says "$admin_pk" true true
 says "$member_pk" false true
 says "$(printf 'b2%.0s' $(seq 1 32))" false false

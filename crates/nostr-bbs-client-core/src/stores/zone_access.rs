@@ -8,10 +8,6 @@
 //! `access` object) from the relay's `/api/check-whitelist?pubkey=` endpoint.
 
 use leptos::prelude::*;
-#[cfg(not(feature = "dev-auth"))]
-use wasm_bindgen::JsCast;
-#[cfg(not(feature = "dev-auth"))]
-use wasm_bindgen_futures::JsFuture;
 
 use crate::auth::use_auth;
 use crate::stores::zones::{load_zones, Zone};
@@ -312,7 +308,7 @@ pub fn provide_zone_access() {
 
             #[cfg(not(feature = "dev-auth"))]
             leptos::task::spawn_local(async move {
-                let response = fetch_user_access(&pk).await;
+                let response = fetch_user_access(&pk, auth.get_signer()).await;
                 // An older request may finish after refresh, logout or a key switch.
                 if request_id.try_get_untracked() != Some(request)
                     || is_authed.try_get_untracked() != Some(true)
@@ -351,12 +347,6 @@ pub fn provide_zone_access() {
     });
 }
 
-/// Resolve the relay HTTP base URL for whitelist API calls.
-#[cfg(not(feature = "dev-auth"))]
-fn relay_api_base() -> String {
-    crate::utils::relay_url::relay_api_base()
-}
-
 /// Fetch the user's access flags from the relay's check-whitelist endpoint.
 ///
 /// Returns `(home, members, private, is_admin, cohorts)`.
@@ -365,56 +355,16 @@ fn relay_api_base() -> String {
 /// The raw `cohorts` array is always surfaced (when present) so config-driven
 /// zones can compute membership without the legacy 3-flag mapping.
 #[cfg(not(feature = "dev-auth"))]
-async fn fetch_user_access(pubkey: &str) -> Result<(bool, bool, bool, bool, Vec<String>), String> {
-    let url = format!("{}/api/check-whitelist?pubkey={}", relay_api_base(), pubkey);
-    let win = web_sys::window().ok_or_else(|| {
-        web_sys::console::error_1(&"[zone_access] no window object available".into());
-        ACCESS_LOAD_ERROR.to_string()
-    })?;
-    let resp_val = JsFuture::from(win.fetch_with_str(&url))
+async fn fetch_user_access(
+    pubkey: &str,
+    signer: Option<std::rc::Rc<dyn nostr_bbs_core::signer::Signer>>,
+) -> Result<(bool, bool, bool, bool, Vec<String>), String> {
+    let val = crate::utils::check_whitelist::check_whitelist(pubkey, signer.as_deref())
         .await
         .map_err(|e| {
-            web_sys::console::error_1(
-                &format!("[zone_access] fetch failed for {url}: {e:?}").into(),
-            );
+            web_sys::console::error_1(&format!("[zone_access] check-whitelist: {e}").into());
             ACCESS_LOAD_ERROR.to_string()
         })?;
-    let resp: web_sys::Response = resp_val.dyn_into().map_err(|e| {
-        web_sys::console::error_1(
-            &format!("[zone_access] unexpected fetch response type: {e:?}").into(),
-        );
-        ACCESS_LOAD_ERROR.to_string()
-    })?;
-    if !resp.ok() {
-        web_sys::console::error_1(
-            &format!(
-                "[zone_access] check-whitelist returned HTTP {}",
-                resp.status()
-            )
-            .into(),
-        );
-        return Err(ACCESS_LOAD_ERROR.to_string());
-    }
-    let text_promise = resp.text().map_err(|e| {
-        web_sys::console::error_1(
-            &format!("[zone_access] failed to read response body: {e:?}").into(),
-        );
-        ACCESS_LOAD_ERROR.to_string()
-    })?;
-    let text = JsFuture::from(text_promise).await.map_err(|e| {
-        web_sys::console::error_1(
-            &format!("[zone_access] failed to await response body: {e:?}").into(),
-        );
-        ACCESS_LOAD_ERROR.to_string()
-    })?;
-    let text_str = text.as_string().ok_or_else(|| {
-        web_sys::console::error_1(&"[zone_access] response body was not a string".into());
-        ACCESS_LOAD_ERROR.to_string()
-    })?;
-    let val: serde_json::Value = serde_json::from_str(&text_str).map_err(|e| {
-        web_sys::console::error_1(&format!("[zone_access] JSON parse failed: {e}").into());
-        ACCESS_LOAD_ERROR.to_string()
-    })?;
 
     let is_admin = val
         .get("isAdmin")

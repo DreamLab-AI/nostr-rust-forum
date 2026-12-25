@@ -144,9 +144,10 @@ at EOSE to drive promotion; the cron sweep drives demotion.
 delete anyone's events with a kind-5, and a moderator's kind-5 naming a sealed original also deletes its envelope
 (`relay_do/nip_handlers.rs:1637-1640`, `:3630`). Below TL3 a member's kind-5 is accepted only if every `e` target is their own
 stored event, a gift wrap addressed to one of their recipient keys, or an id they already deleted
-(`member_deletion_gate`, `:3349`, called at `:1320-1321`); a member cannot delete a migrated post. Admin standing has one
-answer: the static `ADMIN_PUBKEYS` set plus the D1 `is_admin` flag (`admin_standing` in `auth.rs`). The relay's gates read it,
-`GET /api/check-whitelist` reports it as `isAdmin`, and that endpoint is what the
+(`member_deletion_gate`, `:3349`, called at `:1320-1321`); a member cannot delete a migrated post. Admin standing is
+the static `ADMIN_PUBKEYS` set plus the D1 `is_admin` flag (`admin_standing` in `auth.rs`), which the relay's gates read.
+`GET /api/check-whitelist` reports as `isAdmin` the flag of an unexpired row, and the static set to those who may know
+(`may_hear_of_listed` in `whitelist.rs`: the key itself, a member or a listed admin, by a signed question). That endpoint is what the
 forum client uses to decide whose deletion of a sealed original to honour (`stores/signer_admin.rs:108`). The client cannot
 identify TL3 moderators at all (`known-findings.md` KF-27).
 
@@ -177,9 +178,10 @@ notification previews are scoped the same way. The decision is recorded in ADR-2
   (`crates/nostr-bbs-relay-worker/src/cron.rs:264-272`). Kept here so a reader does
   not re-open a closed finding.
 - **An admin by `ADMIN_PUBKEYS` alone is no member.** `GET /api/check-whitelist` reports such a
-  key as the relay treats it: `isAdmin` true, `access` all true, `isWhitelisted` false. The relay
-  takes no event from a key without a whitelist row, nor a gift wrap addressed to it. The admin
-  check also reads the row's flag whether or not the row has expired; `isWhitelisted` does not.
+  key, to those who may know, as the relay treats it: `isAdmin` true, `access` all true,
+  `isWhitelisted` false. The relay takes no event from a key without a whitelist row, nor a gift
+  wrap addressed to it. To anybody else the key is one like any other. A session that signs with a
+  browser extension asks unsigned and is told no more.
 - **BBS client key custody consolidated (ADR-2036).** The retro client's
   separate `BbsSigner` ([ADR-2008](archive/adr/ADR-2008-bbs-signer-holds-key-directly.md), archived) has been deleted; both `nostr-bbs-forum-client`
   and `nostr-bbs-bbs-client` now share `nostr_bbs_client_core::auth::AuthStore`

@@ -4,6 +4,7 @@
 //! updating whitelist entries in the D1 `whitelist` table.
 
 use nostr_bbs_core::d1_helpers::{js_f64, js_str};
+use nostr_bbs_core::nip98::Nip98Error;
 use nostr_bbs_core::whitelist_sql::{WHITELIST_GRANT_COHORTS_SQL, WHITELIST_REVOKE_COHORTS_SQL};
 use serde::Deserialize;
 use serde_json::json;
@@ -22,6 +23,7 @@ use crate::zone_rotation::{self as rotation, ReadScope};
 #[derive(Deserialize)]
 struct CohortRow {
     cohorts: String,
+    is_admin: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -126,8 +128,10 @@ struct SetAdminBody {
 /// Returns the whitelist status for a given pubkey, including admin status and
 /// cohort memberships. Public endpoint used by the community forum client.
 ///
-/// It reports what the relay does and grants nothing: `isAdmin` is the relay's own
-/// answer ([`auth::admin_standing`]). See [`check_whitelist_body`].
+/// Anybody may ask, and is told of the whitelist row. That a key is an admin by
+/// `ADMIN_PUBKEYS` alone is told only to an asker who signs the question (NIP-98)
+/// and is that key, a member or an admin: a stranger could otherwise find the
+/// operators' keys by trying. See [`check_whitelist_body`].
 pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let pubkey = url
@@ -140,15 +144,34 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
         return json_response(env, &json!({ "error": "Invalid pubkey format" }), 400);
     }
 
-    let db = env.d1("DB")?;
-    let now = auth::js_now_secs();
-
-    let stmt = db
-        .prepare("SELECT cohorts FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
-        .bind(&[js_str(&pubkey), js_f64(now as f64)])?;
-
-    let entry = stmt.first::<CohortRow>(None).await?;
-    let is_admin = auth::admin_standing(&pubkey, env).await?;
+    let asker = match req.headers().get("Authorization")? {
+        None => None,
+        Some(auth) => {
+            match auth::verify_nip98_replay(&auth, url.as_str(), "GET", None, env).await {
+                Ok(token) => Some(token.pubkey),
+                Err(e @ Nip98Error::ReplayBackend(_)) => {
+                    return Err(worker::Error::RustError(e.to_string()))
+                }
+                // Whoever is asked about: a refusal must not tell either.
+                Err(_) => {
+                    return json_response(env, &json!({ "error": "Invalid NIP-98 token" }), 401)
+                }
+            }
+        }
+    };
+    let asker_row = match &asker {
+        Some(asker) => unexpired_row(asker, env).await,
+        None => Ok(None),
+    };
+    let told = may_hear_of_listed(
+        asker.as_deref(),
+        &pubkey,
+        asker_row,
+        asker
+            .as_deref()
+            .is_some_and(|a| auth::is_listed_admin(a, env)),
+    )?;
+    let listed = auth::is_listed_admin(&pubkey, env) && told;
     // True when the pubkey is a config-declared gift-wrap recipient
     // (`INGRESS_RECIPIENTS`). Independent of `isWhitelisted`: it grants
     // no access, it only says wraps addressed to this key are admitted.
@@ -156,23 +179,51 @@ pub async fn handle_check_whitelist(req: &Request, env: &Env) -> Result<Response
         &crate::ingress::ingress_from_env(env),
         &pubkey,
     );
-    let mut body = check_whitelist_body(is_admin, entry.as_ref(), ingress);
+    let mut body = check_whitelist_body(unexpired_row(&pubkey, env).await, listed, ingress)?;
     body["verifiedAt"] = json!(js_sys::Date::now() as u64);
     json_response(env, &body, 200)
 }
 
-/// What `GET /api/check-whitelist` says of a key. `entry` is its unexpired
-/// whitelist row.
+/// The whitelist row of `pubkey`, unless it has expired.
+async fn unexpired_row(pubkey: &str, env: &Env) -> Result<Option<CohortRow>> {
+    env.d1("DB")?
+        .prepare("SELECT cohorts, is_admin FROM whitelist WHERE pubkey = ?1 AND (expires_at IS NULL OR expires_at > ?2)")
+        .bind(&[js_str(pubkey), js_f64(auth::js_now_secs() as f64)])?
+        .first::<CohortRow>(None)
+        .await
+}
+
+/// Whether `asker`, who signed the question, may hear that `asked` is an admin by
+/// `ADMIN_PUBKEYS`: the key itself, a member (`row`, unexpired) or a listed admin.
+/// `Err` when the row could not be read, which is no "no".
+fn may_hear_of_listed(
+    asker: Option<&str>,
+    asked: &str,
+    row: Result<Option<CohortRow>>,
+    asker_listed: bool,
+) -> Result<bool> {
+    let Some(asker) = asker else {
+        return Ok(false);
+    };
+    Ok(asker.eq_ignore_ascii_case(asked) || asker_listed || row?.is_some())
+}
+
+/// What `GET /api/check-whitelist` says of a key. `entry` is the lookup of its
+/// unexpired whitelist row, `listed` whether `ADMIN_PUBKEYS` names it, as far as
+/// the asker may hear. A failed lookup is an error, never "not an admin".
 ///
 /// An admin reads every zone, so `access` is all true for one. `isWhitelisted` is
 /// the row alone: the relay takes no event from a key without one, nor a gift wrap
 /// addressed to it, an admin by `ADMIN_PUBKEYS` included.
 fn check_whitelist_body(
-    is_admin: bool,
-    entry: Option<&CohortRow>,
+    entry: Result<Option<CohortRow>>,
+    listed: bool,
     ingress: bool,
-) -> serde_json::Value {
+) -> Result<serde_json::Value> {
+    let entry = entry?;
+    let is_admin = auth::is_admin_by(listed, entry.as_ref().and_then(|row| row.is_admin));
     let cohorts: Vec<String> = entry
+        .as_ref()
         .and_then(|row| serde_json::from_str(&row.cohorts).ok())
         .unwrap_or_default();
 
@@ -203,7 +254,7 @@ fn check_whitelist_body(
             )
         });
 
-    json!({
+    Ok(json!({
         "isWhitelisted": entry.is_some(),
         "isAdmin": is_admin,
         "cohorts": cohorts,
@@ -214,7 +265,7 @@ fn check_whitelist_body(
         },
         "ingressRecipient": ingress,
         "source": "relay",
-    })
+    }))
 }
 
 // The kind-0 ingest path maintains profiles by primary key. Looking up the
@@ -768,11 +819,18 @@ pub async fn handle_whitelist_update_cohorts(mut req: Request, env: &Env) -> Res
 mod tests {
     use super::*;
 
+    fn row(cohorts: &str, is_admin: i32) -> Result<Option<CohortRow>> {
+        Ok(Some(CohortRow {
+            cohorts: cohorts.into(),
+            is_admin: Some(is_admin),
+        }))
+    }
+
     /// An admin by the static list alone is reported as one, with an admin's
     /// reading, and not as a key the relay takes events from.
     #[test]
     fn a_static_admin_is_reported_as_an_admin_and_not_as_whitelisted() {
-        let body = check_whitelist_body(true, None, false);
+        let body = check_whitelist_body(Ok(None), true, false).unwrap();
         assert_eq!(body["isAdmin"], true);
         assert_eq!(body["isWhitelisted"], false);
         assert_eq!(body["cohorts"], json!([]));
@@ -783,17 +841,15 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_is_no_admin_is_reported_by_its_row_alone() {
-        let stranger = check_whitelist_body(false, None, false);
+    fn a_key_that_is_not_listed_is_reported_by_its_row_alone() {
+        // Nobody, or an admin whose row has expired: the lookup finds no row.
+        let stranger = check_whitelist_body(Ok(None), false, false).unwrap();
         assert_eq!(stranger["isAdmin"], false);
         assert_eq!(stranger["isWhitelisted"], false);
         let none = json!({"home": false, "members": false, "private": false});
         assert_eq!(stranger["access"], none);
 
-        let row = CohortRow {
-            cohorts: r#"["home"]"#.into(),
-        };
-        let member = check_whitelist_body(false, Some(&row), true);
+        let member = check_whitelist_body(row(r#"["home"]"#, 0), false, true).unwrap();
         assert_eq!(member["isAdmin"], false);
         assert_eq!(member["isWhitelisted"], true);
         assert_eq!(member["ingressRecipient"], true);
@@ -801,18 +857,47 @@ mod tests {
             member["access"],
             json!({"home": true, "members": false, "private": false})
         );
+        let admin = check_whitelist_body(row("[]", 1), false, false).unwrap();
+        assert_eq!(admin["isAdmin"], true);
     }
 
-    /// The endpoint asks the relay's own admin check, not a rule of its own.
     #[test]
-    fn the_endpoint_asks_the_relays_own_admin_check() {
+    fn a_failed_lookup_is_an_error_and_not_a_no() {
+        let failed = || Err(worker::Error::RustError("D1 is away".into()));
+        assert!(check_whitelist_body(failed(), false, false).is_err());
+        assert!(check_whitelist_body(failed(), true, false).is_err());
+        assert!(may_hear_of_listed(Some("aa"), "bb", failed(), false).is_err());
+    }
+
+    /// Who hears of an admin by `ADMIN_PUBKEYS`: nobody who has not signed, and no
+    /// stranger who has.
+    #[test]
+    fn only_the_key_itself_a_member_and_an_admin_hear_of_a_listed_admin() {
+        let hears = |asker, row, listed| may_hear_of_listed(asker, "Aa", row, listed).unwrap();
+        assert!(!hears(None, Ok(None), false));
+        assert!(!hears(Some("bb"), Ok(None), false));
+        assert!(hears(Some("aa"), Ok(None), false));
+        assert!(hears(Some("bb"), row("[]", 0), false));
+        assert!(hears(Some("bb"), Ok(None), true));
+    }
+
+    /// The parts are wired: the answer is made from the lookup itself and from the
+    /// list as far as the asker may hear, and an expired row is not found.
+    #[test]
+    fn the_endpoint_uses_the_rules_above() {
         let source = include_str!("whitelist.rs");
-        let from = source.find("pub async fn handle_check_whitelist").unwrap();
-        let handler = &source[from..from + source[from..].find("\n}\n").unwrap()];
-        assert!(handler.contains("let is_admin = auth::admin_standing(&pubkey, env).await?;"));
-        assert!(handler.contains("check_whitelist_body(is_admin, entry.as_ref(), ingress)"));
-        let auth = include_str!("auth.rs");
-        assert!(auth.contains("admin_standing(pubkey, env).await.unwrap_or(false)"));
+        let body_of = |name: &str| {
+            let from = source.find(name).unwrap();
+            &source[from..from + source[from..].find("\n}\n").unwrap()]
+        };
+        let handler = body_of("pub async fn handle_check_whitelist");
+        assert!(handler.contains("let listed = auth::is_listed_admin(&pubkey, env) && told;"));
+        assert!(handler
+            .contains("check_whitelist_body(unexpired_row(&pubkey, env).await, listed, ingress)?"));
+        assert!(!handler.contains("admin_standing") && !handler.contains("is_admin("));
+        assert!(
+            body_of("async fn unexpired_row").contains("(expires_at IS NULL OR expires_at > ?2)")
+        );
     }
 
     #[test]

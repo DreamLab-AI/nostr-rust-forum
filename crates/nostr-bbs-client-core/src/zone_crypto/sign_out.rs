@@ -429,7 +429,10 @@ impl SignOut {
         if let Some((relay, signer)) = ground {
             let wraps = fetch_wraps(&relay, &owner, &held).await;
             let backup = fetch_backup(&relay, &owner, &held).await;
-            let is_admin = |pubkey: String| async move { fetch_is_admin(&pubkey).await };
+            let is_admin = |pubkey: String| {
+                let signer = signer.clone();
+                async move { fetch_is_admin(&pubkey, Some(signer)).await }
+            };
             if !live() {
                 return false;
             }
@@ -1111,9 +1114,7 @@ mod tests {
         // What the checks are asked with: the real answers, not a constant.
         assert!(this.contains("recipient_keys: inbox_key::recipient_keys_enabled(),"));
         let settle = this.split_once("async fn settle_keys(").unwrap().1;
-        assert!(settle.contains(
-            "let is_admin = |pubkey: String| async move { fetch_is_admin(&pubkey).await };"
-        ));
+        assert!(settle.contains("async move { fetch_is_admin(&pubkey, Some(signer)).await }"));
         let (before, after) = settle.split_once("remove_within(&owner, &plan").unwrap();
         assert!(before.contains("if answer(left).await != Choice::Keep { return false; }"));
         assert!(before.contains("if !live() { return false; } let plan = plan("));

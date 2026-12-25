@@ -59,7 +59,8 @@ envelopes, readable only with the zone key. Back up first.
    ```
 
    The tool pre-checks the key against `GET /api/check-whitelist` and stops if
-   it is not an admin.
+   it is not an admin. It asks unsigned, so a key that only `ADMIN_PUBKEYS`
+   names is not recognised: give it a whitelist row with the admin flag.
 
 ## Running it
 

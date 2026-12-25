@@ -21,7 +21,6 @@ use std::sync::Arc;
 use leptos::prelude::*;
 use nostr_bbs_core::signer::Signer;
 use nostr_bbs_core::NostrEvent;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use super::grant_backlog::{
@@ -2350,7 +2349,8 @@ impl ZoneKeyStore {
         }
         // Bounded: the fetch has no timeout of its own, and a hung check
         // would hold an unwrap slot (finding 4).
-        let v = with_timeout(fetch_is_admin(pubkey), ADMIN_CHECK_TIMEOUT_MS)
+        let signer = self.grant_signer.get_value();
+        let v = with_timeout(fetch_is_admin(pubkey, signer), ADMIN_CHECK_TIMEOUT_MS)
             .await
             .flatten()?;
         self.admin_cache.update_value(|m| {
@@ -2509,29 +2509,14 @@ pub(crate) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output
     host::within(ms, fut).await
 }
 
-pub(super) async fn fetch_is_admin(pubkey: &str) -> Option<bool> {
-    let url = format!(
-        "{}/api/check-whitelist?pubkey={}",
-        crate::utils::relay_url::relay_api_base(),
-        pubkey
-    );
-    let win = web_sys::window()?;
-    let resp: web_sys::Response = JsFuture::from(win.fetch_with_str(&url))
-        .await
-        .ok()?
-        .dyn_into()
-        .ok()?;
-    if !resp.ok() {
-        return None;
-    }
-    let text = JsFuture::from(resp.text().ok()?).await.ok()?.as_string()?;
-    admin_answer(&text)
+pub(super) async fn fetch_is_admin(pubkey: &str, signer: Option<Rc<dyn Signer>>) -> Option<bool> {
+    let answer = crate::utils::check_whitelist::check_whitelist(pubkey, signer.as_deref()).await;
+    admin_answer(&answer.ok()?)
 }
 
 /// What the relay's answer says, or `None` if it says nothing usable.
-fn admin_answer(text: &str) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    v.get("isAdmin")?.as_bool()
+fn admin_answer(answer: &serde_json::Value) -> Option<bool> {
+    answer.get("isAdmin")?.as_bool()
 }
 
 #[cfg(test)]
@@ -2540,17 +2525,16 @@ mod admin_answer_tests {
 
     #[test]
     fn only_a_plain_yes_or_no_is_an_answer() {
-        assert_eq!(admin_answer(r#"{"isAdmin":true}"#), Some(true));
-        assert_eq!(admin_answer(r#"{"isAdmin":false}"#), Some(false));
+        use serde_json::json;
+        assert_eq!(admin_answer(&json!({"isAdmin": true})), Some(true));
+        assert_eq!(admin_answer(&json!({"isAdmin": false})), Some(false));
         for bad in [
-            "",
-            "<html>",
-            "true",
-            "{}",
-            r#"{"isAdmin":"yes"}"#,
-            r#"{"isAdmin":1}"#,
+            json!(true),
+            json!({}),
+            json!({"isAdmin": "yes"}),
+            json!({"isAdmin": 1}),
         ] {
-            assert_eq!(admin_answer(bad), None, "{bad}");
+            assert_eq!(admin_answer(&bad), None, "{bad}");
         }
     }
 }
