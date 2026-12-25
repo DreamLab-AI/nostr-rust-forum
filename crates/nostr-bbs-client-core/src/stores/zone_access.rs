@@ -11,6 +11,10 @@ use leptos::prelude::*;
 
 use crate::auth::use_auth;
 use crate::stores::zones::{load_zones, Zone};
+#[cfg(not(feature = "dev-auth"))]
+use crate::toast::ToastVariant;
+#[cfg(not(feature = "dev-auth"))]
+use crate::utils::check_whitelist::{check_whitelist, wait_ms, Unheard, CLOCK_WARNING};
 
 /// Friendly copy shown to the user when the whitelist/access lookup fails.
 ///
@@ -19,6 +23,10 @@ use crate::stores::zones::{load_zones, Zone};
 #[cfg(not(feature = "dev-auth"))]
 const ACCESS_LOAD_ERROR: &str =
     "Could not load your access details — check your connection and try again.";
+
+/// Long enough to read [`CLOCK_WARNING`].
+#[cfg(not(feature = "dev-auth"))]
+const CLOCK_WARNING_MS: i32 = 15_000;
 
 /// Reactive zone access state provided via Leptos context.
 ///
@@ -307,36 +315,70 @@ pub fn provide_zone_access() {
             }
 
             #[cfg(not(feature = "dev-auth"))]
+            let toasts = crate::toast::try_use_toasts();
+            #[cfg(not(feature = "dev-auth"))]
             leptos::task::spawn_local(async move {
-                let response = fetch_user_access(&pk, auth.get_signer()).await;
                 // An older request may finish after refresh, logout or a key switch.
-                if request_id.try_get_untracked() != Some(request)
-                    || is_authed.try_get_untracked() != Some(true)
-                    || pubkey.try_get_untracked().flatten().as_ref() != Some(&pk)
-                {
-                    return;
-                }
-                match response {
-                    Ok((h, d, m, admin, cohorts)) => {
-                        web_sys::console::log_1(
-                                &format!(
-                                    "[zone_access] flags for {}: home={}, members={}, private={}, admin={}, cohorts={:?}",
-                                    crate::utils::Abbrev::Name.apply(&pk), h, d, m, admin, cohorts
-                                )
-                                .into(),
+                let stale = || {
+                    request_id.try_get_untracked() != Some(request)
+                        || is_authed.try_get_untracked() != Some(true)
+                        || pubkey.try_get_untracked().flatten().as_ref() != Some(&pk)
+                };
+                let mut last = None;
+                let mut warned = false;
+                for failed in 0.. {
+                    let response = fetch_user_access(&pk, auth.get_signer()).await;
+                    if stale() {
+                        return;
+                    }
+                    let ask_again = match response {
+                        Ok(found) => {
+                            if found.unheard == Some(Unheard::Refused) && !warned {
+                                warned = true;
+                                if let Some(toasts) = toasts {
+                                    toasts.show_for(
+                                        CLOCK_WARNING,
+                                        ToastVariant::Warning,
+                                        CLOCK_WARNING_MS,
+                                    );
+                                }
+                            }
+                            // The same answer again must not wake what reads it.
+                            if last.as_ref() != Some(&found.access) {
+                                let (h, d, m, admin, cohorts) = found.access.clone();
+                                web_sys::console::log_1(
+                                    &format!(
+                                        "[zone_access] flags for {}: home={}, members={}, private={}, admin={}, cohorts={:?}",
+                                        crate::utils::Abbrev::Name.apply(&pk), h, d, m, admin, cohorts
+                                    )
+                                    .into(),
+                                );
+                                flags_sig.set((h, d, m));
+                                admin_sig.set(admin);
+                                cohorts_set.set(cohorts);
+                                resolved_key.set(Some(pk.clone()));
+                                last = Some(found.access);
+                            }
+                            found.ask_again
+                        }
+                        Err(e) => {
+                            web_sys::console::error_1(
+                                &format!("[zone_access] failed to fetch access: {e}").into(),
                             );
-                        flags_sig.set((h, d, m));
-                        admin_sig.set(admin);
-                        cohorts_set.set(cohorts);
-                        resolved_key.set(Some(pk));
+                            true
+                        }
+                    };
+                    if !loaded_sig.get_untracked() {
+                        loaded_sig.set(true);
                     }
-                    Err(e) => {
-                        web_sys::console::error_1(
-                            &format!("[zone_access] failed to fetch access: {e}").into(),
-                        );
+                    if !ask_again {
+                        return;
+                    }
+                    crate::zone_crypto::store::sleep_ms(wait_ms(failed)).await;
+                    if stale() {
+                        return;
                     }
                 }
-                loaded_sig.set(true);
             });
         } else {
             flags.set((false, false, false));
@@ -347,9 +389,20 @@ pub fn provide_zone_access() {
     });
 }
 
+/// `(home, members, private, is_admin, cohorts)`.
+#[cfg(not(feature = "dev-auth"))]
+type AccessFlags = (bool, bool, bool, bool, Vec<String>);
+
+/// What the relay said of the user, and whether the signed question is still open.
+#[cfg(not(feature = "dev-auth"))]
+struct FoundAccess {
+    access: AccessFlags,
+    unheard: Option<Unheard>,
+    ask_again: bool,
+}
+
 /// Fetch the user's access flags from the relay's check-whitelist endpoint.
 ///
-/// Returns `(home, members, private, is_admin, cohorts)`.
 /// Parses the `access` object first (new format). Falls back to normalizing
 /// the `cohorts` array for backwards compatibility with old relay versions.
 /// The raw `cohorts` array is always surfaced (when present) so config-driven
@@ -358,14 +411,23 @@ pub fn provide_zone_access() {
 async fn fetch_user_access(
     pubkey: &str,
     signer: Option<std::rc::Rc<dyn nostr_bbs_core::signer::Signer>>,
-) -> Result<(bool, bool, bool, bool, Vec<String>), String> {
-    let val = crate::utils::check_whitelist::check_whitelist(pubkey, signer.as_deref())
+) -> Result<FoundAccess, String> {
+    let answer = check_whitelist(pubkey, signer.as_deref())
         .await
         .map_err(|e| {
             web_sys::console::error_1(&format!("[zone_access] check-whitelist: {e}").into());
             ACCESS_LOAD_ERROR.to_string()
         })?;
+    Ok(FoundAccess {
+        access: access_of(&answer.body),
+        unheard: answer.unheard,
+        ask_again: answer.ask_again(),
+    })
+}
 
+/// The access flags in a check-whitelist body.
+#[cfg(not(feature = "dev-auth"))]
+fn access_of(val: &serde_json::Value) -> AccessFlags {
     let is_admin = val
         .get("isAdmin")
         .and_then(|v| v.as_bool())
@@ -396,12 +458,12 @@ async fn fetch_user_access(
             .get("private")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        return Ok((home, members, private, is_admin, cohorts));
+        return (home, members, private, is_admin, cohorts);
     }
 
     // Fallback: normalize from cohorts array
     if is_admin {
-        return Ok((true, true, true, true, cohorts));
+        return (true, true, true, true, cohorts);
     }
 
     let home = cohorts
@@ -428,7 +490,7 @@ async fn fetch_user_access(
         )
     });
 
-    Ok((home, members, private, false, cohorts))
+    (home, members, private, false, cohorts)
 }
 
 /// Render state for a zone-access gate.
@@ -501,6 +563,21 @@ mod tests {
         assert!(!has_current_lookup(false, Some("a"), "a"));
         assert!(!has_current_lookup(true, Some("a"), "b"));
         assert!(!has_current_lookup(true, None, "a"));
+    }
+
+    /// The loading runs in a browser only: access is shown before the admin question
+    /// is put again, a refused signature is said, and an old session stops asking.
+    #[test]
+    fn an_open_admin_question_does_not_hold_up_access() {
+        let source = include_str!("zone_access.rs");
+        let load = &source[source.find("for failed in 0..").unwrap()..];
+        let load = &load[..load.find("} else {\n            flags.set").unwrap()];
+        let at = |part: &str| load.find(part).unwrap_or_else(|| panic!("no {part}"));
+        assert!(at("found.unheard == Some(Unheard::Refused)") < at("CLOCK_WARNING,"));
+        assert!(at("loaded_sig.set(true)") < at("if !ask_again {"));
+        let wait = at("sleep_ms(wait_ms(failed))");
+        assert!(at("if !ask_again {") < wait);
+        assert!(load[wait..].contains("if stale() {"));
     }
 
     fn locked_zone(id: &str, cohort: &str) -> Zone {

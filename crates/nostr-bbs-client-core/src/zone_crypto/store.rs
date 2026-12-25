@@ -2494,7 +2494,7 @@ fn latest_in(m: &HashMap<String, ZoneKey>, zone: &str) -> Option<ZoneKey> {
 }
 
 /// Resolve after `ms` milliseconds.
-pub(super) async fn sleep_ms(ms: i32) {
+pub(crate) async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(win) = web_sys::window() {
             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
@@ -2511,32 +2511,7 @@ pub(crate) async fn with_timeout<F: Future>(fut: F, ms: i32) -> Option<F::Output
 
 pub(super) async fn fetch_is_admin(pubkey: &str, signer: Option<Rc<dyn Signer>>) -> Option<bool> {
     let answer = crate::utils::check_whitelist::check_whitelist(pubkey, signer.as_deref()).await;
-    admin_answer(&answer.ok()?)
-}
-
-/// What the relay's answer says, or `None` if it says nothing usable.
-fn admin_answer(answer: &serde_json::Value) -> Option<bool> {
-    answer.get("isAdmin")?.as_bool()
-}
-
-#[cfg(test)]
-mod admin_answer_tests {
-    use super::admin_answer;
-
-    #[test]
-    fn only_a_plain_yes_or_no_is_an_answer() {
-        use serde_json::json;
-        assert_eq!(admin_answer(&json!({"isAdmin": true})), Some(true));
-        assert_eq!(admin_answer(&json!({"isAdmin": false})), Some(false));
-        for bad in [
-            json!(true),
-            json!({}),
-            json!({"isAdmin": "yes"}),
-            json!({"isAdmin": 1}),
-        ] {
-            assert_eq!(admin_answer(&bad), None, "{bad}");
-        }
-    }
+    answer.ok()?.is_admin()
 }
 
 // -- Context -----------------------------------------------------------------

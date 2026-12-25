@@ -54,6 +54,11 @@ impl ToastStore {
 
     /// Push a new toast. Trims oldest if over `MAX_VISIBLE`.
     pub fn show(&self, message: impl Into<String>, variant: ToastVariant) {
+        self.show_for(message, variant, AUTO_DISMISS_MS);
+    }
+
+    /// [`Self::show`], dismissed after `ms` milliseconds.
+    pub fn show_for(&self, message: impl Into<String>, variant: ToastVariant, ms: i32) {
         let id = self.next_id.get_untracked();
         self.next_id.set(id + 1);
 
@@ -72,7 +77,7 @@ impl ToastStore {
         });
 
         let store = *self;
-        set_timeout_once(move || store.dismiss(id), AUTO_DISMISS_MS);
+        set_timeout_once(move || store.dismiss(id), ms);
     }
 
     /// Start exit animation then remove.

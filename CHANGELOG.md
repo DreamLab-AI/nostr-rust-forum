@@ -11,13 +11,16 @@ and this project tracks its architecture decisions in [`docs/adr/`](docs/adr/).
   after a confirmed window switch. The other keys leave the line as it is.
 - **`GET /api/check-whitelist` reports an admin by `ADMIN_PUBKEYS` as one, to those who may know**, `nostr-bbs-relay-worker`,
   `nostr-bbs-client-core`. `isAdmin` came from the unexpired whitelist row alone; it now also counts the static list, when the
-  question is signed (NIP-98) by that key itself, a member or a listed admin. Nobody gains a right by it: the relay already
+  question is signed (NIP-98) by that key itself, a listed admin, or a member who is not suspended. Nobody gains a right by it: the relay already
   treated these keys so. What follows in clients: they accept such an admin's zone-key grants and deletions of sealed originals,
   and offer them the admin pages.
   - An unsigned question is answered as before, so a stranger learns nothing new. A signature that does not verify is refused
     with 401, whoever is asked about.
   - The clients sign with a key held in the page. A browser extension is not asked to, as it may prompt each time: a session
     with one is told what an unsigned question is.
+  - When a signed question fails, the clients ask once unsigned, so access loads all the same, and leave open whether the key
+    is an admin: they ask again after 5 s, 30 s, 2 min and then every 10 min. When the relay refuses the signature (401), a
+    warning says that the device's clock may be wrong. A failed question used to stand until the page was loaded again.
   - `isWhitelisted` is the whitelist row alone, as the relay admits events and gift wraps. For everybody but an admin
     without an unexpired row nothing changes, and `nostr-bbs-client-core` no longer calls such an admin reachable by
     direct message.

@@ -6,7 +6,8 @@
 //! answer that for somebody else, so this cache asks the relay's
 //! `GET /api/check-whitelist?pubkey=` per signer and records its `isAdmin`. The
 //! question is signed where that disturbs nobody ([`crate::utils::check_whitelist`]);
-//! a "no" to an unsigned one is asked again once it can be signed.
+//! a "no" to an unsigned one is asked again once it can be signed, and a question
+//! that failed is asked again after a while.
 //!
 //! **Fail-closed.** A signer not yet answered for, a failed fetch, or a
 //! dev-auth/host build all read as "not an admin": the acknowledgement simply
@@ -18,9 +19,9 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use nostr_bbs_core::signer::Signer;
 
-#[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
-use crate::utils::check_whitelist::check_whitelist;
 use crate::utils::check_whitelist::unasked;
+#[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
+use crate::utils::check_whitelist::{check_whitelist, wait_ms};
 
 /// Reactive per-pubkey admin answers, keyed by lowercase hex pubkey.
 #[derive(Clone, Copy)]
@@ -28,6 +29,12 @@ pub struct SignerAdminCache {
     known: RwSignal<HashMap<String, bool>>,
     /// Pubkeys asked about, and whether the question was signed.
     requested: StoredValue<HashSet<(String, bool)>>,
+    /// How often the question about a pubkey has failed.
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", not(feature = "dev-auth"))),
+        allow(dead_code)
+    )]
+    failed: StoredValue<HashMap<String, usize>>,
     auth: Option<crate::auth::AuthStore>,
 }
 
@@ -37,6 +44,7 @@ impl SignerAdminCache {
         Self {
             known: RwSignal::new(HashMap::new()),
             requested: StoredValue::new(HashSet::new()),
+            failed: StoredValue::new(HashMap::new()),
             auth: use_context(),
         }
     }
@@ -87,29 +95,61 @@ impl SignerAdminCache {
                 .requested
                 .try_update_value(|r| is_new_question(r, &pk, signed, answered));
             if fresh == Some(true) {
-                self.fetch(pk, signer.clone());
+                self.fetch(pk, signer.clone(), signed);
             }
         }
     }
 
     #[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
-    fn fetch(&self, pubkey: String, signer: Option<Rc<dyn Signer>>) {
-        let known = self.known;
+    fn fetch(&self, pubkey: String, signer: Option<Rc<dyn Signer>>, signed: bool) {
+        let cache = *self;
         leptos::task::spawn_local(async move {
-            match check_whitelist(&pubkey, signer.as_deref()).await {
-                Ok(body) => known.update(|k| {
-                    // An unsigned "no" may arrive after a signed "yes".
-                    *k.entry(pubkey).or_default() |= parse_is_admin(&body);
-                }),
-                Err(e) => web_sys::console::warn_1(
-                    &format!("[signer_admin] check-whitelist failed: {e}").into(),
-                ),
-            }
+            let why = match check_whitelist(&pubkey, signer.as_deref()).await {
+                // Left without an entry: "not answered yet", never "no".
+                Ok(answer) if answer.ask_again() => format!("{:?}", answer.unheard),
+                Ok(answer) => {
+                    cache.known.update(|k| {
+                        // An unsigned "no" may arrive after a signed "yes".
+                        *k.entry(pubkey).or_default() |= answer.is_admin() == Some(true);
+                    });
+                    return;
+                }
+                Err(e) => e,
+            };
+            web_sys::console::warn_1(
+                &format!("[signer_admin] check-whitelist failed, asked again later: {why}").into(),
+            );
+            cache.ask_again_later(pubkey, signed);
         });
     }
 
+    /// Puts a failed question again after a wait, with the signer of that moment.
+    #[cfg(all(target_arch = "wasm32", not(feature = "dev-auth")))]
+    fn ask_again_later(self, pubkey: String, signed: bool) {
+        let failed = self.failed.try_update_value(|f| {
+            let n = f.entry(pubkey.clone()).or_default();
+            *n += 1;
+            *n - 1
+        });
+        // `None`: the page that asked is gone.
+        let Some(failed) = failed else { return };
+        crate::utils::set_timeout_once(
+            move || {
+                let asked = (pubkey, signed);
+                if self
+                    .requested
+                    .try_update_value(|r| r.remove(&asked))
+                    .is_some()
+                {
+                    self.request([asked.0.as_str()]);
+                }
+            },
+            wait_ms(failed),
+        );
+    }
+
     #[cfg(not(all(target_arch = "wasm32", not(feature = "dev-auth"))))]
-    fn fetch(&self, _pubkey: String, _signer: Option<Rc<dyn Signer>>) {}
+    fn fetch(&self, _pubkey: String, _signer: Option<Rc<dyn Signer>>, _signed: bool) {}
 }
 
 impl Default for SignerAdminCache {
@@ -134,15 +174,6 @@ fn is_new_question(
     asked.insert((pubkey.to_string(), signed))
 }
 
-/// `isAdmin` from a check-whitelist body; anything but `true` is `false`.
-#[cfg_attr(
-    not(all(target_arch = "wasm32", not(feature = "dev-auth"))),
-    allow(dead_code)
-)]
-fn parse_is_admin(body: &serde_json::Value) -> bool {
-    body.get("isAdmin").and_then(|v| v.as_bool()) == Some(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +186,9 @@ mod tests {
         assert!(!put(false, None) && !put(false, Some(false)));
         assert!(put(true, Some(false)));
         assert!(!put(true, Some(false)) && !put(false, Some(false)));
+        // One that failed is taken out, and is new again.
+        asked.remove(&("aa".to_string(), true));
+        assert!(is_new_question(&mut asked, "aa", true, None));
         assert!(!is_new_question(
             &mut HashSet::new(),
             "aa",
@@ -163,12 +197,23 @@ mod tests {
         ));
     }
 
+    /// The fetch runs in a browser only: a "no" that is open is not noted, and the
+    /// question is put again.
     #[test]
-    fn only_an_explicit_true_is_an_admin() {
-        assert!(parse_is_admin(&serde_json::json!({"isAdmin": true})));
-        assert!(!parse_is_admin(&serde_json::json!({"isAdmin": false})));
-        assert!(!parse_is_admin(&serde_json::json!({"isAdmin": "true"})));
-        assert!(!parse_is_admin(&serde_json::json!({})));
+    fn a_failed_question_is_put_again() {
+        let source = include_str!("signer_admin.rs");
+        let body_of = |name: &str| {
+            let from = source.find(name).unwrap();
+            &source[from..from + source[from..].find("\n    }\n").unwrap()]
+        };
+        let fetch = body_of("    fn fetch(&self, pubkey");
+        let open = fetch.find("Ok(answer) if answer.ask_again() =>").unwrap();
+        assert!(open < fetch.find("cache.known.update").unwrap());
+        assert!(fetch.contains("cache.ask_again_later(pubkey, signed);"));
+        let later = body_of("    fn ask_again_later(");
+        assert!(later.contains("try_update_value(|r| r.remove(&asked))"));
+        assert!(later.contains("self.request([asked.0.as_str()]);"));
+        assert!(later.contains("wait_ms(failed)"));
     }
 
     #[test]
